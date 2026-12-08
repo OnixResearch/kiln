@@ -3,8 +3,13 @@
 mod elevate;
 mod ingest;
 
-pub use self::elevate::promote_cairn_change_work;
-pub use self::ingest::{sync_all_enrolled_cairns, sync_project_cairns};
+pub use self::elevate::{
+    admit_promoted_cairn_work, plan_promoted_cairn_work, promote_cairn_change_work,
+};
+pub use self::ingest::{
+    PlannedCairnSync, admit_planned_cairn_sync, plan_project_cairn_sync, sync_all_enrolled_cairns,
+    sync_project_cairns,
+};
 
 /// Input parameters for [`promote_cairn_change_work`].
 #[derive(Clone, Debug, PartialEq, Eq)]

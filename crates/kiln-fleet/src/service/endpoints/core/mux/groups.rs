@@ -56,22 +56,16 @@ impl crate::gateway::core::Service {
         segments: &[&str],
         c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
-        let machine = c.principal.machine.as_str();
-        let body = &c.request.body;
-        let query = c.request.query.as_deref();
         let now_ms = c.now_ms;
         match (method, segments.first().copied()) {
             ("GET", Some("disruption-budgets")) => self.get_disruption_budgets(),
-            ("POST", Some("disruption-budgets")) => {
-                self.set_disruption_budgets(machine, body, now_ms)
-            }
+            ("POST", Some("disruption-budgets")) => self.d_disruption_budgets_set(c),
             ("GET", Some("presence")) => self.presence_list(now_ms),
-            ("POST", Some("presence")) => self.presence_heartbeat(c.principal, body, now_ms),
-            ("GET", Some("claims")) => self.list_claims(query, now_ms),
+            ("POST", Some("presence")) => self.d_presence_heartbeat(c),
             ("GET", Some("swarms")) => self.list_swarms(),
-            ("POST", Some("swarms")) => self.create_swarm(machine, body, now_ms),
+            ("POST", Some("swarms")) => self.d_swarm_create(c),
             ("GET", Some("tokens")) => self.list_tokens(),
-            ("POST", Some("tokens")) => self.create_token(machine, body, now_ms),
+            ("POST", Some("tokens")) => self.d_token_create(c),
             (_, Some(_) | None) => Err(crate::gateway::core::err_reply(
                 404,
                 "fleet_route",
@@ -84,17 +78,15 @@ impl crate::gateway::core::Service {
         &self,
         segments: &[&str],
         name: &str,
-        machine: &str,
-        body: &[u8],
-        now_ms: u64,
+        c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
         match segments.get(2).copied() {
-            Some("spec") => self.set_machine_spec(machine, name, body, now_ms),
-            Some("status") => self.report_machine_status(machine, name, body, now_ms),
-            Some("pause") => self.pause_machine(machine, name, body, now_ms),
-            Some("resume") => self.resume_machine(machine, name, body, now_ms),
-            Some("taints") => self.set_machine_taints(machine, name, body, now_ms),
-            Some("drain") => self.drain_machine(machine, name, body, now_ms),
+            Some("spec") => self.d_machine_spec(name, c),
+            Some("status") => self.d_machine_status(name, c),
+            Some("pause") => self.d_machine_pause(name, c),
+            Some("resume") => self.d_machine_resume(name, c),
+            Some("taints") => self.d_machine_taints(name, c),
+            Some("drain") => self.d_machine_drain(name, c),
             Some(_) | None => Err(crate::gateway::core::err_reply(
                 404,
                 "fleet_route",
@@ -111,12 +103,10 @@ impl crate::gateway::core::Service {
         c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
         match segments.get(4).copied() {
-            Some("capture") => self.capture_herdr_window(c.principal, name, pane, c.request),
-            Some("send") => self.send_herdr_window(c.principal, name, pane, c.request, c.now_ms),
-            Some("keys") => self.keys_herdr_window(c.principal, name, pane, c.request, c.now_ms),
-            Some("interrupt") => {
-                self.interrupt_herdr_window(c.principal, name, pane, c.request, c.now_ms)
-            }
+            Some("capture") => self.d_win_capture(name, pane, c),
+            Some("send") => self.d_win_send(name, pane, c),
+            Some("keys") => self.d_win_keys(name, pane, c),
+            Some("interrupt") => self.d_win_interrupt(name, pane, c),
             Some(_) | None => Err(crate::gateway::core::err_reply(
                 404,
                 "fleet_route",
@@ -153,12 +143,8 @@ impl crate::gateway::core::Service {
         c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
         match segments.get(5).copied() {
-            Some("acquire") => {
-                self.pane_control_acquire(c.principal, name, pane, &c.request.body, c.now_ms)
-            }
-            Some("release") => {
-                self.pane_control_release(c.principal, name, pane, &c.request.body, c.now_ms)
-            }
+            Some("acquire") => self.d_pane_control_acquire(name, pane, c),
+            Some("release") => self.d_pane_control_release(name, pane, c),
             Some(_) | None => Err(crate::gateway::core::err_reply(
                 404,
                 "fleet_route",
@@ -171,13 +157,11 @@ impl crate::gateway::core::Service {
         &self,
         segments: &[&str],
         id: &str,
-        machine: &str,
-        body: &[u8],
-        now_ms: u64,
+        c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
         match segments.get(2).copied() {
-            Some("confirm") => self.confirm_finalizer(machine, id, body, now_ms),
-            Some("force-clear") => self.force_clear_finalizer(machine, id, body, now_ms),
+            Some("confirm") => self.d_finalizer_confirm(id, c),
+            Some("force-clear") => self.d_finalizer_force_clear(id, c),
             Some(_) | None => Err(crate::gateway::core::err_reply(
                 404,
                 "fleet_route",
@@ -190,15 +174,13 @@ impl crate::gateway::core::Service {
         &self,
         segments: &[&str],
         id: &str,
-        machine: &str,
-        body: &[u8],
-        now_ms: u64,
+        c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
         match segments.get(2).copied() {
-            Some("prompt") => self.attempt_prompt(machine, id, body, now_ms),
-            Some("interrupt") => self.attempt_interrupt(machine, id, body, now_ms),
-            Some("handoff") => self.handoff(machine, id, body, now_ms),
-            Some("cancel") => self.cancel(machine, id, body, now_ms),
+            Some("prompt") => self.d_attempt_prompt(id, c),
+            Some("interrupt") => self.d_attempt_interrupt(id, c),
+            Some("handoff") => self.d_attempt_handoff(id, c),
+            Some("cancel") => self.d_attempt_cancel(id, c),
             Some(_) | None => Err(crate::gateway::core::err_reply(
                 404,
                 "fleet_route",

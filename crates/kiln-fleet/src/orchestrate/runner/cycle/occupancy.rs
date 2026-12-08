@@ -180,16 +180,32 @@ pub(super) fn run_mirror_swarm_claims(
             serde_json::json!({ "claim": identity, "release": is_release, "outcome": receipt.outcome.as_str() }),
         );
         if let Some(status) = crate::swarm::mirror_status(receipt) {
-            store.fleet_claim(
-                kiln_fleet_core::ClaimCommand::MirrorObserved {
-                    identity,
+            let now_ms = (service.clock)();
+            let op = crate::gateway::core::mux::dispatch_op::InternalDispatchOp::FleetClaim {
+                command: crate::gateway::core::mux::dispatch_op::WireDispatchClaimCommand::MirrorObserved {
+                    identity: identity.clone(),
                     release: is_release,
-                    status,
+                    status: status.clone(),
                 },
-                (service.clock)(),
-                &coordinator,
-                &[],
-            )?;
+                coordinator: coordinator.clone(),
+                foreign: Vec::new(),
+            };
+            match service.replicate_dispatch_op::<kiln_fleet_core::ClaimOutcome>(&op, now_ms) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    store.fleet_claim(
+                        kiln_fleet_core::ClaimCommand::MirrorObserved {
+                            identity,
+                            release: is_release,
+                            status,
+                        },
+                        now_ms,
+                        &coordinator,
+                        &[],
+                    )?;
+                }
+                Err(error) => return Err(error),
+            }
             mutated = true;
         }
     }
@@ -211,18 +227,37 @@ fn learn_swarm_message_ids(
     for (identity, release, message_id) in
         crate::swarm::learned_message_ids(&state.claims, articles, swarm.own_address())
     {
-        let observed = store.fleet_claim(
-            kiln_fleet_core::ClaimCommand::MirrorObserved {
+        let now_ms = (service.clock)();
+        let status = kiln_fleet_core::MirrorStatus::Posted {
+            message_id: Some(message_id.clone()),
+        };
+        let op = crate::gateway::core::mux::dispatch_op::InternalDispatchOp::FleetClaim {
+            command: crate::gateway::core::mux::dispatch_op::WireDispatchClaimCommand::MirrorObserved {
                 identity: identity.clone(),
                 release,
-                status: kiln_fleet_core::MirrorStatus::Posted {
-                    message_id: Some(message_id.clone()),
-                },
+                status: status.clone(),
             },
-            (service.clock)(),
-            coordinator,
-            &[],
-        );
+            coordinator: coordinator.to_owned(),
+            foreign: Vec::new(),
+        };
+        let observed = match service
+            .replicate_dispatch_op::<kiln_fleet_core::ClaimOutcome>(&op, now_ms)
+        {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => store
+                .fleet_claim(
+                    kiln_fleet_core::ClaimCommand::MirrorObserved {
+                        identity: identity.clone(),
+                        release,
+                        status,
+                    },
+                    now_ms,
+                    coordinator,
+                    &[],
+                )
+                .map(|_| ()),
+            Err(error) => Err(error),
+        };
         match observed {
             Ok(_) => {
                 mutated = true;

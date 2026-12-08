@@ -30,7 +30,7 @@ pub const EXIT_REFUSED: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 
 pub const USAGE: &str = "usage:
-  kiln-fleet run --config FILE [--console-url URL] [--unified | --legacy-sync] [--no-wal] [--cluster-node-id ID --cluster-listen HOST:PORT --cluster-peer ID=HOST:PORT... --cluster-key-file FILE]
+  kiln-fleet run --config FILE [--console-url URL] [--unified | --legacy-sync] [--no-wal] [--cluster-node-id ID --cluster-listen HOST:PORT --cluster-peer ID=HOST:PORT... --cluster-key-file FILE [--cluster-state-dir PATH] [--cluster-bootstrap]]
   kiln-fleet check-config --config FILE [--inventory FILE] [--enrollment FILE] [--skip-path-existence]
   kiln-fleet mcp [--server URL] [--tool NAME]
   kiln-fleet acp [--server URL] [--mode fleet-ops|cairn-dag|swarm|read-only] [--require-permission]

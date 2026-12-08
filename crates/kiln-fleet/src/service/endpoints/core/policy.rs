@@ -70,32 +70,88 @@ impl crate::gateway::core::Service {
         self.apply_live_policy_with_optional_disk(&patch, now_ms)
     }
 
-    pub(in crate::gateway) fn apply_live_policy_with_optional_disk(
+    pub(in crate::gateway) fn resolve_live_policy_patch(
         &self,
         inline_patch: &kiln_fleet_core::live_policy::LivePolicyPatch,
-        now_ms: u64,
-    ) -> Result<kiln_fleet_core::live_policy::LivePolicyState, String> {
+    ) -> Result<kiln_fleet_core::live_policy::LivePolicyPatch, String> {
         kiln_fleet_core::live_policy::validate_live_policy_patch(inline_patch)
             .map_err(|diagnostic| format!("{}: {}", diagnostic.code, diagnostic.message))?;
-
-        let effective_patch = if inline_patch.reload_from_disk {
+        let mut effective_patch = if inline_patch.reload_from_disk {
             self.merge_disk_policy_patch(inline_patch)?
         } else {
             inline_patch.clone()
         };
+        effective_patch.reload_from_disk = false;
+        Ok(effective_patch)
+    }
 
+    pub(in crate::gateway) fn apply_resolved_live_policy_patch(
+        &self,
+        effective_patch: &kiln_fleet_core::live_policy::LivePolicyPatch,
+        now_ms: u64,
+    ) -> Result<kiln_fleet_core::live_policy::LivePolicyState, String> {
         let mut guard = self
             .live_policy
             .write()
             .map_err(|_| "live_policy_lock: live policy lock is poisoned".to_owned())?;
         let next =
-            kiln_fleet_core::live_policy::apply_live_policy_patch(&guard, &effective_patch, now_ms)
+            kiln_fleet_core::live_policy::apply_live_policy_patch(&guard, effective_patch, now_ms)
                 .map_err(|diagnostic| format!("{}: {}", diagnostic.code, diagnostic.message))?;
         if let Some(audiences) = &effective_patch.workload_identity_audiences {
             self.update_workload_issuer_audiences(audiences)?;
         }
         *guard = next.clone();
+        drop(guard);
+        let persist_policy = next.clone();
+        self.controls
+            .mutate(|controls| {
+                controls.live_policy = Some(persist_policy);
+                Ok(())
+            })
+            .map_err(|err| format!("live_policy_persist: {err}"))?;
         Ok(next)
+    }
+
+    pub(in crate::gateway) fn install_replicated_live_policy(
+        &self,
+        next: kiln_fleet_core::live_policy::LivePolicyState,
+    ) -> Result<kiln_fleet_core::live_policy::LivePolicyState, String> {
+        let audiences = next.workload_identity_audiences.as_deref().unwrap_or(&[]);
+        self.update_workload_issuer_audiences(audiences)?;
+        let mut guard = self
+            .live_policy
+            .write()
+            .map_err(|_| "live_policy_lock: live policy lock is poisoned".to_owned())?;
+        *guard = next.clone();
+        drop(guard);
+        let persist_policy = next.clone();
+        self.controls
+            .mutate(|controls| {
+                controls.live_policy = Some(persist_policy);
+                Ok(())
+            })
+            .map_err(|err| format!("live_policy_persist: {err}"))?;
+        Ok(next)
+    }
+
+    pub(in crate::gateway) fn replace_live_policy(
+        &self,
+        policy: kiln_fleet_core::live_policy::LivePolicyState,
+    ) {
+        let audiences = policy.workload_identity_audiences.as_deref().unwrap_or(&[]);
+        let _ = self.update_workload_issuer_audiences(audiences);
+        if let Ok(mut guard) = self.live_policy.write() {
+            *guard = policy;
+        }
+    }
+
+    pub(in crate::gateway) fn apply_live_policy_with_optional_disk(
+        &self,
+        inline_patch: &kiln_fleet_core::live_policy::LivePolicyPatch,
+        now_ms: u64,
+    ) -> Result<kiln_fleet_core::live_policy::LivePolicyState, String> {
+        let effective_patch = self.resolve_live_policy_patch(inline_patch)?;
+        self.apply_resolved_live_policy_patch(&effective_patch, now_ms)
     }
 
     fn merge_disk_policy_patch(

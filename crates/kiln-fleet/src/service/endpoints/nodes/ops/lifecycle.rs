@@ -98,7 +98,7 @@ impl crate::gateway::core::Service {
                 &req,
                 body.expected_resource_version,
                 machine,
-                self.config.is_operator(machine),
+                self.is_effective_operator(machine),
                 now_ms,
             )
             .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
@@ -115,7 +115,7 @@ impl crate::gateway::core::Service {
         body: &[u8],
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
-        if machine != name && !self.config.is_operator(machine) {
+        if machine != name && !self.is_effective_operator(machine) {
             return Err(crate::gateway::core::err_reply(
                 403,
                 "fleet_operator_required",

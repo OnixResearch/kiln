@@ -146,7 +146,15 @@ impl super::super::super::cycle::Dispatcher {
         session_id: &kiln_types::ContentId,
         now_ms: u64,
     ) -> Result<(), String> {
-        self.store.fleet_authorize_launch(session_id, now_ms)?;
+        let auth_op = crate::gateway::core::mux::dispatch_op::InternalDispatchOp::AuthorizeLaunch {
+            session_id: session_id.clone(),
+        };
+        match self.service.replicate_dispatch_op::<bool>(&auth_op, now_ms)? {
+            Some(_) => {}
+            None => {
+                self.store.fleet_authorize_launch(session_id, now_ms)?;
+            }
+        }
         let state = self.store.fleet_state()?;
         let session = state
             .sessions

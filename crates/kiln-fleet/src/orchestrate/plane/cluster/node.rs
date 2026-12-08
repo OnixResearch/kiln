@@ -10,10 +10,16 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::driver::{AppliedCommit, ApplyTask, CommitPoll, NodeCore, PeerSenders};
+use super::driver::{
+    AppliedCommit, ApplyTask, CommitPoll, LatestSnapshotSlot, NodeCore, OpenNodeCoreConfig,
+    PeerChannel, PeerSenders, ReverifiedInstall,
+};
 use super::fence::{ClusterCommit, CommitIntent, CommitRefusal, VerifiedLeaderFence};
+use super::storage::SnapshotImage;
 use super::wire::{ClusterKey, FrameRead, FrameReader, PeerFrame, write_frame};
-use super::{ClusterSettings, ClusterTelemetry, RaftClusterError, ReplicaApplier};
+use super::{
+    ClusterSettings, ClusterTelemetry, RaftClusterError, ReplicaApplier, ReplicaSnapshotter,
+};
 
 const PEER_QUEUE_DEPTH: usize = 1_024;
 const ACCEPT_POLL: Duration = Duration::from_millis(5);
@@ -21,6 +27,7 @@ const CONNECTION_POLL: Duration = Duration::from_millis(50);
 const SENDER_POLL: Duration = Duration::from_millis(50);
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 const PEER_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+const SNAPSHOT_TRANSFER_DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 struct NodeShared {
@@ -30,7 +37,15 @@ struct NodeShared {
     tick: Duration,
     cluster_key: ClusterKey,
     applier: ReplicaApplier,
+    snapshotter: ReplicaSnapshotter,
     frames_unauthenticated: AtomicU64,
+    /// Serializes local store mutations between `apply_loop`, snapshot capture,
+    /// and follower snapshot installation. Lock order: `apply_serialize` before
+    /// `core` (never acquire `apply_serialize` while holding `core`).
+    apply_serialize: Mutex<()>,
+    /// Highest log index covered by an installed snapshot; stale queued apply
+    /// tasks at or below this floor are skipped.
+    snapshot_floor: AtomicU64,
     core: Mutex<NodeCore>,
     changed: Condvar,
     commit_gate: Mutex<()>,
@@ -115,13 +130,198 @@ impl NodeShared {
     }
 
     fn on_frame(&self, frame: PeerFrame) -> Result<(), RaftClusterError> {
-        let mut core = self.lock_core()?;
-        if let Err(err) = core.on_frame(frame, &self.senders) {
+        enum FramePlan {
+            Genesis(super::driver::GenesisSeedPlan),
+            Install(super::driver::InstallSnapshotPlan),
+            Regular,
+            Error,
+        }
+
+        let plan = {
+            let mut core = self.lock_core()?;
+            match core.prepare_genesis_seed(&frame) {
+                Ok(Some(plan)) => FramePlan::Genesis(plan),
+                Ok(None) => match core.prepare_install_snapshot(&frame) {
+                    Ok(Some(plan)) => FramePlan::Install(plan),
+                    Ok(None) => FramePlan::Regular,
+                    Err(err) => {
+                        core.note_error(&err);
+                        FramePlan::Error
+                    }
+                },
+                Err(err) => {
+                    core.note_error(&err);
+                    FramePlan::Error
+                }
+            }
+        };
+
+        match plan {
+            FramePlan::Error => {
+                self.changed.notify_all();
+                return Ok(());
+            }
+            FramePlan::Regular => {
+                let snapshot_due = {
+                    let mut core = self.lock_core()?;
+                    if let Err(err) = core.on_frame(frame, &self.senders) {
+                        core.note_error(&err);
+                    }
+                    core.is_snapshot_ready()
+                };
+                self.changed.notify_all();
+                if snapshot_due && !self.is_shutdown() {
+                    self.maybe_capture_snapshot();
+                }
+                return Ok(());
+            }
+            FramePlan::Genesis(plan) => {
+                let snapshot_due = {
+                    let _apply_guard = self
+                        .apply_serialize
+                        .lock()
+                        .map_err(|_| RaftClusterError::Poisoned("apply serialize"))?;
+                    let still_valid = {
+                        let core = self.lock_core()?;
+                        core.reverify_genesis_seed(&plan)
+                    };
+                    if still_valid {
+                        if let Err(err) = self.snapshotter.install(&plan.image).and_then(|()| {
+                            self.snapshotter.write_cursor(
+                                plan.snapshot_index,
+                                plan.image.last_applied_fencing_token,
+                            )
+                        }) {
+                            let mut core = self.lock_core()?;
+                            core.note_error(&err);
+                            drop(core);
+                            self.changed.notify_all();
+                            return Ok(());
+                        }
+                        let mut core = self.lock_core()?;
+                        if let Err(err) = core.complete_genesis_seed(&plan) {
+                            core.note_error(&err);
+                            drop(core);
+                            self.changed.notify_all();
+                            return Ok(());
+                        }
+                        if core.store_applied_index() >= plan.snapshot_index {
+                            self.snapshot_floor
+                                .fetch_max(plan.snapshot_index, Ordering::AcqRel);
+                        }
+                        if let Err(err) = core.on_frame(frame, &self.senders) {
+                            core.note_error(&err);
+                        }
+                        core.is_snapshot_ready()
+                    } else {
+                        let mut core = self.lock_core()?;
+                        if let Err(err) = core.on_frame(frame, &self.senders) {
+                            core.note_error(&err);
+                        }
+                        core.is_snapshot_ready()
+                    }
+                };
+                self.changed.notify_all();
+                if snapshot_due && !self.is_shutdown() {
+                    self.maybe_capture_snapshot();
+                }
+            }
+            FramePlan::Install(plan) => {
+                let _apply_guard = self
+                    .apply_serialize
+                    .lock()
+                    .map_err(|_| RaftClusterError::Poisoned("apply serialize"))?;
+                let decision = {
+                    let core = self.lock_core()?;
+                    core.reverify_install_snapshot(&plan)
+                };
+                match decision {
+                    ReverifiedInstall::Skip => {
+                        let mut core = self.lock_core()?;
+                        if let Err(err) = core.on_frame(frame, &self.senders) {
+                            core.note_error(&err);
+                        }
+                        drop(core);
+                        self.changed.notify_all();
+                        return Ok(());
+                    }
+                    ReverifiedInstall::InstallAndStage => {
+                        if let Err(err) = self.snapshotter.install(&plan.image).and_then(|()| {
+                            self.snapshotter.write_cursor(
+                                plan.snapshot_index,
+                                plan.image.last_applied_fencing_token,
+                            )
+                        }) {
+                            let mut core = self.lock_core()?;
+                            core.note_error(&err);
+                            drop(core);
+                            self.changed.notify_all();
+                            return Ok(());
+                        }
+                    }
+                    ReverifiedInstall::StageOnly => {}
+                }
+                let mut core = self.lock_core()?;
+                core.stage_installed_snapshot(plan.application_state_ref, plan.image);
+                if let Err(err) = core.on_frame(frame, &self.senders) {
+                    core.note_error(&err);
+                }
+                if core.store_applied_index() >= plan.snapshot_index {
+                    self.snapshot_floor
+                        .fetch_max(plan.snapshot_index, Ordering::AcqRel);
+                }
+                drop(core);
+                self.changed.notify_all();
+            }
+        }
+        Ok(())
+    }
+
+    fn maybe_capture_snapshot(&self) {
+        let Ok(_apply_guard) = self.apply_serialize.lock() else {
+            return;
+        };
+        let (plan, max_snapshot_bytes) = {
+            let Ok(core) = self.lock_core() else {
+                return;
+            };
+            (core.snapshot_capture_plan(), core.max_snapshot_bytes())
+        };
+        let Some(plan) = plan else {
+            return;
+        };
+        let payloads = match self.snapshotter.create() {
+            Ok(payloads) => payloads,
+            Err(err) => {
+                if let Ok(mut core) = self.lock_core() {
+                    core.note_error(&err);
+                }
+                return;
+            }
+        };
+        let image = match SnapshotImage::seal_with_limit(
+            payloads,
+            plan.last_applied_token,
+            plan.applied_total,
+            plan.term_fence,
+            max_snapshot_bytes,
+        ) {
+            Ok(image) => image,
+            Err(err) => {
+                if let Ok(mut core) = self.lock_core() {
+                    core.note_error(&err);
+                }
+                return;
+            }
+        };
+        let Ok(mut core) = self.lock_core() else {
+            return;
+        };
+        if let Err(err) = core.commit_snapshot(plan.target_index, Arc::new(image), &self.senders) {
             core.note_error(&err);
         }
         drop(core);
         self.changed.notify_all();
-        Ok(())
     }
 }
 
@@ -143,10 +343,12 @@ fn spawn_named(
 }
 
 impl RaftNode {
-    /// Bind (or adopt) the listener and start serving.
+    /// Bind (or adopt) the listener, recover durable Raft state (replaying any
+    /// committed-but-unapplied entries), and start serving.
     pub(super) fn start(
         settings: ClusterSettings,
         applier: ReplicaApplier,
+        snapshotter: ReplicaSnapshotter,
     ) -> Result<Self, RaftClusterError> {
         let voters = settings.voters();
         let ClusterSettings {
@@ -156,8 +358,27 @@ impl RaftNode {
             cluster_key,
             tick,
             commit_timeout,
+            state_dir,
+            snapshot_threshold_entries,
+            max_snapshot_bytes,
+            bootstrap,
             listener,
         } = settings;
+        let (apply_tx, apply_rx) = channel();
+        let core = NodeCore::open_and_replay(
+            OpenNodeCoreConfig {
+                node_id: node_id.clone(),
+                voters,
+                snapshot_threshold_entries,
+                max_snapshot_bytes,
+                is_bootstrap: bootstrap,
+                state_dir,
+            },
+            apply_tx,
+            &applier,
+            &snapshotter,
+        )?;
+        let initial_floor = core.store_applied_index();
         let listener = match listener {
             Some(listener) => listener,
             None => TcpListener::bind(listen)
@@ -169,14 +390,19 @@ impl RaftNode {
         let local_addr = listener
             .local_addr()
             .map_err(|err| RaftClusterError::Io(format!("listener address: {err}")))?;
-        let (apply_tx, apply_rx) = channel();
-        let core = NodeCore::new(&node_id, voters, apply_tx)?;
         let mut senders = BTreeMap::new();
         let mut receivers = Vec::new();
         for (peer, address) in &peers {
             let (sender, receiver) = sync_channel(PEER_QUEUE_DEPTH);
-            senders.insert(peer.clone(), sender);
-            receivers.push((peer.clone(), *address, receiver));
+            let snapshot_slot = Arc::new(LatestSnapshotSlot::default());
+            senders.insert(
+                peer.clone(),
+                PeerChannel {
+                    control: sender,
+                    snapshot: Arc::clone(&snapshot_slot),
+                },
+            );
+            receivers.push((peer.clone(), *address, receiver, snapshot_slot));
         }
         let shared = Arc::new(NodeShared {
             node_id: node_id.clone(),
@@ -185,7 +411,10 @@ impl RaftNode {
             tick,
             cluster_key,
             applier,
+            snapshotter,
             frames_unauthenticated: AtomicU64::new(0),
+            apply_serialize: Mutex::new(()),
+            snapshot_floor: AtomicU64::new(initial_floor),
             core: Mutex::new(core),
             changed: Condvar::new(),
             commit_gate: Mutex::new(()),
@@ -219,11 +448,16 @@ impl RaftNode {
         })
         .and_then(|applier| {
             threads.push(applier);
-            for (peer, address, receiver) in receivers {
+            for (peer, address, receiver, snapshot_slot) in receivers {
                 let send_shared = Arc::clone(&node.shared);
                 threads.push(spawn_named(
                     format!("plane-raft-send-{node_id}-{peer}"),
                     move || sender_loop(&send_shared, address, &receiver),
+                )?);
+                let snap_shared = Arc::clone(&node.shared);
+                threads.push(spawn_named(
+                    format!("plane-raft-snap-{node_id}-{peer}"),
+                    move || snapshot_sender_loop(&snap_shared, address, &snapshot_slot),
                 )?);
             }
             Ok(())
@@ -281,6 +515,9 @@ impl RaftNode {
     fn join_all(&self) {
         self.shared.shutdown.store(true, Ordering::Release);
         self.shared.changed.notify_all();
+        for channel in self.shared.senders.values() {
+            channel.snapshot.notify_all();
+        }
         let mut panicked = false;
         let threads = self
             .threads
@@ -367,14 +604,22 @@ fn connection_loop(shared: &NodeShared, mut stream: TcpStream) {
 fn tick_loop(shared: &NodeShared) {
     while !shared.is_shutdown() {
         std::thread::sleep(shared.tick);
-        let Ok(mut core) = shared.lock_core() else {
-            return;
+        let snapshot_due = {
+            let Ok(mut core) = shared.lock_core() else {
+                return;
+            };
+            match core.on_tick(&shared.senders) {
+                Ok(due) => due,
+                Err(err) => {
+                    core.note_error(&err);
+                    false
+                }
+            }
         };
-        if let Err(err) = core.on_tick(&shared.senders) {
-            core.note_error(&err);
-        }
-        drop(core);
         shared.changed.notify_all();
+        if snapshot_due && !shared.is_shutdown() {
+            shared.maybe_capture_snapshot();
+        }
     }
 }
 
@@ -403,7 +648,26 @@ fn apply_task(shared: &NodeShared, task: ApplyTask) {
         log_index,
         term,
     } = task;
-    let response = shared.applier.apply(authority, &record);
+    let (response, cursor_err) = {
+        let Ok(_apply_guard) = shared.apply_serialize.lock() else {
+            return;
+        };
+        if log_index <= shared.snapshot_floor.load(Ordering::Acquire) {
+            return;
+        }
+        let begin_err = shared
+            .snapshotter
+            .begin_cursor(log_index, record.fencing_token)
+            .err();
+        let response = shared.applier.apply(authority, &record);
+        let cursor_err = begin_err.or_else(|| {
+            shared
+                .snapshotter
+                .write_cursor(log_index, record.fencing_token)
+                .err()
+        });
+        (response, cursor_err)
+    };
     let applied = AppliedCommit {
         log_index,
         term,
@@ -414,6 +678,9 @@ fn apply_task(shared: &NodeShared, task: ApplyTask) {
         status: response.status,
     };
     if let Ok(mut core) = shared.lock_core() {
+        if let Some(err) = cursor_err {
+            core.note_error(&err);
+        }
         core.record_applied(applied, response);
     }
     shared.changed.notify_all();
@@ -424,6 +691,30 @@ fn connect_peer(address: SocketAddr) -> Option<TcpStream> {
     stream.set_nodelay(true).ok()?;
     stream.set_write_timeout(Some(PEER_WRITE_TIMEOUT)).ok()?;
     Some(stream)
+}
+
+fn connect_snapshot_peer(address: SocketAddr) -> Option<TcpStream> {
+    let stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).ok()?;
+    stream.set_nodelay(true).ok()?;
+    stream
+        .set_write_timeout(Some(SNAPSHOT_TRANSFER_DEADLINE))
+        .ok()?;
+    Some(stream)
+}
+
+fn snapshot_sender_loop(shared: &NodeShared, address: SocketAddr, slot: &LatestSnapshotSlot) {
+    while !shared.is_shutdown() {
+        let Some(frame) = slot.take_wait(&shared.shutdown, SENDER_POLL) else {
+            continue;
+        };
+        if shared.is_isolated() {
+            continue;
+        }
+        if let Some(mut stream) = connect_snapshot_peer(address) {
+            let _ = write_frame(&mut stream, &shared.cluster_key, &frame);
+            drop(stream.shutdown(Shutdown::Both));
+        }
+    }
 }
 
 fn sender_loop(shared: &NodeShared, address: SocketAddr, receiver: &Receiver<PeerFrame>) {

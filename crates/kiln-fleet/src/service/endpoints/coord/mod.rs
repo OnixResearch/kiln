@@ -22,7 +22,7 @@ pub(in crate::gateway::coord) fn require_operator(
     service: &crate::gateway::core::Service,
     machine: &str,
 ) -> Result<(), crate::gateway::core::ReplyErr> {
-    if service.config.is_operator(machine) {
+    if service.is_effective_operator(machine) {
         Ok(())
     } else {
         Err(crate::gateway::core::err_reply(
@@ -40,7 +40,7 @@ pub(in crate::gateway::coord) fn check_member_host(
     swarm_id: &kiln_types::ContentId,
     member_name: &str,
 ) -> Result<(), crate::gateway::core::ReplyErr> {
-    if service.config.is_operator(machine) {
+    if service.is_effective_operator(machine) {
         return Ok(());
     }
     let swarm = implementer

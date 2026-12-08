@@ -129,12 +129,32 @@ impl super::super::super::cycle::Dispatcher {
             reservation: input.reservation_id.clone(),
             destination: input.destination.to_owned(),
         };
+        let resolved_ws: std::cell::RefCell<Option<(String, kiln_types::ContentId)>> =
+            std::cell::RefCell::new(None);
         let preview =
             self.store
                 .fleet_prepare_move(&request, None, input.now_ms, |work, att, old| {
-                    prepare_rebalance_workspace(input.inventory, dest_machine, work, att, old)
+                    let pair =
+                        prepare_rebalance_workspace(input.inventory, dest_machine, work, att, old)?;
+                    resolved_ws.replace(Some(pair.clone()));
+                    Ok(pair)
                 })?;
         let expected = preview.plan.identity;
+        if self.service.cluster().is_some() {
+            let Some((source_machine, dest_workspace)) = resolved_ws.into_inner() else {
+                return Err("cluster rebalance preview did not resolve destination workspace".to_owned());
+            };
+            let move_op =
+                crate::gateway::core::mux::dispatch_op::InternalDispatchOp::PrepareMove {
+                    request,
+                    expected: Some(expected),
+                    source_machine,
+                    dest_workspace,
+                };
+            self.service
+                .replicate_dispatch_op::<bool>(&move_op, input.now_ms)?;
+            return Ok(());
+        }
         self.store.fleet_prepare_move(
             &request,
             Some(&expected),

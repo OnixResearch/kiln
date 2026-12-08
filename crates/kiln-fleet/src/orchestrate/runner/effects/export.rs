@@ -21,7 +21,19 @@ impl super::super::cycle::Dispatcher {
             "dispatch.capture",
             serde_json::json!({ "session": session_id, "commit": commit, "error": outcome.as_ref().err() }),
         );
-        self.store.fleet_observe(session_id, observation, now_ms)?;
+        let obs_op = crate::gateway::core::mux::dispatch_op::InternalDispatchOp::Observe {
+            session_id: session_id.clone(),
+            observation: observation.clone(),
+        };
+        match self
+            .service
+            .replicate_dispatch_op::<kiln_fleet_core::FleetSession>(&obs_op, now_ms)?
+        {
+            Some(_) => {}
+            None => {
+                self.store.fleet_observe(session_id, observation, now_ms)?;
+            }
+        }
         if let (Ok(placeholders), Some(capturer)) = (outcome, self.capturer.clone()) {
             let config = std::sync::Arc::clone(&self.service.config);
             let spawned = std::thread::Builder::new()
@@ -85,13 +97,28 @@ impl super::super::cycle::Dispatcher {
             serde_json::json!({ "session": session_id, "export": prepared.candidate_root.display().to_string() }),
         );
         let handoff = crate::capture::Capturer::materialize(&prepared, &work, &attempt, &plan)?;
-        self.store.admit_candidate_handoff(
-            &work,
-            &attempt.identity,
-            attempt.fence,
-            now_ms,
-            &handoff,
-        )?;
+        let handoff_op =
+            crate::gateway::core::mux::dispatch_op::InternalDispatchOp::AdmitCandidateHandoff {
+                work: Box::new(work.clone()),
+                attempt: attempt.identity.clone(),
+                fence: attempt.fence,
+                handoff: Box::new(handoff.clone()),
+            };
+        match self
+            .service
+            .replicate_dispatch_op::<bool>(&handoff_op, now_ms)?
+        {
+            Some(_) => {}
+            None => {
+                self.store.admit_candidate_handoff(
+                    &work,
+                    &attempt.identity,
+                    attempt.fence,
+                    now_ms,
+                    &handoff,
+                )?;
+            }
+        }
         Ok(crate::capture::Placeholders {
             attempt: attempt.identity.as_str().to_owned(),
             fence: attempt.fence,

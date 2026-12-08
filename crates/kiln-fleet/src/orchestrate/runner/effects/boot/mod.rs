@@ -55,8 +55,16 @@ impl super::super::cycle::Dispatcher {
             return Ok(());
         };
         // Admit the exact Dispatch request again before any credentialed launch.
-        self.store
-            .fleet_authorize_launch(&spec.session.identity, now_ms)?;
+        let auth_op = crate::gateway::core::mux::dispatch_op::InternalDispatchOp::AuthorizeLaunch {
+            session_id: spec.session.identity.clone(),
+        };
+        match self.service.replicate_dispatch_op::<bool>(&auth_op, now_ms)? {
+            Some(_) => {}
+            None => {
+                self.store
+                    .fleet_authorize_launch(&spec.session.identity, now_ms)?;
+            }
+        }
         let agents = herdr
             .list_agents(&spec.machine.label)
             .map_err(|failure| failure.to_string())?;
@@ -80,15 +88,24 @@ impl super::super::cycle::Dispatcher {
             );
             return Ok(());
         }
-        if spec.explicit.is_some()
-            && !self
-                .store
-                .fleet_begin_explicit_launch(&spec.session, now_ms)?
-        {
-            return Err(
-                "explicit launch outcome requires exact provider observation before any retry"
-                    .into(),
-            );
+        if spec.explicit.is_some() {
+            let begin_op =
+                crate::gateway::core::mux::dispatch_op::InternalDispatchOp::BeginExplicitLaunch {
+                    session: Box::new(spec.session.clone()),
+                };
+            let began = match self
+                .service
+                .replicate_dispatch_op::<bool>(&begin_op, now_ms)?
+            {
+                Some(began) => began,
+                None => self.store.fleet_begin_explicit_launch(&spec.session, now_ms)?,
+            };
+            if !began {
+                return Err(
+                    "explicit launch outcome requires exact provider observation before any retry"
+                        .into(),
+                );
+            }
         }
         self.create_and_start_agent(herdr, &spec, now_ms)
     }

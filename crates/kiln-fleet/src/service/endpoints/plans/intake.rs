@@ -1,6 +1,332 @@
 //! Project registry listing, enrollment, Cairn auto-sync, and removal endpoints.
 
+/// Leader-resolved project enrollment command committed to Raft: local checkout
+/// `.cairn/changes/` scanning and git `HEAD` lookups happen ONCE on the leader.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct ResolvedProjectEnrollPayload {
+    repository: String,
+    project: Option<String>,
+    checkout: Option<String>,
+    mode: kiln_fleet_core::wire_types::ProjectMode,
+    expected_rv: Option<u64>,
+    actor: String,
+    cairn_sync: Option<crate::cairn_dag_slurm::PlannedCairnSync>,
+}
+
+/// Leader-resolved Cairn sync batch committed to Raft: local checkout scans
+/// happen ONCE on the leader; replicas only admit the resolved work items.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct ResolvedSyncCairnsPayload {
+    repository: Option<String>,
+    include_incomplete: bool,
+    actor: String,
+    plans: Vec<crate::cairn_dag_slurm::PlannedCairnSync>,
+}
+
 impl crate::gateway::core::Service {
+    /// Resolve project enrollment and scan any local `.cairn/changes/` ONCE on
+    /// the leader before proposing to Raft.
+    pub(in crate::gateway) fn prepare_replicated_project_enroll(
+        &self,
+        principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
+        body: &[u8],
+        now_ms: u64,
+    ) -> Result<Vec<u8>, crate::gateway::core::ReplyErr> {
+        let parsed: kiln_fleet_core::wire_types::ProjectEnrollRequest =
+            crate::gateway::core::diag::parse_body(body)?;
+        self.authorize_principal(
+            principal,
+            kiln_fleet_core::tokens::ApiTokenAction::ProjectManage,
+            Some(parsed.repository.as_str()),
+        )?;
+        let actor = principal.display_name();
+        let checkout_path = parsed.checkout.as_deref().map(std::path::PathBuf::from);
+        let cairn_sync = if let Some(ref checkout) = checkout_path {
+            let probe_project = crate::projects::ProjectRecord {
+                repository: parsed.repository.as_str().to_owned(),
+                project: parsed
+                    .project
+                    .clone()
+                    .unwrap_or_else(|| parsed.repository.as_str().to_owned()),
+                checkout: Some(checkout.clone()),
+                mode: super::wire_project_mode(parsed.mode),
+                source: crate::projects::ProjectSource::Dynamic,
+                enabled: true,
+                cairn_detected: checkout.join(".cairn").is_dir(),
+                added_at_ms: now_ms,
+            };
+            if probe_project.cairn_detected {
+                self.read_work_ledger_readonly()
+                    .ok()
+                    .and_then(|ledger| {
+                        crate::cairn_dag_slurm::plan_project_cairn_sync(
+                            &probe_project,
+                            &ledger,
+                            crate::cairn_dag_slurm::CairnSyncOptions {
+                                enrolled_actors: &self.store.enrollment.actors,
+                                caller_actor: &actor,
+                                include_incomplete: false,
+                                now_ms,
+                            },
+                        )
+                        .ok()
+                    })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let payload = ResolvedProjectEnrollPayload {
+            repository: parsed.repository.as_str().to_owned(),
+            project: parsed.project,
+            checkout: parsed.checkout,
+            mode: parsed.mode,
+            expected_rv: parsed.expected_rv,
+            actor,
+            cairn_sync,
+        };
+        serde_json::to_vec(&payload).map_err(|error| {
+            crate::gateway::core::err_reply(
+                500,
+                "fleet_internal",
+                format!("cannot encode resolved project enroll command: {error}"),
+            )
+        })
+    }
+
+    /// Deterministic replica apply for `POST /v1/projects/enroll`: persists the
+    /// project overlay and admits pre-planned Cairn work with zero local
+    /// checkout scanning.
+    pub(in crate::gateway) fn apply_resolved_project_enroll(
+        &self,
+        body: &[u8],
+        now_ms: u64,
+    ) -> crate::gateway::core::Handled {
+        let payload: ResolvedProjectEnrollPayload = crate::gateway::core::diag::parse_body(body)?;
+        if payload.expected_rv.is_some() {
+            let current_rv = self.current_fleet_rv()?;
+            self.check_fleet_cas(payload.expected_rv, current_rv)?;
+        }
+        let checkout = payload.checkout.as_deref().map(std::path::Path::new);
+        let project = self
+            .projects
+            .enroll(
+                &payload.repository,
+                payload.project.as_deref(),
+                checkout,
+                super::wire_project_mode(payload.mode),
+                now_ms,
+            )
+            .map_err(crate::gateway::core::diag::mappers::project_error_response)?;
+        let cairn_import = if let Some(ref plan) = payload.cairn_sync {
+            let mut pool = self.open("POST /v1/projects/enroll")?;
+            let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
+            Some(crate::cairn_dag_slurm::admit_planned_cairn_sync(
+                plan,
+                implementer,
+                now_ms,
+            ))
+        } else {
+            None
+        };
+        crate::log::info(
+            "api.project_enrolled",
+            serde_json::json!({
+                "actor": payload.actor,
+                "repository": project.repository,
+                "mode": project.mode,
+                "source": project.source,
+                "cairn_imported": cairn_import.as_ref().map_or(0, |summary| summary.imported.len()),
+            }),
+        );
+        let mut response_payload = serde_json::json!({
+            "project": project,
+            "outcome": "enrolled",
+        });
+        if let (Some(summary), Some(obj)) = (cairn_import, response_payload.as_object_mut()) {
+            obj.insert("cairn_import".to_owned(), serde_json::json!(summary));
+        }
+        Ok(crate::http::Response::new(201, response_payload))
+    }
+
+    /// Scan local checkouts ONCE on the leader for `POST /v1/projects/sync-cairns`
+    /// and embed all resolved work items into the replicated entry.
+    pub(in crate::gateway) fn prepare_replicated_projects_sync_cairns(
+        &self,
+        principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
+        body: &[u8],
+        now_ms: u64,
+    ) -> Result<Vec<u8>, crate::gateway::core::ReplyErr> {
+        let parsed: kiln_fleet_core::wire_types::ProjectsSyncCairnsRequest =
+            if body.trim_ascii().is_empty() {
+                kiln_fleet_core::wire_types::ProjectsSyncCairnsRequest {
+                    repository: None,
+                    include_incomplete: false,
+                }
+            } else {
+                crate::gateway::core::diag::parse_body(body)?
+            };
+        self.authorize_principal(
+            principal,
+            kiln_fleet_core::tokens::ApiTokenAction::ProjectManage,
+            parsed.repository.as_deref(),
+        )?;
+        let actor = principal.display_name();
+        let ledger = self.read_work_ledger_readonly()?;
+        let options = crate::cairn_dag_slurm::CairnSyncOptions {
+            enrolled_actors: &self.store.enrollment.actors,
+            caller_actor: &actor,
+            include_incomplete: parsed.include_incomplete,
+            now_ms,
+        };
+        let mut plans = Vec::new();
+        if let Some(raw_repo) = parsed.repository.as_deref() {
+            let project = self
+                .projects
+                .get(raw_repo)
+                .map_err(crate::gateway::core::diag::mappers::project_error_response)?;
+            plans.push(
+                crate::cairn_dag_slurm::plan_project_cairn_sync(&project, &ledger, options)
+                    .map_err(crate::gateway::core::diag::mappers::cairn_dag_error_response)?,
+            );
+        } else {
+            let all = self
+                .projects
+                .list()
+                .map_err(crate::gateway::core::diag::mappers::project_error_response)?;
+            for project in all {
+                plans.push(
+                    crate::cairn_dag_slurm::plan_project_cairn_sync(&project, &ledger, options)
+                        .map_err(crate::gateway::core::diag::mappers::cairn_dag_error_response)?,
+                );
+            }
+        }
+        let payload = ResolvedSyncCairnsPayload {
+            repository: parsed.repository,
+            include_incomplete: parsed.include_incomplete,
+            actor,
+            plans,
+        };
+        serde_json::to_vec(&payload).map_err(|error| {
+            crate::gateway::core::err_reply(
+                500,
+                "fleet_internal",
+                format!("cannot encode resolved cairn sync command: {error}"),
+            )
+        })
+    }
+
+    /// Plan and replicate periodic Cairn auto-import across enrolled projects
+    /// through Raft when cluster mode is active. Skips proposing a Raft entry
+    /// when zero new work items are discovered.
+    pub(crate) fn replicate_cairn_auto_import(
+        &self,
+        now_ms: u64,
+    ) -> Result<Option<kiln_fleet_core::wire_types::ProjectsSyncCairnsResponse>, String> {
+        let ledger = self
+            .read_work_ledger_readonly()
+            .map_err(|err| err.into_response().body.to_string())?;
+        let options = crate::cairn_dag_slurm::CairnSyncOptions {
+            enrolled_actors: &self.store.enrollment.actors,
+            caller_actor: &self.config.machine,
+            include_incomplete: false,
+            now_ms,
+        };
+        let all = self
+            .projects
+            .list()
+            .map_err(|err| format!("{err:?}"))?;
+        let mut plans = Vec::with_capacity(all.len());
+        for project in all {
+            plans.push(
+                crate::cairn_dag_slurm::plan_project_cairn_sync(&project, &ledger, options)
+                    .map_err(|err| err.message().to_owned())?,
+            );
+        }
+        if plans.iter().all(|plan| plan.works.is_empty()) {
+            return Ok(None);
+        }
+        let payload = ResolvedSyncCairnsPayload {
+            repository: None,
+            include_incomplete: false,
+            actor: self.config.machine.clone(),
+            plans,
+        };
+        let encoded = serde_json::to_vec(&payload)
+            .map_err(|err| format!("cannot encode auto-import cairn sync payload: {err}"))?;
+        let Some(response) =
+            self.replicate_internal("POST", "/v1/projects/sync-cairns", &encoded, now_ms)?
+        else {
+            return Ok(None);
+        };
+        if !(200..300).contains(&response.status) {
+            return Err(response.body.to_string());
+        }
+        let parsed = serde_json::from_value(response.body)
+            .map_err(|err| format!("cannot decode auto-import cairn sync response: {err}"))?;
+        Ok(Some(parsed))
+    }
+
+    /// Deterministic replica apply for `POST /v1/projects/sync-cairns`: admits
+    /// pre-planned work items into SQLite with zero checkout scanning.
+    pub(in crate::gateway) fn apply_resolved_projects_sync_cairns(
+        &self,
+        body: &[u8],
+        now_ms: u64,
+    ) -> crate::gateway::core::Handled {
+        let payload: ResolvedSyncCairnsPayload = crate::gateway::core::diag::parse_body(body)?;
+        let mut pool = self.open("POST /v1/projects/sync-cairns")?;
+        let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
+        let mut summaries = Vec::with_capacity(payload.plans.len());
+        let mut total_imported = 0usize;
+        let mut total_skipped = 0usize;
+        let mut total_failed = 0usize;
+        for plan in &payload.plans {
+            let summary =
+                crate::cairn_dag_slurm::admit_planned_cairn_sync(plan, implementer, now_ms);
+            total_imported = total_imported.saturating_add(summary.imported.len());
+            total_skipped = total_skipped.saturating_add(summary.skipped.len());
+            total_failed = total_failed.saturating_add(summary.failed.len());
+            summaries.push(summary);
+        }
+        let response = kiln_fleet_core::wire_types::ProjectsSyncCairnsResponse {
+            summaries,
+            total_imported,
+            total_skipped,
+            total_failed,
+        };
+        crate::log::info(
+            "api.projects_cairns_synced",
+            serde_json::json!({
+                "actor": payload.actor,
+                "repository": payload.repository,
+                "include_incomplete": payload.include_incomplete,
+                "total_imported": response.total_imported,
+                "total_skipped": response.total_skipped,
+                "total_failed": response.total_failed,
+            }),
+        );
+        Ok(crate::http::Response::new(200, serde_json::json!(response)))
+    }
+
+    fn read_work_ledger_readonly(
+        &self,
+    ) -> Result<kiln_impl_core::WorkLedger, crate::gateway::core::ReplyErr> {
+        if let Ok(mut reader) = self.store.open_read_only_snapshot()
+            && let Ok(ledger) = reader.work()
+        {
+            return Ok(ledger);
+        }
+        let mut reader = self
+            .store
+            .open_coordinator()
+            .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
+        reader
+            .work()
+            .map_err(|error| crate::gateway::core::diag::store_error(&error).into())
+    }
+
     pub(in crate::gateway) fn list_projects(
         &self,
         request: &crate::http::Request,

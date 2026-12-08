@@ -25,6 +25,8 @@ pub(super) struct ClusterFlags {
     pub(super) listen: String,
     pub(super) peers: Vec<String>,
     pub(super) key_file: std::path::PathBuf,
+    pub(super) state_dir: Option<std::path::PathBuf>,
+    pub(super) is_bootstrap: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

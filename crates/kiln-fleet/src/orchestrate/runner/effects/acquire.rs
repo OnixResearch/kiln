@@ -68,6 +68,26 @@ impl super::super::cycle::Dispatcher {
         }
 
         if fair_candidates.is_empty() {
+            if self.service.cluster().is_some() {
+                // In cluster mode, compute deferral telemetry strictly read-only
+                // from the snapshot so we never execute a local SQLite write.
+                for row in snap.work.ranked() {
+                    let Some(work) = snap.work.get(&row.canonical_key) else {
+                        continue;
+                    };
+                    if !is_work_claimable(&snap.attempts, work, context.now_ms) {
+                        continue;
+                    }
+                    if let Err(reason) = evaluate_candidate_outcome(work, &candidate_ctx) {
+                        let work_label = work.identity().ok().map(|id| id.as_str().to_owned());
+                        deferred.push(crate::controls::DeferredItem {
+                            work: work_label,
+                            reason,
+                        });
+                    }
+                }
+                return Ok(false);
+            }
             let chosen: std::cell::RefCell<Option<(kiln_types::ContentId, String)>> =
                 std::cell::RefCell::new(None);
             let defer = |work: &kiln_impl_core::ImplementationWork| -> Option<String> {
@@ -133,40 +153,64 @@ impl super::super::cycle::Dispatcher {
             return Ok(false);
         };
 
-        let chosen: std::cell::RefCell<Option<(kiln_types::ContentId, String)>> =
-            std::cell::RefCell::new(None);
-        let defer = |work: &kiln_impl_core::ImplementationWork| -> Option<String> {
-            let Ok(identity) = work.identity() else {
-                return Some("work has invalid identity".to_owned());
+        let attempt_and_machine = if self.service.cluster().is_some() {
+            let pairs: Vec<(String, String)> = quota_deferrals.into_iter().collect();
+            self.record_selection_deferrals(&pairs, deferred);
+            let op = crate::gateway::core::mux::dispatch_op::InternalDispatchOp::ClaimSpecificWork {
+                work_identity: target_work_id.clone(),
+                lease_ms: config.policy.attempt_lease_ms,
             };
-            if identity == target_work_id
-                && let Some(machine) = eligible_machines.get(&identity).cloned()
-            {
-                chosen.replace(Some((identity, machine)));
-                return None;
+            let claimed = self
+                .service
+                .replicate_dispatch_op::<Option<kiln_impl_core::ImplementationAttempt>>(
+                    &op,
+                    context.now_ms,
+                )?
+                .flatten();
+            let machine_label = eligible_machines.get(&target_work_id).cloned();
+            claimed.zip(machine_label.map(|label| (target_work_id, label)))
+        } else {
+            let chosen: std::cell::RefCell<Option<(kiln_types::ContentId, String)>> =
+                std::cell::RefCell::new(None);
+            let defer = |work: &kiln_impl_core::ImplementationWork| -> Option<String> {
+                let Ok(identity) = work.identity() else {
+                    return Some("work has invalid identity".to_owned());
+                };
+                if identity == target_work_id
+                    && let Some(machine) = eligible_machines.get(&identity).cloned()
+                {
+                    chosen.replace(Some((identity, machine)));
+                    return None;
+                }
+                if let Some(reason) = quota_deferrals.get(identity.as_str()) {
+                    return Some(reason.clone());
+                }
+                if let Err(reason) = evaluate_candidate_outcome(work, &candidate_ctx) {
+                    return Some(reason);
+                }
+                Some(format!(
+                    "deferred by DRF fair-share ranking in favor of {}",
+                    target_work_id.as_str()
+                ))
+            };
+            let selection = self.store.claim_next_deferred(
+                context.now_ms,
+                config.policy.attempt_lease_ms,
+                &defer,
+            )?;
+            self.record_selection_deferrals(&selection.deferred, deferred);
+            match selection.attempt {
+                Some(attempt) => {
+                    let chosen_pair = chosen
+                        .into_inner()
+                        .ok_or_else(|| "claimed work had no chosen machine".to_owned())?;
+                    Some((attempt, chosen_pair))
+                }
+                None => None,
             }
-            if let Some(reason) = quota_deferrals.get(identity.as_str()) {
-                return Some(reason.clone());
-            }
-            if let Err(reason) = evaluate_candidate_outcome(work, &candidate_ctx) {
-                return Some(reason);
-            }
-            Some(format!(
-                "deferred by DRF fair-share ranking in favor of {}",
-                target_work_id.as_str()
-            ))
         };
-        let selection = self.store.claim_next_deferred(
-            context.now_ms,
-            config.policy.attempt_lease_ms,
-            &defer,
-        )?;
-        self.record_selection_deferrals(&selection.deferred, deferred);
-        let Some(attempt) = selection.attempt else {
+        let Some((attempt, (work_identity, machine_label))) = attempt_and_machine else {
             return Ok(false);
-        };
-        let Some((work_identity, machine_label)) = chosen.into_inner() else {
-            return Err("claimed work had no chosen machine".to_owned());
         };
         let env = ClaimEnv {
             inventory,
@@ -289,13 +333,25 @@ impl super::super::cycle::Dispatcher {
                     return Ok(true);
                 }
             };
-        if let Err(error) = self.store.reserve_dispatch_plan(
-            &work,
-            &attempt.identity,
-            attempt.fence,
-            env.now_ms,
-            &plan,
-        ) {
+        let reserve_op =
+            crate::gateway::core::mux::dispatch_op::InternalDispatchOp::ReserveDispatchPlan {
+                work: Box::new(work.clone()),
+                attempt: attempt.identity.clone(),
+                fence: attempt.fence,
+                plan: Box::new(plan.clone()),
+            };
+        let reserve_res = match self
+            .service
+            .replicate_dispatch_op::<bool>(&reserve_op, env.now_ms)
+        {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => self
+                .store
+                .reserve_dispatch_plan(&work, &attempt.identity, attempt.fence, env.now_ms, &plan)
+                .map(|_| ()),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = reserve_res {
             self.abandon(
                 attempt,
                 &format!("interactive plan refused: {error}"),
@@ -340,22 +396,48 @@ impl super::super::cycle::Dispatcher {
             .policy
             .claim_lease_ms
             .min(kiln_fleet_core::max_lease_for(&scope));
-        let (outcome, _) = self.store.fleet_claim(
-            kiln_fleet_core::ClaimCommand::Acquire {
-                scope,
-                holder: kiln_fleet_core::FleetAgent {
-                    tool: super::super::helpers::constants::KILN_HOLDER_TOOL.to_owned(),
-                    host: env.config.machine.clone(),
-                    session: short.clone(),
-                },
-                purpose: format!("Kiln implementation attempt {short}"),
+        let holder = kiln_fleet_core::FleetAgent {
+            tool: super::super::helpers::constants::KILN_HOLDER_TOOL.to_owned(),
+            host: env.config.machine.clone(),
+            session: short.clone(),
+        };
+        let purpose = format!("Kiln implementation attempt {short}");
+        let claim_op = crate::gateway::core::mux::dispatch_op::InternalDispatchOp::FleetClaim {
+            command: crate::gateway::core::mux::dispatch_op::WireDispatchClaimCommand::Acquire {
+                scope: scope.text(),
+                holder: holder.clone(),
+                purpose: purpose.clone(),
                 lease_ms,
                 attempt: Some(attempt.identity.clone()),
             },
-            env.now_ms,
-            &env.config.machine,
-            env.foreign,
-        )?;
+            coordinator: env.config.machine.clone(),
+            foreign: env
+                .foreign
+                .iter()
+                .map(crate::gateway::leases::hold::grant::WireForeignClaim::from_core)
+                .collect(),
+        };
+        let outcome = match self
+            .service
+            .replicate_dispatch_op::<kiln_fleet_core::ClaimOutcome>(&claim_op, env.now_ms)?
+        {
+            Some(outcome) => outcome,
+            None => self
+                .store
+                .fleet_claim(
+                    kiln_fleet_core::ClaimCommand::Acquire {
+                        scope,
+                        holder,
+                        purpose,
+                        lease_ms,
+                        attempt: Some(attempt.identity.clone()),
+                    },
+                    env.now_ms,
+                    &env.config.machine,
+                    env.foreign,
+                )?
+                .0,
+        };
         if let kiln_fleet_core::ClaimOutcome::Conflict(conflict) = outcome {
             self.abandon(
                 attempt,

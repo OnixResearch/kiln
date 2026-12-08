@@ -7,8 +7,8 @@
 //! data, never instructions.
 
 pub(in crate::gateway) mod coord;
-pub(in crate::gateway) mod core;
-pub(in crate::gateway) mod leases;
+pub(crate) mod core;
+pub(crate) mod leases;
 pub(in crate::gateway) mod nodes;
 pub(in crate::gateway) mod plans;
 pub(in crate::gateway) mod tty;

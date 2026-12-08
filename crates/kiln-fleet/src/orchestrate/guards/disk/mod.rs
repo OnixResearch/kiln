@@ -79,4 +79,39 @@ impl ControlStore {
         *guard = next;
         Ok(result)
     }
+
+    /// Encode the current persisted controls as JSON bytes for Raft snapshots.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if locking or serialization fails.
+    pub fn snapshot_bytes(&self) -> Result<Vec<u8>, String> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| "fleet controls state lock is poisoned".to_owned())?;
+        serde_json::to_vec(&*guard)
+            .map_err(|error| format!("cannot encode fleet controls snapshot: {error}"))
+    }
+
+    /// Atomically replace persisted controls from a verified Raft snapshot.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if decoding, schema validation, or persistence fails.
+    pub fn restore_snapshot_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+        let parsed: super::model::FleetControls = serde_json::from_slice(bytes)
+            .map_err(|error| format!("fleet controls snapshot is malformed: {error}"))?;
+        if parsed.schema != super::model::CONTROLS_SCHEMA {
+            return Err(format!(
+                "fleet controls snapshot schema must be {}",
+                super::model::CONTROLS_SCHEMA
+            ));
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "fleet controls state lock is poisoned".to_owned())?;
+        self.persist(&parsed)?;
+        *guard = parsed;
+        Ok(())
+    }
 }

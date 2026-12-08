@@ -158,4 +158,41 @@ impl HcConnectionStore {
         }
         Ok(best.map(ToOwned::to_owned))
     }
+
+    /// Serialize the current dynamic `hc` connections file for Raft snapshots.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if locking or encoding fails.
+    pub fn snapshot_bytes(&self) -> Result<Vec<u8>, String> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| "hc connections lock is poisoned".to_owned())?;
+        serde_json::to_vec(&guard.file)
+            .map_err(|err| format!("cannot encode hc connections snapshot: {err}"))
+    }
+
+    /// Atomically replace the dynamic `hc` connections file from a verified Raft snapshot.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if decoding, validation, or persistence fails.
+    pub fn restore_snapshot_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+        let file: super::defs::HcConnectionsFile = serde_json::from_slice(bytes)
+            .map_err(|err| format!("hc connections snapshot is malformed: {err}"))?;
+        if file.schema != super::defs::HC_CONNECTIONS_SCHEMA {
+            return Err(format!(
+                "hc connections snapshot schema must be {}",
+                super::defs::HC_CONNECTIONS_SCHEMA
+            ));
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "hc connections lock is poisoned".to_owned())?;
+        let seq = guard.stage_seq.saturating_add(1);
+        guard.stage_seq = seq;
+        super::disk::persist_file_atomic(&self.file_path, &file, seq)?;
+        guard.file = file;
+        Ok(())
+    }
 }

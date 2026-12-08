@@ -48,6 +48,7 @@ impl DeferredQueue {
 pub struct Dispatcher {
     pub(crate) service: std::sync::Arc<crate::api::Service>,
     pub(crate) store: kiln_implementer::Implementer,
+    pub(crate) store_generation: u64,
     pub(crate) herdr: Option<kiln_adapter_herdr::HerdrClient>,
     pub(crate) capturer: Option<crate::capture::Capturer>,
     pub(crate) pressure_sampler: crate::telemetry::PressureSampler,
@@ -89,6 +90,7 @@ impl Dispatcher {
         } else {
             (None, None)
         };
+        let store_generation = service.store.generation();
         let store = service.store.open_coordinator()?;
         if let Some(client) = &herdr {
             service.set_herdr(client.clone());
@@ -118,6 +120,7 @@ impl Dispatcher {
             std::sync::Arc::new(concurrent::SingleHostCoordinatorLease::new(&config.machine));
         Ok(Self {
             store,
+            store_generation,
             service,
             herdr,
             capturer,
@@ -376,12 +379,27 @@ impl Dispatcher {
         self.run_concurrent(shutdown);
     }
 
+    /// Reopen the dispatcher's dedicated SQLite connection if the underlying
+    /// database file was atomically replaced (e.g., by a Raft snapshot install).
+    pub(crate) fn refresh_store_if_replaced(&mut self) -> Result<(), String> {
+        let current = self.service.store.generation();
+        if current != self.store_generation {
+            self.store = self.service.store.open_coordinator()?;
+            self.store_generation = current;
+        }
+        Ok(())
+    }
+
     // r[impl kiln.fleet.dispatch]
     /// One tick at `now_ms`.
     ///
     /// # Errors
     /// Returns a store diagnostic that stopped the tick.
     pub fn tick(&mut self, now_ms: u64) -> Result<TickReport, String> {
+        self.refresh_store_if_replaced()?;
+        if self.service.cluster().is_some() && !self.service.is_commit_authority() {
+            return Ok(TickReport::default());
+        }
         let config = std::sync::Arc::clone(&self.service.config);
         let live_policy = self.service.live_policy_snapshot();
         if self.herdr.is_some() {

@@ -22,17 +22,24 @@
 //! apply thread that executes them against its own SQLite store through the
 //! [`ReplicaApplier`] registered at start, never re-entering Raft; the leader
 //! answers the API request with the response its own apply produced. A
-//! follower therefore holds every committed claim/work mutation and, once
-//! elected, enforces the same claims and work queue.
+//! follower therefore holds every committed control-plane mutation and, once
+//! elected, enforces the same state.
 //!
-//! Limits: Raft state lives in memory, so a restarted node rejoins as a fresh
-//! voter, and a replica that must install a leader snapshot (it fell behind
-//! log compaction) halts its apply path because its store cannot be rebuilt
-//! from the snapshot; both need the node's store re-seeded.
+//! Durability & snapshots: when `state_dir` is configured (defaulting to
+//! `<fleet-db-parent>/raft-state` in `--unified` cluster mode), every voter
+//! atomically persists Raft hard state (term, vote, fencing ceiling, applied
+//! boundary, snapshot metadata) and log entries via write-and-rename plus
+//! `sync_all()`, reloading and replaying any committed-but-unapplied entries
+//! before admitting new traffic. When log compaction runs, the leader captures
+//! a consistent, BLAKE3-checksummed SQLite + companion-store snapshot via
+//! [`ReplicaSnapshotter`] and transfers it in `InstallSnapshot` frames so
+//! lagging followers atomically replace their stores, refresh connections, and
+//! resume normal log apply without halting.
 
 mod driver;
 pub(crate) mod fence;
 mod node;
+mod storage;
 mod wire;
 
 #[cfg(test)]
@@ -41,6 +48,7 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -51,9 +59,17 @@ use fence::{
     ClusterCommit, CommitAuthority, CommitIntent, CommitRecord, CommitRefusal, LeaderFence,
     VerifiedLeaderFence,
 };
+pub use storage::{MAX_SNAPSHOT_IMAGE_BYTES, SnapshotImage, SnapshotPayloads};
 pub(crate) use wire::ClusterKey;
 
 type ApplyFn = dyn Fn(CommitAuthority, &CommitRecord) -> crate::http::Response + Send + Sync;
+type CreateSnapshotFn = dyn Fn() -> Result<SnapshotPayloads, RaftClusterError> + Send + Sync;
+type InstallSnapshotFn = dyn Fn(&SnapshotImage) -> Result<(), RaftClusterError> + Send + Sync;
+type ReadCursorFn = dyn Fn() -> Result<(u64, u64), RaftClusterError> + Send + Sync;
+type BeginCursorFn = dyn Fn(u64, u64) -> Result<(), RaftClusterError> + Send + Sync;
+type WriteCursorFn = dyn Fn(u64, u64) -> Result<(), RaftClusterError> + Send + Sync;
+type ResetCursorFn = dyn Fn() -> Result<(), RaftClusterError> + Send + Sync;
+type HasExistingStateFn = dyn Fn() -> Result<bool, RaftClusterError> + Send + Sync;
 
 /// The replicated state machine of one voter: executes a committed command
 /// against the local store, under the sealed authority of its log entry, and
@@ -83,10 +99,110 @@ impl fmt::Debug for ReplicaApplier {
     }
 }
 
+/// Consistent store snapshot producer and atomic installer for Raft log
+/// compaction, genesis seeding, and lagging follower catch-up.
+#[derive(Clone)]
+pub struct ReplicaSnapshotter {
+    create: Arc<CreateSnapshotFn>,
+    install: Arc<InstallSnapshotFn>,
+    read_cursor: Arc<ReadCursorFn>,
+    begin_cursor: Arc<BeginCursorFn>,
+    write_cursor: Arc<WriteCursorFn>,
+    reset_cursor: Arc<ResetCursorFn>,
+    has_existing_state: Arc<HasExistingStateFn>,
+}
+
+impl ReplicaSnapshotter {
+    #[must_use]
+    pub fn new(
+        create: impl Fn() -> Result<SnapshotPayloads, RaftClusterError> + Send + Sync + 'static,
+        install: impl Fn(&SnapshotImage) -> Result<(), RaftClusterError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            create: Arc::new(create),
+            install: Arc::new(install),
+            read_cursor: Arc::new(|| Ok((0, 0))),
+            begin_cursor: Arc::new(|_, _| Ok(())),
+            write_cursor: Arc::new(|_, _| Ok(())),
+            reset_cursor: Arc::new(|| Ok(())),
+            has_existing_state: Arc::new(|| Ok(false)),
+        }
+    }
+
+    /// Attach durable SQLite cursor and pre-existing state inspection hooks.
+    #[must_use]
+    pub fn with_durability_hooks(
+        mut self,
+        read_cursor: impl Fn() -> Result<(u64, u64), RaftClusterError> + Send + Sync + 'static,
+        begin_cursor: impl Fn(u64, u64) -> Result<(), RaftClusterError> + Send + Sync + 'static,
+        write_cursor: impl Fn(u64, u64) -> Result<(), RaftClusterError> + Send + Sync + 'static,
+        reset_cursor: impl Fn() -> Result<(), RaftClusterError> + Send + Sync + 'static,
+        has_existing_state: impl Fn() -> Result<bool, RaftClusterError> + Send + Sync + 'static,
+    ) -> Self {
+        self.read_cursor = Arc::new(read_cursor);
+        self.begin_cursor = Arc::new(begin_cursor);
+        self.write_cursor = Arc::new(write_cursor);
+        self.reset_cursor = Arc::new(reset_cursor);
+        self.has_existing_state = Arc::new(has_existing_state);
+        self
+    }
+
+    /// Lightweight in-memory snapshotter for unit tests without a backing SQLite store.
+    #[must_use]
+    pub fn in_memory() -> Self {
+        Self::new(|| Ok(SnapshotPayloads::default()), |_image| Ok(()))
+    }
+
+    pub(super) fn create(&self) -> Result<SnapshotPayloads, RaftClusterError> {
+        (self.create)()
+    }
+
+    pub(super) fn install(&self, image: &SnapshotImage) -> Result<(), RaftClusterError> {
+        (self.install)(image)
+    }
+
+    pub(super) fn read_cursor(&self) -> Result<(u64, u64), RaftClusterError> {
+        (self.read_cursor)()
+    }
+
+    pub(super) fn begin_cursor(
+        &self,
+        pending_index: u64,
+        pending_fencing_token: u64,
+    ) -> Result<(), RaftClusterError> {
+        (self.begin_cursor)(pending_index, pending_fencing_token)
+    }
+
+    pub(super) fn write_cursor(
+        &self,
+        applied_index: u64,
+        applied_fencing_token: u64,
+    ) -> Result<(), RaftClusterError> {
+        (self.write_cursor)(applied_index, applied_fencing_token)
+    }
+
+    pub(super) fn reset_cursor(&self) -> Result<(), RaftClusterError> {
+        (self.reset_cursor)()
+    }
+
+    pub(super) fn has_existing_state(&self) -> Result<bool, RaftClusterError> {
+        (self.has_existing_state)()
+    }
+}
+
+impl fmt::Debug for ReplicaSnapshotter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ReplicaSnapshotter")
+    }
+}
+
 /// Default logical tick driving election and heartbeat timers.
 pub const DEFAULT_TICK: Duration = Duration::from_millis(25);
 /// Default bound a leader waits for a fenced commit to reach quorum.
 pub const DEFAULT_COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default retained applied entry threshold before creating a Raft snapshot.
+/// Kept at 512 so worst-case `raft-log.json` stays strictly below `MAX_LOG_FILE_BYTES`.
+pub const DEFAULT_SNAPSHOT_THRESHOLD: usize = 512;
 /// Upper bound on the cluster key file.
 pub const MAX_CLUSTER_KEY_FILE_BYTES: u64 = 4_096;
 
@@ -129,6 +245,16 @@ pub struct ClusterSettings {
     pub cluster_key: ClusterKey,
     pub tick: Duration,
     pub commit_timeout: Duration,
+    /// Optional directory for durable Raft hard state, log, and snapshots.
+    pub state_dir: Option<PathBuf>,
+    /// Retained applied log entries before creating a Raft snapshot.
+    pub snapshot_threshold_entries: usize,
+    /// Maximum raw SQLite snapshot payload bytes accepted or produced.
+    pub max_snapshot_bytes: usize,
+    /// Designate this voter as the genesis seed node (`--cluster-bootstrap`).
+    /// Required when starting at Raft genesis on top of a non-empty SQLite DB
+    /// or to seed empty followers before any election can succeed.
+    pub bootstrap: bool,
     /// An already-bound peer listener (tests bind port 0 up front).
     listener: Option<TcpListener>,
 }
@@ -184,8 +310,40 @@ impl ClusterSettings {
             cluster_key,
             tick: DEFAULT_TICK,
             commit_timeout: DEFAULT_COMMIT_TIMEOUT,
+            state_dir: None,
+            snapshot_threshold_entries: DEFAULT_SNAPSHOT_THRESHOLD,
+            max_snapshot_bytes: MAX_SNAPSHOT_IMAGE_BYTES,
+            bootstrap: false,
             listener: None,
         }
+    }
+
+    /// Persist Raft hard state, log entries, and snapshots under `state_dir`.
+    #[must_use]
+    pub fn with_state_dir(mut self, state_dir: impl Into<PathBuf>) -> Self {
+        self.state_dir = Some(state_dir.into());
+        self
+    }
+
+    /// Override the snapshot compaction threshold (entries retained before snapshotting).
+    #[must_use]
+    pub const fn with_snapshot_threshold_entries(mut self, threshold: usize) -> Self {
+        self.snapshot_threshold_entries = threshold;
+        self
+    }
+
+    /// Override the maximum raw SQLite snapshot payload bytes (capped at `MAX_SNAPSHOT_IMAGE_BYTES`).
+    #[must_use]
+    pub const fn with_max_snapshot_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_snapshot_bytes = max_bytes;
+        self
+    }
+
+    /// Designate this voter as the genesis seed node (`--cluster-bootstrap`).
+    #[must_use]
+    pub const fn with_bootstrap(mut self, bootstrap: bool) -> Self {
+        self.bootstrap = bootstrap;
+        self
     }
 
     /// Serve on `listener` instead of binding `listen` at start.
@@ -246,6 +404,21 @@ impl ClusterSettings {
             return Err(RaftClusterError::InvalidConfig(
                 "tick and commit timeout must be positive".to_owned(),
             ));
+        }
+        if self.snapshot_threshold_entries == 0
+            || self.snapshot_threshold_entries >= molten_raft_core::model::MAX_REPLICA_LOG_ENTRIES
+        {
+            return Err(RaftClusterError::InvalidConfig(format!(
+                "snapshot threshold {} must be in 1..{}",
+                self.snapshot_threshold_entries,
+                molten_raft_core::model::MAX_REPLICA_LOG_ENTRIES
+            )));
+        }
+        if self.max_snapshot_bytes == 0 || self.max_snapshot_bytes > MAX_SNAPSHOT_IMAGE_BYTES {
+            return Err(RaftClusterError::InvalidConfig(format!(
+                "max snapshot bytes {} must be in 1..={MAX_SNAPSHOT_IMAGE_BYTES}",
+                self.max_snapshot_bytes
+            )));
         }
         Ok(())
     }
@@ -350,17 +523,30 @@ pub struct ClusterCoordinator {
 
 impl ClusterCoordinator {
     /// Bind the peer listener and start the voter whose committed commands
-    /// `applier` executes against the local store.
+    /// `applier` executes against the local store (with an in-memory snapshotter).
     ///
     /// # Errors
-    /// Returns a configuration, bind, or bootstrap failure.
+    /// Returns a configuration, bind, recovery, or bootstrap failure.
     pub fn start(
         settings: ClusterSettings,
         applier: ReplicaApplier,
     ) -> Result<Self, RaftClusterError> {
+        Self::start_with_snapshotter(settings, applier, ReplicaSnapshotter::in_memory())
+    }
+
+    /// Bind the peer listener and start the voter with explicit state-machine
+    /// applier and store snapshotter.
+    ///
+    /// # Errors
+    /// Returns a configuration, bind, recovery, or bootstrap failure.
+    pub fn start_with_snapshotter(
+        settings: ClusterSettings,
+        applier: ReplicaApplier,
+        snapshotter: ReplicaSnapshotter,
+    ) -> Result<Self, RaftClusterError> {
         settings.validate()?;
         Ok(Self {
-            node: node::RaftNode::start(settings, applier)?,
+            node: node::RaftNode::start(settings, applier, snapshotter)?,
         })
     }
 

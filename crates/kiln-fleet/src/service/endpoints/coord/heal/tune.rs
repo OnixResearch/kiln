@@ -100,6 +100,62 @@ fn build_autoscale_observation(
 }
 
 impl crate::gateway::core::Service {
+    pub(in crate::gateway) fn prepare_reload_config(
+        &self,
+        machine: &str,
+        body: &[u8],
+        now_ms: u64,
+    ) -> Result<Vec<u8>, crate::gateway::core::ReplyErr> {
+        self.operator_or_token(machine)?;
+        let patch = parse_live_policy_patch(body, self.config.source_path.is_some())?;
+        let resolved = self
+            .resolve_live_policy_patch(&patch)
+            .map_err(|error| crate::gateway::core::diag::mappers::live_policy_error(&error))?;
+        let current = self.live_policy_snapshot();
+        let next =
+            kiln_fleet_core::live_policy::apply_live_policy_patch(&current, &resolved, now_ms)
+                .map_err(|diagnostic| {
+                    crate::gateway::core::diag::mappers::live_policy_error(&format!(
+                        "{}: {}",
+                        diagnostic.code, diagnostic.message
+                    ))
+                })?;
+        serde_json::to_vec(&next).map_err(|error| {
+            crate::gateway::core::err_reply(
+                500,
+                "fleet_internal",
+                format!("cannot encode resolved live policy state: {error}"),
+            )
+        })
+    }
+
+    pub(in crate::gateway) fn apply_reload_config_authorized(
+        &self,
+        machine: &str,
+        body: &[u8],
+    ) -> crate::gateway::core::Handled {
+        let next: kiln_fleet_core::live_policy::LivePolicyState =
+            crate::gateway::core::diag::parse_body(body)?;
+        let updated = self
+            .install_replicated_live_policy(next)
+            .map_err(|error| crate::gateway::core::diag::mappers::live_policy_error(&error))?;
+        crate::log::info(
+            "api.config_reloaded",
+            serde_json::json!({
+                "actor": machine,
+                "generation": updated.generation,
+                "reload_from_disk": false,
+                "autonomous_reconcile": updated.autonomous_reconcile,
+                "auto_remediate": updated.auto_remediate,
+                "slot_override_count": updated.machine_slot_overrides.len(),
+            }),
+        );
+        Ok(crate::http::Response::new(
+            200,
+            serde_json::json!({ "policy": updated }),
+        ))
+    }
+
     pub(in crate::gateway) fn reload_config(
         &self,
         machine: &str,

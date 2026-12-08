@@ -593,6 +593,7 @@ impl super::Dispatcher {
         foreign_state: &SharedForeignClaimState,
         lease: &LeadershipLease,
     ) -> Result<super::TickReport, String> {
+        self.refresh_store_if_replaced()?;
         let config = Arc::clone(&self.service.config);
         let live_policy = self.service.live_policy_snapshot();
         if self.herdr.is_some() {
@@ -669,7 +670,7 @@ fn spawn_foreign_mirror_lane(
     match std::thread::Builder::new()
         .name("kiln-dispatch-foreign-mirror".into())
         .spawn(move || {
-            let mut store: Option<kiln_implementer::Implementer> = None;
+            let mut store: Option<(u64, kiln_implementer::Implementer)> = None;
             for _ in 0..super::super::helpers::constants::MAX_DISPATCH_TICKS {
                 if shutdown.is_stopped() {
                     break;
@@ -749,7 +750,7 @@ fn spawn_reconcile_lane(mut cfg: ReconcileLaneConfig) -> Option<std::thread::Joi
     match std::thread::Builder::new()
         .name("kiln-dispatch-reconcile".into())
         .spawn(move || {
-            let mut store: Option<kiln_implementer::Implementer> = None;
+            let mut store: Option<(u64, kiln_implementer::Implementer)> = None;
             for _ in 0..super::super::helpers::constants::MAX_DISPATCH_TICKS {
                 if cfg.shutdown.is_stopped() {
                     break;
@@ -875,7 +876,7 @@ fn spawn_maintenance_lane(mut cfg: MaintenanceLaneConfig) -> Option<std::thread:
     match std::thread::Builder::new()
         .name("kiln-dispatch-maintenance".into())
         .spawn(move || {
-            let mut store: Option<kiln_implementer::Implementer> = None;
+            let mut store: Option<(u64, kiln_implementer::Implementer)> = None;
             for _ in 0..super::super::helpers::constants::MAX_DISPATCH_TICKS {
                 if cfg.shutdown.is_stopped() {
                     break;
@@ -938,12 +939,17 @@ fn spawn_maintenance_lane(mut cfg: MaintenanceLaneConfig) -> Option<std::thread:
 
 fn ensure_lane_store<'a>(
     service: &crate::api::Service,
-    slot: &'a mut Option<kiln_implementer::Implementer>,
+    slot: &'a mut Option<(u64, kiln_implementer::Implementer)>,
     lane: DispatcherLane,
 ) -> Option<&'a mut kiln_implementer::Implementer> {
-    if slot.is_none() {
+    let current_gen = service.store.generation();
+    let needs_reopen = slot
+        .as_ref()
+        .is_none_or(|(cached_gen, _)| *cached_gen != current_gen);
+    if needs_reopen {
+        *slot = None;
         match service.store.open_coordinator() {
-            Ok(conn) => *slot = Some(conn),
+            Ok(conn) => *slot = Some((current_gen, conn)),
             Err(error) => {
                 crate::log::warn(
                     "dispatch.lane_store_open_failed",
@@ -956,7 +962,7 @@ fn ensure_lane_store<'a>(
             }
         }
     }
-    slot.as_mut()
+    slot.as_mut().map(|(_, conn)| conn)
 }
 
 fn log_lane_spawn_failed(lane: DispatcherLane, error: &std::io::Error) {

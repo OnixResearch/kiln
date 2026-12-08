@@ -21,10 +21,19 @@ impl super::cycle::Dispatcher {
         command: kiln_fleet_core::finalizers::FinalizerCommand,
         now_ms: u64,
     ) {
-        if let Err(error) = self
-            .store
-            .fleet_step_finalizer(attempt_key, command, now_ms)
-        {
+        let op = crate::gateway::core::mux::dispatch_op::InternalDispatchOp::StepFinalizer {
+            attempt_key: attempt_key.to_owned(),
+            command: command.clone(),
+        };
+        let result = match self.service.replicate_dispatch_op::<bool>(&op, now_ms) {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => self
+                .store
+                .fleet_step_finalizer(attempt_key, command, now_ms)
+                .map(|_| ()),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
             crate::log::warn(
                 "dispatch.finalizer_step_failed",
                 serde_json::json!({ "attempt": attempt_key, "error": error }),
@@ -113,8 +122,18 @@ impl super::cycle::Dispatcher {
         now_ms: u64,
     ) -> Result<bool, String> {
         let config = std::sync::Arc::clone(&self.service.config);
-        self.store
-            .renew(attempt, fence, now_ms, config.policy.attempt_lease_ms)?;
+        let renew_op = crate::gateway::core::mux::dispatch_op::InternalDispatchOp::RenewAttemptLease {
+            attempt: attempt.clone(),
+            fence,
+            lease_ms: config.policy.attempt_lease_ms,
+        };
+        match self.service.replicate_dispatch_op::<bool>(&renew_op, now_ms)? {
+            Some(_) => {}
+            None => {
+                self.store
+                    .renew(attempt, fence, now_ms, config.policy.attempt_lease_ms)?;
+            }
+        }
         let state = self.store.fleet_state()?;
         let claims: Vec<_> = state
             .claims
@@ -136,17 +155,37 @@ impl super::cycle::Dispatcher {
         previous_expires_ms: u64,
         now_ms: u64,
     ) {
-        match self.store.fleet_claim(
-            kiln_fleet_core::ClaimCommand::Renew {
+        let op = crate::gateway::core::mux::dispatch_op::InternalDispatchOp::FleetClaim {
+            command: crate::gateway::core::mux::dispatch_op::WireDispatchClaimCommand::Renew {
                 identity: identity.clone(),
                 fence: claim_fence,
                 lease_ms: config.policy.claim_lease_ms,
             },
-            now_ms,
-            &config.machine,
-            &[],
-        ) {
-            Ok((kiln_fleet_core::ClaimOutcome::Renewed(ref claim), _)) => {
+            coordinator: config.machine.clone(),
+            foreign: Vec::new(),
+        };
+        let result = match self
+            .service
+            .replicate_dispatch_op::<kiln_fleet_core::ClaimOutcome>(&op, now_ms)
+        {
+            Ok(Some(outcome)) => Ok(outcome),
+            Ok(None) => self
+                .store
+                .fleet_claim(
+                    kiln_fleet_core::ClaimCommand::Renew {
+                        identity: identity.clone(),
+                        fence: claim_fence,
+                        lease_ms: config.policy.claim_lease_ms,
+                    },
+                    now_ms,
+                    &config.machine,
+                    &[],
+                )
+                .map(|(outcome, _)| outcome),
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(kiln_fleet_core::ClaimOutcome::Renewed(ref claim)) => {
                 if let Some(issue_identifier) = self
                     .service
                     .resolve_linear_issue_for_claim(claim, &mut self.store)
@@ -183,9 +222,19 @@ impl super::cycle::Dispatcher {
         question: &str,
         now_ms: u64,
     ) -> Result<bool, String> {
-        let decision = self
-            .store
-            .fleet_raise_decision(session_id, question.to_owned(), now_ms)?;
+        let op = crate::gateway::core::mux::dispatch_op::InternalDispatchOp::RaiseDecision {
+            session_id: session_id.clone(),
+            question: question.to_owned(),
+        };
+        let decision = match self
+            .service
+            .replicate_dispatch_op::<kiln_fleet_core::Decision>(&op, now_ms)?
+        {
+            Some(decision) => decision,
+            None => self
+                .store
+                .fleet_raise_decision(session_id, question.to_owned(), now_ms)?,
+        };
         let config = std::sync::Arc::clone(&self.service.config);
         crate::log::info(
             "dispatch.decision",
@@ -222,7 +271,17 @@ impl super::cycle::Dispatcher {
         now_ms: u64,
     ) -> Result<bool, String> {
         let bounded = super::helpers::format::bounded_reason(cause);
-        self.store.cancel(attempt, fence, now_ms, &bounded)?;
+        let op = crate::gateway::core::mux::dispatch_op::InternalDispatchOp::CancelAttempt {
+            attempt: attempt.clone(),
+            fence,
+            reason: bounded.clone(),
+        };
+        match self.service.replicate_dispatch_op::<bool>(&op, now_ms)? {
+            Some(_) => {}
+            None => {
+                self.store.cancel(attempt, fence, now_ms, &bounded)?;
+            }
+        }
         let state = self.store.fleet_state()?;
         let live: Vec<kiln_types::ContentId> = state
             .sessions
@@ -256,10 +315,23 @@ impl super::cycle::Dispatcher {
             "dispatch.abandoned",
             serde_json::json!({ "attempt": attempt.identity, "cause": bounded }),
         );
-        if let Err(error) = self
-            .store
-            .cancel(&attempt.identity, attempt.fence, now_ms, &bounded)
+        let cancel_op = crate::gateway::core::mux::dispatch_op::InternalDispatchOp::CancelAttempt {
+            attempt: attempt.identity.clone(),
+            fence: attempt.fence,
+            reason: bounded.clone(),
+        };
+        let cancel_result = match self
+            .service
+            .replicate_dispatch_op::<bool>(&cancel_op, now_ms)
         {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => self
+                .store
+                .cancel(&attempt.identity, attempt.fence, now_ms, &bounded)
+                .map(|_| ()),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = cancel_result {
             crate::log::warn(
                 "dispatch.cancel_failed",
                 serde_json::json!({ "attempt": attempt.identity, "error": error }),

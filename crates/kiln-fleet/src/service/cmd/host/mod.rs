@@ -121,14 +121,26 @@ fn serve_with_console_url(
     let has_wal = super::args::resolve_wal_mode(config.wal_mode, is_wal_allowed);
     let addresses = config.listen_addresses()?;
     // The key file is read (and the secret derived) before anything binds.
+    let default_state_dir = match config.implementer.database.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("raft-state"),
+        _ => std::path::PathBuf::from("raft-state"),
+    };
     let cluster = cluster
         .map(|flags| {
-            crate::orchestrate::plane::ClusterSettings::from_flags(
+            let mut settings = crate::orchestrate::plane::ClusterSettings::from_flags(
                 &flags.node_id,
                 &flags.listen,
                 &flags.peers,
                 &flags.key_file,
-            )
+            )?;
+            settings.state_dir = Some(
+                flags
+                    .state_dir
+                    .clone()
+                    .unwrap_or_else(|| default_state_dir.clone()),
+            );
+            settings.bootstrap = flags.is_bootstrap;
+            Ok::<_, crate::orchestrate::plane::cluster::RaftClusterError>(settings)
         })
         .transpose()
         .map_err(|error| error.to_string())?;

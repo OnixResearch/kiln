@@ -132,7 +132,18 @@ impl super::super::cycle::Dispatcher {
             work: work_id,
             reason: reason.to_owned(),
         });
-        self.store.fleet_clear_placing(attempt)?;
+        let clear_op = crate::gateway::core::mux::dispatch_op::InternalDispatchOp::ClearPlacing {
+            attempt: attempt.clone(),
+        };
+        match self
+            .service
+            .replicate_dispatch_op::<bool>(&clear_op, (self.service.clock)())?
+        {
+            Some(_) => {}
+            None => {
+                self.store.fleet_clear_placing(attempt)?;
+            }
+        }
         Ok(false)
     }
 
@@ -166,18 +177,34 @@ impl super::super::cycle::Dispatcher {
                 "the planned machine has no free slot within resource ceilings",
             );
         };
-        let session = match self.store.fleet_bind_reserved_session(
-            kiln_fleet_core::Placement {
-                attempt: bind_ctx.target.attempt.clone(),
-                fence: bind_ctx.target.fence,
-                work: resolved.record.work_identity.clone(),
-                work_revision: resolved.record.work_revision,
-                machine: chosen.machine.clone(),
-                kind: chosen.kind.as_str().to_owned(),
-            },
-            &resolved.reservation.effect_id,
-            bind_ctx.context.now_ms,
-        ) {
+        let placement = kiln_fleet_core::Placement {
+            attempt: bind_ctx.target.attempt.clone(),
+            fence: bind_ctx.target.fence,
+            work: resolved.record.work_identity.clone(),
+            work_revision: resolved.record.work_revision,
+            machine: chosen.machine.clone(),
+            kind: chosen.kind.as_str().to_owned(),
+        };
+        let bind_op =
+            crate::gateway::core::mux::dispatch_op::InternalDispatchOp::BindReservedSession {
+                placement: placement.clone().into(),
+                reservation_id: resolved.reservation.effect_id.clone(),
+            };
+        let bind_result = match self
+            .service
+            .replicate_dispatch_op::<kiln_fleet_core::FleetSession>(
+                &bind_op,
+                bind_ctx.context.now_ms,
+            ) {
+            Ok(Some(session)) => Ok(session),
+            Ok(None) => self.store.fleet_bind_reserved_session(
+                placement,
+                &resolved.reservation.effect_id,
+                bind_ctx.context.now_ms,
+            ),
+            Err(error) => Err(error),
+        };
+        let session = match bind_result {
             Ok(session) => session,
             Err(error) => {
                 return self.defer_place(

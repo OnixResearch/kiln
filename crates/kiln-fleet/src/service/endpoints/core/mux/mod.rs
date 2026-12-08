@@ -1,5 +1,6 @@
 //! Fleet `/v1/*` request routing with exact RPC-registry match anchors.
 
+pub(crate) mod dispatch_op;
 pub(in crate::gateway) mod groups;
 pub(in crate::gateway) mod known;
 pub(in crate::gateway) mod replicated;
@@ -141,9 +142,10 @@ impl crate::gateway::core::Service {
                     | "metrics" | "finalizers" | "approvals" | "projects",
                 ],
             ) => self.d_get_root(&segments, c),
+            ("GET", ["claims"]) => self.list_claims(q, t),
             (
                 "GET" | "POST",
-                ["disruption-budgets" | "presence" | "claims" | "swarms" | "tokens"],
+                ["disruption-budgets" | "presence" | "swarms" | "tokens"],
             ) => self.d_rw_root(method, &segments, c),
             ("GET", ["machines", "drift"]) => self.machines_drift(t),
             ("GET", ["machines", name, "windows"]) if !has_slash => {
@@ -156,7 +158,7 @@ impl crate::gateway::core::Service {
                     name,
                     "spec" | "status" | "pause" | "resume" | "taints" | "drain",
                 ],
-            ) => self.d_machine_post(&segments, name, m, b, t),
+            ) => self.d_machine_post(&segments, name, c),
             (
                 "POST",
                 [
@@ -182,7 +184,7 @@ impl crate::gateway::core::Service {
                 ],
             ) if !has_slash => self.d_win_ctl(&segments, name, pane, c),
             ("POST", ["finalizers", id, "confirm" | "force-clear"]) => {
-                self.d_finalizer_post(&segments, id, m, b, t)
+                self.d_finalizer_post(&segments, id, c)
             }
             ("GET", ["claims", "units"]) => self.claim_units(q),
             ("GET", ["attempts", id, "pane"]) => self.attempt_pane(id, q),
@@ -193,10 +195,10 @@ impl crate::gateway::core::Service {
                     id,
                     "prompt" | "interrupt" | "handoff" | "cancel",
                 ],
-            ) => self.d_attempt_post(&segments, id, m, b, t),
-            ("POST", ["decisions", id, "answer"]) => self.answer(m, id, b, t),
+            ) => self.d_attempt_post(&segments, id, c),
+            ("POST", ["decisions", id, "answer"]) => self.d_decision_answer(id, c),
             ("GET", ["dispatch", "status"]) => Ok(self.dispatch_status()),
-            ("POST", ["dispatch", "pause" | "resume"]) => self.d_dispatch_post(&segments, m, b, t),
+            ("POST", ["dispatch", "pause" | "resume"]) => self.d_dispatch_post(&segments, c),
             ("GET", ["placement", "capabilities" | "guest-move"]) => self.d_place_get(&segments, c),
             ("POST", ["placement", "split" | "move" | "guest-move"]) => {
                 self.d_place_post(&segments, c)
@@ -216,14 +218,14 @@ impl crate::gateway::core::Service {
                     id,
                     "members" | "board" | "verdicts" | "watchdog" | "failover",
                 ],
-            ) => self.d_swarm_post(&segments, id, m, b, t),
+            ) => self.d_swarm_post(&segments, id, c),
             ("GET", ["reconcile", "plan"]) => self.reconcile_plan(t),
             ("POST", ["workload-identity", "token"]) => self.issue_workload_identity(m, b, t),
-            ("POST", ["tokens", id, "revoke"]) => self.revoke_token(m, id, t),
-            ("POST", ["approvals", id, "approve"]) => self.approve_pr(m, id, b, t),
-            ("POST", ["remediate", "plan" | "apply"]) => self.d_remediate(&segments, m, b, t),
-            ("POST", ["config", "reload"]) => self.reload_config(m, b, t),
-            ("POST", ["compute", "scale", "plan" | "apply"]) => self.d_scale(&segments, m, b, t),
+            ("POST", ["tokens", id, "revoke"]) => self.d_token_revoke(id, c),
+            ("POST", ["approvals", id, "approve"]) => self.d_approval_approve(id, c),
+            ("POST", ["remediate", "plan" | "apply"]) => self.d_remediate(&segments, c),
+            ("POST", ["config", "reload"]) => self.d_config_reload(c),
+            ("POST", ["compute", "scale", "plan" | "apply"]) => self.d_scale(&segments, c),
             ("GET", ["merge-train", "status"]) => self.merge_train_status(c.request, t),
             (
                 "POST",
@@ -237,14 +239,10 @@ impl crate::gateway::core::Service {
                 self.d_cairn_post(&segments, c)
             }
             ("GET", ["slurm", "status"]) => self.slurm_status(c.principal, c.request, t),
-            ("POST", ["slurm", "submit"]) => self.slurm_submit(c.principal, b, t),
+            ("POST", ["slurm", "submit"]) => self.d_slurm_submit(c),
             ("GET", ["slurm", "jobs", id]) => self.slurm_job_detail(c.principal, id, t),
-            ("POST", ["slurm", "jobs", id, "cancel"]) => {
-                self.slurm_job_cancel(c.principal, id, b, t)
-            }
-            ("POST", ["slurm", "cairn-dag", "launch"]) => {
-                self.slurm_cairn_dag_launch(c.principal, b, t)
-            }
+            ("POST", ["slurm", "jobs", id, "cancel"]) => self.d_slurm_job_cancel(id, c),
+            ("POST", ["slurm", "cairn-dag", "launch"]) => self.d_slurm_cairn_dag_launch(c),
             ("GET", ["hc", "connections"]) => self.list_hc_connections(c.principal, c.request),
             ("POST", ["hc", "connections", "register" | "remove"]) => self.d_hc_post(&segments, c),
             _ if known::has_v1_route_path(&segments) => Err(crate::gateway::core::err_reply(

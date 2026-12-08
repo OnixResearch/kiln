@@ -49,6 +49,8 @@ pub struct FleetControls {
     pub drained_machines: std::collections::BTreeMap<String, DrainRecord>,
     #[serde(default = "crate::runtime::default_empty_vec")]
     pub recent_requests: Vec<RecordedRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_policy: Option<kiln_fleet_core::live_policy::LivePolicyState>,
 }
 
 impl Default for FleetControls {
@@ -58,6 +60,7 @@ impl Default for FleetControls {
             dispatch_pause: DispatchPauseState::default(),
             drained_machines: std::collections::BTreeMap::new(),
             recent_requests: Vec::new(),
+            live_policy: None,
         }
     }
 }

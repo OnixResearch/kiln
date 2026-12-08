@@ -70,6 +70,61 @@ fn map_admit_error(err: String) -> super::super::fault::CairnDagError {
     }
 }
 
+/// Build the promoted [`kiln_impl_core::ImplementationWork`] using the leader's
+/// local checkout git `HEAD` and current ledger state, without mutating SQLite.
+///
+/// # Errors
+/// Returns [`super::super::fault::CairnDagError`] if actor enrollment or work
+/// construction fails.
+pub fn plan_promoted_cairn_work(
+    project: &crate::projects::ProjectRecord,
+    request: super::PromoteCairnChangeRequest<'_>,
+    ledger: &kiln_impl_core::WorkLedger,
+    enrolled_actors: &std::collections::BTreeSet<String>,
+) -> Result<kiln_impl_core::ImplementationWork, super::super::fault::CairnDagError> {
+    let checkout_head = project
+        .checkout
+        .as_deref()
+        .and_then(super::super::shell::resolve_checkout_git_head);
+    let verification_profile = match ledger
+        .current()
+        .find(|existing| existing.repository == project.repository)
+        .map(|existing| existing.verification_profile.clone())
+    {
+        Some(profile) => profile,
+        None => super::super::draft::default_cairn_verification_profile()?,
+    };
+    let actor = super::super::draft::resolve_enrolled_actor(enrolled_actors, request.caller_actor)?;
+    let ctx = PromoteBuildContext {
+        project,
+        request: &request,
+        actor: &actor,
+        verification_profile: &verification_profile,
+        checkout_head: checkout_head.as_deref(),
+    };
+    select_promoted_work(&ctx, ledger)
+}
+
+/// Admit a pre-built promoted [`kiln_impl_core::ImplementationWork`] into
+/// `implementer` with zero local checkout or subprocess I/O.
+///
+/// # Errors
+/// Returns [`super::super::fault::CairnDagError`] if work identity or admission fails.
+pub fn admit_promoted_cairn_work(
+    work: &kiln_impl_core::ImplementationWork,
+    implementer: &mut kiln_implementer::Implementer,
+) -> Result<(kiln_types::ContentId, kiln_impl_core::AdmissionDecision), super::super::fault::CairnDagError>
+{
+    let work_id =
+        work.identity()
+            .map_err(|diag| super::super::fault::CairnDagError::InvalidInput {
+                code: "work_invalid",
+                message: format!("{}: {}", diag.code, diag.message),
+            })?;
+    let decision = implementer.admit(work, None).map_err(map_admit_error)?;
+    Ok((work_id, decision))
+}
+
 /// Promote one validated Cairn change into `implementer`'s durable `WorkLedger`,
 /// resolving the checkout's exact git `HEAD` commit as `base` when available.
 ///
@@ -89,10 +144,6 @@ pub fn promote_cairn_change_work(
     ),
     super::super::fault::CairnDagError,
 > {
-    let checkout_head = project
-        .checkout
-        .as_deref()
-        .and_then(super::super::shell::resolve_checkout_git_head);
     let ledger =
         implementer
             .work()
@@ -100,29 +151,7 @@ pub fn promote_cairn_change_work(
                 code: "cairn_promote_store",
                 message: err,
             })?;
-    let verification_profile = match ledger
-        .current()
-        .find(|existing| existing.repository == project.repository)
-        .map(|existing| existing.verification_profile.clone())
-    {
-        Some(profile) => profile,
-        None => super::super::draft::default_cairn_verification_profile()?,
-    };
-    let actor = super::super::draft::resolve_enrolled_actor(enrolled_actors, request.caller_actor)?;
-    let ctx = PromoteBuildContext {
-        project,
-        request: &request,
-        actor: &actor,
-        verification_profile: &verification_profile,
-        checkout_head: checkout_head.as_deref(),
-    };
-    let work = select_promoted_work(&ctx, &ledger)?;
-    let work_id =
-        work.identity()
-            .map_err(|diag| super::super::fault::CairnDagError::InvalidInput {
-                code: "work_invalid",
-                message: format!("{}: {}", diag.code, diag.message),
-            })?;
-    let decision = implementer.admit(&work, None).map_err(map_admit_error)?;
+    let work = plan_promoted_cairn_work(project, request, &ledger, enrolled_actors)?;
+    let (work_id, decision) = admit_promoted_cairn_work(&work, implementer)?;
     Ok((work_id, decision, work))
 }

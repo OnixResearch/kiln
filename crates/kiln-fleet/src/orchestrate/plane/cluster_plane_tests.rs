@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
 
-use super::cluster::{ClusterKey, ClusterSettings};
+use super::cluster::{ClusterKey, ClusterSettings, DEFAULT_SNAPSHOT_THRESHOLD};
 use super::tests::{at, dbg, http_get_json, http_post, limits, test_service, wait_for};
 use super::{UnifiedPlan, run_with_shutdown};
 
@@ -17,14 +17,22 @@ const NODES: [&str; 3] = ["plane-a", "plane-b", "plane-c"];
 const SECRET: &[u8] = b"unified-plane-cluster-secret-0123456789";
 
 struct PlaneNode {
+    node_id: String,
+    peer_addr: SocketAddr,
+    peers: BTreeMap<String, SocketAddr>,
+    snapshot_threshold: usize,
     service: Arc<crate::api::Service>,
     shutdown: tokio::sync::watch::Sender<bool>,
     supervisor: std::thread::JoinHandle<Result<(), String>>,
     address: String,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 fn start_planes() -> Result<Vec<PlaneNode>, String> {
+    start_planes_with_threshold(super::cluster::DEFAULT_SNAPSHOT_THRESHOLD)
+}
+
+fn start_planes_with_threshold(snapshot_threshold: usize) -> Result<Vec<PlaneNode>, String> {
     let listeners = NODES
         .iter()
         .map(|_| TcpListener::bind("127.0.0.1:0"))
@@ -45,45 +53,108 @@ fn start_planes() -> Result<Vec<PlaneNode>, String> {
             .filter(|(peer, _)| **peer != node_id)
             .map(|(peer, address)| ((*peer).to_owned(), *address))
             .collect();
-        let settings = ClusterSettings::new(
+        let dir = tempfile::tempdir().map_err(dbg)?;
+        planes.push(spawn_plane_in_dir(
             node_id,
             listen,
             peers,
-            ClusterKey::derive(SECRET).map_err(dbg)?,
-        )
-        .with_listener(listener);
-        let dir = tempfile::tempdir().map_err(dbg)?;
-        let service = test_service(dir.path())?;
-        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
-        let plan = UnifiedPlan {
-            service: Arc::clone(&service),
-            addresses: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
-            limits: limits(),
-            has_wal: true,
-            cluster: Some(settings),
-        };
-        let supervisor = std::thread::spawn(move || run_with_shutdown(plan, shutdown_rx));
-        wait_for("plane readiness", || {
-            service
-                .control_plane_snapshot()
-                .is_some_and(|snapshot| at(&snapshot, "/ready") == true)
-        })?;
-        let snapshot = service
-            .control_plane_snapshot()
-            .ok_or("control plane status missing")?;
-        let address = at(&snapshot, "/bound/0")
-            .as_str()
-            .ok_or("bound address missing")?
-            .to_owned();
-        planes.push(PlaneNode {
-            service,
-            shutdown,
-            supervisor,
-            address,
-            _dir: dir,
-        });
+            snapshot_threshold,
+            index == 0,
+            Some(listener),
+            dir,
+        )?);
     }
     Ok(planes)
+}
+
+fn spawn_plane_in_dir(
+    node_id: &str,
+    listen: SocketAddr,
+    peers: BTreeMap<String, SocketAddr>,
+    snapshot_threshold: usize,
+    is_bootstrap: bool,
+    listener: Option<TcpListener>,
+    dir: tempfile::TempDir,
+) -> Result<PlaneNode, String> {
+    let mut settings = ClusterSettings::new(
+        node_id,
+        listen,
+        peers.clone(),
+        ClusterKey::derive(SECRET).map_err(dbg)?,
+    )
+    .with_state_dir(dir.path().join("raft-state"))
+    .with_snapshot_threshold_entries(snapshot_threshold)
+    .with_bootstrap(is_bootstrap);
+    if let Some(bound) = listener {
+        settings = settings.with_listener(bound);
+    }
+    let service = test_service(dir.path())?;
+    let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+    let plan = UnifiedPlan {
+        service: Arc::clone(&service),
+        addresses: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
+        limits: limits(),
+        has_wal: true,
+        cluster: Some(settings),
+    };
+    let supervisor = std::thread::spawn(move || run_with_shutdown(plan, shutdown_rx));
+    wait_for("plane readiness", || {
+        service
+            .control_plane_snapshot()
+            .is_some_and(|snapshot| at(&snapshot, "/ready") == true)
+    })?;
+    let snapshot = service
+        .control_plane_snapshot()
+        .ok_or("control plane status missing")?;
+    let address = at(&snapshot, "/bound/0")
+        .as_str()
+        .ok_or("bound address missing")?
+        .to_owned();
+    Ok(PlaneNode {
+        node_id: node_id.to_owned(),
+        peer_addr: listen,
+        peers,
+        snapshot_threshold,
+        service,
+        shutdown,
+        supervisor,
+        address,
+        dir,
+    })
+}
+
+struct StoppedPlane {
+    node_id: String,
+    peer_addr: SocketAddr,
+    peers: BTreeMap<String, SocketAddr>,
+    snapshot_threshold: usize,
+    dir: tempfile::TempDir,
+}
+
+fn stop_plane_keep_dir(plane: PlaneNode) -> Result<StoppedPlane, String> {
+    let PlaneNode {
+        node_id,
+        peer_addr,
+        peers,
+        snapshot_threshold,
+        shutdown,
+        supervisor,
+        dir,
+        ..
+    } = plane;
+    if shutdown.send(true).is_err() {
+        return Err("supervisor exited before shutdown".to_owned());
+    }
+    supervisor
+        .join()
+        .map_err(|_| "supervisor panicked".to_owned())??;
+    Ok(StoppedPlane {
+        node_id,
+        peer_addr,
+        peers,
+        snapshot_threshold,
+        dir,
+    })
 }
 
 /// `/v1/health` `control_plane.cluster` of every plane.
@@ -411,5 +482,1081 @@ fn single_node_unified_plane_reports_cluster_disabled() -> Result<(), String> {
     supervisor
         .join()
         .map_err(|_| "supervisor panicked".to_owned())??;
+    Ok(())
+}
+
+#[test]
+fn restarted_unified_plane_recovers_durable_raft_state_and_claims() -> Result<(), String> {
+    let mut planes = start_planes()?;
+    let mut health = Vec::new();
+    wait_for("cluster leader agreed", || {
+        health = cluster_health(&planes).unwrap_or_default();
+        agreed_leader(&health).is_some()
+    })?;
+    let leader_idx = agreed_leader(&health).ok_or("no leader")?;
+    let follower_idx = (0..planes.len())
+        .find(|idx| *idx != leader_idx)
+        .ok_or("no follower")?;
+    let leader = planes.get(leader_idx).ok_or("leader missing")?;
+
+    // Commit a claim and a work item on the leader.
+    let (status, claim_res) = http_post(
+        &leader.address,
+        "/v1/claims",
+        &scoped_claim_body("onix/kiln", "crates/restart-a", "restart-holder-a"),
+    )?;
+    assert_eq!(status, 201, "{claim_res}");
+    let (status, work_res) = http_post(
+        &leader.address,
+        "/v1/work/admit",
+        &serde_json::json!({
+            "repository": "onix/kiln",
+            "title": "Restart recovery work item",
+            "requested_outcome": "Survives voter restart",
+            "permitted_paths": ["crates/restart-a"],
+        }),
+    )?;
+    assert_eq!(status, 201, "{work_res}");
+
+    wait_for("all 3 planes apply initial claim and work", || {
+        cluster_health(&planes).is_ok_and(|all| {
+            all.iter()
+                .all(|c| at(c, "/applied_commits") == 2 && at(c, "/apply_halted").is_null())
+        })
+    })?;
+
+    // Stop one follower while retaining its SQLite + raft-state directory.
+    let stopped = stop_plane_keep_dir(planes.remove(follower_idx))?;
+
+    // Commit a second claim while that voter is down.
+    let survivor_leader = planes
+        .get(if leader_idx > follower_idx {
+            leader_idx - 1
+        } else {
+            leader_idx
+        })
+        .ok_or("surviving leader missing")?;
+    let (status, claim2) = http_post(
+        &survivor_leader.address,
+        "/v1/claims",
+        &scoped_claim_body("onix/kiln", "crates/restart-b", "restart-holder-b"),
+    )?;
+    assert_eq!(status, 201, "{claim2}");
+
+    // Restart the stopped plane with the exact same dir (SQLite + raft-state).
+    let restarted = spawn_plane_in_dir(
+        &stopped.node_id,
+        stopped.peer_addr,
+        stopped.peers,
+        stopped.snapshot_threshold,
+        false,
+        None,
+        stopped.dir,
+    )?;
+    planes.insert(follower_idx, restarted);
+
+    wait_for("restarted plane rejoins and catches up", || {
+        cluster_health(&planes).is_ok_and(|all| {
+            all.iter()
+                .all(|c| at(c, "/applied_commits") == 3 && at(c, "/apply_halted").is_null())
+        })
+    })?;
+
+    let restarted_plane = planes.get(follower_idx).ok_or("restarted plane missing")?;
+    assert_eq!(claims_of(restarted_plane, "restart-holder-a")?.len(), 1);
+    assert_eq!(claims_of(restarted_plane, "restart-holder-b")?.len(), 1);
+    let (status, work_list) = http_get_json(&restarted_plane.address, "/v1/work")?;
+    assert_eq!(status, 200, "{work_list}");
+    assert_eq!(
+        at(&work_list, "/ranked")
+            .as_array()
+            .map_or(0, Vec::len),
+        1,
+        "{work_list}"
+    );
+
+    for plane in planes {
+        stop_plane(plane)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn lagging_follower_installs_sqlite_snapshot_and_enforces_pre_compaction_claims_as_leader()
+-> Result<(), String> {
+    const SCOPE_REPO: &str = "onixresearch/kiln";
+    let mut planes = start_planes_with_threshold(4)?;
+    let mut health = Vec::new();
+    wait_for("initial cluster leader agreed", || {
+        health = cluster_health(&planes).unwrap_or_default();
+        agreed_leader(&health).is_some()
+    })?;
+    let leader_idx = agreed_leader(&health).ok_or("no leader")?;
+    let follower_idx = (0..planes.len())
+        .find(|idx| *idx != leader_idx)
+        .ok_or("no follower")?;
+    let target_follower_id = planes
+        .get(follower_idx)
+        .ok_or("follower missing")?
+        .node_id
+        .clone();
+
+    // Commit the pre-compaction claim on Leader 1.
+    let leader = planes.get(leader_idx).ok_or("leader missing")?;
+    let (status, granted) = http_post(
+        &leader.address,
+        "/v1/claims",
+        &scoped_claim_body(SCOPE_REPO, "crates/kiln-fleet", "pre-compaction-holder"),
+    )?;
+    assert_eq!(status, 201, "{granted}");
+    let pre_claim_id = at(&granted, "/claim/identity");
+
+    wait_for("pre-compaction claim applied on all 3 planes", || {
+        cluster_health(&planes).is_ok_and(|all| {
+            all.iter()
+                .all(|c| at(c, "/applied_commits") == 1 && at(c, "/apply_halted").is_null())
+        })
+    })?;
+
+    // Isolate the target follower so it misses subsequent commits and log compaction.
+    planes
+        .get(follower_idx)
+        .ok_or("follower missing")?
+        .service
+        .cluster()
+        .ok_or("follower cluster missing")?
+        .set_isolated(true);
+
+    // Commit 6 more disjoint claims so the leader crosses snapshot_threshold (4)
+    // and compacts its Raft log into a consistent SQLite snapshot.
+    for step in 1..=6 {
+        let (status, resp) = http_post(
+            &leader.address,
+            "/v1/claims",
+            &scoped_claim_body(
+                SCOPE_REPO,
+                &format!("crates/snap-unit-{step}"),
+                &format!("snap-holder-{step}"),
+            ),
+        )?;
+        assert_eq!(status, 201, "claim {step}: {resp}");
+    }
+    let leader_snap_file = leader.dir.path().join("raft-state").join("snapshot-image.bin");
+    wait_for("leader persists SQLite snapshot image", || {
+        leader_snap_file.exists()
+    })?;
+
+    // Heal the isolated follower and verify snapshot catch-up succeeds without halting.
+    planes
+        .get(follower_idx)
+        .ok_or("follower missing")?
+        .service
+        .cluster()
+        .ok_or("follower cluster missing")?
+        .set_isolated(false);
+
+    wait_for("follower installs SQLite snapshot and catches up", || {
+        cluster_health(&planes).is_ok_and(|all| {
+            all.get(follower_idx).is_some_and(|c| {
+                at(c, "/snapshots_installed")
+                    .as_u64()
+                    .is_some_and(|n| n >= 1)
+                    && at(c, "/apply_halted").is_null()
+                    && at(c, "/applied_commits").as_u64().is_some_and(|n| n >= 7)
+            })
+        })
+    })?;
+
+    let healed = planes.get(follower_idx).ok_or("healed follower missing")?;
+    let pre_claims = claims_of(healed, "pre-compaction-holder")?;
+    assert_eq!(pre_claims.len(), 1, "{pre_claims:?}");
+    assert_eq!(
+        pre_claims.first().map(|c| at(c, "/identity")),
+        Some(pre_claim_id)
+    );
+    assert_eq!(claims_of(healed, "snap-holder-6")?.len(), 1);
+
+    // Force elections until the healed follower itself is elected leader,
+    // proving it enforces the pre-compaction claim from its installed SQLite snapshot.
+    let mut elected_target_idx = None;
+    for _round in 0..10 {
+        let mut cur_health = Vec::new();
+        wait_for("converged leader before step-down", || {
+            cur_health = cluster_health(&planes).unwrap_or_default();
+            agreed_leader(&cur_health).is_some()
+        })?;
+        let cur_leader = agreed_leader(&cur_health).ok_or("no converged leader")?;
+        if planes
+            .get(cur_leader)
+            .is_some_and(|p| p.node_id == target_follower_id)
+        {
+            elected_target_idx = Some(cur_leader);
+            break;
+        }
+        let stopped = stop_plane_keep_dir(planes.remove(cur_leader))?;
+        let mut next_health = Vec::new();
+        wait_for("survivors elect successor leader", || {
+            next_health = cluster_health(&planes).unwrap_or_default();
+            agreed_leader(&next_health).is_some()
+        })?;
+        let next_leader = agreed_leader(&next_health).ok_or("no successor leader")?;
+        if planes
+            .get(next_leader)
+            .is_some_and(|p| p.node_id == target_follower_id)
+        {
+            elected_target_idx = Some(next_leader);
+            // Keep the stopped node down so 2 voters remain with target as leader.
+            drop(stopped);
+            break;
+        }
+        // Restart the stopped node so we have 3 nodes again, then depose the other leader.
+        let restarted = spawn_plane_in_dir(
+            &stopped.node_id,
+            stopped.peer_addr,
+            stopped.peers,
+            stopped.snapshot_threshold,
+            false,
+            None,
+            stopped.dir,
+        )?;
+        planes.push(restarted);
+        wait_for("3-node convergence before next step-down", || {
+            cluster_health(&planes)
+                .is_ok_and(|all| agreed_leader(&all).is_some())
+        })?;
+    }
+
+    let healed_leader_idx = elected_target_idx
+        .ok_or("healed follower was not elected leader within 10 failovers")?;
+    let healed_leader = planes.get(healed_leader_idx).ok_or("healed leader missing")?;
+    assert_eq!(healed_leader.node_id, target_follower_id);
+
+    // Pre-compaction claim MUST be enforced with 409 Conflict by the healed leader.
+    let (status, conflict) = http_post(
+        &healed_leader.address,
+        "/v1/claims",
+        &scoped_claim_body(SCOPE_REPO, "crates/kiln-fleet", "post-snapshot-intruder"),
+    )?;
+    assert_eq!(status, 409, "{conflict}");
+
+    // New disjoint claim succeeds under the healed leader's fence.
+    let (status, fresh) = http_post(
+        &healed_leader.address,
+        "/v1/claims",
+        &scoped_claim_body(SCOPE_REPO, "crates/post-snap-ok", "post-snapshot-holder"),
+    )?;
+    assert_eq!(status, 201, "{fresh}");
+
+    for plane in planes {
+        stop_plane(plane)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn swarm_merge_train_decision_and_token_mutations_replicate_across_failover() -> Result<(), String>
+{
+    let mut planes = start_planes()?;
+    let mut health = Vec::new();
+    wait_for("cluster leader agreed", || {
+        health = cluster_health(&planes).unwrap_or_default();
+        agreed_leader(&health).is_some()
+    })?;
+    let leader_idx = agreed_leader(&health).ok_or("no leader")?;
+    let leader_health = health.get(leader_idx).ok_or("leader health missing")?;
+    let old_term = at(leader_health, "/term").as_u64().ok_or("term missing")?;
+    let old_token = at(leader_health, "/fencing_token")
+        .as_u64()
+        .ok_or("fencing token missing")?;
+
+    // Verify followers refuse all newly replicated control-plane routes with 503.
+    let follower_idx = (0..planes.len())
+        .find(|idx| *idx != leader_idx)
+        .ok_or("no follower")?;
+    let follower = planes.get(follower_idx).ok_or("follower missing")?;
+    let dummy_id = "a".repeat(64);
+    for route in [
+        "/v1/swarms".to_owned(),
+        "/v1/merge-train/enqueue".to_owned(),
+        "/v1/merge-train/pause".to_owned(),
+        "/v1/disruption-budgets".to_owned(),
+        "/v1/tokens".to_owned(),
+        "/v1/machines/britton-desktop/spec".to_owned(),
+        format!("/v1/decisions/{dummy_id}/answer"),
+        "/v1/approvals/apr-1/approve".to_owned(),
+        "/v1/dispatch/pause".to_owned(),
+    ] {
+        let (status, body) = http_post(&follower.address, &route, &serde_json::json!({}))?;
+        assert_eq!(status, 503, "{route}: {body}");
+        assert_eq!(
+            at(&body, "/code"),
+            "fleet_cluster_not_leader",
+            "{route}: {body}"
+        );
+    }
+
+    let leader = planes.get(leader_idx).ok_or("leader missing")?;
+
+    // 1. Swarm creation + member spawn + board post.
+    let (status, swarm_created) = http_post(
+        &leader.address,
+        "/v1/swarms",
+        &serde_json::json!({
+            "title": "HA failover swarm",
+            "allowed_scopes": ["onix/kiln crates/kiln-fleet"],
+        }),
+    )?;
+    assert_eq!(status, 201, "{swarm_created}");
+    assert_eq!(
+        at(&swarm_created, "/cluster_commit/fencing_token"),
+        old_token
+    );
+    let swarm_id = at(&swarm_created, "/swarm/identity")
+        .as_str()
+        .ok_or("swarm identity missing")?
+        .to_owned();
+    let (status, member_spawned) = http_post(
+        &leader.address,
+        &format!("/v1/swarms/{swarm_id}/members"),
+        &serde_json::json!({
+            "name": "worker-ha",
+            "role": "author",
+            "scope": "onix/kiln crates/kiln-fleet",
+            "harness": "omp",
+            "model": "claude-sonnet-4-6",
+            "brief": "verify replication",
+        }),
+    )?;
+    assert_eq!(status, 201, "{member_spawned}");
+    let (status, board_posted) = http_post(
+        &leader.address,
+        &format!("/v1/swarms/{swarm_id}/board"),
+        &serde_json::json!({
+            "sender": "worker-ha",
+            "kind": "status",
+            "body": "replicated board entry #1",
+        }),
+    )?;
+    assert_eq!(status, 201, "{board_posted}");
+
+    // 2. Merge-train enqueue + pause.
+    let now_ms = (leader.service.clock)();
+    let (status, enqueued) = http_post(
+        &leader.address,
+        "/v1/merge-train/enqueue",
+        &serde_json::json!({
+            "actor": "brittonr",
+            "pr_number": 42,
+            "repository": "onix/kiln",
+            "head_sha": "a".repeat(40),
+            "author": "brittonr",
+            "reviewed": true,
+            "last_green_ms": now_ms,
+        }),
+    )?;
+    assert_eq!(status, 200, "{enqueued}");
+    assert_eq!(at(&enqueued, "/cluster_commit/fencing_token"), old_token);
+    let (status, paused) = http_post(
+        &leader.address,
+        "/v1/merge-train/pause",
+        &serde_json::json!({ "actor": "brittonr", "reason": "ha failover check" }),
+    )?;
+    assert_eq!(status, 200, "{paused}");
+
+    // 3. Disruption budget + machine spec.
+    let (status, budget_resp) = http_post(
+        &leader.address,
+        "/v1/disruption-budgets",
+        &serde_json::json!({
+            "disruption_budgets": [{
+                "name": "control-plane",
+                "hosts": ["britton-desktop"],
+                "max_unavailable": 0
+            }]
+        }),
+    )?;
+    assert_eq!(status, 200, "{budget_resp}");
+    let (status, spec_resp) = http_post(
+        &leader.address,
+        "/v1/machines/britton-desktop/spec",
+        &serde_json::json!({
+            "target_rev": "b".repeat(40),
+            "target_flake_ref": "github:OnixComputer/onix-core/main",
+        }),
+    )?;
+    assert_eq!(status, 200, "{spec_resp}");
+
+    // 4. API token creation: plaintext must be returned on leader and NEVER written to raft-log.json.
+    let (status, token_resp) = http_post(
+        &leader.address,
+        "/v1/tokens",
+        &serde_json::json!({
+            "label": "ha-failover-token",
+            "owner": "brittonr",
+            "role": "read_only",
+        }),
+    )?;
+    assert_eq!(status, 201, "{token_resp}");
+    let plaintext_token = at(&token_resp, "/token")
+        .as_str()
+        .ok_or("plaintext token missing")?
+        .to_owned();
+    let token_id = at(&token_resp, "/record/token_id")
+        .as_str()
+        .ok_or("token_id missing")?
+        .to_owned();
+    assert_eq!(at(&token_resp, "/cluster_commit/fencing_token"), old_token);
+
+    // 5. Replicated decision answer (deterministic 404 still commits through Raft with receipt).
+    let (status, decision_resp) = http_post(
+        &leader.address,
+        &format!("/v1/decisions/{dummy_id}/answer"),
+        &serde_json::json!({ "text": "approved" }),
+    )?;
+    assert_eq!(status, 404, "{decision_resp}");
+    assert_eq!(
+        at(&decision_resp, "/cluster_commit/fencing_token"),
+        old_token
+    );
+
+    // 6. Replicated live-policy reload (`POST /v1/config/reload`) survives failover.
+    let (status, reload_resp) = http_post(
+        &leader.address,
+        "/v1/config/reload",
+        &serde_json::json!({
+            "autonomous_reconcile": true,
+            "auto_remediate": true,
+        }),
+    )?;
+    assert_eq!(status, 200, "{reload_resp}");
+    assert_eq!(
+        at(&reload_resp, "/cluster_commit/fencing_token"),
+        old_token
+    );
+    assert_eq!(at(&reload_resp, "/policy/autonomous_reconcile"), true);
+    assert_eq!(at(&reload_resp, "/policy/auto_remediate"), true);
+
+    // Verify plaintext token secret never entered the persisted Raft log on disk.
+    let log_bytes =
+        std::fs::read(leader.dir.path().join("raft-state").join("raft-log.json")).map_err(dbg)?;
+    let log_text = String::from_utf8_lossy(&log_bytes);
+    assert!(
+        !log_text.contains(&plaintext_token),
+        "plaintext API token leaked into raft-log.json!"
+    );
+
+    // Wait for all 3 planes to apply all 10 commits.
+    wait_for("all 3 planes apply all replicated mutations", || {
+        cluster_health(&planes).is_ok_and(|all| {
+            all.iter()
+                .all(|c| at(c, "/applied_commits") == 10 && at(c, "/apply_halted").is_null())
+        })
+    })?;
+
+    // Kill Leader 1!
+    stop_plane(planes.remove(leader_idx))?;
+
+    // Survivors elect Leader 2 under a strictly higher term and fencing token.
+    let mut survivors_health = Vec::new();
+    wait_for("survivors elect new leader after failover", || {
+        survivors_health = cluster_health(&planes).unwrap_or_default();
+        agreed_leader(&survivors_health).is_some_and(|idx| {
+            survivors_health.get(idx).is_some_and(|c| {
+                at(c, "/term").as_u64().is_some_and(|t| t > old_term)
+            })
+        })
+    })?;
+    let new_leader_idx = agreed_leader(&survivors_health).ok_or("no new leader")?;
+    let new_token = at(
+        survivors_health
+            .get(new_leader_idx)
+            .ok_or("new leader health missing")?,
+        "/fencing_token",
+    )
+    .as_u64()
+    .ok_or("new fencing token missing")?;
+    assert!(new_token > old_token);
+    let new_leader = planes.get(new_leader_idx).ok_or("new leader missing")?;
+
+    // Verify every replicated store survived failover on Leader 2!
+    let new_policy = new_leader.service.live_policy_snapshot();
+    assert!(
+        new_policy.autonomous_reconcile && new_policy.auto_remediate,
+        "live_policy toggles must survive leader failover: {new_policy:?}"
+    );
+
+    let (status, swarms) = http_get_json(&new_leader.address, "/v1/swarms")?;
+    assert_eq!(status, 200, "{swarms}");
+    assert_eq!(at(&swarms, "/swarms/0/identity"), swarm_id, "{swarms}");
+
+    let (status, board) =
+        http_get_json(&new_leader.address, &format!("/v1/swarms/{swarm_id}/board"))?;
+    assert_eq!(status, 200, "{board}");
+    assert!(
+        board
+            .to_string()
+            .contains("replicated board entry #1"),
+        "{board}"
+    );
+
+    let (status, mt_status) = http_get_json(&new_leader.address, "/v1/merge-train/status")?;
+    assert_eq!(status, 200, "{mt_status}");
+    assert_eq!(at(&mt_status, "/paused"), true, "{mt_status}");
+    assert_eq!(
+        at(&mt_status, "/queue/0/entry/pr_number"),
+        42,
+        "{mt_status}"
+    );
+
+    let (status, budgets) = http_get_json(&new_leader.address, "/v1/disruption-budgets")?;
+    assert_eq!(status, 200, "{budgets}");
+    assert_eq!(
+        at(&budgets, "/disruption_budgets/0/name"),
+        "control-plane",
+        "{budgets}"
+    );
+
+    let (status, tokens) = http_get_json(&new_leader.address, "/v1/tokens")?;
+    assert_eq!(status, 200, "{tokens}");
+    assert_eq!(at(&tokens, "/tokens/0/token_id"), token_id, "{tokens}");
+
+    // Follow-up mutations on Leader 2 replicate under the strictly higher fence!
+    let (status, resumed) = http_post(
+        &new_leader.address,
+        "/v1/merge-train/resume",
+        &serde_json::json!({ "actor": "brittonr" }),
+    )?;
+    assert_eq!(status, 200, "{resumed}");
+    assert_eq!(at(&resumed, "/cluster_commit/fencing_token"), new_token);
+
+    let (status, revoked) = http_post(
+        &new_leader.address,
+        &format!("/v1/tokens/{token_id}/revoke"),
+        &serde_json::json!({}),
+    )?;
+    assert_eq!(status, 200, "{revoked}");
+    assert_eq!(at(&revoked, "/cluster_commit/fencing_token"), new_token);
+
+    wait_for("surviving follower converges on post-failover mutations", || {
+        planes.iter().all(|plane| {
+            http_get_json(&plane.address, "/v1/merge-train/status")
+                .is_ok_and(|(st, body)| st == 200 && at(&body, "/paused") == false)
+        })
+    })?;
+
+    for plane in planes {
+        stop_plane(plane)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn genesis_bootstrap_seeding_and_unseeded_quorum_fencing() -> Result<(), String> {
+    const SCOPE_REPO: &str = "onixresearch/kiln";
+    let ids = ["seed-a", "follower-b", "follower-c"];
+    let listeners: Vec<TcpListener> = (0..3)
+        .map(|_| TcpListener::bind("127.0.0.1:0"))
+        .collect::<Result<_, _>>()
+        .map_err(dbg)?;
+    let addresses: Vec<SocketAddr> = listeners
+        .iter()
+        .map(TcpListener::local_addr)
+        .collect::<Result<_, _>>()
+        .map_err(dbg)?;
+    let peers_for = |index: usize| -> BTreeMap<String, SocketAddr> {
+        let self_id = ids.get(index).copied().unwrap_or_default();
+        ids.iter()
+            .zip(&addresses)
+            .filter(|(peer, _)| **peer != self_id)
+            .map(|(peer, address)| ((*peer).to_owned(), *address))
+            .collect()
+    };
+
+    // Prepare Node A's directory with a pre-existing claim in SQLite (simulating
+    // single-node -> 3-node HA cutover on britton-desktop) and empty raft-state.
+    let dir_a = tempfile::tempdir().map_err(dbg)?;
+    {
+        let pre_service = test_service(dir_a.path())?;
+        let req = crate::http::Request {
+            method: "POST".to_owned(),
+            path: "/v1/claims".to_owned(),
+            query: None,
+            authorization: None,
+            if_none_match: None,
+            body: serde_json::to_vec(&scoped_claim_body(
+                SCOPE_REPO,
+                "crates/kiln-fleet",
+                "pre-existing-holder",
+            ))
+            .map_err(dbg)?,
+        };
+        let resp = pre_service.route("britton-desktop", &req, crate::log::now_ms());
+        assert_eq!(resp.status, 201, "{}", resp.body);
+        assert!(
+            pre_service.store.has_existing_state()?,
+            "pre-existing SQLite DB must report has_existing_state == true"
+        );
+    }
+
+    // 1. Refusal check: starting Node A at Raft genesis on a non-empty SQLite DB
+    //    WITHOUT `--cluster-bootstrap` MUST fail immediately.
+    let bad_settings = ClusterSettings::new(
+        "seed-a",
+        *addresses.first().ok_or("addr a missing")?,
+        peers_for(0),
+        ClusterKey::derive(SECRET).map_err(dbg)?,
+    )
+    .with_state_dir(dir_a.path().join("raft-state"))
+    .with_bootstrap(false);
+    let probe_service = test_service(dir_a.path())?;
+    let refused = crate::orchestrate::plane::cluster::ClusterCoordinator::start_with_snapshotter(
+        bad_settings,
+        probe_service.replica_applier(),
+        probe_service.replica_snapshotter(),
+    );
+    assert!(
+        refused.is_err(),
+        "genesis node with existing SQLite state and bootstrap=false must refuse startup"
+    );
+
+    let mut listener_iter = listeners.into_iter();
+    let listener_a = listener_iter.next().ok_or("listener a missing")?;
+    let listener_b = listener_iter.next().ok_or("listener b missing")?;
+    let listener_c = listener_iter.next().ok_or("listener c missing")?;
+
+    // 2. Out-of-order cutover check (#23): start empty Nodes B & C FIRST without
+    //    `--cluster-bootstrap`. Even though 2/3 nodes are online, unseeded nodes
+    //    must NOT campaign or elect a leader over empty state!
+    let dir_b = tempfile::tempdir().map_err(dbg)?;
+    let dir_c = tempfile::tempdir().map_err(dbg)?;
+    let plane_b = spawn_plane_in_dir(
+        "follower-b",
+        *addresses.get(1).ok_or("addr b missing")?,
+        peers_for(1),
+        DEFAULT_SNAPSHOT_THRESHOLD,
+        false,
+        Some(listener_b),
+        dir_b,
+    )?;
+    let plane_c = spawn_plane_in_dir(
+        "follower-c",
+        *addresses.get(2).ok_or("addr c missing")?,
+        peers_for(2),
+        DEFAULT_SNAPSHOT_THRESHOLD,
+        false,
+        Some(listener_c),
+        dir_c,
+    )?;
+    let mut planes = vec![plane_b, plane_c];
+
+    // Wait across > 20 ticks (well beyond election_max_ticks = 12 * 25ms = 300ms).
+    std::thread::sleep(std::time::Duration::from_millis(650));
+    let unseeded_health = cluster_health(&planes)?;
+    assert_eq!(
+        agreed_leader(&unseeded_health),
+        None,
+        "unseeded followers B & C must NOT form a leader before bootstrap seed arrives: {unseeded_health:?}"
+    );
+    for c in &unseeded_health {
+        assert_eq!(
+            at(c, "/term"),
+            0,
+            "unseeded follower must stay at term 0 before bootstrap seed arrives: {c}"
+        );
+    }
+    let (status, refused_claim) = http_post(
+        &planes.first().ok_or("plane b missing")?.address,
+        "/v1/claims",
+        &scoped_claim_body(SCOPE_REPO, "crates/kiln-fleet", "premature-caller"),
+    )?;
+    assert_eq!(status, 503, "unseeded follower must refuse writes: {refused_claim}");
+
+    // 3. Now start Node A with pre-existing claims + `--cluster-bootstrap`!
+    let plane_a = spawn_plane_in_dir(
+        "seed-a",
+        *addresses.first().ok_or("addr a missing")?,
+        peers_for(0),
+        DEFAULT_SNAPSHOT_THRESHOLD,
+        true,
+        Some(listener_a),
+        dir_a,
+    )?;
+    planes.insert(0, plane_a);
+
+    // Node A must win leadership, capture genesis snapshot, and seed B & C!
+    let mut health = Vec::new();
+    wait_for("bootstrap seed A elected and followers B & C seeded", || {
+        health = cluster_health(&planes).unwrap_or_default();
+        agreed_leader(&health) == Some(0)
+            && health.get(1).is_some_and(|c| {
+                at(c, "/snapshots_installed")
+                    .as_u64()
+                    .is_some_and(|n| n >= 1)
+            })
+            && health.get(2).is_some_and(|c| {
+                at(c, "/snapshots_installed")
+                    .as_u64()
+                    .is_some_and(|n| n >= 1)
+            })
+    })?;
+
+    // Followers B and C must now hold Node A's pre-existing claim!
+    for idx in [0usize, 1, 2] {
+        let plane = planes.get(idx).ok_or("plane missing")?;
+        assert_eq!(
+            claims_of(plane, "pre-existing-holder")?.len(),
+            1,
+            "node {} must hold bootstrap seed's pre-existing claim",
+            plane.node_id
+        );
+    }
+
+    // Kill bootstrap Node A; B or C must become leader and ENFORCE A's pre-existing claim!
+    stop_plane(planes.remove(0))?;
+    let mut survivor_health = Vec::new();
+    wait_for("seeded follower becomes leader after A stops", || {
+        survivor_health = cluster_health(&planes).unwrap_or_default();
+        agreed_leader(&survivor_health).is_some()
+    })?;
+    let new_leader_idx = agreed_leader(&survivor_health).ok_or("no survivor leader")?;
+    let new_leader = planes.get(new_leader_idx).ok_or("survivor leader missing")?;
+    let (status, conflict) = http_post(
+        &new_leader.address,
+        "/v1/claims",
+        &scoped_claim_body(SCOPE_REPO, "crates/kiln-fleet", "challenger-after-cutover"),
+    )?;
+    assert_eq!(
+        status, 409,
+        "seeded survivor leader must reject overlapping claim with 409: {conflict}"
+    );
+
+    for plane in planes {
+        stop_plane(plane)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn crash_window_sqlite_cursor_prevents_double_apply() -> Result<(), String> {
+    let mut planes = start_planes_with_threshold(DEFAULT_SNAPSHOT_THRESHOLD)?;
+    let mut health = Vec::new();
+    wait_for("cluster leader ready", || {
+        health = cluster_health(&planes).unwrap_or_default();
+        agreed_leader(&health).is_some()
+    })?;
+    let leader_idx = agreed_leader(&health).ok_or("no leader")?;
+    let follower_idx = (0..planes.len())
+        .find(|idx| *idx != leader_idx)
+        .ok_or("no follower")?;
+    let leader = planes.get(leader_idx).ok_or("leader missing")?;
+
+    let (status, created) = http_post(
+        &leader.address,
+        "/v1/claims",
+        &scoped_claim_body("onix/kiln", "crates/cursor-test", "cursor-holder"),
+    )?;
+    assert_eq!(status, 201, "{created}");
+
+    wait_for("all 3 planes apply commit and advance SQLite cursor", || {
+        cluster_health(&planes).is_ok_and(|all| {
+            all.iter()
+                .all(|c| at(c, "/applied_commits") == 1 && at(c, "/apply_halted").is_null())
+        })
+    })?;
+
+    // Verify SQLite cursor was persisted on the follower before stopping it.
+    let follower_plane = planes.get(follower_idx).ok_or("follower missing")?;
+    let (cursor_idx, cursor_tok) = follower_plane.service.store.read_raft_applied_cursor()?;
+    assert!(
+        cursor_idx >= 2 && cursor_tok > 0,
+        "SQLite raft_applied_cursor must advance on apply: ({cursor_idx}, {cursor_tok})"
+    );
+
+    // Stop follower and simulate a crash AFTER SQLite apply+cursor write and
+    // BEFORE hard-state.json updated `store_applied_index` (rewind it to 0).
+    let stopped = stop_plane_keep_dir(planes.remove(follower_idx))?;
+    let hard_state_path = stopped.dir.path().join("raft-state").join("hard-state.json");
+    let raw = std::fs::read(&hard_state_path).map_err(dbg)?;
+    let mut doc: serde_json::Value = serde_json::from_slice(&raw).map_err(dbg)?;
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert("store_applied_index".to_owned(), serde_json::json!(0));
+    }
+    std::fs::write(&hard_state_path, serde_json::to_vec(&doc).map_err(dbg)?).map_err(dbg)?;
+
+    // Restart the follower: recovery MUST reconcile store_applied_index from
+    // SQLite's raft_applied_cursor without double-applying the already-applied entry!
+    let restarted = spawn_plane_in_dir(
+        &stopped.node_id,
+        stopped.peer_addr,
+        stopped.peers,
+        stopped.snapshot_threshold,
+        false,
+        None,
+        stopped.dir,
+    )?;
+    let restarted_health = http_get_json(&restarted.address, "/v1/health")?.1;
+    // applied_commits must remain 1 (NOT incremented to 2 by a double-apply during replay).
+    assert_eq!(
+        at(&restarted_health, "/control_plane/cluster/applied_commits"),
+        1,
+        "SQLite cursor must prevent double-apply during crash recovery: {restarted_health}"
+    );
+    assert!(
+        at(&restarted_health, "/control_plane/cluster/apply_halted").is_null(),
+        "{restarted_health}"
+    );
+    assert_eq!(claims_of(&restarted, "cursor-holder")?.len(), 1);
+    planes.insert(follower_idx, restarted);
+
+    for plane in planes {
+        stop_plane(plane)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn admin_bearer_token_from_non_operator_peer_cannot_escalate_in_cluster_mode() -> Result<(), String>
+{
+    let planes = start_planes_with_threshold(DEFAULT_SNAPSHOT_THRESHOLD)?;
+    let mut health = Vec::new();
+    wait_for("cluster leader ready", || {
+        health = cluster_health(&planes).unwrap_or_default();
+        agreed_leader(&health).is_some()
+    })?;
+    let leader_idx = agreed_leader(&health).ok_or("no leader")?;
+    let leader = planes.get(leader_idx).ok_or("leader missing")?;
+
+    // Acquire a claim held by `claim-owner-host` (operator `desktop` in config).
+    let owner_principal = kiln_fleet_core::multi_user::PrincipalIdentity {
+        machine: "claim-owner-host".to_owned(),
+        user_login: None,
+        token_id: None,
+        role: kiln_fleet_core::tokens::TokenRole::ReadOnly,
+        allowed_repos: Vec::new(),
+    };
+    let acquire_req = crate::http::Request {
+        method: "POST".to_owned(),
+        path: "/v1/claims".to_owned(),
+        query: None,
+        authorization: None,
+        if_none_match: None,
+        body: scoped_claim_body("onix/kiln", "crates/auth-parity", "owner-session")
+            .to_string()
+            .into_bytes(),
+    };
+    let created = leader
+        .service
+        .route_with_principal(&owner_principal, &acquire_req, 1_000_000);
+    assert_eq!(created.status, 201, "owner acquire: {}", created.body);
+    let claim_id = at(&created.body, "/claim/identity")
+        .as_str()
+        .ok_or("claim identity missing")?
+        .to_owned();
+
+    // An Admin bearer token presented from a NON-operator machine (`worker-host`)
+    // must NOT be promoted to `is_operator = true` during Raft apply (exact
+    // single-node parity: holder_check checks `config.is_operator(machine)`).
+    let non_op_admin_token = kiln_fleet_core::multi_user::PrincipalIdentity {
+        machine: "worker-host".to_owned(),
+        user_login: Some("ci-bot".to_owned()),
+        token_id: Some("tok_admin_1".to_owned()),
+        role: kiln_fleet_core::tokens::TokenRole::Admin,
+        allowed_repos: vec!["*".to_owned()],
+    };
+    let release_req = crate::http::Request {
+        method: "POST".to_owned(),
+        path: format!("/v1/claims/{claim_id}/release"),
+        query: None,
+        authorization: None,
+        if_none_match: None,
+        body: serde_json::json!({ "fence": 1, "note": "unauthorized release attempt" })
+            .to_string()
+            .into_bytes(),
+    };
+    let refused =
+        leader
+            .service
+            .route_with_principal(&non_op_admin_token, &release_req, 1_001_000);
+    assert_eq!(
+        refused.status, 403,
+        "admin bearer token from non-operator peer must not bypass holder_check in cluster mode: {}",
+        refused.body
+    );
+
+    // An actual configured operator machine (`britton-desktop`) succeeds and replicates.
+    let operator_principal = kiln_fleet_core::multi_user::PrincipalIdentity {
+        machine: "britton-desktop".to_owned(),
+        user_login: None,
+        token_id: None,
+        role: kiln_fleet_core::tokens::TokenRole::Admin,
+        allowed_repos: vec!["*".to_owned()],
+    };
+    let released =
+        leader
+            .service
+            .route_with_principal(&operator_principal, &release_req, 1_002_000);
+    assert_eq!(
+        released.status, 200,
+        "configured operator machine must succeed releasing claim: {}",
+        released.body
+    );
+
+    for plane in planes {
+        stop_plane(plane)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_sqlite_cursor_at_genesis_refused_without_bootstrap_and_reset_with_bootstrap()
+-> Result<(), String> {
+    let dir_stale = tempfile::tempdir().map_err(dbg)?;
+    let svc_seed = test_service(dir_stale.path())?;
+    // Pre-populate a stale high Raft apply cursor with empty `raft-state`.
+    svc_seed.store.write_raft_applied_cursor(500, 100)?;
+    assert_eq!(svc_seed.store.read_raft_applied_cursor()?, (500, 100));
+
+    let listener_a = TcpListener::bind("127.0.0.1:0").map_err(dbg)?;
+    let listener_b = TcpListener::bind("127.0.0.1:0").map_err(dbg)?;
+    let listener_c = TcpListener::bind("127.0.0.1:0").map_err(dbg)?;
+    let addr_a = listener_a.local_addr().map_err(dbg)?;
+    let addr_b = listener_b.local_addr().map_err(dbg)?;
+    let addr_c = listener_c.local_addr().map_err(dbg)?;
+    let peers_a = BTreeMap::from([
+        ("stale-b".to_owned(), addr_b),
+        ("stale-c".to_owned(), addr_c),
+    ]);
+
+    // 1. Without `--cluster-bootstrap`, a non-zero SQLite cursor at genesis MUST fail fast.
+    let settings = ClusterSettings::new(
+        "stale-a",
+        addr_a,
+        peers_a.clone(),
+        ClusterKey::derive(SECRET).map_err(dbg)?,
+    )
+    .with_state_dir(dir_stale.path().join("raft-state"))
+    .with_bootstrap(false)
+    .with_listener(listener_a.try_clone().map_err(dbg)?);
+    let start_err = super::cluster::ClusterCoordinator::start_with_snapshotter(
+        settings,
+        svc_seed.replica_applier(),
+        svc_seed.replica_snapshotter(),
+    );
+    assert!(
+        start_err.is_err(),
+        "starting non-bootstrap node with stale SQLite cursor (500, 100) at genesis must fail"
+    );
+
+    // 2. With `--cluster-bootstrap`, genesis resets the stale SQLite cursor to (0, 0)
+    // so new commits at low log indices apply cleanly instead of silently no-oping!
+    let dir_b = tempfile::tempdir().map_err(dbg)?;
+    let dir_c = tempfile::tempdir().map_err(dbg)?;
+    let peers_b = BTreeMap::from([
+        ("stale-a".to_owned(), addr_a),
+        ("stale-c".to_owned(), addr_c),
+    ]);
+    let peers_c = BTreeMap::from([
+        ("stale-a".to_owned(), addr_a),
+        ("stale-b".to_owned(), addr_b),
+    ]);
+    let plane_a = spawn_plane_in_dir(
+        "stale-a",
+        addr_a,
+        peers_a,
+        DEFAULT_SNAPSHOT_THRESHOLD,
+        true,
+        Some(listener_a),
+        dir_stale,
+    )?;
+    let plane_b = spawn_plane_in_dir(
+        "stale-b",
+        addr_b,
+        peers_b,
+        DEFAULT_SNAPSHOT_THRESHOLD,
+        false,
+        Some(listener_b),
+        dir_b,
+    )?;
+    let plane_c = spawn_plane_in_dir(
+        "stale-c",
+        addr_c,
+        peers_c,
+        DEFAULT_SNAPSHOT_THRESHOLD,
+        false,
+        Some(listener_c),
+        dir_c,
+    )?;
+    let planes = vec![plane_a, plane_b, plane_c];
+    let mut health = Vec::new();
+    wait_for("bootstrapped cluster elects leader after cursor reset", || {
+        health = cluster_health(&planes).unwrap_or_default();
+        agreed_leader(&health) == Some(0)
+            && health
+                .get(1)
+                .is_some_and(|c| at(c, "/snapshots_installed").as_u64().unwrap_or(0) >= 1)
+    })?;
+
+    let leader = planes.first().ok_or("leader missing")?;
+    let (status, created) = http_post(
+        &leader.address,
+        "/v1/claims",
+        &scoped_claim_body("onix/kiln", "crates/post-reset", "post-reset-holder"),
+    )?;
+    assert_eq!(
+        status, 201,
+        "commit at low log index after bootstrap cursor reset must apply (not silently already_applied): {created}"
+    );
+    assert_eq!(claims_of(leader, "post-reset-holder")?.len(), 1);
+
+    for plane in planes {
+        stop_plane(plane)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn two_phase_crash_intent_cursor_reconciles_unfinalized_sqlite_commit() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(dbg)?;
+    let svc = test_service(dir.path())?;
+    let store = &svc.store;
+
+    // Record apply intent for entry (7, 42) BEFORE mutating SQLite.
+    store.begin_raft_apply_cursor(7, 42)?;
+    // If process crashed BEFORE SQLite mutation, state signature matches -> cursor stays (0, 0).
+    assert_eq!(
+        store.read_raft_applied_cursor()?,
+        (0, 0),
+        "crash before SQLite commit must leave cursor at (0, 0) so recovery replays entry 7"
+    );
+
+    // Now simulate SQLite mutation committing, followed by crash BEFORE write_raft_applied_cursor.
+    let mut coordinator = store.open_coordinator()?;
+    let scope = kiln_fleet_core::parse_scope_text("onix/kiln crates/crash-intent")
+        .map_err(|err| err.message)?;
+    let _ = coordinator.fleet_claim(
+        kiln_fleet_core::ClaimCommand::Acquire {
+            scope,
+            holder: kiln_fleet_core::FleetAgent {
+                tool: "codex".to_owned(),
+                host: "desktop".to_owned(),
+                session: "crash-intent-session".to_owned(),
+            },
+            purpose: "verify crash intent reconciliation".to_owned(),
+            lease_ms: 600_000,
+            attempt: None,
+        },
+        1_000_000,
+        "desktop",
+        &[],
+    )?;
+    drop(coordinator);
+
+    // Recovery reads the cursor: state signature diverged from pending_state_sig,
+    // so the committed mutation is recognized and promoted to (7, 42)!
+    assert_eq!(
+        store.read_raft_applied_cursor()?,
+        (7, 42),
+        "crash after SQLite commit and before cursor finalize must promote pending cursor (7, 42)"
+    );
     Ok(())
 }

@@ -17,22 +17,27 @@
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
+use std::sync::Arc;
 
 use molten_raft_core::model::{Message, ReplicaMessageEnvelope, ReplicaSnapshot, ReplicatedEntry};
 use serde::{Deserialize, Serialize};
 
 use super::RaftClusterError;
 use super::fence::CommitRecord;
+use super::storage::{SnapshotImage, SnapshotImageMeta};
 
 /// Upper bound on one encoded peer frame. An `AppendEntries` frame carries at
-/// most `MAX_REPLICA_MESSAGE_ENTRIES` entries plus their commit records.
-pub const MAX_PEER_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// most `MAX_REPLICA_MESSAGE_ENTRIES` entries plus their commit records, and an
+/// `InstallSnapshot` / genesis-seed frame carries one bounded BLAKE3-verified
+/// store snapshot as a raw binary attachment (up to 72 MiB raw bundle + header).
+pub const MAX_PEER_FRAME_BYTES: usize = 80 * 1024 * 1024;
 /// Minimum length of the shared cluster secret a [`ClusterKey`] derives from.
 pub const MIN_CLUSTER_SECRET_BYTES: usize = 32;
 const CLUSTER_KEY_CONTEXT: &str =
     "kiln-fleet 2026-12-07 unified-plane raft-cluster tcp frame authentication v1";
 const FRAME_TAG_BYTES: usize = blake3::OUT_LEN;
 const FRAME_LENGTH_BYTES: usize = 4;
+const FRAME_META_LEN_BYTES: usize = 4;
 const FRAME_PREFIX_BYTES: usize = FRAME_TAG_BYTES + FRAME_LENGTH_BYTES;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -625,24 +630,96 @@ impl From<WireEnvelope> for ReplicaMessageEnvelope {
     }
 }
 
-/// One frame on a persistent one-way peer connection: a Raft envelope plus
-/// the fenced commit records whose content refs its `AppendEntries` entries
-/// commit.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Genesis state snapshot transferred on the dedicated snapshot lane from a
+/// `--cluster-bootstrap` leader to unseeded followers so they install the
+/// bootstrap node's pre-existing SQLite + companion store state before applying
+/// any replicated log entries.
+#[derive(Clone, Debug)]
+pub struct GenesisSeed {
+    pub snapshot_index: u64,
+    pub term: u64,
+    pub application_state_ref: String,
+    pub image: Arc<SnapshotImage>,
+}
+
+/// One frame on a peer connection: a Raft envelope plus the fenced commit
+/// records whose content refs its `AppendEntries` entries commit, and (on the
+/// dedicated snapshot lane) an `Arc`-shared verified store snapshot image
+/// transmitted as a raw binary attachment under the same BLAKE3 MAC.
+#[derive(Clone, Debug)]
 pub struct PeerFrame {
     pub envelope: WireEnvelope,
     pub records: Vec<CommitRecord>,
+    pub snapshot_image: Option<Arc<SnapshotImage>>,
+    pub genesis_seed: Option<GenesisSeed>,
+    pub bootstrap_seed: bool,
+    pub sender_seeded: bool,
 }
 
-/// Encode, authenticate under `key`, and write one frame.
+#[derive(Serialize, Deserialize)]
+struct GenesisSeedHeader {
+    snapshot_index: u64,
+    term: u64,
+    application_state_ref: String,
+    meta: SnapshotImageMeta,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PeerFrameHeader {
+    envelope: WireEnvelope,
+    records: Vec<CommitRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_meta: Option<SnapshotImageMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    genesis_seed_header: Option<GenesisSeedHeader>,
+    #[serde(default)]
+    bootstrap_seed: bool,
+    #[serde(default)]
+    sender_seeded: bool,
+}
+
+/// Encode, authenticate under `key`, and write one frame using raw binary
+/// attachment layout:
+/// `tag[32] | total_len[4, BE] | meta_len[4, BE] | meta_json | raw_attachment`.
 pub fn write_frame(
     stream: &mut TcpStream,
     key: &ClusterKey,
     frame: &PeerFrame,
 ) -> Result<(), RaftClusterError> {
-    let mut bytes = vec![0_u8; FRAME_PREFIX_BYTES];
-    serde_json::to_writer(&mut bytes, frame)
-        .map_err(|err| RaftClusterError::Codec(format!("encode peer frame: {err}")))?;
+    let mut raw_attachment = Vec::new();
+    let (snapshot_meta, genesis_seed_header) = if let Some(image) = &frame.snapshot_image {
+        (Some(image.write_binary_attachment(&mut raw_attachment)), None)
+    } else if let Some(seed) = &frame.genesis_seed {
+        let meta = seed.image.write_binary_attachment(&mut raw_attachment);
+        (
+            None,
+            Some(GenesisSeedHeader {
+                snapshot_index: seed.snapshot_index,
+                term: seed.term,
+                application_state_ref: seed.application_state_ref.clone(),
+                meta,
+            }),
+        )
+    } else {
+        (None, None)
+    };
+    let header = PeerFrameHeader {
+        envelope: frame.envelope.clone(),
+        records: frame.records.clone(),
+        snapshot_meta,
+        genesis_seed_header,
+        bootstrap_seed: frame.bootstrap_seed,
+        sender_seeded: frame.sender_seeded,
+    };
+    let mut bytes = vec![0_u8; FRAME_PREFIX_BYTES + FRAME_META_LEN_BYTES];
+    serde_json::to_writer(&mut bytes, &header)
+        .map_err(|err| RaftClusterError::Codec(format!("encode peer frame header: {err}")))?;
+    let meta_len = bytes
+        .len()
+        .saturating_sub(FRAME_PREFIX_BYTES + FRAME_META_LEN_BYTES);
+    let meta_len_u32 = u32::try_from(meta_len)
+        .map_err(|_| RaftClusterError::Codec("peer frame header length exceeds u32".to_owned()))?;
+    bytes.extend_from_slice(&raw_attachment);
     let body_len = bytes.len().saturating_sub(FRAME_PREFIX_BYTES);
     if body_len > MAX_PEER_FRAME_BYTES {
         return Err(RaftClusterError::Codec(format!(
@@ -654,10 +731,14 @@ pub fn write_frame(
     let (tag_slot, authenticated) = bytes
         .split_first_chunk_mut::<FRAME_TAG_BYTES>()
         .ok_or_else(|| RaftClusterError::Codec("peer frame prefix missing".to_owned()))?;
-    let length_slot = authenticated
-        .first_chunk_mut::<FRAME_LENGTH_BYTES>()
-        .ok_or_else(|| RaftClusterError::Codec("peer frame prefix missing".to_owned()))?;
+    let (length_slot, after_length) = authenticated
+        .split_first_chunk_mut::<FRAME_LENGTH_BYTES>()
+        .ok_or_else(|| RaftClusterError::Codec("peer frame length prefix missing".to_owned()))?;
+    let meta_len_slot = after_length
+        .first_chunk_mut::<FRAME_META_LEN_BYTES>()
+        .ok_or_else(|| RaftClusterError::Codec("peer frame meta length prefix missing".to_owned()))?;
     *length_slot = length.to_be_bytes();
+    *meta_len_slot = meta_len_u32.to_be_bytes();
     *tag_slot = *key.tag(authenticated).as_bytes();
     stream
         .write_all(&bytes)
@@ -716,7 +797,7 @@ impl<'key> FrameReader<'key> {
         else {
             return Ok(None);
         };
-        // `blake3::Hash` equality is constant-time.
+        // `blake3::Hash` equality is constant-time. Never decode before MAC verification.
         if self.key.tag(authenticated) != blake3::Hash::from_bytes(*tag) {
             return Err(RaftClusterError::Unauthenticated(
                 "frame tag does not verify under the cluster key".to_owned(),
@@ -725,8 +806,64 @@ impl<'key> FrameReader<'key> {
         let body = authenticated
             .get(FRAME_LENGTH_BYTES..)
             .ok_or_else(|| RaftClusterError::Codec("peer frame body missing".to_owned()))?;
-        let frame = serde_json::from_slice(body)
-            .map_err(|err| RaftClusterError::Codec(format!("decode peer frame: {err}")))?;
+        let (meta_len_bytes, rest) = body
+            .split_first_chunk::<FRAME_META_LEN_BYTES>()
+            .ok_or_else(|| RaftClusterError::Codec("peer frame meta length missing".to_owned()))?;
+        let meta_len = usize::try_from(u32::from_be_bytes(*meta_len_bytes))
+            .map_err(|_| RaftClusterError::Codec("peer frame meta length exceeds usize".to_owned()))?;
+        let meta_bytes = rest
+            .get(..meta_len)
+            .ok_or_else(|| RaftClusterError::Codec("peer frame meta truncated".to_owned()))?;
+        let raw_attachment = rest
+            .get(meta_len..)
+            .ok_or_else(|| RaftClusterError::Codec("peer frame attachment truncated".to_owned()))?;
+        let parsed: PeerFrameHeader = serde_json::from_slice(meta_bytes)
+            .map_err(|err| RaftClusterError::Codec(format!("decode peer frame header: {err}")))?;
+        let (snapshot_image, genesis_seed) = match (parsed.snapshot_meta, parsed.genesis_seed_header) {
+            (Some(meta), None) => (
+                Some(Arc::new(SnapshotImage::from_binary_attachment(
+                    meta,
+                    raw_attachment,
+                )?)),
+                None,
+            ),
+            (None, Some(seed_hdr)) => {
+                let image = Arc::new(SnapshotImage::from_binary_attachment(
+                    seed_hdr.meta,
+                    raw_attachment,
+                )?);
+                (
+                    None,
+                    Some(GenesisSeed {
+                        snapshot_index: seed_hdr.snapshot_index,
+                        term: seed_hdr.term,
+                        application_state_ref: seed_hdr.application_state_ref,
+                        image,
+                    }),
+                )
+            }
+            (None, None) => {
+                if !raw_attachment.is_empty() {
+                    return Err(RaftClusterError::Codec(
+                        "unexpected binary attachment on frame without snapshot metadata".to_owned(),
+                    ));
+                }
+                (None, None)
+            }
+            (Some(_), Some(_)) => {
+                return Err(RaftClusterError::Codec(
+                    "peer frame cannot carry both snapshot_image and genesis_seed".to_owned(),
+                ));
+            }
+        };
+        let frame = PeerFrame {
+            envelope: parsed.envelope,
+            records: parsed.records,
+            snapshot_image,
+            genesis_seed,
+            bootstrap_seed: parsed.bootstrap_seed,
+            sender_seeded: parsed.sender_seeded,
+        };
         self.buffer
             .drain(..FRAME_PREFIX_BYTES.saturating_add(length));
         Ok(Some(frame))

@@ -10,7 +10,19 @@ impl super::Dispatcher {
         now_ms: u64,
     ) -> Option<kiln_fleet_core::FleetSession> {
         let label = format!("{observation:?}");
-        match self.store.fleet_observe(session, observation, now_ms) {
+        let op = crate::gateway::core::mux::dispatch_op::InternalDispatchOp::Observe {
+            session_id: session.clone(),
+            observation: observation.clone(),
+        };
+        let result = match self
+            .service
+            .replicate_dispatch_op::<kiln_fleet_core::FleetSession>(&op, now_ms)
+        {
+            Ok(Some(observed)) => Ok(observed),
+            Ok(None) => self.store.fleet_observe(session, observation, now_ms),
+            Err(error) => Err(error),
+        };
+        match result {
             Ok(observed) => Some(observed),
             Err(error) => {
                 crate::log::warn(

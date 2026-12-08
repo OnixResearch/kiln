@@ -1,20 +1,29 @@
 //! Drives one `molten-raft-core` replica from timer ticks, peer envelopes, and
-//! fenced commit proposals, routing the planned effects to the peer outbox,
-//! the timers, and the apply queue of the replicated state machine.
+//! fenced commit proposals, routing the planned effects to durable storage,
+//! the peer outbox, the timers, and the apply queue of the replicated state
+//! machine.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, SyncSender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use molten_raft_core::admission::{
     MembershipBinding, initial_state, validate_membership, validate_profile,
 };
+use molten_raft_core::identity::{ElectionTimer, ReplicaIdentity as _};
 use molten_raft_core::model::{
     MAX_REPLICA_LOG_ENTRIES, MAX_REPLICA_MESSAGE_ENTRIES, Message, ProposalDisposition,
     ReplicaEffect, ReplicaEvent, ReplicaLifecycle, ReplicaMessageEnvelope, ReplicaProfile,
-    ReplicaRole, ReplicaState, ReplicatedEntry, StaticMembership, StaticVoterCount,
+    ReplicaRejoin, ReplicaRole, ReplicaSnapshot, ReplicaState, ReplicatedEntry, StaticMembership,
+    StaticVoterCount,
 };
 use molten_raft_core::transition::wire::validate_envelope;
-use molten_raft_core::transition::{apply_replica_event, is_cut_off_leader, is_snapshot_due};
+use molten_raft_core::transition::{
+    apply_replica_event, is_cut_off_leader, is_snapshot_due, validate_recovered_replica_state,
+};
 use serde::Serialize;
 
 use super::fence::{
@@ -22,11 +31,57 @@ use super::fence::{
     CommitRecord, CommitRefusal, CommittedEntry, LeaderFence, MAX_COMMIT_BODY_BYTES,
     VerifiedLeaderFence, fencing_token_term, issue_leader_fence,
 };
-use super::wire::{PeerFrame, WireEnvelope};
-use super::{ClusterTelemetry, RaftClusterError};
+use super::storage::{HARD_STATE_SCHEMA, PersistedHardState, RaftStateStore, SnapshotImage};
+use super::wire::{GenesisSeed, PeerFrame, WireEnvelope, WireMessage, WireSnapshot};
+use super::{ClusterTelemetry, RaftClusterError, ReplicaApplier, ReplicaSnapshotter};
 use crate::orchestrate::runner::cycle::molten_coord::KilnRaftIdentity;
 
-pub(super) type PeerSenders = BTreeMap<String, SyncSender<PeerFrame>>;
+/// Depth-1 latest-snapshot slot shared between the Raft driver and the
+/// dedicated per-peer snapshot transfer thread so large snapshots never
+/// head-of-line-block heartbeats or votes on the control channel.
+#[derive(Debug, Default)]
+pub(super) struct LatestSnapshotSlot {
+    slot: Mutex<Option<PeerFrame>>,
+    ready: Condvar,
+}
+
+impl LatestSnapshotSlot {
+    pub(super) fn replace(&self, frame: PeerFrame) {
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = Some(frame);
+            self.ready.notify_one();
+        }
+    }
+
+    pub(super) fn take_wait(&self, shutdown: &AtomicBool, poll: Duration) -> Option<PeerFrame> {
+        let Ok(mut guard) = self.slot.lock() else {
+            return None;
+        };
+        while !shutdown.load(Ordering::Acquire) {
+            if let Some(frame) = guard.take() {
+                return Some(frame);
+            }
+            match self.ready.wait_timeout(guard, poll) {
+                Ok((next, _)) => guard = next,
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    pub(super) fn notify_all(&self) {
+        self.ready.notify_all();
+    }
+}
+
+/// Separate control and snapshot transport channels to one Raft peer.
+#[derive(Debug)]
+pub(super) struct PeerChannel {
+    pub(super) control: SyncSender<PeerFrame>,
+    pub(super) snapshot: Arc<LatestSnapshotSlot>,
+}
+
+pub(super) type PeerSenders = BTreeMap<String, PeerChannel>;
 
 const PLANE_GROUP: &str = "kiln-fleet-unified-plane";
 const COMMIT_RECORD_SCHEMA: &str = "kiln.fleet.plane-commit-record.v1";
@@ -38,10 +93,10 @@ const ELECTION_MIN_TICKS: u64 = 6;
 const ELECTION_MAX_TICKS: u64 = 12;
 const EFFECT_LIMIT: usize = 32;
 const REQUEST_RETENTION: u64 = 2_048;
-const SNAPSHOT_THRESHOLD: usize = MAX_REPLICA_LOG_ENTRIES / 2;
 const MAX_APPLIED_HISTORY: usize = 64;
 const MAX_REJECTED_COMMITS: usize = 64;
 const RECORD_PRUNE_SLACK: usize = 64;
+const SNAPSHOT_RESEND_BACKOFF_TICKS: u64 = 20;
 
 /// A proposed commit awaiting quorum commit and apply.
 #[derive(Clone, Debug)]
@@ -78,6 +133,49 @@ pub(super) struct ApplyTask {
     pub(super) term: u64,
 }
 
+/// Verified snapshot installation plan extracted before dropping the core lock
+/// to install the SQLite image under `apply_serialize`.
+#[derive(Debug)]
+pub(super) struct InstallSnapshotPlan {
+    pub(super) term: u64,
+    pub(super) snapshot_index: u64,
+    pub(super) application_state_ref: String,
+    pub(super) image: Arc<SnapshotImage>,
+}
+
+/// Verified genesis-seed snapshot plan extracted from a bootstrap leader's
+/// `AppendEntries` frame for an unseeded follower.
+#[derive(Debug)]
+pub(super) struct GenesisSeedPlan {
+    pub(super) term: u64,
+    pub(super) snapshot_index: u64,
+    pub(super) application_state_ref: String,
+    pub(super) image: Arc<SnapshotImage>,
+}
+
+/// Outcome of re-verifying an [`InstallSnapshotPlan`] under `apply_serialize`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ReverifiedInstall {
+    /// Snapshot is stale or already committed in `molten-raft-core`.
+    Skip,
+    /// SQLite already holds this snapshot (e.g. installed during genesis
+    /// seeding), so skip re-writing SQLite and only stage the image for
+    /// `molten-raft-core`'s `RestoreApplicationSnapshot`.
+    StageOnly,
+    /// Install SQLite + companion stores from the snapshot image and stage it.
+    InstallAndStage,
+}
+
+/// Metadata captured before creating a consistent SQLite snapshot outside the
+/// core lock.
+#[derive(Clone, Debug)]
+pub(super) struct SnapshotCapturePlan {
+    pub(super) target_index: u64,
+    pub(super) last_applied_token: u64,
+    pub(super) applied_total: u64,
+    pub(super) term_fence: Option<LeaderFence>,
+}
+
 /// One command this replica's state machine applied, in log order.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct AppliedCommit {
@@ -107,6 +205,13 @@ pub(super) struct NodeCore {
     voters: Vec<String>,
     quorum_size: usize,
     schema_ref: String,
+    max_snapshot_bytes: usize,
+    seeded: bool,
+    is_bootstrap_seed: bool,
+    needs_genesis_snapshot: bool,
+    peers_known_seeded: BTreeSet<String>,
+    last_snapshot_sent_tick: BTreeMap<String, u64>,
+    storage: Option<RaftStateStore>,
     records: BTreeMap<String, CommitRecord>,
     apply_queue: Sender<ApplyTask>,
     /// Responses of applied commands this node proposed, by log index, until
@@ -114,8 +219,12 @@ pub(super) struct NodeCore {
     outcomes: BTreeMap<u64, (String, crate::http::Response)>,
     applied: VecDeque<AppliedCommit>,
     applied_total: u64,
+    store_applied_index: u64,
+    last_enqueued_non_noop_index: u64,
     last_applied_token: u64,
     last_applied_ref: String,
+    snapshot_image: Option<(String, Arc<SnapshotImage>)>,
+    pending_install_image: Option<(String, Arc<SnapshotImage>)>,
     tick: u64,
     election_deadline: u64,
     heartbeat_deadline: u64,
@@ -151,7 +260,11 @@ fn raft_error(err: impl std::fmt::Display) -> RaftClusterError {
 }
 
 /// Admit the static voter group and build the genesis state of `node_id`.
-fn bootstrap(node_id: &str, voters: &[String]) -> Result<(ReplicaState, usize), RaftClusterError> {
+fn bootstrap(
+    node_id: &str,
+    voters: &[String],
+    snapshot_threshold_entries: usize,
+) -> Result<(ReplicaState, usize), RaftClusterError> {
     let voter_total = u32::try_from(voters.len())
         .map_err(|_| RaftClusterError::InvalidConfig("voter count overflow".to_owned()))?;
     let voter_count = StaticVoterCount::from_voters(voter_total).ok_or_else(|| {
@@ -179,7 +292,7 @@ fn bootstrap(node_id: &str, voters: &[String]) -> Result<(ReplicaState, usize), 
         election_min_ticks: ELECTION_MIN_TICKS,
         election_max_ticks: ELECTION_MAX_TICKS,
         max_log_entries: MAX_REPLICA_LOG_ENTRIES,
-        snapshot_threshold_entries: SNAPSHOT_THRESHOLD,
+        snapshot_threshold_entries,
         request_retention_entries: REQUEST_RETENTION,
         max_message_entries: MAX_REPLICA_MESSAGE_ENTRIES,
         max_effects_per_step: EFFECT_LIMIT,
@@ -204,26 +317,84 @@ fn bootstrap(node_id: &str, voters: &[String]) -> Result<(ReplicaState, usize), 
     Ok((state, quorum_size))
 }
 
+fn recompute_completed_requests(state: &ReplicaState) -> BTreeMap<String, u64> {
+    let floor = state
+        .last_applied
+        .saturating_sub(state.profile.request_retention_entries);
+    let mut completed = BTreeMap::new();
+    if let Some(snapshot) = &state.snapshot {
+        for (req_ref, index) in &snapshot.completed_requests {
+            if *index > floor {
+                completed.insert(req_ref.clone(), *index);
+            }
+        }
+    }
+    for entry in &state.log {
+        if entry.index > floor && entry.index <= state.last_applied && !entry.is_leader_noop() {
+            completed.insert(entry.request_ref.clone(), entry.index);
+        }
+    }
+    completed
+}
+
+/// Configuration passed to [`NodeCore::open_and_replay`].
+pub(super) struct OpenNodeCoreConfig {
+    pub(super) node_id: String,
+    pub(super) voters: Vec<String>,
+    pub(super) snapshot_threshold_entries: usize,
+    pub(super) max_snapshot_bytes: usize,
+    pub(super) is_bootstrap: bool,
+    pub(super) state_dir: Option<PathBuf>,
+}
+
 impl NodeCore {
-    pub(super) fn new(
-        node_id: &str,
-        voters: Vec<String>,
+    /// Bootstrap (or reload from `state_dir`) the replica state and synchronously
+    /// replay any committed-but-unapplied log entries into the local store before
+    /// admitting network traffic.
+    pub(super) fn open_and_replay(
+        cfg: OpenNodeCoreConfig,
         apply_queue: Sender<ApplyTask>,
+        applier: &ReplicaApplier,
+        snapshotter: &ReplicaSnapshotter,
     ) -> Result<Self, RaftClusterError> {
-        let (state, quorum_size) = bootstrap(node_id, &voters)?;
+        let OpenNodeCoreConfig {
+            node_id,
+            voters,
+            snapshot_threshold_entries,
+            max_snapshot_bytes,
+            is_bootstrap,
+            state_dir,
+        } = cfg;
+        let (state, quorum_size) = bootstrap(&node_id, &voters, snapshot_threshold_entries)?;
+        let storage = state_dir.map(RaftStateStore::open).transpose()?;
+        let loaded = match &storage {
+            Some(store) => store.load(&node_id)?,
+            None => None,
+        };
         let election_deadline = election_ticks(&state.profile, &state.active_election_timer_ref);
-        Ok(Self {
+        let mut core = Self {
             state,
             voters,
             quorum_size,
             schema_ref: KilnRaftIdentity::labeled_ref("schema", COMMIT_RECORD_SCHEMA),
+            max_snapshot_bytes,
+            seeded: is_bootstrap,
+            is_bootstrap_seed: is_bootstrap,
+            needs_genesis_snapshot: is_bootstrap,
+            peers_known_seeded: BTreeSet::new(),
+            last_snapshot_sent_tick: BTreeMap::new(),
+            storage,
             records: BTreeMap::new(),
             apply_queue,
             outcomes: BTreeMap::new(),
             applied: VecDeque::new(),
             applied_total: 0,
+            store_applied_index: 0,
+            last_enqueued_non_noop_index: 0,
             last_applied_token: 0,
             last_applied_ref: KilnRaftIdentity::labeled_ref("genesis", PLANE_GROUP),
+            snapshot_image: None,
+            pending_install_image: None,
             tick: 0,
             election_deadline,
             heartbeat_deadline: 0,
@@ -237,7 +408,183 @@ impl NodeCore {
             frames_received: 0,
             frames_rejected: 0,
             frames_dropped: 0,
-        })
+        };
+
+        if let Some(loaded) = loaded {
+            core.restore_from_disk(loaded, is_bootstrap, applier, snapshotter)?;
+        } else {
+            let has_existing = snapshotter.has_existing_state()?;
+            let (cursor_index, _) = snapshotter.read_cursor()?;
+            if is_bootstrap {
+                snapshotter.reset_cursor()?;
+            } else if has_existing || cursor_index > 0 {
+                return Err(RaftClusterError::InvalidConfig(
+                    "local SQLite store already has state or a non-zero Raft apply cursor while Raft state is at genesis; pass --cluster-bootstrap on the single designated seed node or start from an empty database on followers".to_owned(),
+                ));
+            }
+            core.persist_log_to_disk()?;
+            core.persist_hard_state_to_disk()?;
+        }
+        Ok(core)
+    }
+
+    fn restore_from_disk(
+        &mut self,
+        loaded: super::storage::LoadedRaftState,
+        is_bootstrap: bool,
+        applier: &ReplicaApplier,
+        snapshotter: &ReplicaSnapshotter,
+    ) -> Result<(), RaftClusterError> {
+        let hard = loaded.hard_state;
+        let snapshot = hard.snapshot.map(ReplicaSnapshot::from);
+        let snap_index = snapshot
+            .as_ref()
+            .map_or(0, |snap| snap.last_included_index);
+
+        let entries: Vec<ReplicatedEntry> = loaded
+            .entries
+            .into_iter()
+            .filter(|entry| entry.index > snap_index)
+            .collect();
+        let last_log_index = entries.last().map_or(snap_index, |entry| entry.index);
+        let commit_index = hard.commit_index.max(snap_index).min(last_log_index);
+
+        self.state.current_term = hard.current_term;
+        self.state.voted_for = hard.voted_for;
+        self.state.role = ReplicaRole::Follower;
+        self.state.leader_id = None;
+        self.state.snapshot = snapshot;
+        self.state.log = entries;
+        self.state.commit_index = commit_index;
+        self.state.last_applied = commit_index;
+        self.state.completed_requests = recompute_completed_requests(&self.state);
+        self.state.active_election_timer_ref = KilnRaftIdentity
+            .election_timer_ref(&ElectionTimer {
+                group_binding_ref: &self.state.profile.group_binding_ref,
+                node_id: &self.state.node_id,
+                service_generation: self.state.profile.service_generation,
+                term: self.state.current_term,
+                sequence: self.state.election_timer_sequence,
+            })
+            .map_err(raft_error)?;
+        validate_recovered_replica_state(&self.state, &KilnRaftIdentity).map_err(raft_error)?;
+
+        let (sqlite_cursor_index, sqlite_cursor_token) = snapshotter.read_cursor()?;
+        self.election_deadline =
+            election_ticks(&self.state.profile, &self.state.active_election_timer_ref);
+        self.records = loaded.records;
+        self.snapshot_image = loaded.snapshot_image;
+        self.seeded = hard.seeded || is_bootstrap || self.state.snapshot.is_some();
+        self.is_bootstrap_seed = hard.is_bootstrap_seed || is_bootstrap;
+        self.needs_genesis_snapshot = self.is_bootstrap_seed && self.state.snapshot.is_none();
+        self.store_applied_index = hard
+            .store_applied_index
+            .max(snap_index)
+            .max(sqlite_cursor_index);
+        self.last_enqueued_non_noop_index = self.store_applied_index;
+        self.applied_total = hard.applied_total;
+        self.highest_token = hard.highest_fencing_token.max(sqlite_cursor_token);
+        self.last_applied_token = hard.last_applied_fencing_token.max(sqlite_cursor_token);
+        self.last_applied_ref = hard.last_applied_ref;
+        self.snapshots_installed = hard.snapshots_installed;
+
+        // Replay any committed entries that were not yet durably applied to the
+        // local SQLite store before the node stopped or crashed.
+        self.replay_unapplied_commits(applier, snapshotter)?;
+        self.persist_hard_state_to_disk()?;
+        Ok(())
+    }
+
+    fn replay_unapplied_commits(
+        &mut self,
+        applier: &ReplicaApplier,
+        snapshotter: &ReplicaSnapshotter,
+    ) -> Result<(), RaftClusterError> {
+        if self.store_applied_index >= self.state.commit_index {
+            return Ok(());
+        }
+        let pending: Vec<ReplicatedEntry> = self
+            .state
+            .log
+            .iter()
+            .filter(|entry| {
+                entry.index > self.store_applied_index && entry.index <= self.state.commit_index
+            })
+            .cloned()
+            .collect();
+        for entry in pending {
+            if entry.is_leader_noop() {
+                self.store_applied_index = entry.index;
+                continue;
+            }
+            if entry.command_schema_ref != self.schema_ref {
+                self.reject_commit(&entry, "entry does not carry the plane commit-record schema");
+                self.store_applied_index = entry.index;
+                continue;
+            }
+            let Some(record) = self.records.get(&entry.command_ref).cloned() else {
+                return Err(RaftClusterError::Io(format!(
+                    "committed entry {} of term {} is missing its commit record during recovery",
+                    entry.index, entry.term
+                )));
+            };
+            let fence_term = fencing_token_term(record.fencing_token);
+            if fence_term != entry.term {
+                self.reject_commit(
+                    &entry,
+                    &format!(
+                        "record fence term {fence_term} does not match committing Raft term {}",
+                        entry.term
+                    ),
+                );
+                self.store_applied_index = entry.index;
+                continue;
+            }
+            if record.fencing_token < self.last_applied_token {
+                self.reject_commit(
+                    &entry,
+                    &format!(
+                        "record fence {} is below the applied fence {}",
+                        record.fencing_token, self.last_applied_token
+                    ),
+                );
+                self.store_applied_index = entry.index;
+                continue;
+            }
+            let authority = CommitAuthority::committed(CommittedEntry {
+                log_index: entry.index,
+                term: entry.term,
+                fencing_token: record.fencing_token,
+            });
+            snapshotter.begin_cursor(entry.index, record.fencing_token)?;
+            let response = applier.apply(authority, &record);
+            snapshotter.write_cursor(entry.index, record.fencing_token)?;
+            self.last_applied_token = record.fencing_token;
+            self.highest_token = self.highest_token.max(record.fencing_token);
+            self.last_applied_ref.clone_from(&entry.command_ref);
+            self.store_applied_index = entry.index;
+            self.last_enqueued_non_noop_index = entry.index;
+            self.applied_total = self.applied_total.saturating_add(1);
+            if self.applied.len() >= MAX_APPLIED_HISTORY {
+                self.applied.pop_front();
+            }
+            self.applied.push_back(AppliedCommit {
+                log_index: entry.index,
+                term: entry.term,
+                fencing_token: record.fencing_token,
+                record_ref: entry.command_ref.clone(),
+                leader_node: record.leader_node,
+                intent: record.intent.summary(),
+                status: response.status,
+            });
+        }
+        self.store_applied_index = self.store_applied_index.max(self.state.commit_index);
+        self.last_enqueued_non_noop_index = self.store_applied_index;
+        Ok(())
+    }
+
+    pub(super) const fn store_applied_index(&self) -> u64 {
+        self.store_applied_index
     }
 
     pub(super) fn note_error(&mut self, error: &RaftClusterError) {
@@ -248,6 +595,49 @@ impl NodeCore {
         &self.applied
     }
 
+    fn persisted_hard_state(&self) -> PersistedHardState {
+        PersistedHardState {
+            schema: HARD_STATE_SCHEMA.to_owned(),
+            node_id: self.state.node_id.clone(),
+            current_term: self.state.current_term,
+            voted_for: self.state.voted_for.clone(),
+            is_recovery_required: matches!(self.state.rejoin, ReplicaRejoin::Recovering(_)),
+            commit_index: self.state.commit_index,
+            store_applied_index: self.store_applied_index,
+            applied_total: self.applied_total,
+            highest_fencing_token: self.highest_token,
+            last_applied_fencing_token: self.last_applied_token,
+            last_applied_ref: self.last_applied_ref.clone(),
+            snapshots_installed: self.snapshots_installed,
+            snapshot: self.state.snapshot.as_ref().map(WireSnapshot::from),
+            completed_requests: self.state.completed_requests.clone(),
+            term_fence: self.term_fence.clone(),
+            seeded: self.seeded,
+            is_bootstrap_seed: self.is_bootstrap_seed,
+        }
+    }
+
+    fn persist_hard_state_to_disk(&self) -> Result<(), RaftClusterError> {
+        let Some(store) = &self.storage else {
+            return Ok(());
+        };
+        store.save_hard_state(&self.persisted_hard_state())
+    }
+
+    fn persist_log_to_disk(&self) -> Result<(), RaftClusterError> {
+        let Some(store) = &self.storage else {
+            return Ok(());
+        };
+        store.save_log(&self.state.log, &self.records)
+    }
+
+    fn persist_snapshot_image_to_disk(&self) -> Result<(), RaftClusterError> {
+        let (Some(store), Some((app_ref, image))) = (&self.storage, &self.snapshot_image) else {
+            return Ok(());
+        };
+        store.save_snapshot_image(app_ref, image)
+    }
+
     /// Record that the apply thread executed `applied` against the local
     /// store; keep the response when this node proposed the command so its
     /// waiting commit can answer with it.
@@ -256,6 +646,7 @@ impl NodeCore {
         applied: AppliedCommit,
         response: crate::http::Response,
     ) {
+        let applied_index = applied.log_index;
         if applied.leader_node == self.state.node_id {
             if self.outcomes.len() >= MAX_APPLIED_HISTORY {
                 self.outcomes.pop_first();
@@ -266,17 +657,90 @@ impl NodeCore {
             );
         }
         self.applied_total = self.applied_total.saturating_add(1);
+        self.store_applied_index = self.store_applied_index.max(applied_index);
+        if self.store_applied_index >= self.last_enqueued_non_noop_index {
+            self.store_applied_index = self.store_applied_index.max(self.state.last_applied);
+        }
         if self.applied.len() >= MAX_APPLIED_HISTORY {
             self.applied.pop_front();
         }
         self.applied.push_back(applied);
+        if let Err(err) = self.persist_hard_state_to_disk() {
+            self.last_error = Some(err.to_string());
+        }
+    }
+
+    /// Whether the replica is due for a snapshot (or needs its genesis
+    /// bootstrap snapshot) AND the local SQLite store has durably applied all
+    /// entries up to `state.last_applied`.
+    pub(super) fn is_snapshot_ready(&self) -> bool {
+        let genesis_due = self.needs_genesis_snapshot
+            && self.state.lifecycle == ReplicaLifecycle::Running
+            && self.state.role == ReplicaRole::Leader
+            && self.state.last_applied >= 1
+            && self.state.snapshot.is_none();
+        (is_snapshot_due(&self.state) || genesis_due)
+            && self.store_applied_index >= self.state.last_applied
+            && self.apply_halted.is_none()
+    }
+
+    pub(super) const fn max_snapshot_bytes(&self) -> usize {
+        self.max_snapshot_bytes
+    }
+
+    /// Snapshot capture metadata when a consistent SQLite snapshot should be
+    /// taken outside the replica lock.
+    pub(super) fn snapshot_capture_plan(&self) -> Option<SnapshotCapturePlan> {
+        if !self.is_snapshot_ready() {
+            return None;
+        }
+        Some(SnapshotCapturePlan {
+            target_index: self.state.last_applied,
+            last_applied_token: self.last_applied_token,
+            applied_total: self.applied_total,
+            term_fence: self.term_fence.clone(),
+        })
+    }
+
+    /// Commit a freshly created, verified [`SnapshotImage`] at `target_index`
+    /// into `molten-raft-core` and persist the snapshot + compacted log.
+    pub(super) fn commit_snapshot(
+        &mut self,
+        target_index: u64,
+        image: Arc<SnapshotImage>,
+        senders: &PeerSenders,
+    ) -> Result<(), RaftClusterError> {
+        if !self.is_snapshot_ready()
+            || self.state.last_applied != target_index
+            || self.store_applied_index != target_index
+        {
+            return Ok(());
+        }
+        let application_state_ref = image.application_state_ref();
+        self.snapshot_image = Some((application_state_ref.clone(), image));
+        self.persist_snapshot_image_to_disk()?;
+        self.step(
+            ReplicaEvent::CreateSnapshot {
+                application_state_ref,
+            },
+            senders,
+        )?;
+        self.needs_genesis_snapshot = false;
+        self.persist_hard_state_to_disk()?;
+        Ok(())
     }
 
     /// Advance one logical tick, firing the heartbeat or election timer.
-    pub(super) fn on_tick(&mut self, senders: &PeerSenders) -> Result<(), RaftClusterError> {
+    /// Returns `true` when a consistent store snapshot should be captured.
+    pub(super) fn on_tick(&mut self, senders: &PeerSenders) -> Result<bool, RaftClusterError> {
         self.tick = self.tick.saturating_add(1);
         if self.state.lifecycle != ReplicaLifecycle::Running {
-            return Ok(());
+            return Ok(false);
+        }
+        if !self.seeded {
+            // Unseeded genesis followers must NEVER campaign until seeded by
+            // the bootstrap leader's snapshot.
+            return Ok(false);
         }
         if self.state.role == ReplicaRole::Leader {
             if self.tick >= self.heartbeat_deadline {
@@ -286,22 +750,174 @@ impl NodeCore {
             let timer_ref = self.state.active_election_timer_ref.clone();
             self.step(ReplicaEvent::ElectionTimeout { timer_ref }, senders)?;
         }
-        if is_snapshot_due(&self.state) {
-            let application_state_ref = KilnRaftIdentity::labeled_ref(
-                "kiln-fleet-plane-applied-head",
-                &format!(
-                    "{}:{}:{}",
-                    self.applied_total, self.last_applied_token, self.last_applied_ref
-                ),
-            );
-            self.step(
-                ReplicaEvent::CreateSnapshot {
-                    application_state_ref,
-                },
-                senders,
-            )?;
+        Ok(self.is_snapshot_ready())
+    }
+
+    /// Inspect an incoming `AppendEntries` frame for a genesis bootstrap
+    /// snapshot when this node is still unseeded.
+    pub(super) fn prepare_genesis_seed(
+        &mut self,
+        frame: &PeerFrame,
+    ) -> Result<Option<GenesisSeedPlan>, RaftClusterError> {
+        if self.seeded {
+            return Ok(None);
         }
+        let Some(seed) = &frame.genesis_seed else {
+            return Ok(None);
+        };
+        let WireMessage::AppendEntries {
+            term, leader_id, ..
+        } = &frame.envelope.message
+        else {
+            return Ok(None);
+        };
+        let envelope = ReplicaMessageEnvelope::from(frame.envelope.clone());
+        if let Err(err) = validate_envelope(&envelope, &KilnRaftIdentity) {
+            self.frames_rejected = self.frames_rejected.saturating_add(1);
+            return Err(RaftClusterError::Raft(format!(
+                "peer envelope refused: {err}"
+            )));
+        }
+        if envelope.to != self.state.node_id || leader_id != &envelope.from {
+            self.frames_rejected = self.frames_rejected.saturating_add(1);
+            return Err(RaftClusterError::Raft(format!(
+                "peer genesis seed addressed to {} from {} rejected at {}",
+                envelope.to, envelope.from, self.state.node_id
+            )));
+        }
+        if *term < self.state.current_term {
+            return Ok(None);
+        }
+        if let Err(err) = seed
+            .image
+            .verify_with_limit(&seed.application_state_ref, self.max_snapshot_bytes)
+        {
+            self.frames_rejected = self.frames_rejected.saturating_add(1);
+            return Err(err);
+        }
+        Ok(Some(GenesisSeedPlan {
+            term: *term,
+            snapshot_index: seed.snapshot_index,
+            application_state_ref: seed.application_state_ref.clone(),
+            image: seed.image.clone(),
+        }))
+    }
+
+    /// Re-verify a genesis seed plan under `apply_serialize` right before
+    /// touching SQLite.
+    pub(super) const fn reverify_genesis_seed(&self, plan: &GenesisSeedPlan) -> bool {
+        !self.seeded && plan.term >= self.state.current_term
+    }
+
+    /// Record that a verified genesis seed snapshot was installed into the
+    /// local store, unblocking normal follower participation.
+    pub(super) fn complete_genesis_seed(
+        &mut self,
+        plan: &GenesisSeedPlan,
+    ) -> Result<(), RaftClusterError> {
+        self.seeded = true;
+        self.snapshots_installed = self.snapshots_installed.saturating_add(1);
+        self.apply_halted = None;
+        self.store_applied_index = self.store_applied_index.max(plan.snapshot_index);
+        self.last_enqueued_non_noop_index =
+            self.last_enqueued_non_noop_index.max(plan.snapshot_index);
+        self.last_applied_token = self
+            .last_applied_token
+            .max(plan.image.last_applied_fencing_token);
+        self.highest_token = self
+            .highest_token
+            .max(plan.image.last_applied_fencing_token);
+        self.last_applied_ref
+            .clone_from(&plan.application_state_ref);
+        self.snapshot_image = Some((plan.application_state_ref.clone(), plan.image.clone()));
+        self.persist_snapshot_image_to_disk()?;
+        self.persist_hard_state_to_disk()?;
         Ok(())
+    }
+
+    /// Inspect an incoming frame before stepping `molten-raft-core`. If it is
+    /// an `InstallSnapshot` that advances this follower past `commit_index`,
+    /// verify the attached [`SnapshotImage`] and return the plan so the caller
+    /// can install it atomically under `apply_serialize` outside the core lock.
+    pub(super) fn prepare_install_snapshot(
+        &mut self,
+        frame: &PeerFrame,
+    ) -> Result<Option<InstallSnapshotPlan>, RaftClusterError> {
+        let WireMessage::InstallSnapshot {
+            term,
+            leader_id,
+            snapshot,
+            ..
+        } = &frame.envelope.message
+        else {
+            return Ok(None);
+        };
+        let envelope = ReplicaMessageEnvelope::from(frame.envelope.clone());
+        if let Err(err) = validate_envelope(&envelope, &KilnRaftIdentity) {
+            self.frames_rejected = self.frames_rejected.saturating_add(1);
+            return Err(RaftClusterError::Raft(format!(
+                "peer envelope refused: {err}"
+            )));
+        }
+        if envelope.to != self.state.node_id || leader_id != &envelope.from {
+            self.frames_rejected = self.frames_rejected.saturating_add(1);
+            return Err(RaftClusterError::Raft(format!(
+                "peer snapshot envelope addressed to {} from {} rejected at {}",
+                envelope.to, envelope.from, self.state.node_id
+            )));
+        }
+        if *term < self.state.current_term || snapshot.last_included_index <= self.state.commit_index
+        {
+            return Ok(None);
+        }
+        if snapshot.last_included_term > *term {
+            self.frames_rejected = self.frames_rejected.saturating_add(1);
+            return Err(RaftClusterError::Raft(
+                "snapshot last_included_term exceeds leader term".to_owned(),
+            ));
+        }
+        let Some(image) = frame.snapshot_image.clone() else {
+            self.frames_rejected = self.frames_rejected.saturating_add(1);
+            return Err(RaftClusterError::Codec(format!(
+                "InstallSnapshot at index {} arrived without a snapshot image payload",
+                snapshot.last_included_index
+            )));
+        };
+        if let Err(err) =
+            image.verify_with_limit(&snapshot.application_state_ref, self.max_snapshot_bytes)
+        {
+            self.frames_rejected = self.frames_rejected.saturating_add(1);
+            return Err(err);
+        }
+        Ok(Some(InstallSnapshotPlan {
+            term: *term,
+            snapshot_index: snapshot.last_included_index,
+            application_state_ref: snapshot.application_state_ref.clone(),
+            image,
+        }))
+    }
+
+    /// Re-verify an `InstallSnapshotPlan` under `apply_serialize` immediately
+    /// before touching SQLite to eliminate the TOCTOU window.
+    pub(super) const fn reverify_install_snapshot(&self, plan: &InstallSnapshotPlan) -> ReverifiedInstall {
+        if plan.term < self.state.current_term || plan.snapshot_index <= self.state.commit_index {
+            return ReverifiedInstall::Skip;
+        }
+        if plan.snapshot_index > self.store_applied_index {
+            ReverifiedInstall::InstallAndStage
+        } else {
+            ReverifiedInstall::StageOnly
+        }
+    }
+
+    /// Stage a verified, freshly installed snapshot image so the upcoming
+    /// `RestoreApplicationSnapshot` effect binds it into replica state.
+    pub(super) fn stage_installed_snapshot(
+        &mut self,
+        application_state_ref: String,
+        image: Arc<SnapshotImage>,
+    ) {
+        self.pending_install_image = Some((application_state_ref, image));
     }
 
     /// Admit one decoded peer frame and the commit records it carries.
@@ -310,20 +926,67 @@ impl NodeCore {
         frame: PeerFrame,
         senders: &PeerSenders,
     ) -> Result<(), RaftClusterError> {
-        let PeerFrame { envelope, records } = frame;
+        let PeerFrame {
+            envelope,
+            records,
+            snapshot_image: _,
+            genesis_seed: _,
+            bootstrap_seed,
+            sender_seeded,
+        } = frame;
         let envelope = ReplicaMessageEnvelope::from(envelope);
         if let Err(err) = validate_envelope(&envelope, &KilnRaftIdentity) {
             self.frames_rejected = self.frames_rejected.saturating_add(1);
+            self.pending_install_image = None;
             return Err(RaftClusterError::Raft(format!(
                 "peer envelope refused: {err}"
             )));
         }
         if envelope.to != self.state.node_id {
             self.frames_rejected = self.frames_rejected.saturating_add(1);
+            self.pending_install_image = None;
             return Err(RaftClusterError::Raft(format!(
                 "peer envelope addressed to {} reached {}",
                 envelope.to, self.state.node_id
             )));
+        }
+        if !self.seeded {
+            match &envelope.message {
+                Message::RequestVote { .. } if !bootstrap_seed => {
+                    // Unseeded genesis followers must not grant votes to
+                    // non-bootstrap candidates (prevents empty quorum formation).
+                    self.frames_rejected = self.frames_rejected.saturating_add(1);
+                    self.pending_install_image = None;
+                    return Ok(());
+                }
+                Message::AppendEntries { entries, .. }
+                    if entries.iter().any(|entry| !entry.is_leader_noop()) =>
+                {
+                    // Never apply non-noop commands on an unseeded store.
+                    self.frames_rejected = self.frames_rejected.saturating_add(1);
+                    self.pending_install_image = None;
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        if sender_seeded
+            && matches!(
+                envelope.message,
+                Message::VoteResponse { .. } | Message::AppendResponse { .. }
+            )
+        {
+            self.peers_known_seeded.insert(envelope.from.clone());
+            self.last_snapshot_sent_tick.remove(&envelope.from);
+        }
+        if matches!(envelope.message, Message::SnapshotResponse { .. }) {
+            self.last_snapshot_sent_tick.remove(&envelope.from);
+        }
+        if matches!(
+            envelope.message,
+            Message::SnapshotResponse { accepted: true, .. }
+        ) {
+            self.peers_known_seeded.insert(envelope.from.clone());
         }
         if let Message::AppendEntries { entries, .. } = &envelope.message {
             let wanted: BTreeSet<&str> = entries
@@ -340,6 +1003,7 @@ impl NodeCore {
         }
         self.frames_received = self.frames_received.saturating_add(1);
         let result = self.step(ReplicaEvent::Message { envelope }, senders);
+        self.pending_install_image = None;
         if result.is_err() {
             self.frames_rejected = self.frames_rejected.saturating_add(1);
         }
@@ -364,6 +1028,9 @@ impl NodeCore {
                 leader_hint: state.leader_id.clone(),
                 term,
             });
+        }
+        if !self.seeded || self.needs_genesis_snapshot {
+            return Err(CommitRefusal::LeaderNotReady { term });
         }
         if is_cut_off_leader(state) {
             return Err(CommitRefusal::QuorumUnavailable { term });
@@ -534,9 +1201,11 @@ impl NodeCore {
         // A committed entry is queued for the apply thread and will apply
         // whatever role this node holds now.
         let is_committed = pending.log_index <= self.state.commit_index
-            && self.state.log.iter().any(|entry| {
+            && (self.state.snapshot.as_ref().is_some_and(|snap| {
+                pending.log_index <= snap.last_included_index
+            }) || self.state.log.iter().any(|entry| {
                 entry.index == pending.log_index && entry.command_ref == pending.record_ref
-            });
+            }));
         if !is_committed
             && (self.state.current_term != pending.term || self.state.role != ReplicaRole::Leader)
         {
@@ -553,7 +1222,11 @@ impl NodeCore {
         if self.state.lifecycle == ReplicaLifecycle::Stopped {
             return Ok(());
         }
-        self.step(ReplicaEvent::Stop, senders).map(|_| ())
+        let result = self.step(ReplicaEvent::Stop, senders).map(|_| ());
+        if let Err(err) = self.persist_hard_state_to_disk() {
+            self.last_error = Some(err.to_string());
+        }
+        result
     }
 
     pub(super) fn telemetry(
@@ -569,6 +1242,10 @@ impl NodeCore {
             ReplicaRole::Candidate => false,
         };
         let is_running = state.lifecycle == ReplicaLifecycle::Running;
+        let last_log_index = state.log.last().map_or_else(
+            || state.snapshot.as_ref().map_or(0, |s| s.last_included_index),
+            |entry| entry.index,
+        );
         ClusterTelemetry {
             enabled: true,
             node_id: state.node_id.clone(),
@@ -581,7 +1258,7 @@ impl NodeCore {
             term: state.current_term,
             leader_id: state.leader_id.clone(),
             commit_index: state.commit_index,
-            last_log_index: state.log.last().map_or(0, |entry| entry.index),
+            last_log_index,
             has_quorum: has_quorum && is_running,
             fencing_token: self.term_fence.as_ref().map(|fence| fence.token),
             highest_fencing_token: self.highest_token,
@@ -603,18 +1280,50 @@ impl NodeCore {
 
     /// Apply one replica event and execute its planned effects; returns the
     /// dispositions of any proposal outcomes it planned.
+    ///
+    /// Durable persistence effects (`PersistEntries`, `FlushLog`,
+    /// `PersistSnapshot`, `PersistHardState`, `PersistCommit`) are synced to
+    /// disk BEFORE any `Send` envelope leaves the node.
     fn step(
         &mut self,
         event: ReplicaEvent,
         senders: &PeerSenders,
     ) -> Result<Vec<ProposalDisposition>, RaftClusterError> {
+        let prev_term = self.state.current_term;
         let transition =
             apply_replica_event(&self.state, event, &KilnRaftIdentity).map_err(raft_error)?;
         self.state = transition.next;
+        if self.state.current_term > prev_term {
+            self.peers_known_seeded.clear();
+            self.last_snapshot_sent_tick.clear();
+        }
+
+        let mut need_persist_hard = false;
+        let mut need_persist_log = false;
+        let mut need_persist_snapshot = false;
+        let mut outbound = Vec::new();
         let mut outcomes = Vec::new();
+
         for effect in transition.effects {
             match effect {
-                ReplicaEffect::Send { envelope } => self.send(&envelope, senders),
+                ReplicaEffect::PersistHardState { .. } | ReplicaEffect::PersistCommit { .. } => {
+                    need_persist_hard = true;
+                }
+                ReplicaEffect::PersistEntries { .. } | ReplicaEffect::FlushLog { .. } => {
+                    need_persist_log = true;
+                }
+                ReplicaEffect::PersistSnapshot { .. } => {
+                    need_persist_snapshot = true;
+                    need_persist_hard = true;
+                    need_persist_log = true;
+                }
+                ReplicaEffect::RestoreApplicationSnapshot { snapshot } => {
+                    self.apply_restored_snapshot(&snapshot);
+                    need_persist_snapshot = true;
+                    need_persist_hard = true;
+                    need_persist_log = true;
+                }
+                ReplicaEffect::Send { envelope } => outbound.push(envelope),
                 ReplicaEffect::ArmElectionTimer { timer_ref } => {
                     let ticks = election_ticks(&self.state.profile, &timer_ref);
                     self.election_deadline = self.tick.saturating_add(ticks);
@@ -625,35 +1334,105 @@ impl NodeCore {
                 }
                 ReplicaEffect::ApplyCommitted { entries } => self.apply_committed(&entries),
                 ReplicaEffect::ProposalOutcome { disposition, .. } => outcomes.push(disposition),
-                ReplicaEffect::RestoreApplicationSnapshot { snapshot } => {
-                    // The snapshot carries no store image: the commands it
-                    // compacted never reached this replica's store, so its
-                    // state machine fails closed instead of diverging.
-                    self.snapshots_installed = self.snapshots_installed.saturating_add(1);
-                    self.apply_halted = Some(format!(
-                        "installed leader snapshot {} at index {}; the local store missed the \
-                         compacted commands and must be re-seeded",
-                        snapshot.application_state_ref, snapshot.last_included_index
-                    ));
-                    self.last_applied_ref = snapshot.application_state_ref;
-                }
-                // Hard state, log, and commit index stay in memory: a crashed
-                // node rejoins as a fresh voter and catches up from the leader.
-                ReplicaEffect::PersistHardState { .. }
-                | ReplicaEffect::PersistEntries { .. }
-                | ReplicaEffect::FlushLog { .. }
-                | ReplicaEffect::PersistCommit { .. }
-                | ReplicaEffect::PersistSnapshot { .. }
-                | ReplicaEffect::ReadOutcome { .. }
-                | ReplicaEffect::LifecycleChanged { .. } => {}
+                ReplicaEffect::ReadOutcome { .. } | ReplicaEffect::LifecycleChanged { .. } => {}
             }
         }
+
         self.refresh_term_fence();
         self.prune_records();
+
+        // Sync durable Raft state BEFORE transmitting any peer envelopes.
+        if need_persist_snapshot {
+            self.persist_snapshot_image_to_disk()?;
+            self.persist_hard_state_to_disk()?;
+            self.persist_log_to_disk()?;
+        } else {
+            if need_persist_log {
+                self.persist_log_to_disk()?;
+            }
+            if need_persist_hard {
+                self.persist_hard_state_to_disk()?;
+            }
+        }
+
+        for envelope in &outbound {
+            self.send(envelope, senders);
+        }
         Ok(outcomes)
     }
 
+    fn apply_restored_snapshot(&mut self, snapshot: &ReplicaSnapshot) {
+        let matched = self
+            .pending_install_image
+            .take()
+            .filter(|(app_ref, _)| *app_ref == snapshot.application_state_ref);
+        let Some((app_ref, image)) = matched else {
+            self.apply_halted = Some(format!(
+                "installed leader snapshot {} at index {} without verified store image",
+                snapshot.application_state_ref, snapshot.last_included_index
+            ));
+            return;
+        };
+        self.seeded = true;
+        self.snapshots_installed = self.snapshots_installed.saturating_add(1);
+        self.apply_halted = None;
+        self.store_applied_index = self.store_applied_index.max(snapshot.last_included_index);
+        self.last_enqueued_non_noop_index = self
+            .last_enqueued_non_noop_index
+            .max(snapshot.last_included_index);
+        self.last_applied_ref
+            .clone_from(&snapshot.application_state_ref);
+        self.last_applied_token = self.last_applied_token.max(image.last_applied_fencing_token);
+        self.highest_token = self.highest_token.max(image.last_applied_fencing_token);
+        self.applied_total = image.applied_total;
+        if let Some(fence) = &image.term_fence
+            && fence.term == self.state.current_term
+            && fence.token >= self.highest_token
+        {
+            self.highest_token = fence.token;
+            self.term_fence = Some(fence.clone());
+        }
+        self.snapshot_image = Some((app_ref, image));
+    }
+
+    fn snapshot_send_due(&self, peer: &str) -> bool {
+        self.last_snapshot_sent_tick
+            .get(peer)
+            .is_none_or(|last| self.tick.saturating_sub(*last) >= SNAPSHOT_RESEND_BACKOFF_TICKS)
+    }
+
     fn send(&mut self, envelope: &ReplicaMessageEnvelope, senders: &PeerSenders) {
+        let Some(channel) = senders.get(&envelope.to) else {
+            self.frames_dropped = self.frames_dropped.saturating_add(1);
+            return;
+        };
+
+        if let Message::InstallSnapshot { snapshot, .. } = &envelope.message {
+            let Some((_, image)) = self
+                .snapshot_image
+                .as_ref()
+                .filter(|(app_ref, _)| *app_ref == snapshot.application_state_ref)
+            else {
+                self.frames_dropped = self.frames_dropped.saturating_add(1);
+                return;
+            };
+            if !self.snapshot_send_due(&envelope.to) {
+                return;
+            }
+            self.last_snapshot_sent_tick
+                .insert(envelope.to.clone(), self.tick);
+            let frame = PeerFrame {
+                envelope: WireEnvelope::from(envelope),
+                records: Vec::new(),
+                snapshot_image: Some(Arc::clone(image)),
+                genesis_seed: None,
+                bootstrap_seed: self.is_bootstrap_seed,
+                sender_seeded: self.seeded,
+            };
+            channel.snapshot.replace(frame);
+            return;
+        }
+
         let records = match &envelope.message {
             Message::AppendEntries { entries, .. } => entries
                 .iter()
@@ -662,25 +1441,74 @@ impl NodeCore {
                 .collect(),
             _ => Vec::new(),
         };
-        let frame = PeerFrame {
-            envelope: WireEnvelope::from(envelope),
+
+        // Always keep control-plane RPCs (heartbeats, votes, log entries)
+        // lightweight on the dedicated control channel so large snapshot
+        // transfers can never starve follower election timers.
+        let wire_envelope = WireEnvelope::from(envelope);
+        let control_frame = PeerFrame {
+            envelope: wire_envelope.clone(),
             records,
+            snapshot_image: None,
+            genesis_seed: None,
+            bootstrap_seed: self.is_bootstrap_seed,
+            sender_seeded: self.seeded,
         };
-        let delivered = senders
-            .get(&envelope.to)
-            .is_some_and(|sender| sender.try_send(frame).is_ok());
-        if !delivered {
+        if channel.control.try_send(control_frame).is_err() {
             self.frames_dropped = self.frames_dropped.saturating_add(1);
+        }
+
+        // If an unseeded follower still needs the bootstrap genesis snapshot,
+        // push a heartbeat-shaped seed frame onto the dedicated snapshot slot
+        // with bounded resend backoff.
+        if let Message::AppendEntries { .. } = &envelope.message
+            && !self.peers_known_seeded.contains(&envelope.to)
+            && self.snapshot_send_due(&envelope.to)
+            && let Some(snap) = self.state.snapshot.as_ref()
+            && let Some((app_ref, image)) = self
+                .snapshot_image
+                .as_ref()
+                .filter(|(app_ref, _)| *app_ref == snap.application_state_ref)
+        {
+            let mut seed_envelope = wire_envelope;
+            if let WireMessage::AppendEntries { entries, .. } = &mut seed_envelope.message {
+                entries.clear();
+            }
+            self.last_snapshot_sent_tick
+                .insert(envelope.to.clone(), self.tick);
+            let seed_frame = PeerFrame {
+                envelope: seed_envelope,
+                records: Vec::new(),
+                snapshot_image: None,
+                genesis_seed: Some(GenesisSeed {
+                    snapshot_index: snap.last_included_index,
+                    term: snap.last_included_term,
+                    application_state_ref: app_ref.clone(),
+                    image: Arc::clone(image),
+                }),
+                bootstrap_seed: self.is_bootstrap_seed,
+                sender_seeded: self.seeded,
+            };
+            channel.snapshot.replace(seed_frame);
         }
     }
 
     fn apply_committed(&mut self, entries: &[ReplicatedEntry]) {
-        for entry in entries.iter().filter(|entry| !entry.is_leader_noop()) {
+        for entry in entries {
+            if entry.is_leader_noop() {
+                if self.last_enqueued_non_noop_index <= self.store_applied_index {
+                    self.store_applied_index = self.store_applied_index.max(entry.index);
+                }
+                continue;
+            }
             if self.apply_halted.is_some() {
                 return;
             }
             if entry.command_schema_ref != self.schema_ref {
                 self.reject_commit(entry, "entry does not carry the plane commit-record schema");
+                if self.last_enqueued_non_noop_index <= self.store_applied_index {
+                    self.store_applied_index = self.store_applied_index.max(entry.index);
+                }
                 continue;
             }
             let Some(record) = self.records.get(&entry.command_ref).cloned() else {
@@ -699,6 +1527,9 @@ impl NodeCore {
                         entry.term
                     ),
                 );
+                if self.last_enqueued_non_noop_index <= self.store_applied_index {
+                    self.store_applied_index = self.store_applied_index.max(entry.index);
+                }
                 continue;
             }
             if record.fencing_token < self.last_applied_token {
@@ -709,11 +1540,15 @@ impl NodeCore {
                         record.fencing_token, self.last_applied_token
                     ),
                 );
+                if self.last_enqueued_non_noop_index <= self.store_applied_index {
+                    self.store_applied_index = self.store_applied_index.max(entry.index);
+                }
                 continue;
             }
             self.last_applied_token = record.fencing_token;
             self.highest_token = self.highest_token.max(record.fencing_token);
             self.last_applied_ref.clone_from(&entry.command_ref);
+            self.last_enqueued_non_noop_index = entry.index;
             let task = ApplyTask {
                 authority: CommitAuthority::committed(CommittedEntry {
                     log_index: entry.index,
@@ -768,28 +1603,40 @@ impl NodeCore {
             .iter()
             .find(|entry| entry.term == state.current_term)
             .filter(|entry| entry.index <= state.commit_index);
-        let (Some(owner), Some(term_start)) = (owner, term_start) else {
-            if self
-                .term_fence
-                .as_ref()
-                .is_some_and(|fence| fence.term != state.current_term)
-            {
-                self.term_fence = None;
+        if let (Some(owner), Some(term_start)) = (owner.as_ref(), term_start) {
+            match issue_leader_fence(owner, state.current_term, term_start) {
+                Ok(fence) if fence.token >= self.highest_token => {
+                    self.highest_token = fence.token;
+                    self.term_fence = Some(fence);
+                }
+                Ok(fence) => {
+                    self.last_error = Some(format!(
+                        "derived fence {} is below the highest fence {}",
+                        fence.token, self.highest_token
+                    ));
+                }
+                Err(err) => self.last_error = Some(err.to_string()),
             }
             return;
-        };
-        match issue_leader_fence(&owner, state.current_term, term_start) {
-            Ok(fence) if fence.token >= self.highest_token => {
-                self.highest_token = fence.token;
-                self.term_fence = Some(fence);
-            }
-            Ok(fence) => {
-                self.last_error = Some(format!(
-                    "derived fence {} is below the highest fence {}",
-                    fence.token, self.highest_token
-                ));
-            }
-            Err(err) => self.last_error = Some(err.to_string()),
+        }
+        // If the term-start entry was already compacted into the installed
+        // snapshot, recover the matching term fence from the snapshot image.
+        if let (Some(owner), Some((_, image))) = (owner.as_ref(), self.snapshot_image.as_ref())
+            && let Some(fence) = &image.term_fence
+            && fence.term == state.current_term
+            && fence.owner == *owner
+            && fence.token >= self.highest_token
+        {
+            self.highest_token = fence.token;
+            self.term_fence = Some(fence.clone());
+            return;
+        }
+        if self
+            .term_fence
+            .as_ref()
+            .is_some_and(|fence| fence.term != state.current_term)
+        {
+            self.term_fence = None;
         }
     }
 

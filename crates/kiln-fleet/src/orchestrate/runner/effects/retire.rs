@@ -160,16 +160,34 @@ impl super::super::cycle::Dispatcher {
         now_ms: u64,
     ) -> Result<(), String> {
         let stop_note = super::super::helpers::constants::STOP_NOTE;
-        let (outcome, _) = self.store.fleet_claim(
-            kiln_fleet_core::ClaimCommand::Release {
-                identity,
+        let op = crate::gateway::core::mux::dispatch_op::InternalDispatchOp::FleetClaim {
+            command: crate::gateway::core::mux::dispatch_op::WireDispatchClaimCommand::Release {
+                identity: identity.clone(),
                 fence,
                 note: stop_note.to_owned(),
             },
-            now_ms,
-            &config.machine,
-            &[],
-        )?;
+            coordinator: config.machine.clone(),
+            foreign: Vec::new(),
+        };
+        let outcome = match self
+            .service
+            .replicate_dispatch_op::<kiln_fleet_core::ClaimOutcome>(&op, now_ms)?
+        {
+            Some(outcome) => outcome,
+            None => self
+                .store
+                .fleet_claim(
+                    kiln_fleet_core::ClaimCommand::Release {
+                        identity,
+                        fence,
+                        note: stop_note.to_owned(),
+                    },
+                    now_ms,
+                    &config.machine,
+                    &[],
+                )?
+                .0,
+        };
         if let kiln_fleet_core::ClaimOutcome::Released(ref claim) = outcome
             && let Some(issue_identifier) = self
                 .service

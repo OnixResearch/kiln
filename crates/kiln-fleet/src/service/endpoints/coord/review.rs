@@ -215,7 +215,7 @@ impl crate::gateway::core::Service {
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
         let parsed: ApprovePrBody = crate::gateway::core::diag::parse_body(body)?;
-        let approver_role = if self.config.is_operator(machine) {
+        let approver_role = if self.is_effective_operator(machine) {
             kiln_fleet_core::tokens::TokenRole::Admin
         } else if machine.starts_with("token:") {
             kiln_fleet_core::tokens::TokenRole::RepoWriter

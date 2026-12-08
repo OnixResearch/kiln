@@ -158,14 +158,24 @@ fn start_cluster(
     settings: Option<super::cluster::ClusterSettings>,
 ) -> Result<Option<Arc<super::cluster::ClusterCoordinator>>, String> {
     let clock = service.clock;
-    let Some(settings) = settings else {
+    let Some(mut settings) = settings else {
         status.set_component(PlaneComponent::Cluster, ComponentState::Disabled, clock());
         return Ok(None);
     };
+    if settings.state_dir.is_none() {
+        let default_state_dir = match service.config.implementer.database.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join("raft-state"),
+            _ => std::path::PathBuf::from("raft-state"),
+        };
+        settings.state_dir = Some(default_state_dir);
+    }
     let node_id = settings.node_id.clone();
     let voters = settings.voters();
-    let node = match super::cluster::ClusterCoordinator::start(settings, service.replica_applier())
-    {
+    let node = match super::cluster::ClusterCoordinator::start_with_snapshotter(
+        settings,
+        service.replica_applier(),
+        service.replica_snapshotter(),
+    ) {
         Ok(node) => Arc::new(node),
         Err(error) => {
             status.set_component(PlaneComponent::Cluster, ComponentState::Failed, clock());

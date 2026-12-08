@@ -203,12 +203,55 @@ impl crate::gateway::core::Service {
             crate::gateway::core::err_reply(403, code, message)
         })
     }
+}
+
+thread_local! {
+    /// Leader-decided operator status scoped strictly to `apply_replicated` so
+    /// follower replicas NEVER branch on their own node-local `config.operators`.
+    static REPLICATED_APPLY_IS_OPERATOR: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// RAII scope guard active during `Service::apply_replicated` that pins
+/// `Service::is_effective_operator` to the leader-admitted `PrincipalIdentity`.
+pub(in crate::gateway) struct ReplicatedApplyAuthGuard {
+    previous: Option<bool>,
+}
+
+impl ReplicatedApplyAuthGuard {
+    pub(in crate::gateway) fn enter(is_operator: bool) -> Self {
+        let previous = REPLICATED_APPLY_IS_OPERATOR.with(|cell| cell.replace(Some(is_operator)));
+        Self { previous }
+    }
+}
+
+impl Drop for ReplicatedApplyAuthGuard {
+    fn drop(&mut self) {
+        REPLICATED_APPLY_IS_OPERATOR.with(|cell| cell.set(self.previous));
+    }
+}
+
+impl crate::gateway::core::Service {
+    /// Whether the current thread is executing inside `Service::apply_replicated`.
+    pub(in crate::gateway) fn is_in_replicated_apply(&self) -> bool {
+        REPLICATED_APPLY_IS_OPERATOR.with(|cell| cell.get().is_some())
+    }
+
+    /// Whether `machine` acts as an operator in the current context: during
+    /// replicated Raft apply, uses the leader-admitted principal role (zero
+    /// dependence on node-local config); otherwise checks `self.config.is_operator`.
+    pub(in crate::gateway) fn is_effective_operator(&self, machine: &str) -> bool {
+        REPLICATED_APPLY_IS_OPERATOR.with(|cell| {
+            cell.get()
+                .unwrap_or_else(|| self.config.is_operator(machine))
+        })
+    }
 
     pub(in crate::gateway) fn operator_or_token(
         &self,
         machine: &str,
     ) -> Result<(), crate::gateway::core::ReplyErr> {
-        if self.config.is_operator(machine) || machine.starts_with("token:") {
+        if self.is_effective_operator(machine) || machine.starts_with("token:") {
             Ok(())
         } else {
             Err(crate::gateway::core::err_reply(
@@ -223,7 +266,7 @@ impl crate::gateway::core::Service {
         &self,
         machine: &str,
     ) -> Result<(), crate::gateway::core::ReplyErr> {
-        if self.config.is_operator(machine) {
+        if self.is_effective_operator(machine) {
             Ok(())
         } else {
             Err(crate::gateway::core::err_reply(

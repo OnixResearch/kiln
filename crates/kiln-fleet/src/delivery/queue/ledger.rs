@@ -335,4 +335,41 @@ impl MergeTrainStore {
             .map_err(|error| format!("cannot commit speculative train state: {error}"))?;
         Ok(next)
     }
+
+    /// Capture a consistent SQLite snapshot image of the merge train store.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if locking, `VACUUM INTO`, or bounded reading fails.
+    pub fn snapshot_sqlite_bytes(&self, max_bytes: usize) -> Result<Vec<u8>, String> {
+        let _guard = self
+            .connection
+            .lock()
+            .map_err(|_| "merge train store lock is poisoned".to_owned())?;
+        crate::base::ledger::snapshot_sqlite_file(&self.path, max_bytes)
+    }
+
+    /// Install a verified snapshot image into the live merge train SQLite
+    /// connection via the WAL-safe SQLite Online Backup API (`rusqlite::backup`).
+    ///
+    /// # Errors
+    /// Returns a diagnostic if verification, page-size check, backup, or
+    /// state reload fails.
+    pub fn install_sqlite_snapshot(&self, bytes: &[u8], max_bytes: usize) -> Result<(), String> {
+        let tmp_path =
+            crate::base::ledger::stage_verified_sqlite_snapshot(&self.path, bytes, max_bytes)?;
+        let install_res = (|| -> Result<(), String> {
+            let mut guard = self
+                .connection
+                .lock()
+                .map_err(|_| "merge train store lock is poisoned".to_owned())?;
+            crate::base::ledger::backup_staged_sqlite_into_conn(&tmp_path, &mut guard)?;
+            let _verified = super::codec::load_state_from_conn(&guard)?;
+            let _verified_spec = super::codec::load_speculative_state_from_conn(&guard)?;
+            Ok(())
+        })();
+        if std::fs::remove_file(&tmp_path).is_err() {
+            // Best-effort cleanup of staged temp file.
+        }
+        install_res
+    }
 }

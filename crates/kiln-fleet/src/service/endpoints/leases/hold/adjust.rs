@@ -1,6 +1,105 @@
 //! Claim release, scope widening, and scope narrowing handlers.
 
+/// Leader-resolved claim widen command committed to Raft: foreign claims and
+/// lease bounds are captured ONCE on the leader before proposal.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct ResolvedWidenPayload {
+    fence: u64,
+    scope: String,
+    lease_ms: u64,
+    request_id: Option<String>,
+    coordinator: String,
+    foreign: Vec<super::grant::WireForeignClaim>,
+}
+
 impl crate::gateway::core::Service {
+    /// Resolve `POST /v1/claims/{id}/widen` on the leader (capturing live
+    /// foreign claims and lease policy ONCE) before proposing to Raft.
+    pub(in crate::gateway) fn prepare_replicated_widen(
+        &self,
+        id: &str,
+        body: &[u8],
+        now_ms: u64,
+    ) -> Result<Vec<u8>, crate::gateway::core::ReplyErr> {
+        let _identity = crate::gateway::core::diag::path_identity(id)?;
+        let body: crate::gateway::leases::input::WidenBody =
+            crate::gateway::core::diag::parse_body(body)?;
+        let new_scope = kiln_fleet_core::parse_scope_text(&body.scope)
+            .map_err(|error| crate::gateway::core::err_reply(400, &error.code, error.message))?;
+        let lease_ms = self.lease_ms_for(&new_scope, body.lease_minutes)?;
+        let foreign: Vec<super::grant::WireForeignClaim> = self
+            .foreign(now_ms)?
+            .iter()
+            .map(super::grant::WireForeignClaim::from_core)
+            .collect();
+        let payload = ResolvedWidenPayload {
+            fence: body.fence,
+            scope: new_scope.text(),
+            lease_ms,
+            request_id: body.request_id,
+            coordinator: self.config.machine.clone(),
+            foreign,
+        };
+        serde_json::to_vec(&payload).map_err(|error| {
+            crate::gateway::core::err_reply(
+                500,
+                "fleet_internal",
+                format!("cannot encode resolved widen command: {error}"),
+            )
+        })
+    }
+
+    /// Deterministic replica apply for a leader-resolved `POST /v1/claims/{id}/widen`
+    /// entry: zero network reads.
+    pub(in crate::gateway) fn apply_resolved_widen(
+        &self,
+        machine: &str,
+        id: &str,
+        body: &[u8],
+        now_ms: u64,
+    ) -> crate::gateway::core::Handled {
+        let identity = crate::gateway::core::diag::path_identity(id)?;
+        let payload: ResolvedWidenPayload = crate::gateway::core::diag::parse_body(body)?;
+        let new_scope = kiln_fleet_core::parse_scope_text(&payload.scope)
+            .map_err(|error| crate::gateway::core::err_reply(400, &error.code, error.message))?;
+        let mut foreign = Vec::with_capacity(payload.foreign.len());
+        for item in payload.foreign {
+            foreign.push(item.into_core()?);
+        }
+        let idemp = self.check_idempotent(
+            "widen",
+            identity.as_str(),
+            payload.request_id.as_deref(),
+            &serde_json::json!({
+                "fence": payload.fence,
+                "scope": new_scope.text(),
+                "lease_ms": payload.lease_ms
+            }),
+        )?;
+        if let Some((_, _, Some(cached))) = idemp {
+            return Ok(cached);
+        }
+        let mut pool = self.open("POST /v1/claims/{id}/widen")?;
+        let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
+        self.holder_check(implementer, machine, &identity)?;
+        let (outcome, _) = implementer
+            .fleet_claim(
+                kiln_fleet_core::ClaimCommand::Widen {
+                    identity,
+                    fence: payload.fence,
+                    new_scope,
+                    lease_ms: payload.lease_ms,
+                },
+                now_ms,
+                &payload.coordinator,
+                &foreign,
+            )
+            .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
+        let response = crate::gateway::core::diag::claim_response(outcome);
+        self.record_idempotent(idemp, &response.body)?;
+        Ok(response)
+    }
+
     pub(in crate::gateway) fn release(
         &self,
         machine: &str,

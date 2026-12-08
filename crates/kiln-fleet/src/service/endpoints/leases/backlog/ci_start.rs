@@ -26,14 +26,45 @@ impl crate::gateway::core::Service {
         now_ms: u64,
     ) -> Result<&'static str, String> {
         let start_id = work.start.logical_start_id.as_str();
+        let title = format!("CI start {} {start_id}", work.scheduler);
+        let requested_outcome = format!(
+            "Run CI scheduler `{}` for candidate `{}` (logical start {start_id}).",
+            work.scheduler,
+            work.start.candidate_id.as_str(),
+        );
+        if self.cluster().is_some() {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "repository": target.repository,
+                "title": title,
+                "requested_outcome": requested_outcome,
+                "priority": target.priority,
+                "permitted_paths": target.permitted_paths,
+                "interactive": false,
+                "budget_attempts": target.budget_attempts,
+            }))
+            .map_err(|err| format!("cannot encode CI start work request: {err}"))?;
+            if let Some(response) =
+                self.replicate_internal("POST", "/v1/work/admit", &body, now_ms)?
+            {
+                if !(200..300).contains(&response.status) {
+                    return Err(format!(
+                        "replicated CI work admission failed (HTTP {}): {}",
+                        response.status, response.body
+                    ));
+                }
+                let outcome = match response.body.get("outcome").and_then(|v| v.as_str()) {
+                    Some("duplicate") => "duplicate",
+                    Some("superseded") => "superseded",
+                    Some("stale") => "stale",
+                    _ => "admitted",
+                };
+                return Ok(outcome);
+            }
+        }
         let spec = kiln_implementer::OperatorWorkSpec {
             repository: target.repository.clone(),
-            title: format!("CI start {} {start_id}", work.scheduler),
-            requested_outcome: format!(
-                "Run CI scheduler `{}` for candidate `{}` (logical start {start_id}).",
-                work.scheduler,
-                work.start.candidate_id.as_str(),
-            ),
+            title,
+            requested_outcome,
             priority: target.priority,
             permitted_paths: target.permitted_paths.clone(),
             interactive: false,

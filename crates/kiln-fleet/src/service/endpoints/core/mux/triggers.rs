@@ -82,6 +82,9 @@ impl crate::gateway::core::Service {
                 "method not allowed on this route",
             ));
         }
+        if let Err(reply) = self.require_leader_fence() {
+            return Some(reply.into_response());
+        }
         let body = &c.request.body;
         let outcome = match *route {
             "webhook" => self.trigger_webhook(c.principal, body),

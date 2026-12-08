@@ -135,12 +135,13 @@ impl crate::gateway::core::Service {
         ))
     }
 
-    pub(in crate::gateway) fn create_token(
+    pub(in crate::gateway) fn prepare_token_mint(
         &self,
         machine: &str,
         body: &[u8],
         now_ms: u64,
-    ) -> crate::gateway::core::Handled {
+    ) -> Result<(String, kiln_fleet_core::tokens::ApiTokenRecord), crate::gateway::core::ReplyErr>
+    {
         if !self.config.is_operator(machine) && !machine.starts_with("token:") {
             return Err(crate::gateway::core::err_reply(
                 403,
@@ -169,6 +170,45 @@ impl crate::gateway::core::Service {
             .map_err(|diagnostic| {
                 crate::gateway::core::err_reply(400, &diagnostic.code, diagnostic.message)
             })?;
+        Ok((plaintext, record))
+    }
+
+    pub(in crate::gateway) fn apply_minted_token_record(
+        &self,
+        machine: &str,
+        body: &[u8],
+    ) -> crate::gateway::core::Handled {
+        let record: kiln_fleet_core::tokens::ApiTokenRecord =
+            crate::gateway::core::diag::parse_body(body)?;
+        let mut pool = self.open("POST /v1/tokens")?;
+        crate::gateway::core::checked_out_mut(&mut pool)?
+            .upsert_api_token(&record)
+            .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
+        crate::log::info(
+            "api.token_created",
+            serde_json::json!({
+                "actor": machine,
+                "token_id": record.token_id,
+                "label": record.label,
+                "owner": record.owner,
+                "role": record.role,
+            }),
+        );
+        Ok(crate::http::Response::new(
+            201,
+            serde_json::json!({
+                "record": crate::gateway::core::diag::redact_token_record(&record),
+            }),
+        ))
+    }
+
+    pub(in crate::gateway) fn create_token(
+        &self,
+        machine: &str,
+        body: &[u8],
+        now_ms: u64,
+    ) -> crate::gateway::core::Handled {
+        let (plaintext, record) = self.prepare_token_mint(machine, body, now_ms)?;
         let mut pool = self.open("POST /v1/tokens")?;
         crate::gateway::core::checked_out_mut(&mut pool)?
             .upsert_api_token(&record)
@@ -198,7 +238,7 @@ impl crate::gateway::core::Service {
         id: &str,
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
-        if !self.config.is_operator(machine) && !machine.starts_with("token:") {
+        if !self.is_effective_operator(machine) && !machine.starts_with("token:") {
             return Err(crate::gateway::core::err_reply(
                 403,
                 "fleet_operator",

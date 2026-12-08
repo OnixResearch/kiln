@@ -4,7 +4,7 @@ pub(in crate::gateway) mod auth;
 pub(in crate::gateway) mod boot;
 pub(in crate::gateway) mod catalog;
 pub(in crate::gateway) mod diag;
-pub(in crate::gateway) mod mux;
+pub(crate) mod mux;
 pub(in crate::gateway) mod policy;
 
 pub const API_VERSION: &str = "v1";

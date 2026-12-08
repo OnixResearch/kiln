@@ -56,6 +56,20 @@ impl super::Dispatcher {
     }
 
     pub(super) fn recover_expired(&mut self, now_ms: u64) -> Result<(), String> {
+        if let Some(response) = self.service.replicate_internal(
+            "INTERNAL",
+            "/_cluster/dispatch/recover-expired",
+            b"{}",
+            now_ms,
+        )? {
+            if !(200..300).contains(&response.status) {
+                return Err(format!(
+                    "replicated recover-expired failed (HTTP {}): {}",
+                    response.status, response.body
+                ));
+            }
+            return Ok(());
+        }
         let recovery = self.store.recover(now_ms)?;
         if !recovery.expired.is_empty() {
             self.service.notify_watch();
@@ -126,6 +140,31 @@ impl super::Dispatcher {
         coordinator: &str,
         foreign: &[kiln_fleet_core::ForeignClaim],
     ) -> Result<(), String> {
+        if let Some(response) = self.service.replicate_internal(
+            "INTERNAL",
+            "/_cluster/dispatch/sweep-claims",
+            b"{}",
+            now_ms,
+        )? {
+            if !(200..300).contains(&response.status) {
+                return Err(format!(
+                    "replicated sweep-claims failed (HTTP {}): {}",
+                    response.status, response.body
+                ));
+            }
+            if let Some(swept_vals) = response.body.get("swept").and_then(|v| v.as_array())
+                && !swept_vals.is_empty()
+            {
+                let swept: Vec<kiln_types::ContentId> = swept_vals
+                    .iter()
+                    .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                    .collect();
+                if !swept.is_empty() {
+                    self.mirror_swept_claims_to_linear(&swept);
+                }
+            }
+            return Ok(());
+        }
         let (outcome, _) = self.store.fleet_claim(
             kiln_fleet_core::ClaimCommand::Sweep,
             now_ms,
@@ -207,6 +246,29 @@ pub(super) fn run_cairn_auto_import_step(
         return;
     }
     *last_cairn_import_ms = Some(now_ms);
+    if service.cluster().is_some() {
+        match service.replicate_cairn_auto_import(now_ms) {
+            Ok(Some(resp)) if resp.total_imported > 0 => {
+                crate::log::info(
+                    "dispatch.cairn_auto_import",
+                    serde_json::json!({
+                        "total_imported": resp.total_imported,
+                        "total_skipped": resp.total_skipped,
+                        "total_failed": resp.total_failed,
+                        "repositories": resp.summaries.len(),
+                    }),
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                crate::log::warn(
+                    "dispatch.cairn_auto_import_failed",
+                    serde_json::json!({ "error": error }),
+                );
+            }
+        }
+        return;
+    }
     let mut store = service.store.clone();
     store.enrollment = service
         .projects

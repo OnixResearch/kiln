@@ -72,6 +72,7 @@ pub(crate) fn start_cluster(
             .collect();
         let settings =
             ClusterSettings::new(id, listen, peers, ClusterKey::derive(secret).map_err(dbg)?)
+                .with_bootstrap(index == 0)
                 .with_listener(listener);
         nodes.push(Arc::new(
             ClusterCoordinator::start(settings, acknowledging_applier()).map_err(dbg)?,
@@ -339,18 +340,23 @@ fn frames_under_a_foreign_key_are_refused_and_counted() -> Result<(), String> {
     // An intruder speaking the wire format under another key.
     let intruder = ClusterKey::derive(b"intruder-secret-of-at-least-32-bytes").map_err(dbg)?;
     let mut stream = std::net::TcpStream::connect(target).map_err(dbg)?;
-    let frame: super::wire::PeerFrame = serde_json::from_value(serde_json::json!({
-        "envelope": {
-            "group_binding_ref": "blake3:00",
-            "service_generation": 1,
-            "from": "kb",
-            "to": "ka",
-            "message": { "kind": "vote_response", "term": 99, "voter_id": "kb",
-                         "granted": true, "config_epoch": 1, "fencing_epoch": 1 },
-        },
-        "records": [],
+    let envelope: super::wire::WireEnvelope = serde_json::from_value(serde_json::json!({
+        "group_binding_ref": "blake3:00",
+        "service_generation": 1,
+        "from": "kb",
+        "to": "ka",
+        "message": { "kind": "vote_response", "term": 99, "voter_id": "kb",
+                     "granted": true, "config_epoch": 1, "fencing_epoch": 1 },
     }))
     .map_err(dbg)?;
+    let frame = super::wire::PeerFrame {
+        envelope,
+        records: Vec::new(),
+        snapshot_image: None,
+        genesis_seed: None,
+        bootstrap_seed: false,
+        sender_seeded: false,
+    };
     super::wire::write_frame(&mut stream, &intruder, &frame).map_err(dbg)?;
     let first = nodes.first().ok_or("node missing")?;
     wait_for("unauthenticated frame counted", || {
@@ -359,6 +365,287 @@ fn frames_under_a_foreign_key_are_refused_and_counted() -> Result<(), String> {
             .is_ok_and(|status| status.frames_unauthenticated >= 1 && status.term < 99)
     })?;
     for node in nodes.drain(..) {
+        node.shutdown().map_err(dbg)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn restarted_voter_recovers_durable_state_and_replays_unapplied_commits() -> Result<(), String> {
+    let ids = ["da", "db", "dc"];
+    let state_dirs: Vec<tempfile::TempDir> = ids
+        .iter()
+        .map(|_| tempfile::tempdir().map_err(dbg))
+        .collect::<Result<_, _>>()?;
+    let listeners = ids
+        .iter()
+        .map(|_| TcpListener::bind("127.0.0.1:0"))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(dbg)?;
+    let addresses: Vec<SocketAddr> = listeners
+        .iter()
+        .map(TcpListener::local_addr)
+        .collect::<Result<_, _>>()
+        .map_err(dbg)?;
+
+    let make_peers = |index: usize| -> BTreeMap<String, SocketAddr> {
+        let id = ids.get(index).copied().unwrap_or_default();
+        ids.iter()
+            .zip(&addresses)
+            .filter(|(peer, _)| **peer != id)
+            .map(|(peer, address)| ((*peer).to_owned(), *address))
+            .collect()
+    };
+
+    let mut nodes = Vec::new();
+    for (index, listener) in listeners.into_iter().enumerate() {
+        let id = *ids.get(index).ok_or("node id missing")?;
+        let listen = *addresses.get(index).ok_or("address missing")?;
+        let state_dir = state_dirs
+            .get(index)
+            .ok_or("state dir missing")?
+            .path()
+            .to_path_buf();
+        let settings = ClusterSettings::new(id, listen, make_peers(index), key()?)
+            .with_state_dir(state_dir)
+            .with_bootstrap(index == 0)
+            .with_listener(listener);
+        nodes.push(Arc::new(
+            ClusterCoordinator::start(settings, acknowledging_applier()).map_err(dbg)?,
+        ));
+    }
+
+    wait_for("initial leader election", || converged_leader(&nodes).is_some())?;
+    let leader_idx = converged_leader(&nodes).ok_or("no leader")?;
+    let follower_idx = (0..nodes.len())
+        .find(|idx| *idx != leader_idx)
+        .ok_or("no follower")?;
+    let leader = nodes.get(leader_idx).ok_or("leader missing")?;
+
+    // Commit 3 entries and wait for all 3 voters to apply them.
+    for step in 1_u64..=3 {
+        let commit = replicated(
+            authorize_commit(Some(leader.as_ref()), intent(&format!("/v1/claims/s{step}")), step * 10)
+                .map_err(dbg)?,
+        )?;
+        assert_eq!(commit.response.status, 200);
+    }
+    wait_for("all 3 voters apply 3 commits", || {
+        nodes
+            .iter()
+            .all(|node| node.telemetry().is_ok_and(|t| t.applied_commits == 3))
+    })?;
+
+    let follower_before = nodes
+        .get(follower_idx)
+        .ok_or("follower missing")?
+        .telemetry()
+        .map_err(dbg)?;
+    let saved_term = follower_before.term;
+    let saved_commit_index = follower_before.commit_index;
+    let saved_fence = follower_before.highest_fencing_token;
+
+    // Stop the follower cleanly and drop it so its peer TCP port is released.
+    let stopped = nodes.remove(follower_idx);
+    stopped.shutdown().map_err(dbg)?;
+    drop(stopped);
+
+    // Commit 2 more entries on the remaining 2-voter quorum while the follower is down.
+    let leader_after_idx = if leader_idx > follower_idx {
+        leader_idx - 1
+    } else {
+        leader_idx
+    };
+    let leader_after = nodes.get(leader_after_idx).ok_or("leader missing")?;
+    for step in 4_u64..=5 {
+        let commit = replicated(
+            authorize_commit(
+                Some(leader_after.as_ref()),
+                intent(&format!("/v1/claims/s{step}")),
+                step * 10,
+            )
+            .map_err(dbg)?,
+        )?;
+        assert_eq!(commit.response.status, 200);
+    }
+
+    // Simulate a crash that persisted Raft commit_index before SQLite finished
+    // applying the last committed entry: rewind `store_applied_index` by 1 in
+    // `hard-state.json` and verify startup replays it synchronously before traffic.
+    let follower_state_dir = state_dirs
+        .get(follower_idx)
+        .ok_or("follower state dir missing")?
+        .path();
+    let hard_state_path = follower_state_dir.join("hard-state.json");
+    let mut hard_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&hard_state_path).map_err(dbg)?).map_err(dbg)?;
+    if let Some(obj) = hard_json.as_object_mut() {
+        obj.insert(
+            "store_applied_index".to_owned(),
+            serde_json::json!(saved_commit_index.saturating_sub(1)),
+        );
+        obj.insert("applied_total".to_owned(), serde_json::json!(2));
+    }
+    std::fs::write(
+        &hard_state_path,
+        serde_json::to_vec(&hard_json).map_err(dbg)?,
+    )
+    .map_err(dbg)?;
+
+    let replayed = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    let replayed_clone = Arc::clone(&replayed);
+    let tracking_applier = ReplicaApplier::new(move |authority, _record| {
+        if let Some(entry) = authority.committed_entry()
+            && let Ok(mut guard) = replayed_clone.lock()
+        {
+            guard.push(entry.log_index);
+        }
+        crate::http::Response::new(
+            200,
+            serde_json::json!({ "applied": authority.committed_entry() }),
+        )
+    });
+
+    let restarted_id = *ids.get(follower_idx).ok_or("follower id missing")?;
+    let restarted_addr = *addresses.get(follower_idx).ok_or("follower addr missing")?;
+    let restarted_settings =
+        ClusterSettings::new(restarted_id, restarted_addr, make_peers(follower_idx), key()?)
+            .with_state_dir(follower_state_dir.to_path_buf());
+    let restarted = Arc::new(
+        ClusterCoordinator::start(restarted_settings, tracking_applier).map_err(dbg)?,
+    );
+
+    // Startup must have synchronously replayed the committed-but-unapplied entry
+    // and preserved the persisted term and fencing ceiling.
+    let immediate = restarted.telemetry().map_err(dbg)?;
+    assert!(immediate.term >= saved_term, "{immediate:?}");
+    assert!(immediate.highest_fencing_token >= saved_fence, "{immediate:?}");
+    assert!(
+        replayed
+            .lock()
+            .map_err(dbg)?
+            .contains(&saved_commit_index),
+        "startup did not synchronously replay committed-but-unapplied index {saved_commit_index}"
+    );
+
+    nodes.insert(follower_idx, restarted);
+    wait_for("restarted voter catches up to all 5 commits", || {
+        nodes.iter().all(|node| {
+            node.telemetry()
+                .is_ok_and(|t| t.applied_commits == 5 && t.apply_halted.is_none())
+        })
+    })?;
+
+    for node in &nodes {
+        node.shutdown().map_err(dbg)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn isolated_follower_catches_up_via_install_snapshot_without_halting() -> Result<(), String> {
+    let ids = ["sa", "sb", "sc"];
+    let state_dirs: Vec<tempfile::TempDir> = ids
+        .iter()
+        .map(|_| tempfile::tempdir().map_err(dbg))
+        .collect::<Result<_, _>>()?;
+    let listeners = ids
+        .iter()
+        .map(|_| TcpListener::bind("127.0.0.1:0"))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(dbg)?;
+    let addresses: Vec<SocketAddr> = listeners
+        .iter()
+        .map(TcpListener::local_addr)
+        .collect::<Result<_, _>>()
+        .map_err(dbg)?;
+
+    let mut nodes = Vec::new();
+    for (index, listener) in listeners.into_iter().enumerate() {
+        let id = *ids.get(index).ok_or("node id missing")?;
+        let listen = *addresses.get(index).ok_or("address missing")?;
+        let peers: BTreeMap<String, SocketAddr> = ids
+            .iter()
+            .zip(&addresses)
+            .filter(|(peer, _)| **peer != id)
+            .map(|(peer, address)| ((*peer).to_owned(), *address))
+            .collect();
+        let state_dir = state_dirs
+            .get(index)
+            .ok_or("state dir missing")?
+            .path()
+            .to_path_buf();
+        let settings = ClusterSettings::new(id, listen, peers, key()?)
+            .with_state_dir(state_dir)
+            .with_snapshot_threshold_entries(4)
+            .with_bootstrap(index == 0)
+            .with_listener(listener);
+        nodes.push(Arc::new(
+            ClusterCoordinator::start(settings, acknowledging_applier()).map_err(dbg)?,
+        ));
+    }
+
+    wait_for("leader election", || converged_leader(&nodes).is_some())?;
+    let leader_idx = converged_leader(&nodes).ok_or("no leader")?;
+    let follower_idx = (0..nodes.len())
+        .find(|idx| *idx != leader_idx)
+        .ok_or("no follower")?;
+    let leader = nodes.get(leader_idx).ok_or("leader missing")?;
+    let follower = nodes.get(follower_idx).ok_or("follower missing")?;
+
+    // Commit 1 entry before isolating the follower.
+    replicated(
+        authorize_commit(Some(leader.as_ref()), intent("/v1/claims/pre"), 10).map_err(dbg)?,
+    )?;
+    wait_for("all apply pre-isolation entry", || {
+        nodes
+            .iter()
+            .all(|node| node.telemetry().is_ok_and(|t| t.applied_commits == 1))
+    })?;
+
+    // Isolate the follower and commit 6 more entries so the leader crosses
+    // snapshot_threshold_entries (4) and compacts the log.
+    follower.set_isolated(true);
+    for step in 2_u64..=7 {
+        replicated(
+            authorize_commit(
+                Some(leader.as_ref()),
+                intent(&format!("/v1/claims/snap-{step}")),
+                step * 10,
+            )
+            .map_err(dbg)?,
+        )?;
+    }
+    let leader_snap_file = state_dirs
+        .get(leader_idx)
+        .ok_or("leader dir missing")?
+        .path()
+        .join("snapshot-image.bin");
+    wait_for("leader creates and persists snapshot", || {
+        leader_snap_file.exists()
+    })?;
+
+    // Heal the follower: it must install the leader's snapshot without halting
+    // its apply path and then resume normal log apply.
+    follower.set_isolated(false);
+    wait_for("follower installs snapshot cleanly", || {
+        follower.telemetry().is_ok_and(|t| {
+            t.snapshots_installed >= 1 && t.apply_halted.is_none() && t.applied_commits == 7
+        })
+    })?;
+
+    // Commit one more entry after snapshot catch-up to prove normal log apply resumed.
+    replicated(
+        authorize_commit(Some(leader.as_ref()), intent("/v1/claims/post-snap"), 80).map_err(dbg)?,
+    )?;
+    wait_for("all 3 voters apply post-snapshot entry", || {
+        nodes.iter().all(|node| {
+            node.telemetry()
+                .is_ok_and(|t| t.applied_commits == 8 && t.apply_halted.is_none())
+        })
+    })?;
+
+    for node in &nodes {
         node.shutdown().map_err(dbg)?;
     }
     Ok(())

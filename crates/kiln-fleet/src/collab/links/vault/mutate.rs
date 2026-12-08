@@ -72,6 +72,43 @@ fn validate_register_fields(
 }
 
 impl super::HcConnectionStore {
+    /// Validate that `id` does not collide with any node-local static profile
+    /// (called on the cluster leader before proposing to Raft).
+    ///
+    /// # Errors
+    /// Returns a `409 Conflict` error if `id` is statically configured.
+    pub fn check_static_conflict(
+        &self,
+        id: &str,
+    ) -> Result<(), super::super::fault::HcConnectionError> {
+        if self.static_profiles.contains_key(id) {
+            return Err(super::super::fault::HcConnectionError::conflict(
+                "fleet_hc_connection_static",
+                format!("hc connection `{id}` is statically configured"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Register or replace a dynamic per-user `hc` connection without checking
+    /// node-local `static_profiles` (used during deterministic Raft apply after
+    /// leader admission has already checked static conflicts).
+    ///
+    /// # Errors
+    /// Same validation, CAS, ownership, and persistence errors as [`Self::register`].
+    pub fn register_replicated(
+        &self,
+        req: &kiln_fleet_core::wire_types::HcConnectionRegisterRequest,
+        principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
+        default_herdr: Option<&kiln_adapter_herdr::HerdrClient>,
+        now_ms: u64,
+    ) -> Result<
+        (kiln_fleet_core::wire_types::HcConnectionProfileDto, u64),
+        super::super::fault::HcConnectionError,
+    > {
+        self.register_inner(req, principal, default_herdr, now_ms, false)
+    }
+
     /// Register or update a dynamic per-user `hc` connection and persist atomically.
     ///
     /// # Errors
@@ -85,6 +122,20 @@ impl super::HcConnectionStore {
         principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
         default_herdr: Option<&kiln_adapter_herdr::HerdrClient>,
         now_ms: u64,
+    ) -> Result<
+        (kiln_fleet_core::wire_types::HcConnectionProfileDto, u64),
+        super::super::fault::HcConnectionError,
+    > {
+        self.register_inner(req, principal, default_herdr, now_ms, true)
+    }
+
+    fn register_inner(
+        &self,
+        req: &kiln_fleet_core::wire_types::HcConnectionRegisterRequest,
+        principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
+        default_herdr: Option<&kiln_adapter_herdr::HerdrClient>,
+        now_ms: u64,
+        check_static: bool,
     ) -> Result<
         (kiln_fleet_core::wire_types::HcConnectionProfileDto, u64),
         super::super::fault::HcConnectionError,
@@ -105,7 +156,7 @@ impl super::HcConnectionStore {
                 current_rv,
             ));
         }
-        if self.static_profiles.contains_key(fields.id.as_str()) {
+        if check_static && self.static_profiles.contains_key(fields.id.as_str()) {
             return Err(super::super::fault::HcConnectionError::conflict(
                 "fleet_hc_connection_static",
                 format!(
@@ -127,7 +178,7 @@ impl super::HcConnectionStore {
                 ),
             ));
         }
-        self.commit_register(&mut guard, fields, default_herdr, now_ms)
+        self.commit_register(&mut guard, fields, default_herdr, now_ms, check_static)
     }
 
     fn commit_register(
@@ -136,6 +187,7 @@ impl super::HcConnectionStore {
         fields: ValidatedRegisterFields,
         default_herdr: Option<&kiln_adapter_herdr::HerdrClient>,
         now_ms: u64,
+        include_static_in_limit: bool,
     ) -> Result<
         (kiln_fleet_core::wire_types::HcConnectionProfileDto, u64),
         super::super::fault::HcConnectionError,
@@ -153,10 +205,12 @@ impl super::HcConnectionStore {
         };
         let dto = entry.to_dto(default_herdr);
         next_file.entries.insert(fields.id.into_inner(), entry);
-        let total = self
-            .static_profiles
-            .len()
-            .saturating_add(next_file.entries.len());
+        let static_count = if include_static_in_limit {
+            self.static_profiles.len()
+        } else {
+            0
+        };
+        let total = static_count.saturating_add(next_file.entries.len());
         if total > crate::config::MAX_USER_HC_CONNECTIONS {
             return Err(super::super::fault::HcConnectionError::invalid(
                 "fleet_hc_connection_limit",
@@ -183,6 +237,19 @@ impl super::HcConnectionStore {
         Ok((dto, next_rv))
     }
 
+    /// Remove a dynamic per-user `hc` connection without checking node-local
+    /// `static_profiles` (used during deterministic Raft apply).
+    ///
+    /// # Errors
+    /// Same validation, CAS, ownership, not-found, and persistence errors as [`Self::remove`].
+    pub fn remove_replicated(
+        &self,
+        req: &kiln_fleet_core::wire_types::HcConnectionRemoveRequest,
+        principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
+    ) -> Result<(String, u64), super::super::fault::HcConnectionError> {
+        self.remove_inner(req, principal, false)
+    }
+
     /// Remove a dynamic per-user `hc` connection and persist atomically.
     ///
     /// # Errors
@@ -192,6 +259,15 @@ impl super::HcConnectionStore {
         &self,
         req: &kiln_fleet_core::wire_types::HcConnectionRemoveRequest,
         principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
+    ) -> Result<(String, u64), super::super::fault::HcConnectionError> {
+        self.remove_inner(req, principal, true)
+    }
+
+    fn remove_inner(
+        &self,
+        req: &kiln_fleet_core::wire_types::HcConnectionRemoveRequest,
+        principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
+        check_static: bool,
     ) -> Result<(String, u64), super::super::fault::HcConnectionError> {
         if req.id.is_all() {
             return Err(super::super::fault::HcConnectionError::invalid(
@@ -214,7 +290,7 @@ impl super::HcConnectionStore {
                 current_rv,
             ));
         }
-        if self.static_profiles.contains_key(req.id.as_str()) {
+        if check_static && self.static_profiles.contains_key(req.id.as_str()) {
             return Err(super::super::fault::HcConnectionError::conflict(
                 "fleet_hc_connection_static",
                 format!("cannot remove static hc connection `{}`", req.id.as_str()),

@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 const MAX_API_TOKENS_SCAN: usize = 4_096;
 
 /// RAII checkout of one read-only SQLite connection from [`ReadOnlyStorePool`].
@@ -5,6 +7,8 @@ const MAX_API_TOKENS_SCAN: usize = 4_096;
 pub struct PooledReadConnection {
     conn: Option<rusqlite::Connection>,
     pool: std::sync::Arc<std::sync::Mutex<Vec<rusqlite::Connection>>>,
+    generation: std::sync::Arc<AtomicU64>,
+    checked_out_generation: u64,
     max_size: usize,
 }
 
@@ -23,6 +27,7 @@ impl PooledReadConnection {
 impl Drop for PooledReadConnection {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take()
+            && self.generation.load(Ordering::Acquire) == self.checked_out_generation
             && let Ok(mut pool) = self.pool.lock()
             && pool.len() < self.max_size
         {
@@ -37,6 +42,7 @@ pub struct ReadOnlyStorePool {
     database: std::path::PathBuf,
     max_size: usize,
     conns: std::sync::Arc<std::sync::Mutex<Vec<rusqlite::Connection>>>,
+    generation: std::sync::Arc<AtomicU64>,
 }
 
 impl ReadOnlyStorePool {
@@ -52,6 +58,16 @@ impl ReadOnlyStorePool {
             database,
             max_size: clamped,
             conns: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            generation: std::sync::Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Bump pool generation and drop all cached read-only connections (used
+    /// when the underlying SQLite file is atomically replaced by a snapshot).
+    pub fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.conns.lock() {
+            guard.clear();
         }
     }
 
@@ -60,10 +76,13 @@ impl ReadOnlyStorePool {
     /// # Errors
     /// Returns a diagnostic if the database file does not exist or cannot be opened read-only.
     pub fn checkout(&self) -> Result<PooledReadConnection, String> {
+        let checked_out_generation = self.generation.load(Ordering::Acquire);
         if let Some(conn) = self.conns.lock().ok().and_then(|mut guard| guard.pop()) {
             return Ok(PooledReadConnection {
                 conn: Some(conn),
                 pool: std::sync::Arc::clone(&self.conns),
+                generation: std::sync::Arc::clone(&self.generation),
+                checked_out_generation,
                 max_size: self.max_size,
             });
         }
@@ -85,6 +104,8 @@ impl ReadOnlyStorePool {
         Ok(PooledReadConnection {
             conn: Some(conn),
             pool: std::sync::Arc::clone(&self.conns),
+            generation: std::sync::Arc::clone(&self.generation),
+            checked_out_generation,
             max_size: self.max_size,
         })
     }
@@ -229,16 +250,22 @@ fn parse_api_token_row(
 pub struct PooledImplementer {
     inner: Option<kiln_implementer::Implementer>,
     pool: std::sync::Arc<std::sync::Mutex<Vec<kiln_implementer::PooledConnection>>>,
+    generation: std::sync::Arc<AtomicU64>,
+    checked_out_generation: u64,
 }
 
 impl PooledImplementer {
     pub(super) const fn new(
         inner: kiln_implementer::Implementer,
         pool: std::sync::Arc<std::sync::Mutex<Vec<kiln_implementer::PooledConnection>>>,
+        generation: std::sync::Arc<AtomicU64>,
+        checked_out_generation: u64,
     ) -> Self {
         Self {
             inner: Some(inner),
             pool,
+            generation,
+            checked_out_generation,
         }
     }
 
@@ -266,6 +293,7 @@ impl PooledImplementer {
 impl Drop for PooledImplementer {
     fn drop(&mut self) {
         if let Some(implementer) = self.inner.take()
+            && self.generation.load(Ordering::Acquire) == self.checked_out_generation
             && let Ok(mut pool) = self.pool.lock()
             && pool.len() < super::MAX_POOLED_CONNECTIONS
         {

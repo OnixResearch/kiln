@@ -83,7 +83,7 @@ pub(super) fn run_autonomous_swarm_watchdog_step(
         if run.phase != kiln_fleet_core::SwarmRunPhase::Active {
             continue;
         }
-        if process_one_swarm_run(store, state, &run, now_ms) {
+        if process_one_swarm_run(service, store, state, &run, now_ms) {
             mutated = true;
         }
     }
@@ -93,38 +93,82 @@ pub(super) fn run_autonomous_swarm_watchdog_step(
 }
 
 fn process_one_swarm_run(
+    service: &crate::api::Service,
     store: &mut kiln_implementer::Implementer,
     state: &mut SwarmWatchdogState,
     run: &kiln_fleet_core::SwarmRun,
     now_ms: u64,
 ) -> bool {
-    let (actions, post) = match store.fleet_swarm_watchdog(&run.identity, true, now_ms) {
-        Ok(res) => res,
-        Err(error) => {
-            crate::log::warn(
-                "dispatch.swarm_watchdog_failed",
-                serde_json::json!({
-                    "swarm": run.identity,
-                    "observed_ms": now_ms,
-                    "error": error,
-                }),
-            );
-            return false;
+    let (actions, has_post) = if service.cluster().is_some() {
+        let path = format!("/v1/swarms/{}/watchdog", run.identity.as_str());
+        match service.replicate_internal("POST", &path, b"", now_ms) {
+            Ok(Some(response)) if (200..300).contains(&response.status) => {
+                let actions: Vec<kiln_fleet_core::WatchdogAction> = response
+                    .body
+                    .get("actions")
+                    .cloned()
+                    .and_then(|val| serde_json::from_value(val).ok())
+                    .unwrap_or_default();
+                let has_post = response
+                    .body
+                    .get("post")
+                    .is_some_and(|val| !val.is_null());
+                (actions, has_post)
+            }
+            Ok(Some(response)) => {
+                crate::log::warn(
+                    "dispatch.swarm_watchdog_failed",
+                    serde_json::json!({
+                        "swarm": run.identity,
+                        "observed_ms": now_ms,
+                        "status": response.status,
+                        "error": response.body,
+                    }),
+                );
+                return false;
+            }
+            Ok(None) => return false,
+            Err(error) => {
+                crate::log::warn(
+                    "dispatch.swarm_watchdog_failed",
+                    serde_json::json!({
+                        "swarm": run.identity,
+                        "observed_ms": now_ms,
+                        "error": error,
+                    }),
+                );
+                return false;
+            }
+        }
+    } else {
+        match store.fleet_swarm_watchdog(&run.identity, true, now_ms) {
+            Ok((actions, post)) => (actions, post.is_some()),
+            Err(error) => {
+                crate::log::warn(
+                    "dispatch.swarm_watchdog_failed",
+                    serde_json::json!({
+                        "swarm": run.identity,
+                        "observed_ms": now_ms,
+                        "error": error,
+                    }),
+                );
+                return false;
+            }
         }
     };
-    let mut mutated = post.is_some();
+    let mut mutated = has_post;
     if !actions.is_empty() {
         crate::log::info(
             "dispatch.swarm_watchdog",
             serde_json::json!({
                 "swarm": run.identity,
                 "actions": actions.len(),
-                "recorded_post": post.is_some(),
+                "recorded_post": has_post,
             }),
         );
     }
     for action in &actions {
-        if try_auto_failover_action(store, state, &run.identity, action, now_ms) {
+        if try_auto_failover_action(service, store, state, &run.identity, action, now_ms) {
             mutated = true;
         }
     }
@@ -132,6 +176,7 @@ fn process_one_swarm_run(
 }
 
 fn try_auto_failover_action(
+    service: &crate::api::Service,
     store: &mut kiln_implementer::Implementer,
     state: &mut SwarmWatchdogState,
     swarm_id: &kiln_types::ContentId,
@@ -179,6 +224,52 @@ fn try_auto_failover_action(
         replacement_host: None,
         reason: Some(reason.clone()),
     };
+    if service.cluster().is_some() {
+        let Ok(body) = serde_json::to_vec(&request) else {
+            return false;
+        };
+        let path = format!("/v1/swarms/{}/failover", swarm_id.as_str());
+        return match service.replicate_internal("POST", &path, &body, now_ms) {
+            Ok(Some(response)) if (200..300).contains(&response.status) => {
+                state.failover_count = state.failover_count.saturating_add(1);
+                crate::log::info(
+                    "dispatch.swarm_failover",
+                    serde_json::json!({
+                        "swarm": swarm_id,
+                        "member": member_name,
+                        "replacement_model": replacement_model,
+                    }),
+                );
+                true
+            }
+            Ok(Some(response)) => {
+                crate::log::warn(
+                    "dispatch.swarm_failover_failed",
+                    serde_json::json!({
+                        "swarm": swarm_id,
+                        "member": member_name,
+                        "replacement_model": replacement_model,
+                        "status": response.status,
+                        "error": response.body,
+                    }),
+                );
+                false
+            }
+            Ok(None) => false,
+            Err(error) => {
+                crate::log::warn(
+                    "dispatch.swarm_failover_failed",
+                    serde_json::json!({
+                        "swarm": swarm_id,
+                        "member": member_name,
+                        "replacement_model": replacement_model,
+                        "error": error,
+                    }),
+                );
+                false
+            }
+        };
+    }
     match store.fleet_swarm_failover(swarm_id, request, now_ms) {
         Ok((updated_member, _post)) => {
             state.failover_count = state.failover_count.saturating_add(1);

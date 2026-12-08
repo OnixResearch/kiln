@@ -33,8 +33,9 @@ pub use self::draft::{
 };
 pub use self::fault::CairnDagError;
 pub use self::intake::{
-    CairnSyncOptions, PromoteCairnChangeRequest, promote_cairn_change_work,
-    sync_all_enrolled_cairns, sync_project_cairns,
+    CairnSyncOptions, PlannedCairnSync, PromoteCairnChangeRequest, admit_planned_cairn_sync,
+    admit_promoted_cairn_work, plan_project_cairn_sync, plan_promoted_cairn_work,
+    promote_cairn_change_work, sync_all_enrolled_cairns, sync_project_cairns,
 };
 pub use self::shell::{
     build_cairn_agent_command, cairn_stage_str, git_base_ref, is_cairn_change_eligible,

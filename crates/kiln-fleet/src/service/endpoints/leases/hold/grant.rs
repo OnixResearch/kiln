@@ -1,32 +1,189 @@
 //! Claim duration policy and acquisition handlers (`POST /v1/claims`).
 
+/// Serde-serializable mirror of [`kiln_fleet_core::ForeignClaim`] carried in
+/// replicated Raft log entries so follower replicas never query live network
+/// state during `apply_replicated`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct WireForeignClaim {
+    pub(crate) scope: String,
+    pub(crate) message_id: String,
+    pub(crate) author: String,
+    pub(crate) date_unix_ms: u64,
+}
+
+impl WireForeignClaim {
+    pub(crate) fn from_core(claim: &kiln_fleet_core::ForeignClaim) -> Self {
+        Self {
+            scope: claim.scope.text(),
+            message_id: claim.message_id.clone(),
+            author: claim.author.clone(),
+            date_unix_ms: claim.date_unix_ms,
+        }
+    }
+
+    pub(in crate::gateway) fn into_core(
+        self,
+    ) -> Result<kiln_fleet_core::ForeignClaim, crate::gateway::core::ReplyErr> {
+        let scope = kiln_fleet_core::parse_scope_text(&self.scope)
+            .map_err(|error| crate::gateway::core::err_reply(400, &error.code, error.message))?;
+        Ok(kiln_fleet_core::ForeignClaim {
+            scope,
+            message_id: self.message_id,
+            author: self.author,
+            date_unix_ms: self.date_unix_ms,
+        })
+    }
+}
+
+/// Leader-resolved claim acquisition command committed to Raft: all
+/// `.cairn/claim-units.ncl` unit snapping, lease calculation, and live
+/// `swarm.blr.dev` foreign-claim reads are resolved ONCE on the leader before
+/// proposal so every replica applies deterministically with zero I/O.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(in crate::gateway) struct ResolvedAcquirePayload {
+    scopes: Vec<String>,
+    repo: Option<String>,
+    shared_paths: Vec<String>,
+    generated_paths: Vec<String>,
+    holder: kiln_fleet_core::FleetAgent,
+    purpose: String,
+    lease_ms: u64,
+    force_whole: bool,
+    reason: Option<String>,
+    pinned: Vec<String>,
+    coordinator: String,
+    foreign: Vec<WireForeignClaim>,
+}
+
+/// Outcome of leader admission planning for `POST /v1/claims`.
+pub(in crate::gateway) enum PreparedAcquire {
+    /// All requested files are shared/generated; no Raft mutation needed.
+    SharedOnly(crate::http::Response),
+    /// Serialized [`ResolvedAcquirePayload`] ready to commit through Raft.
+    Commit(Vec<u8>),
+}
+
 impl crate::gateway::core::Service {
+    /// Resolve unit snapping, lease policy, and foreign claims ONCE on the
+    /// cluster leader before committing `POST /v1/claims` through Raft.
+    pub(in crate::gateway) fn prepare_replicated_acquire(
+        &self,
+        machine: &str,
+        body: &[u8],
+        now_ms: u64,
+    ) -> Result<PreparedAcquire, crate::gateway::core::ReplyErr> {
+        let body: crate::gateway::leases::input::ClaimBody =
+            crate::gateway::core::diag::parse_body(body)?;
+        let _request_id = crate::controls::validate_request_id(body.request_id.as_deref())
+            .map_err(|error| crate::gateway::core::err_reply(400, "fleet_body", error))?;
+        if body.host.as_deref().is_some_and(|host| host != machine) {
+            crate::log::info(
+                "api.claim_host_replaced",
+                serde_json::json!({ "declared": body.host, "machine": machine }),
+            );
+        }
+        let set = match self.plan_claim(&body)? {
+            crate::gateway::leases::scoping::plan::ClaimTarget::SharedOnly {
+                repo,
+                shared_paths,
+                generated_paths,
+            } => {
+                return Ok(PreparedAcquire::SharedOnly(crate::http::Response::new(
+                    200,
+                    serde_json::json!({
+                        "outcome": "shared_only",
+                        "repo": repo,
+                        "shared_paths": shared_paths,
+                        "generated_paths": generated_paths,
+                    }),
+                )));
+            }
+            crate::gateway::leases::scoping::plan::ClaimTarget::Scopes(set) => set,
+        };
+        let holder = kiln_fleet_core::FleetAgent {
+            tool: body.tool,
+            host: machine.to_owned(),
+            session: body.session,
+        };
+        let lease_ms = self.lease_ms_for_set(&set.scopes, body.lease_minutes)?;
+        let foreign: Vec<WireForeignClaim> = self
+            .foreign(now_ms)?
+            .iter()
+            .map(WireForeignClaim::from_core)
+            .collect();
+        let payload = ResolvedAcquirePayload {
+            scopes: set
+                .scopes
+                .iter()
+                .map(kiln_fleet_core::FleetScope::text)
+                .collect(),
+            repo: set.repo,
+            shared_paths: set.shared_paths,
+            generated_paths: set.generated_paths,
+            holder,
+            purpose: body.purpose,
+            lease_ms,
+            force_whole: body.force_whole,
+            reason: body.reason,
+            pinned: body.pinned,
+            coordinator: self.config.machine.clone(),
+            foreign,
+        };
+        let encoded = serde_json::to_vec(&payload).map_err(|error| {
+            crate::gateway::core::err_reply(
+                500,
+                "fleet_internal",
+                format!("cannot encode resolved acquire command: {error}"),
+            )
+        })?;
+        Ok(PreparedAcquire::Commit(encoded))
+    }
+
+    /// Deterministic replica apply for a leader-resolved `POST /v1/claims`
+    /// entry: zero network reads and zero checkout `.cairn/claim-units.ncl` reads.
+    pub(in crate::gateway) fn apply_resolved_acquire(
+        &self,
+        body: &[u8],
+        now_ms: u64,
+    ) -> crate::gateway::core::Handled {
+        let payload: ResolvedAcquirePayload = crate::gateway::core::diag::parse_body(body)?;
+        let mut scopes = Vec::with_capacity(payload.scopes.len());
+        for text in &payload.scopes {
+            let scope = kiln_fleet_core::parse_scope_text(text).map_err(|error| {
+                crate::gateway::core::err_reply(400, &error.code, error.message)
+            })?;
+            scopes.push(scope);
+        }
+        let mut foreign = Vec::with_capacity(payload.foreign.len());
+        for item in payload.foreign {
+            foreign.push(item.into_core()?);
+        }
+        let set = crate::gateway::leases::scoping::plan::ScopeSet {
+            scopes,
+            repo: payload.repo,
+            units: crate::gateway::leases::scoping::manifest::resolve_units(None),
+            shared_paths: payload.shared_paths,
+            generated_paths: payload.generated_paths,
+        };
+        let spec = crate::gateway::leases::scoping::wait::AcquireSpec {
+            set: &set,
+            holder: &payload.holder,
+            purpose: &payload.purpose,
+            lease_ms: payload.lease_ms,
+            force_whole: payload.force_whole,
+            whole_reason: payload.reason.as_deref(),
+            pinned: &payload.pinned,
+        };
+        self.execute_acquire_with_foreign(&spec, None, now_ms, &payload.coordinator, &foreign)
+    }
+
     pub(in crate::gateway) fn lease_ms_for(
         &self,
         scope: &kiln_fleet_core::FleetScope,
         minutes: Option<u64>,
     ) -> Result<u64, crate::gateway::core::ReplyErr> {
         let policy = &self.config.policy;
-        let scope_max = policy
-            .max_claim_lease_ms
-            .min(kiln_fleet_core::max_lease_for(scope));
-        let Some(minutes) = minutes else {
-            return Ok(policy.claim_lease_ms.min(scope_max));
-        };
-        minutes
-            .checked_mul(crate::gateway::core::MS_PER_MINUTE)
-            .filter(|lease| *lease <= scope_max)
-            .ok_or_else(|| {
-                crate::gateway::core::err_reply(
-                    400,
-                    "fleet_claim_lease",
-                    format!(
-                        "lease_minutes exceeds {} minutes for scope {}",
-                        scope_max / crate::gateway::core::MS_PER_MINUTE,
-                        scope.text()
-                    ),
-                )
-            })
+        lease_ms_for_bounds(policy.claim_lease_ms, policy.max_claim_lease_ms, scope, minutes)
     }
 
     // r[impl kiln.fleet.api.scenario.identity]
@@ -94,11 +251,22 @@ impl crate::gateway::core::Service {
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
         let foreign = self.foreign(now_ms)?;
+        self.execute_acquire_with_foreign(spec, wait_secs, now_ms, &self.config.machine, &foreign)
+    }
+
+    fn execute_acquire_with_foreign(
+        &self,
+        spec: &crate::gateway::leases::scoping::wait::AcquireSpec<'_>,
+        wait_secs: Option<u64>,
+        now_ms: u64,
+        coordinator: &str,
+        foreign: &[kiln_fleet_core::ForeignClaim],
+    ) -> crate::gateway::core::Handled {
         let cmd = crate::gateway::leases::scoping::wait::build_acquire_set(spec);
         let mut pool = self.open("POST /v1/claims")?;
         let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
         let (outcome, effects) =
-            match implementer.fleet_claim(cmd, now_ms, &self.config.machine, &foreign) {
+            match implementer.fleet_claim(cmd, now_ms, coordinator, foreign) {
                 Ok(result) => result,
                 Err(error) => {
                     return self.map_acquire_error(implementer, error, spec, now_ms);
@@ -290,4 +458,30 @@ fn conflict_reply(
             now_ms,
         },
     )
+}
+
+pub(in crate::gateway::leases) fn lease_ms_for_bounds(
+    default_lease_ms: u64,
+    max_claim_lease_ms: u64,
+    scope: &kiln_fleet_core::FleetScope,
+    minutes: Option<u64>,
+) -> Result<u64, crate::gateway::core::ReplyErr> {
+    let scope_max = max_claim_lease_ms.min(kiln_fleet_core::max_lease_for(scope));
+    let Some(minutes) = minutes else {
+        return Ok(default_lease_ms.min(scope_max));
+    };
+    minutes
+        .checked_mul(crate::gateway::core::MS_PER_MINUTE)
+        .filter(|lease| *lease <= scope_max)
+        .ok_or_else(|| {
+            crate::gateway::core::err_reply(
+                400,
+                "fleet_claim_lease",
+                format!(
+                    "lease_minutes exceeds {} minutes for scope {}",
+                    scope_max / crate::gateway::core::MS_PER_MINUTE,
+                    scope.text()
+                ),
+            )
+        })
 }

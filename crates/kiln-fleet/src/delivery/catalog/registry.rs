@@ -237,4 +237,41 @@ impl ProjectRegistry {
 
         Ok(repository)
     }
+
+    /// Serialize the current dynamic projects overlay for Raft snapshots.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if locking or encoding fails.
+    pub fn snapshot_overlay_bytes(&self) -> Result<Vec<u8>, String> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| "project registry lock is poisoned".to_owned())?;
+        serde_json::to_vec(&guard.overlay)
+            .map_err(|err| format!("cannot encode projects overlay snapshot: {err}"))
+    }
+
+    /// Atomically replace the dynamic projects overlay from a verified Raft snapshot.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if decoding, validation, or persistence fails.
+    pub fn restore_overlay_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+        let overlay: super::model::ProjectsOverlay = serde_json::from_slice(bytes)
+            .map_err(|err| format!("projects overlay snapshot is malformed: {err}"))?;
+        if overlay.schema != super::model::PROJECTS_OVERLAY_SCHEMA {
+            return Err(format!(
+                "projects overlay snapshot schema must be {}",
+                super::model::PROJECTS_OVERLAY_SCHEMA
+            ));
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "project registry lock is poisoned".to_owned())?;
+        let seq = guard.stage_seq.saturating_add(1);
+        guard.stage_seq = seq;
+        super::disk::persist_overlay_atomic(&self.overlay_path, &overlay, seq)?;
+        guard.overlay = overlay;
+        Ok(())
+    }
 }

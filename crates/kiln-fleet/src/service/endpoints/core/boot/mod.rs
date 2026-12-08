@@ -49,7 +49,10 @@ impl crate::gateway::core::Service {
         let hc_connections = crate::hc_connections::HcConnectionStore::load(&config)?;
         seed::seed_initial_scheduling_state(&config, &store);
         let (workload_identity_key_path, workload_issuer) = seed::build_workload_issuer(&config)?;
-        let initial_live_policy = seed::initial_live_policy(&config);
+        let initial_live_policy = controls
+            .snapshot()
+            .live_policy
+            .unwrap_or_else(|| seed::initial_live_policy(&config));
         let initial_watch_rv = initial_head_rv(&store);
         let slurm =
             std::sync::Arc::new(crate::slurm::SlurmClusterBridge::new(config.slurm.clone()));
@@ -219,7 +222,7 @@ impl crate::gateway::core::Service {
         }
     }
 
-    pub(in crate::gateway) fn cluster(
+    pub(crate) fn cluster(
         &self,
     ) -> Option<&crate::orchestrate::plane::ClusterCoordinator> {
         self.cluster.get().map(std::sync::Arc::as_ref)

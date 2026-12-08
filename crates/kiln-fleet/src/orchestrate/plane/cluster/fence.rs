@@ -53,7 +53,7 @@ pub const fn fencing_token_term(token: u64) -> u64 {
 
 /// The fencing token of one leader term, derived identically by every replica
 /// that saw the term-start no-op commit.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LeaderFence {
     pub owner: String,
     pub term: u64,
@@ -114,6 +114,12 @@ pub struct CommitIntent {
     pub method: String,
     pub path: String,
     pub principal: kiln_fleet_core::multi_user::PrincipalIdentity,
+    /// Leader-evaluated `config.is_operator(principal.machine)` captured once
+    /// at admission time so every replica applies identical operator semantics
+    /// without reading node-local operator lists or conflating bearer admin
+    /// tokens with operator machines.
+    #[serde(default)]
+    pub is_operator: bool,
     #[serde(with = "hex_body")]
     pub body: Vec<u8>,
 }
@@ -130,8 +136,15 @@ impl CommitIntent {
             method: method.to_owned(),
             path: path.to_owned(),
             principal: principal.clone(),
+            is_operator: false,
             body: body.to_vec(),
         }
+    }
+
+    #[must_use]
+    pub const fn with_operator(mut self, is_operator: bool) -> Self {
+        self.is_operator = is_operator;
+        self
     }
 
     /// The identity of the command without its body, for telemetry.
@@ -158,12 +171,12 @@ pub struct CommitIntentSummary {
 }
 
 /// Lossless lowercase-hex serde encoding of a command body.
-mod hex_body {
+pub(super) mod hex_body {
     use serde::{Deserialize, Deserializer, Serializer};
 
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
 
-    pub(super) fn serialize<S: Serializer>(body: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    pub(super) fn encode(body: &[u8]) -> String {
         let mut text = String::with_capacity(body.len().saturating_mul(2));
         for byte in body {
             for nibble in [byte >> 4, byte & 0x0F] {
@@ -172,14 +185,11 @@ mod hex_body {
                 ));
             }
         }
-        serializer.serialize_str(&text)
+        text
     }
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<u8>, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        let digit = |byte: u8| -> Result<u8, D::Error> {
+    pub(super) fn decode<E: serde::de::Error>(text: &str) -> Result<Vec<u8>, E> {
+        let digit = |byte: u8| -> Result<u8, E> {
             match byte {
                 b'0'..=b'9' => Ok(byte - b'0'),
                 b'a'..=b'f' => Ok(byte - b'a' + 10),
@@ -194,6 +204,42 @@ mod hex_body {
             .iter()
             .map(|[high, low]| Ok((digit(*high)? << 4) | digit(*low)?))
             .collect()
+    }
+
+    pub(in super::super) fn serialize<S: Serializer>(
+        body: &[u8],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&encode(body))
+    }
+
+    pub(in super::super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        decode(&text)
+    }
+}
+
+/// Optional lossless lowercase-hex serde encoding for snapshot companion blobs.
+pub(super) mod opt_hex_body {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(in super::super) fn serialize<S: Serializer>(
+        body: &Option<Vec<u8>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match body {
+            Some(bytes) => serializer.serialize_some(&super::hex_body::encode(bytes)),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(in super::super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Vec<u8>>, D::Error> {
+        let opt = Option::<String>::deserialize(deserializer)?;
+        opt.map(|text| super::hex_body::decode(&text)).transpose()
     }
 }
 

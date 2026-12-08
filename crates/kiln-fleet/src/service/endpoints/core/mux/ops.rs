@@ -4,13 +4,11 @@ impl crate::gateway::core::Service {
     pub(super) fn d_dispatch_post(
         &self,
         segments: &[&str],
-        machine: &str,
-        body: &[u8],
-        now_ms: u64,
+        c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
         match segments.get(1).copied() {
-            Some("pause") => self.dispatch_pause(machine, body, now_ms),
-            Some("resume") => self.dispatch_resume(machine, body, now_ms),
+            Some("pause") => self.d_dispatch_pause(c),
+            Some("resume") => self.d_dispatch_resume(c),
             Some(_) | None => Err(crate::gateway::core::err_reply(
                 404,
                 "fleet_route",
@@ -41,11 +39,10 @@ impl crate::gateway::core::Service {
         segments: &[&str],
         c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
-        let machine = c.principal.machine.as_str();
         match segments.get(1).copied() {
-            Some("split") => self.placement_submit(machine, c.request, c.now_ms),
-            Some("move") => self.move_submit(machine, c.request, c.now_ms),
-            Some("guest-move") => self.guest_move_submit(machine, c.request, c.now_ms),
+            Some("split") => self.d_place_split(c),
+            Some("move") => self.d_place_move(c),
+            Some("guest-move") => self.d_place_guest_move(c),
             Some(_) | None => Err(crate::gateway::core::err_reply(
                 404,
                 "fleet_route",
@@ -112,16 +109,14 @@ impl crate::gateway::core::Service {
         &self,
         segments: &[&str],
         id: &str,
-        machine: &str,
-        body: &[u8],
-        now_ms: u64,
+        c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
         match segments.get(2).copied() {
-            Some("members") => self.swarm_member(machine, id, body, now_ms),
-            Some("board") => self.post_swarm_board(machine, id, body, now_ms),
-            Some("verdicts") => self.swarm_verdict(machine, id, body, now_ms),
-            Some("watchdog") => self.swarm_watchdog(machine, id, body, now_ms),
-            Some("failover") => self.swarm_failover(machine, id, body, now_ms),
+            Some("members") => self.d_swarm_member(id, c),
+            Some("board") => self.d_swarm_board(id, c),
+            Some("verdicts") => self.d_swarm_verdict(id, c),
+            Some("watchdog") => self.d_swarm_watchdog(id, c),
+            Some("failover") => self.d_swarm_failover(id, c),
             Some(_) | None => Err(crate::gateway::core::err_reply(
                 404,
                 "fleet_route",
@@ -133,13 +128,11 @@ impl crate::gateway::core::Service {
     pub(super) fn d_remediate(
         &self,
         segments: &[&str],
-        machine: &str,
-        body: &[u8],
-        now_ms: u64,
+        c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
         match segments.get(1).copied() {
-            Some("plan") => self.remediate_plan(body, now_ms),
-            Some("apply") => self.remediate_apply(machine, body, now_ms),
+            Some("plan") => self.remediate_plan(&c.request.body, c.now_ms),
+            Some("apply") => self.d_remediate_apply(c),
             Some(_) | None => Err(crate::gateway::core::err_reply(
                 404,
                 "fleet_route",
@@ -151,13 +144,11 @@ impl crate::gateway::core::Service {
     pub(super) fn d_scale(
         &self,
         segments: &[&str],
-        machine: &str,
-        body: &[u8],
-        now_ms: u64,
+        c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
         match segments.get(2).copied() {
-            Some("plan") => self.compute_scale_plan(body, now_ms),
-            Some("apply") => self.compute_scale_apply(machine, body, now_ms),
+            Some("plan") => self.compute_scale_plan(&c.request.body, c.now_ms),
+            Some("apply") => self.d_scale_apply(c),
             Some(_) | None => Err(crate::gateway::core::err_reply(
                 404,
                 "fleet_route",
@@ -171,16 +162,13 @@ impl crate::gateway::core::Service {
         segments: &[&str],
         c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
-        let machine = c.principal.machine.as_str();
-        let body = &c.request.body;
-        let now_ms = c.now_ms;
         match segments.get(1).copied() {
-            Some("enqueue") => self.merge_train_enqueue(machine, body, now_ms),
-            Some("dequeue") => self.merge_train_dequeue(machine, body, now_ms),
-            Some("pause") => self.merge_train_pause(machine, body, now_ms),
-            Some("resume") => self.merge_train_resume(machine, body, now_ms),
-            Some("reorder") => self.merge_train_reorder(machine, body, now_ms),
-            Some("flush") => self.merge_train_flush(c.principal, body, now_ms),
+            Some("enqueue") => self.d_merge_train_enqueue(c),
+            Some("dequeue") => self.d_merge_train_dequeue(c),
+            Some("pause") => self.d_merge_train_pause(c),
+            Some("resume") => self.d_merge_train_resume(c),
+            Some("reorder") => self.d_merge_train_reorder(c),
+            Some("flush") => self.d_merge_train_flush(c),
             Some(_) | None => Err(crate::gateway::core::err_reply(
                 404,
                 "fleet_route",
@@ -212,10 +200,10 @@ impl crate::gateway::core::Service {
     ) -> crate::gateway::core::Handled {
         let body = &c.request.body;
         match segments.get(1).copied() {
-            Some("create") => self.cairn_create(c.principal, body),
-            Some("artifact") => self.cairn_artifact(c.principal, body),
+            Some("create") => self.d_cairn_create(c),
+            Some("artifact") => self.d_cairn_artifact(c),
             Some("validate") => self.cairn_validate(c.principal, body),
-            Some("depend") => self.cairn_depend(c.principal, body),
+            Some("depend") => self.d_cairn_depend(c),
             Some(_) | None => Err(crate::gateway::core::err_reply(
                 404,
                 "fleet_route",
@@ -230,8 +218,8 @@ impl crate::gateway::core::Service {
         c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
         match segments.get(2).copied() {
-            Some("register") => self.register_hc_connection(c.principal, &c.request.body, c.now_ms),
-            Some("remove") => self.remove_hc_connection(c.principal, &c.request.body),
+            Some("register") => self.d_hc_register(c),
+            Some("remove") => self.d_hc_remove(c),
             Some(_) | None => Err(crate::gateway::core::err_reply(
                 404,
                 "fleet_route",

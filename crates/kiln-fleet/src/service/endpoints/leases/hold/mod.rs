@@ -3,6 +3,6 @@
 mod adjust;
 mod batch;
 mod extend;
-mod grant;
+pub(crate) mod grant;
 mod list;
 mod touch;

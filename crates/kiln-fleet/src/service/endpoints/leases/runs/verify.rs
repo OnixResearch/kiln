@@ -39,6 +39,9 @@ impl crate::gateway::core::Service {
         commit: &str,
         now_ms: u64,
     ) -> Option<u64> {
+        if self.is_in_replicated_apply() {
+            return None;
+        }
         let state = implementer.fleet_state().ok()?;
         let attempt_claim = state
             .claims
