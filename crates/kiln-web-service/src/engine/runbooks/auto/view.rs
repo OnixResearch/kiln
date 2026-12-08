@@ -116,7 +116,9 @@ impl crate::engine::Engine {
         let is_enabled = self.state.automation.settings.values().any(|r| r.enabled);
         Ok(serde_json::json!({
             "configured": true,
-            "policy_identity": self.state.automation.policy_identity,
+            "policy_identity": self.state.automation.policy_identity.as_deref().map(
+                crate::engine::model::life::authority::display_digest,
+            ),
             "status": if is_enabled { "enabled" } else { "disabled" },
             "triggers": triggers,
             "schedules": schedules,

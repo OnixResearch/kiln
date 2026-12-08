@@ -1125,7 +1125,10 @@ fn parse_worker_run_lookup_project(query: &str) -> Option<&str> {
             _ => return None,
         }
     }
-    if count == 2 && has_source_revision {
+    // `project_id` + `source_revision` is an exact lookup; `project_id` alone is
+    // discovery of the same project's active runs under the same `RunLookup`
+    // ability. Anything else (paging, search, other projects) stays denied.
+    if count == 1 || has_source_revision {
         project_id
     } else {
         None

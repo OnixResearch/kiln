@@ -18,6 +18,9 @@ entry describes the source tree prepared for the first tagged release.
 
 - Console pages use shorter task-first introductions. The rail keeps Fleet visible and groups secondary tools; Overview leads with failures, Workers with execution targets, and Fleet with operator attention.
 - The Cloud Hypervisor migration bridge carries bytes only over Aspen's admitted direct-stream profile through the new standalone `runtime/kiln-migration-bridge` (Iroh 1.1.0, one Molten pin). Kiln's own Iroh migration endpoint, `kiln-adapter-iroh::migration`, is removed; the workflow exchange is unchanged. The runtime ships a per-host CLI and the two-host CH v54 precopy runbook; no two-host run, placement authority or destination resume is claimed.
+- Automation policy identity is split by type into immutable authority (`ImmutableAutomationAuthority`: projects, references, trigger ceilings, cadences, notification endpoints, record bounds) and runtime-owned settings (`MutableScheduleSettings`: `enabled`, `interval_ms`, `next_due_ms`). Flipping a registration's `enabled` or declared due time in the policy file no longer refuses boot: the changed setting is reconciled and audited (`BOOT /automation/<kind>/<id>`), while an operator's runtime toggle survives restarts when the file did not change. Any immutable change still fails closed and names `kiln-web-service automation-migrate --confirm`. Databases pinned by the former whole-profile digest open when the profile is unchanged.
+- A worker may list its own project's active runs with `GET /api/runs?project_id=…` under the existing `RunLookup` capability; paging, search and other projects stay denied. A malformed worker profile now names the missing, unknown or duplicated field instead of reporting an opaque "worker profile JSON invalid".
+- `config/web-worker.ncl` now declares every `WorkerProfile` and `Step` field (`build_graph`, `changed_paths`, `base_revision`, `max_step_concurrency`, `state_dir`, `fleet_origin`, `mneme_memories`, `depends_on`, `target_id`, `effect`, `retry_limit`). `tests/worker-config-parity.rs` exports the Nickel fixtures through the production loader and derives the accepted Rust field names from the types, so the two schemas cannot drift silently.
 
 ### Added
 
@@ -26,6 +29,7 @@ entry describes the source tree prepared for the first tagged release.
   reuses the original-dispatch recovery controls. Delivery separates review,
   campaign publication and optional environment readback; Runbooks shows
   owner-reported workflow revision selections and pins.
+- `kiln-web-service worker-daemon` runs a continuous worker: it discovers the project's active runs, executes each through the existing fixed-profile job path (log upload, artifacts, reports), stops after `--max-jobs N` runs or on SIGINT/SIGTERM, and with `--publish-shadow-repo OWNER/REPO` publishes the isolated `kiln/ci-shadow` status once the run's canonical CI matrix is terminal. `kiln-web-service automation-migrate --confirm` is the explicit structural-authority migration.
 - Fleet shows every enrolled machine, distinguishes stale and unavailable
   observations, and includes exact issue, Cairn and work provenance.
 - Fleet can optionally observe pinned Herdr Core instances through a local Unix

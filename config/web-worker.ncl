@@ -200,6 +200,27 @@ let RelativeFile =
     && !(std.string.is_match "(^|/)\\.\\.?(/|$)" value)
   )
 in
+let TargetId =
+  std.contract.from_predicate (fun value =>
+    std.is_string value
+    && std.string.length value >= 1
+    && std.string.length value <= 256
+    && std.string.is_match "\\S" value
+  )
+in
+let GitRevision =
+  std.contract.from_predicate (fun value =>
+    std.is_string value
+    && std.string.is_match "^[0-9a-f]{40}$" value
+    && !(std.string.is_match "^0+$" value)
+  )
+in
+let FleetOrigin =
+  std.contract.from_predicate (fun value =>
+    std.is_string value
+    && std.string.is_match "^(https://[^/?#@]+|http://(127\\.0\\.0\\.1|localhost|\\[::1\\])(:[0-9]+)?)$" value
+  )
+in
 let Report = {
   kind
     | std.contract.from_predicate (fun value =>
@@ -227,6 +248,15 @@ let Step = {
       maximum_files | Integer 4096,
     }
     | optional,
+  # Upstream node ids that must succeed first (the admitted step DAG).
+  depends_on | Array Component | AtMost 128 | optional,
+  target_id | TargetId | optional,
+  effect
+    | std.contract.from_predicate (fun value =>
+      std.array.elem value ["read_only", "build", "test", "cache_publish", "production_deploy", "secret_access"]
+    )
+    | optional,
+  retry_limit | Between 0 255 | optional,
 }
 in
 fun input =>
@@ -309,6 +339,21 @@ fun input =>
         # per-job microVM without credentials or cache; only then does it accept
         # untrusted run bindings. Omitted means it refuses them.
         untrusted_capable | Bool | optional,
+        # Optional DAG, slice and repair-triage declarations; omitted ones stay omitted so
+        # existing profile JSON identity is preserved. Rust admits the deeper semantics.
+        build_graph
+          | {
+            packages | Array { id | String, dir | String } | AtMost 4096,
+            edges | Array (Array String) | AtMost 65536,
+            roots_touching_all | Array String | AtMost 4096,
+          }
+          | optional,
+        changed_paths | Array RelativeFile | AtMost 10000 | optional,
+        base_revision | GitRevision | optional,
+        max_step_concurrency | Integer 32 | optional,
+        state_dir | AbsolutePath | optional,
+        fleet_origin | FleetOrigin | optional,
+        mneme_memories | Array { _ : Dyn } | AtMost 4096 | optional,
         steps | Array Step | NonEmptyAtMost 128 | UniqueArtifactNames | ReportRelations,
       }
       | std.contract.from_predicate (fun value =>
@@ -342,3 +387,10 @@ fun input =>
   & (if std.record.has_field "execution" settings then { execution = settings.execution } else {})
   & (if std.record.has_field "heartbeat" settings then { heartbeat = settings.heartbeat } else {})
   & (if std.record.has_field "untrusted_capable" settings then { untrusted_capable = settings.untrusted_capable } else {})
+  & (if std.record.has_field "build_graph" settings then { build_graph = settings.build_graph } else {})
+  & (if std.record.has_field "changed_paths" settings then { changed_paths = settings.changed_paths } else {})
+  & (if std.record.has_field "base_revision" settings then { base_revision = settings.base_revision } else {})
+  & (if std.record.has_field "max_step_concurrency" settings then { max_step_concurrency = settings.max_step_concurrency } else {})
+  & (if std.record.has_field "state_dir" settings then { state_dir = settings.state_dir } else {})
+  & (if std.record.has_field "fleet_origin" settings then { fleet_origin = settings.fleet_origin } else {})
+  & (if std.record.has_field "mneme_memories" settings then { mneme_memories = settings.mneme_memories } else {})

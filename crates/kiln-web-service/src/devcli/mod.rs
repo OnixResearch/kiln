@@ -8,6 +8,7 @@ mod ops;
 mod shadow_status;
 mod tail;
 mod transport;
+mod worker_daemon;
 
 #[cfg(test)]
 mod checks;
@@ -36,3 +37,5 @@ pub use self::ops::render::{
     format_rollup_text,
 };
 pub use self::transport::outcome_exit;
+pub use self::worker_daemon::{WORKER_DAEMON_USAGE, worker_daemon_cli_args};
+pub use crate::engine::model::life::migrate::{AUTOMATION_MIGRATE_USAGE, automation_migrate_cli_args};

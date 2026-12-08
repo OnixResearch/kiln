@@ -23,12 +23,14 @@ Web Server:
   kiln-web-service proxy-auth --access <path>
   kiln-web-service extend-projects --previous-profile <path> --profile <path>
   kiln-web-service feed-token --path <absolute-new-path>
+  kiln-web-service automation-migrate (--config <path> | --profile <path>) --automation <path> --confirm
 
 Local CI & Runbooks:
   kiln-web-service ci --profile <path> --identity <blake3> <submit|review-submit|preview|dispatch|dispatch-list|dispatch-rollup|fanout|fanout-list|fanout-status|fanout-rollup|fanout-watch|fanout-pause|fanout-continue|fanout-cancel|watch|logs|cancel|retry> [arguments]
   kiln-web-service reviewed-request --profile <path> --project <id> [--nodes <id,id,...>]
   kiln-web-service job --profile <path> --identity <blake3>
   kiln-web-service heartbeat --profile <path> --identity <blake3>
+  kiln-web-service worker-daemon --profile <path> --identity <blake3> [--poll-ms <ms>] [--max-jobs <n>] [--publish-shadow-repo <owner/repo> --developer-profile <path> --developer-identity <blake3> [--token-file <path>]]
   kiln-web-service worker-target --provider-profile <id> --socket <path> --platform <id>
 
 Inventory & Campaigns:
@@ -47,6 +49,19 @@ pub(super) fn dispatch(mut arguments: impl Iterator<Item = String>) -> i32 {
     match arguments.next().as_deref() {
         Some("job") => kiln_web_service::worker::cli_main(arguments),
         Some("heartbeat") => kiln_web_service::worker::heartbeat_cli_main(arguments),
+        Some("worker-daemon") => {
+            match kiln_web_service::developer::worker_daemon_cli_args(&arguments.collect::<Vec<_>>())
+            {
+                Ok(code) => code,
+                Err(message) => {
+                    eprintln!("kiln-web-service: {message}");
+                    1
+                }
+            }
+        }
+        Some("automation-migrate") => projection_result(
+            kiln_web_service::developer::automation_migrate_cli_args(&arguments.collect::<Vec<_>>()),
+        ),
         Some("ci") => match kiln_web_service::developer::cli_main(&arguments.collect::<Vec<_>>()) {
             Ok(code) => code,
             Err(message) => {

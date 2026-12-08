@@ -18,11 +18,18 @@ fn check_worker_gate(
     run_route: Option<RunRoute<'_>>,
 ) -> Result<Option<crate::engine::ApiResponse>, String> {
     let role = ctx.principal.role;
+    // A worker may look up one exact revision (`project_id` + `source_revision`) or
+    // discover its project's runs (`project_id` alone). The role filter in
+    // `matches_run_spec` restricts either to active, non-terminal runs; no other
+    // query parameter (paging, search, outcome) is admitted for workers.
     let is_worker_lookup = ctx.method == "GET"
         && ctx.path == "/api/runs"
-        && ctx.params.len() == 2
         && ctx.params.contains_key("project_id")
-        && ctx.params.contains_key("source_revision");
+        && match ctx.params.len() {
+            1 => true,
+            2 => ctx.params.contains_key("source_revision"),
+            _ => false,
+        };
     let is_execution_binding = matches!(run_route, Some((_, Some("execution-binding"), None)));
     if is_execution_binding {
         if !matches!(

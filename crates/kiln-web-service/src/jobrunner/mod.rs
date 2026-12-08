@@ -59,10 +59,45 @@ pub fn load_profile(path: &std::path::Path, identity: &str) -> Result<WorkerProf
     if blake3::hash(&bytes).to_hex().as_str() != identity {
         return Err("worker original profile identity mismatch".into());
     }
-    let profile: WorkerProfile =
-        serde_json::from_slice(&bytes).map_err(|_| "worker profile JSON invalid")?;
+    let profile: WorkerProfile = serde_json::from_slice(&bytes)
+        .map_err(|error| describe_profile_json_error(&error))?;
     profile.admit()?;
     Ok(profile)
+}
+
+/// Fixed-shape diagnostic for a profile that does not deserialize. It names the
+/// missing, unknown or duplicated field and the position of any invalid value,
+/// but never echoes a value from the profile (a mistyped value is reported as
+/// the expected shape at its line and column).
+fn describe_profile_json_error(error: &serde_json::Error) -> String {
+    let text = error.to_string();
+    let position = format!("line {} column {}", error.line(), error.column());
+    for (prefix, label) in [
+        ("missing field `", "missing field"),
+        ("unknown field `", "unknown field"),
+        ("duplicate field `", "duplicate field"),
+    ] {
+        if let Some((name, _)) = text
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.split_once('`'))
+        {
+            return format!("worker profile JSON invalid: {label} `{name}` ({position})");
+        }
+    }
+    match error.classify() {
+        serde_json::error::Category::Data => {
+            let shape = text.split_once(", expected ").map_or("a valid value", |(_, rest)| {
+                rest.rsplit_once(" at line ").map_or(rest, |(head, _)| head)
+            });
+            format!("worker profile JSON invalid: expected {shape} ({position})")
+        }
+        serde_json::error::Category::Eof => {
+            "worker profile JSON invalid: unexpected end of input".to_owned()
+        }
+        serde_json::error::Category::Syntax | serde_json::error::Category::Io => {
+            format!("worker profile JSON invalid: not valid JSON ({position})")
+        }
+    }
 }
 
 struct CliJobArgs {
