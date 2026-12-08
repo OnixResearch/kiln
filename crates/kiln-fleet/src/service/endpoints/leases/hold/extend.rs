@@ -73,7 +73,7 @@ impl crate::gateway::core::Service {
         Ok(())
     }
 
-    pub(in crate::gateway) fn renew(
+    pub(in crate::gateway) fn renew_claim(
         &self,
         machine: &str,
         id: &str,

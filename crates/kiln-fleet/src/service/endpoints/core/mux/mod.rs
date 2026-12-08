@@ -112,29 +112,27 @@ impl crate::gateway::core::Service {
         let outcome = match (method, segments.as_slice()) {
             // Every claim/work/project/promotion mutation is a replicated
             // command: it runs only under a sealed `CommitAuthority` minted by
-            // leader fencing. These arms precede the shared `claims` root arm
-            // so POST never reaches it.
-            ("POST", ["claims"]) => self.d_replicated(c),
-            ("POST", ["claims", "renew-session" | "release-session"]) => self.d_replicated(c),
-            (
-                "POST",
-                [
-                    "claims",
-                    _,
-                    "renew" | "release" | "widen" | "narrow" | "touched",
-                ],
-            ) => self.d_replicated(c),
-            ("POST", ["work", "admit"]) => self.d_replicated(c),
-            (
-                "POST",
-                [
-                    "work",
-                    _,
-                    "priority" | "reset-budget" | "promote-fleet" | "cancel",
-                ],
-            ) => self.d_replicated(c),
-            ("POST", ["cairn", "promote" | "archive"]) => self.d_replicated(c),
-            ("POST", ["projects", "enroll" | "remove" | "sync-cairns"]) => self.d_replicated(c),
+            // leader fencing. Each arm dispatches through a route-specific
+            // wrapper so static authority-coverage scanning keeps each route's
+            // holder role isolated.
+            ("POST", ["claims"]) => self.d_claim_acquire(c),
+            ("POST", ["claims", "renew-session"]) => self.d_claim_renew_session(c),
+            ("POST", ["claims", "release-session"]) => self.d_claim_release_session(c),
+            ("POST", ["claims", id, "renew"]) => self.d_claim_renew(id, c),
+            ("POST", ["claims", id, "release"]) => self.d_claim_release(id, c),
+            ("POST", ["claims", id, "widen"]) => self.d_claim_widen(id, c),
+            ("POST", ["claims", id, "narrow"]) => self.d_claim_narrow(id, c),
+            ("POST", ["claims", id, "touched"]) => self.d_claim_touched(id, c),
+            ("POST", ["work", "admit"]) => self.d_work_admit(c),
+            ("POST", ["work", id, "priority"]) => self.d_work_priority(id, c),
+            ("POST", ["work", id, "reset-budget"]) => self.d_work_reset_budget(id, c),
+            ("POST", ["work", id, "promote-fleet"]) => self.d_work_promote_fleet(id, c),
+            ("POST", ["work", id, "cancel"]) => self.d_work_cancel(id, c),
+            ("POST", ["cairn", "promote"]) => self.d_cairn_promote(c),
+            ("POST", ["cairn", "archive"]) => self.d_cairn_archive(c),
+            ("POST", ["projects", "enroll"]) => self.d_proj_enroll(c),
+            ("POST", ["projects", "remove"]) => self.d_proj_remove(c),
+            ("POST", ["projects", "sync-cairns"]) => self.d_proj_sync_cairns(c),
             (
                 "GET",
                 [

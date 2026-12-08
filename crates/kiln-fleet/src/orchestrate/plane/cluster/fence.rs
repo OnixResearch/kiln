@@ -301,11 +301,8 @@ impl CommitAuthority {
 /// What [`authorize_commit`] admitted.
 #[derive(Debug)]
 pub enum AuthorizedCommit {
-    /// No cluster: the caller applies `intent` to the local store itself.
-    SingleNode {
-        authority: CommitAuthority,
-        intent: CommitIntent,
-    },
+    /// No cluster: the caller applies the command to the local store itself.
+    SingleNode { authority: CommitAuthority },
     /// The command committed through a quorum and every replica applies it in
     /// log order; the leader's own apply already produced the response.
     Replicated(Box<ClusterCommit>),
@@ -327,7 +324,6 @@ pub fn authorize_commit(
     let Some(cluster) = cluster else {
         return Ok(AuthorizedCommit::SingleNode {
             authority: CommitAuthority { entry: None },
-            intent,
         });
     };
     let fence = cluster.verify_leader()?;

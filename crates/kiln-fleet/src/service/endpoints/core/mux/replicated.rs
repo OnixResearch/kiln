@@ -29,9 +29,14 @@ fn no_route() -> crate::gateway::core::ReplyErr {
 
 impl crate::gateway::core::Service {
     /// Admit one replicated command under leader fencing. Single-node, apply
-    /// it here; clustered, answer with the response the leader's own state
-    /// machine produced when the command applied in log order.
-    pub(super) fn d_replicated(&self, c: &super::DispatchCtx<'_>) -> crate::gateway::core::Handled {
+    /// it via the route-specific closure under the minted [`CommitAuthority`];
+    /// clustered, answer with the response the leader's own state machine
+    /// produced when the command applied in log order.
+    fn admit_replicated(
+        &self,
+        c: &super::DispatchCtx<'_>,
+        single_node: impl FnOnce(CommitAuthority) -> crate::gateway::core::Handled,
+    ) -> crate::gateway::core::Handled {
         let intent = CommitIntent::new(
             &c.request.method,
             &c.request.path,
@@ -46,9 +51,7 @@ impl crate::gateway::core::Service {
             refusal_reply(&refusal)
         })?;
         match admitted {
-            AuthorizedCommit::SingleNode { authority, intent } => {
-                Ok(self.apply_replicated(authority, &intent, c.now_ms))
-            }
+            AuthorizedCommit::SingleNode { authority } => single_node(authority),
             AuthorizedCommit::Replicated(commit) => {
                 let mut response = commit.response;
                 if let Some(object) = response.body.as_object_mut() {
@@ -57,6 +60,163 @@ impl crate::gateway::core::Service {
                 Ok(response)
             }
         }
+    }
+
+    pub(super) fn d_claim_acquire(&self, c: &super::DispatchCtx<'_>) -> crate::gateway::core::Handled {
+        let m = c.principal.machine.as_str();
+        let b = &c.request.body;
+        let t = c.now_ms;
+        self.admit_replicated(c, |authority| {
+            self.acquire(m, b, t, authority.committed_entry().is_none())
+        })
+    }
+
+    pub(super) fn d_claim_renew_session(
+        &self,
+        c: &super::DispatchCtx<'_>,
+    ) -> crate::gateway::core::Handled {
+        let m = c.principal.machine.as_str();
+        self.admit_replicated(c, |_| self.renew_session_claims(m, &c.request.body, c.now_ms))
+    }
+
+    pub(super) fn d_claim_release_session(
+        &self,
+        c: &super::DispatchCtx<'_>,
+    ) -> crate::gateway::core::Handled {
+        let m = c.principal.machine.as_str();
+        self.admit_replicated(c, |_| {
+            self.release_session_claims(m, &c.request.body, c.now_ms)
+        })
+    }
+
+    pub(super) fn d_claim_renew(
+        &self,
+        id: &str,
+        c: &super::DispatchCtx<'_>,
+    ) -> crate::gateway::core::Handled {
+        let m = c.principal.machine.as_str();
+        self.admit_replicated(c, |_| self.renew_claim(m, id, &c.request.body, c.now_ms))
+    }
+
+    pub(super) fn d_claim_release(
+        &self,
+        id: &str,
+        c: &super::DispatchCtx<'_>,
+    ) -> crate::gateway::core::Handled {
+        let m = c.principal.machine.as_str();
+        self.admit_replicated(c, |_| self.release(m, id, &c.request.body, c.now_ms))
+    }
+
+    pub(super) fn d_claim_widen(
+        &self,
+        id: &str,
+        c: &super::DispatchCtx<'_>,
+    ) -> crate::gateway::core::Handled {
+        let m = c.principal.machine.as_str();
+        self.admit_replicated(c, |_| self.widen(m, id, &c.request.body, c.now_ms))
+    }
+
+    pub(super) fn d_claim_narrow(
+        &self,
+        id: &str,
+        c: &super::DispatchCtx<'_>,
+    ) -> crate::gateway::core::Handled {
+        let m = c.principal.machine.as_str();
+        self.admit_replicated(c, |_| self.narrow(m, id, &c.request.body, c.now_ms))
+    }
+
+    pub(super) fn d_claim_touched(
+        &self,
+        id: &str,
+        c: &super::DispatchCtx<'_>,
+    ) -> crate::gateway::core::Handled {
+        let m = c.principal.machine.as_str();
+        self.admit_replicated(c, |_| self.touch_claim(m, id, &c.request.body, c.now_ms))
+    }
+
+    pub(super) fn d_work_admit(&self, c: &super::DispatchCtx<'_>) -> crate::gateway::core::Handled {
+        self.admit_replicated(c, |_| self.admit_work(c.principal, &c.request.body, c.now_ms))
+    }
+
+    pub(super) fn d_work_priority(
+        &self,
+        id: &str,
+        c: &super::DispatchCtx<'_>,
+    ) -> crate::gateway::core::Handled {
+        self.admit_replicated(c, |_| {
+            self.reprioritize_work(c.principal, id, &c.request.body, c.now_ms)
+        })
+    }
+
+    pub(super) fn d_work_reset_budget(
+        &self,
+        id: &str,
+        c: &super::DispatchCtx<'_>,
+    ) -> crate::gateway::core::Handled {
+        self.admit_replicated(c, |_| {
+            self.reset_work_budget(c.principal, id, &c.request.body, c.now_ms)
+        })
+    }
+
+    pub(super) fn d_work_promote_fleet(
+        &self,
+        id: &str,
+        c: &super::DispatchCtx<'_>,
+    ) -> crate::gateway::core::Handled {
+        self.admit_replicated(c, |_| {
+            self.promote_work_fleet(c.principal, id, &c.request.body, c.now_ms)
+        })
+    }
+
+    pub(super) fn d_work_cancel(
+        &self,
+        id: &str,
+        c: &super::DispatchCtx<'_>,
+    ) -> crate::gateway::core::Handled {
+        self.admit_replicated(c, |_| {
+            self.cancel_work(c.principal, id, &c.request.body, c.now_ms)
+        })
+    }
+
+    pub(super) fn d_cairn_promote(
+        &self,
+        c: &super::DispatchCtx<'_>,
+    ) -> crate::gateway::core::Handled {
+        self.admit_replicated(c, |_| self.cairn_promote(c.principal, &c.request.body, c.now_ms))
+    }
+
+    pub(super) fn d_cairn_archive(
+        &self,
+        c: &super::DispatchCtx<'_>,
+    ) -> crate::gateway::core::Handled {
+        self.admit_replicated(c, |_| self.cairn_archive(c.principal, &c.request.body, c.now_ms))
+    }
+
+    pub(super) fn d_proj_enroll(
+        &self,
+        c: &super::DispatchCtx<'_>,
+    ) -> crate::gateway::core::Handled {
+        self.admit_replicated(c, |_| {
+            self.enroll_project(c.principal, &c.request.body, c.now_ms)
+        })
+    }
+
+    pub(super) fn d_proj_remove(
+        &self,
+        c: &super::DispatchCtx<'_>,
+    ) -> crate::gateway::core::Handled {
+        self.admit_replicated(c, |_| {
+            self.remove_project(c.principal, &c.request.body, c.now_ms)
+        })
+    }
+
+    pub(super) fn d_proj_sync_cairns(
+        &self,
+        c: &super::DispatchCtx<'_>,
+    ) -> crate::gateway::core::Handled {
+        self.admit_replicated(c, |_| {
+            self.projects_sync_cairns(c.principal, &c.request.body, c.now_ms)
+        })
     }
 
     /// The state machine every cluster replica registers: it applies each
@@ -104,7 +264,7 @@ impl crate::gateway::core::Service {
                 self.release_session_claims(machine, body, now_ms)
             }
             ("POST", ["claims", id, action]) => match *action {
-                "renew" => self.renew(machine, id, body, now_ms),
+                "renew" => self.renew_claim(machine, id, body, now_ms),
                 "release" => self.release(machine, id, body, now_ms),
                 "widen" => self.widen(machine, id, body, now_ms),
                 "narrow" => self.narrow(machine, id, body, now_ms),
