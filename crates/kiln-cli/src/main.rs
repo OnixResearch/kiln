@@ -22,6 +22,7 @@ const COMMAND_MICROVM_GATE: &str = "microvm-gate";
 const COMMAND_EVIDENCE: &str = "evidence";
 const COMMAND_HOST_QUALIFY: &str = "host-qualify";
 const COMMAND_NATIVE_GIT: &str = "native-git";
+const COMMAND_DISK_GC: &str = "disk-gc";
 pub(crate) const COMMAND_NATIVE_GIT_WORKER: &str = "__native-git-worker";
 const COMMAND_HELP: &str = "help";
 const FLAG_HELP: &str = "--help";
@@ -72,6 +73,12 @@ Verification & Core:
       no PR creation or force-push
   native-git lifecycle-receipt --request PATH --enrollment PATH --service-profile PATH --review-profile PATH --repository PATH --report PATH
       retain exact native Cairn lifecycle evidence without remote mutation
+
+Host hygiene:
+  disk-gc [--apply] [--json] [--tmp-root PATH] [--cargo-target-root PATH]
+          [--max-age-hours N] [--cargo-target-max-age-hours N]
+          [--prune-debug-deps] [--min-free-gib N] [--worktree-gc]
+      remove stale scratch Cargo targets from allowlisted roots; dry-run unless --apply
 
   help, --help, -h
       print this text
@@ -190,6 +197,7 @@ fn run_cli(mut arguments: impl Iterator<Item = String>, context: &runtime::Proce
         COMMAND_EVIDENCE => run_evidence(arguments),
         COMMAND_HOST_QUALIFY => run_host_qualify(arguments),
         COMMAND_NATIVE_GIT => nativegit::supervise(arguments, context),
+        COMMAND_DISK_GC => run_disk_gc(arguments),
         COMMAND_NATIVE_GIT_WORKER => nativegit::worker_command(arguments),
         _ => Err(format!("unsupported command: {command}")),
     };
@@ -198,6 +206,11 @@ fn run_cli(mut arguments: impl Iterator<Item = String>, context: &runtime::Proce
         Ok(_) => {}
         Err(message) => fail(&message, EXIT_FAILURE),
     }
+}
+
+fn run_disk_gc(arguments: impl Iterator<Item = String>) -> Result<String, String> {
+    let args: Vec<String> = arguments.collect();
+    std::process::exit(onix_kiln_cli::ops_tools::disk_gc::run_subcommand(&args));
 }
 
 fn run_fleet(

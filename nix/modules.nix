@@ -16,10 +16,16 @@ in
   nixosModules = {
     deploy-guard = ./modules/deploy-guard.nix;
     build-egress = ./modules/build-egress.nix;
+    unified-control-plane = ./modules/unified-control-plane.nix;
+    aspen-ci-host = ./modules/aspen-ci-host.nix;
+    disk-gc = ./modules/disk-gc.nix;
     default = {
       imports = [
         ./modules/deploy-guard.nix
         ./modules/build-egress.nix
+        ./modules/unified-control-plane.nix
+        ./modules/aspen-ci-host.nix
+        ./modules/disk-gc.nix
       ];
     };
   };

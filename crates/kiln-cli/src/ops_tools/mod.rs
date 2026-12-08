@@ -1,10 +1,11 @@
-//! Pure-Rust operations CLIs (`onix-worktree-gc`, `onix-deploy`, `kiln-hot-ship`).
+//! Pure-Rust operations CLIs (`onix-worktree-gc`, `onix-deploy`, `kiln-hot-ship`, `kiln disk-gc`).
 
 pub mod common;
 pub mod deploy;
 pub mod deploy_claims;
 pub mod deploy_cli;
 pub mod deploy_scripts;
+pub mod disk_gc;
 pub mod hot_ship;
 pub mod worktree_gc;
 
