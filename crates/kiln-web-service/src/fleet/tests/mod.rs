@@ -1,5 +1,4 @@
 mod batch;
-mod cache;
 mod http;
 mod httpextra;
 mod mergetrain;

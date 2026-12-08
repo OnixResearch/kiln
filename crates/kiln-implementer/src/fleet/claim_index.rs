@@ -39,7 +39,8 @@ use rusqlite::{Connection, Transaction};
 use super::helpers::attempt_scopes;
 use super::normalized_delta::sync_claim_waiters_delta;
 use super::normalized_meta::{
-    all_normalized_tables_exist, claim_state_tag, diff_map_delta, resource_lease_state_tag,
+    all_normalized_tables_exist, check_open_claim_bound, claim_state_tag, diff_map_delta,
+    resource_lease_state_tag,
 };
 use super::normalized_sync::{
     delete_claim_row, delete_resource_lease_row, update_claim_row, upsert_claim_row,
@@ -233,6 +234,11 @@ fn run_indexed(
     };
     let (next, outcome, effects) =
         fleet::decide(&registry, command, &context).map_err(diagnostic)?;
+    // Only the commands that load the whole open set can add an open claim, so
+    // this is the same `fleet_claims` bound the full-state sync enforces.
+    if open_complete {
+        check_open_claim_bound(&next.claims)?;
+    }
     let (version, changed) =
         persist_delta(&transaction, &registry, &next, &outcome, now_ms, &meta)?;
     transaction.commit().map_err(text)?;

@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use kiln_fleet_core::finalizers::{AttemptLifecyclePhase, FinalizerState, retry_delay_ms};
 use kiln_fleet_core::scheduling::TaintEffect;
 use kiln_fleet_core::{
-    ClaimState, ResourceLeaseState, SessionState, SwarmBudget, SwarmRun, SwarmRunConfig,
-    SwarmRunPhase, VerifierVerdict,
+    ClaimState, FleetClaim, ResourceLeaseState, SessionState, SwarmBudget, SwarmRun,
+    SwarmRunConfig, SwarmRunPhase, VerifierVerdict,
 };
 use kiln_types::ContentId;
 use rusqlite::Transaction;
@@ -240,6 +240,23 @@ pub(super) fn check_normalized_bound(table: &str, count: usize) -> Result<(), St
         ));
     }
     Ok(())
+}
+
+/// The `fleet_claims` bound, shared by the full-state sync and the indexed
+/// claim fastpath so both admit exactly the same states.
+///
+/// It ranges over open claims only: released and expired claims are history
+/// that legitimately outgrows the table limit over a ledger's lifetime and
+/// must never make later writes fail. Live claims are further capped far
+/// below this by `MAX_OPEN_FLEET_CLAIMS`.
+pub(super) fn check_open_claim_bound(
+    claims: &BTreeMap<ContentId, FleetClaim>,
+) -> Result<(), String> {
+    let open = claims
+        .values()
+        .filter(|claim| claim.state == ClaimState::Open)
+        .count();
+    check_normalized_bound("fleet_claims (open)", open)
 }
 
 pub(super) fn diff_map_delta<K: Ord, V: PartialEq>(

@@ -9,9 +9,9 @@ use super::normalized_delta::{
     sync_claim_waiters_delta, sync_disruption_budgets_delta, sync_swarms_delta, sync_taints_delta,
 };
 use super::normalized_meta::{
-    CorruptedKeys, NormalizedSyncCounts, check_normalized_bound, claim_state_tag, diff_map_delta,
-    finalizer_index_fields, read_meta_u64, resource_lease_state_tag, session_state_tag,
-    upsert_fleet_meta, upsert_fleet_meta_if_changed,
+    CorruptedKeys, NormalizedSyncCounts, check_normalized_bound, check_open_claim_bound,
+    claim_state_tag, diff_map_delta, finalizer_index_fields, read_meta_u64,
+    resource_lease_state_tag, session_state_tag, upsert_fleet_meta, upsert_fleet_meta_if_changed,
 };
 use super::{
     FleetState, META_KEY_HEAD_RV, META_KEY_NEXT_FENCE, META_KEY_NORMALIZATION_VERSION,
@@ -33,7 +33,7 @@ pub(super) fn sync_normalized_fleet_tables_with_corrupted(
         .values()
         .map(|r| r.board.posts.len())
         .sum();
-    check_normalized_bound("fleet_claims", after.claims.claims.len())?;
+    check_open_claim_bound(&after.claims.claims)?;
     check_normalized_bound("fleet_claim_waiters", after.claims.waiters.len())?;
     check_normalized_bound("fleet_resource_leases", after.claims.resource_leases.len())?;
     check_normalized_bound("fleet_sessions", after.sessions.sessions.len())?;

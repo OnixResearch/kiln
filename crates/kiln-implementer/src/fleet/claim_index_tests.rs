@@ -19,10 +19,10 @@ use rusqlite::{Connection, StatementStatus};
 use tempfile::TempDir;
 
 use super::claim_index::ACTIVE_STATE_SQL;
-use super::normalized_meta::{claim_state_tag, resource_lease_state_tag};
+use super::normalized_meta::{check_open_claim_bound, claim_state_tag, resource_lease_state_tag};
 use super::{
-    DualWriteMode, META_KEY_HEAD_RV, META_KEY_NEXT_FENCE, META_KEY_NORMALIZATION_VERSION,
-    META_KEY_SCHEMA, META_KEY_STATE_VERSION,
+    DualWriteMode, MAX_NORMALIZED_TABLE_ROWS, META_KEY_HEAD_RV, META_KEY_NEXT_FENCE,
+    META_KEY_NORMALIZATION_VERSION, META_KEY_SCHEMA, META_KEY_STATE_VERSION,
 };
 use crate::{Implementer, text};
 
@@ -660,5 +660,85 @@ fn decoded_open_claims_never_outlive_another_writers_commit() -> Result<(), Stri
         &[],
     )?;
     assert!(matches!(outcome, ClaimOutcome::Conflict(_)), "{outcome:?}");
+    Ok(())
+}
+
+/// Closed claims accumulate for the life of a ledger and must never trip the
+/// `fleet_claims` row bound: it ranges over open claims, identically on the
+/// indexed fastpath and the full-state path.
+#[test]
+fn released_history_past_the_row_limit_never_blocks_full_state_writes() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(text)?;
+    let mut implementer = Implementer::open_wal(&dir.path().join("ledger.sqlite3"), enrollment())?;
+    let mut now = BASE_MS;
+    let cycles = MAX_NORMALIZED_TABLE_ROWS + 15;
+    for index in 0..cycles {
+        let claim = acquire(
+            &mut implementer,
+            &format!("crates/cycle-{index:05}"),
+            agent(index),
+            tick(&mut now),
+        )?;
+        release(&mut implementer, &claim, tick(&mut now))?;
+    }
+    let history = count(
+        &implementer.connection,
+        "SELECT COUNT(*) FROM fleet_claims WHERE state = 'released'",
+    )?;
+    assert_eq!(history, i64::try_from(cycles).map_err(text)?);
+
+    // A whole-machine claim takes the full-state path, which loads and syncs
+    // every row; it used to fail with `fleet_normalized_bound`.
+    let scope = parse_scope("aspen9", "system").map_err(|error| format!("{error:?}"))?;
+    assert!(scope.is_whole_machine());
+    let lease_ms = default_lease_for(&scope);
+    let (outcome, _) = implementer.fleet_claim(
+        ClaimCommand::Acquire {
+            scope,
+            holder: agent(1),
+            purpose: "deploy".to_owned(),
+            lease_ms,
+            attempt: None,
+        },
+        tick(&mut now),
+        COORDINATOR,
+        &[],
+    )?;
+    assert!(matches!(outcome, ClaimOutcome::Granted(_)), "{outcome:?}");
+    // The fastpath keeps serving after the full-state write.
+    acquire(&mut implementer, "crates/after", agent(2), tick(&mut now))?;
+    Ok(())
+}
+
+/// Both paths call [`check_open_claim_bound`]: the limit counts open claims
+/// and ignores any amount of released history.
+#[test]
+fn open_claim_bound_counts_only_open_claims() -> Result<(), String> {
+    let (_dir, mut implementer, mut now) = seeded()?;
+    let template = acquire(
+        &mut implementer,
+        "crates/template",
+        agent(1),
+        tick(&mut now),
+    )?;
+    let build = |open: usize, closed: usize| -> Result<_, String> {
+        let mut claims = std::collections::BTreeMap::new();
+        for index in 0..open + closed {
+            let mut claim = template.clone();
+            claim.identity = ContentId::from_blake3_hex(format!("{index:064x}"))
+                .map_err(|error| format!("{error:?}"))?;
+            if index >= open {
+                claim.state = ClaimState::Expired { at_ms: now };
+            }
+            claims.insert(claim.identity.clone(), claim);
+        }
+        Ok(claims)
+    };
+    check_open_claim_bound(&build(MAX_NORMALIZED_TABLE_ROWS, 50)?)?;
+    let refused = check_open_claim_bound(&build(MAX_NORMALIZED_TABLE_ROWS + 1, 0)?);
+    assert!(
+        refused.is_err_and(|error| error.starts_with("fleet_normalized_bound: fleet_claims")),
+        "an open set past the limit must be refused"
+    );
     Ok(())
 }
