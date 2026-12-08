@@ -857,5 +857,684 @@ eachSystem (
           cmp release-evidence.json evidence/release-evidence.json
           touch "$out"
         '';
+
+    nixos-module-worker-daemon =
+      let
+        inherit (pkgs) lib;
+        stubPkg = pkgs.emptyDirectory;
+        validHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        validDevHex = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+        baseTestConfig = {
+          nixpkgs.pkgs = pkgs;
+          system.stateVersion = "24.11";
+          boot.loader.grub.enable = false;
+          fileSystems."/" = {
+            device = "/dev/null";
+            fsType = "ext4";
+          };
+        };
+
+        evalWorker =
+          cfg:
+          import (pkgs.path + "/nixos/lib/eval-config.nix") {
+            inherit system;
+            modules = [
+              ./modules/worker-daemon.nix
+              baseTestConfig
+              {
+                services.kiln.workerDaemon = cfg;
+              }
+            ];
+          };
+
+        failedAssertions =
+          evaled: map (a: a.message) (builtins.filter (a: !a.assertion) evaled.config.assertions);
+
+        hasFailure = evaled: substr: builtins.any (msg: lib.hasInfix substr msg) (failedAssertions evaled);
+
+        # Positive case 1: minimal defaults
+        minimal = evalWorker {
+          enable = true;
+          package = stubPkg;
+          profilePath = "/etc/kiln/worker.json";
+          identity = validHex;
+        };
+        minSvc = minimal.config.systemd.services.kiln-worker-daemon;
+        minExec = minSvc.serviceConfig.ExecStart;
+
+        # Positive case 2: full options with shadow publication and tokenFile via LoadCredential
+        full = evalWorker {
+          enable = true;
+          package = stubPkg;
+          user = "ci-runner";
+          group = "ci-runner";
+          profilePath = "/etc/kiln/worker.json";
+          identity = validHex;
+          pollMs = 5000;
+          maxJobs = 10;
+          stateDirectory = "kiln-worker-custom";
+          extraReadWritePaths = [ "/var/cache/kiln-worker" ];
+          gracefulShutdownSeconds = 90;
+          shadowPublication = {
+            enable = true;
+            repository = "OnixResearch/kiln";
+            developerProfilePath = "/etc/kiln/developer.json";
+            developerIdentity = validDevHex;
+            tokenFile = "/run/secrets/kiln-github-token";
+          };
+        };
+        fullSvc = full.config.systemd.services.kiln-worker-daemon;
+        fullExec = fullSvc.serviceConfig.ExecStart;
+
+        # Positive case 3: shadow publication without tokenFile
+        shadowNoToken = evalWorker {
+          enable = true;
+          package = stubPkg;
+          profilePath = "/etc/kiln/worker.json";
+          identity = validHex;
+          shadowPublication = {
+            enable = true;
+            repository = "OnixResearch/kiln";
+            developerProfilePath = "/etc/kiln/developer.json";
+            developerIdentity = validDevHex;
+          };
+        };
+        shadowNoTokenSvc = shadowNoToken.config.systemd.services.kiln-worker-daemon;
+
+        # Positive case 4: imported through nixosModules.default (and space escaping)
+        viaDefault = import (pkgs.path + "/nixos/lib/eval-config.nix") {
+          inherit system;
+          modules = [
+            self.nixosModules.default
+            baseTestConfig
+            {
+              services.kiln.workerDaemon = {
+                enable = true;
+                package = stubPkg;
+                profilePath = "/etc/kiln/worker %1.json";
+                identity = validHex;
+              };
+            }
+          ];
+        };
+
+        # Negative cases
+        badRelProfile = evalWorker {
+          enable = true;
+          package = stubPkg;
+          profilePath = "relative/worker.json";
+          identity = validHex;
+        };
+        badIdentityShort = evalWorker {
+          enable = true;
+          package = stubPkg;
+          profilePath = "/etc/kiln/worker.json";
+          identity = "deadbeef";
+        };
+        badIdentityUpper = evalWorker {
+          enable = true;
+          package = stubPkg;
+          profilePath = "/etc/kiln/worker.json";
+          identity = "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef";
+        };
+        badEmptyUser = evalWorker {
+          enable = true;
+          package = stubPkg;
+          user = "";
+          profilePath = "/etc/kiln/worker.json";
+          identity = validHex;
+        };
+        badPollMs = evalWorker {
+          enable = true;
+          package = stubPkg;
+          profilePath = "/etc/kiln/worker.json";
+          identity = validHex;
+          pollMs = 3600001;
+        };
+        badExtraRwPath = evalWorker {
+          enable = true;
+          package = stubPkg;
+          profilePath = "/etc/kiln/worker.json";
+          identity = validHex;
+          extraReadWritePaths = [ "relative/cache" ];
+        };
+        badShadowRepo = evalWorker {
+          enable = true;
+          package = stubPkg;
+          profilePath = "/etc/kiln/worker.json";
+          identity = validHex;
+          shadowPublication = {
+            enable = true;
+            repository = "not-owner-repo";
+            developerProfilePath = "/etc/kiln/developer.json";
+            developerIdentity = validDevHex;
+          };
+        };
+        badShadowDevProfile = evalWorker {
+          enable = true;
+          package = stubPkg;
+          profilePath = "/etc/kiln/worker.json";
+          identity = validHex;
+          shadowPublication = {
+            enable = true;
+            repository = "OnixResearch/kiln";
+            developerProfilePath = "developer.json";
+            developerIdentity = validDevHex;
+          };
+        };
+        badShadowDevIdentity = evalWorker {
+          enable = true;
+          package = stubPkg;
+          profilePath = "/etc/kiln/worker.json";
+          identity = validHex;
+          shadowPublication = {
+            enable = true;
+            repository = "OnixResearch/kiln";
+            developerProfilePath = "/etc/kiln/developer.json";
+            developerIdentity = "not-64-hex";
+          };
+        };
+        badShadowTokenFile = evalWorker {
+          enable = true;
+          package = stubPkg;
+          profilePath = "/etc/kiln/worker.json";
+          identity = validHex;
+          shadowPublication = {
+            enable = true;
+            repository = "OnixResearch/kiln";
+            developerProfilePath = "/etc/kiln/developer.json";
+            developerIdentity = validDevHex;
+            tokenFile = "secrets/token";
+          };
+        };
+
+        cases = [
+          {
+            name = "minimal-no-assertions";
+            ok = failedAssertions minimal == [ ];
+          }
+          {
+            name = "minimal-default-user-created";
+            ok =
+              (minimal.config.users.users ? kiln-worker)
+              && minimal.config.users.users.kiln-worker.home == "/var/lib/kiln-worker"
+              && (minimal.config.users.groups ? kiln-worker);
+          }
+          {
+            name = "minimal-execstart-flags";
+            ok =
+              lib.hasInfix "worker-daemon" minExec
+              && lib.hasInfix ''--profile "/etc/kiln/worker.json"'' minExec
+              && lib.hasInfix ''--identity "${validHex}"'' minExec
+              && lib.hasInfix "--poll-ms 2000" minExec
+              && !(lib.hasInfix "--max-jobs" minExec)
+              && !(lib.hasInfix "--publish-shadow-repo" minExec)
+              && !(lib.hasInfix "--token-file" minExec);
+          }
+          {
+            name = "minimal-systemd-hardening";
+            ok =
+              minSvc.unitConfig.StartLimitIntervalSec == 0
+              && minSvc.serviceConfig.Restart == "always"
+              && minSvc.serviceConfig.RestartSec == "5s"
+              && minSvc.serviceConfig.KillSignal == "SIGTERM"
+              && minSvc.serviceConfig.NoNewPrivileges == true
+              && minSvc.serviceConfig.ProtectSystem == "strict"
+              && minSvc.serviceConfig.ProtectKernelTunables == true
+              && minSvc.serviceConfig.ProtectKernelModules == true
+              && minSvc.serviceConfig.ProtectControlGroups == true
+              && minSvc.serviceConfig.RestrictSUIDSGID == true
+              && minSvc.serviceConfig.LockPersonality == true
+              && !(minSvc.serviceConfig ? LoadCredential);
+          }
+          {
+            name = "full-no-assertions";
+            ok = failedAssertions full == [ ];
+          }
+          {
+            name = "full-custom-user-not-creating-default";
+            ok = !(full.config.users.users ? kiln-worker);
+          }
+          {
+            name = "full-execstart-and-credential";
+            ok =
+              lib.hasInfix "--poll-ms 5000" fullExec
+              && lib.hasInfix "--max-jobs 10" fullExec
+              && lib.hasInfix ''--publish-shadow-repo "OnixResearch/kiln"'' fullExec
+              && lib.hasInfix ''--developer-profile "/etc/kiln/developer.json"'' fullExec
+              && lib.hasInfix ''--developer-identity "${validDevHex}"'' fullExec
+              && lib.hasInfix "--token-file %d/github-shadow-token" fullExec
+              &&
+                fullSvc.serviceConfig.LoadCredential == [
+                  "github-shadow-token:/run/secrets/kiln-github-token"
+                ]
+              && fullSvc.serviceConfig.TimeoutStopSec == "90s"
+              && builtins.elem "-/var/cache/kiln-worker" fullSvc.serviceConfig.ReadWritePaths
+              && builtins.elem "-/var/lib/kiln-worker-custom" fullSvc.serviceConfig.ReadWritePaths;
+          }
+          {
+            name = "shadow-without-tokenfile";
+            ok =
+              failedAssertions shadowNoToken == [ ]
+              && lib.hasInfix ''--publish-shadow-repo "OnixResearch/kiln"'' shadowNoTokenSvc.serviceConfig.ExecStart
+              && !(lib.hasInfix "--token-file" shadowNoTokenSvc.serviceConfig.ExecStart)
+              && !(shadowNoTokenSvc.serviceConfig ? LoadCredential);
+          }
+          {
+            name = "exported-in-default-module-and-escapes-systemd-args";
+            ok =
+              failedAssertions viaDefault == [ ]
+              && (viaDefault.config.systemd.services ? kiln-worker-daemon)
+              && lib.hasInfix ''--profile "/etc/kiln/worker %%1.json"'' viaDefault.config.systemd.services.kiln-worker-daemon.serviceConfig.ExecStart;
+          }
+          {
+            name = "reject-relative-profilePath";
+            ok = hasFailure badRelProfile "profilePath must be an absolute path";
+          }
+          {
+            name = "reject-short-identity";
+            ok = hasFailure badIdentityShort "identity must be a 64-character lowercase hex BLAKE3 digest";
+          }
+          {
+            name = "reject-uppercase-identity";
+            ok = hasFailure badIdentityUpper "identity must be a 64-character lowercase hex BLAKE3 digest";
+          }
+          {
+            name = "reject-empty-user";
+            ok = hasFailure badEmptyUser "user must be non-empty";
+          }
+          {
+            name = "reject-excessive-pollMs";
+            ok = hasFailure badPollMs "pollMs must be <= 3600000";
+          }
+          {
+            name = "reject-relative-extraReadWritePaths";
+            ok = hasFailure badExtraRwPath "extraReadWritePaths entries must be absolute paths";
+          }
+          {
+            name = "reject-invalid-shadow-repository";
+            ok = hasFailure badShadowRepo "shadowPublication.repository must be in OWNER/REPO format";
+          }
+          {
+            name = "reject-relative-developerProfilePath";
+            ok = hasFailure badShadowDevProfile "developerProfilePath must be an absolute path";
+          }
+          {
+            name = "reject-invalid-developerIdentity";
+            ok = hasFailure badShadowDevIdentity "developerIdentity must be a 64-character lowercase hex BLAKE3 digest";
+          }
+          {
+            name = "reject-relative-shadow-tokenFile";
+            ok = hasFailure badShadowTokenFile "tokenFile must be an absolute path";
+          }
+        ];
+
+        failures = map (c: c.name) (builtins.filter (c: !c.ok) cases);
+        report = builtins.toJSON {
+          passed = map (c: c.name) cases;
+          inherit failures;
+        };
+      in
+      assert lib.assertMsg (
+        failures == [ ]
+      ) "nixos-module-worker-daemon failed cases: ${lib.concatStringsSep ", " failures}";
+      pkgs.writeText "kiln-nixos-module-worker-daemon-check.json" report;
+
+    nixos-module-unified-control-plane-cluster =
+      let
+        inherit (pkgs) lib;
+        stubPkg = pkgs.emptyDirectory;
+
+        baseTestConfig = {
+          nixpkgs.pkgs = pkgs;
+          system.stateVersion = "24.11";
+          boot.loader.grub.enable = false;
+          fileSystems."/" = {
+            device = "/dev/null";
+            fsType = "ext4";
+          };
+        };
+
+        evalControlPlane =
+          cfg:
+          import (pkgs.path + "/nixos/lib/eval-config.nix") {
+            inherit system;
+            modules = [
+              ./modules/unified-control-plane.nix
+              baseTestConfig
+              {
+                services.kiln.unifiedControlPlane = cfg;
+              }
+            ];
+          };
+
+        failedAssertions =
+          evaled: map (a: a.message) (builtins.filter (a: !a.assertion) evaled.config.assertions);
+
+        hasFailure = evaled: substr: builtins.any (msg: lib.hasInfix substr msg) (failedAssertions evaled);
+
+        # Positive case 1: single-node mode (cluster disabled)
+        singleNode = evalControlPlane {
+          enable = true;
+          package = stubPkg;
+        };
+        singleExec = singleNode.config.systemd.services.kiln-fleet.serviceConfig.ExecStart;
+
+        # Positive case 2: 3-node cluster without stateDir, firewall closed
+        cluster3 = evalControlPlane {
+          enable = true;
+          package = stubPkg;
+          cluster = {
+            enable = true;
+            nodeId = "britton-desktop";
+            listen = "100.110.43.11:9420";
+            peers = {
+              aspen1 = "100.100.103.95:9420";
+              aspen3 = "100.108.13.4:9420";
+            };
+            keyFile = "/run/secrets/kiln-cluster-key";
+          };
+        };
+        cluster3Exec = cluster3.config.systemd.services.kiln-fleet.serviceConfig.ExecStart;
+
+        # Positive case 3: 5-node cluster with stateDir and openFirewall
+        cluster5 = evalControlPlane {
+          enable = true;
+          package = stubPkg;
+          cluster = {
+            enable = true;
+            nodeId = "node-1";
+            listen = "10.0.0.1:9420";
+            peers = {
+              node-2 = "10.0.0.2:9420";
+              node-3 = "10.0.0.3:9420";
+              node-4 = "10.0.0.4:9420";
+              node-5 = "10.0.0.5:9420";
+            };
+            keyFile = "/etc/kiln/cluster.key";
+            stateDir = "/var/lib/kiln-fleet/raft-state";
+            openFirewall = true;
+          };
+        };
+        cluster5Exec = cluster5.config.systemd.services.kiln-fleet.serviceConfig.ExecStart;
+
+        # Positive case 4: 3-node cluster with bootstrap enabled
+        cluster3Bootstrap = evalControlPlane {
+          enable = true;
+          package = stubPkg;
+          cluster = {
+            enable = true;
+            nodeId = "britton-desktop";
+            listen = "100.110.43.11:9420";
+            peers = {
+              aspen1 = "100.100.103.95:9420";
+              aspen3 = "100.108.13.4:9420";
+            };
+            keyFile = "/run/secrets/kiln-cluster-key";
+            stateDir = "/var/lib/kiln-fleet/raft-state";
+            bootstrap = true;
+          };
+        };
+        cluster3BootstrapExec =
+          cluster3Bootstrap.config.systemd.services.kiln-fleet.serviceConfig.ExecStart;
+
+        # Negative cases
+        badVoterCount2 = evalControlPlane {
+          enable = true;
+          package = stubPkg;
+          cluster = {
+            enable = true;
+            nodeId = "node-1";
+            listen = "10.0.0.1:9420";
+            peers = {
+              node-2 = "10.0.0.2:9420";
+            };
+            keyFile = "/etc/kiln/cluster.key";
+          };
+        };
+        badVoterCount4 = evalControlPlane {
+          enable = true;
+          package = stubPkg;
+          cluster = {
+            enable = true;
+            nodeId = "node-1";
+            listen = "10.0.0.1:9420";
+            peers = {
+              node-2 = "10.0.0.2:9420";
+              node-3 = "10.0.0.3:9420";
+              node-4 = "10.0.0.4:9420";
+            };
+            keyFile = "/etc/kiln/cluster.key";
+          };
+        };
+        badEmptyNodeId = evalControlPlane {
+          enable = true;
+          package = stubPkg;
+          cluster = {
+            enable = true;
+            nodeId = "";
+            listen = "10.0.0.1:9420";
+            peers = {
+              node-2 = "10.0.0.2:9420";
+              node-3 = "10.0.0.3:9420";
+            };
+            keyFile = "/etc/kiln/cluster.key";
+          };
+        };
+        badSelfInPeers = evalControlPlane {
+          enable = true;
+          package = stubPkg;
+          cluster = {
+            enable = true;
+            nodeId = "node-1";
+            listen = "10.0.0.1:9420";
+            peers = {
+              node-1 = "10.0.0.2:9420";
+              node-3 = "10.0.0.3:9420";
+            };
+            keyFile = "/etc/kiln/cluster.key";
+          };
+        };
+        badEmptyListen = evalControlPlane {
+          enable = true;
+          package = stubPkg;
+          cluster = {
+            enable = true;
+            nodeId = "node-1";
+            listen = "";
+            peers = {
+              node-2 = "10.0.0.2:9420";
+              node-3 = "10.0.0.3:9420";
+            };
+            keyFile = "/etc/kiln/cluster.key";
+          };
+        };
+        badListenCollidesPeer = evalControlPlane {
+          enable = true;
+          package = stubPkg;
+          cluster = {
+            enable = true;
+            nodeId = "node-1";
+            listen = "10.0.0.2:9420";
+            peers = {
+              node-2 = "10.0.0.2:9420";
+              node-3 = "10.0.0.3:9420";
+            };
+            keyFile = "/etc/kiln/cluster.key";
+          };
+        };
+        badDupPeerAddr = evalControlPlane {
+          enable = true;
+          package = stubPkg;
+          cluster = {
+            enable = true;
+            nodeId = "node-1";
+            listen = "10.0.0.1:9420";
+            peers = {
+              node-2 = "10.0.0.2:9420";
+              node-3 = "10.0.0.2:9420";
+            };
+            keyFile = "/etc/kiln/cluster.key";
+          };
+        };
+        badRelKeyFile = evalControlPlane {
+          enable = true;
+          package = stubPkg;
+          cluster = {
+            enable = true;
+            nodeId = "node-1";
+            listen = "10.0.0.1:9420";
+            peers = {
+              node-2 = "10.0.0.2:9420";
+              node-3 = "10.0.0.3:9420";
+            };
+            keyFile = "cluster.key";
+          };
+        };
+        badRelStateDir = evalControlPlane {
+          enable = true;
+          package = stubPkg;
+          cluster = {
+            enable = true;
+            nodeId = "node-1";
+            listen = "10.0.0.1:9420";
+            peers = {
+              node-2 = "10.0.0.2:9420";
+              node-3 = "10.0.0.3:9420";
+            };
+            keyFile = "/etc/kiln/cluster.key";
+            stateDir = "raft-state";
+          };
+        };
+        badFirewallListenPort = evalControlPlane {
+          enable = true;
+          package = stubPkg;
+          cluster = {
+            enable = true;
+            nodeId = "node-1";
+            listen = "10.0.0.1";
+            peers = {
+              node-2 = "10.0.0.2:9420";
+              node-3 = "10.0.0.3:9420";
+            };
+            keyFile = "/etc/kiln/cluster.key";
+            openFirewall = true;
+          };
+        };
+        badFirewallHugePort = evalControlPlane {
+          enable = true;
+          package = stubPkg;
+          cluster = {
+            enable = true;
+            nodeId = "node-1";
+            listen = "10.0.0.1:9999999999999999999999";
+            peers = {
+              node-2 = "10.0.0.2:9420";
+              node-3 = "10.0.0.3:9420";
+            };
+            keyFile = "/etc/kiln/cluster.key";
+            openFirewall = true;
+          };
+        };
+
+        cases = [
+          {
+            name = "single-node-no-cluster-flags";
+            ok =
+              failedAssertions singleNode == [ ]
+              && lib.hasInfix ''run --unified --config "/etc/kiln/fleet.json"'' singleExec
+              && !(lib.hasInfix "--cluster-" singleExec)
+              && singleNode.config.networking.firewall.allowedTCPPorts == [ ];
+          }
+          {
+            name = "cluster3-no-assertions";
+            ok = failedAssertions cluster3 == [ ];
+          }
+          {
+            name = "cluster3-execstart-flags";
+            ok =
+              lib.hasInfix ''--cluster-node-id "britton-desktop"'' cluster3Exec
+              && lib.hasInfix ''--cluster-listen "100.110.43.11:9420"'' cluster3Exec
+              && lib.hasInfix ''--cluster-peer "aspen1=100.100.103.95:9420"'' cluster3Exec
+              && lib.hasInfix ''--cluster-peer "aspen3=100.108.13.4:9420"'' cluster3Exec
+              && lib.hasInfix ''--cluster-key-file "/run/secrets/kiln-cluster-key"'' cluster3Exec
+              && !(lib.hasInfix "--cluster-state-dir" cluster3Exec)
+              && !(lib.hasInfix "--cluster-bootstrap" cluster3Exec)
+              && cluster3.config.networking.firewall.allowedTCPPorts == [ ];
+          }
+          {
+            name = "cluster3-bootstrap-flag";
+            ok =
+              failedAssertions cluster3Bootstrap == [ ]
+              && lib.hasInfix ''--cluster-state-dir "/var/lib/kiln-fleet/raft-state"'' cluster3BootstrapExec
+              && lib.hasInfix "--cluster-bootstrap" cluster3BootstrapExec;
+          }
+          {
+            name = "cluster5-stateDir-and-firewall";
+            ok =
+              failedAssertions cluster5 == [ ]
+              && lib.hasInfix ''--cluster-node-id "node-1"'' cluster5Exec
+              && lib.hasInfix ''--cluster-peer "node-2=10.0.0.2:9420"'' cluster5Exec
+              && lib.hasInfix ''--cluster-peer "node-5=10.0.0.5:9420"'' cluster5Exec
+              && lib.hasInfix ''--cluster-state-dir "/var/lib/kiln-fleet/raft-state"'' cluster5Exec
+              && cluster5.config.networking.firewall.allowedTCPPorts == [ 9420 ];
+          }
+          {
+            name = "reject-voter-count-2";
+            ok = hasFailure badVoterCount2 "requires 3 or 5 static voters";
+          }
+          {
+            name = "reject-voter-count-4";
+            ok = hasFailure badVoterCount4 "requires 3 or 5 static voters";
+          }
+          {
+            name = "reject-empty-nodeId";
+            ok = hasFailure badEmptyNodeId "cluster.nodeId must be non-empty";
+          }
+          {
+            name = "reject-self-in-peers";
+            ok = hasFailure badSelfInPeers "cluster.peers must not include local cluster.nodeId";
+          }
+          {
+            name = "reject-empty-listen";
+            ok = hasFailure badEmptyListen "cluster.listen and all peer addresses must be non-empty";
+          }
+          {
+            name = "reject-listen-collides-peer";
+            ok = hasFailure badListenCollidesPeer "cluster.listen and all peer addresses must be distinct";
+          }
+          {
+            name = "reject-duplicate-peer-addr";
+            ok = hasFailure badDupPeerAddr "cluster.listen and all peer addresses must be distinct";
+          }
+          {
+            name = "reject-relative-keyFile";
+            ok = hasFailure badRelKeyFile "cluster.keyFile must be an absolute path";
+          }
+          {
+            name = "reject-relative-stateDir";
+            ok = hasFailure badRelStateDir "cluster.stateDir must be an absolute path";
+          }
+          {
+            name = "reject-openFirewall-without-port";
+            ok = hasFailure badFirewallListenPort "openFirewall requires cluster.listen to include a valid TCP port";
+          }
+          {
+            name = "reject-openFirewall-huge-port";
+            ok = hasFailure badFirewallHugePort "openFirewall requires cluster.listen to include a valid TCP port";
+          }
+        ];
+
+        failures = map (c: c.name) (builtins.filter (c: !c.ok) cases);
+        report = builtins.toJSON {
+          passed = map (c: c.name) cases;
+          inherit failures;
+        };
+      in
+      assert lib.assertMsg (
+        failures == [ ]
+      ) "nixos-module-unified-control-plane-cluster failed cases: ${lib.concatStringsSep ", " failures}";
+      pkgs.writeText "kiln-nixos-module-unified-control-plane-cluster-check.json" report;
   }
 )

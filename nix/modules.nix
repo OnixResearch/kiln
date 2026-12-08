@@ -19,6 +19,7 @@ in
     unified-control-plane = ./modules/unified-control-plane.nix;
     aspen-ci-host = ./modules/aspen-ci-host.nix;
     disk-gc = ./modules/disk-gc.nix;
+    worker-daemon = ./modules/worker-daemon.nix;
     default = {
       imports = [
         ./modules/deploy-guard.nix
@@ -26,6 +27,7 @@ in
         ./modules/unified-control-plane.nix
         ./modules/aspen-ci-host.nix
         ./modules/disk-gc.nix
+        ./modules/worker-daemon.nix
       ];
     };
   };
