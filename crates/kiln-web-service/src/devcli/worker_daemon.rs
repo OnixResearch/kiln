@@ -11,10 +11,12 @@
 //! [`Client`]. The matrix and badges populate from the server's own canonical
 //! CI facts as runs reach a terminal outcome; the daemon only has to drive them.
 //!
-//! The loop itself ([`drive`]) is port-driven and clock-free so it is tested
-//! deterministically: `--max-jobs` bounds the work, a shutdown flag stops it
-//! between and during jobs, and a failed execution is retried a bounded number
-//! of times without ever re-running a completed attempt.
+//! The loop itself ([`drive`]) is port-driven and takes time only through an
+//! injected monotonic `now_ms` and `sleep`, so it is tested deterministically:
+//! `--max-jobs` bounds the work, a shutdown flag stops it between and during
+//! jobs, and a failed execution is retried a bounded number of times, with
+//! exponential backoff starting at `--poll-ms`, without ever re-running a
+//! completed attempt.
 // r[impl kiln.web.worker]
 
 use std::collections::BTreeMap;
@@ -31,6 +33,10 @@ const SLEEP_STEP_MS: u64 = 25;
 const MAX_DISCOVERED_RUNS: usize = 1_024;
 /// Executions of one attempt that may fail before it is given up on.
 const MAX_JOB_ATTEMPTS: u32 = 3;
+/// Upper bound of the delay before an attempt is executed again.
+pub(super) const MAX_RETRY_BACKOFF_MS: u64 = MAX_POLL_MS;
+/// Exit code of a job that was interrupted by the shutdown flag.
+const INTERRUPTED_EXIT_CODE: i32 = 130;
 /// Matrix reads for one run before shadow publication is abandoned.
 const MAX_SHADOW_POLLS: u32 = 30;
 /// Extra rounds spent publishing outstanding shadow statuses when stopping.
@@ -242,6 +248,17 @@ pub(super) struct DaemonSummary {
 struct Attempts {
     started: u32,
     is_final: bool,
+    /// Monotonic millisecond before which a failed attempt is not retried.
+    next_eligible_ms: u64,
+}
+
+/// Delay before execution `failures + 1`: `poll_ms` doubled per earlier
+/// failure beyond the first, capped at [`MAX_RETRY_BACKOFF_MS`].
+pub(super) fn retry_backoff_ms(poll_ms: u64, failures: u32) -> u64 {
+    let factor = 1u64
+        .checked_shl(failures.saturating_sub(1))
+        .unwrap_or(u64::MAX);
+    poll_ms.saturating_mul(factor).min(MAX_RETRY_BACKOFF_MS)
 }
 
 struct PendingShadow {
@@ -275,13 +292,15 @@ fn publish_pending(
 }
 
 /// The daemon loop. Runs until `--max-jobs` runs are final or `cancellation`
-/// is set; `sleep` waits `poll_ms` (tests pass a counter).
+/// is set; `sleep` waits at most `poll_ms` (tests pass a counter) and `now_ms`
+/// is a monotonic millisecond clock that retry backoff is measured against.
 pub(super) fn drive(
     jobs: &dyn JobPort,
     shadow: Option<&dyn ShadowPort>,
     config: &LoopConfig,
     cancellation: &AtomicBool,
     sleep: &dyn Fn(u64),
+    now_ms: &dyn Fn() -> u64,
     log: &mut dyn FnMut(&str),
 ) -> DaemonSummary {
     let is_cancelled = || cancellation.load(Ordering::SeqCst);
@@ -299,6 +318,7 @@ pub(super) fn drive(
             return summary;
         }
         let mut did_work = false;
+        let mut soonest_retry_ms: Option<u64> = None;
         match jobs.ready_runs() {
             Ok(ready) => {
                 // Only active runs are listed, so a run that left the list can
@@ -319,10 +339,21 @@ pub(super) fn drive(
                     if attempts.is_final {
                         continue;
                     }
+                    let now = now_ms();
+                    if attempts.next_eligible_ms > now {
+                        let remaining = attempts.next_eligible_ms.saturating_sub(now);
+                        soonest_retry_ms =
+                            Some(soonest_retry_ms.map_or(remaining, |soonest| soonest.min(remaining)));
+                        continue;
+                    }
                     attempts.started = attempts.started.saturating_add(1);
                     did_work = true;
                     let outcome = jobs.run_job(&run, cancellation);
                     let is_failed = match outcome {
+                        Ok(INTERRUPTED_EXIT_CODE) if is_cancelled() => {
+                            summary.was_cancelled = true;
+                            return summary;
+                        }
                         Ok(code) => {
                             attempts.is_final = true;
                             log(&format!("run {} finished with exit code {code}", run.run_id));
@@ -336,6 +367,9 @@ pub(super) fn drive(
                             log(&format!("run {} execution failed: {error}", run.run_id));
                             attempts.is_final = attempts.started >= MAX_JOB_ATTEMPTS;
                             if !attempts.is_final {
+                                attempts.next_eligible_ms = now_ms().saturating_add(
+                                    retry_backoff_ms(config.poll_ms, attempts.started),
+                                );
                                 continue;
                             }
                             true
@@ -356,7 +390,7 @@ pub(super) fn drive(
             publish_pending(shadow, &mut pending, &mut summary, log);
         }
         if !did_work && !reached(&summary) {
-            sleep(config.poll_ms);
+            sleep(soonest_retry_ms.map_or(config.poll_ms, |remaining| remaining.min(config.poll_ms)));
         }
     }
     if let Some(shadow) = shadow {
@@ -499,12 +533,14 @@ pub fn worker_daemon_cli_args(arguments: &[String]) -> Result<i32, String> {
         poll_ms: options.poll_ms,
         max_jobs: options.max_jobs,
     };
+    let started = std::time::Instant::now();
     let summary = drive(
         &jobs,
         shadow.as_ref().map(|shadow| shadow as &dyn ShadowPort),
         &config,
         &cancellation,
         &|milliseconds| sleep_until_cancelled(&cancellation, milliseconds),
+        &|| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         &mut |message| eprintln!("kiln worker-daemon: {message}"),
     );
     for id in registrations {

@@ -2,7 +2,7 @@
 //! and shadow publication driven from the real canonical-fact matrix projection.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use kiln_adapter_github::outbox::{CheckRunPort, CheckRunRequest};
@@ -12,8 +12,8 @@ use kiln_provider_api::PortResult;
 
 use super::super::shadow_status::{MatrixSource, execute_shadow_status, parse_request, read_matrix};
 use super::super::worker_daemon::{
-    DaemonSummary, JobPort, LoopConfig, ReadyRun, ShadowDisposition, ShadowPort, drive,
-    parse_options, parse_ready_runs,
+    DaemonSummary, JobPort, LoopConfig, MAX_RETRY_BACKOFF_MS, ReadyRun, ShadowDisposition,
+    ShadowPort, drive, parse_options, parse_ready_runs, retry_backoff_ms,
 };
 
 const REVISION: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -66,11 +66,15 @@ fn fact(
 struct FakeJobs {
     ready: Mutex<Vec<ReadyRun>>,
     executed: Mutex<Vec<String>>,
+    /// Virtual milliseconds at which each execution started.
+    executed_at: Mutex<Vec<u64>>,
     results: Mutex<VecDeque<Result<i32, String>>>,
     discovery_failures: AtomicU32,
     run_leaves_list: bool,
     facts: Arc<Mutex<Vec<kiln_review_core::change_review::CiFact>>>,
     cancel_on_run: Option<Arc<AtomicBool>>,
+    /// Virtual monotonic clock; only the injected `sleep` advances it.
+    clock: AtomicU64,
 }
 
 impl FakeJobs {
@@ -78,11 +82,13 @@ impl FakeJobs {
         Self {
             ready: Mutex::new(ready),
             executed: Mutex::new(Vec::new()),
+            executed_at: Mutex::new(Vec::new()),
             results: Mutex::new(VecDeque::new()),
             discovery_failures: AtomicU32::new(0),
             run_leaves_list,
             facts: Arc::new(Mutex::new(Vec::new())),
             cancel_on_run: None,
+            clock: AtomicU64::new(0),
         }
     }
 
@@ -105,6 +111,7 @@ impl JobPort for FakeJobs {
 
     fn run_job(&self, run: &ReadyRun, _: &AtomicBool) -> Result<i32, String> {
         locked(&self.executed).push(format!("{}/{}", run.run_id, run.attempt_id));
+        locked(&self.executed_at).push(self.clock.load(Ordering::SeqCst));
         if let Some(cancel) = &self.cancel_on_run {
             cancel.store(true, Ordering::SeqCst);
         }
@@ -128,7 +135,45 @@ impl JobPort for FakeJobs {
 struct Drive {
     summary: DaemonSummary,
     sleeps: u32,
+    /// Requested duration of every sleep, in order.
+    slept_ms: Vec<u64>,
     log: Vec<String>,
+}
+
+fn drive_polled(
+    jobs: &FakeJobs,
+    shadow: Option<&dyn ShadowPort>,
+    poll_ms: u64,
+    max_jobs: Option<u64>,
+    cancellation: &AtomicBool,
+    on_sleep: &dyn Fn(u32),
+) -> Drive {
+    let slept_ms = Mutex::new(Vec::new());
+    let mut log = Vec::new();
+    let summary = drive(
+        jobs,
+        shadow,
+        &LoopConfig { poll_ms, max_jobs },
+        cancellation,
+        &|milliseconds| {
+            let count = {
+                let mut slept = locked(&slept_ms);
+                slept.push(milliseconds);
+                u32::try_from(slept.len()).unwrap_or(u32::MAX)
+            };
+            jobs.clock.fetch_add(milliseconds, Ordering::SeqCst);
+            on_sleep(count);
+        },
+        &|| jobs.clock.load(Ordering::SeqCst),
+        &mut |message| log.push(message.to_owned()),
+    );
+    let slept_ms = locked(&slept_ms).clone();
+    Drive {
+        summary,
+        sleeps: u32::try_from(slept_ms.len()).unwrap_or(u32::MAX),
+        slept_ms,
+        log,
+    }
 }
 
 fn drive_with(
@@ -138,27 +183,7 @@ fn drive_with(
     cancellation: &AtomicBool,
     on_sleep: &dyn Fn(u32),
 ) -> Drive {
-    let sleeps = AtomicU32::new(0);
-    let mut log = Vec::new();
-    let summary = drive(
-        jobs,
-        shadow,
-        &LoopConfig {
-            poll_ms: 1,
-            max_jobs,
-        },
-        cancellation,
-        &|_| {
-            let count = sleeps.fetch_add(1, Ordering::SeqCst).saturating_add(1);
-            on_sleep(count);
-        },
-        &mut |message| log.push(message.to_owned()),
-    );
-    Drive {
-        summary,
-        sleeps: sleeps.load(Ordering::SeqCst),
-        log,
-    }
+    drive_polled(jobs, shadow, 1, max_jobs, cancellation, on_sleep)
 }
 
 fn no_sleep_hook(_: u32) {}
@@ -233,15 +258,66 @@ fn shutdown_requested_before_start_runs_nothing() {
 }
 
 #[test]
-fn failed_executions_retry_up_to_the_bound_then_count_as_one_failed_run() {
+fn failed_executions_retry_with_exponential_backoff_then_count_as_one_failed_run() {
     let jobs = FakeJobs::new(vec![run("r1", "a")], true);
     for _ in 0..3 {
         locked(&jobs.results).push_back(Err("worker observed capacity exhausted".to_owned()));
     }
-    let outcome = drive_with(&jobs, None, Some(1), &AtomicBool::new(false), &no_sleep_hook);
+    let outcome = drive_polled(&jobs, None, 10, Some(1), &AtomicBool::new(false), &no_sleep_hook);
     assert_eq!(jobs.executed(), ["r1/a", "r1/a", "r1/a"]);
+    // Retry 1 waits `poll_ms` (10 ms), retry 2 doubles it (20 ms): executions
+    // start at 0, 10 and 30 ms, with the waits sliced into `poll_ms` sleeps.
+    assert_eq!(*locked(&jobs.executed_at), [0, 10, 30]);
+    assert_eq!(outcome.slept_ms, [10, 10, 10]);
+    assert_eq!(outcome.sleeps, 3);
     assert_eq!(outcome.summary.completed, 1);
     assert_eq!(outcome.summary.failed, 1);
+    assert!(!outcome.summary.was_cancelled);
+}
+
+#[test]
+fn a_backed_off_attempt_does_not_block_other_runs() {
+    let jobs = FakeJobs::new(vec![run("r2", "a"), run("r1", "a")], true);
+    locked(&jobs.results).push_back(Err("worker observed capacity exhausted".to_owned()));
+    let outcome = drive_polled(&jobs, None, 10, Some(2), &AtomicBool::new(false), &no_sleep_hook);
+    // r1 fails at 0 ms; r2 runs immediately; r1 is retried once its 10 ms elapsed.
+    assert_eq!(jobs.executed(), ["r1/a", "r2/a", "r1/a"]);
+    assert_eq!(*locked(&jobs.executed_at), [0, 0, 10]);
+    assert_eq!(outcome.slept_ms, [10]);
+    assert_eq!(outcome.summary.completed, 2);
+    assert_eq!(outcome.summary.failed, 0);
+}
+
+#[test]
+fn retry_backoff_doubles_from_the_poll_interval_and_is_capped() {
+    assert_eq!(retry_backoff_ms(10, 1), 10);
+    assert_eq!(retry_backoff_ms(10, 2), 20);
+    assert_eq!(retry_backoff_ms(10, 3), 40);
+    assert_eq!(retry_backoff_ms(MAX_RETRY_BACKOFF_MS, 3), MAX_RETRY_BACKOFF_MS);
+    assert_eq!(retry_backoff_ms(u64::MAX, 64), MAX_RETRY_BACKOFF_MS);
+}
+
+#[test]
+fn a_job_interrupted_by_shutdown_is_cancelled_not_a_failed_run() {
+    let cancellation = Arc::new(AtomicBool::new(false));
+    let mut jobs = FakeJobs::new(vec![run("r1", "a")], true);
+    jobs.cancel_on_run = Some(Arc::clone(&cancellation));
+    locked(&jobs.results).push_back(Ok(130));
+    let outcome = drive_with(&jobs, None, None, &cancellation, &no_sleep_hook);
+    assert_eq!(jobs.executed(), ["r1/a"]);
+    assert_eq!(outcome.summary.completed, 0);
+    assert_eq!(outcome.summary.failed, 0);
+    assert!(outcome.summary.was_cancelled);
+}
+
+#[test]
+fn exit_130_without_a_shutdown_request_is_an_ordinary_failed_run() {
+    let jobs = FakeJobs::new(vec![run("r1", "a")], false);
+    locked(&jobs.results).push_back(Ok(130));
+    let outcome = drive_with(&jobs, None, Some(1), &AtomicBool::new(false), &no_sleep_hook);
+    assert_eq!(outcome.summary.completed, 1);
+    assert_eq!(outcome.summary.failed, 1);
+    assert!(!outcome.summary.was_cancelled);
 }
 
 #[test]
@@ -445,6 +521,7 @@ fn an_unfinished_fact_is_not_published_until_it_turns_terminal() {
                 )];
             }
         },
+        &|| 0,
         &mut |message| log.push(message.to_owned()),
     );
     assert_eq!(summary.completed, 1);
@@ -472,6 +549,7 @@ fn a_permanently_unfinished_fact_is_never_published() {
         },
         &AtomicBool::new(false),
         &|_| {},
+        &|| 0,
         &mut |_| {},
     );
     assert_eq!(summary.completed, 1);

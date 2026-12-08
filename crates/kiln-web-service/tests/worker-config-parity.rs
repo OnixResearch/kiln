@@ -7,14 +7,16 @@
 //!
 //! * the Nickel export of the reviewed fixture inputs must load through the
 //!   production `load_profile` (every required Rust field is emitted),
-//! * every field name Rust accepts (read from the types themselves, never from
-//!   a hand-kept list) must be declared by the Nickel contract, so a new Rust
-//!   field cannot ship unreachable from Nickel,
+//! * the exact field set Rust accepts (read from the types themselves, never
+//!   from a hand-kept list) must equal the field set `config/web-worker.ncl`
+//!   declares, record by record (`WorkerProfile` and `Step`), in both
+//!   directions: a field present on only one side fails with the exact diff,
 //! * a Rust profile missing a field must name that field in its error.
 //!
 //! The export tests need `nickel` on `PATH` (`nix develop` provides it) and skip
 //! with a message elsewhere; the field-coverage test never needs it.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -236,42 +238,203 @@ fn accepted_fields<T: serde::de::DeserializeOwned>() -> TestResult<Vec<String>> 
         .collect())
 }
 
-/// Whether Nickel source declares or emits `name` (`name |`, `name =`).
-fn declares(source: &str, name: &str) -> bool {
-    let is_identifier = |character: char| character.is_alphanumeric() || character == '_';
-    source.match_indices(name).any(|(start, _)| {
-        let before = source.get(..start).and_then(|head| head.chars().next_back());
-        let after = source.get(start + name.len()..).unwrap_or_default();
-        let next = after.trim_start();
-        before.is_none_or(|character| !is_identifier(character))
-            && after.chars().next().is_none_or(|character| !is_identifier(character))
-            && (next.starts_with('|') || next.starts_with('='))
-    })
+/// Identifier characters of a Nickel field name.
+fn is_identifier(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
+}
+
+/// The top-level field names of the Nickel record literal whose `{` is at byte
+/// `open` of `source`. Comments and string literals are skipped; nested
+/// records, arrays and parentheses are not descended into, so only the
+/// record's own `name | contract`, `name = value` and `name` declarations
+/// count.
+fn record_fields(source: &str, open: usize) -> Result<BTreeSet<String>, String> {
+    let body = source.get(open..).ok_or("record start out of range")?;
+    let mut fields = BTreeSet::new();
+    let mut depth = 0usize;
+    let mut is_expecting_field = false;
+    let mut characters = body.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '#' => {
+                for next in characters.by_ref() {
+                    if next == '\n' {
+                        break;
+                    }
+                }
+            }
+            '"' => {
+                let mut is_escaped = false;
+                for next in characters.by_ref() {
+                    if is_escaped {
+                        is_escaped = false;
+                    } else if next == '\\' {
+                        is_escaped = true;
+                    } else if next == '"' {
+                        break;
+                    }
+                }
+            }
+            '{' | '(' | '[' => {
+                depth += 1;
+                if depth == 1 {
+                    is_expecting_field = true;
+                }
+            }
+            '}' | ')' | ']' => {
+                depth = depth.checked_sub(1).ok_or("unbalanced record")?;
+                if depth == 0 {
+                    return Ok(fields);
+                }
+            }
+            ',' if depth == 1 => is_expecting_field = true,
+            first if depth == 1 && is_expecting_field && is_identifier(first) => {
+                let mut name = String::from(first);
+                while let Some(next) = characters.next_if(|next| is_identifier(*next)) {
+                    name.push(next);
+                }
+                fields.insert(name);
+                is_expecting_field = false;
+            }
+            _ => {}
+        }
+    }
+    Err("unterminated record".to_owned())
+}
+
+/// The byte offset of the `{` that opens the record introduced by `anchor`
+/// (`let Step = {`, ...): the first `{` at or after the end of `anchor`.
+fn record_after(source: &str, anchor: &str) -> Result<usize, String> {
+    let start = source
+        .find(anchor)
+        .ok_or_else(|| format!("config/web-worker.ncl has no `{anchor}`"))?
+        + anchor.len();
+    source
+        .get(start..)
+        .and_then(|rest| rest.find('{'))
+        .map(|offset| start + offset)
+        .ok_or_else(|| format!("no record follows `{anchor}`"))
+}
+
+/// The `WorkerProfile` fields the Nickel contract emits: the literal record
+/// the exported function returns plus every `if std.record.has_field "x"
+/// settings then { x = ... }` addition. Optional fields are only ever visible
+/// through those additions, so both are read.
+fn emitted_profile_fields(source: &str) -> Result<BTreeSet<String>, String> {
+    let schema = source
+        .find("schema = \"")
+        .ok_or("the exported record declares no `schema`")?;
+    let open = source
+        .get(..schema)
+        .and_then(|head| head.rfind('{'))
+        .ok_or("the exported record has no opening brace")?;
+    let mut fields = record_fields(source, open)?;
+    for (position, marker) in source.match_indices("has_field \"") {
+        let rest = source.get(position + marker.len()..).unwrap_or_default();
+        let (name, rest) = rest.split_once('"').ok_or("unterminated has_field name")?;
+        let Some(rest) = rest.trim_start().strip_prefix("settings then {") else {
+            continue;
+        };
+        if !rest.trim_start().starts_with(&format!("{name} =")) {
+            return Err(format!("the `{name}` guard emits a different field"));
+        }
+        fields.insert(name.to_owned());
+    }
+    Ok(fields)
+}
+
+/// Exact differences between the Rust and Nickel field sets of `record`;
+/// empty when they are identical.
+fn parity_diff(record: &str, rust: &BTreeSet<String>, nickel: &BTreeSet<String>) -> String {
+    let list = |difference: Vec<&String>| {
+        difference
+            .into_iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let missing = list(rust.difference(nickel).collect());
+    let extra = list(nickel.difference(rust).collect());
+    let mut diff = String::new();
+    if !missing.is_empty() {
+        diff.push_str(&format!(
+            "{record}: accepted by Rust but missing from config/web-worker.ncl: [{missing}]\n"
+        ));
+    }
+    if !extra.is_empty() {
+        diff.push_str(&format!(
+            "{record}: declared by config/web-worker.ncl but not accepted by Rust: [{extra}]\n"
+        ));
+    }
+    diff
+}
+
+fn rust_fields<T: serde::de::DeserializeOwned>() -> TestResult<BTreeSet<String>> {
+    Ok(accepted_fields::<T>()?.into_iter().collect())
+}
+
+fn worker_source() -> TestResult<String> {
+    Ok(std::fs::read_to_string(
+        config_directory().join("web-worker.ncl"),
+    )?)
 }
 
 #[test]
-fn every_field_rust_accepts_is_declared_by_the_nickel_contract() -> TestResult {
-    let source = std::fs::read_to_string(config_directory().join("web-worker.ncl"))?;
-    let profile_fields = accepted_fields::<kiln_web_service::worker::WorkerProfile>()?;
-    let step_fields = accepted_fields::<kiln_web_service::worker::Step>()?;
-    assert!(profile_fields.iter().any(|field| field == "source_repository"));
-    assert!(step_fields.iter().any(|field| field == "node_id"));
-    let missing: Vec<String> = profile_fields
-        .iter()
-        .map(|field| format!("WorkerProfile.{field}"))
-        .zip(&profile_fields)
-        .chain(
-            step_fields
-                .iter()
-                .map(|field| format!("Step.{field}"))
-                .zip(&step_fields),
-        )
-        .filter(|(_, field)| !declares(&source, field))
-        .map(|(label, _)| label)
-        .collect();
-    assert!(
-        missing.is_empty(),
-        "config/web-worker.ncl does not declare Rust fields: {missing:?}"
+fn worker_profile_fields_equal_the_nickel_exported_record_in_both_directions() -> TestResult {
+    let source = worker_source()?;
+    let rust = rust_fields::<kiln_web_service::worker::WorkerProfile>()?;
+    assert!(rust.contains("source_repository"));
+    let nickel = emitted_profile_fields(&source)?;
+    let diff = parity_diff("WorkerProfile", &rust, &nickel);
+    assert!(diff.is_empty(), "\n{diff}");
+    Ok(())
+}
+
+/// What an operator may write must be exactly what is exported, plus the
+/// constant `schema` tag the contract stamps itself.
+#[test]
+fn worker_profile_input_contract_equals_the_exported_record_less_the_schema_tag() -> TestResult {
+    let source = worker_source()?;
+    let mut rust = rust_fields::<kiln_web_service::worker::WorkerProfile>()?;
+    assert!(rust.remove("schema"));
+    let open = record_after(&source, "let settings =")?;
+    let input = record_fields(&source, open)?;
+    let diff = parity_diff("WorkerProfile input contract", &rust, &input);
+    assert!(diff.is_empty(), "\n{diff}");
+    Ok(())
+}
+
+#[test]
+fn step_fields_equal_the_nickel_step_record_in_both_directions() -> TestResult {
+    let source = worker_source()?;
+    let rust = rust_fields::<kiln_web_service::worker::Step>()?;
+    assert!(rust.contains("node_id"));
+    let nickel = record_fields(&source, record_after(&source, "let Step =")?)?;
+    let diff = parity_diff("Step", &rust, &nickel);
+    assert!(diff.is_empty(), "\n{diff}");
+    Ok(())
+}
+
+fn set(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
+#[test]
+fn a_field_added_or_removed_on_either_side_fails_with_the_exact_diff() -> TestResult {
+    let source = "let R = { a | String, # { ignored, b | Number\n  \
+                  c\n    | { nested | String, deeper = \"{x}, y\" }\n    | optional,\n  d = [1, 2], }\nin R";
+    let nickel = record_fields(source, record_after(source, "let R =")?)?;
+    assert_eq!(nickel, set(&["a", "c", "d"]));
+    assert!(parity_diff("R", &nickel, &nickel).is_empty());
+    let added_in_rust = parity_diff("R", &set(&["a", "c", "d", "e"]), &nickel);
+    assert_eq!(
+        added_in_rust,
+        "R: accepted by Rust but missing from config/web-worker.ncl: [e]\n"
+    );
+    let added_in_nickel = parity_diff("R", &set(&["a", "c"]), &nickel);
+    assert_eq!(
+        added_in_nickel,
+        "R: declared by config/web-worker.ncl but not accepted by Rust: [d]\n"
     );
     Ok(())
 }
