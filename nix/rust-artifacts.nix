@@ -94,6 +94,21 @@ let
               write-stub ($member_dir | path join $rel) "fn main() {}\n"
             }
           }
+
+          # Vendored crates that depend directly on workspace members (e.g. cairn-core
+          # imports kiln-ci-core and kiln-types) must also be stubbed in dummySrc so
+          # buildDepsOnly compiles all third-party deps cleanly without real workspace code.
+          for vendored_dep in ["vendor/cairn-verifier/crates/cairn-core"] {
+            let vdir = ($out_dir | path join $vendored_dep)
+            if ($vdir | path join "Cargo.toml" | path exists) {
+              let vsrc = ($vdir | path join "src")
+              if ($vsrc | path exists) {
+                rm -rf $vsrc
+              }
+              mkdir $vsrc
+              "// dummy vendored workspace-dependent stub for cargoArtifacts\n" | save --force ($vsrc | path join "lib.rs")
+            }
+          }
         }
       '';
 
@@ -104,7 +119,7 @@ let
           let ws = (open ($workspace_dir | path join "Cargo.toml"))
           let members = ($ws.workspace.members? | default [])
 
-          mut prefixes = []
+          mut prefixes = ["cairn-core", "cairn_core"]
           for member in $members {
             let manifest_path = ($workspace_dir | path join $member | path join "Cargo.toml")
             if not ($manifest_path | path exists) {
