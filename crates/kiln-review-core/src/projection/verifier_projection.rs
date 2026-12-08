@@ -1023,6 +1023,14 @@ mod tests {
         result.unwrap_or_else(|error| unreachable!("{error:?}"))
     }
 
+    fn nth<T>(items: &[T], index: usize) -> &T {
+        ok(items.get(index).ok_or("index out of range"))
+    }
+
+    fn nth_mut<T>(items: &mut [T], index: usize) -> &mut T {
+        ok(items.get_mut(index).ok_or("index out of range"))
+    }
+
     fn content(ch: char) -> ContentId {
         ok(ContentId::from_blake3_hex(ch.to_string().repeat(64)))
     }
@@ -1275,18 +1283,18 @@ mod tests {
         ));
 
         assert_eq!(projected_one.affected_projects().len(), 1);
-        assert_eq!(projected_one.affected_projects()[0].project_id, "alpha");
+        assert_eq!(nth(projected_one.affected_projects(), 0).project_id, "alpha");
         assert_eq!(projected_one.test_cases().len(), 1);
-        assert_eq!(projected_one.test_cases()[0].name, "alpha::unit_ok");
+        assert_eq!(nth(projected_one.test_cases(), 0).name, "alpha::unit_ok");
         assert_eq!(projected_one.log_chunks().len(), 1);
         assert_eq!(
-            projected_one.log_chunks()[0].text,
+            nth(projected_one.log_chunks(), 0).text,
             "alpha compiled cleanly\n"
         );
         assert_eq!(projected_one.diagnostics().len(), 1);
-        assert_eq!(projected_one.diagnostics()[0].message, "unused variable");
+        assert_eq!(nth(projected_one.diagnostics(), 0).message, "unused variable");
         assert_eq!(projected_one.artifacts().len(), 1);
-        assert_eq!(projected_one.artifacts()[0].name, "alpha-test-report.json");
+        assert_eq!(nth(projected_one.artifacts(), 0).name, "alpha-test-report.json");
         assert_eq!(projected_one.visible_verdict(), VerificationVerdict::Passed);
         assert_eq!(
             projected_one.external_impact(),
@@ -1297,7 +1305,8 @@ mod tests {
         // Non-interference: add many more hidden projects, tests, logs, diagnostics, artifacts (all passing)
         // and mutate hidden project names and paths. Output MUST be byte-identical.
         let mut full_many_hidden_pass = full_one_hidden_pass.clone();
-        full_many_hidden_pass.affected_projects[1].project_id = "zeta-renamed".into();
+        nth_mut(&mut full_many_hidden_pass.affected_projects, 1).project_id =
+            "zeta-renamed".into();
         full_many_hidden_pass.affected_projects.push(ProjectVerification {
             project_id: "gamma".into(),
             scope: PathScope::from_path("projects/gamma", true).unwrap_or_else(|| unreachable!()),
@@ -1357,7 +1366,7 @@ mod tests {
         // Now fail 1 hidden project vs 3 hidden projects -> opaque ExternalChecksFailed,
         // and both 1-failing and 3-failing must be byte-identical to each other!
         let mut full_one_fail = full_one_hidden_pass.clone();
-        full_one_fail.affected_projects[1].verdict = VerificationVerdict::Failed;
+        nth_mut(&mut full_one_fail.affected_projects, 1).verdict = VerificationVerdict::Failed;
         let projected_one_fail = ok(project_for_definition(
             &full_one_fail,
             &def,
@@ -1367,9 +1376,9 @@ mod tests {
         ));
 
         let mut full_many_fail = full_many_hidden_pass;
-        full_many_fail.affected_projects[1].verdict = VerificationVerdict::Failed;
-        full_many_fail.affected_projects[2].verdict = VerificationVerdict::Cancelled;
-        full_many_fail.affected_projects[3].verdict = VerificationVerdict::Unknown;
+        nth_mut(&mut full_many_fail.affected_projects, 1).verdict = VerificationVerdict::Failed;
+        nth_mut(&mut full_many_fail.affected_projects, 2).verdict = VerificationVerdict::Cancelled;
+        nth_mut(&mut full_many_fail.affected_projects, 3).verdict = VerificationVerdict::Unknown;
         let projected_many_fail = ok(project_for_definition(
             &full_many_fail,
             &def,
@@ -1534,7 +1543,7 @@ mod tests {
 
         // Path traversal / malformed input fails closed
         let mut bad_path = full.clone();
-        bad_path.diagnostics[0].file_path = Some("../secret.rs".into());
+        nth_mut(&mut bad_path.diagnostics, 0).file_path = Some("../secret.rs".into());
         assert_eq!(
             project_for_scope(&bad_path, &ceiling, &scope, 1_000),
             Err(ProjectionRefusal::InvalidInput)

@@ -383,8 +383,11 @@ fn intake_binary_reports_auto_compacted_count_only_when_nonzero() {
             .cloned()
             .unwrap_or_else(|| unreachable!());
         let mut alt_work = base_work.clone();
-        alt_work.aliases[0].version =
-            ContentId::from_blake3_hex("c".repeat(64)).unwrap_or_else(|_| unreachable!());
+        alt_work
+            .aliases
+            .first_mut()
+            .unwrap_or_else(|| unreachable!())
+            .version = ContentId::from_blake3_hex("c".repeat(64)).unwrap_or_else(|_| unreachable!());
         for step in 1..=target_superseded {
             let mut next = if step % 2 == 1 {
                 alt_work.clone()

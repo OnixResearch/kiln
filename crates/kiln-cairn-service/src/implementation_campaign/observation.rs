@@ -1658,17 +1658,18 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn native_prompt_binding_refuses_ambiguous_harness_authoring() {
+    fn native_prompt_binding_refuses_ambiguous_harness_authoring() -> Result<(), String> {
         let mut seed = json!({"animus_implementation":{"prompt":"base"}});
-        native_prompt_profile(&mut seed)
-            .unwrap()
-            .insert("prompt".into(), json!("bound"));
+        native_prompt_profile(&mut seed)?.insert("prompt".into(), json!("bound"));
         assert_eq!(
             seed.pointer("/animus_implementation/prompt"),
             Some(&json!("bound"))
         );
-        seed["omp"] = json!({"prompt":"second route"});
+        seed.as_object_mut()
+            .ok_or_else(|| String::from("seed must be an object"))?
+            .insert("omp".into(), json!({"prompt":"second route"}));
         assert!(native_prompt_profile(&mut seed).is_err());
+        Ok(())
     }
 
     #[test]

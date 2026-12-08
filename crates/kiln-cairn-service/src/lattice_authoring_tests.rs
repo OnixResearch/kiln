@@ -2,6 +2,15 @@ use super::*;
 use std::fs;
 use std::os::unix::fs::symlink;
 
+fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+    result.unwrap_or_else(|error| unreachable!("{error:?}"))
+}
+
+/// JSON-pointer lookup; a missing member reads as `null`, like `Value` indexing.
+fn at<'a>(value: &'a serde_json::Value, pointer: &str) -> &'a serde_json::Value {
+    value.pointer(pointer).unwrap_or(&serde_json::Value::Null)
+}
+
 struct Fixture {
     dir: tempfile::TempDir,
     first: String,
@@ -10,7 +19,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let dir = tempfile::tempdir().expect("temporary owner catalog");
+        let dir = ok(tempfile::tempdir());
         let first = Self::export(
             dir.path(),
             "first.author.json",
@@ -27,7 +36,7 @@ impl Fixture {
             {"workflow": "local-demo", "archive": "first.author.json", "blake3": first},
             {"workflow": "local-demo", "archive": "second.author.json", "blake3": second},
         ]});
-        fs::write(dir.path().join("index.json"), index.to_string()).expect("write index");
+        ok(fs::write(dir.path().join("index.json"), index.to_string()));
         Self { dir, first, second }
     }
 
@@ -48,7 +57,7 @@ impl Fixture {
             }
         })
         .to_string();
-        fs::write(root.join(filename), &artifact).expect("write export");
+        ok(fs::write(root.join(filename), &artifact));
         blake3::hash(artifact.as_bytes()).to_hex().to_string()
     }
 
@@ -60,7 +69,7 @@ impl Fixture {
 #[test]
 fn exact_export_revision_and_members_are_stable_without_live_head() {
     let fixture = Fixture::new();
-    let catalog = fixture.load().expect("pinned archives admitted");
+    let catalog = ok(fixture.load());
     let listing = response(Some(&catalog), "GET", ROUTE, b"", Role::Operator);
     assert_eq!(listing.status, 200);
     assert!(
@@ -68,13 +77,13 @@ fn exact_export_revision_and_members_are_stable_without_live_head() {
             .headers
             .contains(&("Cache-Control", "no-store".into()))
     );
-    let json: serde_json::Value = serde_json::from_slice(&listing.body).expect("source listing");
-    assert_eq!(json["revisions"][0]["archive_blake3"], fixture.first);
-    assert_eq!(json["revisions"][0]["source_revision"], "a".repeat(64));
-    assert_eq!(json["revisions"][1]["archive_blake3"], fixture.second);
-    assert_eq!(json["revisions"][1]["source_revision"], "b".repeat(64));
+    let json: serde_json::Value = ok(serde_json::from_slice(&listing.body));
+    assert_eq!(*at(&json, "/revisions/0/archive_blake3"), fixture.first);
+    assert_eq!(*at(&json, "/revisions/0/source_revision"), "a".repeat(64));
+    assert_eq!(*at(&json, "/revisions/1/archive_blake3"), fixture.second);
+    assert_eq!(*at(&json, "/revisions/1/source_revision"), "b".repeat(64));
     assert_eq!(
-        json["revisions"][0]["members"],
+        *at(&json, "/revisions/0/members"),
         json!(["assets/raw.bin", "workflow.ncl"])
     );
     assert!(
@@ -99,7 +108,7 @@ fn exact_export_revision_and_members_are_stable_without_live_head() {
 #[test]
 fn unavailable_forbidden_mutating_and_inexact_requests_fail_closed() {
     let fixture = Fixture::new();
-    let catalog = fixture.load().expect("valid source catalog");
+    let catalog = ok(fixture.load());
     assert_eq!(
         response(None, "GET", ROUTE, b"", Role::Operator).status,
         503
@@ -152,21 +161,16 @@ fn drift_symlinks_and_oversize_inputs_fail_at_admission() {
     let fixture = Fixture::new();
     let first = fixture.dir.path().join("first.author.json");
     let replacement = fixture.dir.path().join("replacement.author.json");
-    fs::rename(&first, &replacement).expect("move original archive");
-    symlink(&replacement, &first).expect("create archive symlink");
+    ok(fs::rename(&first, &replacement));
+    ok(symlink(&replacement, &first));
     assert!(fixture.load().is_err());
-    fs::remove_file(&first).expect("remove symlink");
-    fs::write(&first, "changed bytes").expect("replace pinned archive bytes");
+    ok(fs::remove_file(&first));
+    ok(fs::write(&first, "changed bytes"));
     assert_eq!(
         fixture.load().err().as_deref(),
         Some("Lattice author-source archive pin mismatch")
     );
-    let oversized = OpenOptions::new()
-        .write(true)
-        .open(first)
-        .expect("open archive fixture");
-    oversized
-        .set_len((MAX_ARCHIVE_BYTES + 1) as u64)
-        .expect("make oversized sparse archive");
+    let oversized = ok(OpenOptions::new().write(true).open(first));
+    ok(oversized.set_len((MAX_ARCHIVE_BYTES + 1) as u64));
     assert!(fixture.load().is_err());
 }

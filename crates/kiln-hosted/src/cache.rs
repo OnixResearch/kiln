@@ -289,7 +289,7 @@ pub fn restore(
         })?;
         (
             "hit",
-            u64::try_from(bytes).map_err(|_| "cache size conversion failed")?,
+            bytes,
         )
     } else {
         (restored.outcome.as_str(), 0)
@@ -410,7 +410,7 @@ pub fn restore_image(
         CacheObservation {
             key: key.identity()?,
             outcome: "hit".into(),
-            transferred_bytes: u64::try_from(bytes).map_err(|_| "cache size conversion failed")?,
+            transferred_bytes: bytes,
             duration_ms: elapsed(started),
             entry_blake3,
             source_tier: "local".into(),
@@ -435,7 +435,7 @@ fn record(
     Ok(CacheObservation {
         key: original.identity()?,
         outcome: if published { "published" } else { "retained" }.into(),
-        transferred_bytes: u64::try_from(bytes).map_err(|_| "cache size conversion failed")?,
+        transferred_bytes: bytes,
         duration_ms: elapsed(started),
         entry_blake3: Some(envelope.blake3.clone()),
         source_tier: "local".into(),

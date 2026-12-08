@@ -2,21 +2,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+/// `(base_revision, candidate_ids, jj_changes)` for one materialized stack.
+type MaterializedStack = (
+    kiln_types::ContentId,
+    Vec<kiln_types::CandidateId>,
+    Vec<String>,
+);
+
 #[derive(Debug)]
 struct ScriptedTrainPort {
     /// Culprit candidate IDs whose presence in any stack causes `GateFailed`.
     failing_candidates: std::sync::Mutex<BTreeSet<String>>,
     /// Materialized stacks: `stack_identity -> (base_revision, candidate_ids, jj_changes)`.
-    materialized: std::sync::Mutex<
-        BTreeMap<
-            kiln_types::ContentId,
-            (
-                kiln_types::ContentId,
-                Vec<kiln_types::CandidateId>,
-                Vec<String>,
-            ),
-        >,
-    >,
+    materialized: std::sync::Mutex<BTreeMap<kiln_types::ContentId, MaterializedStack>>,
     /// Launched gates: `stack_identity -> candidate_ids`.
     launched: std::sync::Mutex<BTreeMap<kiln_types::ContentId, Vec<kiln_types::CandidateId>>>,
     /// Landed candidate batches in chronological order.

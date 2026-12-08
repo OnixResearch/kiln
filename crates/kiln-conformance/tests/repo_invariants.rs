@@ -489,6 +489,152 @@ fn workspace_adapter_tiers_and_lints_floor() -> Result<(), String> {
     Ok(())
 }
 
+const PANIC_FREE_CLIPPY_LINTS: &[&str] = &["indexing_slicing", "panic", "unwrap_used", "expect_used"];
+
+fn validate_workspace_panic_free_lints(root_cargo_toml: &str) -> Result<(), String> {
+    let clippy_lints = parse_toml_section_kv(root_cargo_toml, "workspace.lints.clippy");
+    let violations: Vec<String> = PANIC_FREE_CLIPPY_LINTS
+        .iter()
+        .filter(|lint| !clippy_lints.contains(&((**lint).to_owned(), String::from("deny"))))
+        .map(|lint| format!("[workspace.lints.clippy] must keep {lint} = \"deny\""))
+        .collect();
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations.join("\n"))
+    }
+}
+
+#[test]
+fn workspace_lints_forbid_indexing_slicing_and_panics() -> Result<(), String> {
+    let root = workspace_root()?;
+    let cargo_toml = fs::read_to_string(root.join("Cargo.toml"))
+        .map_err(|err| format!("failed to read root Cargo.toml: {err}"))?;
+    validate_workspace_panic_free_lints(&cargo_toml)
+}
+
+#[test]
+fn negative_workspace_lint_mutation_fails_closed() -> Result<(), String> {
+    let root = workspace_root()?;
+    let cargo_toml = fs::read_to_string(root.join("Cargo.toml"))
+        .map_err(|err| format!("failed to read root Cargo.toml: {err}"))?;
+    validate_workspace_panic_free_lints(&cargo_toml)?;
+    for &lint in PANIC_FREE_CLIPPY_LINTS {
+        let denied = format!("{lint} = \"deny\"");
+        for replacement in [
+            format!("{lint} = \"warn\""),
+            format!("{lint} = \"allow\""),
+            format!("# {lint} = \"deny\""),
+            String::new(),
+        ] {
+            let mutated = cargo_toml.replace(&denied, &replacement);
+            if mutated == cargo_toml {
+                return Err(format!("root Cargo.toml has no `{denied}` line to mutate"));
+            }
+            match validate_workspace_panic_free_lints(&mutated) {
+                Err(message) if message.contains(lint) => {}
+                other => {
+                    return Err(format!(
+                        "weakening {lint} to `{replacement}` must fail closed, got {other:?}"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Standalone Cargo lockfiles committed under `vendor/`; vendored producers are
+/// built through the root workspace lock, so nothing else may appear here.
+const PINNED_VENDOR_CARGO_LOCKS: &[&str] = &[
+    "vendor/basalt/Cargo.lock",
+    "vendor/bounded-exec/Cargo.lock",
+    "vendor/cairn-verifier/Cargo.lock",
+    "vendor/heartwood-canonical/Cargo.lock",
+    "vendor/lattice/crates/lattice-workflow-contract/Cargo.lock",
+    "vendor/lattice/crates/lattice-workflow-contract/transport/Cargo.lock",
+    "vendor/molten-cores/Cargo.lock",
+    "vendor/molten-cores/deps/artifact-binding-core/crates/artifact-binding-core/Cargo.lock",
+    "vendor/molten-cores/deps/schema-identity-core/crates/schema-identity-core/Cargo.lock",
+    "vendor/molten-cores/deps/schema-migration-core/crates/schema-migration-core/Cargo.lock",
+    "vendor/radicle-cob-git-store/Cargo.lock",
+    "vendor/ucan/Cargo.lock",
+];
+
+fn collect_vendor_cargo_locks(
+    root: &Path,
+    dir: &Path,
+    out: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|err| format!("failed to read directory {}: {err}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("dir entry error in {}: {err}", dir.display()))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|err| format!("file type error for {}: {err}", entry.path().display()))?;
+        let path = entry.path();
+        if file_type.is_dir() {
+            if entry.file_name() != "target" {
+                collect_vendor_cargo_locks(root, &path, out)?;
+            }
+        } else if entry.file_name() == "Cargo.lock" {
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|err| format!("{} escaped workspace root: {err}", path.display()))?;
+            out.insert(relative.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_vendor_cargo_locks(found: &BTreeSet<String>, pinned: &[&str]) -> Result<(), String> {
+    let unexpected: Vec<&str> = found
+        .iter()
+        .map(String::as_str)
+        .filter(|path| !pinned.contains(path))
+        .collect();
+    if unexpected.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "unexpected standalone vendor lockfiles (a build or test mutated the tree; delete them): {}",
+            unexpected.join(", ")
+        ))
+    }
+}
+
+#[test]
+fn zero_untracked_or_drifted_vendor_lockfiles() -> Result<(), String> {
+    let root = workspace_root()?;
+    let mut found = BTreeSet::new();
+    collect_vendor_cargo_locks(&root, &root.join("vendor"), &mut found)?;
+    validate_vendor_cargo_locks(&found, PINNED_VENDOR_CARGO_LOCKS)
+}
+
+#[test]
+fn negative_vendor_lockfile_ratchet_rejects_unpinned_lockfiles() {
+    let pinned: BTreeSet<String> = PINNED_VENDOR_CARGO_LOCKS
+        .iter()
+        .map(|path| (*path).to_owned())
+        .collect();
+    assert!(validate_vendor_cargo_locks(&pinned, PINNED_VENDOR_CARGO_LOCKS).is_ok());
+    for stray in [
+        "vendor/cairn/Cargo.lock",
+        "vendor/durable-authority-state/Cargo.lock",
+        "vendor/molten-cores/deps/content-identity-core/Cargo.lock",
+        "vendor/basalt/crates/basalt/Cargo.lock",
+    ] {
+        let mut polluted = pinned.clone();
+        polluted.insert(stray.to_owned());
+        let refusal = validate_vendor_cargo_locks(&polluted, PINNED_VENDOR_CARGO_LOCKS);
+        assert!(
+            refusal.as_ref().is_err_and(|message| message.contains(stray)),
+            "{stray} must be rejected, got {refusal:?}"
+        );
+    }
+}
+
 fn scan_dir_for_forbidden_web_ui_assets(dir: &Path, member: &str) -> Result<(), String> {
     let entries = fs::read_dir(dir)
         .map_err(|err| format!("failed to read {}: {err}", dir.display()))?;

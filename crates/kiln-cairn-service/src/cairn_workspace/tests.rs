@@ -2873,7 +2873,12 @@ fn restricted_cairn_observer_non_interference_from_hidden_scale_and_obligations(
     let r_idx = restricted_index(&snap, &mut observer)
         .unwrap_or_else(|e| unreachable!("restricted_index: {e}"));
     assert_eq!(r_idx.index.changes.len(), 1);
-    assert_eq!(r_idx.index.changes[0].change, CHANGE);
+    let first_change = r_idx
+        .index
+        .changes
+        .first()
+        .unwrap_or_else(|| unreachable!("first restricted change"));
+    assert_eq!(first_change.change, CHANGE);
     assert!(!r_idx.index.truncated);
 
     let r_det = restricted_detail(
@@ -2885,8 +2890,13 @@ fn restricted_cairn_observer_non_interference_from_hidden_scale_and_obligations(
     .unwrap_or_else(|e| unreachable!("restricted_detail: {e}"))
     .unwrap_or_else(|| unreachable!("chg detail"));
     assert_eq!(r_det.detail.memberships.len(), 1);
+    let first_membership = r_det
+        .detail
+        .memberships
+        .first()
+        .unwrap_or_else(|| unreachable!("first membership"));
     assert_eq!(
-        r_det.detail.memberships[0].remaining_obligations,
+        first_membership.remaining_obligations,
         vec!["chg/task-1".to_string()]
     );
 }

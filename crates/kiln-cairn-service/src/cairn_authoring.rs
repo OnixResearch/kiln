@@ -22,6 +22,13 @@ use serde_json::{Value, json};
 
 use kiln_review_service::support::{ApiResponse, Role};
 
+static NULL: Value = Value::Null;
+
+/// Non-indexing object member lookup; absent members read as JSON `null`.
+fn member<'a>(value: &'a Value, key: &str) -> &'a Value {
+    value.get(key).unwrap_or(&NULL)
+}
+
 pub const ROUTE: &str = "/api/implementation/cairn/authoring";
 pub const ARTIFACT_ROUTE: &str = "/api/implementation/cairn/authoring/artifact";
 const PROFILE_SCHEMA: &str = "kiln.cairn-authoring-profile.v1";
@@ -226,10 +233,10 @@ impl Authoring {
         }
         let envelope: Value = serde_json::from_slice(&output.stdout.bytes).ok()?;
         let success = output.exit_code == Some(0);
-        if envelope["schema_version"] != "cairn.cli-machine.v1"
-            || envelope["command"] != "change"
-            || envelope["ok"].as_bool()? != success
-            || (envelope["exit_class"] == "success") != success
+        if member(&envelope, "schema_version") != "cairn.cli-machine.v1"
+            || member(&envelope, "command") != "change"
+            || member(&envelope, "ok").as_bool()? != success
+            || (member(&envelope, "exit_class") == "success") != success
         {
             return None;
         }
@@ -366,7 +373,9 @@ impl Authoring {
                 native.matches_edge(root, action, &before.parsed.nodes, &expected, false)
                     == preview
                         .as_ref()
-                        .and_then(|p| p.envelope["result"]["after_metadata"].as_str())
+                        .and_then(|p| {
+                            member(member(&p.envelope, "result"), "after_metadata").as_str()
+                        })
                     && after.as_ref().is_some_and(|after| {
                         native.matches_manifest(action, &before.tree, &after.tree)
                     })
@@ -492,7 +501,7 @@ impl Authoring {
                     .eq(after.tree.iter().filter(|(p, _)| p.as_os_str() != key))
         });
         let acknowledged = native.as_ref().is_some_and(|n| {
-            let result = &n.envelope["result"];
+            let result = member(&n.envelope, "result");
             n.success
                 && result["schema_version"] == "cairn.change-artifact-replace.v1"
                 && result["change"] == edit.change
@@ -614,7 +623,7 @@ struct Native {
 
 impl Native {
     fn result(&self, root: &RootEnrollment) -> Option<&Value> {
-        let result = &self.envelope["result"];
+        let result = member(&self.envelope, "result");
         (self.success
             && result["layout"] == "cairn"
             && result["root"].as_str().map(Path::new) == Some(root.root.as_path()))
@@ -653,15 +662,11 @@ impl Native {
         let path = format!(".cairn/changes/{}/metadata.json", action.change());
         let portable = format!("./{path}");
         let key = OsString::from(path);
-        let manifest = &self.envelope["result"]["mutation_manifest"];
+        let manifest = member(member(&self.envelope, "result"), "mutation_manifest");
         let matches = |side: &Value, observed: Option<&TreeEntry>| {
-            let Some(entries) = side["entries"]
-                .as_array()
-                .filter(|entries| entries.len() == 1)
-            else {
+            let Some([entry]) = side["entries"].as_array().map(Vec::as_slice) else {
                 return false;
             };
-            let entry = &entries[0];
             receipt_hash_field(side, "manifest_hash")
                 && entry["path"] == portable
                 && match observed {
@@ -903,7 +908,7 @@ fn exact_file_effect(
     }
     if action.edge().is_some() {
         return preview
-            .and_then(|p| p.envelope["result"]["after_metadata"].as_str())
+            .and_then(|p| member(member(&p.envelope, "result"), "after_metadata").as_str())
             .is_some_and(|bytes| {
                 after.tree.get(edited.as_os_str())
                     == Some(&TreeEntry::File(blake3::hash(bytes.as_bytes())))
@@ -1053,7 +1058,7 @@ pub fn response(
     })();
     match result {
         Ok(value) => json_response(
-            if value["outcome"] == "refused" {
+            if member(&value, "outcome") == "refused" {
                 409
             } else {
                 200

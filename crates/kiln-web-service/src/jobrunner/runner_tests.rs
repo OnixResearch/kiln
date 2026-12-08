@@ -15,10 +15,12 @@ use super::*;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+type RecordedRequests = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
 struct ConcurrentMockServer {
     origin: String,
     stop: Arc<AtomicBool>,
-    recorded: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+    recorded: RecordedRequests,
     thread: std::thread::JoinHandle<Result<(), String>>,
 }
 
@@ -73,9 +75,7 @@ impl ConcurrentMockServer {
                 }
             }
             for handle in workers {
-                if let Err(err) = handle.join().map_err(|_| "mock worker panicked".to_owned())? {
-                    return Err(err);
-                }
+                handle.join().map_err(|_| "mock worker panicked".to_owned())??;
             }
             Ok(())
         });
@@ -105,7 +105,7 @@ impl ConcurrentMockServer {
 fn handle_mock_connection(
     socket: std::net::TcpStream,
     config: &Arc<rustls::ServerConfig>,
-    recorded: &Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+    recorded: &RecordedRequests,
     binding_json: &serde_json::Value,
 ) -> Result<(), String> {
     socket

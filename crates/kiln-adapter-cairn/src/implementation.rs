@@ -745,7 +745,10 @@ mod tests {
             ));
         }
 
-        let long_alias = first.works[0]
+        let long_alias = first
+            .works
+            .first()
+            .unwrap_or_else(|| unreachable!())
             .aliases
             .first()
             .unwrap_or_else(|| unreachable!());
@@ -763,7 +766,10 @@ mod tests {
         assert!(!long_alias.source.native_id.as_str().contains('/'));
         assert!(long_alias.source.native_id.as_str().len() <= DEFAULT_MAX_ID_BYTES);
 
-        let boundary_alias = first.works[2]
+        let boundary_alias = first
+            .works
+            .get(2)
+            .unwrap_or_else(|| unreachable!())
             .aliases
             .first()
             .unwrap_or_else(|| unreachable!());

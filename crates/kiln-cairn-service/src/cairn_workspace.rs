@@ -1342,8 +1342,9 @@ fn active_assignments<'a>(
                 harness: execution.map(|execution| execution.requirements.needs.harness.as_str()),
                 requested_model: execution
                     .and_then(|execution| execution.requirements.needs.model_artifact.as_deref()),
-                model_services: &model_services
-                    [..model_services.len().min(MAX_INDEX_MODEL_SERVICES)],
+                model_services: model_services
+                    .get(..MAX_INDEX_MODEL_SERVICES)
+                    .unwrap_or(model_services),
                 model_services_truncated: model_services.len() > MAX_INDEX_MODEL_SERVICES,
             }
         })

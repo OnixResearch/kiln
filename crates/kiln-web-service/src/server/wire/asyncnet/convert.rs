@@ -250,7 +250,8 @@ async fn run_pooled_route(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn shell_request_to_internal_preserves_headers_and_does_not_forge_origin() {
+    fn shell_request_to_internal_preserves_headers_and_does_not_forge_origin() -> Result<(), String>
+    {
         let operator = crate::access::Principal {
             id: "local:operator".to_owned(),
             label: "Operator".to_owned(),
@@ -279,7 +280,7 @@ mod tests {
             keep_alive: true,
         };
         let Ok(internal) = super::shell_request_to_internal(without_origin) else {
-            panic!("unique headers must convert cleanly");
+            return Err(String::from("unique headers must convert cleanly"));
         };
         assert_eq!(internal.target, "/api/runs?dry=1");
         assert_eq!(
@@ -347,7 +348,7 @@ mod tests {
             if_none_match: None,
             keep_alive: false,
         }) else {
-            panic!("unique headers must convert cleanly");
+            return Err(String::from("unique headers must convert cleanly"));
         };
         assert_eq!(
             crate::server::dispatch::bridge::api_admission(
@@ -372,7 +373,7 @@ mod tests {
             if_none_match: None,
             keep_alive: false,
         }) else {
-            panic!("unique headers must convert cleanly");
+            return Err(String::from("unique headers must convert cleanly"));
         };
         assert_eq!(
             crate::server::dispatch::bridge::api_admission(
@@ -399,7 +400,9 @@ mod tests {
             keep_alive: false,
         });
         let Err(err_resp) = dup_err else {
-            panic!("duplicate headers must be rejected with HTTP 400");
+            return Err(String::from(
+                "duplicate headers must be rejected with HTTP 400",
+            ));
         };
         assert_eq!(err_resp.status, 400);
         assert!(
@@ -407,6 +410,7 @@ mod tests {
             "unexpected body: {}",
             String::from_utf8_lossy(&err_resp.body)
         );
+        Ok(())
     }
 
     #[test]
