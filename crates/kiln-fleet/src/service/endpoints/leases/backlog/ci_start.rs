@@ -104,6 +104,15 @@ impl StartSink for CiStartSink {
             .service
             .upgrade()
             .ok_or_else(|| "the fleet service has stopped".to_owned())?;
+        // A cluster follower must not admit work on its own: the start fails
+        // before the trigger ledger persists, so it converges on the next
+        // delivery once this plane leads (or at the leader).
+        if !service.is_commit_authority() {
+            return Err(
+                "this plane is not the fenced cluster leader; CI starts are admitted by the leader"
+                    .to_owned(),
+            );
+        }
         let target = match self.targets.get(&work.scheduler) {
             Some(target) => target.clone(),
             None => {

@@ -132,7 +132,7 @@ impl ProcessFixture {
     pub(super) fn client(&self) -> UnixAspenServiceTransport {
         UnixAspenServiceTransport::new(
             self.host_socket.clone(),
-            self.profile.profile().bounds.max_callback_input_bytes,
+            self.profile.profile.bounds.max_callback_input_bytes,
             Duration::from_millis(HOST_TIMEOUT_MILLISECONDS),
         )
         .unwrap_or_else(|_| unreachable!("native host client"))

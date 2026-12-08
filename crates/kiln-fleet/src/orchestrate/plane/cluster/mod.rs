@@ -6,18 +6,29 @@
 //! Raft envelopes over TCP frames authenticated with a BLAKE3 keyed MAC whose
 //! key derives from the shared secret in the key file (never from argv).
 //!
-//! Replicated claim/work commits are admitted only at a leader whose
+//! Replicated claim/work commands are admitted only at a leader whose
 //! current-term no-op committed, under that leader's `molten-coordination-core`
 //! fencing token. The sealed [`fence::VerifiedLeaderFence`] and
 //! [`fence::CommitAuthority`] proofs make that a compile-time invariant of the
-//! API routing: the replicated routes take a `CommitAuthority`, which only
-//! [`fence::authorize_commit`] mints. Every replica re-checks at apply time
-//! that a record's fence term equals the Raft term that committed it and that
-//! fences never regress, so a deposed or partitioned leader cannot commit.
+//! API routing: the replicated handlers take a `CommitAuthority`, which only
+//! [`fence::authorize_commit`] (single node) or the replica apply path (a
+//! quorum-committed entry) mints. Every replica re-checks at apply time that a
+//! record's fence term equals the Raft term that committed it and that fences
+//! never regress, so a deposed or partitioned leader cannot commit.
 //!
-//! Scope: the replicated state is the ordered, fenced admission log of
-//! claim/work mutations (each node's SQLite store stays local), and Raft state
-//! lives in memory, so a restarted node rejoins as a fresh voter.
+//! State-machine replication: each log entry carries the complete command
+//! (method, path, principal, body, and the leader's fence and clock). Every
+//! voter, the leader included, hands committed entries in log order to one
+//! apply thread that executes them against its own SQLite store through the
+//! [`ReplicaApplier`] registered at start, never re-entering Raft; the leader
+//! answers the API request with the response its own apply produced. A
+//! follower therefore holds every committed claim/work mutation and, once
+//! elected, enforces the same claims and work queue.
+//!
+//! Limits: Raft state lives in memory, so a restarted node rejoins as a fresh
+//! voter, and a replica that must install a leader snapshot (it fell behind
+//! log compaction) halts its apply path because its store cannot be rebuilt
+//! from the snapshot; both need the node's store re-seeded.
 
 mod driver;
 pub(crate) mod fence;
@@ -30,13 +41,47 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
 
 pub(crate) use driver::{AppliedCommit, RejectedCommit};
-use fence::{ClusterCommitReceipt, CommitIntent, CommitRefusal, LeaderFence, VerifiedLeaderFence};
+use fence::{
+    ClusterCommit, CommitAuthority, CommitIntent, CommitRecord, CommitRefusal, LeaderFence,
+    VerifiedLeaderFence,
+};
 pub(crate) use wire::ClusterKey;
+
+type ApplyFn = dyn Fn(CommitAuthority, &CommitRecord) -> crate::http::Response + Send + Sync;
+
+/// The replicated state machine of one voter: executes a committed command
+/// against the local store, under the sealed authority of its log entry, and
+/// returns the API response it produced.
+#[derive(Clone)]
+pub struct ReplicaApplier(Arc<ApplyFn>);
+
+impl ReplicaApplier {
+    #[must_use]
+    pub fn new(
+        apply: impl Fn(CommitAuthority, &CommitRecord) -> crate::http::Response
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self(Arc::new(apply))
+    }
+
+    fn apply(&self, authority: CommitAuthority, record: &CommitRecord) -> crate::http::Response {
+        (self.0)(authority, record)
+    }
+}
+
+impl fmt::Debug for ReplicaApplier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ReplicaApplier")
+    }
+}
 
 /// Default logical tick driving election and heartbeat timers.
 pub const DEFAULT_TICK: Duration = Duration::from_millis(25);
@@ -304,14 +349,18 @@ pub struct ClusterCoordinator {
 }
 
 impl ClusterCoordinator {
-    /// Bind the peer listener and start the voter.
+    /// Bind the peer listener and start the voter whose committed commands
+    /// `applier` executes against the local store.
     ///
     /// # Errors
     /// Returns a configuration, bind, or bootstrap failure.
-    pub fn start(settings: ClusterSettings) -> Result<Self, RaftClusterError> {
+    pub fn start(
+        settings: ClusterSettings,
+        applier: ReplicaApplier,
+    ) -> Result<Self, RaftClusterError> {
         settings.validate()?;
         Ok(Self {
-            node: node::RaftNode::start(settings)?,
+            node: node::RaftNode::start(settings, applier)?,
         })
     }
 
@@ -350,17 +399,18 @@ impl ClusterCoordinator {
         self.node.verify_leader()
     }
 
-    /// Commit `intent` through a Raft quorum under `proof`, consuming it.
+    /// Commit `intent` through a Raft quorum under `proof`, consuming it, and
+    /// wait for this leader's state machine to apply it.
     ///
     /// # Errors
-    /// Returns a stale or foreign fence, a lost leadership, or a commit that
-    /// did not reach quorum in time.
+    /// Returns a stale or foreign fence, an oversized command, a lost
+    /// leadership, or a commit that did not reach quorum and apply in time.
     pub fn commit(
         &self,
         proof: VerifiedLeaderFence,
         intent: CommitIntent,
         observed_ms: u64,
-    ) -> Result<ClusterCommitReceipt, CommitRefusal> {
+    ) -> Result<ClusterCommit, CommitRefusal> {
         self.node.commit(&proof, intent, observed_ms)
     }
 

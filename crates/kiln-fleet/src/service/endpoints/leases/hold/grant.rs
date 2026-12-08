@@ -30,11 +30,15 @@ impl crate::gateway::core::Service {
     }
 
     // r[impl kiln.fleet.api.scenario.identity]
+    /// Acquire a claim. `allow_wait` honours the body's `wait_secs`; a
+    /// replicated cluster command passes `false` because every replica must
+    /// apply it immediately and identically.
     pub(in crate::gateway) fn acquire(
         &self,
         machine: &str,
         body: &[u8],
         now_ms: u64,
+        allow_wait: bool,
     ) -> crate::gateway::core::Handled {
         let body: crate::gateway::leases::input::ClaimBody =
             crate::gateway::core::diag::parse_body(body)?;
@@ -79,7 +83,8 @@ impl crate::gateway::core::Service {
             whole_reason: body.reason.as_deref(),
             pinned: &body.pinned,
         };
-        self.execute_acquire(&spec, body.wait_secs, now_ms)
+        let wait_secs = body.wait_secs.filter(|_| allow_wait);
+        self.execute_acquire(&spec, wait_secs, now_ms)
     }
 
     fn execute_acquire(

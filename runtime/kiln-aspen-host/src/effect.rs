@@ -45,7 +45,7 @@ impl std::fmt::Debug for LatticeEffectPortOptions {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("LatticeEffectPortOptions")
-            .field("profile_identity", &self.profile.profile_identity())
+            .field("profile_identity", &self.profile.profile_identity)
             .field("maximum_polls", &self.radicle.maximum_polls)
             .field("observation_poll_interval", &self.observation_poll_interval)
             .finish_non_exhaustive()
@@ -70,7 +70,7 @@ impl std::fmt::Debug for LatticeEffectPort {
             .debug_struct("LatticeEffectPort")
             .field(
                 "provider_profile",
-                &self.profile.profile().workflow_provider_profile,
+                &self.profile.profile.workflow_provider_profile,
             )
             .field("maximum_polls", &self.maximum_polls)
             .field("observation_poll_interval", &self.observation_poll_interval)
@@ -99,7 +99,7 @@ impl LatticeEffectPort {
                     .to_string(),
             ));
         }
-        if radicle.workflow.provider_profile_id != profile.profile().workflow_provider_profile {
+        if radicle.workflow.provider_profile_id != profile.profile.workflow_provider_profile {
             return Err(HostBridgeError::Admission(
                 "Lattice and Aspen workflow provider profiles differ".to_string(),
             ));
@@ -125,7 +125,7 @@ impl LatticeEffectPort {
     pub fn validate_ingress(&self, ingress: &AspenServiceIngress) -> Result<()> {
         let observed = canonical_trigger_identity(
             &ingress.trigger,
-            self.profile.profile().bounds.max_callback_input_bytes,
+            self.profile.profile.bounds.max_callback_input_bytes,
         )
         .map_err(|error| HostBridgeError::Protocol(format!("trigger identity: {error:?}")))?;
         if observed != ingress.trigger_identity {
@@ -149,10 +149,10 @@ impl LatticeEffectPort {
         &self,
         effect: &TypedEffectRequest,
     ) -> FabricPortResult<CallbackEffectPlan> {
-        let maximum_bytes =
-            u64::try_from(self.profile.profile().bounds.max_materialized_value_bytes).map_err(
-                |_| FabricPortError::malformed("materialized effect byte bound does not fit u64"),
-            )?;
+        let maximum_bytes = u64::try_from(self.profile.profile.bounds.max_materialized_value_bytes)
+            .map_err(|_| {
+                FabricPortError::malformed("materialized effect byte bound does not fit u64")
+            })?;
         let value = self
             .values
             .lock()
@@ -169,9 +169,7 @@ impl LatticeEffectPort {
         admit_effect_plan(&self.profile, &plan).map_err(|error| {
             FabricPortError::malformed(format!("{}: {}", error.code, error.message))
         })?;
-        if plan.generation != effect.generation.get()
-            || plan.operation_id.native_id.as_str().is_empty()
-        {
+        if plan.generation != effect.generation || plan.operation_id.native_id.as_str().is_empty() {
             return Err(FabricPortError::malformed(
                 "callback effect plan differs from the routed Aspen effect",
             ));

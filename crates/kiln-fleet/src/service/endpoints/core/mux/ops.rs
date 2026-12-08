@@ -189,24 +189,6 @@ impl crate::gateway::core::Service {
         }
     }
 
-    pub(super) fn d_proj_post(
-        &self,
-        segments: &[&str],
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let body = &c.request.body;
-        match segments.get(1).copied() {
-            Some("enroll") => self.enroll_project(c.principal, body, c.now_ms),
-            Some("remove") => self.remove_project(c.principal, body, c.now_ms),
-            Some("sync-cairns") => self.projects_sync_cairns(c.principal, body, c.now_ms),
-            Some(_) | None => Err(crate::gateway::core::err_reply(
-                404,
-                "fleet_route",
-                "no such route",
-            )),
-        }
-    }
-
     pub(super) fn d_cairn_get(
         &self,
         segments: &[&str],
@@ -234,8 +216,6 @@ impl crate::gateway::core::Service {
             Some("artifact") => self.cairn_artifact(c.principal, body),
             Some("validate") => self.cairn_validate(c.principal, body),
             Some("depend") => self.cairn_depend(c.principal, body),
-            Some("promote") => self.cairn_promote(c.principal, body, c.now_ms),
-            Some("archive") => self.cairn_archive(c.principal, body, c.now_ms),
             Some(_) | None => Err(crate::gateway::core::err_reply(
                 404,
                 "fleet_route",

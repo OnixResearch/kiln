@@ -1,9 +1,9 @@
 //! Drives one `molten-raft-core` replica from timer ticks, peer envelopes, and
 //! fenced commit proposals, routing the planned effects to the peer outbox,
-//! the timers, and the replicated commit log.
+//! the timers, and the apply queue of the replicated state machine.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::{Sender, SyncSender};
 
 use molten_raft_core::admission::{
     MembershipBinding, initial_state, validate_membership, validate_profile,
@@ -18,7 +18,8 @@ use molten_raft_core::transition::{apply_replica_event, is_cut_off_leader, is_sn
 use serde::Serialize;
 
 use super::fence::{
-    ClusterCommitReceipt, CommitIntent, CommitRecord, CommitRefusal, LeaderFence,
+    ClusterCommit, ClusterCommitReceipt, CommitAuthority, CommitIntent, CommitIntentSummary,
+    CommitRecord, CommitRefusal, CommittedEntry, LeaderFence, MAX_COMMIT_BODY_BYTES,
     VerifiedLeaderFence, fencing_token_term, issue_leader_fence,
 };
 use super::wire::{PeerFrame, WireEnvelope};
@@ -62,12 +63,22 @@ impl PendingCommit {
 }
 
 pub(super) enum CommitPoll {
-    Committed(Box<ClusterCommitReceipt>),
+    Committed(Box<ClusterCommit>),
     Pending,
     Failed(CommitRefusal),
 }
 
-/// One commit record every replica applied, in log order.
+/// One committed command handed, in log order, to the apply thread.
+#[derive(Debug)]
+pub(super) struct ApplyTask {
+    pub(super) authority: CommitAuthority,
+    pub(super) record: CommitRecord,
+    pub(super) record_ref: String,
+    pub(super) log_index: u64,
+    pub(super) term: u64,
+}
+
+/// One command this replica's state machine applied, in log order.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct AppliedCommit {
     pub log_index: u64,
@@ -75,7 +86,10 @@ pub struct AppliedCommit {
     pub fencing_token: u64,
     pub record_ref: String,
     pub leader_node: String,
-    pub intent: CommitIntent,
+    pub intent: CommitIntentSummary,
+    /// HTTP status of the local apply; a refused command (for example a
+    /// conflicting claim) is a deterministic no-op on every replica.
+    pub status: u16,
 }
 
 /// A committed entry every replica deterministically refused to apply.
@@ -94,6 +108,10 @@ pub(super) struct NodeCore {
     quorum_size: usize,
     schema_ref: String,
     records: BTreeMap<String, CommitRecord>,
+    apply_queue: Sender<ApplyTask>,
+    /// Responses of applied commands this node proposed, by log index, until
+    /// the waiting commit collects them.
+    outcomes: BTreeMap<u64, (String, crate::http::Response)>,
     applied: VecDeque<AppliedCommit>,
     applied_total: u64,
     last_applied_token: u64,
@@ -187,7 +205,11 @@ fn bootstrap(node_id: &str, voters: &[String]) -> Result<(ReplicaState, usize), 
 }
 
 impl NodeCore {
-    pub(super) fn new(node_id: &str, voters: Vec<String>) -> Result<Self, RaftClusterError> {
+    pub(super) fn new(
+        node_id: &str,
+        voters: Vec<String>,
+        apply_queue: Sender<ApplyTask>,
+    ) -> Result<Self, RaftClusterError> {
         let (state, quorum_size) = bootstrap(node_id, &voters)?;
         let election_deadline = election_ticks(&state.profile, &state.active_election_timer_ref);
         Ok(Self {
@@ -196,6 +218,8 @@ impl NodeCore {
             quorum_size,
             schema_ref: KilnRaftIdentity::labeled_ref("schema", COMMIT_RECORD_SCHEMA),
             records: BTreeMap::new(),
+            apply_queue,
+            outcomes: BTreeMap::new(),
             applied: VecDeque::new(),
             applied_total: 0,
             last_applied_token: 0,
@@ -222,6 +246,30 @@ impl NodeCore {
 
     pub(super) fn applied(&self) -> &VecDeque<AppliedCommit> {
         &self.applied
+    }
+
+    /// Record that the apply thread executed `applied` against the local
+    /// store; keep the response when this node proposed the command so its
+    /// waiting commit can answer with it.
+    pub(super) fn record_applied(
+        &mut self,
+        applied: AppliedCommit,
+        response: crate::http::Response,
+    ) {
+        if applied.leader_node == self.state.node_id {
+            if self.outcomes.len() >= MAX_APPLIED_HISTORY {
+                self.outcomes.pop_first();
+            }
+            self.outcomes.insert(
+                applied.log_index,
+                (applied.record_ref.clone(), response),
+            );
+        }
+        self.applied_total = self.applied_total.saturating_add(1);
+        if self.applied.len() >= MAX_APPLIED_HISTORY {
+            self.applied.pop_front();
+        }
+        self.applied.push_back(applied);
     }
 
     /// Advance one logical tick, firing the heartbeat or election timer.
@@ -358,6 +406,12 @@ impl NodeCore {
                 current: self.highest_token.max(proof.token.saturating_add(1)),
             });
         }
+        if intent.body.len() > MAX_COMMIT_BODY_BYTES {
+            return Err(CommitRefusal::CommandTooLarge {
+                bytes: intent.body.len(),
+                limit: MAX_COMMIT_BODY_BYTES,
+            });
+        }
         let fence = self.ready_leader_fence()?;
         if proof.token < fence.token {
             return Err(CommitRefusal::StaleFence {
@@ -441,17 +495,25 @@ impl NodeCore {
         })
     }
 
-    pub(super) fn poll_commit(&self, pending: &PendingCommit) -> CommitPoll {
-        if self.applied.iter().rev().any(|applied| {
-            applied.record_ref == pending.record_ref && applied.log_index == pending.log_index
-        }) {
-            return CommitPoll::Committed(Box::new(ClusterCommitReceipt {
-                leader_node: self.state.node_id.clone(),
-                term: pending.term,
-                log_index: pending.log_index,
-                fencing_token: pending.fence.token,
-                fence_token_ref: pending.fence.token_ref.clone(),
-                record_ref: pending.record_ref.clone(),
+    /// Collect the outcome of `pending` once this node's state machine applied
+    /// it.
+    pub(super) fn poll_commit(&mut self, pending: &PendingCommit) -> CommitPoll {
+        if self
+            .outcomes
+            .get(&pending.log_index)
+            .is_some_and(|(record_ref, _)| *record_ref == pending.record_ref)
+            && let Some((_, response)) = self.outcomes.remove(&pending.log_index)
+        {
+            return CommitPoll::Committed(Box::new(ClusterCommit {
+                receipt: ClusterCommitReceipt {
+                    leader_node: self.state.node_id.clone(),
+                    term: pending.term,
+                    log_index: pending.log_index,
+                    fencing_token: pending.fence.token,
+                    fence_token_ref: pending.fence.token_ref.clone(),
+                    record_ref: pending.record_ref.clone(),
+                },
+                response,
             }));
         }
         if let Some(rejected) = self
@@ -469,7 +531,15 @@ impl NodeCore {
                 reason: reason.clone(),
             });
         }
-        if self.state.current_term != pending.term || self.state.role != ReplicaRole::Leader {
+        // A committed entry is queued for the apply thread and will apply
+        // whatever role this node holds now.
+        let is_committed = pending.log_index <= self.state.commit_index
+            && self.state.log.iter().any(|entry| {
+                entry.index == pending.log_index && entry.command_ref == pending.record_ref
+            });
+        if !is_committed
+            && (self.state.current_term != pending.term || self.state.role != ReplicaRole::Leader)
+        {
             return CommitPoll::Failed(CommitRefusal::LeadershipLost {
                 term: pending.term,
                 log_index: pending.log_index,
@@ -556,10 +626,15 @@ impl NodeCore {
                 ReplicaEffect::ApplyCommitted { entries } => self.apply_committed(&entries),
                 ReplicaEffect::ProposalOutcome { disposition, .. } => outcomes.push(disposition),
                 ReplicaEffect::RestoreApplicationSnapshot { snapshot } => {
-                    // The replicated application state is an audit log of
-                    // fenced admissions; a lagging replica resumes after the
-                    // leader's snapshot boundary and records that it skipped.
+                    // The snapshot carries no store image: the commands it
+                    // compacted never reached this replica's store, so its
+                    // state machine fails closed instead of diverging.
                     self.snapshots_installed = self.snapshots_installed.saturating_add(1);
+                    self.apply_halted = Some(format!(
+                        "installed leader snapshot {} at index {}; the local store missed the \
+                         compacted commands and must be re-seeded",
+                        snapshot.application_state_ref, snapshot.last_included_index
+                    ));
                     self.last_applied_ref = snapshot.application_state_ref;
                 }
                 // Hard state, log, and commit index stay in memory: a crashed
@@ -639,18 +714,24 @@ impl NodeCore {
             self.last_applied_token = record.fencing_token;
             self.highest_token = self.highest_token.max(record.fencing_token);
             self.last_applied_ref.clone_from(&entry.command_ref);
-            self.applied_total = self.applied_total.saturating_add(1);
-            if self.applied.len() >= MAX_APPLIED_HISTORY {
-                self.applied.pop_front();
-            }
-            self.applied.push_back(AppliedCommit {
+            let task = ApplyTask {
+                authority: CommitAuthority::committed(CommittedEntry {
+                    log_index: entry.index,
+                    term: entry.term,
+                    fencing_token: record.fencing_token,
+                }),
+                record,
+                record_ref: entry.command_ref.clone(),
                 log_index: entry.index,
                 term: entry.term,
-                fencing_token: record.fencing_token,
-                record_ref: entry.command_ref.clone(),
-                leader_node: record.leader_node,
-                intent: record.intent,
-            });
+            };
+            if self.apply_queue.send(task).is_err() {
+                self.apply_halted = Some(format!(
+                    "the apply thread stopped before committed entry {} of term {}",
+                    entry.index, entry.term
+                ));
+                return;
+            }
         }
     }
 

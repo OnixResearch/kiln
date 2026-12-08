@@ -89,14 +89,14 @@ pub(super) fn execution_template(input: TemplateInput<'_>) -> Result<ExecutionTe
         EXTENSION_RUNTIME_PROFILE_ARGUMENT.to_string(),
         runtime_profile.to_string(),
         EXTENSION_RUNTIME_PROFILE_IDENTITY_ARGUMENT.to_string(),
-        profile.profile_identity().as_str().to_string(),
+        profile.profile_identity.as_str().to_string(),
     ];
     let input_bound = to_u64(
-        profile.profile().bounds.max_callback_input_bytes,
+        profile.profile.bounds.max_callback_input_bytes,
         "execution input bound",
     )?;
     let output_bound = to_u64(
-        profile.profile().bounds.max_callback_output_bytes,
+        profile.profile.bounds.max_callback_output_bytes,
         "execution output bound",
     )?;
     let input_output_bytes = input_bound.checked_add(output_bound).ok_or_else(|| {
@@ -112,13 +112,13 @@ pub(super) fn execution_template(input: TemplateInput<'_>) -> Result<ExecutionTe
         admitted: admitted.clone(),
         request: ExecutionRequest {
             schema: EXECUTION_REQUEST_SCHEMA.to_string(),
-            operation_ref: role_ref(profile.profile_identity().as_str(), "operation-template"),
-            idempotency_ref: role_ref(profile.profile_identity().as_str(), "idempotency-template"),
+            operation_ref: role_ref(profile.profile_identity.as_str(), "operation-template"),
+            idempotency_ref: role_ref(profile.profile_identity.as_str(), "idempotency-template"),
             extension_id: KILN_EXTENSION_ID.to_string(),
             service_id: KILN_EXTENSION_SERVICE_ID.to_string(),
-            callback_ref: role_ref(profile.profile_identity().as_str(), "callback-template"),
-            effect_ref: role_ref(profile.profile_identity().as_str(), "effect-template"),
-            generation: profile.profile().generation,
+            callback_ref: role_ref(profile.profile_identity.as_str(), "callback-template"),
+            effect_ref: role_ref(profile.profile_identity.as_str(), "effect-template"),
+            generation: profile.profile.generation,
             profile_ref: execution.profile.descriptor.profile_ref.clone(),
             executable_artifact_ref: executable.executable.executable_ref.clone(),
             executable_identity_ref: executable.executable.executable_bytes_ref.clone(),
@@ -130,11 +130,11 @@ pub(super) fn execution_template(input: TemplateInput<'_>) -> Result<ExecutionTe
             workspace_ref: refs.workspace.clone(),
             workspace_mode: WorkspaceMode::CapabilityRoot,
             stdin_ref: Some(role_ref(
-                profile.profile_identity().as_str(),
+                profile.profile_identity.as_str(),
                 "stdin-template",
             )),
             limits: ExecutionRequestLimits {
-                timeout_ms: profile.profile().bounds.callback_timeout_millis,
+                timeout_ms: profile.profile.bounds.callback_timeout_millis,
                 stdin_max_bytes: input_bound,
                 stdout_max_bytes: output_bound,
                 stderr_max_bytes: output_bound,
@@ -162,10 +162,10 @@ pub(super) fn execution_template(input: TemplateInput<'_>) -> Result<ExecutionTe
             executable_artifact_ref: executable.executable.executable_ref.clone(),
             executable_identity_ref: executable.executable.executable_bytes_ref.clone(),
             workspace_ref: refs.workspace.clone(),
-            operation_ref: role_ref(profile.profile_identity().as_str(), "operation-template"),
+            operation_ref: role_ref(profile.profile_identity.as_str(), "operation-template"),
             extension_id: KILN_EXTENSION_ID.to_string(),
             service_id: KILN_EXTENSION_SERVICE_ID.to_string(),
-            generation: profile.profile().generation,
+            generation: profile.profile.generation,
             profile_ref: execution.profile.descriptor.profile_ref.clone(),
         },
         resources: ExecutionResourceGrant {

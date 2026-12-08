@@ -68,11 +68,11 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), String> {
         .map_err(|error| format!("{}: {}", error.code, error.message))?;
     let admitted =
         admit_profile(&profile).map_err(|error| format!("{}: {}", error.code, error.message))?;
-    if admitted.profile_identity().as_str() != expected_identity {
+    if admitted.profile_identity.as_str() != expected_identity {
         return Err("callback profile identity differs from the host binding".to_string());
     }
     let input_limit = admitted
-        .profile()
+        .profile
         .bounds
         .max_callback_input_bytes
         .checked_add(READ_OVERFLOW_SENTINEL_BYTES)
@@ -85,10 +85,10 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), String> {
         .take(input_limit)
         .read_to_end(&mut input)
         .map_err(|error| format!("callback input read failed: {error}"))?;
-    if input.len() > admitted.profile().bounds.max_callback_input_bytes {
+    if input.len() > admitted.profile.bounds.max_callback_input_bytes {
         return Err("callback input exceeds its named byte bound".to_string());
     }
-    let maximum_output_bytes = admitted.profile().bounds.max_callback_output_bytes;
+    let maximum_output_bytes = admitted.profile.bounds.max_callback_output_bytes;
     let output = KilnAspenCallback::new(admitted)
         .invoke_aspen_native(&input)
         .map_err(|error| format!("callback denied: {error}"))?;

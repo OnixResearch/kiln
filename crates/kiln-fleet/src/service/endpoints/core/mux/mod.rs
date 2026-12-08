@@ -110,13 +110,12 @@ impl crate::gateway::core::Service {
         let q = c.request.query.as_deref();
         let t = c.now_ms;
         let outcome = match (method, segments.as_slice()) {
-            // Every claim/work mutation is a replicated commit: it runs only
-            // under a sealed `CommitAuthority` minted by leader fencing. These
-            // arms precede the shared `claims` root arm so POST never reaches it.
-            ("POST", ["claims"]) => self.d_replicated(&segments, c),
-            ("POST", ["claims", "renew-session" | "release-session"]) => {
-                self.d_replicated(&segments, c)
-            }
+            // Every claim/work/project/promotion mutation is a replicated
+            // command: it runs only under a sealed `CommitAuthority` minted by
+            // leader fencing. These arms precede the shared `claims` root arm
+            // so POST never reaches it.
+            ("POST", ["claims"]) => self.d_replicated(c),
+            ("POST", ["claims", "renew-session" | "release-session"]) => self.d_replicated(c),
             (
                 "POST",
                 [
@@ -124,8 +123,8 @@ impl crate::gateway::core::Service {
                     _,
                     "renew" | "release" | "widen" | "narrow" | "touched",
                 ],
-            ) => self.d_replicated(&segments, c),
-            ("POST", ["work", "admit"]) => self.d_replicated(&segments, c),
+            ) => self.d_replicated(c),
+            ("POST", ["work", "admit"]) => self.d_replicated(c),
             (
                 "POST",
                 [
@@ -133,7 +132,9 @@ impl crate::gateway::core::Service {
                     _,
                     "priority" | "reset-budget" | "promote-fleet" | "cancel",
                 ],
-            ) => self.d_replicated(&segments, c),
+            ) => self.d_replicated(c),
+            ("POST", ["cairn", "promote" | "archive"]) => self.d_replicated(c),
+            ("POST", ["projects", "enroll" | "remove" | "sync-cairns"]) => self.d_replicated(c),
             (
                 "GET",
                 [
@@ -233,17 +234,10 @@ impl crate::gateway::core::Service {
                     "enqueue" | "dequeue" | "pause" | "resume" | "reorder" | "flush",
                 ],
             ) => self.d_rail_post(&segments, c),
-            ("POST", ["projects", "enroll" | "remove" | "sync-cairns"]) => {
-                self.d_proj_post(&segments, c)
-            }
             ("GET", ["cairn", "changes" | "detail"]) => self.d_cairn_get(&segments, c),
-            (
-                "POST",
-                [
-                    "cairn",
-                    "create" | "artifact" | "validate" | "depend" | "promote" | "archive",
-                ],
-            ) => self.d_cairn_post(&segments, c),
+            ("POST", ["cairn", "create" | "artifact" | "validate" | "depend"]) => {
+                self.d_cairn_post(&segments, c)
+            }
             ("GET", ["slurm", "status"]) => self.slurm_status(c.principal, c.request, t),
             ("POST", ["slurm", "submit"]) => self.slurm_submit(c.principal, b, t),
             ("GET", ["slurm", "jobs", id]) => self.slurm_job_detail(c.principal, id, t),

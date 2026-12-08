@@ -44,30 +44,22 @@ iroh-blobs = "=0.103.0"
 iroh-docs = { version = "=0.101.0", features = ["fs-store"] }
 iroh-gossip = "=0.101.0"
 tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
-durable-file-publication = { path = "../../vendor/durable-file-publication" }
-kiln-adapter-aspen = { path = "../../crates/kiln-adapter-aspen" }
-kiln-adapter-lattice = { path = "../../crates/kiln-adapter-lattice" }
-kiln-adapter-radicle = { path = "../../crates/kiln-adapter-radicle" }
-kiln-aspen-extension = { path = "../../crates/kiln-aspen-extension", optional = true }
-kiln-core = { package = "onix-kiln-core", path = "../../crates/kiln-core" }
-kiln-provider-api = { path = "../../crates/kiln-provider-api" }
-molten = { git = "https://github.com/brittonr/aspen.git", rev = "7d1cbbb9f08895742bd7b82598a4148010e99913" }
+durable-file-publication = { git = "https://seed.radicle.garden/z3tAR4For7qw8ZirkJzoDw1VNDDLM.git", rev = "8e05e74e24b45f752d77145c4455385daaf6d6ab" }
+kiln-adapter-aspen = { git = "https://seed.radicle.garden/z2wsvXm5S2sJGvuV1k5JHiwi1PbKE.git", rev = "69afc2697f4330005797256135ae81b2722a125c" }
+kiln-adapter-lattice = { git = "https://seed.radicle.garden/z2wsvXm5S2sJGvuV1k5JHiwi1PbKE.git", rev = "69afc2697f4330005797256135ae81b2722a125c" }
+kiln-adapter-radicle = { git = "https://seed.radicle.garden/z2wsvXm5S2sJGvuV1k5JHiwi1PbKE.git", rev = "69afc2697f4330005797256135ae81b2722a125c" }
+kiln-aspen-extension = { git = "https://seed.radicle.garden/z2wsvXm5S2sJGvuV1k5JHiwi1PbKE.git", rev = "69afc2697f4330005797256135ae81b2722a125c", optional = true }
+kiln-core = { git = "https://seed.radicle.garden/z2wsvXm5S2sJGvuV1k5JHiwi1PbKE.git", rev = "69afc2697f4330005797256135ae81b2722a125c" }
+kiln-provider-api = { git = "https://seed.radicle.garden/z2wsvXm5S2sJGvuV1k5JHiwi1PbKE.git", rev = "69afc2697f4330005797256135ae81b2722a125c" }
+molten = { git = "https://github.com/brittonr/aspen.git", rev = "a81dc0322abc71c67e16c78816112a4741cdbf99" }
 preserves = "=5.0.0-rc.10"
 rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled"] }
 rustix = { version = "1.1", features = ["fs", "process"] }
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.149"
+serde_json = "1.0.150"
 
 [dev-dependencies]
-lattice-workflow-contract = { path = "../../vendor/lattice/crates/lattice-workflow-contract" }
-lattice-workflow-transport = { path = "../../vendor/lattice/crates/lattice-workflow-contract/transport" }
+lattice-workflow-contract = { git = "ssh://git@github.com/OnixResearch/lattice.git", rev = "70496e67c7fd4a8b05914161a8e09de2759bebc8" }
+lattice-workflow-transport = { git = "ssh://git@github.com/OnixResearch/lattice.git", rev = "70496e67c7fd4a8b05914161a8e09de2759bebc8" }
 nix = { version = "0.30.1", features = ["user"] }
 tempfile = "3.27.0"
-
-# Mirror the Kiln root workspace patches: path dependencies' own patches do not
-# apply in this separate workspace.
-[patch."ssh://git@github.com/OnixResearch/onix-artifact.git"]
-artifact-auth-core = { path = "../../vendor/artifact/crates/artifact-auth-core" }
-
-[patch."https://github.com/OnixResearch/onix-artifact.git"]
-artifact-auth-core = { path = "../../vendor/artifact/crates/artifact-auth-core" }

@@ -1,18 +1,19 @@
-//! The live TCP voter: listener, per-connection readers, per-peer senders, and
-//! the logical tick driver around one [`NodeCore`].
+//! The live TCP voter: listener, per-connection readers, per-peer senders, the
+//! logical tick driver, and the state-machine apply thread around one
+//! [`NodeCore`].
 
 use std::collections::BTreeMap;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::driver::{AppliedCommit, CommitPoll, NodeCore, PeerSenders};
-use super::fence::{ClusterCommitReceipt, CommitIntent, CommitRefusal, VerifiedLeaderFence};
+use super::driver::{AppliedCommit, ApplyTask, CommitPoll, NodeCore, PeerSenders};
+use super::fence::{ClusterCommit, CommitIntent, CommitRefusal, VerifiedLeaderFence};
 use super::wire::{ClusterKey, FrameRead, FrameReader, PeerFrame, write_frame};
-use super::{ClusterSettings, ClusterTelemetry, RaftClusterError};
+use super::{ClusterSettings, ClusterTelemetry, RaftClusterError, ReplicaApplier};
 
 const PEER_QUEUE_DEPTH: usize = 1_024;
 const ACCEPT_POLL: Duration = Duration::from_millis(5);
@@ -28,6 +29,7 @@ struct NodeShared {
     commit_timeout: Duration,
     tick: Duration,
     cluster_key: ClusterKey,
+    applier: ReplicaApplier,
     frames_unauthenticated: AtomicU64,
     core: Mutex<NodeCore>,
     changed: Condvar,
@@ -74,7 +76,7 @@ impl NodeShared {
         proof: &VerifiedLeaderFence,
         intent: CommitIntent,
         observed_ms: u64,
-    ) -> Result<ClusterCommitReceipt, CommitRefusal> {
+    ) -> Result<ClusterCommit, CommitRefusal> {
         let poisoned = || CommitRefusal::ApplyHalted {
             reason: "replica lock poisoned".to_owned(),
         };
@@ -142,7 +144,10 @@ fn spawn_named(
 
 impl RaftNode {
     /// Bind (or adopt) the listener and start serving.
-    pub(super) fn start(settings: ClusterSettings) -> Result<Self, RaftClusterError> {
+    pub(super) fn start(
+        settings: ClusterSettings,
+        applier: ReplicaApplier,
+    ) -> Result<Self, RaftClusterError> {
         let voters = settings.voters();
         let ClusterSettings {
             node_id,
@@ -164,7 +169,8 @@ impl RaftNode {
         let local_addr = listener
             .local_addr()
             .map_err(|err| RaftClusterError::Io(format!("listener address: {err}")))?;
-        let core = NodeCore::new(&node_id, voters)?;
+        let (apply_tx, apply_rx) = channel();
+        let core = NodeCore::new(&node_id, voters, apply_tx)?;
         let mut senders = BTreeMap::new();
         let mut receivers = Vec::new();
         for (peer, address) in &peers {
@@ -178,6 +184,7 @@ impl RaftNode {
             commit_timeout,
             tick,
             cluster_key,
+            applier,
             frames_unauthenticated: AtomicU64::new(0),
             core: Mutex::new(core),
             changed: Condvar::new(),
@@ -205,6 +212,13 @@ impl RaftNode {
         })
         .and_then(|ticker| {
             threads.push(ticker);
+            let apply_shared = Arc::clone(&node.shared);
+            spawn_named(format!("plane-raft-apply-{node_id}"), move || {
+                apply_loop(&apply_shared, &apply_rx);
+            })
+        })
+        .and_then(|applier| {
+            threads.push(applier);
             for (peer, address, receiver) in receivers {
                 let send_shared = Arc::clone(&node.shared);
                 threads.push(spawn_named(
@@ -238,7 +252,7 @@ impl RaftNode {
         proof: &VerifiedLeaderFence,
         intent: CommitIntent,
         observed_ms: u64,
-    ) -> Result<ClusterCommitReceipt, CommitRefusal> {
+    ) -> Result<ClusterCommit, CommitRefusal> {
         self.shared.commit(proof, intent, observed_ms)
     }
 
@@ -362,6 +376,47 @@ fn tick_loop(shared: &NodeShared) {
         drop(core);
         shared.changed.notify_all();
     }
+}
+
+/// Execute committed commands against the local store, one at a time in log
+/// order, outside the replica lock so a slow store never stalls consensus.
+/// Commands already queued at shutdown still apply.
+fn apply_loop(shared: &NodeShared, tasks: &Receiver<ApplyTask>) {
+    loop {
+        match tasks.recv_timeout(SENDER_POLL) {
+            Ok(task) => apply_task(shared, task),
+            Err(RecvTimeoutError::Timeout) if shared.is_shutdown() => break,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+    while let Ok(task) = tasks.try_recv() {
+        apply_task(shared, task);
+    }
+}
+
+fn apply_task(shared: &NodeShared, task: ApplyTask) {
+    let ApplyTask {
+        authority,
+        record,
+        record_ref,
+        log_index,
+        term,
+    } = task;
+    let response = shared.applier.apply(authority, &record);
+    let applied = AppliedCommit {
+        log_index,
+        term,
+        fencing_token: record.fencing_token,
+        record_ref,
+        intent: record.intent.summary(),
+        leader_node: record.leader_node,
+        status: response.status,
+    };
+    if let Ok(mut core) = shared.lock_core() {
+        core.record_applied(applied, response);
+    }
+    shared.changed.notify_all();
 }
 
 fn connect_peer(address: SocketAddr) -> Option<TcpStream> {

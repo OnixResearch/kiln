@@ -11,15 +11,14 @@
 //! - [`VerifiedLeaderFence`] is minted only by
 //!   [`super::ClusterCoordinator::verify_leader`] after the coordinator checked
 //!   leadership, quorum contact, and the issued fence of the current term.
-//! - [`CommitAuthority`] is minted only by [`authorize_commit`], which either
-//!   consumes a `VerifiedLeaderFence` and waits for the fenced commit record to
-//!   commit through a Raft quorum, or, with no cluster configured, records that
-//!   the plane runs as a single authority.
+//! - [`CommitAuthority`] is minted only by [`authorize_commit`] for the
+//!   single-node plane, or by the replica apply path for an entry that
+//!   committed through a Raft quorum and passed the apply-time fence checks.
 //!
 //! Both types have private fields and no public constructor, so code outside
-//! this module cannot forge them: the unified plane's replicated claim/work
-//! routes take a `CommitAuthority` by value and therefore cannot be reached
-//! without passing leader fencing.
+//! the cluster module cannot forge them: the unified plane's replicated
+//! claim/work handlers take a `CommitAuthority` by value and therefore run
+//! only for a single-node commit or a fenced, quorum-committed log entry.
 
 use std::fmt;
 
@@ -103,9 +102,54 @@ pub fn issue_leader_fence(
     })
 }
 
-/// What a replicated commit admits: the mutating API request, by identity.
+/// Upper bound on the request body one replicated command carries. Bodies are
+/// hex-encoded on the wire, so a full `AppendEntries` batch of
+/// `MAX_REPLICA_MESSAGE_ENTRIES` commands stays under the peer frame bound.
+pub const MAX_COMMIT_BODY_BYTES: usize = 32 * 1_024;
+
+/// The replicated command one Raft log entry commits: the complete mutating
+/// API request every replica re-executes against its own store.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CommitIntent {
+    pub method: String,
+    pub path: String,
+    pub principal: kiln_fleet_core::multi_user::PrincipalIdentity,
+    #[serde(with = "hex_body")]
+    pub body: Vec<u8>,
+}
+
+impl CommitIntent {
+    #[must_use]
+    pub fn new(
+        method: &str,
+        path: &str,
+        principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
+        body: &[u8],
+    ) -> Self {
+        Self {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            principal: principal.clone(),
+            body: body.to_vec(),
+        }
+    }
+
+    /// The identity of the command without its body, for telemetry.
+    #[must_use]
+    pub fn summary(&self) -> CommitIntentSummary {
+        CommitIntentSummary {
+            method: self.method.clone(),
+            path: self.path.clone(),
+            principal: self.principal.machine.clone(),
+            body_digest: format!("blake3:{}", blake3::hash(&self.body).to_hex()),
+        }
+    }
+}
+
+/// What `/v1/health` reports about one applied command: its identity and the
+/// digest of its body, never the body itself.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct CommitIntentSummary {
     pub method: String,
     pub path: String,
     pub principal: String,
@@ -113,23 +157,53 @@ pub struct CommitIntent {
     pub body_digest: String,
 }
 
-impl CommitIntent {
-    #[must_use]
-    pub fn new(method: &str, path: &str, principal: &str, body: &[u8]) -> Self {
-        Self {
-            method: method.to_owned(),
-            path: path.to_owned(),
-            principal: principal.to_owned(),
-            body_digest: format!("blake3:{}", blake3::hash(body).to_hex()),
+/// Lossless lowercase-hex serde encoding of a command body.
+mod hex_body {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+    pub(super) fn serialize<S: Serializer>(body: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        let mut text = String::with_capacity(body.len().saturating_mul(2));
+        for byte in body {
+            for nibble in [byte >> 4, byte & 0x0F] {
+                text.push(char::from(
+                    DIGITS.get(usize::from(nibble)).copied().unwrap_or(b'0'),
+                ));
+            }
         }
+        serializer.serialize_str(&text)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let digit = |byte: u8| -> Result<u8, D::Error> {
+            match byte {
+                b'0'..=b'9' => Ok(byte - b'0'),
+                b'a'..=b'f' => Ok(byte - b'a' + 10),
+                _ => Err(serde::de::Error::custom("command body is not lowercase hex")),
+            }
+        };
+        let (pairs, rest) = text.as_bytes().as_chunks::<2>();
+        if !rest.is_empty() {
+            return Err(serde::de::Error::custom("command body hex has odd length"));
+        }
+        pairs
+            .iter()
+            .map(|[high, low]| Ok((digit(*high)? << 4) | digit(*low)?))
+            .collect()
     }
 }
 
-/// The payload one Raft log entry commits: an intent under a leader's fence.
+/// The payload one Raft log entry commits: a command under a leader's fence.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CommitRecord {
     pub leader_node: String,
     pub fencing_token: u64,
+    /// The leader's clock when it admitted the command; every replica applies
+    /// the command at this instant so time-dependent state stays identical.
     pub observed_ms: u64,
     pub intent: CommitIntent,
 }
@@ -184,43 +258,81 @@ pub struct ClusterCommitReceipt {
     pub record_ref: String,
 }
 
-/// Authority to apply one replicated claim/work commit to the local store.
+/// A quorum-committed command and the response the leader's own state
+/// machine produced when it applied the command in log order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClusterCommit {
+    pub receipt: ClusterCommitReceipt,
+    pub response: crate::http::Response,
+}
+
+/// The Raft log position and fence of a committed entry being applied.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct CommittedEntry {
+    pub log_index: u64,
+    pub term: u64,
+    pub fencing_token: u64,
+}
+
+/// Authority to apply one replicated claim/work command to the local store.
 ///
-/// Sealed: minted only by [`authorize_commit`].
+/// Sealed: minted only by [`authorize_commit`] for the single-node plane, or
+/// by the replica apply path for an entry that committed through a quorum and
+/// passed the apply-time fence checks.
 #[derive(Debug)]
 #[must_use = "a commit authority must be spent on the commit it authorizes"]
 pub struct CommitAuthority {
-    receipt: Option<ClusterCommitReceipt>,
+    entry: Option<CommittedEntry>,
 }
 
 impl CommitAuthority {
-    /// The quorum commit receipt; `None` when no cluster is configured and the
-    /// plane is the single authority.
+    pub(super) const fn committed(entry: CommittedEntry) -> Self {
+        Self { entry: Some(entry) }
+    }
+
+    /// The committed log entry being applied; `None` when no cluster is
+    /// configured and the plane is the single authority.
     #[must_use]
-    pub const fn receipt(&self) -> Option<&ClusterCommitReceipt> {
-        self.receipt.as_ref()
+    pub const fn committed_entry(&self) -> Option<&CommittedEntry> {
+        self.entry.as_ref()
     }
 }
 
-/// The only way to obtain a [`CommitAuthority`]: with a cluster, verify the
-/// leader fence and commit `intent` through a quorum under it; without one,
-/// the unified plane is the single authority.
+/// What [`authorize_commit`] admitted.
+#[derive(Debug)]
+pub enum AuthorizedCommit {
+    /// No cluster: the caller applies `intent` to the local store itself.
+    SingleNode {
+        authority: CommitAuthority,
+        intent: CommitIntent,
+    },
+    /// The command committed through a quorum and every replica applies it in
+    /// log order; the leader's own apply already produced the response.
+    Replicated(Box<ClusterCommit>),
+}
+
+/// The only way to admit a replicated command: with a cluster, verify the
+/// leader fence and commit `intent` through a quorum under it, then wait for
+/// the leader's state machine to apply it; without one, the unified plane is
+/// the single authority and the caller applies it.
 ///
 /// # Errors
-/// Returns the fencing or quorum refusal; nothing may be applied locally then.
+/// Returns the fencing or quorum refusal; nothing was applied then, unless
+/// the refusal is an uncertain `LeadershipLost` or `CommitTimeout`.
 pub fn authorize_commit(
     cluster: Option<&super::ClusterCoordinator>,
     intent: CommitIntent,
     observed_ms: u64,
-) -> Result<CommitAuthority, CommitRefusal> {
+) -> Result<AuthorizedCommit, CommitRefusal> {
     let Some(cluster) = cluster else {
-        return Ok(CommitAuthority { receipt: None });
+        return Ok(AuthorizedCommit::SingleNode {
+            authority: CommitAuthority { entry: None },
+            intent,
+        });
     };
     let fence = cluster.verify_leader()?;
-    let receipt = cluster.commit(fence, intent, observed_ms)?;
-    Ok(CommitAuthority {
-        receipt: Some(receipt),
-    })
+    let commit = cluster.commit(fence, intent, observed_ms)?;
+    Ok(AuthorizedCommit::Replicated(Box::new(commit)))
 }
 
 /// Why a replicated commit was refused. `LeadershipLost` and `CommitTimeout`
@@ -255,6 +367,10 @@ pub enum CommitRefusal {
         presented_node: String,
         node_id: String,
     },
+    CommandTooLarge {
+        bytes: usize,
+        limit: usize,
+    },
     ProposalRefused {
         reason: String,
     },
@@ -282,6 +398,7 @@ impl CommitRefusal {
     pub const fn http_status(&self) -> u16 {
         match self {
             Self::StaleFence { .. } | Self::UnknownFence { .. } | Self::ForeignFence { .. } => 409,
+            Self::CommandTooLarge { .. } => 413,
             Self::CommitTimeout { .. } | Self::LeadershipLost { .. } => 504,
             Self::CommitRejected { .. } | Self::ProposalRefused { .. } => 500,
             Self::NotLeader { .. }
@@ -304,6 +421,7 @@ impl CommitRefusal {
             Self::StaleFence { .. } => "fleet_cluster_stale_fence",
             Self::UnknownFence { .. } => "fleet_cluster_unknown_fence",
             Self::ForeignFence { .. } => "fleet_cluster_foreign_fence",
+            Self::CommandTooLarge { .. } => "fleet_cluster_command_too_large",
             Self::ProposalRefused { .. } => "fleet_cluster_proposal_refused",
             Self::CommitRejected { .. } => "fleet_cluster_commit_rejected",
             Self::LeadershipLost { .. } => "fleet_cluster_leadership_lost",
@@ -357,6 +475,10 @@ impl fmt::Display for CommitRefusal {
             } => write!(
                 f,
                 "fence verified on {presented_node} presented to {node_id}"
+            ),
+            Self::CommandTooLarge { bytes, limit } => write!(
+                f,
+                "replicated command body of {bytes} bytes exceeds the {limit}-byte bound"
             ),
             Self::ProposalRefused { reason } => write!(f, "Raft proposal refused: {reason}"),
             Self::CommitRejected { log_index, reason } => {

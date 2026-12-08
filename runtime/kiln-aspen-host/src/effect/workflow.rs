@@ -39,7 +39,7 @@ impl LatticeEffectPort {
             port_id: binding.binding.key.port_id.clone(),
             port_version: binding.binding.key.version.clone(),
             request_ref: effect.request_ref.clone(),
-            generation: effect.generation.get(),
+            generation: effect.generation,
             output_schema_ref: effect.output_schema_ref.clone(),
             plan: plan.clone(),
         };

@@ -6,8 +6,14 @@ use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::fence::{CommitIntent, CommitRefusal, VerifiedLeaderFence, authorize_commit};
-use super::{ClusterCoordinator, ClusterKey, ClusterSettings, RaftClusterError, load_cluster_key};
+use super::fence::{
+    AuthorizedCommit, ClusterCommit, CommitIntent, CommitRefusal, VerifiedLeaderFence,
+    authorize_commit,
+};
+use super::{
+    ClusterCoordinator, ClusterKey, ClusterSettings, RaftClusterError, ReplicaApplier,
+    load_cluster_key,
+};
 
 const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef-unified-plane";
 
@@ -27,6 +33,16 @@ fn wait_for(what: &str, mut condition: impl FnMut() -> bool) -> Result<(), Strin
         std::thread::sleep(Duration::from_millis(10));
     }
     Err(format!("timed out waiting for {what}"))
+}
+
+/// A state machine that only acknowledges each command with its log index.
+fn acknowledging_applier() -> ReplicaApplier {
+    ReplicaApplier::new(|authority, _record| {
+        crate::http::Response::new(
+            200,
+            serde_json::json!({ "applied": authority.committed_entry() }),
+        )
+    })
 }
 
 /// Start a cluster of `ids` on pre-bound loopback listeners.
@@ -57,7 +73,9 @@ pub(crate) fn start_cluster(
         let settings =
             ClusterSettings::new(id, listen, peers, ClusterKey::derive(secret).map_err(dbg)?)
                 .with_listener(listener);
-        nodes.push(Arc::new(ClusterCoordinator::start(settings).map_err(dbg)?));
+        nodes.push(Arc::new(
+            ClusterCoordinator::start(settings, acknowledging_applier()).map_err(dbg)?,
+        ));
     }
     Ok(nodes)
 }
@@ -87,7 +105,21 @@ pub(crate) fn converged_leader(nodes: &[Arc<ClusterCoordinator>]) -> Option<usiz
 }
 
 fn intent(path: &str) -> CommitIntent {
-    CommitIntent::new("POST", path, "britton-desktop", b"{}")
+    let principal = kiln_fleet_core::multi_user::PrincipalIdentity {
+        machine: "britton-desktop".to_owned(),
+        user_login: None,
+        token_id: None,
+        role: kiln_fleet_core::tokens::TokenRole::Admin,
+        allowed_repos: Vec::new(),
+    };
+    CommitIntent::new("POST", path, &principal, b"{}")
+}
+
+fn replicated(admitted: AuthorizedCommit) -> Result<ClusterCommit, String> {
+    match admitted {
+        AuthorizedCommit::Replicated(commit) => Ok(*commit),
+        AuthorizedCommit::SingleNode { .. } => Err("clustered commit applied single-node".into()),
+    }
 }
 
 #[test]
@@ -214,12 +246,16 @@ fn three_voters_elect_commit_fenced_and_refuse_stale_fences() -> Result<(), Stri
 
     // Fenced commit admission: the leader commits through a quorum and every
     // replica applies the same fenced record.
-    let authority =
-        authorize_commit(Some(leader.as_ref()), intent("/v1/claims"), 10).map_err(dbg)?;
-    let receipt = authority
-        .receipt()
-        .ok_or("clustered commit has no receipt")?
-        .clone();
+    let commit = replicated(
+        authorize_commit(Some(leader.as_ref()), intent("/v1/claims"), 10).map_err(dbg)?,
+    )?;
+    let receipt = commit.receipt;
+    // The leader answers with the response its own state machine produced.
+    assert_eq!(commit.response.status, 200);
+    assert_eq!(
+        commit.response.body.pointer("/applied/log_index"),
+        Some(&serde_json::json!(receipt.log_index))
+    );
     let first_term = receipt.term;
     assert_eq!(
         super::fence::fencing_token_term(receipt.fencing_token),
@@ -273,9 +309,11 @@ fn three_voters_elect_commit_fenced_and_refuse_stale_fences() -> Result<(), Stri
     let new_leader = nodes
         .get(converged_leader(&nodes).ok_or("no new leader")?)
         .ok_or("new leader missing")?;
-    let next =
-        authorize_commit(Some(new_leader.as_ref()), intent("/v1/work/admit"), 30).map_err(dbg)?;
-    let next_receipt = next.receipt().ok_or("no receipt")?;
+    let next = replicated(
+        authorize_commit(Some(new_leader.as_ref()), intent("/v1/work/admit"), 30)
+            .map_err(dbg)?,
+    )?;
+    let next_receipt = &next.receipt;
     assert!(next_receipt.fencing_token > receipt.fencing_token);
     assert!(next_receipt.term > first_term);
     wait_for("second replicated apply", || {

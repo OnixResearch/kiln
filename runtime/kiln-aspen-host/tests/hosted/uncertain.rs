@@ -19,19 +19,19 @@ fn unavailable_lattice_is_retained_as_unknown_without_redispatch() {
     let profile =
         admit_profile(&profile_fixture()).unwrap_or_else(|_| unreachable!("Aspen profile"));
     let transport = UnixWorkflowExchange::new(
-        admitted_radicle.shell().socket_path.clone(),
-        admitted_radicle.transport().clone(),
-        admitted_radicle.lattice().contract.clone(),
-        admitted_radicle.shell().maximum_replay_records,
+        admitted_radicle.shell.socket_path.clone(),
+        admitted_radicle.transport,
+        admitted_radicle.lattice.contract.clone(),
+        admitted_radicle.shell.maximum_replay_records,
     )
     .unwrap_or_else(|_| unreachable!("Lattice transport"));
-    let lattice = LatticeAdapter::new(admitted_radicle.lattice().clone(), transport)
+    let lattice = LatticeAdapter::new(admitted_radicle.lattice, transport)
         .unwrap_or_else(|_| unreachable!("Lattice adapter"));
     let cohort = HostCohort::build(profile.clone(), &host_paths(&directory))
         .unwrap_or_else(|error| unreachable!("Aspen cohort: {error}"));
     let effects = LatticeEffectPort::new(LatticeEffectPortOptions {
         profile: profile.clone(),
-        radicle: admitted_radicle.shell().clone(),
+        radicle: admitted_radicle.shell,
         lattice,
         values: cohort.values.clone(),
         ledger: cohort.ledger.clone(),
@@ -73,13 +73,13 @@ fn post_reservation_profile_drift_is_unknown_and_never_dispatches() {
     let profile =
         admit_profile(&profile_fixture()).unwrap_or_else(|_| unreachable!("Aspen profile"));
     let transport = UnixWorkflowExchange::new(
-        admitted_radicle.shell().socket_path.clone(),
-        admitted_radicle.transport().clone(),
-        admitted_radicle.lattice().contract.clone(),
-        admitted_radicle.shell().maximum_replay_records,
+        admitted_radicle.shell.socket_path.clone(),
+        admitted_radicle.transport,
+        admitted_radicle.lattice.contract.clone(),
+        admitted_radicle.shell.maximum_replay_records,
     )
     .unwrap_or_else(|_| unreachable!("Lattice transport"));
-    let lattice = LatticeAdapter::new(admitted_radicle.lattice().clone(), transport)
+    let lattice = LatticeAdapter::new(admitted_radicle.lattice, transport)
         .unwrap_or_else(|_| unreachable!("Lattice adapter"));
     let paths = host_paths(&directory);
     let runtime_profile = paths.runtime_profile.clone();
@@ -88,7 +88,7 @@ fn post_reservation_profile_drift_is_unknown_and_never_dispatches() {
     let ledger = cohort.ledger.clone();
     let effects = LatticeEffectPort::new(LatticeEffectPortOptions {
         profile: profile.clone(),
-        radicle: admitted_radicle.shell().clone(),
+        radicle: admitted_radicle.shell,
         lattice,
         values: cohort.values.clone(),
         ledger: cohort.ledger.clone(),
@@ -144,20 +144,19 @@ fn post_reservation_profile_drift_is_unknown_and_never_dispatches() {
     let recovered_radicle = admit_config(recovered_config)
         .unwrap_or_else(|_| unreachable!("recovered Radicle profile"));
     let recovered_transport = UnixWorkflowExchange::new(
-        recovered_radicle.shell().socket_path.clone(),
-        recovered_radicle.transport().clone(),
-        recovered_radicle.lattice().contract.clone(),
-        recovered_radicle.shell().maximum_replay_records,
+        recovered_radicle.shell.socket_path.clone(),
+        recovered_radicle.transport,
+        recovered_radicle.lattice.contract.clone(),
+        recovered_radicle.shell.maximum_replay_records,
     )
     .unwrap_or_else(|_| unreachable!("recovered Lattice transport"));
-    let recovered_lattice =
-        LatticeAdapter::new(recovered_radicle.lattice().clone(), recovered_transport)
-            .unwrap_or_else(|_| unreachable!("recovered Lattice adapter"));
+    let recovered_lattice = LatticeAdapter::new(recovered_radicle.lattice, recovered_transport)
+        .unwrap_or_else(|_| unreachable!("recovered Lattice adapter"));
     let recovered_cohort = HostCohort::build(profile.clone(), &paths)
         .unwrap_or_else(|error| unreachable!("recovered Aspen cohort: {error}"));
     let recovered_effects = LatticeEffectPort::new(LatticeEffectPortOptions {
         profile: profile.clone(),
-        radicle: recovered_radicle.shell().clone(),
+        radicle: recovered_radicle.shell,
         lattice: recovered_lattice,
         values: recovered_cohort.values.clone(),
         ledger: recovered_cohort.ledger.clone(),
@@ -189,7 +188,7 @@ fn nonterminal_poll_exhaustion_remains_unknown_without_redispatch() {
     );
     config.transport_limits.maximum_connections = EXHAUSTION_MAXIMUM_CONNECTIONS;
     let admitted_radicle = admit_config(config).unwrap_or_else(|_| unreachable!("Radicle profile"));
-    let server_profile = admitted_radicle.transport().clone();
+    let server_profile = admitted_radicle.transport.clone();
     let lattice_server = std::thread::spawn(move || {
         let mut service = WorkflowExchangeService::new(TerminalHandler {
             pending_observations_remaining: TEST_MAXIMUM_POLLS,
@@ -199,20 +198,20 @@ fn nonterminal_poll_exhaustion_remains_unknown_without_redispatch() {
     let profile =
         admit_profile(&profile_fixture()).unwrap_or_else(|_| unreachable!("Aspen profile"));
     let transport = UnixWorkflowExchange::new(
-        admitted_radicle.shell().socket_path.clone(),
-        admitted_radicle.transport().clone(),
-        admitted_radicle.lattice().contract.clone(),
-        admitted_radicle.shell().maximum_replay_records,
+        admitted_radicle.shell.socket_path.clone(),
+        admitted_radicle.transport,
+        admitted_radicle.lattice.contract.clone(),
+        admitted_radicle.shell.maximum_replay_records,
     )
     .unwrap_or_else(|_| unreachable!("Lattice transport"));
-    let lattice = LatticeAdapter::new(admitted_radicle.lattice().clone(), transport)
+    let lattice = LatticeAdapter::new(admitted_radicle.lattice, transport)
         .unwrap_or_else(|_| unreachable!("Lattice adapter"));
     let cohort = HostCohort::build(profile.clone(), &host_paths(&directory))
         .unwrap_or_else(|error| unreachable!("Aspen cohort: {error}"));
     let observation_pacer = Arc::new(CountingObservationPacer::default());
     let effects = LatticeEffectPort::new(LatticeEffectPortOptions {
         profile: profile.clone(),
-        radicle: admitted_radicle.shell().clone(),
+        radicle: admitted_radicle.shell,
         lattice,
         values: cohort.values.clone(),
         ledger: cohort.ledger.clone(),

@@ -9,6 +9,11 @@ impl crate::gateway::core::Service {
         let Some(mirror) = &self.linear_mirror else {
             return;
         };
+        // Every cluster replica applies the same claim commands; only the
+        // fenced leader publishes their external mirror events.
+        if !self.is_commit_authority() {
+            return;
+        }
         if let Err(error) = mirror.mirror_event(&event) {
             crate::log::warn(
                 "linear.mirror_failed",

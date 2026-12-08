@@ -225,6 +225,14 @@ impl crate::gateway::core::Service {
         self.cluster.get().map(std::sync::Arc::as_ref)
     }
 
+    /// Whether this plane may originate fleet effects outside the replicated
+    /// state machine (CI-start admission, external mirror events): always
+    /// single-node, and in cluster mode only while it is the fenced leader.
+    pub(crate) fn is_commit_authority(&self) -> bool {
+        self.cluster()
+            .is_none_or(|cluster| cluster.verify_leader().is_ok())
+    }
+
     /// Structured control-plane readiness, present only in unified mode.
     #[must_use]
     pub fn control_plane_snapshot(&self) -> Option<serde_json::Value> {

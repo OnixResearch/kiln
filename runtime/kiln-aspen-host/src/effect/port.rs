@@ -22,7 +22,7 @@ impl FabricEffectPort for LatticeEffectPort {
     ) -> FabricPortResult<PortEffectOutput> {
         let transport = self
             .profile
-            .profile()
+            .profile
             .ports
             .iter()
             .find(|candidate| candidate.purpose == AspenPortPurpose::Transport)
@@ -57,7 +57,7 @@ impl FabricEffectPort for LatticeEffectPort {
         };
         let bytes = encode_hosted_provider_completion(
             &completion,
-            self.profile.profile().bounds.max_materialized_value_bytes,
+            self.profile.profile.bounds.max_materialized_value_bytes,
         )
         .map_err(|error| {
             eprintln!("Kiln Aspen host provider completion encoding failed: {error}");

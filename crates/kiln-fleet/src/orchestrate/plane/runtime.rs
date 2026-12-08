@@ -94,7 +94,7 @@ pub(crate) fn run_with_shutdown(
     let cluster = start_cluster(&service, &status, cluster)?;
 
     let stop = Arc::new(AtomicBool::new(false));
-    let dispatch = match spawn_dispatch(&service, &stop) {
+    let dispatch = match spawn_dispatch(&service, &stop, cluster.clone()) {
         Ok(dispatch) => dispatch,
         Err(error) => {
             stop_cluster(cluster.as_deref(), &status, clock());
@@ -149,8 +149,9 @@ pub(crate) fn run_with_shutdown(
     outcome
 }
 
-/// Start the cluster voter when configured and attach it to the health status
-/// and to the API commit gate; otherwise mark the component disabled.
+/// Start the cluster voter when configured, with this service's store as its
+/// replicated state machine, and attach it to the health status and to the
+/// API commit gate; otherwise mark the component disabled.
 fn start_cluster(
     service: &Arc<crate::api::Service>,
     status: &Arc<ControlPlaneStatus>,
@@ -163,7 +164,8 @@ fn start_cluster(
     };
     let node_id = settings.node_id.clone();
     let voters = settings.voters();
-    let node = match super::cluster::ClusterCoordinator::start(settings) {
+    let node = match super::cluster::ClusterCoordinator::start(settings, service.replica_applier())
+    {
         Ok(node) => Arc::new(node),
         Err(error) => {
             status.set_component(PlaneComponent::Cluster, ComponentState::Failed, clock());
@@ -425,9 +427,13 @@ async fn watch_observer(
     }
 }
 
+/// Start the dispatcher thread. In cluster mode every dispatcher lane runs
+/// under the voter's leader fence: a follower (or a leader that lost quorum or
+/// whose fence went stale) acquires no lease and mutates nothing.
 fn spawn_dispatch(
     service: &Arc<crate::api::Service>,
     stop: &Arc<AtomicBool>,
+    cluster: Option<Arc<super::cluster::ClusterCoordinator>>,
 ) -> Result<DispatchRun, String> {
     // The dispatcher owns a non-Send store connection, so it is built on its
     // own thread and reports start-up through a bounded channel.
@@ -440,7 +446,12 @@ fn spawn_dispatch(
         .name("kiln-fleet-dispatch".into())
         .spawn(move || {
             match crate::dispatch::Dispatcher::new(dispatch_service) {
-                Ok(dispatcher) => {
+                Ok(mut dispatcher) => {
+                    if let Some(cluster) = cluster {
+                        dispatcher.set_leadership_check(move |_lane, _now_ms| {
+                            cluster.verify_leader().ok().map(|fence| fence.token())
+                        });
+                    }
                     if ready.send(Ok(())).is_err() {
                         crate::log::warn("dispatch.startup_signal_dropped", serde_json::json!({}));
                     }

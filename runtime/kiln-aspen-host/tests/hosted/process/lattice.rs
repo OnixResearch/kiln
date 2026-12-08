@@ -148,8 +148,7 @@ fn spawn_fixture_server(
     );
     let mut profile = admit_config(config)
         .unwrap_or_else(|_| unreachable!("fixture transport profile"))
-        .transport()
-        .clone();
+        .transport;
     profile.limits.maximum_connections = 1;
     let counts = Arc::new(std::sync::Mutex::new(ExchangeCounts::default()));
     let recovery_unavailable = Arc::new(AtomicBool::new(matches!(

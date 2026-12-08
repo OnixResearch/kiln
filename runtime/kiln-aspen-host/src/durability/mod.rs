@@ -8,7 +8,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use kiln_adapter_aspen::profile::AdmittedAspenRuntimeProfile;
-use molten::system_extension::{Durable, SharedCallbackValuePort, shared_callback_value_port};
+use molten::system_extension::{
+    Durable, SharedCallbackValuePort, shared_callback_value_port,
+};
 
 pub use ledger::OperationLedger;
 pub use model::{
@@ -91,7 +93,7 @@ impl HostDurability {
             &ledger_path,
             ledger_mode,
             cohort_identity,
-            u64::try_from(profile.profile().bounds.max_records).map_err(|_| {
+            u64::try_from(profile.profile.bounds.max_records).map_err(|_| {
                 HostBridgeError::Admission("ledger record count does not fit u64".to_string())
             })?,
             u64::try_from(maximum_record_bytes).map_err(|_| {
@@ -128,7 +130,7 @@ impl HostDurability {
 
 fn ledger_record_bound(profile: &AdmittedAspenRuntimeProfile) -> Result<usize> {
     profile
-        .profile()
+        .profile
         .bounds
         .max_materialized_value_bytes
         .checked_mul(LEDGER_MATERIALIZED_VALUES_PER_RECORD)
@@ -142,15 +144,15 @@ fn open_values(
     ledger: Arc<Mutex<OperationLedger>>,
 ) -> Result<SharedCallbackValuePort> {
     let maximum_values = profile
-        .profile()
+        .profile
         .bounds
         .max_records
-        .checked_mul(profile.profile().bounds.max_materialized_values)
+        .checked_mul(profile.profile.bounds.max_materialized_values)
         .and_then(|value| value.checked_add(CALLBACK_LIFECYCLE_VALUE_ALLOWANCE))
         .ok_or_else(|| {
             HostBridgeError::Admission("callback value item bound overflow".to_string())
         })?;
-    let maximum_value_bytes = u64::try_from(profile.profile().bounds.max_materialized_value_bytes)
+    let maximum_value_bytes = u64::try_from(profile.profile.bounds.max_materialized_value_bytes)
         .map_err(|_| {
             HostBridgeError::Admission("callback value bound does not fit u64".to_string())
         })?;
@@ -167,7 +169,7 @@ fn open_values(
             maximum_value_bytes,
             maximum_total_bytes,
             stage_collision_attempts: CALLBACK_STAGE_ATTEMPTS,
-            maximum_effects: profile.profile().bounds.max_effects,
+            maximum_effects: profile.profile.bounds.max_effects,
         },
         ledger,
     )
