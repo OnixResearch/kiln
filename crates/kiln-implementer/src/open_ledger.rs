@@ -205,6 +205,7 @@ impl Implementer {
             authority_last: None,
             clock_ms: None,
             dual_write_mode: DualWriteMode::NormalizedOnly,
+            claim_index: ClaimIndexState::default(),
         }
     }
 

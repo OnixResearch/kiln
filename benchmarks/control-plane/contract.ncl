@@ -19,13 +19,13 @@ let StrictlyIncreasing = std.contract.from_predicate (fun xs =>
 # for every cohort and report that was admitted under the higher floor.
 let ratchet = {
   debug = {
-    claim_ops_per_sec = 150,
+    claim_ops_per_sec = 1500,
     log_chunks_per_sec = 1000,
     snapshot_reads_per_sec = 100000,
     affected_slice_plans_per_sec = 100,
   },
   release = {
-    claim_ops_per_sec = 600,
+    claim_ops_per_sec = 4000,
     log_chunks_per_sec = 8000,
     snapshot_reads_per_sec = 1000000,
     affected_slice_plans_per_sec = 2000,

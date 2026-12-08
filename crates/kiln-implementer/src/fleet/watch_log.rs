@@ -1,7 +1,7 @@
 //! Durable watch log encoding, append and query helpers.
 
 use kiln_fleet_core::ClaimOutcome;
-use kiln_fleet_core::watch::{WatchEvent, WatchEventKind, WatchResourceKind};
+use kiln_fleet_core::watch::{WatchEvent, WatchEventKind, WatchResourceKind, WatchRing};
 use rusqlite::Transaction;
 
 use super::normalized_meta::{read_meta_u64, table_exists, upsert_fleet_meta};
@@ -136,6 +136,20 @@ pub(super) fn record_claim_watch_outcome(
     outcome: &ClaimOutcome,
     now_ms: u64,
 ) -> Result<(), String> {
+    for event in record_claim_watch_events(&mut fleet.watch, outcome, now_ms) {
+        append_watch_log_row(transaction, &event)?;
+    }
+    Ok(())
+}
+
+/// Record the watch events one claim outcome produces on `watch`, in order,
+/// without persisting them.
+pub(super) fn record_claim_watch_events(
+    watch: &mut WatchRing,
+    outcome: &ClaimOutcome,
+    now_ms: u64,
+) -> Vec<WatchEvent> {
+    let mut events = Vec::new();
     let single = match outcome {
         ClaimOutcome::Granted(claim) => Some((
             WatchEventKind::Added,
@@ -157,14 +171,14 @@ pub(super) fn record_claim_watch_outcome(
         )),
         ClaimOutcome::Swept(swept) => {
             for claim_id in swept {
-                if let Ok(event) = fleet.watch.record(
+                if let Ok(event) = watch.record(
                     WatchEventKind::Deleted,
                     WatchResourceKind::Claim,
                     claim_id.as_str().to_owned(),
                     now_ms,
                     None,
                 ) {
-                    append_watch_log_row(transaction, &event)?;
+                    events.push(event);
                 }
             }
             None
@@ -172,13 +186,11 @@ pub(super) fn record_claim_watch_outcome(
         _ => None,
     };
     if let Some((kind, key, payload)) = single
-        && let Ok(event) = fleet
-            .watch
-            .record(kind, WatchResourceKind::Claim, key, now_ms, payload)
+        && let Ok(event) = watch.record(kind, WatchResourceKind::Claim, key, now_ms, payload)
     {
-        append_watch_log_row(transaction, &event)?;
+        events.push(event);
     }
-    Ok(())
+    events
 }
 
 pub(super) fn watch_log_table_exists(transaction: &Transaction<'_>) -> Result<bool, String> {

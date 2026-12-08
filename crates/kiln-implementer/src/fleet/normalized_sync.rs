@@ -1,6 +1,8 @@
 //! Full-state sync of normalized fleet tables.
 
 use kiln_fleet_core::scheduling::PauseState;
+use kiln_fleet_core::{FleetClaim, ResourceLease};
+use kiln_types::ContentId;
 use rusqlite::Transaction;
 
 use super::normalized_delta::{
@@ -53,44 +55,8 @@ pub(super) fn sync_normalized_fleet_tables_with_corrupted(
         &before.claims.claims,
         &after.claims.claims,
         corrupted.map(|c| &c.claims),
-        |claim_id| {
-            transaction
-                .execute(
-                    "DELETE FROM fleet_claims WHERE claim_id = ?1",
-                    rusqlite::params![claim_id.as_str()],
-                )
-                .map_err(text)?;
-            Ok(())
-        },
-        |claim_id, claim| {
-            let payload_json = serde_json::to_string(claim).map_err(text)?;
-            transaction
-                .execute(
-                    "INSERT INTO fleet_claims (
-                        claim_id, target, scope_path, state, fence, expires_ms, holder_tool, payload_json
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                     ON CONFLICT(claim_id) DO UPDATE SET
-                        target = excluded.target,
-                        scope_path = excluded.scope_path,
-                        state = excluded.state,
-                        fence = excluded.fence,
-                        expires_ms = excluded.expires_ms,
-                        holder_tool = excluded.holder_tool,
-                        payload_json = excluded.payload_json",
-                    rusqlite::params![
-                        claim_id.as_str(),
-                        claim.scope.target_text(),
-                        claim.scope.path_text(),
-                        claim_state_tag(&claim.state),
-                        u64_to_i64(claim.fence)?,
-                        u64_to_i64(claim.expires_ms)?,
-                        claim.holder.tool,
-                        payload_json,
-                    ],
-                )
-                .map_err(text)?;
-            Ok(())
-        },
+        |claim_id| delete_claim_row(transaction, claim_id),
+        |claim_id, claim| upsert_claim_row(transaction, claim_id, claim),
     )? {
         any_changed = true;
     }
@@ -108,40 +74,8 @@ pub(super) fn sync_normalized_fleet_tables_with_corrupted(
         &before.claims.resource_leases,
         &after.claims.resource_leases,
         corrupted.map(|c| &c.resource_leases),
-        |lease_id| {
-            transaction
-                .execute(
-                    "DELETE FROM fleet_resource_leases WHERE lease_id = ?1",
-                    rusqlite::params![lease_id.as_str()],
-                )
-                .map_err(text)?;
-            Ok(())
-        },
-        |lease_id, lease| {
-            let payload_json = serde_json::to_string(lease).map_err(text)?;
-            transaction
-                .execute(
-                    "INSERT INTO fleet_resource_leases (
-                        lease_id, state, fence, expires_ms, holder_tool, payload_json
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT(lease_id) DO UPDATE SET
-                        state = excluded.state,
-                        fence = excluded.fence,
-                        expires_ms = excluded.expires_ms,
-                        holder_tool = excluded.holder_tool,
-                        payload_json = excluded.payload_json",
-                    rusqlite::params![
-                        lease_id.as_str(),
-                        resource_lease_state_tag(&lease.state),
-                        u64_to_i64(lease.fence)?,
-                        u64_to_i64(lease.expires_ms)?,
-                        lease.holder.tool,
-                        payload_json,
-                    ],
-                )
-                .map_err(text)?;
-            Ok(())
-        },
+        |lease_id| delete_resource_lease_row(transaction, lease_id),
+        |lease_id, lease| upsert_resource_lease_row(transaction, lease_id, lease),
     )? {
         any_changed = true;
     }
@@ -500,4 +434,156 @@ pub(super) fn sync_normalized_fleet_tables_with_corrupted(
         taints: total_taints,
         finalizers: after.finalizers.len(),
     })
+}
+
+pub(super) fn delete_claim_row(
+    transaction: &Transaction<'_>,
+    claim_id: &ContentId,
+) -> Result<(), String> {
+    transaction
+        .execute(
+            "DELETE FROM fleet_claims WHERE claim_id = ?1",
+            rusqlite::params![claim_id.as_str()],
+        )
+        .map_err(text)?;
+    Ok(())
+}
+
+pub(super) fn upsert_claim_row(
+    transaction: &Transaction<'_>,
+    claim_id: &ContentId,
+    claim: &FleetClaim,
+) -> Result<(), String> {
+    let payload_json = serde_json::to_string(claim).map_err(text)?;
+    transaction
+        .execute(
+            "INSERT INTO fleet_claims (
+                claim_id, target, scope_path, state, fence, expires_ms, holder_tool, payload_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(claim_id) DO UPDATE SET
+                target = excluded.target,
+                scope_path = excluded.scope_path,
+                state = excluded.state,
+                fence = excluded.fence,
+                expires_ms = excluded.expires_ms,
+                holder_tool = excluded.holder_tool,
+                payload_json = excluded.payload_json",
+            rusqlite::params![
+                claim_id.as_str(),
+                claim.scope.target_text(),
+                claim.scope.path_text(),
+                claim_state_tag(&claim.state),
+                u64_to_i64(claim.fence)?,
+                u64_to_i64(claim.expires_ms)?,
+                claim.holder.tool,
+                payload_json,
+            ],
+        )
+        .map_err(text)?;
+    Ok(())
+}
+
+/// Rewrite one existing claim row, assigning only the columns that changed.
+///
+/// A touch changes only the payload, so none of the row's secondary indexes
+/// (`state`/`expires_ms`, `target`/`scope_path`/`state`) is maintained; a
+/// renewal maintains only the `expires_ms` index. Falls back to a full upsert
+/// when the row is missing.
+pub(super) fn update_claim_row(
+    transaction: &Transaction<'_>,
+    claim_id: &ContentId,
+    before: &FleetClaim,
+    after: &FleetClaim,
+) -> Result<(), String> {
+    use rusqlite::types::Value;
+
+    let mut values = vec![
+        Value::Text(claim_id.as_str().to_owned()),
+        Value::Text(serde_json::to_string(after).map_err(text)?),
+    ];
+    let mut assignments = String::from("payload_json = ?2");
+    let mut assign = |column: &str, value: Value| {
+        values.push(value);
+        assignments.push_str(", ");
+        assignments.push_str(column);
+        assignments.push_str(" = ?");
+        assignments.push_str(&values.len().to_string());
+    };
+    if before.scope.target_text() != after.scope.target_text() {
+        assign("target", Value::Text(after.scope.target_text().to_string()));
+    }
+    if before.scope.path_text() != after.scope.path_text() {
+        assign(
+            "scope_path",
+            Value::Text(after.scope.path_text().to_string()),
+        );
+    }
+    if claim_state_tag(&before.state) != claim_state_tag(&after.state) {
+        assign(
+            "state",
+            Value::Text(claim_state_tag(&after.state).to_owned()),
+        );
+    }
+    if before.fence != after.fence {
+        assign("fence", Value::Integer(u64_to_i64(after.fence)?));
+    }
+    if before.expires_ms != after.expires_ms {
+        assign("expires_ms", Value::Integer(u64_to_i64(after.expires_ms)?));
+    }
+    if before.holder.tool != after.holder.tool {
+        assign("holder_tool", Value::Text(after.holder.tool.clone()));
+    }
+    let updated = transaction
+        .execute(
+            &format!("UPDATE fleet_claims SET {assignments} WHERE claim_id = ?1"),
+            rusqlite::params_from_iter(values.iter()),
+        )
+        .map_err(text)?;
+    if updated == 0 {
+        upsert_claim_row(transaction, claim_id, after)?;
+    }
+    Ok(())
+}
+
+pub(super) fn delete_resource_lease_row(
+    transaction: &Transaction<'_>,
+    lease_id: &ContentId,
+) -> Result<(), String> {
+    transaction
+        .execute(
+            "DELETE FROM fleet_resource_leases WHERE lease_id = ?1",
+            rusqlite::params![lease_id.as_str()],
+        )
+        .map_err(text)?;
+    Ok(())
+}
+
+pub(super) fn upsert_resource_lease_row(
+    transaction: &Transaction<'_>,
+    lease_id: &ContentId,
+    lease: &ResourceLease,
+) -> Result<(), String> {
+    let payload_json = serde_json::to_string(lease).map_err(text)?;
+    transaction
+        .execute(
+            "INSERT INTO fleet_resource_leases (
+                lease_id, state, fence, expires_ms, holder_tool, payload_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(lease_id) DO UPDATE SET
+                state = excluded.state,
+                fence = excluded.fence,
+                expires_ms = excluded.expires_ms,
+                holder_tool = excluded.holder_tool,
+                payload_json = excluded.payload_json",
+            rusqlite::params![
+                lease_id.as_str(),
+                resource_lease_state_tag(&lease.state),
+                u64_to_i64(lease.fence)?,
+                u64_to_i64(lease.expires_ms)?,
+                lease.holder.tool,
+                payload_json,
+            ],
+        )
+        .map_err(text)?;
+    Ok(())
 }

@@ -180,7 +180,7 @@ impl Default for BenchCohort {
             workloads: BenchWorkloads {
                 claims: ClaimsWorkload {
                     existing_claims: 64,
-                    operation_cycles: 128,
+                    operation_cycles: 512,
                     touched_paths_per_cycle: 3,
                     max_row_delta_ratio: 0.25,
                 },
@@ -205,12 +205,12 @@ impl Default for BenchCohort {
                 },
             },
             thresholds: BenchThresholds {
-                min_claim_ops_per_sec: 150.0,
+                min_claim_ops_per_sec: 1_500.0,
                 max_claim_row_delta_writes_per_touch: 4,
                 min_log_chunks_per_sec: 1_000.0,
                 min_snapshot_reads_per_sec: 100_000.0,
                 min_affected_slice_plans_per_sec: 100.0,
-                release_min_claim_ops_per_sec: 600.0,
+                release_min_claim_ops_per_sec: 4_000.0,
                 release_min_log_chunks_per_sec: 8_000.0,
                 release_min_snapshot_reads_per_sec: 1_000_000.0,
                 release_min_affected_slice_plans_per_sec: 2_000.0,

@@ -8,6 +8,9 @@
 //! transaction; this module never writes them. Read-only methods use a
 //! deferred transaction and save nothing.
 
+mod claim_index;
+#[cfg(test)]
+mod claim_index_tests;
 mod claims;
 mod helpers;
 mod machines;
@@ -24,6 +27,7 @@ mod watch_log;
 #[cfg(test)]
 mod watch_log_tests;
 
+pub(crate) use self::claim_index::ClaimIndexState;
 pub(crate) use self::txn::{
     auto_migrate_legacy_fleet_if_needed, load_fleet_with_mode, save_fleet_with_mode,
 };

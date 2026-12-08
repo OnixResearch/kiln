@@ -10,7 +10,7 @@ let Contract = import "contract.ncl" in
   workloads = {
     claims = {
       existing_claims = 64,
-      operation_cycles = 128,
+      operation_cycles = 512,
       touched_paths_per_cycle = 3,
       max_row_delta_ratio = 0.25,
     },

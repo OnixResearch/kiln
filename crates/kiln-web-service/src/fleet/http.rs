@@ -1,3 +1,7 @@
+mod cache;
+#[cfg(test)]
+pub(in crate::fleet) use self::cache::head_rv_of_etag;
+
 use std::io::{Read as _, Write as _};
 
 pub(crate) const JSON_CONTENT_TYPE: &str = "application/json; charset=utf-8";
@@ -260,6 +264,8 @@ pub(crate) struct Client {
     http: reqwest::blocking::Client,
     timeout_ms: u64,
     max_response_bytes: usize,
+    /// Last decoded live-claims projection, keyed by the coordinator's `head_rv` validator.
+    claims: cache::ProjectionCache<Vec<kiln_fleet_core::FleetClaim>>,
 }
 
 /// Bounded subset of incoming HTTP headers forwarded upstream to `kiln-fleet`.
@@ -342,6 +348,7 @@ impl Client {
             http,
             timeout_ms: profile.timeout_ms,
             max_response_bytes: profile.max_response_bytes,
+            claims: cache::ProjectionCache::default(),
         })
     }
 
@@ -527,8 +534,35 @@ impl Client {
         })
     }
 
-    pub(crate) fn live_claims(&self) -> Result<Vec<kiln_fleet_core::FleetClaim>, ()> {
-        let reply = self.call("GET", "/v1/claims", None)?;
+    /// Live fleet claims as one decoded, validated, shared snapshot.
+    ///
+    /// The snapshot is cached under the coordinator's `rv-<head_rv>` validator
+    /// and revalidated with `If-None-Match`: while the coordinator reports the
+    /// same projection (`304`), every caller shares the same [`Arc`] instead of
+    /// transferring, decoding and re-validating the claim list again.
+    pub(crate) fn live_claims_shared(
+        &self,
+    ) -> Result<std::sync::Arc<Vec<kiln_fleet_core::FleetClaim>>, ()> {
+        let cached = self.claims.current();
+        let reply = self.call_with_headers(
+            "GET",
+            "/v1/claims",
+            None,
+            ForwardHeaders {
+                if_none_match: cached.as_ref().map(|entry| entry.etag.as_str()),
+                authorization: None,
+            },
+        )?;
+        if reply.status == 304
+            && let Some(entry) = cached
+            && reply
+                .etag
+                .as_deref()
+                .and_then(cache::head_rv_of_etag)
+                .is_none_or(|head_rv| head_rv == entry.head_rv)
+        {
+            return Ok(entry.value);
+        }
         if !(200..300).contains(&reply.status) {
             return Err(());
         }
@@ -537,7 +571,15 @@ impl Client {
             claim.scope.validate().map_err(|_| ())?;
             claim.holder.validate().map_err(|_| ())?;
         }
-        Ok(envelope.claims)
+        Ok(match reply.etag.as_deref() {
+            Some(etag) => self.claims.store(etag, envelope.claims),
+            None => std::sync::Arc::new(envelope.claims),
+        })
+    }
+
+    pub(crate) fn live_claims(&self) -> Result<Vec<kiln_fleet_core::FleetClaim>, ()> {
+        self.live_claims_shared()
+            .map(|claims| claims.as_ref().clone())
     }
 
     #[cfg(test)]

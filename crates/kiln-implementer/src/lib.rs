@@ -38,6 +38,7 @@ mod operator_records;
 mod store_rows;
 mod work_admission;
 
+use fleet::ClaimIndexState;
 use ledger_access::*;
 use store_rows::*;
 
@@ -433,6 +434,8 @@ pub struct Implementer {
     authority_last: Option<(AuthoritySessionId, AuthorityRequest)>,
     clock_ms: Option<u64>,
     dual_write_mode: DualWriteMode,
+    /// Decoded open-claim cache and readiness of the indexed claim fastpath.
+    claim_index: ClaimIndexState,
 }
 
 impl std::fmt::Debug for Implementer {

@@ -10,6 +10,7 @@ use kiln_fleet_core::{
 use kiln_types::{ContentId, Diagnostic, EffectId};
 
 use super::Access;
+use super::claim_index::IndexedClaim;
 use super::helpers::{
     admission_error, attempt_scopes, attempt_views, authorize_launch, fence_stale, ready_work,
     unavailable_hosts, unknown_session,
@@ -33,6 +34,10 @@ impl Implementer {
         coordinator: &str,
         foreign: &[ForeignClaim],
     ) -> Result<(ClaimOutcome, Vec<ClaimEffect>), String> {
+        let command = match self.fleet_claim_indexed(command, now_ms, coordinator, foreign)? {
+            IndexedClaim::Done(decided) => return Ok(*decided),
+            IndexedClaim::Unsupported(command) => *command,
+        };
         self.with_fleet_ledgers_tx(Access::Write, |transaction, ledgers, fleet| {
             // Enforce Fleet Disruption Budgets on whole-machine (`<host> system`) claims.
             let whole_machine = match command {
