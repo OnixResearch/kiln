@@ -40,6 +40,8 @@ let
   inherit (packageDefs)
     packageFor
     webServicePackageFor
+    onixWorktreeGcPackageFor
+    onixDeployPackageFor
     ;
   inherit (latticeWorkflows) waveWorkflowsCheckFor;
 in
@@ -110,6 +112,81 @@ eachSystem (
     tests = package;
     boundaries = package;
     runtime-independence = package;
+
+    # Wrapper PATH hygiene ratchet: onix-deploy and onix-worktree-gc must append
+    # (--suffix) their pinned tool closures so the host's nix/git/ssh always win.
+    # A `--prefix PATH` regression (pinned pkgs.nix 2.34 shadowing host nix 2.36
+    # and breaking builtins.wasm) fails the build here.
+    wrapper-path-hygiene =
+      let
+        wrappers = [
+          {
+            name = "onix-deploy";
+            package = onixDeployPackageFor system;
+            requiredFallbacks = [
+              pkgs.nix
+              pkgs.git
+              pkgs.openssh
+              pkgs.coreutils
+            ];
+          }
+          {
+            name = "onix-worktree-gc";
+            package = onixWorktreeGcPackageFor system;
+            requiredFallbacks = [
+              pkgs.git
+              pkgs.coreutils
+            ];
+          }
+        ];
+        wrapperSpecs = builtins.toJSON (
+          map (w: {
+            inherit (w) name;
+            path = "${w.package}/bin/${w.name}";
+            fallbacks = map (p: pkgs.lib.makeBinPath [ p ]) w.requiredFallbacks;
+          }) wrappers
+        );
+        hygieneScript = pkgs.writeText "wrapper-path-hygiene.nu" ''
+          def main [specs_json: string] {
+            mut failures = []
+            for spec in ($specs_json | from json) {
+              let text = (open --raw $spec.path)
+              # makeWrapper emits one `PATH=...` assignment per pinned directory
+              # list: --suffix writes PATH=$PATH'<dirs>', --prefix writes
+              # PATH='<dirs>'$PATH. Normalisation lines never mention a store path.
+              let path_lines = (
+                $text
+                | lines
+                | each {|l| $l | str trim }
+                | where {|l| ($l | str starts-with "PATH=") and ($l | str contains "/nix/store/") }
+              )
+              if ($path_lines | is-empty) {
+                $failures = ($failures | append $"($spec.name): wrapper does not set PATH")
+              }
+              for line in $path_lines {
+                if not ($line | str starts-with "PATH=$PATH") {
+                  $failures = ($failures | append $"($spec.name): PATH is not suffix-only \(prepends pinned tools ahead of host PATH\): ($line)")
+                }
+              }
+              for dir in $spec.fallbacks {
+                let present = ($path_lines | any {|l| $l | str contains $dir })
+                if not $present {
+                  $failures = ($failures | append $"($spec.name): missing pinned fallback ($dir)")
+                }
+              }
+            }
+            if ($failures | is-not-empty) {
+              $failures | each {|f| print --stderr $f } | ignore
+              error make { msg: "wrapper-path-hygiene failed: host PATH must precede pinned tool closures" }
+            }
+            print "wrapper-path-hygiene: all wrappers use suffix PATH"
+          }
+        '';
+      in
+      pkgs.runCommand "wrapper-path-hygiene" { nativeBuildInputs = [ pkgs.nushell ]; } ''
+        nu ${hygieneScript} ${pkgs.lib.escapeShellArg wrapperSpecs}
+        touch "$out"
+      '';
 
     # Lattice verification wave orchestration workflows (zero Python/POSIX).
     # r[impl kiln.build.modular_flake_cache]

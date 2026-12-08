@@ -22,6 +22,9 @@ let
   inherit (rustArtifacts)
     workspaceBaseFor
     workspaceFor
+    workspaceFleetFor
+    workspaceWebServiceFor
+    workspaceCliFor
     implementationFixturesPackageFor
     ;
   inherit (guests)
@@ -70,7 +73,7 @@ let
     system:
     let
       pkgs = import nixpkgs { inherit system; };
-      workspace = workspaceFor system;
+      workspace = workspaceWebServiceFor system;
     in
     pkgs.runCommand "kiln-web-service"
       {
@@ -144,7 +147,7 @@ let
     system:
     let
       pkgs = import nixpkgs { inherit system; };
-      workspace = workspaceFor system;
+      workspace = workspaceFleetFor system;
     in
     pkgs.runCommand "kiln-fleet"
       {
@@ -186,7 +189,7 @@ let
     system:
     let
       pkgs = import nixpkgs { inherit system; };
-      workspace = workspaceFor system;
+      workspace = workspaceCliFor system;
     in
     pkgs.runCommand "onix-worktree-gc"
       {
@@ -201,8 +204,10 @@ let
       }
       ''
         mkdir -p "$out/bin"
+        # --suffix (never --prefix): host-native nix/git/ssh always win; the
+        # pinned closure is only a fallback. Enforced by checks.wrapper-path-hygiene.
         makeWrapper "${workspace}/bin/onix-worktree-gc" "$out/bin/onix-worktree-gc" \
-          --prefix PATH : ${
+          --suffix PATH : ${
             pkgs.lib.makeBinPath [
               pkgs.git
               pkgs.coreutils
@@ -214,7 +219,7 @@ let
     system:
     let
       pkgs = import nixpkgs { inherit system; };
-      workspace = workspaceFor system;
+      workspace = workspaceCliFor system;
     in
     pkgs.runCommand "onix-deploy"
       {
@@ -229,8 +234,11 @@ let
       }
       ''
         mkdir -p "$out/bin"
+        # --suffix (never --prefix): the host's `nix` (e.g. 2.36 with
+        # builtins.wasm) must never be shadowed by the older pinned pkgs.nix.
+        # Enforced by checks.wrapper-path-hygiene.
         makeWrapper "${workspace}/bin/onix-deploy" "$out/bin/onix-deploy" \
-          --prefix PATH : ${
+          --suffix PATH : ${
             pkgs.lib.makeBinPath [
               pkgs.git
               pkgs.openssh

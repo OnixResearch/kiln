@@ -112,24 +112,31 @@ in
   config = lib.mkIf cfg.enable {
     systemd = {
       services = {
+        # Restart resilience: ordering is soft (`wants`/`after`, never `PartOf=`
+        # or `BindsTo=`), so restarting or failing a neighbouring unit (proxies,
+        # network-online) cannot cascade a stop into the control plane, and a
+        # control-plane restart cannot cascade into dependents. With
+        # `StartLimitIntervalSec = 0` and `Restart = "always"` a single failed
+        # restart can never trip the start-rate limiter and leave the unit
+        # (and the proxies fronting it) permanently dead.
         kiln-fleet = {
           description = "Kiln Fleet Unified Control Plane (authority, watch observer, CI triggers)";
           after = [ "network-online.target" ];
           wants = [ "network-online.target" ];
           wantedBy = [ "multi-user.target" ];
           unitConfig = {
-            StartLimitIntervalSec = 300;
-            StartLimitBurst = 5;
+            StartLimitIntervalSec = 0;
           };
           serviceConfig = {
             Type = "simple";
             StateDirectory = cfg.stateDirectory;
             ExecStart = "${cfg.package}/bin/kiln-fleet run --unified --config ${lib.escapeShellArg cfg.configPath}${consoleFlag}";
-            # SIGTERM/SIGINT drain every component in order and exit 0; a dead
-            # component exits non-zero after the drain, so on-failure restarts it.
+            # SIGTERM/SIGINT drain every component in order. An operator
+            # `systemctl stop` stays stopped, while any other exit (crash, dead
+            # component after drain, failed restart) is restarted.
             KillSignal = "SIGTERM";
             TimeoutStopSec = "${toString cfg.gracefulShutdownSeconds}s";
-            Restart = "on-failure";
+            Restart = "always";
             RestartSec = "5s";
           };
         };

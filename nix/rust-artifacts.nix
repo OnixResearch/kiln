@@ -41,10 +41,98 @@ let
         ];
       };
 
+      # Shared Nushell discovery of vendored crates that (transitively) depend on
+      # workspace members. Their real sources import kiln-* code, so cargoArtifacts
+      # must stub them exactly like workspace members and strip their artifacts.
+      # Scans every vendor/**/Cargo.toml: adding a future vendored crate that
+      # depends on any workspace member needs no Nix edit.
+      vendorDiscoveryNu = ''
+        def toml-opt [doc: record, key: string] {
+          if $key in ($doc | columns) { $doc | get $key } else { null }
+        }
+
+        def manifest-package-name [manifest_path: string] {
+          let doc = (try { open $manifest_path } catch { {} })
+          let pkg = (toml-opt $doc "package")
+          if $pkg == null { "" } else { $pkg.name? | default "" }
+        }
+
+        def manifest-dependency-names [doc: record] {
+          mut containers = [$doc]
+          let targets = (toml-opt $doc "target")
+          if $targets != null {
+            for t in ($targets | transpose key value) {
+              $containers = ($containers | append $t.value)
+            }
+          }
+          mut names = []
+          for c in $containers {
+            for tbl in ["dependencies" "dev-dependencies" "build-dependencies"] {
+              let deps = (toml-opt $c $tbl)
+              if $deps == null { continue }
+              for e in ($deps | transpose key value) {
+                $names = ($names | append $e.key)
+                if ($e.value | describe | str starts-with "record") {
+                  let renamed = ($e.value.package? | default "")
+                  if ($renamed | is-not-empty) {
+                    $names = ($names | append $renamed)
+                  }
+                }
+              }
+            }
+          }
+          $names | uniq
+        }
+
+        # Vendored (non-member) packages depending on a workspace member, closed
+        # transitively over other vendored dependents.
+        def discover-vendored-dependents [root: string] {
+          let ws = (open ($root | path join "Cargo.toml"))
+          let member_dirs = ($ws.workspace.members? | default [] | each {|m| $root | path join $m | path expand })
+          mut known = ($member_dirs | each {|d| manifest-package-name ($d | path join "Cargo.toml") } | where {|n| $n | is-not-empty })
+
+          let candidates = (
+            glob $"($root)/vendor/**/Cargo.toml"
+            | where {|p| not ($p | str contains "/target/") }
+            | each {|p|
+                let dir = ($p | path dirname | path expand)
+                let doc = (try { open $p } catch { {} })
+                let pkg = (toml-opt $doc "package")
+                {
+                  dir: $dir
+                  name: (if $pkg == null { "" } else { $pkg.name? | default "" })
+                  doc: $doc
+                  deps: (manifest-dependency-names $doc)
+                }
+              }
+            | where {|c| ($c.name | is-not-empty) and not ($c.dir in $member_dirs) }
+          )
+
+          mut found = []
+          mut changed = true
+          while $changed {
+            $changed = false
+            for c in $candidates {
+              if ($c.name in $known) { continue }
+              let snapshot = $known
+              if ($c.deps | any {|d| $d in $snapshot }) {
+                $known = ($known | append $c.name)
+                $found = ($found | append $c)
+                $changed = true
+              }
+            }
+          }
+          $found
+        }
+      '';
+
       # Pure Nushell generator creating minimal empty stub sources for every
-      # workspace member declared in Cargo.toml and crates/*/Cargo.toml so Cargo
-      # compiles third-party and vendored crates without depending on real crate code.
+      # workspace member declared in Cargo.toml and crates/*/Cargo.toml, and for
+      # every vendored crate depending on a workspace member, so Cargo compiles
+      # third-party and vendored crates without depending on real crate code.
       mkDummySrcScript = pkgs.writeText "kiln-mk-dummy-src.nu" ''
+        ${vendorDiscoveryNu}
+
         def write-stub [path: string, content: string] {
           let parent = ($path | path dirname)
           if ($parent | is-not-empty) {
@@ -52,6 +140,35 @@ let
           }
           if not ($path | path exists) {
             $content | save --force $path
+          }
+        }
+
+        def stub-crate [crate_dir: string, doc: record] {
+          mut bin_paths = []
+          for entry in ($doc.bin? | default []) {
+            let rel = ($entry.path? | default $"src/bin/($entry.name).rs")
+            $bin_paths = ($bin_paths | append $rel)
+            write-stub ($crate_dir | path join $rel) "fn main() {}\n"
+          }
+
+          let lib_rel = ($doc.lib?.path? | default "src/lib.rs")
+          if not ($lib_rel in $bin_paths) {
+            write-stub ($crate_dir | path join $lib_rel) "// dummy workspace stub for cargoArtifacts\n"
+          }
+
+          for entry in ($doc.example? | default []) {
+            let rel = ($entry.path? | default $"examples/($entry.name).rs")
+            write-stub ($crate_dir | path join $rel) "fn main() {}\n"
+          }
+
+          for entry in ($doc.test? | default []) {
+            let rel = ($entry.path? | default $"tests/($entry.name).rs")
+            write-stub ($crate_dir | path join $rel) "// dummy test stub for cargoArtifacts\n"
+          }
+
+          for entry in ($doc.bench? | default []) {
+            let rel = ($entry.path? | default $"benches/($entry.name).rs")
+            write-stub ($crate_dir | path join $rel) "fn main() {}\n"
           }
         }
 
@@ -65,79 +182,62 @@ let
             if not ($manifest_path | path exists) {
               continue
             }
-            let doc = (open $manifest_path)
-
-            mut bin_paths = []
-            for entry in ($doc.bin? | default []) {
-              let rel = ($entry.path? | default $"src/bin/($entry.name).rs")
-              $bin_paths = ($bin_paths | append $rel)
-              write-stub ($member_dir | path join $rel) "fn main() {}\n"
-            }
-
-            let lib_rel = ($doc.lib?.path? | default "src/lib.rs")
-            if not ($lib_rel in $bin_paths) {
-              write-stub ($member_dir | path join $lib_rel) "// dummy workspace stub for cargoArtifacts\n"
-            }
-
-            for entry in ($doc.example? | default []) {
-              let rel = ($entry.path? | default $"examples/($entry.name).rs")
-              write-stub ($member_dir | path join $rel) "fn main() {}\n"
-            }
-
-            for entry in ($doc.test? | default []) {
-              let rel = ($entry.path? | default $"tests/($entry.name).rs")
-              write-stub ($member_dir | path join $rel) "// dummy test stub for cargoArtifacts\n"
-            }
-
-            for entry in ($doc.bench? | default []) {
-              let rel = ($entry.path? | default $"benches/($entry.name).rs")
-              write-stub ($member_dir | path join $rel) "fn main() {}\n"
-            }
+            stub-crate $member_dir (open $manifest_path)
           }
 
-          # Vendored crates that depend directly on workspace members (e.g. cairn-core
-          # imports kiln-ci-core and kiln-types) must also be stubbed in dummySrc so
-          # buildDepsOnly compiles all third-party deps cleanly without real workspace code.
-          for vendored_dep in ["vendor/cairn-verifier/crates/cairn-core"] {
-            let vdir = ($out_dir | path join $vendored_dep)
-            if ($vdir | path join "Cargo.toml" | path exists) {
-              let vsrc = ($vdir | path join "src")
-              if ($vsrc | path exists) {
-                rm -rf $vsrc
-              }
-              mkdir $vsrc
-              "// dummy vendored workspace-dependent stub for cargoArtifacts\n" | save --force ($vsrc | path join "lib.rs")
+          # Vendored crates that depend on workspace members (e.g. cairn-core
+          # imports kiln-ci-core and kiln-types) must also be stubbed so
+          # buildDepsOnly compiles all third-party deps without real workspace code.
+          for vendored in (discover-vendored-dependents $out_dir) {
+            print $"stubbing vendored workspace dependent: ($vendored.name) at ($vendored.dir)"
+            let vsrc = ($vendored.dir | path join "src")
+            if ($vsrc | path exists) {
+              rm -rf $vsrc
             }
+            stub-crate $vendored.dir $vendored.doc
           }
         }
       '';
 
-      # Pure Nushell scrubber removing dummy workspace member artifacts from target/
-      # while preserving all compiled third-party and vendored dependency artifacts.
+      # Pure Nushell scrubber removing dummy workspace member and stubbed vendored
+      # dependent artifacts from target/ while preserving all compiled third-party
+      # and remaining vendored dependency artifacts.
       stripWorkspaceArtifactsScript = pkgs.writeText "kiln-strip-workspace-artifacts.nu" ''
+        ${vendorDiscoveryNu}
+
+        def crate-artifact-prefixes [doc: record] {
+          mut prefixes = []
+          let pkg_name = ($doc.package?.name? | default "")
+          if ($pkg_name | is-not-empty) {
+            $prefixes = ($prefixes | append $pkg_name | append ($pkg_name | str replace --all "-" "_"))
+          }
+          let lib_name = ($doc.lib?.name? | default "")
+          if ($lib_name | is-not-empty) {
+            $prefixes = ($prefixes | append $lib_name | append ($lib_name | str replace --all "-" "_"))
+          }
+          for entry in ($doc.bin? | default []) {
+            let bin_name = ($entry.name? | default "")
+            if ($bin_name | is-not-empty) {
+              $prefixes = ($prefixes | append $bin_name | append ($bin_name | str replace --all "-" "_"))
+            }
+          }
+          $prefixes
+        }
+
         def main [workspace_dir: string, target_dir: string] {
           let ws = (open ($workspace_dir | path join "Cargo.toml"))
           let members = ($ws.workspace.members? | default [])
 
-          mut prefixes = ["cairn-core", "cairn_core"]
+          mut prefixes = []
           for member in $members {
             let manifest_path = ($workspace_dir | path join $member | path join "Cargo.toml")
             if not ($manifest_path | path exists) {
               continue
             }
-            let doc = (open $manifest_path)
-            let pkg_name = ($doc.package?.name? | default "")
-            if ($pkg_name | is-not-empty) {
-              let snake = ($pkg_name | str replace --all "-" "_")
-              $prefixes = ($prefixes | append $pkg_name | append $snake)
-            }
-            for entry in ($doc.bin? | default []) {
-              let bin_name = ($entry.name? | default "")
-              if ($bin_name | is-not-empty) {
-                let snake = ($bin_name | str replace --all "-" "_")
-                $prefixes = ($prefixes | append $bin_name | append $snake)
-              }
-            }
+            $prefixes = ($prefixes | append (crate-artifact-prefixes (open $manifest_path)))
+          }
+          for vendored in (discover-vendored-dependents $workspace_dir) {
+            $prefixes = ($prefixes | append (crate-artifact-prefixes $vendored.doc))
           }
           let uniq_prefixes = ($prefixes | uniq)
 
@@ -360,6 +460,66 @@ let
       '';
     };
 
+  # Focused single-package release build over the SAME shared cargoArtifacts as
+  # `workspaceFor`, so wrapper packages compile only the crate closure they
+  # expose instead of every workspace binary.
+  # r[impl kiln.build.modular_flake_cache]
+  workspacePackageFor =
+    system:
+    {
+      pname,
+      package,
+      binFlags,
+      installCampaignDrive ? false,
+    }:
+    let
+      base = workspaceBaseFor system;
+    in
+    base.buildWorkspacePackage {
+      inherit pname;
+      cargoBuildFlags = [
+        "-p"
+        package
+      ]
+      ++ binFlags;
+      doCheck = false;
+      postInstall = base.pkgs.lib.optionalString installCampaignDrive ''
+        install -Dm644 config/implementation-campaign-drive.ncl \
+          "$out/share/kiln/implementation-campaign-drive.ncl"
+      '';
+    };
+
+  # kiln-fleet binary only.
+  workspaceFleetFor =
+    system:
+    workspacePackageFor system {
+      pname = "kiln-fleet";
+      package = "kiln-fleet";
+      binFlags = [
+        "--bin"
+        "kiln-fleet"
+      ];
+    };
+
+  # kiln-web-service binary only (plus the campaign drive config it ships).
+  workspaceWebServiceFor =
+    system:
+    workspacePackageFor system {
+      pname = "kiln-web-service";
+      package = "kiln-web-service";
+      binFlags = [ "--bins" ];
+      installCampaignDrive = true;
+    };
+
+  # onix-kiln-cli binaries: kiln, onix-deploy, onix-worktree-gc, kiln-hot-ship, ...
+  workspaceCliFor =
+    system:
+    workspacePackageFor system {
+      pname = "kiln-cli";
+      package = "onix-kiln-cli";
+      binFlags = [ "--bins" ];
+    };
+
   workspaceCheckFor =
     system:
     let
@@ -440,6 +600,9 @@ in
     workspaceBaseFor
     workspaceFor
     workspaceCheckFor
+    workspaceFleetFor
+    workspaceWebServiceFor
+    workspaceCliFor
     implementationFixturesPackageFor
     ;
 }
