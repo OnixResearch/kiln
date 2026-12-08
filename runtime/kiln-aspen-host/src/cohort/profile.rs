@@ -35,7 +35,7 @@ pub(super) fn execution_profile_descriptor(
     profile: &AdmittedAspenRuntimeProfile,
     refs: &RoleRefs,
 ) -> Result<ExecutionProfileDescriptor> {
-    let bounds = &profile.profile.bounds;
+    let bounds = &profile.profile().bounds;
     Ok(ExecutionProfileDescriptor {
         schema: EXECUTION_PROFILE_SCHEMA.to_string(),
         profile_id: EXECUTION_PROFILE_ID.to_string(),
@@ -76,33 +76,33 @@ pub(super) fn native_profile(
 ) -> Result<NativeHostProfile> {
     Ok(NativeHostProfile {
         schema: NATIVE_HOST_PROFILE_SCHEMA.to_string(),
-        profile_id: profile.profile.execution_profile.clone(),
-        profile_ref: role_ref(profile.profile_identity.as_str(), "native-host-profile"),
+        profile_id: profile.profile().execution_profile.clone(),
+        profile_ref: role_ref(profile.profile_identity().as_str(), "native-host-profile"),
         execution_profile_ref: execution.profile_ref.clone(),
         transport_profile_ref: refs.transport.clone(),
         alpn: NATIVE_ALPN.to_string(),
         framing: NATIVE_FRAMING.to_string(),
         max_callback_input_bytes: to_u64(
-            profile.profile.bounds.max_callback_input_bytes,
+            profile.profile().bounds.max_callback_input_bytes,
             "native callback input bound",
         )?,
         max_callback_output_bytes: to_u64(
-            profile.profile.bounds.max_callback_output_bytes,
+            profile.profile().bounds.max_callback_output_bytes,
             "native callback output bound",
         )?,
         max_diagnostic_bytes: to_u64(
-            profile.profile.bounds.max_callback_output_bytes,
+            profile.profile().bounds.max_callback_output_bytes,
             "native diagnostic bound",
         )?,
         max_materialized_value_bytes: to_u64(
-            profile.profile.bounds.max_materialized_value_bytes,
+            profile.profile().bounds.max_materialized_value_bytes,
             "native materialized value bound",
         )?,
         max_instances: MAX_INSTANCES,
-        max_unresolved_operations: profile.profile.bounds.max_records,
-        max_port_bindings: profile.profile.ports.len(),
+        max_unresolved_operations: profile.profile().bounds.max_records,
+        max_port_bindings: profile.profile().ports.len(),
         max_policy_refs: MAX_POLICY_REFS,
-        max_materialized_values: profile.profile.bounds.max_materialized_values,
+        max_materialized_values: profile.profile().bounds.max_materialized_values,
         is_local_live_pilot: true,
         requires_materialized_values: true,
         non_claims: REQUIRED_NATIVE_HOST_NON_CLAIMS.to_vec(),
@@ -118,13 +118,13 @@ pub(super) fn admitted_manifest(
     refs: &RoleRefs,
 ) -> Result<AdmittedManifest> {
     let descriptors = profile
-        .profile
+        .profile()
         .ports
         .iter()
         .map(|binding| descriptor(binding, refs))
         .collect::<Vec<_>>();
     let requirements = profile
-        .profile
+        .profile()
         .ports
         .iter()
         .map(requirement)
@@ -144,13 +144,13 @@ pub(super) fn admitted_manifest(
         admission_evidence: REQUIRED_SYSTEM_EXTENSION_EVIDENCE.to_vec(),
     })
     .map_err(|error| HostBridgeError::Admission(format!("extension tier: {error:?}")))?;
-    let bounds = &profile.profile.bounds;
+    let bounds = &profile.profile().bounds;
     admit_manifest(
         &SystemExtensionManifestInput {
             schema: SYSTEM_EXTENSION_MANIFEST_SCHEMA.to_string(),
             extension_id: KILN_EXTENSION_ID.to_string(),
             service_id: KILN_EXTENSION_SERVICE_ID.to_string(),
-            implementation_ref: role_ref(profile.profile_identity.as_str(), "implementation"),
+            implementation_ref: role_ref(profile.profile_identity().as_str(), "implementation"),
             callback_groups: [
                 "initialize",
                 "start",
@@ -188,7 +188,7 @@ pub(super) fn admitted_manifest(
             state_schema: EXTENSION_STATE_SCHEMA.to_string(),
             compatible_state_schemas: vec![EXTENSION_STATE_SCHEMA.to_string()],
             evidence_profile_ref: refs.evidence.clone(),
-            initial_generation: profile.profile.generation,
+            initial_generation: Generation::new(profile.profile().generation),
             non_claims: REQUIRED_SYSTEM_EXTENSION_NON_CLAIMS.to_vec(),
         },
         &descriptors,

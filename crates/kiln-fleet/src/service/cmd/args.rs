@@ -13,6 +13,18 @@ pub(super) struct RunOptions {
     pub(super) is_legacy_sync: bool,
     pub(super) is_unified: bool,
     pub(super) is_wal_allowed: bool,
+    /// `--cluster-*` flags; only valid with `--unified`.
+    pub(super) cluster: Option<ClusterFlags>,
+}
+
+/// Raw `run --unified` cluster flags. The shared secret is read from
+/// `key_file` at start-up and never appears on argv.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ClusterFlags {
+    pub(super) node_id: String,
+    pub(super) listen: String,
+    pub(super) peers: Vec<String>,
+    pub(super) key_file: std::path::PathBuf,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

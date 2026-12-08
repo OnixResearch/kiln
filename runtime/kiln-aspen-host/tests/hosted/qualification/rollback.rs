@@ -35,7 +35,10 @@ fn child_host_explicit_rollback_rejects_mixed_cohort_then_restores_prior_exact_c
         .into_runtime_profile()
         .and_then(|profile| admit_profile(&profile))
         .unwrap_or_else(|_| unreachable!("incompatible profile remains individually admissible"));
-    assert_ne!(admitted.profile_identity, fixture.profile.profile_identity);
+    assert_ne!(
+        admitted.profile_identity(),
+        fixture.profile.profile_identity()
+    );
     write_json(&fixture.paths.runtime_profile, &incompatible);
     fixture
         .spawn(1)

@@ -5,7 +5,8 @@ use kiln_adapter_aspen::CONTENT_VERIFICATION_KIND;
 use kiln_core::types::{Diagnostic, ExternalRef};
 use kiln_provider_api::{InfrastructureFailure, PortFailure};
 use molten::content_store_adapter::{
-    ContentAdapterClass, ContentAdapterProfile, ContentResourceBounds, content_adapter_profile,
+    ContentAdapterClass, ContentAdapterProfile, ContentResourceBounds,
+    profile as content_adapter_profile,
 };
 
 use super::{
@@ -85,9 +86,7 @@ pub(super) fn infrastructure(code: &str, message: impl Into<String>) -> PortFail
 }
 
 // r[impl kiln.aspen_molten.host_cohort_port]
-pub(super) fn molten_failure(
-    code: &'static str,
-) -> impl Fn(molten::error::Failure) -> PortFailure {
+pub(super) fn molten_failure(code: &'static str) -> impl Fn(molten::error::Failure) -> PortFailure {
     move |error| infrastructure(code, error.to_string())
 }
 

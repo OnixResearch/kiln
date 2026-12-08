@@ -1,0 +1,388 @@
+//! Authenticated multi-node Molten Raft cluster mode of the unified plane.
+//!
+//! `kiln-fleet run --unified --cluster-node-id ID --cluster-listen ADDR
+//! --cluster-peer ID=ADDR... --cluster-key-file PATH` runs one static
+//! `molten-raft-core` voter (3 or 5 voters) next to the API. Peers exchange
+//! Raft envelopes over TCP frames authenticated with a BLAKE3 keyed MAC whose
+//! key derives from the shared secret in the key file (never from argv).
+//!
+//! Replicated claim/work commits are admitted only at a leader whose
+//! current-term no-op committed, under that leader's `molten-coordination-core`
+//! fencing token. The sealed [`fence::VerifiedLeaderFence`] and
+//! [`fence::CommitAuthority`] proofs make that a compile-time invariant of the
+//! API routing: the replicated routes take a `CommitAuthority`, which only
+//! [`fence::authorize_commit`] mints. Every replica re-checks at apply time
+//! that a record's fence term equals the Raft term that committed it and that
+//! fences never regress, so a deposed or partitioned leader cannot commit.
+//!
+//! Scope: the replicated state is the ordered, fenced admission log of
+//! claim/work mutations (each node's SQLite store stays local), and Raft state
+//! lives in memory, so a restarted node rejoins as a fresh voter.
+
+mod driver;
+pub(crate) mod fence;
+mod node;
+mod wire;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
+use std::time::Duration;
+
+use serde::Serialize;
+
+pub(crate) use driver::{AppliedCommit, RejectedCommit};
+use fence::{ClusterCommitReceipt, CommitIntent, CommitRefusal, LeaderFence, VerifiedLeaderFence};
+pub(crate) use wire::ClusterKey;
+
+/// Default logical tick driving election and heartbeat timers.
+pub const DEFAULT_TICK: Duration = Duration::from_millis(25);
+/// Default bound a leader waits for a fenced commit to reach quorum.
+pub const DEFAULT_COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound on the cluster key file.
+pub const MAX_CLUSTER_KEY_FILE_BYTES: u64 = 4_096;
+
+/// Node-level failure of the peer transport, configuration, or replica driver.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RaftClusterError {
+    InvalidConfig(String),
+    Io(String),
+    Codec(String),
+    Raft(String),
+    Fence(String),
+    /// A frame failed cluster-key authentication; its connection is closed.
+    Unauthenticated(String),
+    Poisoned(&'static str),
+}
+
+impl fmt::Display for RaftClusterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidConfig(msg) => write!(f, "invalid cluster config: {msg}"),
+            Self::Io(msg) => write!(f, "cluster transport I/O: {msg}"),
+            Self::Codec(msg) => write!(f, "cluster frame codec: {msg}"),
+            Self::Raft(msg) => write!(f, "molten-raft-core: {msg}"),
+            Self::Fence(msg) => write!(f, "fencing: {msg}"),
+            Self::Unauthenticated(msg) => write!(f, "frame authentication failed: {msg}"),
+            Self::Poisoned(what) => write!(f, "{what} lock poisoned"),
+        }
+    }
+}
+
+impl std::error::Error for RaftClusterError {}
+
+/// Validated configuration of the local voter.
+#[derive(Debug)]
+pub struct ClusterSettings {
+    pub node_id: String,
+    pub listen: SocketAddr,
+    /// Every other voter's node id and peer address.
+    pub peers: BTreeMap<String, SocketAddr>,
+    pub cluster_key: ClusterKey,
+    pub tick: Duration,
+    pub commit_timeout: Duration,
+    /// An already-bound peer listener (tests bind port 0 up front).
+    listener: Option<TcpListener>,
+}
+
+impl ClusterSettings {
+    /// Build settings from `run` flag values: the node id, the `host:port`
+    /// peer listen address, `<node-id>=<host:port>` peer specs, and the path of
+    /// the shared-secret key file.
+    ///
+    /// # Errors
+    /// Returns a diagnostic for malformed flags, an unusable key file, or a
+    /// voter set `molten-raft-core` does not admit.
+    pub fn from_flags(
+        node_id: &str,
+        listen: &str,
+        peer_specs: &[String],
+        key_file: &std::path::Path,
+    ) -> Result<Self, RaftClusterError> {
+        let cluster_key = load_cluster_key(key_file)?;
+        let listen = resolve_address(listen)?;
+        let mut peers = BTreeMap::new();
+        for spec in peer_specs {
+            let (peer_id, address) = spec.split_once('=').ok_or_else(|| {
+                RaftClusterError::InvalidConfig(format!(
+                    "--cluster-peer {spec:?} must be <node-id>=<host:port>"
+                ))
+            })?;
+            if peers
+                .insert(peer_id.trim().to_owned(), resolve_address(address.trim())?)
+                .is_some()
+            {
+                return Err(RaftClusterError::InvalidConfig(format!(
+                    "peer {peer_id} is listed more than once"
+                )));
+            }
+        }
+        let settings = Self::new(node_id, listen, peers, cluster_key);
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    #[must_use]
+    pub fn new(
+        node_id: &str,
+        listen: SocketAddr,
+        peers: BTreeMap<String, SocketAddr>,
+        cluster_key: ClusterKey,
+    ) -> Self {
+        Self {
+            node_id: node_id.to_owned(),
+            listen,
+            peers,
+            cluster_key,
+            tick: DEFAULT_TICK,
+            commit_timeout: DEFAULT_COMMIT_TIMEOUT,
+            listener: None,
+        }
+    }
+
+    /// Serve on `listener` instead of binding `listen` at start.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_listener(mut self, listener: TcpListener) -> Self {
+        self.listener = Some(listener);
+        self
+    }
+
+    /// The full voter set in canonical (sorted) order, identical on every peer.
+    #[must_use]
+    pub fn voters(&self) -> Vec<String> {
+        let mut voters: BTreeSet<String> = self.peers.keys().cloned().collect();
+        voters.insert(self.node_id.clone());
+        voters.into_iter().collect()
+    }
+
+    /// # Errors
+    /// Returns the first violated configuration rule.
+    pub fn validate(&self) -> Result<(), RaftClusterError> {
+        let is_valid_id = |id: &str| {
+            !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        };
+        if !is_valid_id(&self.node_id) {
+            return Err(RaftClusterError::InvalidConfig(format!(
+                "node id {:?} must be 1-128 ASCII letters, digits, '-', '_' or '.'",
+                self.node_id
+            )));
+        }
+        if let Some(peer) = self.peers.keys().find(|peer| !is_valid_id(peer)) {
+            return Err(RaftClusterError::InvalidConfig(format!(
+                "peer id {peer:?} must be 1-128 ASCII letters, digits, '-', '_' or '.'"
+            )));
+        }
+        if self.peers.contains_key(&self.node_id) {
+            return Err(RaftClusterError::InvalidConfig(
+                "--cluster-peer must not name the local node".to_owned(),
+            ));
+        }
+        let voters = self.peers.len().saturating_add(1);
+        if voters != 3 && voters != 5 {
+            return Err(RaftClusterError::InvalidConfig(format!(
+                "molten-raft-core requires 3 or 5 static voters, got {voters}"
+            )));
+        }
+        let distinct: BTreeSet<&SocketAddr> = self.peers.values().collect();
+        if distinct.len() != self.peers.len() || distinct.contains(&self.listen) {
+            return Err(RaftClusterError::InvalidConfig(
+                "peer and listen addresses must be distinct".to_owned(),
+            ));
+        }
+        if self.tick.is_zero() || self.commit_timeout.is_zero() {
+            return Err(RaftClusterError::InvalidConfig(
+                "tick and commit timeout must be positive".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn resolve_address(text: &str) -> Result<SocketAddr, RaftClusterError> {
+    text.to_socket_addrs()
+        .map_err(|err| RaftClusterError::InvalidConfig(format!("address {text:?}: {err}")))?
+        .next()
+        .ok_or_else(|| RaftClusterError::InvalidConfig(format!("address {text:?} resolved empty")))
+}
+
+/// Load the shared cluster secret from `path` and derive the frame key.
+///
+/// The file must be a regular, non-symlink file of at most
+/// [`MAX_CLUSTER_KEY_FILE_BYTES`]; trailing whitespace is ignored and the rest
+/// must be at least [`wire::MIN_CLUSTER_SECRET_BYTES`] bytes. The secret buffer is
+/// zeroized after derivation. Restricting the file to its owner (mode `0600`,
+/// or a systemd credential) is the deployment's job: this portable loader
+/// cannot inspect Unix permission bits.
+///
+/// # Errors
+/// Returns a diagnostic naming the refused property.
+pub fn load_cluster_key(path: &std::path::Path) -> Result<ClusterKey, RaftClusterError> {
+    let invalid = |what: String| {
+        RaftClusterError::InvalidConfig(format!("--cluster-key-file {}: {what}", path.display()))
+    };
+    let link = std::fs::symlink_metadata(path).map_err(|err| invalid(err.to_string()))?;
+    if link.file_type().is_symlink() {
+        return Err(invalid("must not be a symlink".to_owned()));
+    }
+    let mut file = std::fs::File::open(path).map_err(|err| invalid(err.to_string()))?;
+    let metadata = file.metadata().map_err(|err| invalid(err.to_string()))?;
+    if !metadata.is_file() {
+        return Err(invalid("must be a regular file".to_owned()));
+    }
+    if metadata.len() > MAX_CLUSTER_KEY_FILE_BYTES {
+        return Err(invalid(format!(
+            "exceeds {MAX_CLUSTER_KEY_FILE_BYTES} bytes"
+        )));
+    }
+    let mut secret = zeroize::Zeroizing::new(Vec::new());
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(&mut file, MAX_CLUSTER_KEY_FILE_BYTES.saturating_add(1)),
+        &mut secret,
+    )
+    .map_err(|err| invalid(err.to_string()))?;
+    if !u64::try_from(secret.len()).is_ok_and(|len| len <= MAX_CLUSTER_KEY_FILE_BYTES) {
+        return Err(invalid(format!(
+            "exceeds {MAX_CLUSTER_KEY_FILE_BYTES} bytes"
+        )));
+    }
+    let trimmed = secret.trim_ascii_end();
+    ClusterKey::derive(trimmed).map_err(|err| invalid(err.to_string()))
+}
+
+/// Live cluster role, term, quorum, and fencing telemetry of one voter,
+/// published under `control_plane.cluster` in `/v1/health`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ClusterTelemetry {
+    pub enabled: bool,
+    pub node_id: String,
+    pub listen: String,
+    pub voters: Vec<String>,
+    pub peer_count: usize,
+    pub quorum_size: usize,
+    /// `leader`, `follower`, or `candidate`.
+    pub role: String,
+    pub lifecycle: String,
+    pub term: u64,
+    pub leader_id: Option<String>,
+    pub commit_index: u64,
+    pub last_log_index: u64,
+    /// Leader: a quorum acknowledged its term within one election timeout.
+    /// Follower: it follows a known leader of its current term.
+    pub has_quorum: bool,
+    /// The current term's fencing token once its term-start entry committed.
+    pub fencing_token: Option<u64>,
+    pub highest_fencing_token: u64,
+    pub leader_fence: Option<LeaderFence>,
+    pub applied_commits: u64,
+    pub last_applied_fencing_token: u64,
+    pub recent_commits: Vec<AppliedCommit>,
+    pub rejected_commits: Vec<RejectedCommit>,
+    pub snapshots_installed: u64,
+    pub apply_halted: Option<String>,
+    pub last_error: Option<String>,
+    pub isolated: bool,
+    pub peer_frames_received: u64,
+    pub peer_frames_rejected: u64,
+    pub peer_frames_dropped: u64,
+    /// Peer frames refused for failing cluster-key authentication.
+    pub frames_unauthenticated: u64,
+}
+
+/// The running cluster voter shared by the API commit gate, the health status,
+/// and the supervisor.
+#[derive(Debug)]
+pub struct ClusterCoordinator {
+    node: node::RaftNode,
+}
+
+impl ClusterCoordinator {
+    /// Bind the peer listener and start the voter.
+    ///
+    /// # Errors
+    /// Returns a configuration, bind, or bootstrap failure.
+    pub fn start(settings: ClusterSettings) -> Result<Self, RaftClusterError> {
+        settings.validate()?;
+        Ok(Self {
+            node: node::RaftNode::start(settings)?,
+        })
+    }
+
+    /// The bound peer listener address.
+    #[must_use]
+    pub fn local_addr(&self) -> SocketAddr {
+        self.node.local_addr()
+    }
+
+    /// Current telemetry; a poisoned replica lock reports a disabled document
+    /// with the error rather than failing `/v1/health`.
+    #[must_use]
+    pub fn telemetry_json(&self) -> serde_json::Value {
+        match self.node.telemetry() {
+            Ok(telemetry) => serde_json::to_value(telemetry).unwrap_or_else(
+                |err| serde_json::json!({ "enabled": true, "error": err.to_string() }),
+            ),
+            Err(err) => serde_json::json!({ "enabled": true, "error": err.to_string() }),
+        }
+    }
+
+    /// Typed telemetry.
+    ///
+    /// # Errors
+    /// Returns a poisoned-lock failure.
+    pub fn telemetry(&self) -> Result<ClusterTelemetry, RaftClusterError> {
+        self.node.telemetry()
+    }
+
+    /// Verify that this node is the ready leader of its current term and mint
+    /// the sealed proof a commit must present.
+    ///
+    /// # Errors
+    /// Returns why this node cannot admit commits now.
+    pub fn verify_leader(&self) -> Result<VerifiedLeaderFence, CommitRefusal> {
+        self.node.verify_leader()
+    }
+
+    /// Commit `intent` through a Raft quorum under `proof`, consuming it.
+    ///
+    /// # Errors
+    /// Returns a stale or foreign fence, a lost leadership, or a commit that
+    /// did not reach quorum in time.
+    pub fn commit(
+        &self,
+        proof: VerifiedLeaderFence,
+        intent: CommitIntent,
+        observed_ms: u64,
+    ) -> Result<ClusterCommitReceipt, CommitRefusal> {
+        self.node.commit(&proof, intent, observed_ms)
+    }
+
+    /// The bounded history of commits this replica applied, in log order.
+    ///
+    /// # Errors
+    /// Returns a poisoned-lock failure.
+    pub fn applied(&self) -> Result<Vec<AppliedCommit>, RaftClusterError> {
+        self.node.applied()
+    }
+
+    /// Partition or heal this voter (fault injection for tests).
+    #[cfg(test)]
+    pub(crate) fn set_isolated(&self, isolated: bool) {
+        self.node.set_isolated(isolated);
+    }
+
+    /// Stop the voter and join its threads. Idempotent.
+    ///
+    /// # Errors
+    /// Returns a replica stop failure after every thread was joined.
+    pub fn shutdown(&self) -> Result<(), RaftClusterError> {
+        self.node.shutdown()
+    }
+}

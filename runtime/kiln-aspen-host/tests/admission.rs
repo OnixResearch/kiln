@@ -45,7 +45,7 @@ fn missing_extension_artifact_fails_before_host_installation() {
 fn execution_template_binds_exact_runtime_profile_path_and_identity() {
     let profile =
         admit_profile(&profile_fixture()).unwrap_or_else(|_| unreachable!("profile admits"));
-    let profile_identity = profile.profile_identity.as_str().to_string();
+    let profile_identity = profile.profile_identity().as_str().to_string();
     let workspace = tempfile::tempdir().unwrap_or_else(|_| unreachable!("temporary workspace"));
     let runtime_profile = workspace.path().join("runtime-profile.json");
     let executable =

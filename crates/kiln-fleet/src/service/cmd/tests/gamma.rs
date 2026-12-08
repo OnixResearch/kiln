@@ -106,6 +106,7 @@ fn parses_run_options_and_wal_precedence() {
             is_legacy_sync: false,
             is_unified: false,
             is_wal_allowed: true,
+            cluster: None,
         })
     );
     assert_eq!(
@@ -123,6 +124,7 @@ fn parses_run_options_and_wal_precedence() {
             is_legacy_sync: true,
             is_unified: false,
             is_wal_allowed: false,
+            cluster: None,
         })
     );
     assert!(super::super::args::resolve_wal_mode(None, true));
@@ -146,6 +148,50 @@ fn rejects_invalid_run_options() {
         &["--config", "/etc/kiln/fleet.json", "--bogus"],
         &["--config", "/etc/kiln/fleet.json", "--unified", "--unified"],
         &["--config", "/etc/kiln/fleet.json", "--unified", "--legacy-sync"],
+        // Cluster flags are all-or-none, need two peers, and need --unified.
+        &[
+            "--config",
+            "/etc/kiln/fleet.json",
+            "--unified",
+            "--cluster-node-id",
+            "a",
+        ],
+        &[
+            "--config",
+            "/etc/kiln/fleet.json",
+            "--unified",
+            "--cluster-node-id",
+            "a",
+            "--cluster-listen",
+            "127.0.0.1:7101",
+            "--cluster-key-file",
+            "/run/kiln/cluster.key",
+            "--cluster-peer",
+            "b=127.0.0.1:7102",
+        ],
+        &[
+            "--config",
+            "/etc/kiln/fleet.json",
+            "--cluster-node-id",
+            "a",
+            "--cluster-listen",
+            "127.0.0.1:7101",
+            "--cluster-key-file",
+            "/run/kiln/cluster.key",
+            "--cluster-peer",
+            "b=127.0.0.1:7102",
+            "--cluster-peer",
+            "c=127.0.0.1:7103",
+        ],
+        &[
+            "--config",
+            "/etc/kiln/fleet.json",
+            "--unified",
+            "--cluster-key-file",
+            "/a",
+            "--cluster-key-file",
+            "/b",
+        ],
     ] {
         assert!(super::super::decode::options::parse_run(&super::args(bad)).is_err());
     }
@@ -166,6 +212,37 @@ fn parses_unified_run_option() {
             is_legacy_sync: false,
             is_unified: true,
             is_wal_allowed: false,
+            cluster: None,
+        })
+    );
+    assert_eq!(
+        super::super::decode::options::parse_run(&super::args(&[
+            "--config",
+            "/etc/kiln/fleet.json",
+            "--unified",
+            "--cluster-node-id",
+            "a",
+            "--cluster-listen",
+            "127.0.0.1:7101",
+            "--cluster-peer",
+            "b=127.0.0.1:7102",
+            "--cluster-peer",
+            "c=127.0.0.1:7103",
+            "--cluster-key-file",
+            "/run/kiln/cluster.key",
+        ])),
+        Ok(super::super::args::RunOptions {
+            config: std::path::PathBuf::from("/etc/kiln/fleet.json"),
+            console_url: None,
+            is_legacy_sync: false,
+            is_unified: true,
+            is_wal_allowed: true,
+            cluster: Some(super::super::args::ClusterFlags {
+                node_id: "a".to_owned(),
+                listen: "127.0.0.1:7101".to_owned(),
+                peers: vec!["b=127.0.0.1:7102".to_owned(), "c=127.0.0.1:7103".to_owned()],
+                key_file: std::path::PathBuf::from("/run/kiln/cluster.key"),
+            }),
         })
     );
 }

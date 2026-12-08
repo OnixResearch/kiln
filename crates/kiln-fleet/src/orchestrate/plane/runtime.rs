@@ -33,6 +33,8 @@ pub struct UnifiedPlan {
     pub addresses: Vec<std::net::SocketAddr>,
     pub limits: kiln_http_shell::async_server::AsyncHttpLimits,
     pub has_wal: bool,
+    /// Molten Raft voter settings (`--cluster-*`); `None` runs single-node.
+    pub cluster: Option<super::cluster::ClusterSettings>,
 }
 
 impl std::fmt::Debug for UnifiedPlan {
@@ -41,6 +43,7 @@ impl std::fmt::Debug for UnifiedPlan {
             .debug_struct("UnifiedPlan")
             .field("addresses", &self.addresses)
             .field("has_wal", &self.has_wal)
+            .field("cluster", &self.cluster.as_ref().map(|settings| &settings.node_id))
             .finish_non_exhaustive()
     }
 }
@@ -83,19 +86,28 @@ pub(crate) fn run_with_shutdown(
         addresses,
         limits,
         has_wal,
+        cluster,
     } = plan;
     let clock = service.clock;
     let status = Arc::new(ControlPlaneStatus::new(clock()));
     service.attach_control_plane(Arc::clone(&status));
+    let cluster = start_cluster(&service, &status, cluster)?;
 
     let stop = Arc::new(AtomicBool::new(false));
-    let dispatch = spawn_dispatch(&service, &stop)?;
+    let dispatch = match spawn_dispatch(&service, &stop) {
+        Ok(dispatch) => dispatch,
+        Err(error) => {
+            stop_cluster(cluster.as_deref(), &status, clock());
+            return Err(error);
+        }
+    };
     status.set_component(PlaneComponent::Dispatcher, ComponentState::Running, clock());
 
     let triggers = match prepare_triggers(&service, &status) {
         Ok(triggers) => triggers,
         Err(error) => {
             stop_dispatch(&stop, dispatch);
+            stop_cluster(cluster.as_deref(), &status, clock());
             return Err(error);
         }
     };
@@ -108,6 +120,7 @@ pub(crate) fn run_with_shutdown(
         Ok(runtime) => runtime,
         Err(error) => {
             stop_dispatch(&stop, dispatch);
+            stop_cluster(cluster.as_deref(), &status, clock());
             return Err(format!("cannot start tokio runtime: {error}"));
         }
     };
@@ -130,9 +143,62 @@ pub(crate) fn run_with_shutdown(
         crate::log::warn("dispatch.thread_panicked", serde_json::json!({}));
     }
     status.set_component(PlaneComponent::Dispatcher, ComponentState::Stopped, clock());
+    stop_cluster(cluster.as_deref(), &status, clock());
     status.mark_stopped();
     crate::log::info("service.stopped", serde_json::json!({ "mode": "unified" }));
     outcome
+}
+
+/// Start the cluster voter when configured and attach it to the health status
+/// and to the API commit gate; otherwise mark the component disabled.
+fn start_cluster(
+    service: &Arc<crate::api::Service>,
+    status: &Arc<ControlPlaneStatus>,
+    settings: Option<super::cluster::ClusterSettings>,
+) -> Result<Option<Arc<super::cluster::ClusterCoordinator>>, String> {
+    let clock = service.clock;
+    let Some(settings) = settings else {
+        status.set_component(PlaneComponent::Cluster, ComponentState::Disabled, clock());
+        return Ok(None);
+    };
+    let node_id = settings.node_id.clone();
+    let voters = settings.voters();
+    let node = match super::cluster::ClusterCoordinator::start(settings) {
+        Ok(node) => Arc::new(node),
+        Err(error) => {
+            status.set_component(PlaneComponent::Cluster, ComponentState::Failed, clock());
+            return Err(format!("cannot start the cluster voter: {error}"));
+        }
+    };
+    status.attach_cluster(Arc::clone(&node));
+    service.attach_cluster(Arc::clone(&node));
+    status.set_component(PlaneComponent::Cluster, ComponentState::Running, clock());
+    crate::log::info(
+        "cluster.started",
+        serde_json::json!({
+            "node_id": node_id,
+            "voters": voters,
+            "listen": node.local_addr().to_string(),
+        }),
+    );
+    Ok(Some(node))
+}
+
+fn stop_cluster(
+    node: Option<&super::cluster::ClusterCoordinator>,
+    status: &ControlPlaneStatus,
+    now_ms: u64,
+) {
+    let Some(node) = node else {
+        return;
+    };
+    if let Err(error) = node.shutdown() {
+        crate::log::warn(
+            "cluster.stop_failed",
+            serde_json::json!({ "error": error.to_string() }),
+        );
+    }
+    status.set_component(PlaneComponent::Cluster, ComponentState::Stopped, now_ms);
 }
 
 struct Supervision {

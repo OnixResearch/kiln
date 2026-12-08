@@ -4,6 +4,7 @@ pub(in crate::service::cmd) fn parse_run(
     arguments: &[String],
 ) -> Result<super::super::args::RunOptions, super::super::args::Usage> {
     let mut parsed = super::super::args::Flags::new();
+    let mut cluster_peers = Vec::new();
     let mut is_legacy_sync = false;
     let mut is_unified = false;
     let mut is_wal_allowed = true;
@@ -30,13 +31,23 @@ pub(in crate::service::cmd) fn parse_run(
                 }
                 is_wal_allowed = false;
             }
-            "--config" | "--console-url" => {
+            "--config"
+            | "--console-url"
+            | "--cluster-node-id"
+            | "--cluster-listen"
+            | "--cluster-key-file" => {
                 let value = iterator
                     .next()
                     .ok_or_else(|| super::super::args::Usage(format!("{arg} needs a value")))?;
                 if parsed.insert(arg.clone(), value.clone()).is_some() {
                     return Err(super::super::args::Usage(format!("{arg} is repeated")));
                 }
+            }
+            "--cluster-peer" => {
+                let value = iterator
+                    .next()
+                    .ok_or_else(|| super::super::args::Usage(format!("{arg} needs a value")))?;
+                cluster_peers.push(value.clone());
             }
             other => {
                 return Err(super::super::args::Usage(format!(
@@ -51,13 +62,56 @@ pub(in crate::service::cmd) fn parse_run(
         ));
     }
     let config = std::path::PathBuf::from(super::super::args::required(&parsed, "--config")?);
+    let cluster = parse_cluster_flags(&parsed, cluster_peers)?;
+    if cluster.is_some() && !is_unified {
+        return Err(super::super::args::Usage(
+            "--cluster-* flags require --unified".into(),
+        ));
+    }
     Ok(super::super::args::RunOptions {
         config,
         console_url: parsed.get("--console-url").cloned(),
         is_legacy_sync,
         is_unified,
         is_wal_allowed,
+        cluster,
     })
+}
+
+/// All-or-none: `--cluster-node-id`, `--cluster-listen`, `--cluster-key-file`
+/// and at least two `--cluster-peer` values, or none of them.
+fn parse_cluster_flags(
+    parsed: &super::super::args::Flags,
+    peers: Vec<String>,
+) -> Result<Option<super::super::args::ClusterFlags>, super::super::args::Usage> {
+    const SINGLE: [&str; 3] = ["--cluster-node-id", "--cluster-listen", "--cluster-key-file"];
+    let present = SINGLE
+        .iter()
+        .filter(|name| parsed.contains_key(**name))
+        .count();
+    if present == 0 && peers.is_empty() {
+        return Ok(None);
+    }
+    if present != SINGLE.len() {
+        return Err(super::super::args::Usage(
+            "cluster mode needs --cluster-node-id, --cluster-listen, --cluster-key-file and --cluster-peer together".into(),
+        ));
+    }
+    if peers.len() < 2 {
+        return Err(super::super::args::Usage(
+            "cluster mode needs at least two --cluster-peer ID=HOST:PORT values (3 or 5 voters)"
+                .into(),
+        ));
+    }
+    Ok(Some(super::super::args::ClusterFlags {
+        node_id: super::super::args::required(parsed, "--cluster-node-id")?,
+        listen: super::super::args::required(parsed, "--cluster-listen")?,
+        peers,
+        key_file: std::path::PathBuf::from(super::super::args::required(
+            parsed,
+            "--cluster-key-file",
+        )?),
+    }))
 }
 
 pub(in crate::service::cmd) fn parse_check_config(

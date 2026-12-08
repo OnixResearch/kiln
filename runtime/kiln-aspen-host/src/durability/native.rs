@@ -51,13 +51,13 @@ pub(super) fn descriptor(
         profile_ref: durability_profile_ref.to_string(),
         adapter_id: adapter_id.clone(),
         namespace_id: namespace_id.clone(),
-        generation: host_profile.profile.generation,
+        generation: host_profile.profile().generation,
         value_schema_ref: role_ref(cohort_identity, NATIVE_INSTANCE_STATE_SCHEMA),
         atomicity_domain: AtomicityDomain {
             domain_id: "kiln-aspen-native-journal-domain".to_string(),
             adapter_id,
             namespace_id,
-            generation: host_profile.profile.generation,
+            generation: host_profile.profile().generation,
             object_classes: vec![DurableObjectClass::LogRecord],
             max_operations: maximum_log_records,
             max_bytes: maximum_namespace_bytes,
@@ -69,7 +69,7 @@ pub(super) fn descriptor(
 }
 
 fn bounds(profile: &AdmittedAspenRuntimeProfile) -> Result<(u64, u64)> {
-    let maximum_records = u64::try_from(profile.profile.bounds.max_records).map_err(|_| {
+    let maximum_records = u64::try_from(profile.profile().bounds.max_records).map_err(|_| {
         HostBridgeError::Admission("native journal record bound does not fit u64".to_string())
     })?;
     let maximum_log_records = maximum_records

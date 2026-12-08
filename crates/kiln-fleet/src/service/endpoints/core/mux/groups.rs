@@ -68,7 +68,6 @@ impl crate::gateway::core::Service {
             ("GET", Some("presence")) => self.presence_list(now_ms),
             ("POST", Some("presence")) => self.presence_heartbeat(c.principal, body, now_ms),
             ("GET", Some("claims")) => self.list_claims(query, now_ms),
-            ("POST", Some("claims")) => self.acquire(machine, body, now_ms),
             ("GET", Some("swarms")) => self.list_swarms(),
             ("POST", Some("swarms")) => self.create_swarm(machine, body, now_ms),
             ("GET", Some("tokens")) => self.list_tokens(),
@@ -179,51 +178,6 @@ impl crate::gateway::core::Service {
         match segments.get(2).copied() {
             Some("confirm") => self.confirm_finalizer(machine, id, body, now_ms),
             Some("force-clear") => self.force_clear_finalizer(machine, id, body, now_ms),
-            Some(_) | None => Err(crate::gateway::core::err_reply(
-                404,
-                "fleet_route",
-                "no such route",
-            )),
-        }
-    }
-
-    pub(super) fn d_claim_post(
-        &self,
-        segments: &[&str],
-        id: &str,
-        machine: &str,
-        body: &[u8],
-        now_ms: u64,
-    ) -> crate::gateway::core::Handled {
-        match segments.get(2).copied() {
-            Some("renew") => self.renew(machine, id, body, now_ms),
-            Some("release") => self.release(machine, id, body, now_ms),
-            Some("widen") => self.widen(machine, id, body, now_ms),
-            Some("narrow") => self.narrow(machine, id, body, now_ms),
-            Some("touched") => self.touch_claim(machine, id, body, now_ms),
-            Some(_) | None => Err(crate::gateway::core::err_reply(
-                404,
-                "fleet_route",
-                "no such route",
-            )),
-        }
-    }
-
-    pub(super) fn d_work_post(
-        &self,
-        segments: &[&str],
-        id: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        match segments.get(2).copied() {
-            Some("priority") => self.reprioritize_work(c.principal, id, &c.request.body, c.now_ms),
-            Some("reset-budget") => {
-                self.reset_work_budget(c.principal, id, &c.request.body, c.now_ms)
-            }
-            Some("promote-fleet") => {
-                self.promote_work_fleet(c.principal, id, &c.request.body, c.now_ms)
-            }
-            Some("cancel") => self.cancel_work(c.principal, id, &c.request.body, c.now_ms),
             Some(_) | None => Err(crate::gateway::core::err_reply(
                 404,
                 "fleet_route",

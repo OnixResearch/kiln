@@ -27,7 +27,7 @@ impl std::fmt::Debug for KilnAspenHostRuntime {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("KilnAspenHostRuntime")
-            .field("profile_identity", &self.profile.profile_identity)
+            .field("profile_identity", &self.profile.profile_identity())
             .field("state_mode", &self.cohort.state_mode)
             .finish_non_exhaustive()
     }
@@ -90,7 +90,7 @@ impl AspenServiceTransport for KilnAspenHostRuntime {
         profile: &AdmittedAspenRuntimeProfile,
         request: &AspenServiceIngress,
     ) -> ServiceTransportOutcome {
-        if profile.profile_identity != self.profile.profile_identity {
+        if profile.profile_identity() != self.profile.profile_identity() {
             ServiceTransportOutcome::Unavailable
         } else {
             self.submit_inner(request)
@@ -102,7 +102,7 @@ impl AspenServiceTransport for KilnAspenHostRuntime {
         profile: &AdmittedAspenRuntimeProfile,
         operation_id: &ExternalRef,
     ) -> ServiceTransportOutcome {
-        if profile.profile_identity != self.profile.profile_identity {
+        if profile.profile_identity() != self.profile.profile_identity() {
             return ServiceTransportOutcome::Unavailable;
         }
         if let Err(error) = self.reconcile_one(operation_id) {

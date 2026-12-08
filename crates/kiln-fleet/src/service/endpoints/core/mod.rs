@@ -245,6 +245,10 @@ pub struct Service {
     /// Unified control-plane readiness; absent outside unified mode.
     pub(in crate::gateway) control_plane:
         std::sync::OnceLock<std::sync::Arc<crate::orchestrate::plane::ControlPlaneStatus>>,
+    /// Unified-plane Molten Raft voter; absent outside `--cluster-*` mode.
+    /// When present, replicated claim/work commits pass its leader fence.
+    pub(in crate::gateway) cluster:
+        std::sync::OnceLock<std::sync::Arc<crate::orchestrate::plane::ClusterCoordinator>>,
     /// Ingress to the CI trigger actor; absent unless unified mode runs one.
     pub(in crate::gateway) ci_triggers:
         std::sync::OnceLock<crate::orchestrate::triggers::TriggerHandle>,

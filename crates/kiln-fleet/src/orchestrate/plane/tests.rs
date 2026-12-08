@@ -6,18 +6,18 @@ use std::sync::Arc;
 
 use super::{UnifiedPlan, run_with_shutdown};
 
-fn dbg<E: std::fmt::Debug>(error: E) -> String {
+pub(super) fn dbg<E: std::fmt::Debug>(error: E) -> String {
     format!("{error:?}")
 }
 
-fn at(value: &serde_json::Value, pointer: &str) -> serde_json::Value {
+pub(super) fn at(value: &serde_json::Value, pointer: &str) -> serde_json::Value {
     value
         .pointer(pointer)
         .cloned()
         .unwrap_or(serde_json::Value::Null)
 }
 
-fn test_service(root: &std::path::Path) -> Result<Arc<crate::api::Service>, String> {
+pub(super) fn test_service(root: &std::path::Path) -> Result<Arc<crate::api::Service>, String> {
     let enrollment = kiln_impl_core::Enrollment {
         repositories: std::collections::BTreeSet::from(["onix/kiln".to_owned()]),
         actors: std::collections::BTreeSet::from(["operator".to_owned()]),
@@ -51,7 +51,7 @@ fn test_service(root: &std::path::Path) -> Result<Arc<crate::api::Service>, Stri
     Ok(Arc::new(crate::api::Service::new(config)?))
 }
 
-fn limits() -> kiln_http_shell::async_server::AsyncHttpLimits {
+pub(super) fn limits() -> kiln_http_shell::async_server::AsyncHttpLimits {
     kiln_http_shell::async_server::AsyncHttpLimits {
         max_header_bytes: kiln_http_shell::DEFAULT_MAX_HEADER_BYTES,
         max_headers: kiln_http_shell::DEFAULT_MAX_HEADERS,
@@ -70,7 +70,7 @@ fn limits() -> kiln_http_shell::async_server::AsyncHttpLimits {
     }
 }
 
-fn wait_for(what: &str, mut condition: impl FnMut() -> bool) -> Result<(), String> {
+pub(super) fn wait_for(what: &str, mut condition: impl FnMut() -> bool) -> Result<(), String> {
     for _ in 0..1_000 {
         if condition() {
             return Ok(());
@@ -124,6 +124,7 @@ fn unified_plane_is_ready_pushes_watch_epochs_and_drains_in_order() -> Result<()
         addresses: vec![std::net::SocketAddr::from(([127, 0, 0, 1], 0))],
         limits: limits(),
         has_wal: true,
+        cluster: None,
     };
     let supervisor = std::thread::spawn(move || run_with_shutdown(plan, shutdown_rx));
 
@@ -204,6 +205,7 @@ fn unified_plane_without_trigger_config_reports_ci_disabled() -> Result<(), Stri
         addresses: vec![std::net::SocketAddr::from(([127, 0, 0, 1], 0))],
         limits: limits(),
         has_wal: true,
+        cluster: None,
     };
     let supervisor = std::thread::spawn(move || run_with_shutdown(plan, shutdown_rx));
     wait_for("readiness", || {
@@ -240,6 +242,7 @@ fn invalid_trigger_config_fails_start_closed_and_stops_the_dispatcher() -> Resul
         addresses: vec![std::net::SocketAddr::from(([127, 0, 0, 1], 0))],
         limits: limits(),
         has_wal: true,
+        cluster: None,
     };
     // Pollers without `capture.git` are refused before anything is served,
     // and the already-started dispatch thread is joined (the call returns).
@@ -250,7 +253,7 @@ fn invalid_trigger_config_fails_start_closed_and_stops_the_dispatcher() -> Resul
     Ok(())
 }
 
-fn http_post(
+pub(super) fn http_post(
     address: &str,
     path: &str,
     body: &serde_json::Value,
@@ -274,7 +277,7 @@ fn http_post(
     parse_response(&response)
 }
 
-fn http_get_json(address: &str, path: &str) -> Result<(u16, serde_json::Value), String> {
+pub(super) fn http_get_json(address: &str, path: &str) -> Result<(u16, serde_json::Value), String> {
     parse_response(&http_get(address, path)?)
 }
 
@@ -355,6 +358,7 @@ fn http_trigger_ingress_admits_each_start_as_one_durable_work_item() -> Result<(
         addresses: vec![std::net::SocketAddr::from(([127, 0, 0, 1], 0))],
         limits: limits(),
         has_wal: true,
+        cluster: None,
     };
     let supervisor = std::thread::spawn(move || run_with_shutdown(plan, shutdown_rx));
     wait_for("readiness", || {

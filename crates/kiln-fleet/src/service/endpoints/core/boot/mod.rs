@@ -77,6 +77,7 @@ impl crate::gateway::core::Service {
             )),
             watch_epoch_tx: tokio::sync::watch::channel(0).0,
             control_plane: std::sync::OnceLock::new(),
+            cluster: std::sync::OnceLock::new(),
             ci_triggers: std::sync::OnceLock::new(),
             watch_hub: std::sync::RwLock::new(kiln_http_shell::watch_hub::WatchHub::new()),
             watch_publish_rv: std::sync::Mutex::new(initial_watch_rv),
@@ -204,6 +205,24 @@ impl crate::gateway::core::Service {
         &self,
     ) -> Option<&crate::orchestrate::triggers::TriggerHandle> {
         self.ci_triggers.get()
+    }
+
+    /// Attach the running cluster voter; from then on every replicated
+    /// claim/work commit must pass its leader fence. A second attach is
+    /// ignored: the first supervisor owns the voter.
+    pub fn attach_cluster(
+        &self,
+        node: std::sync::Arc<crate::orchestrate::plane::ClusterCoordinator>,
+    ) {
+        if self.cluster.set(node).is_err() {
+            crate::log::warn("service.cluster_already_attached", serde_json::json!({}));
+        }
+    }
+
+    pub(in crate::gateway) fn cluster(
+        &self,
+    ) -> Option<&crate::orchestrate::plane::ClusterCoordinator> {
+        self.cluster.get().map(std::sync::Arc::as_ref)
     }
 
     /// Structured control-plane readiness, present only in unified mode.

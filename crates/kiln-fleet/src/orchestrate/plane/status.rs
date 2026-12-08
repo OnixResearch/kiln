@@ -146,6 +146,19 @@ pub enum PlaneComponent {
     WatchObserver,
     /// CI trigger scheduling actor.
     CiTriggers,
+    /// Molten Raft cluster voter (`--cluster-*`); disabled in single-node mode.
+    Cluster,
+}
+
+impl PlaneComponent {
+    /// Every supervised component; all must be servable for readiness.
+    const ALL: [Self; 5] = [
+        Self::Api,
+        Self::Dispatcher,
+        Self::WatchObserver,
+        Self::CiTriggers,
+        Self::Cluster,
+    ];
 }
 
 /// Shared status cell published through `/v1/health` as `control_plane`.
@@ -159,6 +172,8 @@ pub struct ControlPlaneStatus {
     dispatcher: Component,
     watch_observer: Component,
     ci_triggers: Component,
+    cluster: Component,
+    cluster_node: std::sync::OnceLock<std::sync::Arc<super::cluster::ClusterCoordinator>>,
     watch_epoch: AtomicU64,
     watch_subscribers: AtomicU64,
     ci_admitted: AtomicU64,
@@ -181,6 +196,8 @@ impl ControlPlaneStatus {
             dispatcher: Component::default(),
             watch_observer: Component::default(),
             ci_triggers: Component::default(),
+            cluster: Component::default(),
+            cluster_node: std::sync::OnceLock::new(),
             watch_epoch: AtomicU64::new(0),
             watch_subscribers: AtomicU64::new(0),
             ci_admitted: AtomicU64::new(0),
@@ -197,6 +214,7 @@ impl ControlPlaneStatus {
             PlaneComponent::Dispatcher => &self.dispatcher,
             PlaneComponent::WatchObserver => &self.watch_observer,
             PlaneComponent::CiTriggers => &self.ci_triggers,
+            PlaneComponent::Cluster => &self.cluster,
         }
     }
 
@@ -232,14 +250,9 @@ impl ControlPlaneStatus {
     /// Enter [`PlanePhase::Ready`] iff every required component is servable.
     /// Returns whether the plane is now ready.
     pub fn mark_ready_if_servable(&self, now_ms: u64) -> bool {
-        let all_servable = [
-            PlaneComponent::Api,
-            PlaneComponent::Dispatcher,
-            PlaneComponent::WatchObserver,
-            PlaneComponent::CiTriggers,
-        ]
-        .into_iter()
-        .all(|which| self.component(which).state().is_servable());
+        let all_servable = PlaneComponent::ALL
+            .into_iter()
+            .all(|which| self.component(which).state().is_servable());
         if !all_servable {
             return false;
         }
@@ -274,14 +287,25 @@ impl ControlPlaneStatus {
     #[must_use]
     pub fn is_healthy(&self) -> bool {
         self.phase() == PlanePhase::Ready
-            && [
-                PlaneComponent::Api,
-                PlaneComponent::Dispatcher,
-                PlaneComponent::WatchObserver,
-                PlaneComponent::CiTriggers,
-            ]
-            .into_iter()
-            .all(|which| self.component(which).state().is_servable())
+            && PlaneComponent::ALL
+                .into_iter()
+                .all(|which| self.component(which).state().is_servable())
+    }
+
+    /// Publish the running cluster voter's telemetry (first call wins).
+    pub fn attach_cluster(&self, node: std::sync::Arc<super::cluster::ClusterCoordinator>) {
+        if self.cluster_node.set(node).is_err() {
+            crate::log::warn("cluster.status_already_attached", serde_json::json!({}));
+        }
+    }
+
+    /// Live cluster telemetry, or `{"enabled": false}` in single-node mode.
+    #[must_use]
+    pub fn cluster_json(&self) -> serde_json::Value {
+        self.cluster_node.get().map_or_else(
+            || serde_json::json!({ "enabled": false }),
+            |node| node.telemetry_json(),
+        )
     }
 
     /// Publish the watch epoch and live subscriber count seen by the watch observer task.
@@ -325,7 +349,9 @@ impl ControlPlaneStatus {
                 "dispatcher": self.dispatcher.json(),
                 "watch_observer": self.watch_observer.json(),
                 "ci_triggers": self.ci_triggers.json(),
+                "cluster": self.cluster.json(),
             },
+            "cluster": self.cluster_json(),
             "watch": {
                 "epoch": self.watch_epoch.load(Ordering::Acquire),
                 "subscribers": self.watch_subscribers.load(Ordering::Acquire),
@@ -372,6 +398,7 @@ mod tests {
         status.set_component(PlaneComponent::Dispatcher, ComponentState::Running, 1);
         status.set_component(PlaneComponent::WatchObserver, ComponentState::Running, 1);
         status.set_component(PlaneComponent::CiTriggers, ComponentState::Disabled, 1);
+        status.set_component(PlaneComponent::Cluster, ComponentState::Disabled, 1);
     }
 
     #[test]

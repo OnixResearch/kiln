@@ -15,19 +15,19 @@ fn denied_trigger_releases_no_lattice_connection() {
     let profile =
         admit_profile(&profile_fixture()).unwrap_or_else(|_| unreachable!("Aspen profile"));
     let transport = UnixWorkflowExchange::new(
-        admitted_radicle.shell.socket_path.clone(),
-        admitted_radicle.transport,
-        admitted_radicle.lattice.contract.clone(),
-        admitted_radicle.shell.maximum_replay_records,
+        admitted_radicle.shell().socket_path.clone(),
+        admitted_radicle.transport().clone(),
+        admitted_radicle.lattice().contract.clone(),
+        admitted_radicle.shell().maximum_replay_records,
     )
     .unwrap_or_else(|_| unreachable!("Lattice transport"));
-    let lattice = LatticeAdapter::new(admitted_radicle.lattice, transport)
+    let lattice = LatticeAdapter::new(admitted_radicle.lattice().clone(), transport)
         .unwrap_or_else(|_| unreachable!("Lattice adapter"));
     let cohort = HostCohort::build(profile.clone(), &host_paths(&directory))
         .unwrap_or_else(|error| unreachable!("Aspen cohort: {error}"));
     let effects = LatticeEffectPort::new(LatticeEffectPortOptions {
         profile: profile.clone(),
-        radicle: admitted_radicle.shell,
+        radicle: admitted_radicle.shell().clone(),
         lattice,
         values: cohort.values.clone(),
         ledger: cohort.ledger.clone(),

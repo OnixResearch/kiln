@@ -2,6 +2,7 @@
 
 pub(in crate::gateway) mod groups;
 pub(in crate::gateway) mod known;
+pub(in crate::gateway) mod replicated;
 pub(in crate::gateway) mod ops;
 pub(in crate::gateway) mod tier;
 pub(in crate::gateway) mod triggers;
@@ -109,6 +110,30 @@ impl crate::gateway::core::Service {
         let q = c.request.query.as_deref();
         let t = c.now_ms;
         let outcome = match (method, segments.as_slice()) {
+            // Every claim/work mutation is a replicated commit: it runs only
+            // under a sealed `CommitAuthority` minted by leader fencing. These
+            // arms precede the shared `claims` root arm so POST never reaches it.
+            ("POST", ["claims"]) => self.d_replicated(&segments, c),
+            ("POST", ["claims", "renew-session" | "release-session"]) => {
+                self.d_replicated(&segments, c)
+            }
+            (
+                "POST",
+                [
+                    "claims",
+                    _,
+                    "renew" | "release" | "widen" | "narrow" | "touched",
+                ],
+            ) => self.d_replicated(&segments, c),
+            ("POST", ["work", "admit"]) => self.d_replicated(&segments, c),
+            (
+                "POST",
+                [
+                    "work",
+                    _,
+                    "priority" | "reset-budget" | "promote-fleet" | "cancel",
+                ],
+            ) => self.d_replicated(&segments, c),
             (
                 "GET",
                 [
@@ -161,25 +186,6 @@ impl crate::gateway::core::Service {
                 self.d_finalizer_post(&segments, id, m, b, t)
             }
             ("GET", ["claims", "units"]) => self.claim_units(q),
-            ("POST", ["claims", "renew-session"]) => self.renew_session_claims(m, b, t),
-            ("POST", ["claims", "release-session"]) => self.release_session_claims(m, b, t),
-            (
-                "POST",
-                [
-                    "claims",
-                    id,
-                    "renew" | "release" | "widen" | "narrow" | "touched",
-                ],
-            ) => self.d_claim_post(&segments, id, m, b, t),
-            ("POST", ["work", "admit"]) => self.admit_work(c.principal, b, t),
-            (
-                "POST",
-                [
-                    "work",
-                    id,
-                    "priority" | "reset-budget" | "promote-fleet" | "cancel",
-                ],
-            ) => self.d_work_post(&segments, id, c),
             ("GET", ["attempts", id, "pane"]) => self.attempt_pane(id, q),
             (
                 "POST",

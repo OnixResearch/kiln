@@ -41,6 +41,7 @@ pub(super) fn run(options: &super::args::RunOptions) -> i32 {
         options.console_url.as_deref(),
         mode,
         options.is_wal_allowed,
+        options.cluster.as_ref(),
     ) {
         Ok(()) => super::EXIT_OK,
         Err(error) => {
@@ -55,7 +56,7 @@ pub(super) fn run(options: &super::args::RunOptions) -> i32 {
 /// # Errors
 /// Returns a start-up diagnostic.
 pub fn serve(path: &std::path::Path) -> Result<(), String> {
-    serve_with_console_url(path, None, ServeMode::Async, true)
+    serve_with_console_url(path, None, ServeMode::Async, true, None)
 }
 
 fn load_config(
@@ -114,10 +115,23 @@ fn serve_with_console_url(
     cli_console_url: Option<&str>,
     mode: ServeMode,
     is_wal_allowed: bool,
+    cluster: Option<&super::args::ClusterFlags>,
 ) -> Result<(), String> {
     let config = load_config(path, cli_console_url)?;
     let has_wal = super::args::resolve_wal_mode(config.wal_mode, is_wal_allowed);
     let addresses = config.listen_addresses()?;
+    // The key file is read (and the secret derived) before anything binds.
+    let cluster = cluster
+        .map(|flags| {
+            crate::orchestrate::plane::ClusterSettings::from_flags(
+                &flags.node_id,
+                &flags.listen,
+                &flags.peers,
+                &flags.key_file,
+            )
+        })
+        .transpose()
+        .map_err(|error| error.to_string())?;
     let service = std::sync::Arc::new(crate::api::Service::new_with_wal(config, has_wal)?);
     if let Some(rex) =
         kiln_adapter_rex::RexClient::discover_local(&service.config.machine, collect_rex_environment())
@@ -140,6 +154,7 @@ fn serve_with_console_url(
             addresses,
             limits: servers::default_async_limits(),
             has_wal,
+            cluster,
         });
     }
 
