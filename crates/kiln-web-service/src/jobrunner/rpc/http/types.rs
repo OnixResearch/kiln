@@ -217,7 +217,7 @@ pub(super) struct Runs {
 pub struct ServiceClient {
     pub(crate) client: reqwest::blocking::Client,
     pub(crate) origin: String,
-    pub(crate) authorization: reqwest::header::HeaderValue,
+    pub(super) worker_authority: crate::auth::capability::WorkerCapabilityAuthority,
     pub(crate) maximum_response_bytes: usize,
     pub(crate) clock: crate::host::Clock,
     pub(super) request_timeout: std::time::Duration,

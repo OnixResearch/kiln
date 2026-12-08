@@ -416,15 +416,16 @@ struct ServiceJobs {
 
 impl JobPort for ServiceJobs {
     fn ready_runs(&self) -> Result<Vec<ReadyRun>, String> {
+        let authorization = self.service.authorization_for(
+            &format!("project:{}", self.profile.project_id),
+            crate::auth::capability::WorkerAbility::RunLookup,
+        )?;
         let response = self
             .service
             .client
             .get(format!("{}/api/runs", self.service.origin))
             .query(&[("project_id", self.profile.project_id.as_str())])
-            .header(
-                reqwest::header::AUTHORIZATION,
-                self.service.authorization.clone(),
-            )
+            .header(reqwest::header::AUTHORIZATION, authorization)
             .timeout(std::time::Duration::from_millis(
                 self.profile.http_timeout_ms,
             ))

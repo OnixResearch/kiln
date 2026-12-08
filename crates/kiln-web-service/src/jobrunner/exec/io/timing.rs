@@ -57,13 +57,17 @@ impl crate::jobrunner::rpc::ServiceClient {
             sequence: target.sequence,
             step,
         };
+        let authorization = self.authorization_for(
+            &format!("run:{}", target.binding.id),
+            crate::auth::capability::WorkerAbility::TelemetryUpload,
+        )?;
         let response = self
             .client
             .post(format!(
                 "{}/api/runs/{}/telemetry",
                 self.origin, target.binding.id
             ))
-            .header(reqwest::header::AUTHORIZATION, self.authorization.clone())
+            .header(reqwest::header::AUTHORIZATION, authorization)
             .header(reqwest::header::ORIGIN, &self.origin)
             .json(&upload)
             .send()

@@ -148,10 +148,14 @@ impl super::types::ServiceClient {
         expected_next_cursor: u64,
     ) -> Result<(), String> {
         let encoded = serde_json::to_vec(request).map_err(|_| "worker log encoding failed")?;
+        let authorization = self.authorization_for(
+            &format!("run:{run_id}"),
+            crate::auth::capability::WorkerAbility::LogAppend,
+        )?;
         let response = self
             .client
             .post(format!("{}/api/runs/{run_id}/logs", self.origin))
-            .header(reqwest::header::AUTHORIZATION, self.authorization.clone())
+            .header(reqwest::header::AUTHORIZATION, authorization)
             .header(reqwest::header::ORIGIN, &self.origin)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(encoded)

@@ -3,6 +3,7 @@ use std::io::Read;
 
 const TOKEN_HEX_BYTES: usize = 32;
 const TOKEN_FILE_MAX_BYTES: usize = 64;
+const WORKER_UCAN_TTL_MS: u64 = 60_000;
 
 impl super::types::ServiceClient {
     pub(crate) fn new(
@@ -39,14 +40,23 @@ impl super::types::ServiceClient {
         let ca =
             crate::worker::files::regular(&profile.tls_ca_path, super::types::MAX_CA_BYTES, false)?;
         let ca = reqwest::Certificate::from_pem(&ca).map_err(|_| "worker CA invalid")?;
-        let token = crate::worker::files::regular(&profile.token_file, TOKEN_FILE_MAX_BYTES, true)?;
-        let token = std::str::from_utf8(&token).map_err(|_| "worker credential invalid")?;
-        if !crate::jobrunner::exec::cfg::hex(token, TOKEN_HEX_BYTES) {
+        let token = zeroize::Zeroizing::new(crate::worker::files::regular(
+            &profile.token_file,
+            TOKEN_FILE_MAX_BYTES,
+            true,
+        )?);
+        let token_str = std::str::from_utf8(&token).map_err(|_| "worker credential invalid")?;
+        if !crate::jobrunner::exec::cfg::hex(token_str, TOKEN_HEX_BYTES) {
             return Err("worker credential invalid".into());
         }
-        let mut authorization = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
-            .map_err(|_| "worker credential invalid")?;
-        authorization.set_sensitive(true);
+        let authority_seed = zeroize::Zeroizing::new(blake3::derive_key(
+            crate::auth::WORKER_AUTHORITY_KEY_CONTEXT,
+            token_str.as_bytes(),
+        ));
+        let worker_authority = crate::auth::capability::WorkerCapabilityAuthority::from_seed(
+            *authority_seed,
+            &profile.service_origin,
+        )?;
         let request_timeout = std::time::Duration::from_millis(profile.http_timeout_ms);
         let client = reqwest::blocking::Client::builder()
             .https_only(true)
@@ -61,11 +71,35 @@ impl super::types::ServiceClient {
         Ok(Self {
             client,
             origin: profile.service_origin.clone(),
-            authorization,
+            worker_authority,
             maximum_response_bytes: profile.maximum_response_bytes,
             clock,
             request_timeout,
         })
+    }
+
+    pub(crate) fn authorization_for(
+        &self,
+        resource: &str,
+        ability: crate::auth::capability::WorkerAbility,
+    ) -> Result<reqwest::header::HeaderValue, String> {
+        let issued = self
+            .worker_authority
+            .issue_stateless_token(&crate::auth::capability::WorkerTokenIssueRequest {
+                worker_id: "worker:local".to_owned(),
+                host_target: "local".to_owned(),
+                session_id: "worker-session".to_owned(),
+                resource: resource.to_owned(),
+                abilities: vec![ability],
+                parent_delegation_refs: Vec::new(),
+                not_before_ms: self.clock.wall_ms(),
+                ttl_ms: WORKER_UCAN_TTL_MS,
+            })
+            .map_err(|_| "worker capability token issuance failed")?;
+        let mut header = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", issued.bearer))
+            .map_err(|_| "worker capability token header invalid")?;
+        header.set_sensitive(true);
+        Ok(header)
     }
 
     pub(crate) fn response(
@@ -201,13 +235,17 @@ impl super::types::ServiceClient {
             "body_base64": base64::engine::general_purpose::STANDARD.encode(bytes),
             "blake3": blake3::hash(bytes).to_hex().to_string(),
         });
+        let authorization = self.authorization_for(
+            &format!("run:{}", target.binding.id),
+            crate::auth::capability::WorkerAbility::ArtifactUpload,
+        )?;
         let response = self
             .client
             .post(format!(
                 "{}/api/runs/{}/artifacts",
                 self.origin, target.binding.id
             ))
-            .header(reqwest::header::AUTHORIZATION, self.authorization.clone())
+            .header(reqwest::header::AUTHORIZATION, authorization)
             .header(reqwest::header::ORIGIN, &self.origin)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(serde_json::to_vec(&request).map_err(|_| "worker artifact encoding failed")?)

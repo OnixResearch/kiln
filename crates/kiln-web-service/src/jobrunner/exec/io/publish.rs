@@ -96,13 +96,17 @@ impl crate::jobrunner::rpc::ServiceClient {
             blake3: encoded.blake3,
             unavailable: encoded.unavailable,
         };
+        let authorization = self.authorization_for(
+            &format!("run:{}", batch.binding.id),
+            crate::auth::capability::WorkerAbility::ReportUpload,
+        )?;
         let response = self
             .client
             .post(format!(
                 "{}/api/runs/{}/reports",
                 self.origin, batch.binding.id
             ))
-            .header(reqwest::header::AUTHORIZATION, self.authorization.clone())
+            .header(reqwest::header::AUTHORIZATION, authorization)
             .header(reqwest::header::ORIGIN, &self.origin)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(serde_json::to_vec(&request).map_err(|_| "worker report encoding failed")?)

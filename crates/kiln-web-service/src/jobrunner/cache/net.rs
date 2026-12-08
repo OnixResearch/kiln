@@ -47,6 +47,14 @@ fn send(
     if encoded.len() > bound {
         return Err("cache request exceeds bound".into());
     }
+    let ability = match operation {
+        "restore" => crate::auth::capability::WorkerAbility::CacheRead,
+        "publish" => crate::auth::capability::WorkerAbility::CacheWrite,
+        _ => return Err("cache operation invalid".into()),
+    };
+    let authorization = target
+        .service
+        .authorization_for(&format!("run:{}", target.binding.id), ability)?;
     let response = target
         .service
         .client
@@ -54,10 +62,7 @@ fn send(
             "{}/api/runs/{}/cache/{operation}",
             target.service.origin, target.binding.id
         ))
-        .header(
-            reqwest::header::AUTHORIZATION,
-            target.service.authorization.clone(),
-        )
+        .header(reqwest::header::AUTHORIZATION, authorization)
         .header(reqwest::header::ORIGIN, &target.service.origin)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(encoded)

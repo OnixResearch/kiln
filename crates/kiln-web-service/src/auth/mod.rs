@@ -7,7 +7,8 @@ mod tests;
 
 type HmacSha256 = hmac::Hmac<sha2::Sha256>;
 
-const WORKER_AUTHORITY_KEY_CONTEXT: &str = "kiln.web.worker-capability-authority.ed25519.v1";
+pub(crate) const WORKER_AUTHORITY_KEY_CONTEXT: &str =
+    "kiln.web.worker-capability-authority.ed25519.v1";
 
 // HMAC verification avoids data-dependent byte comparison of bearer secrets.
 pub(crate) struct TokenVerifier {

@@ -60,16 +60,17 @@ fn fetch_synthetic_snapshot(
     context: &SourceContext,
 ) -> Result<crate::snapshot::SyntheticRepository, String> {
     let service = crate::jobrunner::rpc::ServiceClient::new(profile)?;
+    let authorization = service.authorization_for(
+        &format!("project:{}", profile.project_id),
+        crate::auth::capability::WorkerAbility::SnapshotRead,
+    )?;
     let response = service
         .client
         .get(format!(
             "{}/api/snapshots/{}/{}",
             service.origin, profile.project_id, context.revision
         ))
-        .header(
-            reqwest::header::AUTHORIZATION,
-            service.authorization.clone(),
-        )
+        .header(reqwest::header::AUTHORIZATION, authorization)
         .send()
         .map_err(|_| "worker snapshot download failed")?;
     let record: crate::snapshot::SnapshotRecord =

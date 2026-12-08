@@ -6,13 +6,17 @@ impl super::types::ServiceClient {
         if !crate::jobrunner::exec::cfg::component(run_id) {
             return Err("worker run identity invalid".into());
         }
+        let authorization = self.authorization_for(
+            &format!("run:{run_id}"),
+            crate::auth::capability::WorkerAbility::ExecutionBinding,
+        )?;
         let response = self
             .client
             .get(format!(
                 "{}/api/runs/{run_id}/execution-binding",
                 self.origin
             ))
-            .header(reqwest::header::AUTHORIZATION, self.authorization.clone())
+            .header(reqwest::header::AUTHORIZATION, authorization)
             .send()
             .map_err(|error| transport_error(&error, "worker execution binding lookup"))?;
         let bound: super::types::ExecutionBinding =
@@ -74,11 +78,15 @@ impl super::types::ServiceClient {
         revision: &str,
         timeout: std::time::Duration,
     ) -> Result<super::types::Runs, String> {
+        let authorization = self.authorization_for(
+            &format!("project:{project_id}"),
+            crate::auth::capability::WorkerAbility::RunLookup,
+        )?;
         let response = self
             .client
             .get(format!("{}/api/runs", self.origin))
             .query(&[("project_id", project_id), ("source_revision", revision)])
-            .header(reqwest::header::AUTHORIZATION, self.authorization.clone())
+            .header(reqwest::header::AUTHORIZATION, authorization)
             .timeout(timeout.min(self.request_timeout))
             .send()
             .map_err(|error| transport_error(&error, "worker run lookup"))?;
@@ -91,13 +99,17 @@ impl super::types::ServiceClient {
         run_id: &str,
         remaining: std::time::Duration,
     ) -> Result<super::types::ExecutionBinding, String> {
+        let authorization = self.authorization_for(
+            &format!("run:{run_id}"),
+            crate::auth::capability::WorkerAbility::ExecutionBinding,
+        )?;
         let response = self
             .client
             .get(format!(
                 "{}/api/runs/{run_id}/execution-binding",
                 self.origin
             ))
-            .header(reqwest::header::AUTHORIZATION, self.authorization.clone())
+            .header(reqwest::header::AUTHORIZATION, authorization)
             .timeout(remaining.min(self.request_timeout))
             .send()
             .map_err(|error| transport_error(&error, "worker execution binding lookup"))?;

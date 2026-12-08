@@ -40,14 +40,15 @@ fn send_one(
         "observed_slots": observed_slots,
         "active_slots": active_slots
     });
+    let authorization = ctx.service.authorization_for(
+        "worker:heartbeat",
+        crate::auth::capability::WorkerAbility::Heartbeat,
+    )?;
     let response = ctx
         .service
         .client
         .post(format!("{}/api/workers/heartbeat", ctx.service.origin))
-        .header(
-            reqwest::header::AUTHORIZATION,
-            ctx.service.authorization.clone(),
-        )
+        .header(reqwest::header::AUTHORIZATION, authorization)
         .header(reqwest::header::ORIGIN, ctx.service.origin.as_str())
         .json(&body)
         .send();

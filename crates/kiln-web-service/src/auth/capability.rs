@@ -44,6 +44,8 @@ pub(crate) enum WorkerAbility {
     TelemetryUpload,
     ExecutionBinding,
     RunLookup,
+    Heartbeat,
+    SnapshotRead,
 }
 
 impl WorkerAbility {
@@ -57,6 +59,8 @@ impl WorkerAbility {
             "jobrunner.telemetry_upload" | "telemetry:upload" => Some(Self::TelemetryUpload),
             "jobrunner.execution_binding" | "execution:binding" => Some(Self::ExecutionBinding),
             "jobrunner.run_lookup" | "run:lookup" => Some(Self::RunLookup),
+            "jobrunner.worker_heartbeat" | "worker:heartbeat" => Some(Self::Heartbeat),
+            "jobrunner.snapshot_read" | "snapshot:read" => Some(Self::SnapshotRead),
             _ => None,
         }
     }
@@ -71,17 +75,22 @@ impl WorkerAbility {
             Self::TelemetryUpload => "jobrunner.telemetry_upload",
             Self::ExecutionBinding => "jobrunner.execution_binding",
             Self::RunLookup => "jobrunner.run_lookup",
+            Self::Heartbeat => "jobrunner.worker_heartbeat",
+            Self::SnapshotRead => "jobrunner.snapshot_read",
         }
     }
 
     pub(crate) const fn token_kind(self) -> &'static str {
         match self {
-            Self::CacheRead | Self::ExecutionBinding | Self::RunLookup => "read-token",
+            Self::CacheRead | Self::ExecutionBinding | Self::RunLookup | Self::SnapshotRead => {
+                "read-token"
+            }
             Self::LogAppend
             | Self::ArtifactUpload
             | Self::CacheWrite
             | Self::ReportUpload
-            | Self::TelemetryUpload => "write-token",
+            | Self::TelemetryUpload
+            | Self::Heartbeat => "write-token",
         }
     }
 }
@@ -143,6 +152,31 @@ impl WorkerRouteScope {
         }
         if query.is_some() {
             return None;
+        }
+        if method == "POST" && path == "/api/workers/heartbeat" {
+            return Some(Self {
+                resource: "worker:heartbeat".to_owned(),
+                ability: WorkerAbility::Heartbeat,
+                expected_host_target: None,
+            });
+        }
+        if method == "GET"
+            && let Some(rest) = path.strip_prefix("/api/snapshots/")
+        {
+            let mut segments = rest.split('/');
+            let project_id = segments.next()?;
+            let revision = segments.next()?;
+            if segments.next().is_some()
+                || !valid_scope_segment(project_id)
+                || !valid_scope_segment(revision)
+            {
+                return None;
+            }
+            return Some(Self {
+                resource: format!("project:{project_id}"),
+                ability: WorkerAbility::SnapshotRead,
+                expected_host_target: None,
+            });
         }
         let rest = path.strip_prefix("/api/runs/")?;
         let mut segments = rest.split('/');
@@ -452,6 +486,33 @@ impl WorkerCapabilityAuthority {
         &self,
         request: &WorkerTokenIssueRequest,
     ) -> Result<IssuedWorkerToken, CapabilityAuthError> {
+        let (issued, assertion) = self.build_signed_token(request)?;
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| CapabilityAuthError::AuthorityDenied)?;
+        if guard.active_grants.len() >= MAX_TRACKED_GRANTS {
+            return Err(CapabilityAuthError::CapacityExceeded);
+        }
+        guard.active_grants.push(assertion);
+        Ok(issued)
+    }
+
+    /// Mint a short-lived, route-scoped worker UCAN without retaining an
+    /// in-memory grant assertion (used by long-running worker clients deriving
+    /// per-request capability tokens from the shared worker seed).
+    pub(crate) fn issue_stateless_token(
+        &self,
+        request: &WorkerTokenIssueRequest,
+    ) -> Result<IssuedWorkerToken, CapabilityAuthError> {
+        let (issued, _assertion) = self.build_signed_token(request)?;
+        Ok(issued)
+    }
+
+    fn build_signed_token(
+        &self,
+        request: &WorkerTokenIssueRequest,
+    ) -> Result<(IssuedWorkerToken, PackedValue), CapabilityAuthError> {
         validate_worker_id(&request.worker_id)?;
         validate_host_target(&request.host_target)?;
         validate_session_id(&request.session_id)?;
@@ -545,25 +606,19 @@ impl WorkerCapabilityAuthority {
                 record("worker", vec![string(&envelope.worker_id)]),
             ],
         );
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| CapabilityAuthError::AuthorityDenied)?;
-        if guard.active_grants.len() >= MAX_TRACKED_GRANTS {
-            return Err(CapabilityAuthError::CapacityExceeded);
-        }
-        guard.active_grants.push(assertion);
-
-        Ok(IssuedWorkerToken {
-            bearer,
-            token_id,
-            subject_ref: built.subject_ref,
-            context_ref: built.context_ref,
-            key_ref: self.key_ref.clone(),
-            delegation_refs,
-            not_before_ms: request.not_before_ms,
-            expires_at_ms,
-        })
+        Ok((
+            IssuedWorkerToken {
+                bearer,
+                token_id,
+                subject_ref: built.subject_ref,
+                context_ref: built.context_ref,
+                key_ref: self.key_ref.clone(),
+                delegation_refs,
+                not_before_ms: request.not_before_ms,
+                expires_at_ms,
+            },
+            assertion,
+        ))
     }
 
     pub(crate) fn revoke(
@@ -1087,6 +1142,7 @@ fn validate_scoped_resource(resource: &str) -> Result<(), CapabilityAuthError> {
     let suffix = resource
         .strip_prefix("run:")
         .or_else(|| resource.strip_prefix("project:"))
+        .or_else(|| resource.strip_prefix("worker:"))
         .ok_or(CapabilityAuthError::Malformed)?;
     if !valid_scope_segment(suffix) {
         return Err(CapabilityAuthError::Malformed);

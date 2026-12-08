@@ -868,3 +868,62 @@ fn worker_ucan_rejects_tampered_signatures_malformed_envelopes_and_static_worker
         }
     ));
 }
+
+#[test]
+fn stateless_worker_ucan_admits_run_lookup_heartbeat_and_snapshot_routes() {
+    let operator = "a".repeat(64);
+    let legacy_worker = "b".repeat(64);
+    let credentials = test_credentials(
+        &operator,
+        &legacy_worker,
+        Vec::new(),
+        None,
+        crate::access::AccessProfile::default(),
+    );
+
+    let cases = [
+        (
+            "project:kiln-self-ci",
+            WorkerAbility::RunLookup,
+            "GET",
+            "/api/runs?project_id=kiln-self-ci",
+        ),
+        (
+            "worker:heartbeat",
+            WorkerAbility::Heartbeat,
+            "POST",
+            "/api/workers/heartbeat",
+        ),
+        (
+            "project:kiln-self-ci",
+            WorkerAbility::SnapshotRead,
+            "GET",
+            "/api/snapshots/kiln-self-ci/deadbeef",
+        ),
+    ];
+    for (resource, ability, method, target) in cases {
+        let issued = credentials
+            .worker_authority()
+            .issue_stateless_token(&WorkerTokenIssueRequest {
+                worker_id: "worker:local".to_owned(),
+                host_target: "local".to_owned(),
+                session_id: "worker-session".to_owned(),
+                resource: resource.to_owned(),
+                abilities: vec![ability],
+                parent_delegation_refs: Vec::new(),
+                not_before_ms: 10_000,
+                ttl_ms: 60_000,
+            })
+            .unwrap_or_else(|err| unreachable!("stateless UCAN must issue for {target}: {err:?}"));
+        assert!(issued.bearer.starts_with("kiln-ucan.v1."));
+        assert!(!issued.bearer.contains(&legacy_worker));
+        let header = format!("Bearer {}", issued.bearer);
+        assert!(matches!(
+            credentials.authenticate_http_target(Some(&header), None, None, method, target, 20_000),
+            super::HttpAuthDecision::Admitted(principal)
+                if principal.role == crate::engine::Role::Worker
+        ));
+    }
+    // Stateless minting does not grow active_grants on the authority.
+    assert_eq!(credentials.worker_authority().active_grant_count(), 0);
+}
