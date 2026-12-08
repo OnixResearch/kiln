@@ -544,22 +544,135 @@ fn negative_workspace_lint_mutation_fails_closed() -> Result<(), String> {
     Ok(())
 }
 
-/// Standalone Cargo lockfiles committed under `vendor/`; vendored producers are
-/// built through the root workspace lock, so nothing else may appear here.
-const PINNED_VENDOR_CARGO_LOCKS: &[&str] = &[
-    "vendor/basalt/Cargo.lock",
-    "vendor/bounded-exec/Cargo.lock",
-    "vendor/cairn-verifier/Cargo.lock",
-    "vendor/heartwood-canonical/Cargo.lock",
-    "vendor/lattice/crates/lattice-workflow-contract/Cargo.lock",
-    "vendor/lattice/crates/lattice-workflow-contract/transport/Cargo.lock",
-    "vendor/molten-cores/Cargo.lock",
-    "vendor/molten-cores/deps/artifact-binding-core/crates/artifact-binding-core/Cargo.lock",
-    "vendor/molten-cores/deps/schema-identity-core/crates/schema-identity-core/Cargo.lock",
-    "vendor/molten-cores/deps/schema-migration-core/crates/schema-migration-core/Cargo.lock",
-    "vendor/radicle-cob-git-store/Cargo.lock",
-    "vendor/ucan/Cargo.lock",
+/// Standalone Cargo lockfiles committed under `vendor/`, each pinned to the
+/// SHA-256 of its exact committed bytes. Vendored producers are built through
+/// the root workspace lock, so no other lockfile may appear and none of these
+/// may drift (a local build or test rewriting one is a tree mutation).
+const PINNED_VENDOR_CARGO_LOCKS: &[(&str, &str)] = &[
+    (
+        "vendor/basalt/Cargo.lock",
+        "8589cb57217ccd21917ebbc2bf120f9a452d485c8accc7fc1430059311baede5",
+    ),
+    (
+        "vendor/bounded-exec/Cargo.lock",
+        "d9d91cf0ddfe3605746971992dde9e7cd0658f7044322dfa0a5b57c1947e9f04",
+    ),
+    (
+        "vendor/cairn-verifier/Cargo.lock",
+        "3ba1c69d454aff77784c9e64b562d54d50794cb801709fe9d5dc0153b18b178d",
+    ),
+    (
+        "vendor/heartwood-canonical/Cargo.lock",
+        "1e291fa5c6f282e6249eacaeb5092d6ad0a33be330668563ae75df129bdd8aa5",
+    ),
+    (
+        "vendor/lattice/crates/lattice-workflow-contract/Cargo.lock",
+        "2b1833d367e712ee2dc046c00c80e3b1593e7e134ecb32260c36e5a6c92e9a72",
+    ),
+    (
+        "vendor/lattice/crates/lattice-workflow-contract/transport/Cargo.lock",
+        "3ca6b18bd270a91987bb850034d8913cbb0883eea21e52cefd4c8efa485027da",
+    ),
+    (
+        "vendor/molten-cores/Cargo.lock",
+        "bad92821422e9fd33243f6fc85e44488da2ee4454b8f32f18697604eab9136ea",
+    ),
+    (
+        "vendor/molten-cores/deps/artifact-binding-core/crates/artifact-binding-core/Cargo.lock",
+        "bd9a59a7dcc561f696e8c3ee8fc19b26d76d942f2c95f013306af05767dcb6d8",
+    ),
+    (
+        "vendor/molten-cores/deps/schema-identity-core/crates/schema-identity-core/Cargo.lock",
+        "325db29669d9ad19b1ac6c6d2368445b1cb0524aab913803e20be53519bf31aa",
+    ),
+    (
+        "vendor/molten-cores/deps/schema-migration-core/crates/schema-migration-core/Cargo.lock",
+        "20be3f957b0e6a1ab79f0bcba81b281e232504e20c59b1ea3a3bae691a8f6986",
+    ),
+    (
+        "vendor/radicle-cob-git-store/Cargo.lock",
+        "4de2ce9c731569a4241765ca7c5a99f9b09337667dedff89866afbf78c39d2b6",
+    ),
+    (
+        "vendor/ucan/Cargo.lock",
+        "23db40ecebc55e8723ba117106b47213f8f25c1b9982c5497a32771b13de907e",
+    ),
 ];
+
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
+    0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
+    0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
+    0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
+    0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
+    0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
+    0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
+    0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+    0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+/// Minimal pure-Rust SHA-256 (FIPS 180-4) so the drift guard needs no new
+/// dependency; returns lowercase hex.
+fn sha256_hex(data: &[u8]) -> String {
+    let mut state: [u32; 8] = [
+        0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in padded.chunks_exact(64) {
+        let mut w: Vec<u32> = block
+            .chunks_exact(4)
+            .map(|word| word.iter().fold(0u32, |acc, byte| (acc << 8) | u32::from(*byte)))
+            .collect();
+        for t in 16..64usize {
+            let at = |back: usize| w.get(t - back).copied().unwrap_or(0);
+            let (w15, w2) = (at(15), at(2));
+            let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+            let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+            let next = at(16)
+                .wrapping_add(s0)
+                .wrapping_add(at(7))
+                .wrapping_add(s1);
+            w.push(next);
+        }
+        let mut v = state;
+        for (k, wt) in SHA256_K.iter().zip(w.iter()) {
+            let [a, b, c, d, e, f, g, h] = v;
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(*k)
+                .wrapping_add(*wt);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            v = [
+                t1.wrapping_add(t2),
+                a,
+                b,
+                c,
+                d.wrapping_add(t1),
+                e,
+                f,
+                g,
+            ];
+        }
+        for (slot, add) in state.iter_mut().zip(v) {
+            *slot = slot.wrapping_add(add);
+        }
+    }
+    state.iter().map(|word| format!("{word:08x}")).collect()
+}
 
 fn collect_vendor_cargo_locks(
     root: &Path,
@@ -588,19 +701,50 @@ fn collect_vendor_cargo_locks(
     Ok(())
 }
 
-fn validate_vendor_cargo_locks(found: &BTreeSet<String>, pinned: &[&str]) -> Result<(), String> {
+/// Fails closed unless the found lockfile set equals no more than the pinned
+/// set AND every pinned lockfile's bytes (via `read`) hash to its pinned digest.
+fn validate_vendor_cargo_locks(
+    found: &BTreeSet<String>,
+    pinned: &[(&str, &str)],
+    read: &dyn Fn(&str) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
     let unexpected: Vec<&str> = found
         .iter()
         .map(String::as_str)
-        .filter(|path| !pinned.contains(path))
+        .filter(|path| !pinned.iter().any(|(pinned_path, _)| pinned_path == path))
         .collect();
-    if unexpected.is_empty() {
+    if !unexpected.is_empty() {
+        return Err(format!(
+            "unexpected standalone vendor lockfiles (a build or test mutated the tree; delete them): {}",
+            unexpected.join(", ")
+        ));
+    }
+    let mut drifted = Vec::new();
+    for (path, expected) in pinned {
+        match read(path) {
+            Ok(bytes) => {
+                let actual = sha256_hex(&bytes);
+                if actual != *expected {
+                    drifted.push(format!("{path}: expected sha256 {expected}, actual {actual}"));
+                }
+            }
+            Err(err) => drifted.push(format!("{path}: unreadable ({err})")),
+        }
+    }
+    if drifted.is_empty() {
         Ok(())
     } else {
         Err(format!(
-            "unexpected standalone vendor lockfiles (a build or test mutated the tree; delete them): {}",
-            unexpected.join(", ")
+            "vendored Cargo.lock content drifted from pinned hash (restore with `git checkout -- vendor`): {}",
+            drifted.join("; ")
         ))
+    }
+}
+
+fn read_workspace_file(root: &Path) -> impl Fn(&str) -> Result<Vec<u8>, String> + '_ {
+    move |relative| {
+        let path = root.join(relative);
+        fs::read(&path).map_err(|err| format!("failed to read {}: {err}", path.display()))
     }
 }
 
@@ -609,16 +753,35 @@ fn zero_untracked_or_drifted_vendor_lockfiles() -> Result<(), String> {
     let root = workspace_root()?;
     let mut found = BTreeSet::new();
     collect_vendor_cargo_locks(&root, &root.join("vendor"), &mut found)?;
-    validate_vendor_cargo_locks(&found, PINNED_VENDOR_CARGO_LOCKS)
+    validate_vendor_cargo_locks(&found, PINNED_VENDOR_CARGO_LOCKS, &read_workspace_file(&root))
 }
 
 #[test]
-fn negative_vendor_lockfile_ratchet_rejects_unpinned_lockfiles() {
+fn sha256_matches_fips_180_4_vectors() {
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    // 56 bytes: padding spills into a second block.
+    assert_eq!(
+        sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+}
+
+#[test]
+fn negative_vendor_lockfile_ratchet_rejects_unpinned_lockfiles() -> Result<(), String> {
+    let root = workspace_root()?;
+    let read = read_workspace_file(&root);
     let pinned: BTreeSet<String> = PINNED_VENDOR_CARGO_LOCKS
         .iter()
-        .map(|path| (*path).to_owned())
+        .map(|(path, _)| (*path).to_owned())
         .collect();
-    assert!(validate_vendor_cargo_locks(&pinned, PINNED_VENDOR_CARGO_LOCKS).is_ok());
+    validate_vendor_cargo_locks(&pinned, PINNED_VENDOR_CARGO_LOCKS, &read)?;
     for stray in [
         "vendor/cairn/Cargo.lock",
         "vendor/durable-authority-state/Cargo.lock",
@@ -627,12 +790,48 @@ fn negative_vendor_lockfile_ratchet_rejects_unpinned_lockfiles() {
     ] {
         let mut polluted = pinned.clone();
         polluted.insert(stray.to_owned());
-        let refusal = validate_vendor_cargo_locks(&polluted, PINNED_VENDOR_CARGO_LOCKS);
+        let refusal = validate_vendor_cargo_locks(&polluted, PINNED_VENDOR_CARGO_LOCKS, &read);
         assert!(
             refusal.as_ref().is_err_and(|message| message.contains(stray)),
             "{stray} must be rejected, got {refusal:?}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn negative_vendor_lockfile_content_mutation_fails_closed() -> Result<(), String> {
+    let root = workspace_root()?;
+    let real = read_workspace_file(&root);
+    let pinned: BTreeSet<String> = PINNED_VENDOR_CARGO_LOCKS
+        .iter()
+        .map(|(path, _)| (*path).to_owned())
+        .collect();
+    for (victim, expected) in PINNED_VENDOR_CARGO_LOCKS {
+        // Same path set, but one lockfile's bytes differ from the pinned content.
+        let mutated = |path: &str| -> Result<Vec<u8>, String> {
+            let mut bytes = real(path)?;
+            if path == *victim {
+                bytes.extend_from_slice(b"\n# drift\n");
+            }
+            Ok(bytes)
+        };
+        let refusal = validate_vendor_cargo_locks(&pinned, PINNED_VENDOR_CARGO_LOCKS, &mutated);
+        let message = refusal
+            .err()
+            .ok_or_else(|| format!("mutating {victim} must fail closed"))?;
+        if !message.contains(victim) || !message.contains(expected) {
+            return Err(format!(
+                "refusal must name {victim} and its pinned hash {expected}, got {message}"
+            ));
+        }
+        for (other, _) in PINNED_VENDOR_CARGO_LOCKS {
+            if other != victim && message.contains(other) {
+                return Err(format!("refusal for {victim} must not blame {other}: {message}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn scan_dir_for_forbidden_web_ui_assets(dir: &Path, member: &str) -> Result<(), String> {
