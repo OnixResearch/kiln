@@ -11,6 +11,7 @@ pub fn call_get(
             path: path.to_owned(),
             query: query.map(str::to_owned),
             body: Vec::new(),
+            headers: Vec::new(),
             authorization: None,
             if_none_match: None,
         },
@@ -33,6 +34,7 @@ pub fn call_post(
             body: body
                 .map(|value| value.to_string().into_bytes())
                 .unwrap_or_default(),
+            headers: Vec::new(),
             authorization: None,
             if_none_match: None,
         },

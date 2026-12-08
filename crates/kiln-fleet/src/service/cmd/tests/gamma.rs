@@ -205,6 +205,13 @@ fn rejects_invalid_run_options() {
             "--unified",
             "--cluster-bootstrap",
         ],
+        &[
+            "--config",
+            "/etc/kiln/fleet.json",
+            "--unified",
+            "--cluster-peer-api",
+            "b=http://127.0.0.1:8095",
+        ],
     ] {
         assert!(super::super::decode::options::parse_run(&super::args(bad)).is_err());
     }
@@ -254,6 +261,7 @@ fn parses_unified_run_option() {
                 node_id: "a".to_owned(),
                 listen: "127.0.0.1:7101".to_owned(),
                 peers: vec!["b=127.0.0.1:7102".to_owned(), "c=127.0.0.1:7103".to_owned()],
+                peer_apis: Vec::new(),
                 key_file: std::path::PathBuf::from("/run/kiln/cluster.key"),
                 state_dir: None,
                 is_bootstrap: false,
@@ -273,6 +281,10 @@ fn parses_unified_run_option() {
             "b=127.0.0.1:7102",
             "--cluster-peer",
             "c=127.0.0.1:7103",
+            "--cluster-peer-api",
+            "b=http://127.0.0.1:8096",
+            "--cluster-peer-api",
+            "c=http://127.0.0.1:8097",
             "--cluster-key-file",
             "/run/kiln/cluster.key",
             "--cluster-state-dir",
@@ -289,6 +301,10 @@ fn parses_unified_run_option() {
                 node_id: "a".to_owned(),
                 listen: "127.0.0.1:7101".to_owned(),
                 peers: vec!["b=127.0.0.1:7102".to_owned(), "c=127.0.0.1:7103".to_owned()],
+                peer_apis: vec![
+                    "b=http://127.0.0.1:8096".to_owned(),
+                    "c=http://127.0.0.1:8097".to_owned(),
+                ],
                 key_file: std::path::PathBuf::from("/run/kiln/cluster.key"),
                 state_dir: Some(std::path::PathBuf::from("/var/lib/kiln/raft-state")),
                 is_bootstrap: true,

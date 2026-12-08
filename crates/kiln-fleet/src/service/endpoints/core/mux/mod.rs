@@ -25,7 +25,10 @@ impl crate::gateway::core::Service {
         now_ms: u64,
     ) -> crate::http::Response {
         match self.resolve_principal_boxed(machine, None, request, now_ms) {
-            Ok(principal) => self.route_with_principal(&principal, request, now_ms),
+            Ok(principal) => {
+                let response = self.route_with_principal(&principal, request, now_ms);
+                self.maybe_forward_to_leader(machine, None, request, response)
+            }
             Err(response) => response.into_response(),
         }
     }

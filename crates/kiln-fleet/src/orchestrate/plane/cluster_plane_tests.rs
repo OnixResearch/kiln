@@ -10,7 +10,10 @@ use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
 
 use super::cluster::{ClusterKey, ClusterSettings, DEFAULT_SNAPSHOT_THRESHOLD};
-use super::tests::{at, dbg, http_get_json, http_post, limits, test_service, wait_for};
+use super::tests::{
+    at, dbg, http_get_json, http_post, http_post_with_headers, limits, test_service,
+    test_service_with_authority, wait_for,
+};
 use super::{UnifiedPlan, run_with_shutdown};
 
 const NODES: [&str; 3] = ["plane-a", "plane-b", "plane-c"];
@@ -171,12 +174,17 @@ fn cluster_health(planes: &[PlaneNode]) -> Result<Vec<serde_json::Value>, String
         .collect()
 }
 
-/// Index of the leader once every plane agrees on it, its term, and its fence.
+/// Index of the leader once every plane agrees on it, its term, and its fence,
+/// AND the leader reports `leader_ready == true` and `has_quorum == true`.
 fn agreed_leader(health: &[serde_json::Value]) -> Option<usize> {
     let leaders: Vec<usize> = health
         .iter()
         .enumerate()
-        .filter(|(_, cluster)| at(cluster, "/role") == "leader")
+        .filter(|(_, cluster)| {
+            at(cluster, "/role") == "leader"
+                && at(cluster, "/leader_ready") == true
+                && at(cluster, "/has_quorum") == true
+        })
         .map(|(index, _)| index)
         .collect();
     let [leader] = leaders.as_slice() else {
@@ -191,6 +199,28 @@ fn agreed_leader(health: &[serde_json::Value]) -> Option<usize> {
                 && at(cluster, "/fencing_token") == token
         });
     agreed.then_some(*leader)
+}
+
+/// Wait until all `planes` agree on a ready leader (`verify_leader().is_ok()`).
+fn wait_for_ready_leader(planes: &[PlaneNode]) -> Result<(usize, Vec<serde_json::Value>), String> {
+    let mut health = Vec::new();
+    let mut ready_idx = None;
+    wait_for("cluster ready leader agreed", || {
+        health = cluster_health(planes).unwrap_or_default();
+        if let Some(idx) = agreed_leader(&health)
+            && planes
+                .get(idx)
+                .and_then(|plane| plane.service.cluster())
+                .is_some_and(|cluster| cluster.verify_leader().is_ok())
+        {
+            ready_idx = Some(idx);
+            true
+        } else {
+            false
+        }
+    })?;
+    let idx = ready_idx.ok_or("no ready leader")?;
+    Ok((idx, health))
 }
 
 fn claim_body(path: &str) -> serde_json::Value {
@@ -377,7 +407,8 @@ fn claims_committed_by_a_dead_leader_are_enforced_by_its_successor() -> Result<(
                 at(cluster, "/applied_commits") == 1 && at(cluster, "/recent_commits/0/status") == 201
             })
         })
-    })?;
+    })
+    .map_err(|err| format!("{err}; health={:?}", cluster_health(&planes)))?;
     for plane in &planes {
         let held = claims_of(plane, "failover-holder")?;
         assert_eq!(held.len(), 1, "{held:?}");
@@ -488,12 +519,7 @@ fn single_node_unified_plane_reports_cluster_disabled() -> Result<(), String> {
 #[test]
 fn restarted_unified_plane_recovers_durable_raft_state_and_claims() -> Result<(), String> {
     let mut planes = start_planes()?;
-    let mut health = Vec::new();
-    wait_for("cluster leader agreed", || {
-        health = cluster_health(&planes).unwrap_or_default();
-        agreed_leader(&health).is_some()
-    })?;
-    let leader_idx = agreed_leader(&health).ok_or("no leader")?;
+    let (leader_idx, _health) = wait_for_ready_leader(&planes)?;
     let follower_idx = (0..planes.len())
         .find(|idx| *idx != leader_idx)
         .ok_or("no follower")?;
@@ -757,12 +783,7 @@ fn lagging_follower_installs_sqlite_snapshot_and_enforces_pre_compaction_claims_
 fn swarm_merge_train_decision_and_token_mutations_replicate_across_failover() -> Result<(), String>
 {
     let mut planes = start_planes()?;
-    let mut health = Vec::new();
-    wait_for("cluster leader agreed", || {
-        health = cluster_health(&planes).unwrap_or_default();
-        agreed_leader(&health).is_some()
-    })?;
-    let leader_idx = agreed_leader(&health).ok_or("no leader")?;
+    let (leader_idx, health) = wait_for_ready_leader(&planes)?;
     let leader_health = health.get(leader_idx).ok_or("leader health missing")?;
     let old_term = at(leader_health, "/term").as_u64().ok_or("term missing")?;
     let old_token = at(leader_health, "/fencing_token")
@@ -1081,6 +1102,7 @@ fn genesis_bootstrap_seeding_and_unseeded_quorum_fencing() -> Result<(), String>
             method: "POST".to_owned(),
             path: "/v1/claims".to_owned(),
             query: None,
+            headers: Vec::new(),
             authorization: None,
             if_none_match: None,
             body: serde_json::to_vec(&scoped_claim_body(
@@ -1338,6 +1360,7 @@ fn admin_bearer_token_from_non_operator_peer_cannot_escalate_in_cluster_mode() -
         method: "POST".to_owned(),
         path: "/v1/claims".to_owned(),
         query: None,
+        headers: Vec::new(),
         authorization: None,
         if_none_match: None,
         body: scoped_claim_body("onix/kiln", "crates/auth-parity", "owner-session")
@@ -1367,6 +1390,7 @@ fn admin_bearer_token_from_non_operator_peer_cannot_escalate_in_cluster_mode() -
         method: "POST".to_owned(),
         path: format!("/v1/claims/{claim_id}/release"),
         query: None,
+        headers: Vec::new(),
         authorization: None,
         if_none_match: None,
         body: serde_json::json!({ "fence": 1, "note": "unauthorized release attempt" })
@@ -1558,5 +1582,759 @@ fn two_phase_crash_intent_cursor_reconciles_unfinalized_sqlite_commit() -> Resul
         (7, 42),
         "crash after SQLite commit and before cursor finalize must promote pending cursor (7, 42)"
     );
+    Ok(())
+}
+
+fn start_planes_configured(
+    with_peer_api_urls: bool,
+    authority_operator: Option<&str>,
+) -> Result<Vec<PlaneNode>, String> {
+    let raft_listeners = NODES
+        .iter()
+        .map(|_| TcpListener::bind("127.0.0.1:0"))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(dbg)?;
+    let peer_addresses: Vec<SocketAddr> = raft_listeners
+        .iter()
+        .map(TcpListener::local_addr)
+        .collect::<Result<_, _>>()
+        .map_err(dbg)?;
+    let api_addresses: Vec<SocketAddr> = if with_peer_api_urls {
+        let reservations = NODES
+            .iter()
+            .map(|_| TcpListener::bind("127.0.0.1:0"))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(dbg)?;
+        reservations
+            .iter()
+            .map(TcpListener::local_addr)
+            .collect::<Result<_, _>>()
+            .map_err(dbg)?
+    } else {
+        vec![SocketAddr::from(([127, 0, 0, 1], 0)); NODES.len()]
+    };
+    let peer_api_urls: BTreeMap<String, String> = if with_peer_api_urls {
+        NODES
+            .iter()
+            .zip(&api_addresses)
+            .map(|(node, addr)| ((*node).to_owned(), format!("http://{addr}")))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+
+    let mut planes = Vec::new();
+    for (index, listener) in raft_listeners.into_iter().enumerate() {
+        let node_id = *NODES.get(index).ok_or("node id missing")?;
+        let listen = *peer_addresses.get(index).ok_or("address missing")?;
+        let api_addr = *api_addresses.get(index).ok_or("api address missing")?;
+        let peers: BTreeMap<String, SocketAddr> = NODES
+            .iter()
+            .zip(&peer_addresses)
+            .filter(|(peer, _)| **peer != node_id)
+            .map(|(peer, address)| ((*peer).to_owned(), *address))
+            .collect();
+        let dir = tempfile::tempdir().map_err(dbg)?;
+        let settings = ClusterSettings::new(
+            node_id,
+            listen,
+            peers.clone(),
+            ClusterKey::derive(SECRET).map_err(dbg)?,
+        )
+        .with_peer_api_urls(peer_api_urls.clone())
+        .with_state_dir(dir.path().join("raft-state"))
+        .with_snapshot_threshold_entries(DEFAULT_SNAPSHOT_THRESHOLD)
+        .with_bootstrap(index == 0)
+        .with_listener(listener);
+        let service = test_service_with_authority(dir.path(), authority_operator)?;
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let plan = UnifiedPlan {
+            service: Arc::clone(&service),
+            addresses: vec![api_addr],
+            limits: limits(),
+            has_wal: true,
+            cluster: Some(settings),
+        };
+        let supervisor = std::thread::spawn(move || run_with_shutdown(plan, shutdown_rx));
+        wait_for("plane readiness", || {
+            service
+                .control_plane_snapshot()
+                .is_some_and(|snapshot| at(&snapshot, "/ready") == true)
+        })?;
+        let snapshot = service
+            .control_plane_snapshot()
+            .ok_or("control plane status missing")?;
+        let address = at(&snapshot, "/bound/0")
+            .as_str()
+            .ok_or("bound address missing")?
+            .to_owned();
+        planes.push(PlaneNode {
+            node_id: node_id.to_owned(),
+            peer_addr: listen,
+            peers,
+            snapshot_threshold: DEFAULT_SNAPSHOT_THRESHOLD,
+            service,
+            shutdown,
+            supervisor,
+            address,
+            dir,
+        });
+    }
+    Ok(planes)
+}
+
+#[test]
+fn follower_forwards_claims_and_machine_status_transparently_to_leader() -> Result<(), String> {
+    let planes = start_planes_configured(true, Some("britton-desktop"))?;
+    let (leader_idx, _health) = wait_for_ready_leader(&planes)?;
+    let follower_idx = (0..planes.len())
+        .find(|idx| *idx != leader_idx)
+        .ok_or("no follower")?;
+    let leader = planes.get(leader_idx).ok_or("leader missing")?;
+    let follower = planes.get(follower_idx).ok_or("follower missing")?;
+
+    // 1. POST /v1/claims sent to FOLLOWER succeeds (201) via transparent forwarding to leader.
+    let (status, created) = http_post(
+        &follower.address,
+        "/v1/claims",
+        &scoped_claim_body("onix/kiln", "crates/forward-e2e", "forward-session"),
+    )?;
+    assert_eq!(status, 201, "forwarded claim acquire: {created}");
+    assert_eq!(
+        at(&created, "/cluster_commit/leader_node"),
+        leader.node_id,
+        "claim must commit on leader: {created}"
+    );
+    let claim_id = at(&created, "/claim/identity")
+        .as_str()
+        .ok_or("claim identity missing")?
+        .to_owned();
+    let fence = at(&created, "/claim/fence")
+        .as_u64()
+        .ok_or("claim fence missing")?;
+
+    wait_for("forwarded claim replicates to all 3 voters", || {
+        planes
+            .iter()
+            .all(|plane| claims_of(plane, "forward-session").is_ok_and(|list| list.len() == 1))
+    })?;
+
+    // 2. POST /v1/claims/{id}/renew sent to FOLLOWER succeeds (200).
+    let (renew_status, renewed) = http_post(
+        &follower.address,
+        &format!("/v1/claims/{claim_id}/renew"),
+        &serde_json::json!({ "fence": fence, "lease_minutes": 10 }),
+    )?;
+    assert_eq!(renew_status, 200, "forwarded claim renew: {renewed}");
+
+    // 3. POST /v1/claims/{id}/release sent to FOLLOWER succeeds (200) and replicates.
+    let (release_status, released) = http_post(
+        &follower.address,
+        &format!("/v1/claims/{claim_id}/release"),
+        &serde_json::json!({ "fence": fence, "note": "released via follower" }),
+    )?;
+    assert_eq!(release_status, 200, "forwarded claim release: {released}");
+    wait_for("forwarded release replicates to all 3 voters", || {
+        planes
+            .iter()
+            .all(|plane| claims_of(plane, "forward-session").is_ok_and(|list| list.is_empty()))
+    })?;
+
+    // 4. POST /v1/machines/{name}/status sent to FOLLOWER succeeds (200) and replicates.
+    let status_body = serde_json::json!({
+        "observed_rev": "abc123def456",
+        "observed_generation": 9,
+        "system_path": "/nix/store/fake-system-9",
+        "conditions": [],
+    });
+    let (machine_status_code, machine_resp) = http_post(
+        &follower.address,
+        "/v1/machines/britton-desktop/status",
+        &status_body,
+    )?;
+    assert_eq!(
+        machine_status_code, 200,
+        "forwarded machine status: {machine_resp}"
+    );
+    assert_eq!(
+        at(&machine_resp, "/report/status/observed_rev"),
+        "abc123def456"
+    );
+    wait_for("forwarded machine status replicates to all 3 voters", || {
+        planes.iter().all(|plane| {
+            http_get_json(&plane.address, "/v1/machines/drift")
+                .ok()
+                .is_some_and(|(code, doc)| {
+                    code == 200
+                        && at(&doc, "/machines/britton-desktop/status/observed_rev")
+                            == "abc123def456"
+                })
+        })
+    })?;
+
+    for plane in planes {
+        stop_plane(plane)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn non_operator_forwarded_through_follower_cannot_escalate_on_leader() -> Result<(), String> {
+    let planes = start_planes_configured(true, Some("britton-desktop"))?;
+    let (leader_idx, _health) = wait_for_ready_leader(&planes)?;
+    let follower_idx = (0..planes.len())
+        .find(|idx| *idx != leader_idx)
+        .ok_or("no follower")?;
+    let follower = planes.get(follower_idx).ok_or("follower missing")?;
+
+    // First prove that `worker-host` CAN reach the leader via follower forwarding
+    // for a non-operator action on its own machine (`POST /v1/machines/worker-host/status`).
+    let own_status_req = crate::http::Request {
+        method: "POST".to_owned(),
+        path: "/v1/machines/worker-host/status".to_owned(),
+        query: None,
+        body: serde_json::json!({
+            "observed_rev": "worker-rev-1",
+            "observed_generation": 1,
+            "system_path": "/nix/store/worker-1",
+            "conditions": [],
+        })
+        .to_string()
+        .into_bytes(),
+        headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+        authorization: None,
+        if_none_match: None,
+    };
+    let own_resp = follower
+        .service
+        .route("worker-host", &own_status_req, (follower.service.clock)());
+    assert_eq!(
+        own_resp.status, 200,
+        "worker-host reporting own status via follower must succeed: {}",
+        own_resp.body
+    );
+
+    // Now `worker-host` (non-operator) attempts an operator-only mutation (reporting
+    // status for ANOTHER host `aspen1`) via the follower. Even though the follower
+    // connects to the leader over loopback `127.0.0.1` (which would otherwise map to
+    // operator `britton-desktop`), the leader MUST authenticate the forwarded
+    // `worker-host` identity and reject with 403!
+    let foreign_status_req = crate::http::Request {
+        method: "POST".to_owned(),
+        path: "/v1/machines/aspen1/status".to_owned(),
+        query: None,
+        body: serde_json::json!({
+            "observed_rev": "escalated-rev",
+            "observed_generation": 99,
+            "system_path": "/nix/store/escalated",
+            "conditions": [],
+        })
+        .to_string()
+        .into_bytes(),
+        headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+        authorization: None,
+        if_none_match: None,
+    };
+    let denied = follower
+        .service
+        .route("worker-host", &foreign_status_req, (follower.service.clock)());
+    assert_eq!(
+        denied.status, 403,
+        "non-operator forwarded through follower must be rejected by leader: {}",
+        denied.body
+    );
+
+    // Also acquire a claim as `britton-desktop`, then verify `worker-host` forwarded
+    // through the follower cannot release it (must get 403, not escalated to operator).
+    let (created_code, created) = http_post(
+        &follower.address,
+        "/v1/claims",
+        &scoped_claim_body("onix/kiln", "crates/no-escalate", "op-session"),
+    )?;
+    assert_eq!(created_code, 201, "{created}");
+    let claim_id = at(&created, "/claim/identity")
+        .as_str()
+        .ok_or("claim identity missing")?
+        .to_owned();
+    let release_req = crate::http::Request {
+        method: "POST".to_owned(),
+        path: format!("/v1/claims/{claim_id}/release"),
+        query: None,
+        body: serde_json::json!({ "fence": 1, "note": "unauthorized forwarded release" })
+            .to_string()
+            .into_bytes(),
+        headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+        authorization: None,
+        if_none_match: None,
+    };
+    let denied_release = follower
+        .service
+        .route("worker-host", &release_req, (follower.service.clock)());
+    assert_eq!(
+        denied_release.status, 403,
+        "non-operator forwarded claim release must be rejected by leader: {}",
+        denied_release.body
+    );
+
+    for plane in planes {
+        stop_plane(plane)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn spoofed_forward_headers_rejected_by_leader_even_from_operator_ip() -> Result<(), String> {
+    let planes = start_planes_configured(true, Some("britton-desktop"))?;
+    let (leader_idx, _health) = wait_for_ready_leader(&planes)?;
+    let follower_idx = (0..planes.len())
+        .find(|idx| *idx != leader_idx)
+        .ok_or("no follower")?;
+    let leader = planes.get(leader_idx).ok_or("leader missing")?;
+    let follower = planes.get(follower_idx).ok_or("follower missing")?;
+
+    let body = scoped_claim_body("onix/kiln", "crates/spoofed", "spoof-session");
+    let now = (leader.service.clock)();
+    let ts_now = now.to_string();
+    let key = ClusterKey::derive(SECRET).map_err(dbg)?;
+
+    // 1. Forged MAC sent directly to leader from loopback (operator IP).
+    let (code_bad_mac, resp_bad_mac) = http_post_with_headers(
+        &leader.address,
+        "/v1/claims",
+        &[
+            ("X-Kiln-Cluster-Forward-Hop", "1"),
+            ("X-Kiln-Cluster-Forward-Node", &follower.node_id),
+            ("X-Kiln-Cluster-Forward-Ts", &ts_now),
+            (
+                "X-Kiln-Cluster-Forward-Nonce",
+                "11111111111111111111111111111111",
+            ),
+            ("X-Kiln-Cluster-Forward-Peer", "britton-desktop"),
+            (
+                "X-Kiln-Cluster-Forward-Mac",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            ),
+        ],
+        &body,
+    )?;
+    assert_eq!(code_bad_mac, 403, "{resp_bad_mac}");
+    assert_eq!(at(&resp_bad_mac, "/code"), "fleet_cluster_forward_auth");
+
+    // 2. Partial forward header (must fail closed, NEVER fall back to loopback operator!).
+    let (code_partial, resp_partial) = http_post_with_headers(
+        &leader.address,
+        "/v1/claims",
+        &[("X-Kiln-Cluster-Forward-Peer", "britton-desktop")],
+        &body,
+    )?;
+    assert_eq!(code_partial, 403, "{resp_partial}");
+    assert_eq!(at(&resp_partial, "/code"), "fleet_cluster_forward_auth");
+
+    // 3. Self-signed request claiming `node == leader.node_id` (must fail closed!).
+    let payload_bytes = body.to_string().into_bytes();
+    let self_nonce = "22222222222222222222222222222222";
+    let self_mac = super::cluster::forward::compute_forward_mac(
+        &key,
+        &super::cluster::forward::ForwardMacInput {
+            forwarding_node_id: &leader.node_id,
+            target_node_id: &leader.node_id,
+            ts_ms: now,
+            hop: "1",
+            nonce: self_nonce,
+            peer_machine: "britton-desktop",
+            peer_user_login: None,
+            method: "POST",
+            path: "/v1/claims",
+            query: None,
+            body: &payload_bytes,
+            authorization: None,
+            content_type: Some("application/json"),
+        },
+    )
+    .to_hex()
+    .to_string();
+    let (code_self, resp_self) = http_post_with_headers(
+        &leader.address,
+        "/v1/claims",
+        &[
+            ("X-Kiln-Cluster-Forward-Hop", "1"),
+            ("X-Kiln-Cluster-Forward-Node", &leader.node_id),
+            ("X-Kiln-Cluster-Forward-Ts", &ts_now),
+            ("X-Kiln-Cluster-Forward-Nonce", self_nonce),
+            ("X-Kiln-Cluster-Forward-Peer", "britton-desktop"),
+            ("X-Kiln-Cluster-Forward-Mac", &self_mac),
+        ],
+        &body,
+    )?;
+    assert_eq!(code_self, 403, "{resp_self}");
+    assert_eq!(at(&resp_self, "/code"), "fleet_cluster_forward_auth");
+
+    // 4. Stale timestamp (>30s old) even with valid cluster MAC.
+    let stale_ts = now.saturating_sub(60_000);
+    let stale_ts_str = stale_ts.to_string();
+    let stale_nonce = "33333333333333333333333333333333";
+    let stale_mac = super::cluster::forward::compute_forward_mac(
+        &key,
+        &super::cluster::forward::ForwardMacInput {
+            forwarding_node_id: &follower.node_id,
+            target_node_id: &leader.node_id,
+            ts_ms: stale_ts,
+            hop: "1",
+            nonce: stale_nonce,
+            peer_machine: "britton-desktop",
+            peer_user_login: None,
+            method: "POST",
+            path: "/v1/claims",
+            query: None,
+            body: &payload_bytes,
+            authorization: None,
+            content_type: Some("application/json"),
+        },
+    )
+    .to_hex()
+    .to_string();
+    let (code_stale, resp_stale) = http_post_with_headers(
+        &leader.address,
+        "/v1/claims",
+        &[
+            ("X-Kiln-Cluster-Forward-Hop", "1"),
+            ("X-Kiln-Cluster-Forward-Node", &follower.node_id),
+            ("X-Kiln-Cluster-Forward-Ts", &stale_ts_str),
+            ("X-Kiln-Cluster-Forward-Nonce", stale_nonce),
+            ("X-Kiln-Cluster-Forward-Peer", "britton-desktop"),
+            ("X-Kiln-Cluster-Forward-Mac", &stale_mac),
+        ],
+        &body,
+    )?;
+    assert_eq!(code_stale, 403, "{resp_stale}");
+    assert_eq!(at(&resp_stale, "/code"), "fleet_cluster_forward_auth");
+
+    // 5. Stripping `Authorization` from a validly signed forwarded request fails MAC.
+    let auth_strip_nonce = "44444444444444444444444444444444";
+    let auth_strip_mac = super::cluster::forward::compute_forward_mac(
+        &key,
+        &super::cluster::forward::ForwardMacInput {
+            forwarding_node_id: &follower.node_id,
+            target_node_id: &leader.node_id,
+            ts_ms: now,
+            hop: "1",
+            nonce: auth_strip_nonce,
+            peer_machine: "britton-desktop",
+            peer_user_login: None,
+            method: "POST",
+            path: "/v1/claims",
+            query: None,
+            body: &payload_bytes,
+            authorization: Some("Bearer kft_stripped_token"),
+            content_type: Some("application/json"),
+        },
+    )
+    .to_hex()
+    .to_string();
+    let (code_auth_strip, resp_auth_strip) = http_post_with_headers(
+        &leader.address,
+        "/v1/claims",
+        &[
+            ("X-Kiln-Cluster-Forward-Hop", "1"),
+            ("X-Kiln-Cluster-Forward-Node", &follower.node_id),
+            ("X-Kiln-Cluster-Forward-Ts", &ts_now),
+            ("X-Kiln-Cluster-Forward-Nonce", auth_strip_nonce),
+            ("X-Kiln-Cluster-Forward-Peer", "britton-desktop"),
+            ("X-Kiln-Cluster-Forward-Mac", &auth_strip_mac),
+        ],
+        &body,
+    )?;
+    assert_eq!(
+        code_auth_strip, 403,
+        "stripping Authorization must invalidate forward MAC: {resp_auth_strip}"
+    );
+    assert_eq!(at(&resp_auth_strip, "/code"), "fleet_cluster_forward_auth");
+
+    // 6. Cross-target replay: MAC signed for a different target voter (`follower.node_id`)
+    // sent directly to `leader.address` must fail MAC verification.
+    let other_follower_id = planes
+        .iter()
+        .find(|p| p.node_id != leader.node_id && p.node_id != follower.node_id)
+        .ok_or("second follower missing")?
+        .node_id
+        .clone();
+    let cross_target_nonce = "55555555555555555555555555555555";
+    let cross_target_mac = super::cluster::forward::compute_forward_mac(
+        &key,
+        &super::cluster::forward::ForwardMacInput {
+            forwarding_node_id: &follower.node_id,
+            target_node_id: &other_follower_id,
+            ts_ms: now,
+            hop: "1",
+            nonce: cross_target_nonce,
+            peer_machine: "britton-desktop",
+            peer_user_login: None,
+            method: "POST",
+            path: "/v1/claims",
+            query: None,
+            body: &payload_bytes,
+            authorization: None,
+            content_type: Some("application/json"),
+        },
+    )
+    .to_hex()
+    .to_string();
+    let (code_cross_target, resp_cross_target) = http_post_with_headers(
+        &leader.address,
+        "/v1/claims",
+        &[
+            ("X-Kiln-Cluster-Forward-Hop", "1"),
+            ("X-Kiln-Cluster-Forward-Node", &follower.node_id),
+            ("X-Kiln-Cluster-Forward-Ts", &ts_now),
+            ("X-Kiln-Cluster-Forward-Nonce", cross_target_nonce),
+            ("X-Kiln-Cluster-Forward-Peer", "britton-desktop"),
+            ("X-Kiln-Cluster-Forward-Mac", &cross_target_mac),
+        ],
+        &body,
+    )?;
+    assert_eq!(
+        code_cross_target, 403,
+        "cross-target replay must fail forward MAC: {resp_cross_target}"
+    );
+    assert_eq!(at(&resp_cross_target, "/code"), "fleet_cluster_forward_auth");
+
+    // Confirm zero spoofed claims were created so far.
+    assert!(claims_of(leader, "spoof-session")?.is_empty());
+
+    // 7. Nonce replay protection: a validly signed forwarded request succeeds once (201),
+    // and replaying the exact same request (same nonce) is rejected with 403.
+    let replay_body = scoped_claim_body("onix/kiln", "crates/replay-once", "replay-session");
+    let replay_bytes = replay_body.to_string().into_bytes();
+    let replay_nonce = "66666666666666666666666666666666";
+    let replay_mac = super::cluster::forward::compute_forward_mac(
+        &key,
+        &super::cluster::forward::ForwardMacInput {
+            forwarding_node_id: &follower.node_id,
+            target_node_id: &leader.node_id,
+            ts_ms: now,
+            hop: "1",
+            nonce: replay_nonce,
+            peer_machine: "britton-desktop",
+            peer_user_login: None,
+            method: "POST",
+            path: "/v1/claims",
+            query: None,
+            body: &replay_bytes,
+            authorization: None,
+            content_type: Some("application/json"),
+        },
+    )
+    .to_hex()
+    .to_string();
+    let replay_headers = [
+        ("X-Kiln-Cluster-Forward-Hop", "1"),
+        ("X-Kiln-Cluster-Forward-Node", follower.node_id.as_str()),
+        ("X-Kiln-Cluster-Forward-Ts", ts_now.as_str()),
+        ("X-Kiln-Cluster-Forward-Nonce", replay_nonce),
+        ("X-Kiln-Cluster-Forward-Peer", "britton-desktop"),
+        ("X-Kiln-Cluster-Forward-Mac", replay_mac.as_str()),
+    ];
+    let (code_first, resp_first) =
+        http_post_with_headers(&leader.address, "/v1/claims", &replay_headers, &replay_body)?;
+    assert_eq!(
+        code_first, 201,
+        "first validly signed forwarded request must succeed: {resp_first}"
+    );
+    let (code_replay, resp_replay) =
+        http_post_with_headers(&leader.address, "/v1/claims", &replay_headers, &replay_body)?;
+    assert_eq!(
+        code_replay, 403,
+        "replaying exact same forward nonce must be rejected: {resp_replay}"
+    );
+    assert_eq!(at(&resp_replay, "/code"), "fleet_cluster_forward_auth");
+
+    for plane in planes {
+        stop_plane(plane)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn already_forwarded_request_at_follower_returns_503_without_looping() -> Result<(), String> {
+    let planes = start_planes_configured(true, Some("britton-desktop"))?;
+    let (leader_idx, _health) = wait_for_ready_leader(&planes)?;
+    let followers: Vec<&PlaneNode> = planes
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| *idx != leader_idx)
+        .map(|(_, plane)| plane)
+        .collect();
+    let follower_a = *followers.first().ok_or("follower A missing")?;
+    let follower_b = *followers.get(1).ok_or("follower B missing")?;
+
+    let body = scoped_claim_body("onix/kiln", "crates/hop-guard", "hop-session");
+    let payload_bytes = body.to_string().into_bytes();
+    let now = (follower_a.service.clock)();
+    let ts_str = now.to_string();
+    let key = ClusterKey::derive(SECRET).map_err(dbg)?;
+    let hop_nonce = "77777777777777777777777777777777";
+    let mac = super::cluster::forward::compute_forward_mac(
+        &key,
+        &super::cluster::forward::ForwardMacInput {
+            forwarding_node_id: &follower_b.node_id,
+            target_node_id: &follower_a.node_id,
+            ts_ms: now,
+            hop: "1",
+            nonce: hop_nonce,
+            peer_machine: "britton-desktop",
+            peer_user_login: None,
+            method: "POST",
+            path: "/v1/claims",
+            query: None,
+            body: &payload_bytes,
+            authorization: None,
+            content_type: Some("application/json"),
+        },
+    )
+    .to_hex()
+    .to_string();
+
+    // A legitimately signed hop-1 request arriving at a follower (e.g. during leadership
+    // churn) MUST NOT forward a second time — it must return 503 fleet_cluster_not_leader.
+    let (status, resp) = http_post_with_headers(
+        &follower_a.address,
+        "/v1/claims",
+        &[
+            ("X-Kiln-Cluster-Forward-Hop", "1"),
+            ("X-Kiln-Cluster-Forward-Node", &follower_b.node_id),
+            ("X-Kiln-Cluster-Forward-Ts", &ts_str),
+            ("X-Kiln-Cluster-Forward-Nonce", hop_nonce),
+            ("X-Kiln-Cluster-Forward-Peer", "britton-desktop"),
+            ("X-Kiln-Cluster-Forward-Mac", &mac),
+        ],
+        &body,
+    )?;
+    assert_eq!(status, 503, "hop-1 request at follower must not forward: {resp}");
+    assert_eq!(at(&resp, "/code"), "fleet_cluster_not_leader");
+    assert!(claims_of(follower_a, "hop-session")?.is_empty());
+
+    for plane in planes {
+        stop_plane(plane)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn dispatcher_claim_specific_work_requires_authority_operator_on_voters() -> Result<(), String> {
+    // 1. Without `authority_operator`, `InternalDispatchOp::ClaimSpecificWork` fails
+    // with `no authority profile selected`.
+    let no_auth_planes = start_planes_configured(false, None)?;
+    let mut no_auth_health = Vec::new();
+    wait_for("no-authority cluster leader agreed", || {
+        no_auth_health = cluster_health(&no_auth_planes).unwrap_or_default();
+        agreed_leader(&no_auth_health).is_some()
+    })?;
+    let no_auth_leader_idx = agreed_leader(&no_auth_health).ok_or("no leader")?;
+    let no_auth_leader = no_auth_planes
+        .get(no_auth_leader_idx)
+        .ok_or("no-auth leader missing")?;
+    let (no_auth_admit_status, no_auth_admitted) = http_post(
+        &no_auth_leader.address,
+        "/v1/work/admit",
+        &serde_json::json!({
+            "repository": "onix/kiln",
+            "title": "Unconfigured authority work item",
+            "requested_outcome": "Prove ClaimSpecificWork fails without authority_operator",
+            "priority": 100,
+            "permitted_paths": ["crates/kiln-fleet"],
+            "interactive": false,
+            "budget_attempts": 2,
+        }),
+    )?;
+    assert_eq!(no_auth_admit_status, 201, "no-auth work admit: {no_auth_admitted}");
+    let no_auth_work_id = kiln_types::ContentId::from_blake3_hex(
+        at(&no_auth_admitted, "/work_id")
+            .as_str()
+            .ok_or("work_id missing in no-auth admit response")?,
+    )
+    .map_err(|err| err.message)?;
+    let missing_auth_op = crate::gateway::core::mux::dispatch_op::InternalDispatchOp::ClaimSpecificWork {
+        work_identity: no_auth_work_id,
+        lease_ms: 60_000,
+    };
+    let err = no_auth_leader
+        .service
+        .replicate_dispatch_op::<Option<kiln_impl_core::ImplementationAttempt>>(
+            &missing_auth_op,
+            (no_auth_leader.service.clock)(),
+        )
+        .err()
+        .ok_or("ClaimSpecificWork must fail when authority_operator is absent")?;
+    assert!(
+        err.contains("no authority profile selected"),
+        "expected 'no authority profile selected', got: {err}"
+    );
+    for plane in no_auth_planes {
+        stop_plane(plane)?;
+    }
+
+    // 2. With `authority_operator` configured on all 3 voters, admitting work and
+    // claiming it via `InternalDispatchOp::ClaimSpecificWork` succeeds and replicates.
+    let auth_planes = start_planes_configured(true, Some("britton-desktop"))?;
+    let mut auth_health = Vec::new();
+    wait_for("authority cluster leader agreed", || {
+        auth_health = cluster_health(&auth_planes).unwrap_or_default();
+        agreed_leader(&auth_health).is_some()
+    })?;
+    let leader_idx = agreed_leader(&auth_health).ok_or("no leader")?;
+    let leader = auth_planes.get(leader_idx).ok_or("leader missing")?;
+
+    let (admit_status, admitted) = http_post(
+        &leader.address,
+        "/v1/work/admit",
+        &serde_json::json!({
+            "repository": "onix/kiln",
+            "title": "Regression test work item",
+            "requested_outcome": "Verify ClaimSpecificWork with authority_operator",
+            "priority": 100,
+            "permitted_paths": ["crates/kiln-fleet"],
+            "interactive": false,
+            "budget_attempts": 2,
+        }),
+    )?;
+    assert_eq!(admit_status, 201, "work admit: {admitted}");
+    let work_id_str = at(&admitted, "/work_id")
+        .as_str()
+        .ok_or("work_id missing in admit response")?
+        .to_owned();
+    let work_identity =
+        kiln_types::ContentId::from_blake3_hex(&work_id_str).map_err(|e| e.message)?;
+
+    let claim_op = crate::gateway::core::mux::dispatch_op::InternalDispatchOp::ClaimSpecificWork {
+        work_identity: work_identity.clone(),
+        lease_ms: 60_000,
+    };
+    let claimed = leader
+        .service
+        .replicate_dispatch_op::<Option<kiln_impl_core::ImplementationAttempt>>(
+            &claim_op,
+            (leader.service.clock)(),
+        )?
+        .flatten()
+        .ok_or("ClaimSpecificWork returned None for admitted work")?;
+    assert_eq!(claimed.work_identity, work_identity);
+
+    wait_for("ClaimSpecificWork replicates to all 3 voters cleanly", || {
+        auth_planes.iter().all(|plane| {
+            http_get_json(&plane.address, "/v1/attempts")
+                .ok()
+                .is_some_and(|(code, doc)| {
+                    code == 200
+                        && at(&doc, "/attempts").as_array().is_some_and(|attempts| {
+                            attempts.iter().any(|a| at(a, "/work") == work_id_str)
+                        })
+                })
+        }) && cluster_health(&auth_planes)
+            .is_ok_and(|all| all.iter().all(|c| at(c, "/apply_halted").is_null()))
+    })?;
+
+    for plane in auth_planes {
+        stop_plane(plane)?;
+    }
     Ok(())
 }

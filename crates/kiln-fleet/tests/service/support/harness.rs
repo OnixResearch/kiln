@@ -160,6 +160,7 @@ pub(crate) fn request(
         body: body
             .map(|value| value.to_string().into_bytes())
             .unwrap_or_default(),
+        headers: Vec::new(),
         authorization: None,
         if_none_match: None,
     }

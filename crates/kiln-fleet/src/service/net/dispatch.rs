@@ -24,13 +24,21 @@ pub(super) async fn route_async_request(
     }
 
     let is_read = super::query::is_read_method(&request.method);
+    let use_read_pool = is_read
+        || ctx
+            .service
+            .cluster()
+            .is_some_and(|cluster| !cluster.is_leader());
     let peer_ip = peer.ip();
     let service = std::sync::Arc::clone(&ctx.service);
 
     // Note: `service.handle` invokes `service.notify_watch()` on non-GET 2xx
     // responses, publishing real typed `WatchEvent` deltas from `fleet_watch_log`
-    // onto the shared `WatchHub`.
-    let outcome = if is_read {
+    // onto the shared `WatchHub`. Followers never mutate SQLite inside HTTP
+    // handlers (replicated mutations forward to the leader and apply on Raft's
+    // dedicated apply thread), so running follower requests on the concurrent
+    // reader pool avoids writer-permit head-of-line blocking during forwarding.
+    let outcome = if use_read_pool {
         ctx.pool
             .read(move || service.handle(peer_ip, &request))
             .await
@@ -73,6 +81,7 @@ async fn handle_live_sse_watch(
             .as_deref()
             .map(super::query::rewrite_watch_replay_params),
         body: request.body,
+        headers: request.headers,
         authorization: request.authorization,
         if_none_match: request.if_none_match,
     };

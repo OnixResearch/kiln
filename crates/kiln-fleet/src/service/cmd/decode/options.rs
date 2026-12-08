@@ -5,6 +5,7 @@ pub(in crate::service::cmd) fn parse_run(
 ) -> Result<super::super::args::RunOptions, super::super::args::Usage> {
     let mut parsed = super::super::args::Flags::new();
     let mut cluster_peers = Vec::new();
+    let mut cluster_peer_apis = Vec::new();
     let mut is_legacy_sync = false;
     let mut is_unified = false;
     let mut is_wal_allowed = true;
@@ -59,6 +60,12 @@ pub(in crate::service::cmd) fn parse_run(
                     .ok_or_else(|| super::super::args::Usage(format!("{arg} needs a value")))?;
                 cluster_peers.push(value.clone());
             }
+            "--cluster-peer-api" => {
+                let value = iterator
+                    .next()
+                    .ok_or_else(|| super::super::args::Usage(format!("{arg} needs a value")))?;
+                cluster_peer_apis.push(value.clone());
+            }
             other => {
                 return Err(super::super::args::Usage(format!(
                     "unknown argument {other}"
@@ -72,7 +79,8 @@ pub(in crate::service::cmd) fn parse_run(
         ));
     }
     let config = std::path::PathBuf::from(super::super::args::required(&parsed, "--config")?);
-    let cluster = parse_cluster_flags(&parsed, cluster_peers, is_cluster_bootstrap)?;
+    let cluster =
+        parse_cluster_flags(&parsed, cluster_peers, cluster_peer_apis, is_cluster_bootstrap)?;
     if cluster.is_some() && !is_unified {
         return Err(super::super::args::Usage(
             "--cluster-* flags require --unified".into(),
@@ -90,11 +98,12 @@ pub(in crate::service::cmd) fn parse_run(
 
 /// All-or-none: `--cluster-node-id`, `--cluster-listen`, `--cluster-key-file`
 /// and at least two `--cluster-peer` values, or none of them. Optional
-/// `--cluster-state-dir` and `--cluster-bootstrap` are only valid when cluster
-/// mode is active.
+/// `--cluster-peer-api`, `--cluster-state-dir`, and `--cluster-bootstrap` are
+/// only valid when cluster mode is active.
 fn parse_cluster_flags(
     parsed: &super::super::args::Flags,
     peers: Vec<String>,
+    peer_apis: Vec<String>,
     is_bootstrap: bool,
 ) -> Result<Option<super::super::args::ClusterFlags>, super::super::args::Usage> {
     const SINGLE: [&str; 3] = ["--cluster-node-id", "--cluster-listen", "--cluster-key-file"];
@@ -105,7 +114,12 @@ fn parse_cluster_flags(
     let state_dir = parsed
         .get("--cluster-state-dir")
         .map(std::path::PathBuf::from);
-    if present == 0 && peers.is_empty() && state_dir.is_none() && !is_bootstrap {
+    if present == 0
+        && peers.is_empty()
+        && peer_apis.is_empty()
+        && state_dir.is_none()
+        && !is_bootstrap
+    {
         return Ok(None);
     }
     if present != SINGLE.len() {
@@ -123,6 +137,7 @@ fn parse_cluster_flags(
         node_id: super::super::args::required(parsed, "--cluster-node-id")?,
         listen: super::super::args::required(parsed, "--cluster-listen")?,
         peers,
+        peer_apis,
         key_file: std::path::PathBuf::from(super::super::args::required(
             parsed,
             "--cluster-key-file",

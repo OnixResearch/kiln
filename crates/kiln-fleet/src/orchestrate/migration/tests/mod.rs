@@ -75,6 +75,7 @@ pub(super) fn send_route(
             path: path.into(),
             query: None,
             body: body.to_vec(),
+            headers: Vec::new(),
             authorization: None,
             if_none_match: None,
         },

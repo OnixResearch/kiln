@@ -38,6 +38,7 @@
 
 mod driver;
 pub(crate) mod fence;
+pub(crate) mod forward;
 mod node;
 mod storage;
 mod wire;
@@ -242,6 +243,9 @@ pub struct ClusterSettings {
     pub listen: SocketAddr,
     /// Every other voter's node id and peer address.
     pub peers: BTreeMap<String, SocketAddr>,
+    /// Optional voter API base URLs (`http://host:port`) used for transparent
+    /// follower-to-leader HTTP forwarding (`--cluster-peer-api ID=URL`).
+    pub peer_api_urls: BTreeMap<String, String>,
     pub cluster_key: ClusterKey,
     pub tick: Duration,
     pub commit_timeout: Duration,
@@ -307,6 +311,7 @@ impl ClusterSettings {
             node_id: node_id.to_owned(),
             listen,
             peers,
+            peer_api_urls: BTreeMap::new(),
             cluster_key,
             tick: DEFAULT_TICK,
             commit_timeout: DEFAULT_COMMIT_TIMEOUT,
@@ -316,6 +321,45 @@ impl ClusterSettings {
             bootstrap: false,
             listener: None,
         }
+    }
+
+    /// Configure voter HTTP API base URLs (`http://host:port`) for transparent
+    /// follower-to-leader forwarding.
+    #[must_use]
+    pub fn with_peer_api_urls(mut self, peer_api_urls: BTreeMap<String, String>) -> Self {
+        self.peer_api_urls = peer_api_urls
+            .into_iter()
+            .map(|(id, url)| {
+                let normalized = url.strip_suffix('/').map_or(url.clone(), str::to_owned);
+                (id, normalized)
+            })
+            .collect();
+        self
+    }
+
+    /// Parse repeatable `--cluster-peer-api ID=URL` CLI flag specs, attach them
+    /// to these settings, and validate the resulting configuration.
+    ///
+    /// # Errors
+    /// Returns a diagnostic for malformed specs, duplicate voter keys, unknown
+    /// voters, or invalid HTTP base URLs.
+    pub fn with_peer_api_specs(mut self, specs: &[String]) -> Result<Self, RaftClusterError> {
+        for spec in specs {
+            let (peer_id, raw_url) = spec.split_once('=').ok_or_else(|| {
+                RaftClusterError::InvalidConfig(format!(
+                    "--cluster-peer-api {spec:?} must be <node-id>=<http://host:port>"
+                ))
+            })?;
+            let peer_id = peer_id.trim().to_owned();
+            let normalized = normalize_peer_api_url(raw_url)?;
+            if self.peer_api_urls.insert(peer_id.clone(), normalized).is_some() {
+                return Err(RaftClusterError::InvalidConfig(format!(
+                    "--cluster-peer-api {peer_id} is listed more than once"
+                )));
+            }
+        }
+        self.validate()?;
+        Ok(self)
     }
 
     /// Persist Raft hard state, log entries, and snapshots under `state_dir`.
@@ -420,8 +464,56 @@ impl ClusterSettings {
                 self.max_snapshot_bytes
             )));
         }
+        for (voter_id, url) in &self.peer_api_urls {
+            if voter_id != &self.node_id && !self.peers.contains_key(voter_id) {
+                return Err(RaftClusterError::InvalidConfig(format!(
+                    "peer api url voter {voter_id:?} is not a configured cluster voter"
+                )));
+            }
+            let _normalized = normalize_peer_api_url(url)?;
+        }
         Ok(())
     }
+}
+
+/// Validate and normalize one `--cluster-peer-api` URL (`http://host:port`,
+/// optional single trailing `/`, no control chars, whitespace, paths, or userinfo).
+pub(crate) fn normalize_peer_api_url(raw: &str) -> Result<String, RaftClusterError> {
+    if raw
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    {
+        return Err(RaftClusterError::InvalidConfig(format!(
+            "peer api url {raw:?} must not contain control characters or whitespace"
+        )));
+    }
+    let after_scheme = raw.strip_prefix("http://").ok_or_else(|| {
+        RaftClusterError::InvalidConfig(format!("peer api url {raw:?} must start with http://"))
+    })?;
+    let authority = after_scheme.strip_suffix('/').unwrap_or(after_scheme);
+    let host_port = authority.rsplit_once(':');
+    let valid_host_port = host_port.is_some_and(|(host, port)| {
+        let valid_host = if let Some(bracketed) = host.strip_prefix('[') {
+            bracketed
+                .strip_suffix(']')
+                .is_some_and(|inner| inner.parse::<std::net::Ipv6Addr>().is_ok())
+        } else {
+            !host.is_empty() && !host.contains(':') && !host.contains('[') && !host.contains(']')
+        };
+        valid_host && port.parse::<u16>().is_ok_and(|p| p > 0)
+    });
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('@')
+        || authority.contains('?')
+        || authority.contains('#')
+        || !valid_host_port
+    {
+        return Err(RaftClusterError::InvalidConfig(format!(
+            "peer api url {raw:?} must be http://host:port"
+        )));
+    }
+    Ok(format!("http://{authority}"))
 }
 
 fn resolve_address(text: &str) -> Result<SocketAddr, RaftClusterError> {
@@ -495,6 +587,9 @@ pub struct ClusterTelemetry {
     /// Leader: a quorum acknowledged its term within one election timeout.
     /// Follower: it follows a known leader of its current term.
     pub has_quorum: bool,
+    /// True iff this voter is the seeded, fenced leader currently able to admit
+    /// commits (`verify_leader().is_ok()`).
+    pub leader_ready: bool,
     /// The current term's fencing token once its term-start entry committed.
     pub fencing_token: Option<u64>,
     pub highest_fencing_token: u64,
@@ -554,6 +649,59 @@ impl ClusterCoordinator {
     #[must_use]
     pub fn local_addr(&self) -> SocketAddr {
         self.node.local_addr()
+    }
+
+    /// Configured HTTP API base URL (`http://host:port`) for voter `node_id`, if any.
+    #[must_use]
+    pub fn peer_api_url(&self, node_id: &str) -> Option<&str> {
+        self.node.peer_api_url(node_id)
+    }
+
+    /// Derived cluster-wide BLAKE3 authentication key.
+    #[must_use]
+    pub fn cluster_key(&self) -> &ClusterKey {
+        self.node.cluster_key()
+    }
+
+    /// Local Raft voter node identifier.
+    #[must_use]
+    pub fn node_id(&self) -> &str {
+        self.node.node_id()
+    }
+
+    /// Whether `node_id` is a configured remote Raft peer (never `self.node_id()`).
+    #[must_use]
+    pub fn has_peer(&self, node_id: &str) -> bool {
+        self.node.has_peer(node_id)
+    }
+
+    /// Current leader node ID hint observed by this voter, if known.
+    #[must_use]
+    pub fn leader_hint(&self) -> Option<String> {
+        self.node.leader_hint()
+    }
+
+    /// Whether this voter currently holds the Raft leader role.
+    #[must_use]
+    pub fn is_leader(&self) -> bool {
+        self.node.is_leader()
+    }
+
+    /// Check and insert `(forwarding_node_id, nonce)` into this voter's bounded
+    /// HTTP forwarding replay cache.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if the nonce was already seen within the skew window
+    /// or the replay cache is saturated.
+    pub(crate) fn record_forward_nonce(
+        &self,
+        forwarding_node_id: &str,
+        nonce: &str,
+        ts_ms: u64,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        self.node
+            .record_forward_nonce(forwarding_node_id, nonce, ts_ms, now_ms)
     }
 
     /// Current telemetry; a poisoned replica lock reports a disabled document

@@ -101,6 +101,7 @@ pub fn req(
         path: path.to_owned(),
         query: query.map(str::to_owned),
         body: encoded_body,
+        headers: Vec::new(),
         authorization: None,
         if_none_match: None,
     })

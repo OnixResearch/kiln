@@ -2,7 +2,7 @@
 //! logical tick driver, and the state-machine apply thread around one
 //! [`NodeCore`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel, sync_channel};
@@ -32,6 +32,8 @@ const SNAPSHOT_TRANSFER_DEADLINE: Duration = Duration::from_secs(30);
 #[derive(Debug)]
 struct NodeShared {
     node_id: String,
+    peer_ids: BTreeSet<String>,
+    peer_api_urls: BTreeMap<String, String>,
     local_addr: SocketAddr,
     commit_timeout: Duration,
     tick: Duration,
@@ -50,6 +52,7 @@ struct NodeShared {
     changed: Condvar,
     commit_gate: Mutex<()>,
     senders: PeerSenders,
+    forward_replay_cache: Mutex<super::forward::ForwardReplayCache>,
     isolated: AtomicBool,
     shutdown: AtomicBool,
     connections: Mutex<Vec<JoinHandle<()>>>,
@@ -355,6 +358,7 @@ impl RaftNode {
             node_id,
             listen,
             peers,
+            peer_api_urls,
             cluster_key,
             tick,
             commit_timeout,
@@ -364,6 +368,11 @@ impl RaftNode {
             bootstrap,
             listener,
         } = settings;
+        let peer_ids: BTreeSet<String> = peers.keys().cloned().collect();
+        let peer_api_urls: BTreeMap<String, String> = peer_api_urls
+            .into_iter()
+            .map(|(id, url)| Ok((id, super::normalize_peer_api_url(&url)?)))
+            .collect::<Result<_, RaftClusterError>>()?;
         let (apply_tx, apply_rx) = channel();
         let core = NodeCore::open_and_replay(
             OpenNodeCoreConfig {
@@ -406,6 +415,8 @@ impl RaftNode {
         }
         let shared = Arc::new(NodeShared {
             node_id: node_id.clone(),
+            peer_ids,
+            peer_api_urls,
             local_addr,
             commit_timeout,
             tick,
@@ -419,6 +430,7 @@ impl RaftNode {
             changed: Condvar::new(),
             commit_gate: Mutex::new(()),
             senders,
+            forward_replay_cache: Mutex::new(super::forward::ForwardReplayCache::default()),
             isolated: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             connections: Mutex::new(Vec::new()),
@@ -471,6 +483,50 @@ impl RaftNode {
 
     pub(super) fn local_addr(&self) -> SocketAddr {
         self.shared.local_addr
+    }
+
+    pub(super) fn node_id(&self) -> &str {
+        &self.shared.node_id
+    }
+
+    pub(super) fn cluster_key(&self) -> &ClusterKey {
+        &self.shared.cluster_key
+    }
+
+    pub(super) fn has_peer(&self, node_id: &str) -> bool {
+        self.shared.peer_ids.contains(node_id)
+    }
+
+    pub(super) fn peer_api_url(&self, node_id: &str) -> Option<&str> {
+        self.shared.peer_api_urls.get(node_id).map(String::as_str)
+    }
+
+    pub(super) fn leader_hint(&self) -> Option<String> {
+        self.shared
+            .lock_core()
+            .ok()
+            .and_then(|core| core.leader_id().map(str::to_owned))
+    }
+
+    pub(super) fn is_leader(&self) -> bool {
+        self.shared
+            .lock_core()
+            .is_ok_and(|core| core.is_leader())
+    }
+
+    pub(super) fn record_forward_nonce(
+        &self,
+        forwarding_node_id: &str,
+        nonce: &str,
+        ts_ms: u64,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let mut cache = self
+            .shared
+            .forward_replay_cache
+            .lock()
+            .map_err(|_| "cluster forwarding replay cache lock poisoned".to_owned())?;
+        cache.check_and_insert(forwarding_node_id, nonce, ts_ms, now_ms)
     }
 
     pub(super) fn telemetry(&self) -> Result<ClusterTelemetry, RaftClusterError> {

@@ -163,6 +163,7 @@ fn work_without_interactive_agent_is_left_for_lattice() -> crate::fixture::TestR
         path: "/v1/work".into(),
         query: None,
         body: Vec::new(),
+        headers: Vec::new(),
         authorization: None,
         if_none_match: None,
     };
@@ -196,6 +197,7 @@ fn work_without_interactive_agent_is_left_for_lattice() -> crate::fixture::TestR
             path: "/v1/attempts".into(),
             query: None,
             body: Vec::new(),
+            headers: Vec::new(),
             authorization: None,
             if_none_match: None,
         },

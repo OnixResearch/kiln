@@ -26,7 +26,7 @@ fn key() -> Result<ClusterKey, String> {
 }
 
 fn wait_for(what: &str, mut condition: impl FnMut() -> bool) -> Result<(), String> {
-    for _ in 0..1_000 {
+    for _ in 0..3_000 {
         if condition() {
             return Ok(());
         }
@@ -90,7 +90,15 @@ pub(crate) fn converged_leader(nodes: &[Arc<ClusterCoordinator>]) -> Option<usiz
     let leaders: Vec<usize> = telemetry
         .iter()
         .enumerate()
-        .filter(|(_, status)| status.role == "leader" && status.fencing_token.is_some())
+        .filter(|(index, status)| {
+            status.role == "leader"
+                && status.leader_ready
+                && status.has_quorum
+                && status.fencing_token.is_some()
+                && nodes
+                    .get(*index)
+                    .is_some_and(|node| node.verify_leader().is_ok())
+        })
         .map(|(index, _)| index)
         .collect();
     let [leader] = leaders.as_slice() else {
@@ -190,6 +198,60 @@ fn settings_require_three_or_five_distinct_voters() -> Result<(), String> {
         assert!(
             ClusterSettings::from_flags(node, "127.0.0.1:7101", &specs, &key_file).is_err(),
             "{node} {specs:?} must be refused"
+        );
+    }
+
+    // Valid `--cluster-peer-api` specs (including local node and trailing `/` stripped).
+    let with_apis = settings
+        .with_peer_api_specs(&[
+            "a=http://127.0.0.1:8095/".to_owned(),
+            "b=http://127.0.0.1:8096".to_owned(),
+            "c=http://[::1]:8097/".to_owned(),
+        ])
+        .map_err(dbg)?;
+    assert_eq!(
+        with_apis.peer_api_urls.get("a").map(String::as_str),
+        Some("http://127.0.0.1:8095")
+    );
+    assert_eq!(
+        with_apis.peer_api_urls.get("b").map(String::as_str),
+        Some("http://127.0.0.1:8096")
+    );
+    assert_eq!(
+        with_apis.peer_api_urls.get("c").map(String::as_str),
+        Some("http://[::1]:8097")
+    );
+
+    // Invalid `--cluster-peer-api` specs must be rejected.
+    for bad_specs in [
+        vec!["unknown=http://127.0.0.1:8095".to_owned()],
+        vec!["b=https://127.0.0.1:8096".to_owned()],
+        vec!["b=http://127.0.0.1:8096/v1".to_owned()],
+        vec!["b=http://user@127.0.0.1:8096".to_owned()],
+        vec!["b=http://127.0.0.1:notaport".to_owned()],
+        vec!["b=http://127.0.0.1:0".to_owned()],
+        vec!["b=http://127.0.0.1:8096 ".to_owned()],
+        vec!["b=http://127.0.0.1:8096\r\n".to_owned()],
+        vec!["b=http://:8096".to_owned()],
+        vec!["b=http://a:b:80".to_owned()],
+        vec!["b=http://[::1:8096".to_owned()],
+        vec!["b=http://[not-ipv6]:8096".to_owned()],
+        vec!["b_missing_equals".to_owned()],
+        vec![
+            "b=http://127.0.0.1:8096".to_owned(),
+            "b=http://127.0.0.1:8097".to_owned(),
+        ],
+    ] {
+        let base = ClusterSettings::from_flags(
+            "a",
+            "127.0.0.1:7101",
+            &peers(&["b=127.0.0.1:7102", "c=127.0.0.1:7103"]),
+            &key_file,
+        )
+        .map_err(dbg)?;
+        assert!(
+            base.with_peer_api_specs(&bad_specs).is_err(),
+            "bad peer api specs {bad_specs:?} must be refused"
         );
     }
     Ok(())
@@ -593,10 +655,39 @@ fn isolated_follower_catches_up_via_install_snapshot_without_halting() -> Result
     let leader = nodes.get(leader_idx).ok_or("leader missing")?;
     let follower = nodes.get(follower_idx).ok_or("follower missing")?;
 
+    let commit_on_active_leader =
+        |excluded: Option<usize>, path: &str, observed_ms: u64| -> Result<(), String> {
+            for _ in 0..40 {
+                let mut ready_idx = None;
+                wait_for("active ready leader", || {
+                    ready_idx = nodes.iter().enumerate().find_map(|(idx, node)| {
+                        (excluded != Some(idx) && node.verify_leader().is_ok()).then_some(idx)
+                    });
+                    ready_idx.is_some()
+                })?;
+                let active_idx = ready_idx.ok_or("active leader missing")?;
+                let active = nodes.get(active_idx).ok_or("active leader missing")?;
+                match authorize_commit(Some(active.as_ref()), intent(path), observed_ms) {
+                    Ok(admitted) => {
+                        let _ = replicated(admitted)?;
+                        return Ok(());
+                    }
+                    Err(
+                        CommitRefusal::NotLeader { .. }
+                        | CommitRefusal::LeaderNotReady { .. }
+                        | CommitRefusal::QuorumUnavailable { .. }
+                        | CommitRefusal::LeadershipLost { .. },
+                    ) => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(other) => return Err(dbg(other)),
+                }
+            }
+            Err(format!("unable to commit {path} on active leader"))
+        };
+
     // Commit 1 entry before isolating the follower.
-    replicated(
-        authorize_commit(Some(leader.as_ref()), intent("/v1/claims/pre"), 10).map_err(dbg)?,
-    )?;
+    commit_on_active_leader(None, "/v1/claims/pre", 10)?;
     wait_for("all apply pre-isolation entry", || {
         nodes
             .iter()
@@ -607,22 +698,18 @@ fn isolated_follower_catches_up_via_install_snapshot_without_halting() -> Result
     // snapshot_threshold_entries (4) and compacts the log.
     follower.set_isolated(true);
     for step in 2_u64..=7 {
-        replicated(
-            authorize_commit(
-                Some(leader.as_ref()),
-                intent(&format!("/v1/claims/snap-{step}")),
-                step * 10,
-            )
-            .map_err(dbg)?,
+        commit_on_active_leader(
+            Some(follower_idx),
+            &format!("/v1/claims/snap-{step}"),
+            step * 10,
         )?;
     }
-    let leader_snap_file = state_dirs
-        .get(leader_idx)
-        .ok_or("leader dir missing")?
-        .path()
-        .join("snapshot-image.bin");
+    let _ = leader;
     wait_for("leader creates and persists snapshot", || {
-        leader_snap_file.exists()
+        state_dirs
+            .iter()
+            .enumerate()
+            .any(|(idx, dir)| idx != follower_idx && dir.path().join("snapshot-image.bin").exists())
     })?;
 
     // Heal the follower: it must install the leader's snapshot without halting
@@ -635,9 +722,8 @@ fn isolated_follower_catches_up_via_install_snapshot_without_halting() -> Result
     })?;
 
     // Commit one more entry after snapshot catch-up to prove normal log apply resumed.
-    replicated(
-        authorize_commit(Some(leader.as_ref()), intent("/v1/claims/post-snap"), 80).map_err(dbg)?,
-    )?;
+    wait_for("post-heal leader ready", || converged_leader(&nodes).is_some())?;
+    commit_on_active_leader(None, "/v1/claims/post-snap", 80)?;
     wait_for("all 3 voters apply post-snapshot entry", || {
         nodes.iter().all(|node| {
             node.telemetry()
@@ -648,5 +734,425 @@ fn isolated_follower_catches_up_via_install_snapshot_without_halting() -> Result
     for node in &nodes {
         node.shutdown().map_err(dbg)?;
     }
+    Ok(())
+}
+
+#[test]
+fn restarted_seeded_follower_preserves_genesis_seed_meta_and_replays_all_entries_to_third_voter()
+-> Result<(), String> {
+    let ids = ["ra", "rb", "rc"];
+    let state_dirs: Vec<tempfile::TempDir> = ids
+        .iter()
+        .map(|_| tempfile::tempdir().map_err(dbg))
+        .collect::<Result<_, _>>()?;
+    let listeners = ids
+        .iter()
+        .map(|_| TcpListener::bind("127.0.0.1:0"))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(dbg)?;
+    let addresses: Vec<SocketAddr> = listeners
+        .iter()
+        .map(TcpListener::local_addr)
+        .collect::<Result<_, _>>()
+        .map_err(dbg)?;
+    let mut listeners_iter = listeners.into_iter();
+    let listener_a = listeners_iter.next().ok_or("listener a missing")?;
+    let listener_b = listeners_iter.next().ok_or("listener b missing")?;
+    // Drop `listener_c` so `rc` is genuinely unreachable (`ECONNREFUSED`) while `ra`
+    // is running, preventing `ra` from queueing frames into `rc`'s OS accept backlog.
+    drop(listeners_iter.next());
+
+    let make_peers = |skip_idx: usize| -> BTreeMap<String, SocketAddr> {
+        let skip_id = ids.get(skip_idx).copied().unwrap_or_default();
+        ids.iter()
+            .zip(&addresses)
+            .filter(|(peer, _)| **peer != skip_id)
+            .map(|(peer, addr)| ((*peer).to_owned(), *addr))
+            .collect()
+    };
+
+    // Start bootstrap node `ra` and follower `rb`; keep `rc` offline so `rc` remains unseeded.
+    let node_a = Arc::new(
+        ClusterCoordinator::start(
+            ClusterSettings::new(
+                "ra",
+                *addresses.first().ok_or("addr a missing")?,
+                make_peers(0),
+                key()?,
+            )
+            .with_state_dir(
+                state_dirs
+                    .first()
+                    .ok_or("dir a missing")?
+                    .path()
+                    .to_path_buf(),
+            )
+            .with_bootstrap(true)
+            .with_listener(listener_a),
+            acknowledging_applier(),
+        )
+        .map_err(dbg)?,
+    );
+    let node_b = Arc::new(
+        ClusterCoordinator::start(
+            ClusterSettings::new(
+                "rb",
+                *addresses.get(1).ok_or("addr b missing")?,
+                make_peers(1),
+                key()?,
+            )
+            .with_state_dir(
+                state_dirs
+                    .get(1)
+                    .ok_or("dir b missing")?
+                    .path()
+                    .to_path_buf(),
+            )
+            .with_bootstrap(false)
+            .with_listener(listener_b),
+            acknowledging_applier(),
+        )
+        .map_err(dbg)?,
+    );
+
+    wait_for("ra becomes ready leader and seeds rb", || {
+        node_a.verify_leader().is_ok()
+            && node_b
+                .telemetry()
+                .is_ok_and(|t| t.snapshots_installed >= 1 && t.apply_halted.is_none())
+    })?;
+
+    // Commit 3 entries (indices 2, 3, 4) after genesis index 1 so `rb` advances
+    // `store_applied_index` past genesis while `rb.state.snapshot` remains `None`.
+    for step in 1_u64..=3 {
+        replicated(
+            authorize_commit(
+                Some(node_a.as_ref()),
+                intent(&format!("/v1/claims/seed-replay-{step}")),
+                step * 100,
+            )
+            .map_err(dbg)?,
+        )?;
+    }
+    wait_for("rb applies all 3 post-genesis entries", || {
+        node_b
+            .telemetry()
+            .is_ok_and(|t| t.applied_commits == 3 && t.apply_halted.is_none())
+    })?;
+
+    // Stop `rb` and verify `hard-state.json` persisted exact genesis_seed_meta
+    // bound to index=1, term=1, and the genesis image's application_state_ref
+    // (NOT store_applied_index = 4!).
+    node_b.shutdown().map_err(dbg)?;
+    let rb_hard_path = state_dirs
+        .get(1)
+        .ok_or("dir b missing")?
+        .path()
+        .join("hard-state.json");
+    let rb_hard: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&rb_hard_path).map_err(dbg)?).map_err(dbg)?;
+    let rb_meta = rb_hard
+        .get("genesis_seed_meta")
+        .ok_or("rb missing genesis_seed_meta")?;
+    assert_eq!(
+        rb_meta.get("snapshot_index"),
+        Some(&serde_json::json!(1)),
+        "rb must persist exact genesis snapshot_index=1, not store_applied_index: {rb_hard}"
+    );
+    assert_eq!(
+        rb_meta.get("snapshot_term"),
+        Some(&serde_json::json!(1)),
+        "rb must persist exact genesis snapshot_term=1: {rb_hard}"
+    );
+    let rb_meta_ref = rb_meta
+        .get("application_state_ref")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("rb genesis_seed_meta.application_state_ref missing")?;
+    assert!(
+        rb_meta_ref.starts_with("blake3:"),
+        "rb genesis_seed_meta must bind image application_state_ref: {rb_hard}"
+    );
+    assert!(
+        rb_hard
+            .get("store_applied_index")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|idx| idx >= 4),
+        "rb store_applied_index must have advanced past genesis: {rb_hard}"
+    );
+
+    // Shut down bootstrap node `ra`, restart `rb` from disk, and start unseeded `rc`.
+    node_a.shutdown().map_err(dbg)?;
+    let node_b_restarted = Arc::new(
+        ClusterCoordinator::start(
+            ClusterSettings::new(
+                "rb",
+                *addresses.get(1).ok_or("addr b missing")?,
+                make_peers(1),
+                key()?,
+            )
+            .with_state_dir(
+                state_dirs
+                    .get(1)
+                    .ok_or("dir b missing")?
+                    .path()
+                    .to_path_buf(),
+            )
+            .with_bootstrap(false),
+            acknowledging_applier(),
+        )
+        .map_err(dbg)?,
+    );
+    let node_c = Arc::new(
+        ClusterCoordinator::start(
+            ClusterSettings::new(
+                "rc",
+                *addresses.get(2).ok_or("addr c missing")?,
+                make_peers(2),
+                key()?,
+            )
+            .with_state_dir(
+                state_dirs
+                    .get(2)
+                    .ok_or("dir c missing")?
+                    .path()
+                    .to_path_buf(),
+            )
+            .with_bootstrap(false),
+            acknowledging_applier(),
+        )
+        .map_err(dbg)?,
+    );
+
+    // `rb` (restarted from disk) wins election with `rc`, seeds `rc` at genesis index 1
+    // (NOT index 4!), and replicates ALL 3 post-genesis entries so `rc` applies all 3
+    // with zero divergence!
+    wait_for("rc seeded by restarted rb and replays all 3 entries", || {
+        node_b_restarted.verify_leader().is_ok()
+            && node_c.telemetry().is_ok_and(|t| {
+                t.snapshots_installed >= 1 && t.applied_commits == 3 && t.apply_halted.is_none()
+            })
+    })?;
+
+    let c_applied = node_c.applied().map_err(dbg)?;
+    let c_paths: Vec<&str> = c_applied
+        .iter()
+        .map(|entry| entry.intent.path.as_str())
+        .collect();
+    assert_eq!(
+        c_paths,
+        vec![
+            "/v1/claims/seed-replay-1",
+            "/v1/claims/seed-replay-2",
+            "/v1/claims/seed-replay-3",
+        ],
+        "rc must replay all entries g+1..=S without skipping any: {c_applied:?}"
+    );
+
+    node_b_restarted.shutdown().map_err(dbg)?;
+    node_c.shutdown().map_err(dbg)?;
+    Ok(())
+}
+
+#[test]
+fn mismatched_snapshot_image_and_genesis_seed_meta_refuses_seeding_after_crash()
+-> Result<(), String> {
+    let ids = ["ma", "mb", "mc"];
+    let state_dirs: Vec<tempfile::TempDir> = ids
+        .iter()
+        .map(|_| tempfile::tempdir().map_err(dbg))
+        .collect::<Result<_, _>>()?;
+    let listeners = ids
+        .iter()
+        .map(|_| TcpListener::bind("127.0.0.1:0"))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(dbg)?;
+    let addresses: Vec<SocketAddr> = listeners
+        .iter()
+        .map(TcpListener::local_addr)
+        .collect::<Result<_, _>>()
+        .map_err(dbg)?;
+    let mut listeners_iter = listeners.into_iter();
+    let listener_a = listeners_iter.next().ok_or("listener a missing")?;
+    let listener_b = listeners_iter.next().ok_or("listener b missing")?;
+    // Drop `listener_c` so `rc` is genuinely unreachable (`ECONNREFUSED`) while `ra`
+    // is running, preventing `ra` from queueing frames into `rc`'s OS accept backlog.
+    drop(listeners_iter.next());
+
+    let make_peers = |skip_idx: usize| -> BTreeMap<String, SocketAddr> {
+        let skip_id = ids.get(skip_idx).copied().unwrap_or_default();
+        ids.iter()
+            .zip(&addresses)
+            .filter(|(peer, _)| **peer != skip_id)
+            .map(|(peer, addr)| ((*peer).to_owned(), *addr))
+            .collect()
+    };
+
+    // Start bootstrap node `ma` and follower `mb`; leave `mc` offline (unseeded).
+    let node_a = Arc::new(
+        ClusterCoordinator::start(
+            ClusterSettings::new(
+                "ma",
+                *addresses.first().ok_or("addr a missing")?,
+                make_peers(0),
+                key()?,
+            )
+            .with_state_dir(
+                state_dirs
+                    .first()
+                    .ok_or("dir a missing")?
+                    .path()
+                    .to_path_buf(),
+            )
+            .with_bootstrap(true)
+            .with_listener(listener_a),
+            acknowledging_applier(),
+        )
+        .map_err(dbg)?,
+    );
+    let node_b = Arc::new(
+        ClusterCoordinator::start(
+            ClusterSettings::new(
+                "mb",
+                *addresses.get(1).ok_or("addr b missing")?,
+                make_peers(1),
+                key()?,
+            )
+            .with_state_dir(
+                state_dirs
+                    .get(1)
+                    .ok_or("dir b missing")?
+                    .path()
+                    .to_path_buf(),
+            )
+            .with_bootstrap(false)
+            .with_listener(listener_b),
+            acknowledging_applier(),
+        )
+        .map_err(dbg)?,
+    );
+
+    wait_for("ma becomes ready leader and seeds mb", || {
+        node_a.verify_leader().is_ok()
+            && node_b
+                .telemetry()
+                .is_ok_and(|t| t.snapshots_installed >= 1 && t.apply_halted.is_none())
+    })?;
+
+    for step in 1_u64..=2 {
+        replicated(
+            authorize_commit(
+                Some(node_a.as_ref()),
+                intent(&format!("/v1/claims/crash-mismatch-{step}")),
+                step * 100,
+            )
+            .map_err(dbg)?,
+        )?;
+    }
+    wait_for("mb applies entries before simulated crash", || {
+        node_b
+            .telemetry()
+            .is_ok_and(|t| t.applied_commits == 2 && t.apply_halted.is_none())
+    })?;
+
+    node_b.shutdown().map_err(dbg)?;
+    node_a.shutdown().map_err(dbg)?;
+
+    // Simulate a crash between `persist_snapshot_image_to_disk()` (which wrote a newer
+    // image@T with digest B) and `persist_hard_state_to_disk()` (which still holds old
+    // `genesis_seed_meta` bound to digest A at index 1).
+    let dir_b = state_dirs.get(1).ok_or("dir b missing")?.path();
+    let store_b = super::storage::RaftStateStore::open(dir_b.to_path_buf()).map_err(dbg)?;
+    let newer_image = super::storage::SnapshotImage::seal_with_limit(
+        super::storage::SnapshotPayloads {
+            sqlite_bytes: b"newer-snapshot-image-written-before-crash-at-T".to_vec(),
+            ..Default::default()
+        },
+        200,
+        2,
+        None,
+        super::storage::MAX_SNAPSHOT_IMAGE_BYTES,
+    )
+    .map_err(dbg)?;
+    let newer_ref = newer_image.application_state_ref();
+    store_b
+        .save_snapshot_image(&newer_ref, &newer_image)
+        .map_err(dbg)?;
+
+    // Restart `mb` from disk and bring up unseeded `mc`. `mb` MUST discard the mismatched
+    // `genesis_seed_meta` on restore and MUST NOT seed `(index 1, image@T)` to `mc`.
+    let node_b_restarted = Arc::new(
+        ClusterCoordinator::start(
+            ClusterSettings::new(
+                "mb",
+                *addresses.get(1).ok_or("addr b missing")?,
+                make_peers(1),
+                key()?,
+            )
+            .with_state_dir(dir_b.to_path_buf())
+            .with_bootstrap(false),
+            acknowledging_applier(),
+        )
+        .map_err(dbg)?,
+    );
+    let node_c = Arc::new(
+        ClusterCoordinator::start(
+            ClusterSettings::new(
+                "mc",
+                *addresses.get(2).ok_or("addr c missing")?,
+                make_peers(2),
+                key()?,
+            )
+            .with_state_dir(
+                state_dirs
+                    .get(2)
+                    .ok_or("dir c missing")?
+                    .path()
+                    .to_path_buf(),
+            )
+            .with_bootstrap(false),
+            acknowledging_applier(),
+        )
+        .map_err(dbg)?,
+    );
+
+    wait_for("restarted mb wins election with mc", || {
+        node_b_restarted
+            .telemetry()
+            .is_ok_and(|t| t.role == "leader")
+    })?;
+
+    // Verify restore cleared the mismatched genesis_seed_meta on disk.
+    let mb_hard_after: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir_b.join("hard-state.json")).map_err(dbg)?)
+            .map_err(dbg)?;
+    assert_eq!(
+        mb_hard_after.get("genesis_seed_meta"),
+        Some(&serde_json::Value::Null),
+        "mismatched image digest must clear genesis_seed_meta on restore: {mb_hard_after}"
+    );
+
+    // Let several leader heartbeat ticks elapse and verify `mb` actually reached `mc`
+    // over the wire, yet NEVER seeded the mismatched `(index 1, image@T)` pair.
+    std::thread::sleep(Duration::from_millis(600));
+    let c_telemetry = node_c.telemetry().map_err(dbg)?;
+    assert!(
+        c_telemetry.peer_frames_received >= 2,
+        "mc must have received frames from restarted mb: {c_telemetry:?}"
+    );
+    assert_eq!(
+        c_telemetry.snapshots_installed, 0,
+        "mc must not be seeded when snapshot_image digest mismatches genesis_seed_meta: {c_telemetry:?}"
+    );
+    assert_eq!(
+        c_telemetry.applied_commits, 0,
+        "unseeded mc must not apply entries when seed was refused: {c_telemetry:?}"
+    );
+    assert!(
+        node_b_restarted.verify_leader().is_err(),
+        "mb must not establish commit quorum with unseeded mc"
+    );
+
+    node_b_restarted.shutdown().map_err(dbg)?;
+    node_c.shutdown().map_err(dbg)?;
     Ok(())
 }

@@ -1259,7 +1259,7 @@ eachSystem (
         };
         cluster5Exec = cluster5.config.systemd.services.kiln-fleet.serviceConfig.ExecStart;
 
-        # Positive case 4: 3-node cluster with bootstrap enabled
+        # Positive case 4: 3-node cluster with bootstrap and peerApiUrls enabled
         cluster3Bootstrap = evalControlPlane {
           enable = true;
           package = stubPkg;
@@ -1270,6 +1270,11 @@ eachSystem (
             peers = {
               aspen1 = "100.100.103.95:9420";
               aspen3 = "100.108.13.4:9420";
+            };
+            peerApiUrls = {
+              britton-desktop = "http://100.110.43.11:8095";
+              aspen3 = "http://100.108.13.4:8095/";
+              aspen1 = "http://100.100.103.95:8095";
             };
             keyFile = "/run/secrets/kiln-cluster-key";
             stateDir = "/var/lib/kiln-fleet/raft-state";
@@ -1437,6 +1442,40 @@ eachSystem (
             openFirewall = true;
           };
         };
+        badPeerApiUnknownVoter = evalControlPlane {
+          enable = true;
+          package = stubPkg;
+          cluster = {
+            enable = true;
+            nodeId = "node-1";
+            listen = "10.0.0.1:9420";
+            peers = {
+              node-2 = "10.0.0.2:9420";
+              node-3 = "10.0.0.3:9420";
+            };
+            peerApiUrls = {
+              node-99 = "http://10.0.0.99:8095";
+            };
+            keyFile = "/etc/kiln/cluster.key";
+          };
+        };
+        badPeerApiUrlFormat = evalControlPlane {
+          enable = true;
+          package = stubPkg;
+          cluster = {
+            enable = true;
+            nodeId = "node-1";
+            listen = "10.0.0.1:9420";
+            peers = {
+              node-2 = "10.0.0.2:9420";
+              node-3 = "10.0.0.3:9420";
+            };
+            peerApiUrls = {
+              node-2 = "https://10.0.0.2:8095/v1";
+            };
+            keyFile = "/etc/kiln/cluster.key";
+          };
+        };
 
         cases = [
           {
@@ -1464,11 +1503,12 @@ eachSystem (
               && cluster3.config.networking.firewall.allowedTCPPorts == [ ];
           }
           {
-            name = "cluster3-bootstrap-flag";
+            name = "cluster3-bootstrap-and-peer-api-flags";
             ok =
               failedAssertions cluster3Bootstrap == [ ]
               && lib.hasInfix ''--cluster-state-dir "/var/lib/kiln-fleet/raft-state"'' cluster3BootstrapExec
-              && lib.hasInfix "--cluster-bootstrap" cluster3BootstrapExec;
+              && lib.hasInfix "--cluster-bootstrap" cluster3BootstrapExec
+              && lib.hasInfix ''--cluster-peer-api "aspen1=http://100.100.103.95:8095" --cluster-peer-api "aspen3=http://100.108.13.4:8095/" --cluster-peer-api "britton-desktop=http://100.110.43.11:8095"'' cluster3BootstrapExec;
           }
           {
             name = "cluster5-stateDir-and-firewall";
@@ -1523,6 +1563,14 @@ eachSystem (
           {
             name = "reject-openFirewall-huge-port";
             ok = hasFailure badFirewallHugePort "openFirewall requires cluster.listen to include a valid TCP port";
+          }
+          {
+            name = "reject-peerApiUrls-unknown-voter";
+            ok = hasFailure badPeerApiUnknownVoter "peerApiUrls keys must be configured voters";
+          }
+          {
+            name = "reject-peerApiUrls-bad-url";
+            ok = hasFailure badPeerApiUrlFormat "peerApiUrls values must be valid http://host:port URLs";
           }
         ];
 

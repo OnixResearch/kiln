@@ -133,6 +133,7 @@ pub fn move_route(
             } else {
                 body.to_string().into_bytes()
             },
+            headers: Vec::new(),
             authorization: None,
             if_none_match: None,
         },
@@ -251,6 +252,7 @@ impl crate::setup::Fleet {
             body: serde_json::json!({ "fence": fence, "commit": commit })
                 .to_string()
                 .into_bytes(),
+            headers: Vec::new(),
             authorization: None,
             if_none_match: None,
         };

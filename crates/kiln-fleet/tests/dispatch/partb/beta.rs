@@ -125,6 +125,7 @@ fn read_roster(service: &kiln_fleet::api::Service, now_ms: u64) -> serde_json::V
             path: "/v1/machines".into(),
             query: None,
             body: Vec::new(),
+            headers: Vec::new(),
             authorization: None,
             if_none_match: None,
         },

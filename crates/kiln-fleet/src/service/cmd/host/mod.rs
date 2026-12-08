@@ -133,6 +133,7 @@ fn serve_with_console_url(
                 &flags.peers,
                 &flags.key_file,
             )?;
+            settings = settings.with_peer_api_specs(&flags.peer_apis)?;
             settings.state_dir = Some(
                 flags
                     .state_dir

@@ -20,6 +20,48 @@ impl crate::gateway::core::Service {
             return self.handle_well_known(request);
         }
         let now_ms = (self.clock)();
+        if crate::orchestrate::plane::cluster::forward::has_any_forward_header(request) {
+            return match crate::orchestrate::plane::cluster::forward::verify_forwarded_request(
+                self.cluster(),
+                request,
+                now_ms,
+            ) {
+                Ok(verified) => {
+                    if verified.peer_machine.is_empty() && request.bearer_token().is_none() {
+                        crate::log::warn(
+                            "api.refused_peer",
+                            serde_json::json!({
+                                "peer": peer.to_string(),
+                                "reason": "forwarded request carries neither peer machine nor bearer token",
+                            }),
+                        );
+                        return crate::http::Response::error(
+                            403,
+                            "fleet_peer",
+                            "forwarded request carries neither peer machine nor bearer token",
+                        );
+                    }
+                    self.route_after_peer_auth(
+                        peer,
+                        &verified.peer_machine,
+                        verified.peer_user_login.as_deref(),
+                        request,
+                        now_ms,
+                    )
+                }
+                Err(reason) => {
+                    crate::log::warn(
+                        "cluster.forward_rejected",
+                        serde_json::json!({
+                            "peer": peer.to_string(),
+                            "path": request.path,
+                            "reason": reason,
+                        }),
+                    );
+                    crate::http::Response::error(403, "fleet_cluster_forward_auth", reason)
+                }
+            };
+        }
         match self.identity.identify_principal(peer, now_ms) {
             Ok(peer_principal) => self.route_after_peer_auth(
                 peer,
@@ -81,13 +123,102 @@ impl crate::gateway::core::Service {
         now_ms: u64,
     ) -> crate::http::Response {
         match self.resolve_principal_boxed(peer_machine, peer_user_login, request, now_ms) {
-            Ok(principal) => self.route_with_principal(&principal, request, now_ms),
+            Ok(principal) => {
+                let response = self.route_with_principal(&principal, request, now_ms);
+                self.maybe_forward_to_leader(peer_machine, peer_user_login, request, response)
+            }
             Err(response) => {
                 crate::log::warn(
                     "api.refused_token",
                     serde_json::json!({ "peer": peer.to_string(), "path": request.path }),
                 );
                 response.into_response()
+            }
+        }
+    }
+
+    pub(in crate::gateway) fn maybe_forward_to_leader(
+        &self,
+        peer_machine: &str,
+        peer_user_login: Option<&str>,
+        request: &crate::http::Request,
+        response: crate::http::Response,
+    ) -> crate::http::Response {
+        let is_not_leader = response.status == 503
+            && response
+                .body
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                == Some("fleet_cluster_not_leader");
+        if !is_not_leader {
+            return response;
+        }
+        if crate::orchestrate::plane::cluster::forward::has_forward_hop_header(request) {
+            return response;
+        }
+        let Some(cluster) = self.cluster() else {
+            return response;
+        };
+        let leader_hint = response
+            .body
+            .get("cluster")
+            .and_then(|cluster_doc| cluster_doc.get("leader_hint"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| cluster.leader_hint());
+        let Some(leader_id) = leader_hint else {
+            return response;
+        };
+        if leader_id == cluster.node_id() {
+            return response;
+        }
+        let Some(leader_url) = cluster.peer_api_url(&leader_id) else {
+            return response;
+        };
+        let forward_now_ms = (self.clock)();
+        match crate::orchestrate::plane::cluster::forward::forward_to_leader(
+            cluster,
+            &leader_id,
+            leader_url,
+            peer_machine,
+            peer_user_login,
+            request,
+            forward_now_ms,
+        ) {
+            Ok(forwarded) => forwarded,
+            Err(crate::orchestrate::plane::cluster::forward::ForwardError::PreSend(error)) => {
+                crate::log::warn(
+                    "cluster.forward_failed",
+                    serde_json::json!({
+                        "phase": "pre_send",
+                        "node_id": cluster.node_id(),
+                        "leader_id": leader_id,
+                        "leader_url": leader_url,
+                        "method": request.method,
+                        "path": request.path,
+                        "error": error,
+                    }),
+                );
+                response
+            }
+            Err(crate::orchestrate::plane::cluster::forward::ForwardError::PostSendIndeterminate {
+                status,
+                reason,
+            }) => {
+                crate::log::warn(
+                    "cluster.forward_failed",
+                    serde_json::json!({
+                        "phase": "post_send_indeterminate",
+                        "status": status,
+                        "node_id": cluster.node_id(),
+                        "leader_id": leader_id,
+                        "leader_url": leader_url,
+                        "method": request.method,
+                        "path": request.path,
+                        "error": reason,
+                    }),
+                );
+                crate::http::Response::error(status, "fleet_cluster_forward_indeterminate", reason)
             }
         }
     }

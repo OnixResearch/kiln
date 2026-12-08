@@ -35,6 +35,7 @@ pub const MAX_PEER_FRAME_BYTES: usize = 80 * 1024 * 1024;
 pub const MIN_CLUSTER_SECRET_BYTES: usize = 32;
 const CLUSTER_KEY_CONTEXT: &str =
     "kiln-fleet 2026-12-07 unified-plane raft-cluster tcp frame authentication v1";
+const HTTP_FORWARD_KEY_CONTEXT: &str = "kiln.fleet.cluster.http_forward.v1";
 const FRAME_TAG_BYTES: usize = blake3::OUT_LEN;
 const FRAME_LENGTH_BYTES: usize = 4;
 const FRAME_META_LEN_BYTES: usize = 4;
@@ -66,6 +67,13 @@ impl ClusterKey {
 
     fn tag(&self, authenticated: &[u8]) -> blake3::Hash {
         blake3::keyed_hash(&self.0, authenticated)
+    }
+
+    /// Derive a cryptographically distinct BLAKE3 keyed-MAC subkey for
+    /// follower-to-leader HTTP forwarding (never reuses the raw Raft frame key).
+    pub(super) fn http_forward_hasher(&self) -> blake3::Hasher {
+        let derived = zeroize::Zeroizing::new(blake3::derive_key(HTTP_FORWARD_KEY_CONTEXT, &self.0));
+        blake3::Hasher::new_keyed(&derived)
     }
 }
 

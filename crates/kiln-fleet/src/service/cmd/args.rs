@@ -24,6 +24,7 @@ pub(super) struct ClusterFlags {
     pub(super) node_id: String,
     pub(super) listen: String,
     pub(super) peers: Vec<String>,
+    pub(super) peer_apis: Vec<String>,
     pub(super) key_file: std::path::PathBuf,
     pub(super) state_dir: Option<std::path::PathBuf>,
     pub(super) is_bootstrap: bool,

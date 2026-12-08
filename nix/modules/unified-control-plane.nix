@@ -15,8 +15,23 @@ let
 
   peerIds = builtins.attrNames cluster.peers;
   peerAddrs = builtins.attrValues cluster.peers;
+  peerApiIds = builtins.sort builtins.lessThan (builtins.attrNames cluster.peerApiUrls);
+  peerApiValues = builtins.attrValues cluster.peerApiUrls;
   voterCount = 1 + builtins.length peerIds;
   allAddrs = [ cluster.listen ] ++ peerAddrs;
+
+  isValidPeerApiUrl =
+    url:
+    let
+      m = builtins.match "http://([^/@?#[:space:]]+):([0-9]+)/?" url;
+      portStr = if m == null then null else builtins.elemAt m 1;
+      port =
+        if portStr == null || builtins.stringLength portStr > 5 then
+          null
+        else
+          lib.toIntBase10 portStr;
+    in
+    m != null && port != null && port >= 1 && port <= 65535;
 
   listenPortMatch = builtins.match ".*:([0-9]+)" cluster.listen;
   listenPortStr = if listenPortMatch == null then null else builtins.elemAt listenPortMatch 0;
@@ -43,6 +58,12 @@ let
         "--cluster-peer"
         (utils.escapeSystemdExecArg "${peerId}=${peerAddr}")
       ]) cluster.peers
+    )
+    ++ lib.concatLists (
+      map (peerId: [
+        "--cluster-peer-api"
+        (utils.escapeSystemdExecArg "${peerId}=${cluster.peerApiUrls.${peerId}}")
+      ]) peerApiIds
     )
     ++ [
       "--cluster-key-file"
@@ -190,6 +211,22 @@ in
         '';
       };
 
+      peerApiUrls = lib.mkOption {
+        type = lib.types.attrsOf lib.types.str;
+        default = { };
+        example = {
+          aspen1 = "http://100.100.103.95:8095";
+          aspen3 = "http://100.108.13.4:8095";
+          britton-desktop = "http://100.110.43.11:8095";
+        };
+        description = ''
+          Attribute set mapping voter node IDs (local `nodeId` or keys in `peers`)
+          to their `http://host:port` fleet API base URLs
+          (`--cluster-peer-api ID=URL`, emitted sorted deterministically by key),
+          enabling transparent authenticated follower-to-leader HTTP forwarding.
+        '';
+      };
+
       keyFile = lib.mkOption {
         type = lib.types.str;
         default = "";
@@ -271,6 +308,14 @@ in
       {
         assertion = !cluster.openFirewall || validListenPort;
         message = "services.kiln.unifiedControlPlane.cluster.openFirewall requires cluster.listen to include a valid TCP port (1..=65535)";
+      }
+      {
+        assertion = lib.all (id: id == cluster.nodeId || builtins.hasAttr id cluster.peers) peerApiIds;
+        message = "services.kiln.unifiedControlPlane.cluster.peerApiUrls keys must be configured voters (cluster.nodeId or keys in cluster.peers)";
+      }
+      {
+        assertion = lib.all isValidPeerApiUrl peerApiValues;
+        message = "services.kiln.unifiedControlPlane.cluster.peerApiUrls values must be valid http://host:port URLs";
       }
     ];
 

@@ -23,6 +23,8 @@ pub struct Request {
     /// Optional raw query string (after `?`), when present.
     pub query: Option<String>,
     pub body: Vec<u8>,
+    /// Bounded lowercased inbound header pairs `(name, trimmed_value)`.
+    pub headers: Vec<(String, String)>,
     /// Trimmed `Authorization` header value, when present.
     pub authorization: Option<String>,
     /// Trimmed `If-None-Match` header value, when present.
@@ -30,7 +32,7 @@ pub struct Request {
 }
 
 impl Request {
-    /// Construct a request without `Authorization` or `If-None-Match` headers.
+    /// Construct a request without headers, `Authorization`, or `If-None-Match`.
     #[must_use]
     pub const fn new(method: String, path: String, query: Option<String>, body: Vec<u8>) -> Self {
         Self {
@@ -38,9 +40,27 @@ impl Request {
             path,
             query,
             body,
+            headers: Vec::new(),
             authorization: None,
             if_none_match: None,
         }
+    }
+
+    /// Return the first header value matching `name` (ASCII case-insensitive).
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(header_name, _)| header_name.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Iterate all header values matching `name` (ASCII case-insensitive).
+    pub fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.headers
+            .iter()
+            .filter(move |(header_name, _)| header_name.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
     }
 
     /// Extract a trimmed non-empty Bearer token from the `Authorization` header,
@@ -94,6 +114,7 @@ impl From<kiln_http_shell::HttpRequest> for Request {
             path: req.path,
             query: req.query,
             body: req.body,
+            headers: req.headers,
             authorization: req.authorization,
             if_none_match: req.if_none_match,
         }

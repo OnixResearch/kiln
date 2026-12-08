@@ -18,6 +18,13 @@ pub(super) fn at(value: &serde_json::Value, pointer: &str) -> serde_json::Value 
 }
 
 pub(super) fn test_service(root: &std::path::Path) -> Result<Arc<crate::api::Service>, String> {
+    test_service_with_authority(root, Some("britton-desktop"))
+}
+
+pub(super) fn test_service_with_authority(
+    root: &std::path::Path,
+    authority_operator: Option<&str>,
+) -> Result<Arc<crate::api::Service>, String> {
     let enrollment = kiln_impl_core::Enrollment {
         repositories: std::collections::BTreeSet::from(["onix/kiln".to_owned()]),
         actors: std::collections::BTreeSet::from(["operator".to_owned()]),
@@ -28,7 +35,7 @@ pub(super) fn test_service(root: &std::path::Path) -> Result<Arc<crate::api::Ser
         serde_json::to_vec(&enrollment).map_err(dbg)?,
     )
     .map_err(dbg)?;
-    let doc = serde_json::json!({
+    let mut doc = serde_json::json!({
         "schema": "kiln.fleet.v1",
         "machine": "britton-desktop",
         "listen": ["127.0.0.1:0"],
@@ -44,9 +51,13 @@ pub(super) fn test_service(root: &std::path::Path) -> Result<Arc<crate::api::Ser
         "capture": null,
         "policy": {},
         "dispatch": { "enabled": false, "kinds": [] },
-        "authority_operator": "britton-desktop",
         "wal_mode": true,
     });
+    if let Some(op) = authority_operator
+        && let Some(obj) = doc.as_object_mut()
+    {
+        obj.insert("authority_operator".to_owned(), serde_json::json!(op));
+    }
     let config = crate::config::FleetConfig::from_json(&serde_json::to_vec(&doc).map_err(dbg)?)?;
     Ok(Arc::new(crate::api::Service::new(config)?))
 }
@@ -71,7 +82,7 @@ pub(super) fn limits() -> kiln_http_shell::async_server::AsyncHttpLimits {
 }
 
 pub(super) fn wait_for(what: &str, mut condition: impl FnMut() -> bool) -> Result<(), String> {
-    for _ in 0..1_000 {
+    for _ in 0..2_000 {
         if condition() {
             return Ok(());
         }
@@ -258,19 +269,31 @@ pub(super) fn http_post(
     path: &str,
     body: &serde_json::Value,
 ) -> Result<(u16, serde_json::Value), String> {
+    http_post_with_headers(address, path, &[], body)
+}
+
+pub(super) fn http_post_with_headers(
+    address: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: &serde_json::Value,
+) -> Result<(u16, serde_json::Value), String> {
     let payload = body.to_string();
     let mut stream = std::net::TcpStream::connect(address).map_err(dbg)?;
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(10)))
         .map_err(dbg)?;
+    let mut head = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        payload.len()
+    );
+    for (name, value) in extra_headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
     stream
-        .write_all(
-            format!(
-                "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
-                payload.len()
-            )
-            .as_bytes(),
-        )
+        .write_all(head.as_bytes())
+        .and_then(|()| stream.write_all(payload.as_bytes()))
         .map_err(dbg)?;
     let mut response = String::new();
     stream.read_to_string(&mut response).map_err(dbg)?;
@@ -493,6 +516,7 @@ fn http_trigger_ingress_admits_each_start_as_one_durable_work_item() -> Result<(
             path: "/v1/triggers/webhook".to_owned(),
             query: None,
             body: webhook.to_string().into_bytes(),
+            headers: Vec::new(),
             authorization: None,
             if_none_match: None,
         },

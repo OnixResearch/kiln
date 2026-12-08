@@ -6,6 +6,7 @@ fn get_request(path: &str) -> crate::http::Request {
         path: path.to_owned(),
         query: None,
         body: Vec::new(),
+        headers: Vec::new(),
         authorization: None,
         if_none_match: None,
     }
@@ -17,6 +18,7 @@ fn post_request(path: &str, body: serde_json::Value) -> crate::http::Request {
         path: path.to_owned(),
         query: None,
         body: body.to_string().into_bytes(),
+        headers: Vec::new(),
         authorization: None,
         if_none_match: None,
     }

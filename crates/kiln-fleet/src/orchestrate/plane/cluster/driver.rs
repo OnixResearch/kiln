@@ -31,7 +31,9 @@ use super::fence::{
     CommitRecord, CommitRefusal, CommittedEntry, LeaderFence, MAX_COMMIT_BODY_BYTES,
     VerifiedLeaderFence, fencing_token_term, issue_leader_fence,
 };
-use super::storage::{HARD_STATE_SCHEMA, PersistedHardState, RaftStateStore, SnapshotImage};
+use super::storage::{
+    GenesisSeedMeta, HARD_STATE_SCHEMA, PersistedHardState, RaftStateStore, SnapshotImage,
+};
 use super::wire::{GenesisSeed, PeerFrame, WireEnvelope, WireMessage, WireSnapshot};
 use super::{ClusterTelemetry, RaftClusterError, ReplicaApplier, ReplicaSnapshotter};
 use crate::orchestrate::runner::cycle::molten_coord::KilnRaftIdentity;
@@ -224,6 +226,11 @@ pub(super) struct NodeCore {
     last_applied_token: u64,
     last_applied_ref: String,
     snapshot_image: Option<(String, Arc<SnapshotImage>)>,
+    /// `(snapshot_index, snapshot_term, application_state_ref)` bound to
+    /// `snapshot_image` so this seeded voter can seed remaining unseeded
+    /// followers if elected leader without risking an image/index mismatch
+    /// across crashes.
+    genesis_seed_meta: Option<GenesisSeedMeta>,
     pending_install_image: Option<(String, Arc<SnapshotImage>)>,
     tick: u64,
     election_deadline: u64,
@@ -394,6 +401,7 @@ impl NodeCore {
             last_applied_token: 0,
             last_applied_ref: KilnRaftIdentity::labeled_ref("genesis", PLANE_GROUP),
             snapshot_image: None,
+            genesis_seed_meta: None,
             pending_install_image: None,
             tick: 0,
             election_deadline,
@@ -474,6 +482,21 @@ impl NodeCore {
             election_ticks(&self.state.profile, &self.state.active_election_timer_ref);
         self.records = loaded.records;
         self.snapshot_image = loaded.snapshot_image;
+        self.genesis_seed_meta = self.snapshot_image.as_ref().and_then(|(img_ref, _)| {
+            self.state
+                .snapshot
+                .as_ref()
+                .filter(|snap| snap.application_state_ref == *img_ref)
+                .map(|snap| GenesisSeedMeta {
+                    snapshot_index: snap.last_included_index,
+                    snapshot_term: snap.last_included_term,
+                    application_state_ref: snap.application_state_ref.clone(),
+                })
+                .or_else(|| {
+                    hard.genesis_seed_meta
+                        .filter(|meta| meta.application_state_ref == *img_ref)
+                })
+        });
         self.seeded = hard.seeded || is_bootstrap || self.state.snapshot.is_some();
         self.is_bootstrap_seed = hard.is_bootstrap_seed || is_bootstrap;
         self.needs_genesis_snapshot = self.is_bootstrap_seed && self.state.snapshot.is_none();
@@ -595,6 +618,14 @@ impl NodeCore {
         &self.applied
     }
 
+    pub(super) fn leader_id(&self) -> Option<&str> {
+        self.state.leader_id.as_deref()
+    }
+
+    pub(super) fn is_leader(&self) -> bool {
+        self.state.role == ReplicaRole::Leader
+    }
+
     fn persisted_hard_state(&self) -> PersistedHardState {
         PersistedHardState {
             schema: HARD_STATE_SCHEMA.to_owned(),
@@ -614,6 +645,7 @@ impl NodeCore {
             term_fence: self.term_fence.clone(),
             seeded: self.seeded,
             is_bootstrap_seed: self.is_bootstrap_seed,
+            genesis_seed_meta: self.genesis_seed_meta.clone(),
         }
     }
 
@@ -726,6 +758,11 @@ impl NodeCore {
             senders,
         )?;
         self.needs_genesis_snapshot = false;
+        self.genesis_seed_meta = self.state.snapshot.as_ref().map(|snap| GenesisSeedMeta {
+            snapshot_index: snap.last_included_index,
+            snapshot_term: snap.last_included_term,
+            application_state_ref: snap.application_state_ref.clone(),
+        });
         self.persist_hard_state_to_disk()?;
         Ok(())
     }
@@ -830,6 +867,11 @@ impl NodeCore {
         self.last_applied_ref
             .clone_from(&plan.application_state_ref);
         self.snapshot_image = Some((plan.application_state_ref.clone(), plan.image.clone()));
+        self.genesis_seed_meta = Some(GenesisSeedMeta {
+            snapshot_index: plan.snapshot_index,
+            snapshot_term: plan.term,
+            application_state_ref: plan.application_state_ref.clone(),
+        });
         self.persist_snapshot_image_to_disk()?;
         self.persist_hard_state_to_disk()?;
         Ok(())
@@ -952,9 +994,9 @@ impl NodeCore {
         }
         if !self.seeded {
             match &envelope.message {
-                Message::RequestVote { .. } if !bootstrap_seed => {
+                Message::RequestVote { .. } if !bootstrap_seed && !sender_seeded => {
                     // Unseeded genesis followers must not grant votes to
-                    // non-bootstrap candidates (prevents empty quorum formation).
+                    // unseeded candidates (prevents empty quorum formation).
                     self.frames_rejected = self.frames_rejected.saturating_add(1);
                     self.pending_install_image = None;
                     return Ok(());
@@ -1260,6 +1302,7 @@ impl NodeCore {
             commit_index: state.commit_index,
             last_log_index,
             has_quorum: has_quorum && is_running,
+            leader_ready: self.ready_leader_fence().is_ok(),
             fencing_token: self.term_fence.as_ref().map(|fence| fence.token),
             highest_fencing_token: self.highest_token,
             leader_fence: self.term_fence.clone(),
@@ -1392,6 +1435,11 @@ impl NodeCore {
             self.highest_token = fence.token;
             self.term_fence = Some(fence.clone());
         }
+        self.genesis_seed_meta = Some(GenesisSeedMeta {
+            snapshot_index: snapshot.last_included_index,
+            snapshot_term: snapshot.last_included_term,
+            application_state_ref: app_ref.clone(),
+        });
         self.snapshot_image = Some((app_ref, image));
     }
 
@@ -1460,15 +1508,41 @@ impl NodeCore {
 
         // If an unseeded follower still needs the bootstrap genesis snapshot,
         // push a heartbeat-shaped seed frame onto the dedicated snapshot slot
-        // with bounded resend backoff.
+        // with bounded resend backoff. Any seeded leader (bootstrap or elected
+        // successor that holds the genesis image) can seed remaining peers.
         if let Message::AppendEntries { .. } = &envelope.message
             && !self.peers_known_seeded.contains(&envelope.to)
             && self.snapshot_send_due(&envelope.to)
-            && let Some(snap) = self.state.snapshot.as_ref()
-            && let Some((app_ref, image)) = self
-                .snapshot_image
+            && let Some((seed_index, seed_term, app_ref, image)) = self
+                .state
+                .snapshot
                 .as_ref()
-                .filter(|(app_ref, _)| *app_ref == snap.application_state_ref)
+                .and_then(|snap| {
+                    self.snapshot_image
+                        .as_ref()
+                        .filter(|(app_ref, _)| *app_ref == snap.application_state_ref)
+                        .map(|(app_ref, image)| {
+                            (
+                                snap.last_included_index,
+                                snap.last_included_term,
+                                app_ref.clone(),
+                                Arc::clone(image),
+                            )
+                        })
+                })
+                .or_else(|| {
+                    let meta = self.genesis_seed_meta.as_ref()?;
+                    let (app_ref, image) = self
+                        .snapshot_image
+                        .as_ref()
+                        .filter(|(app_ref, _)| *app_ref == meta.application_state_ref)?;
+                    Some((
+                        meta.snapshot_index,
+                        meta.snapshot_term,
+                        app_ref.clone(),
+                        Arc::clone(image),
+                    ))
+                })
         {
             let mut seed_envelope = wire_envelope;
             if let WireMessage::AppendEntries { entries, .. } = &mut seed_envelope.message {
@@ -1481,10 +1555,10 @@ impl NodeCore {
                 records: Vec::new(),
                 snapshot_image: None,
                 genesis_seed: Some(GenesisSeed {
-                    snapshot_index: snap.last_included_index,
-                    term: snap.last_included_term,
-                    application_state_ref: app_ref.clone(),
-                    image: Arc::clone(image),
+                    snapshot_index: seed_index,
+                    term: seed_term,
+                    application_state_ref: app_ref,
+                    image,
                 }),
                 bootstrap_seed: self.is_bootstrap_seed,
                 sender_seeded: self.seeded,

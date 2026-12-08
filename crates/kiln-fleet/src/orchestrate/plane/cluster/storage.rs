@@ -331,6 +331,17 @@ fn hash_opt_slice(hasher: &mut blake3::Hasher, bytes: Option<&[u8]>) {
     }
 }
 
+/// Metadata binding the persisted `snapshot-image.bin` to the exact Raft
+/// `(snapshot_index, snapshot_term)` and `application_state_ref` it captures,
+/// preventing a crash between writing `snapshot-image.bin` and `hard-state.json`
+/// from pairing a newer image with stale seed indices.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(super) struct GenesisSeedMeta {
+    pub(super) snapshot_index: u64,
+    pub(super) snapshot_term: u64,
+    pub(super) application_state_ref: String,
+}
+
 /// Durable hard state persisted atomically to `<state_dir>/hard-state.json`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct PersistedHardState {
@@ -357,6 +368,12 @@ pub(super) struct PersistedHardState {
     pub(super) seeded: bool,
     #[serde(default)]
     pub(super) is_bootstrap_seed: bool,
+    /// Explicit `(snapshot_index, snapshot_term, application_state_ref)` of the
+    /// persisted `snapshot_image` when seeded via genesis bootstrap without
+    /// compacting `state.snapshot`. Verified against the loaded image digest on
+    /// restore and before seeding.
+    #[serde(default)]
+    pub(super) genesis_seed_meta: Option<GenesisSeedMeta>,
 }
 
 /// Durable Raft log entries and commit record payloads persisted atomically to

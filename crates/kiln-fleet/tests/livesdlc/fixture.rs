@@ -91,6 +91,7 @@ pub fn call(service: &kiln_fleet::api::Service, spec: ApiCall<'_>) -> kiln_fleet
             .body
             .map(|value| value.to_string().into_bytes())
             .unwrap_or_default(),
+        headers: Vec::new(),
         authorization: None,
         if_none_match: None,
     };
