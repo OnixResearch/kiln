@@ -19,6 +19,8 @@ fn grant_whole(
             whole_reason: Some("repo-wide cleanup".to_string()),
             pinned,
             known_units: alloc::vec::Vec::new(),
+            holder_pid: None,
+            rex_block_id: None,
         },
         &ctx,
     );
@@ -307,6 +309,8 @@ fn chaos_regressions_widen_waiters_carve_protection_and_narrow_exclusion() {
             whole_reason: None,
             pinned: alloc::vec::Vec::new(),
             known_units: alloc::vec::Vec::new(),
+            holder_pid: None,
+            rex_block_id: None,
         },
         &ctx,
     );
@@ -445,6 +449,8 @@ fn chaos_regressions_widen_waiters_carve_protection_and_narrow_exclusion() {
             whole_reason: None,
             pinned: alloc::vec::Vec::new(),
             known_units: alloc::vec::Vec::new(),
+            holder_pid: None,
+            rex_block_id: None,
         },
         &super::context(waiter_entry.auto_carve_at_ms + 1_000, &[], &[]),
     );

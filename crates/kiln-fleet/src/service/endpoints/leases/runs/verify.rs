@@ -134,6 +134,8 @@ impl crate::gateway::core::Service {
             whole_reason: None,
             pinned: Vec::new(),
             known_units: units.known_units(),
+            holder_pid: attempt_claim.holder_pid,
+            rex_block_id: attempt_claim.rex_block_id.clone(),
         };
         match implementer.fleet_claim(cmd, now_ms, &self.config.machine, &[]) {
             Ok((_, effects)) => {

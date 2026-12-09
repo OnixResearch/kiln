@@ -35,6 +35,10 @@ fn base_claim(scope_text: &str) -> super::FleetClaim {
         carved_units: alloc::vec::Vec::new(),
         renew_count: 0,
         whole_reason: None,
+        holder_pid: None,
+        rex_block_id: None,
+        last_heartbeat_ms: None,
+        orphaned_since_ms: None,
     }
 }
 
@@ -72,6 +76,12 @@ fn legacy_fleet_claim_json_deserializes_and_skips_empty_fields() {
     assert!(decoded.carved_units.is_empty());
     assert_eq!(decoded.renew_count, 0);
     assert_eq!(decoded.whole_reason, None);
+    assert_eq!(decoded.holder_pid, None);
+    assert_eq!(decoded.rex_block_id, None);
+    assert_eq!(decoded.last_heartbeat_ms, None);
+    assert_eq!(decoded.orphaned_since_ms, None);
+    assert!(!decoded.is_orphaned());
+    assert!(!decoded.has_liveness_identity());
     assert_eq!(decoded.initial_fence(), 3);
 
     let reserialized = serde_json::to_value(&decoded).unwrap_or_else(|_| unreachable!());
@@ -81,6 +91,29 @@ fn legacy_fleet_claim_json_deserializes_and_skips_empty_fields() {
     assert!(reserialized.get("carved_units").is_none());
     assert!(reserialized.get("renew_count").is_none());
     assert!(reserialized.get("whole_reason").is_none());
+    assert!(reserialized.get("holder_pid").is_none());
+    assert!(reserialized.get("rex_block_id").is_none());
+    assert!(reserialized.get("last_heartbeat_ms").is_none());
+    assert!(reserialized.get("orphaned_since_ms").is_none());
+}
+
+#[test]
+fn liveness_fields_round_trip_and_accept_wire_orphaned_flag() {
+    let mut claim = base_claim("OnixResearch/kiln crates/kiln-fleet");
+    claim.holder_pid = Some(42_424);
+    claim.rex_block_id = Some("rex-blk-9".to_string());
+    claim.last_heartbeat_ms = Some(10_000);
+    claim.orphaned_since_ms = Some(20_000);
+    assert!(claim.is_orphaned());
+    assert!(claim.has_liveness_identity());
+
+    let mut value = serde_json::to_value(&claim).unwrap_or_else(|_| unreachable!());
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("orphaned".to_string(), serde_json::json!(true));
+    }
+    let decoded: super::FleetClaim =
+        serde_json::from_value(value).unwrap_or_else(|_| unreachable!());
+    assert_eq!(decoded, claim);
 }
 
 #[test]
@@ -141,9 +174,13 @@ fn waiter_and_teaching_conflict_round_trip() {
             scopes: alloc::vec!["onixresearch/kiln .".to_string()],
             touched: alloc::vec!["crates/kiln-core/src/lib.rs".to_string()],
             expires_ms: 60_000,
+            orphaned: false,
+            orphaned_since_ms: None,
         }],
         waiter: Some(waiter),
         retry_after_ms: Some(300_000),
+        orphaned: false,
+        orphaned_since_ms: None,
     };
     let json = serde_json::to_string(&conflict).unwrap_or_else(|_| unreachable!());
     let restored: super::TeachingConflict =

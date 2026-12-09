@@ -81,6 +81,10 @@ fn replace_claim(
         carved_units: alloc::vec::Vec::new(),
         renew_count,
         whole_reason,
+        holder_pid: input.old.holder_pid,
+        rex_block_id: input.old.rex_block_id.clone(),
+        last_heartbeat_ms: Some(now_ms),
+        orphaned_since_ms: None,
     };
 
     let mut effects = alloc::vec::Vec::with_capacity(2);

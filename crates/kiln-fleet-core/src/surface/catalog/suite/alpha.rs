@@ -4,7 +4,7 @@ fn registry_validates_cleanly() {
         super::super::check::validate_rpc_registry(super::super::model::FLEET_RPC_REGISTRY),
         Ok(())
     );
-    assert_eq!(super::super::model::FLEET_RPC_REGISTRY.len(), 120);
+    assert_eq!(super::super::model::FLEET_RPC_REGISTRY.len(), 121);
     assert_eq!(
         super::super::model::FLEET_RPC_REGISTRY.len(),
         crate::routes::FleetRpcId::COUNT

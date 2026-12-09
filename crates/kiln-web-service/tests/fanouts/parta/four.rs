@@ -29,6 +29,10 @@ fn live_kiln_claim() -> crate::kit::one::TestResult<kiln_fleet_core::FleetClaim>
         carved_units: Vec::new(),
         renew_count: 0,
         whole_reason: None,
+        holder_pid: None,
+        rex_block_id: None,
+        last_heartbeat_ms: None,
+        orphaned_since_ms: None,
     })
 }
 

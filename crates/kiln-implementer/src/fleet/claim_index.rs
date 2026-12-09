@@ -311,9 +311,10 @@ const fn named_claim(command: &ClaimCommand) -> Option<&ContentId> {
         | ClaimCommand::Narrow { identity, .. }
         | ClaimCommand::MirrorObserved { identity, .. } => Some(identity),
         ClaimCommand::RegisterWaiter { claim_identity, .. } => Some(claim_identity),
-        ClaimCommand::Acquire { .. } | ClaimCommand::AcquireSet { .. } | ClaimCommand::Sweep => {
-            None
-        }
+        ClaimCommand::Acquire { .. }
+        | ClaimCommand::AcquireSet { .. }
+        | ClaimCommand::Sweep
+        | ClaimCommand::ReportLiveness { .. } => None,
     }
 }
 
@@ -336,6 +337,11 @@ const fn slice_for(command: &ClaimCommand) -> Slice {
             open_claims: true,
             waiters: true,
             open_leases: true,
+        },
+        ClaimCommand::ReportLiveness { .. } => Slice {
+            open_claims: true,
+            waiters: true,
+            open_leases: false,
         },
         ClaimCommand::Renew { .. }
         | ClaimCommand::Release { .. }

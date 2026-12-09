@@ -95,7 +95,11 @@ impl crate::gateway::core::Service {
                 &foreign,
             )
             .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
-        let response = crate::gateway::core::diag::claim_response(outcome);
+        let response = enrich_conflict_response(
+            crate::gateway::core::diag::claim_response(outcome),
+            implementer,
+            now_ms,
+        );
         self.record_idempotent(idemp, &response.body)?;
         Ok(response)
     }
@@ -152,7 +156,11 @@ impl crate::gateway::core::Service {
                 },
             );
         }
-        let response = crate::gateway::core::diag::claim_response(outcome);
+        let response = enrich_conflict_response(
+            crate::gateway::core::diag::claim_response(outcome),
+            implementer,
+            now_ms,
+        );
         self.record_idempotent(idemp, &response.body)?;
         Ok(response)
     }
@@ -200,7 +208,11 @@ impl crate::gateway::core::Service {
                 &foreign,
             )
             .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
-        let response = crate::gateway::core::diag::claim_response(outcome);
+        let response = enrich_conflict_response(
+            crate::gateway::core::diag::claim_response(outcome),
+            implementer,
+            now_ms,
+        );
         self.record_idempotent(idemp, &response.body)?;
         Ok(response)
     }
@@ -244,8 +256,45 @@ impl crate::gateway::core::Service {
                 &[],
             )
             .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
-        let response = crate::gateway::core::diag::claim_response(outcome);
+        let response = enrich_conflict_response(
+            crate::gateway::core::diag::claim_response(outcome),
+            implementer,
+            now_ms,
+        );
         self.record_idempotent(idemp, &response.body)?;
         Ok(response)
     }
+}
+
+fn enrich_conflict_response(
+    mut response: crate::http::Response,
+    implementer: &mut kiln_implementer::Implementer,
+    now_ms: u64,
+) -> crate::http::Response {
+    if response.status != 409 {
+        return response;
+    }
+    let Some(conflict_id) = response
+        .body
+        .pointer("/conflict/claim/identity")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|hex| kiln_types::ContentId::from_blake3_hex(hex).ok())
+    else {
+        return response;
+    };
+    let held = implementer
+        .fleet_state()
+        .ok()
+        .and_then(|state| state.claims.claims.get(&conflict_id).cloned())
+        .filter(|claim| claim.is_live(now_ms));
+    let orphaned = held.as_ref().is_some_and(kiln_fleet_core::FleetClaim::is_orphaned);
+    let orphaned_since_ms = held.and_then(|claim| claim.orphaned_since_ms);
+    if let Some(obj) = response.body.as_object_mut() {
+        obj.insert("orphaned".to_owned(), serde_json::json!(orphaned));
+        obj.insert(
+            "orphaned_since_ms".to_owned(),
+            serde_json::json!(orphaned_since_ms),
+        );
+    }
+    response
 }

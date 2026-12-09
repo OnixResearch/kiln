@@ -183,6 +183,31 @@ pub(super) fn record_claim_watch_events(
             }
             None
         }
+        ClaimOutcome::LivenessEvaluated(eval) => {
+            for claim_id in &eval.orphaned {
+                if let Ok(event) = watch.record(
+                    WatchEventKind::Modified,
+                    WatchResourceKind::Claim,
+                    claim_id.as_str().to_owned(),
+                    now_ms,
+                    None,
+                ) {
+                    events.push(event);
+                }
+            }
+            for claim_id in &eval.reaped {
+                if let Ok(event) = watch.record(
+                    WatchEventKind::Deleted,
+                    WatchResourceKind::Claim,
+                    claim_id.as_str().to_owned(),
+                    now_ms,
+                    None,
+                ) {
+                    events.push(event);
+                }
+            }
+            None
+        }
         _ => None,
     };
     if let Some((kind, key, payload)) = single

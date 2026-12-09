@@ -29,6 +29,10 @@ fn make_claim(scope: kiln_fleet_core::FleetScope) -> Result<kiln_fleet_core::Fle
         carved_units: Vec::new(),
         renew_count: 0,
         whole_reason: None,
+        holder_pid: None,
+        rex_block_id: None,
+        last_heartbeat_ms: None,
+        orphaned_since_ms: None,
     })
 }
 

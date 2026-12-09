@@ -211,6 +211,10 @@ fn find_claim_overlap_checks_live_unexpired_claims() {
         carved_units: alloc::vec::Vec::new(),
         renew_count: 0,
         whole_reason: None,
+        holder_pid: None,
+        rex_block_id: None,
+        last_heartbeat_ms: None,
+        orphaned_since_ms: None,
     };
     let overlapping = crate::fleet_scope::parse_scope_text("onixresearch/kiln .")
         .unwrap_or_else(|_| unreachable!());

@@ -19,6 +19,18 @@ pub(super) fn widen_existing(
         .collect();
 
     if added_scopes.is_empty() && added_pinned.is_empty() {
+        let mut updated = existing.clone();
+        let liveness_changed = apply_liveness_heartbeat(&mut updated, req, context.now_ms);
+        if liveness_changed {
+            let mut next = registry.clone();
+            next.claims
+                .insert(updated.identity.clone(), updated.clone());
+            return Ok((
+                next,
+                super::super::ClaimOutcome::Existing(updated),
+                alloc::vec::Vec::new(),
+            ));
+        }
         return Ok((
             registry.clone(),
             super::super::ClaimOutcome::Existing(existing.clone()),
@@ -59,7 +71,8 @@ pub(super) fn widen_existing(
         added_pinned,
         whole_reason: norm.whole_reason,
     };
-    let updated = merge_into_existing(registry, existing, delta, context.now_ms)?;
+    let mut updated = merge_into_existing(registry, existing, delta, context.now_ms)?;
+    let _ = apply_liveness_heartbeat(&mut updated, req, context.now_ms);
     let mut next = registry.clone();
     let effects = super::trim::apply_carves(&mut next, carves, &req.holder);
     next.claims
@@ -154,4 +167,33 @@ fn append_pinned(
         ));
     }
     Ok(())
+}
+
+fn apply_liveness_heartbeat(
+    claim: &mut super::super::FleetClaim,
+    req: &super::AcquireSetRequest,
+    now_ms: u64,
+) -> bool {
+    let mut changed = false;
+    if let Some(pid) = req.holder_pid
+        && claim.holder_pid != Some(pid)
+    {
+        claim.holder_pid = Some(pid);
+        changed = true;
+    }
+    if let Some(ref block_id) = req.rex_block_id
+        && claim.rex_block_id.as_deref() != Some(block_id.as_str())
+    {
+        claim.rex_block_id = Some(block_id.clone());
+        changed = true;
+    }
+    if claim.orphaned_since_ms.is_some() {
+        claim.orphaned_since_ms = None;
+        changed = true;
+    }
+    if (changed || claim.has_liveness_identity()) && claim.last_heartbeat_ms != Some(now_ms) {
+        claim.last_heartbeat_ms = Some(now_ms);
+        changed = true;
+    }
+    changed
 }

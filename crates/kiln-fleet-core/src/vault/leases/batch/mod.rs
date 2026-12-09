@@ -14,6 +14,8 @@ pub(in super::super) struct AcquireSetRequest {
     pub(in super::super) whole_reason: Option<alloc::string::String>,
     pub(in super::super) pinned: alloc::vec::Vec<alloc::string::String>,
     pub(in super::super) known_units: alloc::vec::Vec<alloc::string::String>,
+    pub(in super::super) holder_pid: Option<u32>,
+    pub(in super::super) rex_block_id: Option<alloc::string::String>,
 }
 
 pub(super) struct NormalizedSet {
@@ -144,6 +146,7 @@ fn mint_set(
             "claim identity already exists",
         ));
     }
+    let has_liveness = req.holder_pid.is_some() || req.rex_block_id.is_some();
     let claim = super::FleetClaim {
         identity: identity.clone(),
         scope: primary,
@@ -163,6 +166,10 @@ fn mint_set(
         carved_units: alloc::vec::Vec::new(),
         renew_count: 0,
         whole_reason: norm.whole_reason,
+        holder_pid: req.holder_pid,
+        rex_block_id: req.rex_block_id,
+        last_heartbeat_ms: has_liveness.then_some(now_ms),
+        orphaned_since_ms: None,
     };
     let post = super::checks::claim_effect(&claim, context.coordinator)?;
     let mut next = registry.clone();

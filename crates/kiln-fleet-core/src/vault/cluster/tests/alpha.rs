@@ -261,6 +261,8 @@ fn admit_and_watchdog_respect_widened_extra_scopes_and_carved_units() {
         whole_reason: None,
         pinned: alloc::vec::Vec::new(),
         known_units: alloc::vec::Vec::new(),
+        holder_pid: None,
+        rex_block_id: None,
     };
     let (reg_widened, widened_claim) = match crate::claims::decide(
         &crate::claims::FleetClaimRegistry::default(),
@@ -318,6 +320,8 @@ fn admit_and_watchdog_respect_widened_extra_scopes_and_carved_units() {
         whole_reason: Some("mechanical format".to_string()),
         pinned: alloc::vec::Vec::new(),
         known_units: alloc::vec!["crates/a".to_string(), "crates/b".to_string()],
+        holder_pid: None,
+        rex_block_id: None,
     };
     let (reg_whole, whole_claim) = match crate::claims::decide(
         &crate::claims::FleetClaimRegistry::default(),
@@ -356,6 +360,8 @@ fn admit_and_watchdog_respect_widened_extra_scopes_and_carved_units() {
         whole_reason: None,
         pinned: alloc::vec::Vec::new(),
         known_units: alloc::vec::Vec::new(),
+        holder_pid: None,
+        rex_block_id: None,
     };
     let (reg_carved, carved_claim) =
         match crate::claims::decide(&reg_whole, carve_cmd, &carve_ctx) {

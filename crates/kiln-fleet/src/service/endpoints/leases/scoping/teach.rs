@@ -47,6 +47,8 @@ pub(in crate::gateway) fn conflict_response(input: &ConflictDetail<'_>) -> crate
             .map_or(claim.expires_ms, |waiter| waiter.auto_carve_at_ms);
         carve_at.min(claim.expires_ms).saturating_sub(input.now_ms)
     });
+    let orphaned = held.is_some_and(kiln_fleet_core::FleetClaim::is_orphaned);
+    let orphaned_since_ms = held.and_then(|claim| claim.orphaned_since_ms);
     crate::http::Response::new(
         409,
         serde_json::json!({
@@ -54,6 +56,8 @@ pub(in crate::gateway) fn conflict_response(input: &ConflictDetail<'_>) -> crate
             "code": input.code,
             "error": input.error,
             "conflict": input.conflict,
+            "orphaned": orphaned,
+            "orphaned_since_ms": orphaned_since_ms,
             "holder_touched": held.map(|claim| claim.touched.clone()).unwrap_or_default(),
             "holder_pinned": held.map(|claim| claim.pinned.clone()).unwrap_or_default(),
             "carved_units": held.map(|claim| claim.carved_units.clone()).unwrap_or_default(),
@@ -88,6 +92,8 @@ fn open_neighbors(input: &ConflictDetail<'_>) -> Vec<kiln_fleet_core::OpenNeighb
                 .collect(),
             touched: claim.touched.clone(),
             expires_ms: claim.expires_ms,
+            orphaned: claim.is_orphaned(),
+            orphaned_since_ms: claim.orphaned_since_ms,
         })
         .collect()
 }

@@ -37,7 +37,8 @@ impl crate::gateway::core::Service {
             && parsed.limit.is_none()
             && parsed.cursor.is_none()
         {
-            let claims: Vec<_> = state.claims.live(now_ms).cloned().collect();
+            let claims: Vec<serde_json::Value> =
+                state.claims.live(now_ms).map(project_claim_json).collect();
             let mut body = serde_json::json!({ "claims": claims });
             if parsed.include.expired {
                 let (expired_claims, is_expired_truncated) =
@@ -46,10 +47,12 @@ impl crate::gateway::core::Service {
                         now_ms,
                         crate::controls::MAX_EXPIRED_CLAIMS,
                     );
+                let expired_projected: Vec<serde_json::Value> =
+                    expired_claims.iter().map(project_claim_json).collect();
                 if let Some(obj) = body.as_object_mut() {
                     obj.insert(
                         "expired_claims".to_owned(),
-                        serde_json::json!(expired_claims),
+                        serde_json::Value::Array(expired_projected),
                     );
                     obj.insert(
                         "expired_truncated".to_owned(),
@@ -134,10 +137,11 @@ fn build_paginated_claims_payload(
         .limit
         .unwrap_or(crate::gateway::core::MAX_LISTED_WORK);
     let end = offset.saturating_add(limit).min(total);
-    let page: Vec<_> = all_items
+    let page: Vec<serde_json::Value> = all_items
         .into_iter()
         .skip(offset)
         .take(end.saturating_sub(offset))
+        .map(|claim| project_claim_json(&claim))
         .collect();
     let next_cursor = (end < total).then(|| end.to_string());
     let mut payload = serde_json::json!({
@@ -159,10 +163,12 @@ fn build_paginated_claims_payload(
             now_ms,
             crate::controls::MAX_EXPIRED_CLAIMS,
         );
+        let expired_projected: Vec<serde_json::Value> =
+            expired_claims.iter().map(project_claim_json).collect();
         if let Some(obj) = payload.as_object_mut() {
             obj.insert(
                 "expired_claims".to_owned(),
-                serde_json::json!(expired_claims),
+                serde_json::Value::Array(expired_projected),
             );
             obj.insert(
                 "expired_truncated".to_owned(),
@@ -171,6 +177,14 @@ fn build_paginated_claims_payload(
         }
     }
     payload
+}
+
+fn project_claim_json(claim: &kiln_fleet_core::FleetClaim) -> serde_json::Value {
+    let mut value = serde_json::json!(claim);
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("orphaned".to_owned(), serde_json::json!(claim.is_orphaned()));
+    }
+    value
 }
 
 fn parse_claims_list_query(

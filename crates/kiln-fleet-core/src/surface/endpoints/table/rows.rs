@@ -35,6 +35,7 @@ pub const FLEET_RPC_SPECS: [crate::rpc_registry::FleetRpcSpec;
     super::super::codes::FleetRpcId::ClaimsTouched.spec(),
     super::super::codes::FleetRpcId::ClaimsUnits.spec(),
     super::super::codes::FleetRpcId::ClaimsReleaseSession.spec(),
+    super::super::codes::FleetRpcId::ClaimsLiveness.spec(),
     super::super::codes::FleetRpcId::WorkList.spec(),
     super::super::codes::FleetRpcId::WorkAdmit.spec(),
     super::super::codes::FleetRpcId::WorkPriority.spec(),

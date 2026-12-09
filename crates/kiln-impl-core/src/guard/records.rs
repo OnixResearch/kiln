@@ -9,6 +9,9 @@ pub use dispute::{ClaimConflict, ClaimWaiter, OpenNeighborView, TeachingConflict
 /// Bound for each of a holder's tool, host and session fields.
 pub const MAX_AGENT_FIELD_BYTES: usize = 64;
 
+/// Bound for a Rex terminal block identifier recorded on a claim.
+pub const MAX_REX_BLOCK_ID_BYTES: usize = 128;
+
 fn is_bounded_token(value: &str, maximum: usize) -> bool {
     !value.is_empty() && value.len() <= maximum && value.bytes().all(|byte| byte.is_ascii_graphic())
 }
@@ -85,7 +88,7 @@ pub enum MirrorStatus {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "FleetClaimWire")]
 pub struct FleetClaim {
     pub identity: crate::types::ContentId,
     pub scope: crate::guard::bounds::FleetScope,
@@ -133,6 +136,97 @@ pub struct FleetClaim {
         skip_serializing_if = "Option::is_none"
     )]
     pub whole_reason: Option<alloc::string::String>,
+    #[serde(
+        default = "crate::defaults::none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub holder_pid: Option<u32>,
+    #[serde(
+        default = "crate::defaults::none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rex_block_id: Option<alloc::string::String>,
+    #[serde(
+        default = "crate::defaults::none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_heartbeat_ms: Option<u64>,
+    #[serde(
+        default = "crate::defaults::none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub orphaned_since_ms: Option<u64>,
+}
+
+/// Wire deserialization proxy preserving `deny_unknown_fields` while accepting
+/// the derived `orphaned` boolean surfaced by `GET /v1/claims`.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FleetClaimWire {
+    identity: crate::types::ContentId,
+    scope: crate::guard::bounds::FleetScope,
+    #[serde(default = "crate::defaults::vec")]
+    extra_scopes: alloc::vec::Vec<crate::guard::bounds::FleetScope>,
+    holder: FleetAgent,
+    purpose: alloc::string::String,
+    fence: u64,
+    #[serde(default = "crate::defaults::none")]
+    initial_fence: Option<u64>,
+    granted_ms: u64,
+    expires_ms: u64,
+    state: ClaimState,
+    attempt: Option<crate::types::ContentId>,
+    claim_mirror: MirrorStatus,
+    release_mirror: MirrorStatus,
+    #[serde(default = "crate::defaults::vec")]
+    touched: alloc::vec::Vec<alloc::string::String>,
+    #[serde(default = "crate::defaults::vec")]
+    pinned: alloc::vec::Vec<alloc::string::String>,
+    #[serde(default = "crate::defaults::vec")]
+    carved_units: alloc::vec::Vec<alloc::string::String>,
+    #[serde(default = "crate::defaults::zero_u32")]
+    renew_count: u32,
+    #[serde(default = "crate::defaults::none")]
+    whole_reason: Option<alloc::string::String>,
+    #[serde(default = "crate::defaults::none")]
+    holder_pid: Option<u32>,
+    #[serde(default = "crate::defaults::none")]
+    rex_block_id: Option<alloc::string::String>,
+    #[serde(default = "crate::defaults::none")]
+    last_heartbeat_ms: Option<u64>,
+    #[serde(default = "crate::defaults::none")]
+    orphaned_since_ms: Option<u64>,
+    #[serde(default = "crate::defaults::none", rename = "orphaned")]
+    _orphaned: Option<bool>,
+}
+
+impl From<FleetClaimWire> for FleetClaim {
+    fn from(wire: FleetClaimWire) -> Self {
+        Self {
+            identity: wire.identity,
+            scope: wire.scope,
+            extra_scopes: wire.extra_scopes,
+            holder: wire.holder,
+            purpose: wire.purpose,
+            fence: wire.fence,
+            initial_fence: wire.initial_fence,
+            granted_ms: wire.granted_ms,
+            expires_ms: wire.expires_ms,
+            state: wire.state,
+            attempt: wire.attempt,
+            claim_mirror: wire.claim_mirror,
+            release_mirror: wire.release_mirror,
+            touched: wire.touched,
+            pinned: wire.pinned,
+            carved_units: wire.carved_units,
+            renew_count: wire.renew_count,
+            whole_reason: wire.whole_reason,
+            holder_pid: wire.holder_pid,
+            rex_block_id: wire.rex_block_id,
+            last_heartbeat_ms: wire.last_heartbeat_ms,
+            orphaned_since_ms: wire.orphaned_since_ms,
+        }
+    }
 }
 
 impl FleetClaim {
@@ -140,6 +234,19 @@ impl FleetClaim {
     #[must_use]
     pub fn is_live(&self, now_ms: u64) -> bool {
         self.state == ClaimState::Open && self.expires_ms > now_ms
+    }
+
+    /// True when the claim has been marked orphaned by a liveness probe.
+    #[must_use]
+    pub const fn is_orphaned(&self) -> bool {
+        self.orphaned_since_ms.is_some()
+    }
+
+    /// True when the claim records at least one holder liveness identifier
+    /// (`holder_pid` or `rex_block_id`).
+    #[must_use]
+    pub const fn has_liveness_identity(&self) -> bool {
+        self.holder_pid.is_some() || self.rex_block_id.is_some()
     }
 
     /// Fence of the original `CLAIM` article; falls back to [`Self::fence`]

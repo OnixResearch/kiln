@@ -3,6 +3,7 @@
 mod batch;
 mod checks;
 mod engine;
+mod liveness;
 mod ops;
 mod queue;
 mod resize;
@@ -13,7 +14,11 @@ mod tests;
 pub use engine::decide;
 pub use kiln_impl_core::fleet_claim_types::{
     ClaimConflict, ClaimState, ClaimWaiter, FleetAgent, FleetClaim, MAX_AGENT_FIELD_BYTES,
-    MirrorStatus, OpenNeighborView, TeachingConflict,
+    MAX_REX_BLOCK_ID_BYTES, MirrorStatus, OpenNeighborView, TeachingConflict,
+};
+pub use liveness::{
+    DEFAULT_ORPHAN_GRACE_MS, LivenessEvaluation, MAX_LIVENESS_PIDS, MAX_LIVENESS_REX_BLOCKS,
+    ORPHANED_RELEASE_REASON, validate_liveness_identity,
 };
 pub use ops::{claim_identity, pending_mirror_effects};
 pub use resources::{
@@ -160,6 +165,10 @@ pub enum ClaimCommand {
         pinned: alloc::vec::Vec<alloc::string::String>,
         #[serde(default = "crate::support::vec")]
         known_units: alloc::vec::Vec<alloc::string::String>,
+        #[serde(default = "crate::support::none")]
+        holder_pid: Option<u32>,
+        #[serde(default = "crate::support::none")]
+        rex_block_id: Option<alloc::string::String>,
     },
     ReportTouched {
         identity: crate::types::ContentId,
@@ -195,6 +204,15 @@ pub enum ClaimCommand {
         new_scope: crate::scope::FleetScope,
     },
     Sweep,
+    ReportLiveness {
+        host: alloc::string::String,
+        #[serde(default = "crate::support::vec")]
+        live_pids: alloc::vec::Vec<u32>,
+        #[serde(default = "crate::support::vec")]
+        live_rex_blocks: alloc::vec::Vec<alloc::string::String>,
+        #[serde(default = "crate::support::none")]
+        grace_ms: Option<u64>,
+    },
     MirrorObserved {
         identity: crate::types::ContentId,
         release: bool,
@@ -236,6 +254,7 @@ pub enum ClaimOutcome {
     Touched(FleetClaim),
     WaiterRegistered(ClaimWaiter),
     Swept(alloc::vec::Vec<crate::types::ContentId>),
+    LivenessEvaluated(LivenessEvaluation),
     Recorded,
     Conflict(ClaimConflict),
 }

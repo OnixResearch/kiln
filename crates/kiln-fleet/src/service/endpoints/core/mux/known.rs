@@ -51,7 +51,7 @@ fn has_root_or_ops_path(segments: &[&str]) -> bool {
                 "status" | "enqueue" | "dequeue" | "pause" | "resume" | "reorder" | "flush",
             ]
             | ["work", "admit"]
-            | ["claims", "units" | "renew-session" | "release-session"]
+            | ["claims", "units" | "renew-session" | "release-session" | "liveness"]
             | ["dispatch", "status" | "pause" | "resume"]
             | [
                 "placement",

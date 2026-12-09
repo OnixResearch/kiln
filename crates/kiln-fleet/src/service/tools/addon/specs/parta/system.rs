@@ -245,5 +245,21 @@ fn claims() -> Vec<serde_json::Value> {
                 "additionalProperties": false
             }),
         ),
+        super::super::entry(
+            "kiln_claims_liveness",
+            "Report live PIDs and Rex block IDs on a host to mark or reap orphaned claims (POST /v1/claims/liveness).",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string", "description": "Host name whose live processes/blocks are reported" },
+                    "live_pids": { "type": "array", "items": { "type": "integer", "minimum": 1 } },
+                    "live_rex_blocks": { "type": "array", "items": { "type": "string" } },
+                    "grace_ms": { "type": "integer", "minimum": 0 },
+                    "now_ms": { "type": "integer", "minimum": 0 },
+                    "request_id": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+        ),
     ]
 }

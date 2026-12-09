@@ -30,6 +30,27 @@ pub(in crate::gateway::leases) struct ClaimBody {
     pub(in crate::gateway::leases) pinned: Vec<String>,
     #[serde(default = "crate::runtime::default_none")]
     pub(in crate::gateway::leases) wait_secs: Option<u64>,
+    #[serde(default = "crate::runtime::default_none")]
+    pub(in crate::gateway::leases) holder_pid: Option<u32>,
+    #[serde(default = "crate::runtime::default_none")]
+    pub(in crate::gateway::leases) rex_block_id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::gateway::leases) struct LivenessReportBody {
+    #[serde(default = "crate::runtime::default_none")]
+    pub(in crate::gateway::leases) host: Option<String>,
+    #[serde(default = "crate::runtime::default_empty_vec")]
+    pub(in crate::gateway::leases) live_pids: Vec<u32>,
+    #[serde(default = "crate::runtime::default_empty_vec")]
+    pub(in crate::gateway::leases) live_rex_blocks: Vec<String>,
+    #[serde(default = "crate::runtime::default_none")]
+    pub(in crate::gateway::leases) grace_ms: Option<u64>,
+    #[serde(default = "crate::runtime::default_none")]
+    pub(in crate::gateway::leases) now_ms: Option<u64>,
+    #[serde(default = "crate::runtime::default_none")]
+    pub(in crate::gateway::leases) request_id: Option<String>,
 }
 
 #[derive(serde::Deserialize)]

@@ -269,3 +269,17 @@ pub(super) const CLAIMS_RELEASE_SESSION: crate::rpc_registry::FleetRpcSpec =
         web_proxy: crate::rpc_registry::WebProxyPolicy::ExactPath,
         authority_route: "POST /v1/claims/release-session",
     };
+
+pub(super) const CLAIMS_LIVENESS_TAG: u8 =
+    super::super::super::codes::FleetRpcId::ClaimsLiveness as u8;
+pub(super) const CLAIMS_LIVENESS: crate::rpc_registry::FleetRpcSpec =
+    crate::rpc_registry::FleetRpcSpec {
+        id: "fleet.claims.liveness",
+        method: crate::rpc_registry::HttpMethod::Post,
+        path: "/v1/claims/liveness",
+        access: crate::rpc_registry::AccessTier::PeerWrite,
+        cli_command: None,
+        mcp_tool: Some("kiln_claims_liveness"),
+        web_proxy: crate::rpc_registry::WebProxyPolicy::ExactPath,
+        authority_route: "POST /v1/claims/liveness",
+    };

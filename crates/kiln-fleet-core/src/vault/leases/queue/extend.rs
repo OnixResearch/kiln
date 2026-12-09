@@ -30,6 +30,8 @@ pub(in super::super) fn renew_whole(
     let mut renewed = claim.clone();
     renewed.expires_ms = expires_ms;
     renewed.renew_count = renewed.renew_count.saturating_add(1);
+    renewed.last_heartbeat_ms = Some(now_ms);
+    renewed.orphaned_since_ms = None;
     let mut next = registry.clone();
     next.claims.insert(claim.identity.clone(), renewed.clone());
     Ok((
@@ -94,6 +96,8 @@ fn auto_narrow_whole(
     narrowed.whole_reason = None;
     narrowed.expires_ms = expires_ms;
     narrowed.renew_count = narrowed.renew_count.saturating_add(1);
+    narrowed.last_heartbeat_ms = Some(now_ms);
+    narrowed.orphaned_since_ms = None;
 
     let mut next = registry.clone();
     next.claims.insert(claim.identity.clone(), narrowed.clone());

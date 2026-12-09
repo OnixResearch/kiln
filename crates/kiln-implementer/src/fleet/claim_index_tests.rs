@@ -543,6 +543,8 @@ fn indexed_claim_mutations_match_the_full_state_path() -> Result<(), String> {
             whole_reason: None,
             pinned: Vec::new(),
             known_units: Vec::new(),
+            holder_pid: None,
+            rex_block_id: None,
         },
         tick(&mut now),
     )?;

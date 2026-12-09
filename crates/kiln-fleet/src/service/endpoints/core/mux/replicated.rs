@@ -230,6 +230,16 @@ impl crate::gateway::core::Service {
         })
     }
 
+    pub(super) fn d_claim_liveness(
+        &self,
+        c: &super::DispatchCtx<'_>,
+    ) -> crate::gateway::core::Handled {
+        let m = c.principal.machine.as_str();
+        self.admit_replicated(c, |_| {
+            self.report_claims_liveness(m, &c.request.body, c.now_ms)
+        })
+    }
+
     pub(super) fn d_claim_renew(
         &self,
         id: &str,
@@ -1181,6 +1191,9 @@ impl crate::gateway::core::Service {
             }
             ("POST", ["claims", "release-session"]) => {
                 self.release_session_claims(machine, body, now_ms)
+            }
+            ("POST", ["claims", "liveness"]) => {
+                self.report_claims_liveness(machine, body, now_ms)
             }
             ("POST", ["claims", id, action]) => match *action {
                 "renew" => self.apply_resolved_renew(machine, id, body, now_ms),

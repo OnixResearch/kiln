@@ -162,6 +162,7 @@ pub(super) const ENTRIES: &[crate::guard::authz::EntryPoint] = &[
     super::operator(super::FLEET_API, "POST /v1/claims/{id}/touched"),
     super::observe(super::FLEET_API, "GET /v1/claims/units"),
     super::operator(super::FLEET_API, "POST /v1/claims/release-session"),
+    super::operator(super::FLEET_API, "POST /v1/claims/liveness"),
     super::observe(super::FLEET_API, "GET /v1/slurm/status"),
     super::operator(super::FLEET_API, "POST /v1/slurm/submit"),
     super::observe(super::FLEET_API, "GET /v1/slurm/jobs/{id}"),

@@ -17,6 +17,8 @@ fn set_cmd(
         whole_reason: None,
         pinned: alloc::vec::Vec::new(),
         known_units: alloc::vec::Vec::new(),
+        holder_pid: None,
+        rex_block_id: None,
     }
 }
 
@@ -37,6 +39,8 @@ fn whole_set_cmd(
         whole_reason: reason.map(ToString::to_string),
         pinned: pinned.iter().map(ToString::to_string).collect(),
         known_units: known_units.iter().map(ToString::to_string).collect(),
+        holder_pid: None,
+        rex_block_id: None,
     }
 }
 
@@ -159,6 +163,8 @@ fn acquire_set_validates_bounds_and_idempotently_widens_same_session() {
             whole_reason: None,
             pinned: alloc::vec!["docs".to_string()],
             known_units: alloc::vec::Vec::new(),
+            holder_pid: None,
+            rex_block_id: None,
         },
         &ctx,
     ) else {

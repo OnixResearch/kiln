@@ -46,6 +46,16 @@ pub struct OpenNeighborView {
     )]
     pub touched: alloc::vec::Vec<alloc::string::String>,
     pub expires_ms: u64,
+    #[serde(
+        default = "crate::defaults::false_flag",
+        skip_serializing_if = "crate::defaults::is_false"
+    )]
+    pub orphaned: bool,
+    #[serde(
+        default = "crate::defaults::none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub orphaned_since_ms: Option<u64>,
 }
 
 /// Actionable conflict payload teaching the caller who holds the overlap,
@@ -86,4 +96,14 @@ pub struct TeachingConflict {
         skip_serializing_if = "Option::is_none"
     )]
     pub retry_after_ms: Option<u64>,
+    #[serde(
+        default = "crate::defaults::false_flag",
+        skip_serializing_if = "crate::defaults::is_false"
+    )]
+    pub orphaned: bool,
+    #[serde(
+        default = "crate::defaults::none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub orphaned_since_ms: Option<u64>,
 }

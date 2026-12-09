@@ -65,6 +65,8 @@ pub(in super::super) fn report_touched(
             "pinned units exceed maximum scope bound",
         ));
     }
+    updated.last_heartbeat_ms = Some(now_ms);
+    updated.orphaned_since_ms = None;
     let mut next = registry.clone();
     next.claims.insert(report.identity.clone(), updated.clone());
     Ok((

@@ -23,6 +23,7 @@ pub(super) fn validate_request(
     if let Some(attempt) = &req.attempt {
         attempt.validate()?;
     }
+    super::super::liveness::validate_liveness_identity(req.holder_pid, req.rex_block_id.as_deref())?;
     let scopes = normalize_scopes(&req.scopes)?;
     let pinned = normalize_pinned(&req.pinned)?;
     for scope in &scopes {

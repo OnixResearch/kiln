@@ -70,6 +70,8 @@ pub(super) fn renew(
         )
     })?;
     renewed.renew_count = renewed.renew_count.saturating_add(1);
+    renewed.last_heartbeat_ms = Some(now_ms);
+    renewed.orphaned_since_ms = None;
     let mut next = registry.clone();
     next.claims.insert(identity.clone(), renewed.clone());
     Ok((

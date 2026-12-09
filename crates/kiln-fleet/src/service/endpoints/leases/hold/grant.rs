@@ -53,6 +53,10 @@ pub(in crate::gateway) struct ResolvedAcquirePayload {
     pinned: Vec<String>,
     coordinator: String,
     foreign: Vec<WireForeignClaim>,
+    #[serde(default)]
+    holder_pid: Option<u32>,
+    #[serde(default)]
+    rex_block_id: Option<String>,
 }
 
 /// Outcome of leader admission planning for `POST /v1/claims`.
@@ -128,6 +132,8 @@ impl crate::gateway::core::Service {
             pinned: body.pinned,
             coordinator: self.config.machine.clone(),
             foreign,
+            holder_pid: body.holder_pid,
+            rex_block_id: body.rex_block_id,
         };
         let encoded = serde_json::to_vec(&payload).map_err(|error| {
             crate::gateway::core::err_reply(
@@ -173,6 +179,8 @@ impl crate::gateway::core::Service {
             force_whole: payload.force_whole,
             whole_reason: payload.reason.as_deref(),
             pinned: &payload.pinned,
+            holder_pid: payload.holder_pid,
+            rex_block_id: payload.rex_block_id.as_deref(),
         };
         self.execute_acquire_with_foreign(&spec, None, now_ms, &payload.coordinator, &foreign)
     }
@@ -239,6 +247,8 @@ impl crate::gateway::core::Service {
             force_whole: body.force_whole,
             whole_reason: body.reason.as_deref(),
             pinned: &body.pinned,
+            holder_pid: body.holder_pid,
+            rex_block_id: body.rex_block_id.as_deref(),
         };
         let wait_secs = body.wait_secs.filter(|_| allow_wait);
         self.execute_acquire(&spec, wait_secs, now_ms)
@@ -339,7 +349,7 @@ impl crate::gateway::core::Service {
     ) -> crate::gateway::core::Handled {
         match self.poll_claim_wait(spec, window, conflict, initial_waiter)? {
             crate::gateway::leases::scoping::wait::PollOutcome::Acquired(outcome) => {
-                Ok(self.acquire_outcome_response(outcome, spec.lease_ms, spec.set))
+                Ok(self.acquire_outcome_response(*outcome, spec.lease_ms, spec.set))
             }
             crate::gateway::leases::scoping::wait::PollOutcome::StillConflicting {
                 conflict,
@@ -355,7 +365,7 @@ impl crate::gateway::core::Service {
                     spec,
                     &claims,
                     Some(&conflict),
-                    waiter.as_ref(),
+                    waiter.as_deref(),
                     end_ms,
                 ))
             }

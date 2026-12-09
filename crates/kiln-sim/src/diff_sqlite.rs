@@ -507,6 +507,24 @@ impl PureReferenceBackend {
                             );
                         }
                     }
+                    ClaimOutcome::LivenessEvaluated(eval) => {
+                        for id in eval.orphaned {
+                            self.emit_watch(
+                                WatchEventKind::Modified,
+                                WatchResourceKind::Claim,
+                                id.as_str().to_owned(),
+                                now_ms,
+                            );
+                        }
+                        for id in eval.reaped {
+                            self.emit_watch(
+                                WatchEventKind::Deleted,
+                                WatchResourceKind::Claim,
+                                id.as_str().to_owned(),
+                                now_ms,
+                            );
+                        }
+                    }
                     ClaimOutcome::Conflict(_) => {
                         self.world.claims_denied = self.world.claims_denied.saturating_add(1);
                     }
@@ -1118,6 +1136,12 @@ impl RealSqliteBackend {
                     self.watch_events_emitted = self
                         .watch_events_emitted
                         .saturating_add(u64::try_from(swept.len()).unwrap_or(u64::MAX));
+                }
+                ClaimOutcome::LivenessEvaluated(eval) => {
+                    let count = eval.orphaned.len().saturating_add(eval.reaped.len());
+                    self.watch_events_emitted = self
+                        .watch_events_emitted
+                        .saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
                 }
                 ClaimOutcome::Conflict(_) => {
                     self.claims_denied = self.claims_denied.saturating_add(1);

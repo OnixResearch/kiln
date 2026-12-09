@@ -40,6 +40,10 @@ fn sample_claim(args: SampleClaimArgs<'_>) -> crate::types::CoreResult<crate::cl
         carved_units: alloc::vec::Vec::new(),
         renew_count: 0,
         whole_reason: None,
+        holder_pid: None,
+        rex_block_id: None,
+        last_heartbeat_ms: None,
+        orphaned_since_ms: None,
     })
 }
 

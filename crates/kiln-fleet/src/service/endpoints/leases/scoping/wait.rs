@@ -16,16 +16,18 @@ pub(in crate::gateway) struct AcquireSpec<'a> {
     pub(in crate::gateway) force_whole: bool,
     pub(in crate::gateway) whole_reason: Option<&'a str>,
     pub(in crate::gateway) pinned: &'a [String],
+    pub(in crate::gateway) holder_pid: Option<u32>,
+    pub(in crate::gateway) rex_block_id: Option<&'a str>,
 }
 
 /// Outcome of polling a waiter-backed claim request.
 pub(in crate::gateway) enum PollOutcome {
     /// Claim acquired, widened, or already held.
-    Acquired(kiln_fleet_core::ClaimOutcome),
+    Acquired(Box<kiln_fleet_core::ClaimOutcome>),
     /// Timed out still conflicting against a live claim or external lock.
     StillConflicting {
         conflict: kiln_fleet_core::ClaimConflict,
-        waiter: Option<kiln_fleet_core::ClaimWaiter>,
+        waiter: Option<Box<kiln_fleet_core::ClaimWaiter>>,
         now_ms: u64,
     },
 }
@@ -84,6 +86,8 @@ pub(in crate::gateway) fn build_acquire_set(
         whole_reason: spec.whole_reason.map(str::to_owned),
         pinned: spec.pinned.to_vec(),
         known_units: spec.set.units.known_units(),
+        holder_pid: spec.holder_pid,
+        rex_block_id: spec.rex_block_id.map(str::to_owned),
     }
 }
 
@@ -127,6 +131,7 @@ impl crate::gateway::core::Service {
             | kiln_fleet_core::ClaimOutcome::Narrowed(_)
             | kiln_fleet_core::ClaimOutcome::Touched(_)
             | kiln_fleet_core::ClaimOutcome::Swept(_)
+            | kiln_fleet_core::ClaimOutcome::LivenessEvaluated(_)
             | kiln_fleet_core::ClaimOutcome::Recorded
             | kiln_fleet_core::ClaimOutcome::Conflict(_) => None,
         }
@@ -167,7 +172,7 @@ impl crate::gateway::core::Service {
                 .max(waited_ms);
             let tick_now_ms = start_now_ms.saturating_add(tick_elapsed);
             match self.try_wait_tick(spec, tick_now_ms, &mut waiter)? {
-                Some(acquired) => return Ok(PollOutcome::Acquired(acquired)),
+                Some(acquired) => return Ok(PollOutcome::Acquired(Box::new(acquired))),
                 None => {
                     if let Some(updated) =
                         self.last_wait_conflict(spec, tick_now_ms, &mut waiter)?
@@ -182,7 +187,7 @@ impl crate::gateway::core::Service {
             .max(waited_ms);
         Ok(PollOutcome::StillConflicting {
             conflict: last_conflict,
-            waiter,
+            waiter: waiter.map(Box::new),
             now_ms: start_now_ms.saturating_add(end_elapsed),
         })
     }

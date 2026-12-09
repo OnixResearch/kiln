@@ -122,6 +122,7 @@ impl crate::gateway::core::Service {
             ("POST", ["claims"]) => self.d_claim_acquire(c),
             ("POST", ["claims", "renew-session"]) => self.d_claim_renew_session(c),
             ("POST", ["claims", "release-session"]) => self.d_claim_release_session(c),
+            ("POST", ["claims", "liveness"]) => self.d_claim_liveness(c),
             ("POST", ["claims", id, "renew"]) => self.d_claim_renew(id, c),
             ("POST", ["claims", id, "release"]) => self.d_claim_release(id, c),
             ("POST", ["claims", id, "widen"]) => self.d_claim_widen(id, c),

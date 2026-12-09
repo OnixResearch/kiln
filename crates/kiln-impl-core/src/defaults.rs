@@ -25,3 +25,11 @@ pub(crate) const fn is_zero_u32(value: &u32) -> bool {
 pub(crate) const fn zero_u64() -> u64 {
     0
 }
+
+pub(crate) const fn false_flag() -> bool {
+    false
+}
+
+pub(crate) const fn is_false(value: &bool) -> bool {
+    !*value
+}

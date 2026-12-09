@@ -41,6 +41,8 @@ pub fn decide(
             whole_reason,
             pinned,
             known_units,
+            holder_pid,
+            rex_block_id,
         } => super::batch::acquire_set(
             registry,
             super::batch::AcquireSetRequest {
@@ -53,6 +55,8 @@ pub fn decide(
                 whole_reason,
                 pinned,
                 known_units,
+                holder_pid,
+                rex_block_id,
             },
             context,
         ),
@@ -70,6 +74,21 @@ pub fn decide(
                 pinned: &pinned,
             },
             context.now_ms,
+        ),
+        super::ClaimCommand::ReportLiveness {
+            host,
+            live_pids,
+            live_rex_blocks,
+            grace_ms,
+        } => super::liveness::evaluate_liveness(
+            registry,
+            &super::liveness::LivenessReport {
+                host: &host,
+                live_pids: &live_pids,
+                live_rex_blocks: &live_rex_blocks,
+                grace_ms,
+            },
+            context,
         ),
         other @ (super::ClaimCommand::RegisterWaiter { .. }
         | super::ClaimCommand::Renew { .. }
@@ -138,7 +157,8 @@ fn decide_lifecycle(
         } => super::ops::mirror_observed(registry, &identity, release, status),
         super::ClaimCommand::Acquire { .. }
         | super::ClaimCommand::AcquireSet { .. }
-        | super::ClaimCommand::ReportTouched { .. } => Err(crate::support::refusal(
+        | super::ClaimCommand::ReportTouched { .. }
+        | super::ClaimCommand::ReportLiveness { .. } => Err(crate::support::refusal(
             "fleet_claim_dispatch",
             "command",
             "command is handled by decide",
@@ -260,6 +280,10 @@ fn mint_acquired_claim(
         carved_units: alloc::vec::Vec::new(),
         renew_count: 0,
         whole_reason: None,
+        holder_pid: None,
+        rex_block_id: None,
+        last_heartbeat_ms: None,
+        orphaned_since_ms: None,
     };
     let effect = super::checks::claim_effect(&claim, context.coordinator)?;
     let mut next = registry.clone();

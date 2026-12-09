@@ -175,6 +175,9 @@ fn claim_scope(
         super::super::check::require_str(arguments, name, "session")?;
         return super::json_post("/v1/claims/release-session".to_owned(), arguments.clone());
     }
+    if name == "kiln_claims_liveness" {
+        return super::json_post("/v1/claims/liveness".to_owned(), arguments.clone());
+    }
     let suffix = match name {
         "kiln_claim_widen" => "widen",
         "kiln_claim_narrow" => "narrow",
