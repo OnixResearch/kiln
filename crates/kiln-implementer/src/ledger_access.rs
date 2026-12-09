@@ -25,7 +25,7 @@ impl Implementer {
     ) -> Result<T, String> {
         let transaction = self
             .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(text)?;
         let (attempts, _) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
         let result =
@@ -56,7 +56,7 @@ impl Implementer {
     ) -> Result<T, String> {
         let transaction = self
             .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(text)?;
         let (work, _) = load::<WorkLedger>(&transaction, WORK_KIND)?;
         let result = apply(&work).map_err(|error| format!("{}: {}", error.code, error.message))?;
@@ -70,7 +70,7 @@ impl Implementer {
     ) -> Result<T, String> {
         let transaction = self
             .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(text)?;
         let (work, _) = load::<WorkLedger>(&transaction, WORK_KIND)?;
         let (attempts, _) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;

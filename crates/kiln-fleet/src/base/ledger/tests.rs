@@ -67,6 +67,8 @@ fn wal_store_opens_wal_mode_pools_connections_and_snapshot_reads_cleanly() -> Re
             Some(kiln_fleet_core::scheduling::PauseState::Paused { .. })
         ));
         assert!(snapshot.fleet_head_rv()? >= 1);
+        let _work = snapshot.work()?;
+        let _attempts = snapshot.attempts()?;
     }
 
     assert_eq!(wal_store.pooled_count(), 1);
