@@ -65,7 +65,7 @@ impl crate::gateway::core::Service {
             total_attempt_slots,
             total_gpu_slots: 0,
         };
-        let usage = self.collect_tenant_usage(&snap);
+        let usage = self.collect_tenant_usage(&snap, now_ms);
         let candidates = self.collect_fair_candidates(&snap.work);
         let quotas = crate::orchestrate::runner::helpers::fairness::build_tenant_quotas(
             self,
@@ -85,10 +85,13 @@ impl crate::gateway::core::Service {
     fn collect_tenant_usage(
         &self,
         snap: &kiln_implementer::FleetSnapshot,
+        now_ms: u64,
     ) -> Vec<kiln_fleet_core::fairness::TenantUsage> {
-        crate::orchestrate::runner::helpers::fairness::collect_tenant_usage(snap, &|work_id| {
-            self.work_meta_for(work_id).and_then(|entry| entry.tenant)
-        })
+        crate::orchestrate::runner::helpers::fairness::collect_tenant_usage(
+            snap,
+            now_ms,
+            &|work_id| self.work_meta_for(work_id).and_then(|entry| entry.tenant),
+        )
     }
 
     fn collect_fair_candidates(

@@ -102,7 +102,11 @@ impl super::super::cycle::Dispatcher {
             return Ok(false);
         }
 
-        let usage = super::super::helpers::fairness::collect_tenant_usage(&snap, &|_| None);
+        let usage = super::super::helpers::fairness::collect_tenant_usage(
+            &snap,
+            context.now_ms,
+            &|_| None,
+        );
         let total_attempt_slots =
             super::super::helpers::fairness::compute_total_attempt_slots(&self.service)
                 .unwrap_or(kiln_fleet_core::fairness::DEFAULT_MAX_ACTIVE_ATTEMPTS);

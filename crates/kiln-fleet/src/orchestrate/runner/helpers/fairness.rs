@@ -33,14 +33,21 @@ pub(crate) fn compute_total_attempt_slots(
 }
 
 /// Collect active per-tenant attempt usage from a consistent [`kiln_implementer::FleetSnapshot`].
+///
+/// Only non-terminal fleet-held attempts with live leases count against active capacity;
+/// historical terminal or expired attempts must never starve DRF fair-share scheduling.
 pub(crate) fn collect_tenant_usage(
     snap: &kiln_implementer::FleetSnapshot,
+    now_ms: u64,
     resolve_meta_tenant: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<kiln_fleet_core::fairness::TenantUsage> {
     let mut active_by_tenant: std::collections::BTreeMap<String, usize> =
         std::collections::BTreeMap::new();
     for view in &snap.attempt_views {
-        if !view.held_by_fleet {
+        if !view.held_by_fleet
+            || view.state == kiln_fleet_core::AttemptViewState::Terminal
+            || view.lease_expires_ms <= now_ms
+        {
             continue;
         }
         let tenant = snap
@@ -143,4 +150,69 @@ pub(crate) fn build_tenant_quotas(
         insert_default(&mut by_key, DEFAULT_FAIRNESS_TENANT);
     }
     by_key.into_values().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(hex_digit: char) -> kiln_types::ContentId {
+        let hex: String = std::iter::repeat_n(hex_digit, 64).collect();
+        kiln_types::ContentId::from_blake3_hex(hex).unwrap_or_else(|err| unreachable!("{err:?}"))
+    }
+
+    #[test]
+    fn collect_tenant_usage_excludes_terminal_expired_and_foreign_attempts() {
+        let now_ms = 10_000;
+        let snap = kiln_implementer::FleetSnapshot {
+            observation_version: String::from("v1"),
+            head_rv: 1,
+            fleet: kiln_implementer::FleetState::default(),
+            work: kiln_impl_core::WorkLedger::default(),
+            attempts: kiln_impl_core::AttemptLedger::default(),
+            ready_work: 0,
+            attempt_views: vec![
+                // Active fleet-held attempt -> counted
+                kiln_fleet_core::AttemptView {
+                    attempt: id('1'),
+                    fence: 1,
+                    state: kiln_fleet_core::AttemptViewState::Executing,
+                    lease_expires_ms: now_ms + 60_000,
+                    held_by_fleet: true,
+                },
+                // Historical terminal attempt -> excluded
+                kiln_fleet_core::AttemptView {
+                    attempt: id('2'),
+                    fence: 2,
+                    state: kiln_fleet_core::AttemptViewState::Terminal,
+                    lease_expires_ms: now_ms + 60_000,
+                    held_by_fleet: true,
+                },
+                // Expired lease attempt -> excluded
+                kiln_fleet_core::AttemptView {
+                    attempt: id('3'),
+                    fence: 3,
+                    state: kiln_fleet_core::AttemptViewState::Claimed,
+                    lease_expires_ms: now_ms,
+                    held_by_fleet: true,
+                },
+                // Foreign (not held_by_fleet) attempt -> excluded
+                kiln_fleet_core::AttemptView {
+                    attempt: id('4'),
+                    fence: 4,
+                    state: kiln_fleet_core::AttemptViewState::Executing,
+                    lease_expires_ms: now_ms + 60_000,
+                    held_by_fleet: false,
+                },
+            ],
+        };
+
+        let usage = collect_tenant_usage(&snap, now_ms, &|_| None);
+        assert_eq!(usage.len(), 1);
+        assert_eq!(
+            usage.first().map(|u| u.active_attempts),
+            Some(1),
+            "only active non-terminal fleet-held attempts with live leases may count"
+        );
+    }
 }
