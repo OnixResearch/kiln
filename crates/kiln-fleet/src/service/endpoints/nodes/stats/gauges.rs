@@ -17,6 +17,18 @@ struct MetricsCounts {
     open_decisions: usize,
     max_observation_age_ms: u64,
     stale_sessions: usize,
+    cluster: Option<ClusterMetrics>,
+}
+
+/// Raft consensus telemetry mirrored from `/v1/health` into Prometheus gauges
+/// and counters. Present only while clustering is enabled and readable.
+struct ClusterMetrics {
+    term: u64,
+    commit_index: u64,
+    has_quorum: bool,
+    tick_ms: u64,
+    leadership_transfers_sent: u64,
+    leadership_transfers_accepted: u64,
 }
 
 impl crate::gateway::core::Service {
@@ -88,6 +100,17 @@ impl crate::gateway::core::Service {
             .values()
             .filter(|session| session.is_observation_stale(now_ms, &policy))
             .count();
+        let cluster = self
+            .cluster()
+            .and_then(|node| node.telemetry().ok())
+            .map(|telemetry| ClusterMetrics {
+                term: telemetry.term,
+                commit_index: telemetry.commit_index,
+                has_quorum: telemetry.has_quorum,
+                tick_ms: telemetry.tick_ms,
+                leadership_transfers_sent: telemetry.leadership_transfers_sent,
+                leadership_transfers_accepted: telemetry.leadership_transfers_accepted,
+            });
         Ok(MetricsCounts {
             version,
             claims,
@@ -101,6 +124,7 @@ impl crate::gateway::core::Service {
             open_decisions,
             max_observation_age_ms,
             stale_sessions,
+            cluster,
         })
     }
 }
@@ -181,5 +205,114 @@ fn format_metrics_text(counts: &MetricsCounts) -> Result<String, std::fmt::Error
         "# HELP kiln_fleet_sessions_stale Live sessions whose observation age reached the stale bound.\n# TYPE kiln_fleet_sessions_stale gauge\nkiln_fleet_sessions_stale {}",
         counts.stale_sessions
     )?;
+    if let Some(cluster) = &counts.cluster {
+        writeln!(
+            text,
+            "# HELP kiln_fleet_cluster_term Current Raft term of this voter.\n# TYPE kiln_fleet_cluster_term gauge\nkiln_fleet_cluster_term {}",
+            cluster.term
+        )?;
+        writeln!(
+            text,
+            "# HELP kiln_fleet_cluster_commit_index Highest log index known committed by this voter.\n# TYPE kiln_fleet_cluster_commit_index gauge\nkiln_fleet_cluster_commit_index {}",
+            cluster.commit_index
+        )?;
+        writeln!(
+            text,
+            "# HELP kiln_fleet_cluster_has_quorum Whether this voter currently has a quorum (1) or not (0).\n# TYPE kiln_fleet_cluster_has_quorum gauge\nkiln_fleet_cluster_has_quorum {}",
+            u8::from(cluster.has_quorum)
+        )?;
+        writeln!(
+            text,
+            "# HELP kiln_fleet_cluster_tick_ms Active logical Raft tick interval in milliseconds.\n# TYPE kiln_fleet_cluster_tick_ms gauge\nkiln_fleet_cluster_tick_ms {}",
+            cluster.tick_ms
+        )?;
+        writeln!(
+            text,
+            "# HELP kiln_fleet_cluster_leadership_transfers_sent_total Raft §3.10 TransferLeadership frames this voter sent as outgoing leader.\n# TYPE kiln_fleet_cluster_leadership_transfers_sent_total counter\nkiln_fleet_cluster_leadership_transfers_sent_total {}",
+            cluster.leadership_transfers_sent
+        )?;
+        writeln!(
+            text,
+            "# HELP kiln_fleet_cluster_leadership_transfers_accepted_total Raft §3.10 TransferLeadership frames this voter accepted by campaigning.\n# TYPE kiln_fleet_cluster_leadership_transfers_accepted_total counter\nkiln_fleet_cluster_leadership_transfers_accepted_total {}",
+            cluster.leadership_transfers_accepted
+        )?;
+    }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ClusterMetrics, MetricsCounts, format_metrics_text};
+
+    fn counts(cluster: Option<ClusterMetrics>) -> MetricsCounts {
+        MetricsCounts {
+            version: 11,
+            claims: 3,
+            claims_whole_open: 1,
+            claim_waiters: 2,
+            expiring: 1,
+            ready: 4,
+            blocked: 1,
+            attempts: 5,
+            decisions: 6,
+            open_decisions: 2,
+            max_observation_age_ms: 7,
+            stale_sessions: 0,
+            cluster,
+        }
+    }
+
+    fn render(cluster: Option<ClusterMetrics>) -> Result<String, String> {
+        format_metrics_text(&counts(cluster)).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn standalone_metrics_omit_cluster_series() -> Result<(), String> {
+        let text = render(None)?;
+        assert!(text.contains("kiln_fleet_claims 3"), "{text}");
+        assert!(!text.contains("kiln_fleet_cluster_"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn clustered_metrics_render_raft_series() -> Result<(), String> {
+        let text = render(Some(ClusterMetrics {
+            term: 9,
+            commit_index: 128,
+            has_quorum: true,
+            tick_ms: 100,
+            leadership_transfers_sent: 2,
+            leadership_transfers_accepted: 1,
+        }))?;
+        for expected in [
+            "# TYPE kiln_fleet_cluster_term gauge\nkiln_fleet_cluster_term 9\n",
+            "# TYPE kiln_fleet_cluster_commit_index gauge\nkiln_fleet_cluster_commit_index 128\n",
+            "# TYPE kiln_fleet_cluster_has_quorum gauge\nkiln_fleet_cluster_has_quorum 1\n",
+            "# TYPE kiln_fleet_cluster_tick_ms gauge\nkiln_fleet_cluster_tick_ms 100\n",
+            "# TYPE kiln_fleet_cluster_leadership_transfers_sent_total counter\nkiln_fleet_cluster_leadership_transfers_sent_total 2\n",
+            "# TYPE kiln_fleet_cluster_leadership_transfers_accepted_total counter\nkiln_fleet_cluster_leadership_transfers_accepted_total 1\n",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in {text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn clustered_metrics_render_missing_quorum_as_zero() -> Result<(), String> {
+        let text = render(Some(ClusterMetrics {
+            term: 10,
+            commit_index: 130,
+            has_quorum: false,
+            tick_ms: 100,
+            leadership_transfers_sent: 0,
+            leadership_transfers_accepted: 0,
+        }))?;
+        assert!(
+            text.contains(
+                "# TYPE kiln_fleet_cluster_has_quorum gauge\nkiln_fleet_cluster_has_quorum 0\n"
+            ),
+            "{text}"
+        );
+        Ok(())
+    }
 }
