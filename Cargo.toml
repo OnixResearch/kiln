@@ -242,15 +242,15 @@ revocation-view-core = { path = "vendor/durable-authority-state/crates/revocatio
 differential-execution-core = { path = "vendor/differential-execution-harness/crates/differential-execution-core" }
 host-control-core = { path = "vendor/host-control/crates/host-control-core" }
 content-identity-core = { git = "https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git", rev = "7f55597b5dc879b7601856e8d7fd0dbacaa2a498" }
-molten-preserves-core = { git = "https://github.com/brittonr/aspen.git", rev = "3fc6b73dbffe105eb9bc6ad5a901c642823772b8", default-features = false }
-molten-core = { git = "https://github.com/brittonr/aspen.git", rev = "3fc6b73dbffe105eb9bc6ad5a901c642823772b8", default-features = false }
-molten-runtime-admission-core = { git = "https://github.com/brittonr/aspen.git", rev = "3fc6b73dbffe105eb9bc6ad5a901c642823772b8", default-features = false }
-molten-raft-core = { git = "https://github.com/brittonr/aspen.git", rev = "3fc6b73dbffe105eb9bc6ad5a901c642823772b8", default-features = false }
-molten-raft-runtime = { git = "https://github.com/brittonr/aspen.git", rev = "3fc6b73dbffe105eb9bc6ad5a901c642823772b8" }
-molten-coordination-core = { git = "https://github.com/brittonr/aspen.git", rev = "3fc6b73dbffe105eb9bc6ad5a901c642823772b8", default-features = false }
-molten-job-dag-core = { git = "https://github.com/brittonr/aspen.git", rev = "3fc6b73dbffe105eb9bc6ad5a901c642823772b8", default-features = false }
-molten-dataspace-core = { git = "https://github.com/brittonr/aspen.git", rev = "3fc6b73dbffe105eb9bc6ad5a901c642823772b8", default-features = false }
-molten-capability-authority-core = { git = "https://github.com/brittonr/aspen.git", rev = "3fc6b73dbffe105eb9bc6ad5a901c642823772b8", default-features = false }
+molten-preserves-core = { git = "https://github.com/brittonr/aspen.git", rev = "fa9754effce39bae2b384e6df3ec82df269a87ab", default-features = false }
+molten-core = { git = "https://github.com/brittonr/aspen.git", rev = "fa9754effce39bae2b384e6df3ec82df269a87ab", default-features = false }
+molten-runtime-admission-core = { git = "https://github.com/brittonr/aspen.git", rev = "fa9754effce39bae2b384e6df3ec82df269a87ab", default-features = false }
+molten-raft-core = { git = "https://github.com/brittonr/aspen.git", rev = "fa9754effce39bae2b384e6df3ec82df269a87ab", default-features = false }
+molten-raft-runtime = { git = "https://github.com/brittonr/aspen.git", rev = "fa9754effce39bae2b384e6df3ec82df269a87ab" }
+molten-coordination-core = { git = "https://github.com/brittonr/aspen.git", rev = "fa9754effce39bae2b384e6df3ec82df269a87ab", default-features = false }
+molten-job-dag-core = { git = "https://github.com/brittonr/aspen.git", rev = "fa9754effce39bae2b384e6df3ec82df269a87ab", default-features = false }
+molten-dataspace-core = { git = "https://github.com/brittonr/aspen.git", rev = "fa9754effce39bae2b384e6df3ec82df269a87ab", default-features = false }
+molten-capability-authority-core = { git = "https://github.com/brittonr/aspen.git", rev = "fa9754effce39bae2b384e6df3ec82df269a87ab", default-features = false }
 # Package `onix-kiln-core`; the key and the library name stay `kiln-core`/`kiln_core`.
 kiln-types = { path = "crates/kiln-types" }
 kiln-ci-core = { path = "crates/kiln-ci-core" }
