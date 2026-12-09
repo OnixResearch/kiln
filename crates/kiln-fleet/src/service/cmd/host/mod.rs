@@ -28,6 +28,25 @@ pub(super) fn check_config(options: &super::args::CheckConfigOptions) -> i32 {
     }
 }
 
+pub(super) fn render_verification_profile(repository: &str) -> i32 {
+    match crate::config::render_default_verification_profile(repository) {
+        Ok((_id, profile)) => match serde_json::to_string(&profile) {
+            Ok(encoded) => {
+                print!("{encoded}");
+                super::EXIT_OK
+            }
+            Err(error) => super::transport::refused(&serde_json::json!({
+                "ok": false,
+                "error": format!("failed to serialize verification profile: {error}"),
+            })),
+        },
+        Err(error) => super::transport::refused(&serde_json::json!({
+            "ok": false,
+            "error": error,
+        })),
+    }
+}
+
 pub(super) fn run(options: &super::args::RunOptions) -> i32 {
     let mode = if options.is_unified {
         ServeMode::Unified

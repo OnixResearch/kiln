@@ -16,9 +16,37 @@ fn has_valid_changes_dir(checkout: &std::path::Path) -> bool {
 
 type ExistingWorkMap = std::collections::BTreeMap<String, (u64, bool)>;
 
+fn resolve_project_verification_profile(
+    repository: &str,
+    ledger: &kiln_impl_core::WorkLedger,
+    capture: Option<&crate::config::CaptureConfig>,
+) -> Result<kiln_types::ContentId, super::super::fault::CairnDagError> {
+    if let Some(capture) = capture {
+        match capture.load_repo_verification_profile(repository) {
+            Ok(Some((_, id, _))) => return Ok(id),
+            Ok(None) => {}
+            Err(error) => {
+                crate::log::warn(
+                    "cairn.verification_profile_load_failed",
+                    serde_json::json!({ "repository": repository, "error": error }),
+                );
+            }
+        }
+    }
+    match ledger
+        .current()
+        .find(|existing| existing.repository == repository)
+        .map(|existing| existing.verification_profile.clone())
+    {
+        Some(profile) => Ok(profile),
+        None => super::super::draft::default_cairn_verification_profile(),
+    }
+}
+
 fn load_existing_work_state(
     project: &crate::projects::ProjectRecord,
     implementer: &mut kiln_implementer::Implementer,
+    capture: Option<&crate::config::CaptureConfig>,
 ) -> Result<(ExistingWorkMap, kiln_types::ContentId), super::super::fault::CairnDagError> {
     let ledger =
         implementer
@@ -35,14 +63,8 @@ fn load_existing_work_state(
             Some((key, (work.revision, has_git_base)))
         })
         .collect();
-    let verification_profile = match ledger
-        .current()
-        .find(|existing| existing.repository == project.repository)
-        .map(|existing| existing.verification_profile.clone())
-    {
-        Some(profile) => profile,
-        None => super::super::draft::default_cairn_verification_profile()?,
-    };
+    let verification_profile =
+        resolve_project_verification_profile(&project.repository, &ledger, capture)?;
     Ok((existing_by_key, verification_profile))
 }
 
@@ -229,14 +251,8 @@ pub fn plan_project_cairn_sync(
             Some((key, (work.revision, has_git_base)))
         })
         .collect();
-    let verification_profile = match ledger
-        .current()
-        .find(|existing| existing.repository == project.repository)
-        .map(|existing| existing.verification_profile.clone())
-    {
-        Some(profile) => profile,
-        None => super::super::draft::default_cairn_verification_profile()?,
-    };
+    let verification_profile =
+        resolve_project_verification_profile(&project.repository, ledger, options.capture)?;
     let actor =
         super::super::draft::resolve_enrolled_actor(options.enrolled_actors, options.caller_actor)?;
     let checkout_head = super::super::shell::resolve_checkout_git_head(checkout);
@@ -400,7 +416,7 @@ pub fn sync_project_cairns(
     }
 
     let (mut existing_by_key, verification_profile) =
-        load_existing_work_state(project, implementer)?;
+        load_existing_work_state(project, implementer, options.capture)?;
     let actor =
         super::super::draft::resolve_enrolled_actor(options.enrolled_actors, options.caller_actor)?;
     let checkout_head = super::super::shell::resolve_checkout_git_head(checkout);

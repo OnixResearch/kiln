@@ -151,3 +151,56 @@ fn absent_or_incompatible_notes_never_attach_and_never_block_rematerialization()
     );
     Ok(())
 }
+
+#[test]
+fn configured_repo_verification_profile_loads_on_capture_and_rejects_identity_mismatch()
+-> Result<(), String> {
+    let mut fx = self::harness::build_fixture(false, None)?;
+    let (rendered_id, rendered_profile) =
+        crate::config::render_default_verification_profile("Onix/Kiln")?;
+    assert_eq!(rendered_id, fx.work.verification_profile);
+    let encoded = serde_json::to_vec(&rendered_profile).map_err(|error| error.to_string())?;
+    assert_eq!(
+        blake3::hash(&encoded).to_hex().as_str(),
+        rendered_id.as_str(),
+        "rendered verification profile JSON bytes must hash to its exact ContentId"
+    );
+
+    // Remove the indexed `<id>.json` file and configure the per-repository profile path instead.
+    let indexed = fx
+        .capture_config
+        .verification_profiles
+        .join(format!("{}.json", fx.work.verification_profile.as_str()));
+    std::fs::remove_file(&indexed).map_err(|error| error.to_string())?;
+    let repo_profile_path = fx._dir.path().join("nix-store-profile.json");
+    std::fs::write(&repo_profile_path, &encoded).map_err(|error| error.to_string())?;
+    let repo_entry = fx
+        .capture_config
+        .repositories
+        .get_mut("onix/kiln")
+        .ok_or_else(|| "missing onix/kiln capture entry".to_owned())?;
+    repo_entry.verification_profile = Some(repo_profile_path.clone());
+
+    let (prepared, _candidate, _outcome) = run_capture(&fx)?;
+    assert_eq!(prepared.profile_path, repo_profile_path);
+    assert_eq!(prepared.profile.identity()?, rendered_id);
+
+    // A work item expecting a different profile identity must fail closed.
+    let mut mismatched = fx.work.clone();
+    mismatched.verification_profile = self::harness::content('e')?;
+    let capturer = super::Capturer::new(fx.capture_config.clone(), Vec::new());
+    let source = super::HandoffSource {
+        location: fx.agent_repo.display().to_string(),
+        branch: "kiln/attempt".to_owned(),
+        commit: fx.agent_commit.clone(),
+        session: self::harness::content('9')?,
+    };
+    let Err(err) = capturer.prepare(&mismatched, &fx.attempt, &fx.plan, &source) else {
+        return Err("expected capture to refuse mismatched verification profile identity".to_owned());
+    };
+    assert!(
+        err.contains("has identity") && err.contains("but work requires"),
+        "unexpected mismatch error: {err}"
+    );
+    Ok(())
+}

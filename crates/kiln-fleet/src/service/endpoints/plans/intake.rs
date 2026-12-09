@@ -67,6 +67,7 @@ impl crate::gateway::core::Service {
                                 caller_actor: &actor,
                                 include_incomplete: false,
                                 now_ms,
+                                capture: self.config.capture.as_ref(),
                             },
                         )
                         .ok()
@@ -179,6 +180,7 @@ impl crate::gateway::core::Service {
             caller_actor: &actor,
             include_incomplete: parsed.include_incomplete,
             now_ms,
+            capture: self.config.capture.as_ref(),
         };
         let mut plans = Vec::new();
         if let Some(raw_repo) = parsed.repository.as_deref() {
@@ -232,6 +234,7 @@ impl crate::gateway::core::Service {
             caller_actor: &self.config.machine,
             include_incomplete: false,
             now_ms,
+            capture: self.config.capture.as_ref(),
         };
         let all = self
             .projects
@@ -417,6 +420,7 @@ impl crate::gateway::core::Service {
                 caller_actor: actor,
                 include_incomplete: false,
                 now_ms,
+                capture: self.config.capture.as_ref(),
             },
         ) {
             Ok(summary) => Some(summary),
@@ -493,6 +497,7 @@ impl crate::gateway::core::Service {
                     caller_actor: actor,
                     include_incomplete: parsed.include_incomplete,
                     now_ms,
+                    capture: self.config.capture.as_ref(),
                 },
             )
             .map_err(crate::gateway::core::diag::mappers::cairn_dag_error_response)?;
@@ -514,6 +519,7 @@ impl crate::gateway::core::Service {
                 caller_actor: actor,
                 include_incomplete: parsed.include_incomplete,
                 now_ms,
+                capture: self.config.capture.as_ref(),
             },
         )
         .map_err(|error| {

@@ -86,13 +86,16 @@ pub fn plan_promoted_cairn_work(
         .checkout
         .as_deref()
         .and_then(super::super::shell::resolve_checkout_git_head);
-    let verification_profile = match ledger
-        .current()
-        .find(|existing| existing.repository == project.repository)
-        .map(|existing| existing.verification_profile.clone())
-    {
+    let verification_profile = match request.verification_profile.clone() {
         Some(profile) => profile,
-        None => super::super::draft::default_cairn_verification_profile()?,
+        None => match ledger
+            .current()
+            .find(|existing| existing.repository == project.repository)
+            .map(|existing| existing.verification_profile.clone())
+        {
+            Some(profile) => profile,
+            None => super::super::draft::default_cairn_verification_profile()?,
+        },
     };
     let actor = super::super::draft::resolve_enrolled_actor(enrolled_actors, request.caller_actor)?;
     let ctx = PromoteBuildContext {

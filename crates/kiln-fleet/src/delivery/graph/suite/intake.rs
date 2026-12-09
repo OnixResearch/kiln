@@ -73,6 +73,7 @@ fn sync_project_cairns_imports_idempotently_and_honors_include_incomplete() -> R
             caller_actor: "operator",
             include_incomplete: false,
             now_ms: 5_000,
+            capture: None,
         },
     )
     .map_err(|err| format!("{err:?}"))?;
@@ -89,6 +90,7 @@ fn sync_project_cairns_imports_idempotently_and_honors_include_incomplete() -> R
             caller_actor: "operator",
             include_incomplete: false,
             now_ms: 6_000,
+            capture: None,
         },
     )
     .map_err(|err| format!("{err:?}"))?;
@@ -104,6 +106,7 @@ fn sync_project_cairns_imports_idempotently_and_honors_include_incomplete() -> R
             caller_actor: "operator",
             include_incomplete: true,
             now_ms: 7_000,
+            capture: None,
         },
     )
     .map_err(|err| format!("{err:?}"))?;
@@ -159,6 +162,7 @@ fn verify_heal_and_promote(
             caller_actor: "operator",
             include_incomplete: false,
             now_ms: 10_000,
+            capture: None,
         },
     )
     .map_err(|err| format!("{err:?}"))?;
@@ -183,6 +187,7 @@ fn verify_heal_and_promote(
             caller_actor: "operator",
             include_incomplete: false,
             now_ms: 11_000,
+            capture: None,
         },
     )
     .map_err(|err| format!("{err:?}"))?;
@@ -199,6 +204,7 @@ fn verify_heal_and_promote(
             interactive: true,
             budget_attempts: 4,
             caller_actor: "operator",
+            verification_profile: None,
         },
         implementer,
         actors,

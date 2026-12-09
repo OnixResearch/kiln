@@ -35,14 +35,7 @@ impl super::Capturer {
         } else {
             super::PreparedGitAiNote::Disabled
         };
-        let profile_path = self
-            .capture
-            .verification_profiles
-            .join(format!("{}.json", work.verification_profile.as_str()));
-        let profile: kiln_implementer::verification::VerificationProfile = serde_json::from_slice(
-            &crate::config::read_bounded(&profile_path, super::MAX_PROFILE_BYTES)?,
-        )
-        .map_err(|error| format!("verification profile is malformed: {error}"))?;
+        let (profile_path, profile) = self.load_verification_profile(work)?;
         Ok(super::Prepared {
             handoff_path: directory.join(super::HANDOFF_FILE),
             directory,
@@ -55,6 +48,43 @@ impl super::Capturer {
             profile_path,
             git_ai_note,
         })
+    }
+
+    fn load_verification_profile(
+        &self,
+        work: &kiln_impl_core::ImplementationWork,
+    ) -> Result<(std::path::PathBuf, kiln_implementer::verification::VerificationProfile), String> {
+        let indexed_path = self
+            .capture
+            .verification_profiles
+            .join(format!("{}.json", work.verification_profile.as_str()));
+        if indexed_path.exists() {
+            let profile: kiln_implementer::verification::VerificationProfile =
+                serde_json::from_slice(&crate::config::read_bounded(
+                    &indexed_path,
+                    super::MAX_PROFILE_BYTES,
+                )?)
+                .map_err(|error| format!("verification profile is malformed: {error}"))?;
+            return Ok((indexed_path, profile));
+        }
+        if let Some((configured_path, configured_id, profile)) =
+            self.capture.load_repo_verification_profile(&work.repository)?
+        {
+            if configured_id == work.verification_profile {
+                return Ok((configured_path, profile));
+            }
+            return Err(format!(
+                "configured verification profile {} has identity {} but work requires {}",
+                configured_path.display(),
+                configured_id.as_str(),
+                work.verification_profile.as_str()
+            ));
+        }
+        let bytes = crate::config::read_bounded(&indexed_path, super::MAX_PROFILE_BYTES)?;
+        let profile: kiln_implementer::verification::VerificationProfile =
+            serde_json::from_slice(&bytes)
+                .map_err(|error| format!("verification profile is malformed: {error}"))?;
+        Ok((indexed_path, profile))
     }
 
     fn load_authority(

@@ -131,12 +131,21 @@ pub fn check_config_files(
         Some(path) => Some(read_bounded(path, crate::store::MAX_ENROLLMENT_BYTES)?),
         None => None,
     };
-    validate_config_bundle(
+    let report = validate_config_bundle(
         &config_bytes,
         inventory_text.as_deref(),
         enrollment_bytes.as_deref(),
         should_skip_path_existence,
-    )
+    )?;
+    if !should_skip_path_existence {
+        let config = super::FleetConfig::from_json(&config_bytes)?;
+        if let Some(capture) = &config.capture {
+            for repository in capture.repositories.keys() {
+                let _ = capture.load_repo_verification_profile(repository)?;
+            }
+        }
+    }
+    Ok(report)
 }
 
 /// Read at most `maximum` bytes from one file; a larger file is refused.

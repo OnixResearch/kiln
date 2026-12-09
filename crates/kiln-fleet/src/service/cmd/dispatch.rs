@@ -19,6 +19,11 @@ fn route_command(command: &str, rest: &[String]) -> Result<i32, super::args::Usa
         "run" => super::decode::options::parse_run(rest).map(|options| super::host::run(&options)),
         "check-config" => super::decode::options::parse_check_config(rest)
             .map(|options| super::host::check_config(&options)),
+        "render-verification-profile" => super::args::flags(rest, &[], &["--repository"])
+            .and_then(|parsed| {
+                let repo = super::args::required(&parsed, "--repository")?;
+                Ok(super::host::render_verification_profile(&repo))
+            }),
         "mcp" => super::args::flags(rest, &[], &["--server", "--tool"])
             .and_then(|parsed| handle_mcp(&parsed)),
         "acp" => super::decode::options::parse_acp_flags(rest).and_then(

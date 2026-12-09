@@ -32,6 +32,7 @@ pub const EXIT_USAGE: i32 = 2;
 pub const USAGE: &str = "usage:
   kiln-fleet run --config FILE [--console-url URL] [--unified | --legacy-sync] [--no-wal] [--cluster-node-id ID --cluster-listen HOST:PORT --cluster-peer ID=HOST:PORT... --cluster-key-file FILE [--cluster-peer-api ID=URL]... [--cluster-state-dir PATH] [--cluster-bootstrap] [--cluster-tick-ms MS] [--cluster-preferred-leader ID]]
   kiln-fleet check-config --config FILE [--inventory FILE] [--enrollment FILE] [--skip-path-existence]
+  kiln-fleet render-verification-profile --repository OWNER/REPO
   kiln-fleet mcp [--server URL] [--tool NAME]
   kiln-fleet acp [--server URL] [--mode fleet-ops|cairn-dag|swarm|read-only] [--require-permission]
   kiln-fleet claim [--scope '<target> <path>']... [--file PATH]... [--files CSV] [--repo OWNER/REPO] [--from-diff] [--from-cairn CHANGE] [--pin UNIT]... [--force-whole] [--reason TEXT] [--wait-secs 1..300] --tool T --session S --purpose TEXT [--lease-minutes N]

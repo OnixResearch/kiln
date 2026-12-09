@@ -21,6 +21,7 @@ pub struct PromoteCairnChangeRequest<'a> {
     pub interactive: bool,
     pub budget_attempts: u8,
     pub caller_actor: &'a str,
+    pub verification_profile: Option<kiln_types::ContentId>,
 }
 
 /// Shared execution options for [`sync_project_cairns`] and [`sync_all_enrolled_cairns`].
@@ -30,4 +31,5 @@ pub struct CairnSyncOptions<'a> {
     pub caller_actor: &'a str,
     pub include_incomplete: bool,
     pub now_ms: u64,
+    pub capture: Option<&'a crate::config::CaptureConfig>,
 }

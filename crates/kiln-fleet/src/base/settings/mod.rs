@@ -89,7 +89,7 @@ pub use self::rules::{
 };
 pub use self::sections::{
     CaptureConfig, CaptureRepository, DispatchConfig, HerdrCoreConfig, ImplementerPaths,
-    MergeTrainHookConfig, PolicyConfig,
+    MergeTrainHookConfig, PolicyConfig, render_default_verification_profile,
 };
 
 #[cfg(test)]

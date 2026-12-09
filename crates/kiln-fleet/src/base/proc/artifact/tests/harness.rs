@@ -84,6 +84,7 @@ pub(super) fn build_fixture(
             "onix/kiln".to_owned(),
             crate::config::CaptureRepository {
                 authority: authority_path,
+                verification_profile: None,
             },
         )]),
         verify_argv: None,

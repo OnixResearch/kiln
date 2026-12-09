@@ -194,6 +194,7 @@ impl crate::gateway::core::Service {
                     .map_err(|error| crate::gateway::core::diag::store_error(&error))?
             }
         };
+        let verification_profile = self.configured_verification_profile(&project.repository);
         let work = crate::cairn_dag_slurm::plan_promoted_cairn_work(
             &project,
             crate::cairn_dag_slurm::PromoteCairnChangeRequest {
@@ -204,6 +205,7 @@ impl crate::gateway::core::Service {
                 interactive: parsed.interactive,
                 budget_attempts,
                 caller_actor: &actor,
+                verification_profile,
             },
             &ledger,
             &self.store.enrollment.actors,
@@ -405,6 +407,7 @@ impl crate::gateway::core::Service {
         let actor = principal.display_name();
         let mut pool = self.open("POST /v1/cairn/promote")?;
         let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
+        let verification_profile = self.configured_verification_profile(&project.repository);
         let (work_id, _decision, work) = crate::cairn_dag_slurm::promote_cairn_change_work(
             project,
             crate::cairn_dag_slurm::PromoteCairnChangeRequest {
@@ -415,6 +418,7 @@ impl crate::gateway::core::Service {
                 interactive: parsed.interactive,
                 budget_attempts,
                 caller_actor: &actor,
+                verification_profile,
             },
             implementer,
             &self.store.enrollment.actors,
@@ -534,5 +538,20 @@ impl crate::gateway::core::Service {
             }
         }
         Ok(())
+    }
+
+    fn configured_verification_profile(&self, repository: &str) -> Option<kiln_types::ContentId> {
+        let capture = self.config.capture.as_ref()?;
+        match capture.load_repo_verification_profile(repository) {
+            Ok(Some((_, id, _))) => Some(id),
+            Ok(None) => None,
+            Err(error) => {
+                crate::log::warn(
+                    "api.cairn_verification_profile_load_failed",
+                    serde_json::json!({ "repository": repository, "error": error }),
+                );
+                None
+            }
+        }
     }
 }

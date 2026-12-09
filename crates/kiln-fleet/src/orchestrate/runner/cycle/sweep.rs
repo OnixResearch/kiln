@@ -287,6 +287,7 @@ pub(super) fn run_cairn_auto_import_step(
             caller_actor: &service.config.machine,
             include_incomplete: false,
             now_ms,
+            capture: service.config.capture.as_ref(),
         },
     ) {
         Ok(resp) if resp.total_imported > 0 => {

@@ -21,6 +21,9 @@ pub(super) fn validate_capture(capture: &super::CaptureConfig) -> Result<(), Str
             ));
         }
         absolute(&entry.authority, "capture.repositories.authority")?;
+        if let Some(profile_path) = &entry.verification_profile {
+            absolute(profile_path, "capture.repositories.verification_profile")?;
+        }
     }
     for (argv, field) in [
         (&capture.verify_argv, "capture.verify_argv"),

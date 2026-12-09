@@ -45,6 +45,105 @@ impl CaptureConfig {
             .find(|(name, _)| name.eq_ignore_ascii_case(repository))
             .map(|(_, value)| value)
     }
+
+    /// Load and cryptographically verify the configured `VerificationProfile` JSON
+    /// for `repository`, returning `(path, content_id, profile)` when configured.
+    ///
+    /// # Errors
+    /// Returns a diagnostic when the file cannot be read, is malformed, targets
+    /// another repository, or has mismatched derived toolchain/environment identities.
+    pub fn load_repo_verification_profile(
+        &self,
+        repository: &str,
+    ) -> Result<
+        Option<(
+            std::path::PathBuf,
+            kiln_types::ContentId,
+            kiln_implementer::verification::VerificationProfile,
+        )>,
+        String,
+    > {
+        let Some(entry) = self.repository(repository) else {
+            return Ok(None);
+        };
+        let Some(path) = entry.verification_profile.as_ref() else {
+            return Ok(None);
+        };
+        let bytes = super::read_bounded(path, crate::capture::MAX_PROFILE_BYTES)?;
+        let profile: kiln_implementer::verification::VerificationProfile =
+            serde_json::from_slice(&bytes).map_err(|error| {
+                format!(
+                    "configured verification profile {} is malformed: {error}",
+                    path.display()
+                )
+            })?;
+        if !profile.repository.eq_ignore_ascii_case(repository) {
+            return Err(format!(
+                "configured verification profile {} is for {:?}, not {:?}",
+                path.display(),
+                profile.repository,
+                repository
+            ));
+        }
+        let derived_toolchain = profile.derived_toolchain_identity()?;
+        if profile.toolchain != derived_toolchain {
+            return Err(format!(
+                "configured verification profile {} has mismatched toolchain identity",
+                path.display()
+            ));
+        }
+        let derived_env = profile.derived_environment_identity()?;
+        if profile.environment_identity != derived_env {
+            return Err(format!(
+                "configured verification profile {} has mismatched environment identity",
+                path.display()
+            ));
+        }
+        let identity = profile.identity()?;
+        Ok(Some((path.clone(), identity, profile)))
+    }
+}
+
+/// Build the canonical, content-addressed `kiln.verification-profile.v1` JSON
+/// for one enrolled `owner/name` repository.
+///
+/// # Errors
+/// Returns a diagnostic if `repository` is not a valid `owner/name` or identity
+/// derivation fails.
+pub fn render_default_verification_profile(
+    repository: &str,
+) -> Result<
+    (
+        kiln_types::ContentId,
+        kiln_implementer::verification::VerificationProfile,
+    ),
+    String,
+> {
+    let normalized = repository.trim().to_ascii_lowercase();
+    if !super::rules::repository_name(&normalized) || normalized.contains("..") {
+        return Err(format!(
+            "repository {repository:?} must be a valid owner/name"
+        ));
+    }
+    let placeholder = kiln_types::ContentId::from_blake3_hex("0".repeat(64))
+        .map_err(|diag| format!("{}: {}", diag.code, diag.message))?;
+    let mut profile = kiln_implementer::verification::VerificationProfile {
+        schema: "kiln.verification-profile.v1".to_owned(),
+        repository: normalized,
+        toolchain: placeholder.clone(),
+        environment_identity: placeholder,
+        environment: std::collections::BTreeMap::new(),
+        checks: Vec::new(),
+        reproducer: None,
+        protected_paths: Vec::new(),
+        allow_already_satisfied: false,
+        cairn: None,
+        proof: None,
+    };
+    profile.toolchain = profile.derived_toolchain_identity()?;
+    profile.environment_identity = profile.derived_environment_identity()?;
+    let identity = profile.identity()?;
+    Ok((identity, profile))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -52,6 +151,9 @@ impl CaptureConfig {
 pub struct CaptureRepository {
     /// `VerifierAuthority` JSON for this repository.
     pub authority: std::path::PathBuf,
+    /// Optional operator-owned `VerificationProfile` JSON for this repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_profile: Option<std::path::PathBuf>,
 }
 
 /// Dispatch and claim limits; every field has a named default.
