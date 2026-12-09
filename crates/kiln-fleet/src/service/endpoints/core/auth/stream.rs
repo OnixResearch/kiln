@@ -132,7 +132,22 @@ impl crate::gateway::core::Service {
         now_ms: u64,
     ) -> Result<kiln_fleet_core::multi_user::PrincipalIdentity, crate::gateway::core::ReplyErr>
     {
-        match self.identity.identify_principal(peer, now_ms) {
+        let transport = crate::identity::TransportPeerContext::tcp(peer);
+        if !self.identity.transport_policy().allows_tailscale()
+            && transport.verified_iroh_peer.is_none()
+            && !peer.to_canonical().is_loopback()
+        {
+            return Err(crate::gateway::core::err_reply(
+                403,
+                "fleet_peer",
+                kiln_fleet_core::iroh_peer::PeerAuthRejection::TailscaleDisallowedByPolicy
+                    .to_string(),
+            ));
+        }
+        match self
+            .identity
+            .identify_transport_principal(transport, request, now_ms)
+        {
             Ok(peer_principal) => self.resolve_principal_boxed(
                 &peer_principal.machine,
                 peer_principal.user_login.as_deref(),
@@ -140,7 +155,13 @@ impl crate::gateway::core::Service {
                 now_ms,
             ),
             Err(error) => {
-                if request.bearer_token().is_some() {
+                let has_iroh_header = request
+                    .header(kiln_fleet_core::iroh_peer::HEADER_IROH_ENDPOINT_ID)
+                    .is_some();
+                let allow_bearer_fallback = self.identity.transport_policy().allows_tailscale()
+                    && !has_iroh_header
+                    && request.bearer_token().is_some();
+                if allow_bearer_fallback {
                     self.resolve_principal_boxed("", None, request, now_ms)
                 } else {
                     Err(crate::gateway::core::err_reply(403, "fleet_peer", error))

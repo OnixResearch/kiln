@@ -231,7 +231,7 @@ pub const MAX_TICK_MS: u64 = 2_000;
 pub const DEFAULT_COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default retained applied entry threshold before creating a Raft snapshot.
 /// Kept at 512 so worst-case `raft-log.json` stays strictly below `MAX_LOG_FILE_BYTES`.
-pub const DEFAULT_SNAPSHOT_THRESHOLD: usize = 512;
+pub const DEFAULT_SNAPSHOT_THRESHOLD: usize = 256;
 /// Upper bound on the cluster key file.
 pub const MAX_CLUSTER_KEY_FILE_BYTES: u64 = 4_096;
 

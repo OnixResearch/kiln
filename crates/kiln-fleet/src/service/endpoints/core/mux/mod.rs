@@ -53,6 +53,21 @@ impl crate::gateway::core::Service {
                 self.config.console_url.as_deref(),
             );
         }
+        if request.path == "/metrics" {
+            if request.method != "GET" {
+                return crate::http::Response::error(
+                    405,
+                    "fleet_method",
+                    "method not allowed on this route",
+                );
+            }
+            if let Err(response) = self.preflight_metrics_request(principal) {
+                return response.into_response();
+            }
+            return self
+                .metrics(now_ms)
+                .unwrap_or_else(crate::gateway::core::ReplyErr::into_response);
+        }
         let Some(rest) = request.path.strip_prefix("/v1/") else {
             return crate::http::Response::error(404, "fleet_route", "no such route");
         };
@@ -72,6 +87,29 @@ impl crate::gateway::core::Service {
             self.notify_watch();
         }
         response
+    }
+
+    fn preflight_metrics_request(
+        &self,
+        principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
+    ) -> Result<(), crate::gateway::core::ReplyErr> {
+        if principal.token_id.is_some() {
+            let action = tier::required_token_action("GET", "/v1/metrics");
+            if !kiln_fleet_core::tokens::role_permits(principal.role, action) {
+                return Err(crate::gateway::core::err_reply(
+                    403,
+                    "fleet_token",
+                    format!(
+                        "api token role `{:?}` does not permit `{:?}`",
+                        principal.role, action
+                    ),
+                ));
+            }
+        }
+        if let Some(spec) = crate::gateway::core::catalog::lookup_rpc_route("GET", "/v1/metrics") {
+            self.enforce_rpc_access_tier(spec, principal)?;
+        }
+        Ok(())
     }
 
     fn preflight_v1_request(

@@ -390,6 +390,10 @@ impl RaftNode {
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
+            .max_blocking_threads(crate::service::net::DEFAULT_RAFT_MAX_BLOCKING_THREADS)
+            .thread_keep_alive(std::time::Duration::from_secs(
+                crate::service::net::DEFAULT_BLOCKING_KEEP_ALIVE_SECS,
+            ))
             .thread_name(format!("kiln-molten-raft-{node_id}"))
             .enable_all()
             .build()

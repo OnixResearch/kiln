@@ -15,11 +15,13 @@ mod tests;
 /// Largest enrollment document read.
 pub const MAX_ENROLLMENT_BYTES: u64 = 256 * 1_024;
 /// Bounded number of already-initialized SQLite connections kept warm per `Store`.
-pub const MAX_POOLED_CONNECTIONS: usize = 8;
+pub const MAX_POOLED_CONNECTIONS: usize = 4;
 /// Bounded number of read-only WAL SQLite connections kept warm in [`ReadOnlyStorePool`].
 pub const MAX_READ_ONLY_POOLED_CONNECTIONS: usize = 4;
 /// Busy timeout applied to pooled read-only SQLite connections (milliseconds).
 pub const READ_ONLY_BUSY_TIMEOUT_MS: u64 = 5_000;
+/// Bounded SQLite page cache per pooled read-only connection (`-1024` = 1 MiB).
+pub const READ_ONLY_CACHE_SIZE_KIB: i64 = -1_024;
 
 pub use self::conns::{PooledImplementer, PooledReadConnection, ReadOnlyStorePool};
 pub use self::errors::{ErrorClass, classify, error_code};

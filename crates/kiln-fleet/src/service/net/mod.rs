@@ -27,7 +27,10 @@ pub use asyncrt::{
     AsyncFleetServer, serve_async, serve_async_many_with_config, serve_async_with_config,
     spawn_async_listeners, spawn_async_runtime,
 };
-pub(crate) use asyncrt::{default_pool_config, default_watch_config};
+pub(crate) use asyncrt::{
+    DEFAULT_BLOCKING_KEEP_ALIVE_SECS, DEFAULT_RAFT_MAX_BLOCKING_THREADS,
+    build_bounded_plane_runtime, default_pool_config, default_watch_config,
+};
 pub use sync::{bind, spawn};
 pub use tasks::AsyncRuntimeHandle;
 

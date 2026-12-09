@@ -1,6 +1,7 @@
 pub mod creds;
 pub mod fence_attestation;
 pub mod intake;
+pub mod iroh_peer;
 pub mod keys;
 pub mod origins;
 pub mod policy_plugin;

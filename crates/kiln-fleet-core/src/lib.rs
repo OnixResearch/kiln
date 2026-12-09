@@ -61,6 +61,9 @@ pub mod git_ai {
 pub mod guest_move {
     pub use crate::vault::migrate::*;
 }
+pub mod iroh_peer {
+    pub use crate::guard::iroh_peer::*;
+}
 pub mod live_policy {
     pub use crate::guard::rules::*;
 }

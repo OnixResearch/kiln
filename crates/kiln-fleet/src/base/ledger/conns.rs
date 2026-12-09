@@ -97,8 +97,9 @@ impl ReadOnlyStorePool {
         let conn = rusqlite::Connection::open_with_flags(&self.database, flags)
             .map_err(|error| format!("cannot open read-only sqlite connection: {error}"))?;
         conn.execute_batch(&format!(
-            "PRAGMA query_only = ON; PRAGMA busy_timeout = {};",
-            super::READ_ONLY_BUSY_TIMEOUT_MS
+            "PRAGMA query_only = ON; PRAGMA busy_timeout = {}; PRAGMA cache_size = {}; PRAGMA mmap_size = 0;",
+            super::READ_ONLY_BUSY_TIMEOUT_MS,
+            super::READ_ONLY_CACHE_SIZE_KIB,
         ))
         .map_err(|error| format!("cannot configure read-only sqlite pragmas: {error}"))?;
         Ok(PooledReadConnection {

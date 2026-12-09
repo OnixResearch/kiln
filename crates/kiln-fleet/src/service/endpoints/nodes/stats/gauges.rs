@@ -17,7 +17,17 @@ struct MetricsCounts {
     open_decisions: usize,
     max_observation_age_ms: u64,
     stale_sessions: usize,
+    raft_noop_sweeps_total: u64,
+    transport_mode: kiln_fleet_core::iroh_peer::TransportPolicy,
+    process_memory: Option<ProcessMemoryMetrics>,
     cluster: Option<ClusterMetrics>,
+}
+
+/// Process resident memory and thread telemetry parsed from `/proc/self/status`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ProcessMemoryMetrics {
+    resident_bytes: u64,
+    threads: Option<u64>,
 }
 
 /// Raft consensus telemetry mirrored from `/v1/health` into Prometheus gauges
@@ -124,9 +134,36 @@ impl crate::gateway::core::Service {
             open_decisions,
             max_observation_age_ms,
             stale_sessions,
+            raft_noop_sweeps_total: self.raft_noop_sweeps_total(),
+            transport_mode: self.config.transport_policy,
+            process_memory: read_process_memory_metrics(),
             cluster,
         })
     }
+}
+
+fn read_process_memory_metrics() -> Option<ProcessMemoryMetrics> {
+    let text = std::fs::read_to_string("/proc/self/status").ok()?;
+    parse_proc_status_memory(&text)
+}
+
+fn parse_proc_status_memory(text: &str) -> Option<ProcessMemoryMetrics> {
+    let mut rss_kib: Option<u64> = None;
+    let mut threads: Option<u64> = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let value = rest.split_whitespace().next()?;
+            rss_kib = value.parse::<u64>().ok();
+        } else if let Some(rest) = line.strip_prefix("Threads:") {
+            let value = rest.split_whitespace().next()?;
+            threads = value.parse::<u64>().ok();
+        }
+    }
+    let resident_bytes = rss_kib?.saturating_mul(1_024);
+    Some(ProcessMemoryMetrics {
+        resident_bytes,
+        threads,
+    })
 }
 
 fn count_blocked_work(ledger: &kiln_impl_core::WorkLedger) -> usize {
@@ -205,6 +242,34 @@ fn format_metrics_text(counts: &MetricsCounts) -> Result<String, std::fmt::Error
         "# HELP kiln_fleet_sessions_stale Live sessions whose observation age reached the stale bound.\n# TYPE kiln_fleet_sessions_stale gauge\nkiln_fleet_sessions_stale {}",
         counts.stale_sessions
     )?;
+    writeln!(
+        text,
+        "# HELP kiln_raft_noop_sweeps_total Idle dispatcher sweep passes skipped without committing a Raft no-op entry.\n# TYPE kiln_raft_noop_sweeps_total counter\nkiln_raft_noop_sweeps_total {}",
+        counts.raft_noop_sweeps_total
+    )?;
+    writeln!(
+        text,
+        "# HELP kiln_fleet_transport_mode Active peer transport authentication mode (1 for the configured mode).\n# TYPE kiln_fleet_transport_mode gauge\nkiln_fleet_transport_mode{{mode=\"{}\"}} 1",
+        counts.transport_mode.as_str()
+    )?;
+    if let Some(mem) = counts.process_memory {
+        writeln!(
+            text,
+            "# HELP kiln_fleet_process_resident_memory_bytes Resident set size (RSS) of the kiln-fleet process in bytes.\n# TYPE kiln_fleet_process_resident_memory_bytes gauge\nkiln_fleet_process_resident_memory_bytes {}",
+            mem.resident_bytes
+        )?;
+        writeln!(
+            text,
+            "# HELP process_resident_memory_bytes Resident memory size in bytes.\n# TYPE process_resident_memory_bytes gauge\nprocess_resident_memory_bytes {}",
+            mem.resident_bytes
+        )?;
+        if let Some(threads) = mem.threads {
+            writeln!(
+                text,
+                "# HELP kiln_fleet_process_threads OS threads currently active in the kiln-fleet process.\n# TYPE kiln_fleet_process_threads gauge\nkiln_fleet_process_threads {threads}"
+            )?;
+        }
+    }
     if let Some(cluster) = &counts.cluster {
         writeln!(
             text,
@@ -242,7 +307,10 @@ fn format_metrics_text(counts: &MetricsCounts) -> Result<String, std::fmt::Error
 
 #[cfg(test)]
 mod tests {
-    use super::{ClusterMetrics, MetricsCounts, format_metrics_text};
+    use super::{
+        ClusterMetrics, MetricsCounts, ProcessMemoryMetrics, format_metrics_text,
+        parse_proc_status_memory,
+    };
 
     fn counts(cluster: Option<ClusterMetrics>) -> MetricsCounts {
         MetricsCounts {
@@ -258,6 +326,12 @@ mod tests {
             open_decisions: 2,
             max_observation_age_ms: 7,
             stale_sessions: 0,
+            raft_noop_sweeps_total: 42,
+            transport_mode: kiln_fleet_core::iroh_peer::TransportPolicy::DualStack,
+            process_memory: Some(ProcessMemoryMetrics {
+                resident_bytes: 32 * 1_024 * 1_024,
+                threads: Some(6),
+            }),
             cluster,
         }
     }
@@ -314,5 +388,35 @@ mod tests {
             "{text}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn scorecard_metrics_export_noop_sweeps_transport_mode_and_rss() -> Result<(), String> {
+        let mut sample = counts(None);
+        sample.transport_mode = kiln_fleet_core::iroh_peer::TransportPolicy::IrohOnly;
+        let text = format_metrics_text(&sample).map_err(|error| error.to_string())?;
+        for expected in [
+            "# TYPE kiln_raft_noop_sweeps_total counter\nkiln_raft_noop_sweeps_total 42\n",
+            "# TYPE kiln_fleet_transport_mode gauge\nkiln_fleet_transport_mode{mode=\"iroh_only\"} 1\n",
+            "# TYPE kiln_fleet_process_resident_memory_bytes gauge\nkiln_fleet_process_resident_memory_bytes 33554432\n",
+            "# TYPE process_resident_memory_bytes gauge\nprocess_resident_memory_bytes 33554432\n",
+            "# TYPE kiln_fleet_process_threads gauge\nkiln_fleet_process_threads 6\n",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in {text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_proc_status_extracts_vm_rss_and_threads() {
+        let sample = "Name:\tkiln-fleet\nVmPeak:\t120000 kB\nVmRSS:\t49152 kB\nThreads:\t8\n";
+        assert_eq!(
+            parse_proc_status_memory(sample),
+            Some(ProcessMemoryMetrics {
+                resident_bytes: 49_152 * 1_024,
+                threads: Some(8),
+            })
+        );
+        assert_eq!(parse_proc_status_memory("Name:\tkiln-fleet\n"), None);
     }
 }

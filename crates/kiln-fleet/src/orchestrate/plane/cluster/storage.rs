@@ -77,22 +77,29 @@ struct SnapshotImageMeta {
 }
 
 impl SnapshotImage {
-    /// Encode as `[4-byte big-endian meta_len][meta_json][raw binary payloads]`.
+    /// Encode as `[4-byte big-endian meta_len][meta_json][raw binary payloads]`
+    /// in a single pre-sized buffer to avoid 2x peak snapshot RSS.
     pub(super) fn to_bytes(&self) -> Result<Vec<u8>, RaftClusterError> {
-        let mut raw_payloads = Vec::new();
-        let meta = self.write_binary_attachment(&mut raw_payloads);
+        let meta = self.build_meta();
         let meta_json = serde_json::to_vec(&meta)
             .map_err(|err| RaftClusterError::Codec(format!("encode snapshot meta: {err}")))?;
         let meta_len = u32::try_from(meta_json.len())
             .map_err(|_| RaftClusterError::Codec("snapshot meta exceeds u32".to_owned()))?;
+        let payload_bytes = self
+            .sqlite_bytes
+            .len()
+            .saturating_add(self.merge_train_bytes.as_ref().map_or(0, Vec::len))
+            .saturating_add(self.controls_bytes.as_ref().map_or(0, Vec::len))
+            .saturating_add(self.projects_overlay_bytes.as_ref().map_or(0, Vec::len))
+            .saturating_add(self.hc_connections_bytes.as_ref().map_or(0, Vec::len));
         let mut out = Vec::with_capacity(
             META_LEN_BYTES
                 .saturating_add(meta_json.len())
-                .saturating_add(raw_payloads.len()),
+                .saturating_add(payload_bytes),
         );
         out.extend_from_slice(&meta_len.to_be_bytes());
         out.extend_from_slice(&meta_json);
-        out.extend_from_slice(&raw_payloads);
+        self.append_binary_attachment(&mut out);
         Ok(out)
     }
 
@@ -117,34 +124,33 @@ impl SnapshotImage {
         Ok(image)
     }
 
-    fn write_binary_attachment(&self, out: &mut Vec<u8>) -> SnapshotImageMeta {
-        out.extend_from_slice(&self.sqlite_bytes);
-        let merge_train_len = self.merge_train_bytes.as_ref().map(|b| {
-            out.extend_from_slice(b);
-            b.len()
-        });
-        let controls_len = self.controls_bytes.as_ref().map(|b| {
-            out.extend_from_slice(b);
-            b.len()
-        });
-        let projects_overlay_len = self.projects_overlay_bytes.as_ref().map(|b| {
-            out.extend_from_slice(b);
-            b.len()
-        });
-        let hc_connections_len = self.hc_connections_bytes.as_ref().map(|b| {
-            out.extend_from_slice(b);
-            b.len()
-        });
+    fn build_meta(&self) -> SnapshotImageMeta {
         SnapshotImageMeta {
             blake3_hex: self.blake3_hex.clone(),
             sqlite_len: self.sqlite_bytes.len(),
-            merge_train_len,
-            controls_len,
-            projects_overlay_len,
-            hc_connections_len,
+            merge_train_len: self.merge_train_bytes.as_ref().map(Vec::len),
+            controls_len: self.controls_bytes.as_ref().map(Vec::len),
+            projects_overlay_len: self.projects_overlay_bytes.as_ref().map(Vec::len),
+            hc_connections_len: self.hc_connections_bytes.as_ref().map(Vec::len),
             last_applied_fencing_token: self.last_applied_fencing_token,
             applied_total: self.applied_total,
             term_fence: self.term_fence.clone(),
+        }
+    }
+
+    fn append_binary_attachment(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.sqlite_bytes);
+        if let Some(bytes) = &self.merge_train_bytes {
+            out.extend_from_slice(bytes);
+        }
+        if let Some(bytes) = &self.controls_bytes {
+            out.extend_from_slice(bytes);
+        }
+        if let Some(bytes) = &self.projects_overlay_bytes {
+            out.extend_from_slice(bytes);
+        }
+        if let Some(bytes) = &self.hc_connections_bytes {
+            out.extend_from_slice(bytes);
         }
     }
 

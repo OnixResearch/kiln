@@ -105,6 +105,14 @@ const fn default_policy() -> PolicyConfig {
     PolicyConfig::default_const()
 }
 
+const fn default_transport_policy() -> kiln_fleet_core::iroh_peer::TransportPolicy {
+    kiln_fleet_core::iroh_peer::TransportPolicy::DualStack
+}
+
+fn is_default_transport_policy(policy: &kiln_fleet_core::iroh_peer::TransportPolicy) -> bool {
+    *policy == kiln_fleet_core::iroh_peer::TransportPolicy::DualStack
+}
+
 /// The whole service configuration.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -251,6 +259,18 @@ pub struct FleetConfig {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub merge_train_hooks: Vec<MergeTrainHookConfig>,
+    /// Transport peer-authentication policy (`dual_stack` default, or `iroh_only`).
+    #[serde(
+        default = "default_transport_policy",
+        skip_serializing_if = "is_default_transport_policy"
+    )]
+    pub transport_policy: kiln_fleet_core::iroh_peer::TransportPolicy,
+    /// Allowlist mapping lowercase 64-hex Iroh `EndpointId`s to fleet machine labels.
+    #[serde(
+        default = "crate::runtime::default_empty_map",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub iroh_peers: std::collections::BTreeMap<String, String>,
     /// Source file path populated by [`FleetConfig::load`] for live disk reloads.
     #[serde(skip)]
     pub source_path: Option<std::path::PathBuf>,

@@ -59,6 +59,7 @@ impl super::FleetConfig {
     pub fn machines(&self) -> std::collections::BTreeSet<&str> {
         std::iter::once(self.machine.as_str())
             .chain(self.peers.values().map(String::as_str))
+            .chain(self.iroh_peers.values().map(String::as_str))
             .collect()
     }
 
@@ -104,6 +105,18 @@ impl super::FleetConfig {
             }
             if !super::machine_label(machine) {
                 return Err(format!("peer machine {machine:?} is not a label"));
+            }
+        }
+        if self.iroh_peers.len() > super::MAX_PEERS {
+            return Err("too many iroh_peers".to_owned());
+        }
+        for (endpoint_hex, machine) in &self.iroh_peers {
+            if let Err(error) = kiln_fleet_core::iroh_peer::IrohEndpointId::parse_hex(endpoint_hex)
+            {
+                return Err(format!("iroh peer endpoint id {endpoint_hex:?} is invalid: {error}"));
+            }
+            if !super::machine_label(machine) {
+                return Err(format!("iroh peer machine {machine:?} is not a label"));
             }
         }
         if self.operators.len() > super::MAX_OPERATORS {

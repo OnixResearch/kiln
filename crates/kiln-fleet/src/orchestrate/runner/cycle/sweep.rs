@@ -57,6 +57,7 @@ impl super::Dispatcher {
 
     pub(crate) fn recover_expired(&mut self, now_ms: u64) -> Result<(), String> {
         if !has_expired_attempts(&mut self.store, now_ms)? {
+            self.service.record_raft_noop_sweep();
             return Ok(());
         }
         let body = encode_internal_dispatch_clock(now_ms)?;
@@ -145,6 +146,7 @@ impl super::Dispatcher {
         foreign: &[kiln_fleet_core::ForeignClaim],
     ) -> Result<(), String> {
         if !has_claim_sweep_work_in_store(&mut self.store, now_ms)? {
+            self.service.record_raft_noop_sweep();
             return Ok(());
         }
         let body = encode_internal_dispatch_clock(now_ms)?;

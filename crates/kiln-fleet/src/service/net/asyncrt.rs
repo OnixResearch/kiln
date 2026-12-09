@@ -98,6 +98,54 @@ impl Drop for AsyncFleetServer {
     }
 }
 
+/// Default upper bound on Tokio reactor worker threads for the fleet plane
+/// runtime. Capping worker threads avoids spawning dozens of idle threads and
+/// per-thread glibc malloc arenas on high-core hosts (which previously drove
+/// idle RSS to ~295 MiB). Override via `KILN_FLEET_WORKER_THREADS` (`1..=32`).
+pub(crate) const DEFAULT_PLANE_WORKER_THREADS: usize = 4;
+/// Upper bound accepted for `KILN_FLEET_WORKER_THREADS`.
+pub(crate) const MAX_CONFIGURABLE_WORKER_THREADS: usize = 32;
+/// Bounded Tokio blocking thread pool size for the HTTP/plane runtime
+/// (matches `BlockingPool` reader/writer permits plus bounded background tasks,
+/// instead of Tokio's 512-thread default).
+pub(crate) const DEFAULT_PLANE_MAX_BLOCKING_THREADS: usize = 16;
+/// Bounded Tokio blocking thread pool size for the Raft consensus runtime.
+pub(crate) const DEFAULT_RAFT_MAX_BLOCKING_THREADS: usize = 8;
+/// Keep-alive duration for idle Tokio blocking threads before reclamation.
+pub(crate) const DEFAULT_BLOCKING_KEEP_ALIVE_SECS: u64 = 10;
+/// Bounded live SSE `WatchHub` subscriber cap for the fleet control plane.
+pub(crate) const DEFAULT_MAX_WATCH_SUBSCRIBERS: usize = 512;
+/// Bounded `WatchHub` broadcast ring buffer capacity (lagging SSE subscribers
+/// cleanly resync from SQLite `fleet_watch_log`).
+pub(crate) const DEFAULT_WATCH_BROADCAST_CAPACITY: usize = 256;
+
+pub(crate) fn plane_worker_threads() -> usize {
+    if let Some(raw) = crate::runtime::env_var("KILN_FLEET_WORKER_THREADS")
+        && let Ok(parsed) = raw.trim().parse::<usize>()
+        && parsed >= 1
+    {
+        return parsed.min(MAX_CONFIGURABLE_WORKER_THREADS);
+    }
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(DEFAULT_PLANE_WORKER_THREADS)
+        .clamp(1, DEFAULT_PLANE_WORKER_THREADS)
+}
+
+pub(crate) fn build_bounded_plane_runtime(
+    thread_name: &str,
+) -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(plane_worker_threads())
+        .max_blocking_threads(DEFAULT_PLANE_MAX_BLOCKING_THREADS)
+        .thread_keep_alive(std::time::Duration::from_secs(
+            DEFAULT_BLOCKING_KEEP_ALIVE_SECS,
+        ))
+        .thread_name(thread_name)
+        .enable_all()
+        .build()
+}
+
 pub(crate) fn default_pool_config() -> kiln_http_shell::blocking_pool::BlockingPoolConfig {
     kiln_http_shell::blocking_pool::BlockingPoolConfig {
         reader_permits: kiln_http_shell::blocking_pool::DEFAULT_READER_PERMITS,
@@ -108,8 +156,8 @@ pub(crate) fn default_pool_config() -> kiln_http_shell::blocking_pool::BlockingP
 
 pub(crate) fn default_watch_config() -> kiln_http_shell::watch_hub::WatchHubConfig {
     kiln_http_shell::watch_hub::WatchHubConfig {
-        max_subscribers: kiln_http_shell::watch_hub::MAX_CONCURRENT_WATCH_STREAMS,
-        broadcast_capacity: kiln_http_shell::watch_hub::WATCH_BROADCAST_CAPACITY,
+        max_subscribers: DEFAULT_MAX_WATCH_SUBSCRIBERS,
+        broadcast_capacity: DEFAULT_WATCH_BROADCAST_CAPACITY,
     }
 }
 
@@ -278,9 +326,7 @@ pub fn spawn_async_listeners(
     let thread = std::thread::Builder::new()
         .name("kiln-fleet-async".into())
         .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
+            let runtime = build_bounded_plane_runtime("kiln-fleet-async-rt")
                 .map_err(|error| format!("cannot start tokio runtime: {error}"))?;
             runtime.block_on(async move {
                 match serve_async_many_with_config(
@@ -569,6 +615,175 @@ mod tests {
             server.shutdown().await?;
             Ok::<_, String>(())
         })?;
+        Ok(())
+    }
+
+    #[test]
+    fn root_metrics_route_serves_prometheus_and_bounded_runtime_settings() -> Result<(), String> {
+        assert!((1..=super::DEFAULT_PLANE_WORKER_THREADS).contains(&super::plane_worker_threads()));
+        let watch_cfg = super::default_watch_config();
+        assert_eq!(watch_cfg.broadcast_capacity, super::DEFAULT_WATCH_BROADCAST_CAPACITY);
+        assert_eq!(watch_cfg.max_subscribers, super::DEFAULT_MAX_WATCH_SUBSCRIBERS);
+
+        let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+        let service = test_wal_service(dir.path())?;
+        service.record_raft_noop_sweep();
+        let loopback = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+        let get_root = crate::http::Request::new(
+            "GET".to_owned(),
+            "/metrics".to_owned(),
+            None,
+            Vec::new(),
+        );
+        let resp = service.handle(loopback, &get_root);
+        assert_eq!(resp.status, 200);
+        let body = resp.text.as_deref().ok_or("expected text/plain metrics body")?;
+        assert!(body.contains("kiln_raft_noop_sweeps_total 1\n"), "{body}");
+        assert!(
+            body.contains("kiln_fleet_transport_mode{mode=\"dual_stack\"} 1\n"),
+            "{body}"
+        );
+        assert!(body.contains("kiln_fleet_process_resident_memory_bytes "), "{body}");
+        assert!(body.contains("process_resident_memory_bytes "), "{body}");
+
+        let post_root = crate::http::Request::new(
+            "POST".to_owned(),
+            "/metrics".to_owned(),
+            None,
+            Vec::new(),
+        );
+        assert_eq!(service.handle(loopback, &post_root).status, 405);
+
+        let get_v1 = crate::http::Request::new(
+            "GET".to_owned(),
+            "/v1/metrics".to_owned(),
+            None,
+            Vec::new(),
+        );
+        assert_eq!(service.handle(loopback, &get_v1).status, 200);
+        Ok(())
+    }
+
+    #[test]
+    fn iroh_only_service_rejects_spoofed_header_and_tailscale_bearer_fallback() -> Result<(), String>
+    {
+        let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+        let enrollment = kiln_impl_core::Enrollment {
+            repositories: std::collections::BTreeSet::from(["onix/kiln".to_owned()]),
+            actors: std::collections::BTreeSet::from(["operator".to_owned()]),
+        };
+        let enrollment_path = dir.path().join("enrollment.json");
+        std::fs::write(
+            &enrollment_path,
+            serde_json::to_vec(&enrollment).map_err(|err| err.to_string())?,
+        )
+        .map_err(|err| err.to_string())?;
+        let endpoint_a =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let id_a = kiln_fleet_core::iroh_peer::IrohEndpointId::parse_hex(endpoint_a)
+            .map_err(|err| err.to_string())?;
+        let doc = serde_json::json!({
+            "schema": "kiln.fleet.v1",
+            "machine": "britton-desktop",
+            "listen": ["127.0.0.1:0"],
+            "peers": {},
+            "operators": ["britton-desktop", "aspen3"],
+            "tailscale": dir.path().join("tailscale"),
+            "implementer": {
+                "database": dir.path().join("implementer.sqlite"),
+                "enrollment": enrollment_path,
+            },
+            "inventory": dir.path().join("inventory.json"),
+            "swarm": null,
+            "capture": null,
+            "policy": {},
+            "dispatch": { "enabled": false, "kinds": [] },
+            "authority_operator": "britton-desktop",
+            "wal_mode": true,
+            "transport_policy": "iroh_only",
+            "iroh_peers": { endpoint_a: "aspen3" },
+        });
+        let config = crate::config::FleetConfig::from_json(
+            &serde_json::to_vec(&doc).map_err(|err| err.to_string())?,
+        )?;
+        let service = crate::api::Service::new(config)?;
+        let loopback = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let public_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 9));
+        let tailscale_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, 10));
+
+        // Issue a real Admin API bearer token from loopback.
+        let issue_body = serde_json::json!({
+            "label": "iroh-only-test-admin",
+            "owner": "brittonr",
+            "role": "admin",
+            "allowed_repos": ["*"],
+            "ttl_secs": 3600,
+        })
+        .to_string()
+        .into_bytes();
+        let issue_req = crate::http::Request::new(
+            "POST".to_owned(),
+            "/v1/tokens".to_owned(),
+            None,
+            issue_body,
+        );
+        let issue_resp = service.handle(loopback, &issue_req);
+        assert_eq!(issue_resp.status, 201, "{}", issue_resp.body);
+        let bearer = issue_resp
+            .body
+            .get("token")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("missing issued plaintext token")?;
+
+        // 1) Spoofed x-iroh-endpoint-id header over plain TCP MUST be rejected (403).
+        let mut spoofed_req = crate::http::Request::new(
+            "GET".to_owned(),
+            "/v1/whoami".to_owned(),
+            None,
+            Vec::new(),
+        );
+        spoofed_req.headers.push((
+            kiln_fleet_core::iroh_peer::HEADER_IROH_ENDPOINT_ID.to_owned(),
+            endpoint_a.to_owned(),
+        ));
+        let spoofed_resp = service.handle(public_ip, &spoofed_req);
+        assert_eq!(spoofed_resp.status, 403, "{}", spoofed_resp.body);
+
+        // 2) Tailscale IP carrying a valid Admin bearer token MUST be rejected (403) in IrohOnly mode.
+        let mut ts_bearer_req = crate::http::Request::new(
+            "GET".to_owned(),
+            "/v1/whoami".to_owned(),
+            None,
+            Vec::new(),
+        );
+        ts_bearer_req.authorization = Some(format!("Bearer {bearer}"));
+        let ts_bearer_resp = service.handle(tailscale_ip, &ts_bearer_req);
+        assert_eq!(ts_bearer_resp.status, 403, "{}", ts_bearer_resp.body);
+
+        // 3) Verified out-of-band Iroh transport context succeeds (200) as aspen3.
+        let verified_req = crate::http::Request::new(
+            "GET".to_owned(),
+            "/v1/whoami".to_owned(),
+            None,
+            Vec::new(),
+        );
+        let verified_resp = service.handle_with_transport(
+            crate::identity::TransportPeerContext::iroh(
+                public_ip,
+                id_a,
+                Some(kiln_fleet_core::iroh_peer::FleetAlpn::KilnRpcV1),
+            ),
+            &verified_req,
+        );
+        assert_eq!(verified_resp.status, 200, "{}", verified_resp.body);
+        assert_eq!(
+            verified_resp
+                .body
+                .get("machine")
+                .and_then(serde_json::Value::as_str),
+            Some("aspen3")
+        );
         Ok(())
     }
 }

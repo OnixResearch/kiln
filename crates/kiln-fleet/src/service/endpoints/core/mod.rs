@@ -272,4 +272,5 @@ pub struct Service {
     pub(in crate::gateway) slurm: std::sync::Arc<crate::slurm::SlurmClusterBridge>,
     pub(in crate::gateway) slurm_provisioner:
         std::sync::Arc<crate::autoscaler::SlurmComputeProvisioner>,
+    pub(in crate::gateway) raft_noop_sweeps_total: std::sync::atomic::AtomicU64,
 }

@@ -112,11 +112,7 @@ pub(crate) fn run_with_shutdown(
         }
     };
 
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_name("kiln-fleet-plane")
-        .build()
-    {
+    let runtime = match crate::service::net::build_bounded_plane_runtime("kiln-fleet-plane") {
         Ok(runtime) => runtime,
         Err(error) => {
             stop_dispatch(&stop, dispatch);

@@ -82,7 +82,11 @@ impl crate::gateway::core::Service {
             control_plane: std::sync::OnceLock::new(),
             cluster: std::sync::OnceLock::new(),
             ci_triggers: std::sync::OnceLock::new(),
-            watch_hub: std::sync::RwLock::new(kiln_http_shell::watch_hub::WatchHub::new()),
+            watch_hub: std::sync::RwLock::new(
+                kiln_http_shell::watch_hub::WatchHub::with_config(
+                    crate::service::net::default_watch_config(),
+                ),
+            ),
             watch_publish_rv: std::sync::Mutex::new(initial_watch_rv),
             workload_issuer: std::sync::Mutex::new(workload_issuer),
             workload_identity_key_path,
@@ -98,7 +102,22 @@ impl crate::gateway::core::Service {
             work_meta: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             slurm,
             slurm_provisioner,
+            raft_noop_sweeps_total: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// Increment the counter of idle dispatcher sweep passes skipped without
+    /// committing a Raft no-op entry.
+    pub(crate) fn record_raft_noop_sweep(&self) {
+        self.raft_noop_sweeps_total
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Total idle dispatcher sweep passes skipped without committing a Raft no-op.
+    #[must_use]
+    pub(crate) fn raft_noop_sweeps_total(&self) -> u64 {
+        self.raft_noop_sweeps_total
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Reconfigure SQLite WAL journal mode on the service store.
