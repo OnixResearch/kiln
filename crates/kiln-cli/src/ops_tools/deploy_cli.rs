@@ -7,7 +7,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use super::deploy_scripts::{
-    DEFAULT_CLAIMS_URL, DEFAULT_LEASE_MINUTES, DEFAULT_RECEIPT_DIR, DEFAULT_REPO, DeployError,
+    DEFAULT_CLAIMS_URL, DEFAULT_LEASE_MINUTES, DEFAULT_RECEIPT_DIR, DEFAULT_REPO,
+    DEFAULT_ROLLBACK_TIMER_SECS, DeployError,
 };
 
 /// Result of running a subprocess command.
@@ -106,6 +107,8 @@ pub struct DeployArgs {
     pub fleet_canary: bool,
     pub fleet_hosts: Option<String>,
     pub slo_url: Option<String>,
+    pub allow_session_restart: bool,
+    pub rollback_timer_secs: u64,
 }
 
 const HELP_TEXT: &str = "\
@@ -141,6 +144,8 @@ Options:
   --fleet-canary, --fleet     Lockstep canary rollout to primary then secondary hosts
   --fleet-hosts CSV           Comma-separated secondary fleet hosts for --fleet-canary
   --slo-url URL               Optional HTTP(S) URL checked for HTTP 200 during SLO gate
+  --allow-session-restart     Override pre-switch suicide lint for session/transport units
+  --rollback-timer-secs N     Dead-man rollback timer seconds on target (0 disables, 10..=3600, default 180)
 ";
 
 /// Result of parsing `onix-deploy` CLI arguments.
@@ -151,22 +156,32 @@ pub enum ParseOutcome {
 }
 
 pub fn parse_args(argv: &[String]) -> Result<ParseOutcome, DeployError> {
-    let default_repo = env::var("ONIX_CORE_REPO")
-        .ok()
+    parse_args_with_env(argv, |key| env::var(key).ok())
+}
+
+/// Parse `onix-deploy` CLI arguments using an injectable environment lookup (for deterministic tests).
+pub fn parse_args_with_env<F>(argv: &[String], get_env: F) -> Result<ParseOutcome, DeployError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let default_repo = get_env("ONIX_CORE_REPO")
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| String::from(DEFAULT_REPO));
-    let default_claims_url = env::var("KILN_FLEET_SERVER")
-        .ok()
+    let default_claims_url = get_env("KILN_FLEET_SERVER")
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| String::from(DEFAULT_CLAIMS_URL));
-    let default_clan_bin = env::var("CLAN_BIN")
-        .ok()
+    let default_clan_bin = get_env("CLAN_BIN")
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| String::from("clan"));
-    let default_receipt_dir = env::var("KILN_DEPLOY_RECEIPT_DIR")
-        .ok()
+    let default_receipt_dir = get_env("KILN_DEPLOY_RECEIPT_DIR")
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| String::from(DEFAULT_RECEIPT_DIR));
+    let default_rollback_timer_secs = match get_env("ONIX_DEPLOY_ROLLBACK_SECS") {
+        Some(raw) if !raw.trim().is_empty() => raw.trim().parse::<u64>().map_err(|_| {
+            DeployError::new(format!("invalid ONIX_DEPLOY_ROLLBACK_SECS: {raw:?}"), 2)
+        })?,
+        _ => DEFAULT_ROLLBACK_TIMER_SECS,
+    };
 
     let mut host: Option<String> = None;
     let mut args = DeployArgs {
@@ -197,6 +212,8 @@ pub fn parse_args(argv: &[String]) -> Result<ParseOutcome, DeployError> {
         fleet_canary: false,
         fleet_hosts: None,
         slo_url: None,
+        allow_session_restart: false,
+        rollback_timer_secs: default_rollback_timer_secs,
     };
 
     let mut idx = 0usize;
@@ -270,6 +287,10 @@ pub fn parse_args(argv: &[String]) -> Result<ParseOutcome, DeployError> {
                 args.fleet_canary = true;
                 idx = idx.saturating_add(1);
             }
+            "--allow-session-restart" => {
+                args.allow_session_restart = true;
+                idx = idx.saturating_add(1);
+            }
             "--repo" => {
                 args.repo = next_val(arg, idx)?;
                 idx = idx.saturating_add(2);
@@ -324,6 +345,13 @@ pub fn parse_args(argv: &[String]) -> Result<ParseOutcome, DeployError> {
                 args.slo_url = Some(next_val(arg, idx)?);
                 idx = idx.saturating_add(2);
             }
+            "--rollback-timer-secs" => {
+                let raw_val = next_val(arg, idx)?;
+                args.rollback_timer_secs = raw_val.parse::<u64>().map_err(|_| {
+                    DeployError::new(format!("invalid --rollback-timer-secs: {raw_val:?}"), 2)
+                })?;
+                idx = idx.saturating_add(2);
+            }
             other => {
                 if let Some((flag, val)) = other.split_once('=')
                     && flag.starts_with("--")
@@ -352,6 +380,14 @@ pub fn parse_args(argv: &[String]) -> Result<ParseOutcome, DeployError> {
                         "--receipt-dir" => args.receipt_dir = val.to_owned(),
                         "--fleet-hosts" => args.fleet_hosts = Some(val.to_owned()),
                         "--slo-url" => args.slo_url = Some(val.to_owned()),
+                        "--rollback-timer-secs" => {
+                            args.rollback_timer_secs = val.parse::<u64>().map_err(|_| {
+                                DeployError::new(
+                                    format!("invalid --rollback-timer-secs: {val:?}"),
+                                    2,
+                                )
+                            })?;
+                        }
                         _ => {
                             return Err(DeployError::new(
                                 format!("unrecognized argument: {other}"),

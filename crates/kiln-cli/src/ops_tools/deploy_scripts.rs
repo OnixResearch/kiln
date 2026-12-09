@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
@@ -65,6 +65,18 @@ pub const SWITCH_PARTIAL_FAILURE_EXIT_CODE: i32 = 4;
 pub const CRITICAL_UNIT_PREFIXES: &[&str] = &["kiln-", "mantle-"];
 pub const DEPLOY_RECEIPT_SCHEMA: &str = "kiln.deploy-receipt.v1";
 pub const DEFAULT_RECEIPT_DIR: &str = "~/.local/state/kiln-deploy/receipts";
+pub const DEFAULT_ROLLBACK_TIMER_SECS: u64 = 180;
+pub const MIN_ROLLBACK_TIMER_SECS: u64 = 10;
+pub const MAX_ROLLBACK_TIMER_SECS: u64 = 3600;
+pub const DEPLOY_STATE_DIR: &str = "/run/onix-deploy";
+pub const DEFAULT_CURRENT_SYSTEM: &str = "/run/current-system";
+/// Critical session/transport units checked by the pre-switch suicide lint:
+/// `(relative_path_under_system, allow_stop_if_changed_false)`.
+pub const SESSION_TRANSPORT_UNITS: &[(&str, bool)] = &[
+    ("etc/systemd/user/rex.service", false),
+    ("etc/systemd/system/sshd.service", true),
+    ("etc/systemd/system/tailscaled.service", true),
+];
 const SWITCH_FAILED_WARNING_PREFIX: &str = "warning: the following units failed:";
 
 /// Classification for operational deploy errors.
@@ -182,6 +194,71 @@ pub fn validate_lease_minutes(lease_minutes: i64) -> Result<i64, DeployError> {
         ));
     }
     Ok(lease_minutes)
+}
+
+pub fn validate_rollback_timer_secs(secs: u64) -> Result<u64, DeployError> {
+    if secs != 0 && !(MIN_ROLLBACK_TIMER_SECS..=MAX_ROLLBACK_TIMER_SECS).contains(&secs) {
+        return Err(DeployError::new(
+            format!(
+                "invalid --rollback-timer-secs {secs}: must be 0 (disabled) or {MIN_ROLLBACK_TIMER_SECS}..={MAX_ROLLBACK_TIMER_SECS}"
+            ),
+            2,
+        ));
+    }
+    Ok(secs)
+}
+
+/// Sanitize a deploy identifier so it is safe inside systemd unit names and `/run/onix-deploy/<id>.rc`.
+#[must_use]
+pub fn sanitize_deploy_id(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in raw.chars() {
+        if out.len() >= 48 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+            last_dash = false;
+        } else if !out.is_empty() && !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        String::from("deploy")
+    } else {
+        out
+    }
+}
+
+/// Generate a unique deploy identifier for transient switch/rollback units on a target host.
+#[must_use]
+pub fn make_deploy_id(host: &str) -> String {
+    sanitize_deploy_id(&format!(
+        "{}-{}-{}",
+        host,
+        std::process::id(),
+        now_utc_secs()
+    ))
+}
+
+#[must_use]
+pub fn switch_unit_name(deploy_id: &str) -> String {
+    format!("onix-deploy-switch-{}", sanitize_deploy_id(deploy_id))
+}
+
+#[must_use]
+pub fn rollback_unit_name(deploy_id: &str) -> String {
+    format!("onix-deploy-rollback-{}", sanitize_deploy_id(deploy_id))
+}
+
+#[must_use]
+pub fn switch_receipt_path(deploy_id: &str) -> String {
+    format!("{DEPLOY_STATE_DIR}/{}.rc", sanitize_deploy_id(deploy_id))
 }
 
 pub fn validate_slo_url(url: &str) -> Result<String, DeployError> {
@@ -531,12 +608,385 @@ pub fn evaluate_switch_exit_4(
     }
 }
 
+/// Build a detached target-side activation script that runs `switch-to-configuration switch`
+/// inside an independent transient systemd unit (`onix-deploy-switch-<id>`) with journal-only
+/// stdio (immune to SSH/caller EPIPE), polling `/run/onix-deploy/<id>.rc` while streaming
+/// `journalctl -u onix-deploy-switch-<id>`.
+///
+/// Falls back gracefully to direct execution only when `systemd-run` is unavailable or
+/// `/run/systemd/system` is absent (e.g. chroot or minimal test fixtures).
 #[must_use]
-pub fn build_switch_script(target_path: &str) -> String {
-    let q = shell_quote(target_path);
-    format!(
-        "set -eu\nTARGET={q}\nnix-env -p /nix/var/nix/profiles/system --set \"$TARGET\"\n\"$TARGET/bin/switch-to-configuration\" switch\n"
-    )
+pub fn build_switch_script(target_path: &str, deploy_id: &str) -> String {
+    let q_target = shell_quote(target_path);
+    let clean_id = sanitize_deploy_id(deploy_id);
+    let unit = format!("onix-deploy-switch-{clean_id}");
+    let rc_default = format!("{DEPLOY_STATE_DIR}/{clean_id}.rc");
+    let q_rc_default = shell_quote(&rc_default);
+    let lines = [
+        String::from("set -eu"),
+        format!("TARGET={q_target}"),
+        format!("SWITCH_UNIT={}", shell_quote(&unit)),
+        format!("RC_FILE=\"${{ONIX_DEPLOY_RC_FILE:-{q_rc_default}}}\""),
+        String::from("STATE_DIR=\"${RC_FILE%/*}\""),
+        String::from(
+            "if ! command -v systemd-run >/dev/null 2>&1 || [ ! -d /run/systemd/system ]; then",
+        ),
+        String::from(
+            "  echo \"WARN systemd-run unavailable; falling back to direct switch-to-configuration\" >&2",
+        ),
+        String::from("  nix-env -p /nix/var/nix/profiles/system --set \"$TARGET\""),
+        String::from("  \"$TARGET/bin/switch-to-configuration\" switch"),
+        String::from("  exit $?"),
+        String::from("fi"),
+        String::from("SH_BIN=\"$(command -v sh)\""),
+        String::from("mkdir -p \"$STATE_DIR\""),
+        String::from("rm -f \"$RC_FILE\" \"${RC_FILE}.tmp\""),
+        format!("systemctl reset-failed {unit}.service >/dev/null 2>&1 || true"),
+        format!(
+            "systemd-run --unit={unit} --description=\"onix-deploy detached switch {clean_id}\" --property=StandardInput=null --property=StandardOutput=journal --property=StandardError=journal --property=TimeoutStartSec=infinity --setenv=\"PATH=${{PATH}}:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin\" --setenv=\"TARGET=${{TARGET}}\" --setenv=\"RC_FILE=${{RC_FILE}}\" \"$SH_BIN\" -c 'set -u; rc=0; if nix-env -p /nix/var/nix/profiles/system --set \"$TARGET\"; then \"$TARGET/bin/switch-to-configuration\" switch || rc=$?; else rc=$?; fi; printf \"%s\\n\" \"$rc\" > \"${{RC_FILE}}.tmp\" && mv \"${{RC_FILE}}.tmp\" \"$RC_FILE\"; exit \"$rc\"' </dev/null"
+        ),
+        String::from("JCTL_PID=\"\""),
+        String::from("cleanup_jctl() {"),
+        String::from("  if [ -n \"$JCTL_PID\" ]; then"),
+        String::from("    kill \"$JCTL_PID\" 2>/dev/null || true"),
+        String::from("    wait \"$JCTL_PID\" 2>/dev/null || true"),
+        String::from("  fi"),
+        String::from("}"),
+        String::from("trap cleanup_jctl EXIT INT TERM"),
+        String::from("if command -v journalctl >/dev/null 2>&1; then"),
+        format!("  journalctl -u {unit} -o cat -f -n all --no-pager 2>/dev/null &"),
+        String::from("  JCTL_PID=$!"),
+        String::from("fi"),
+        String::from("RC=\"\""),
+        String::from("while [ ! -f \"$RC_FILE\" ]; do"),
+        format!(
+            "  STATE=\"$(systemctl show -p ActiveState --value {unit}.service 2>/dev/null || true)\""
+        ),
+        String::from("  if [ \"$STATE\" = \"failed\" ] || [ \"$STATE\" = \"inactive\" ]; then"),
+        String::from("    sleep 1"),
+        String::from("    [ -f \"$RC_FILE\" ] && break"),
+        format!(
+            "    echo \"ERROR: detached switch unit {unit}.service ended in state=${{STATE}} without writing ${{RC_FILE}}\" >&2"
+        ),
+        String::from("    RC=1"),
+        String::from("    break"),
+        String::from("  fi"),
+        String::from("  sleep 1"),
+        String::from("done"),
+        String::from("if [ -f \"$RC_FILE\" ]; then"),
+        String::from("  RC=\"$(tr -d '[:space:]' < \"$RC_FILE\")\""),
+        String::from("  rm -f \"$RC_FILE\""),
+        String::from("fi"),
+        String::from("if [ -n \"$JCTL_PID\" ]; then"),
+        String::from("  sleep 0.2 2>/dev/null || sleep 1"),
+        String::from("  cleanup_jctl"),
+        String::from("  JCTL_PID=\"\""),
+        String::from("fi"),
+        String::from("case \"$RC\" in"),
+        String::from("  ''|*[!0-9]*) RC=1 ;;"),
+        String::from("esac"),
+        String::from("exit \"$RC\""),
+    ];
+    format!("{}\n", lines.join("\n"))
+}
+
+/// Arm a host-side dead-man's-switch transient rollback timer (`onix-deploy-rollback-<id>.timer`)
+/// that automatically activates `prev_gen` after `timeout_secs` if not disarmed.
+#[must_use]
+pub fn build_rollback_timer_arm_script(
+    prev_gen: &str,
+    deploy_id: &str,
+    timeout_secs: u64,
+) -> String {
+    let q_prev = shell_quote(prev_gen);
+    let clean_id = sanitize_deploy_id(deploy_id);
+    let unit = format!("onix-deploy-rollback-{clean_id}");
+    let lines = [
+        String::from("set -eu"),
+        format!("ROLLBACK_GEN={q_prev}"),
+        format!("ROLLBACK_UNIT={}", shell_quote(&unit)),
+        String::from(
+            "if ! command -v systemd-run >/dev/null 2>&1 || [ ! -d /run/systemd/system ]; then",
+        ),
+        format!(
+            "  echo \"WARN systemd-run unavailable; skipping dead-man rollback timer {unit}.timer\" >&2"
+        ),
+        String::from("  exit 0"),
+        String::from("fi"),
+        String::from("SH_BIN=\"$(command -v sh)\""),
+        format!("systemctl stop {unit}.timer >/dev/null 2>&1 || true"),
+        format!("systemctl reset-failed {unit}.timer {unit}.service >/dev/null 2>&1 || true"),
+        format!(
+            "systemd-run --on-active={timeout_secs}s --unit={unit} --timer-property=AccuracySec=1s --description=\"onix-deploy dead-man rollback {clean_id}\" --property=StandardInput=null --property=StandardOutput=journal --property=StandardError=journal --property=TimeoutStartSec=infinity --setenv=\"PATH=${{PATH}}:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin\" --setenv=\"ROLLBACK_GEN=${{ROLLBACK_GEN}}\" \"$SH_BIN\" -c 'set -eu; nix-env -p /nix/var/nix/profiles/system --set \"$ROLLBACK_GEN\" && \"$ROLLBACK_GEN/bin/switch-to-configuration\" switch' </dev/null"
+        ),
+        format!("echo \"ARMED {unit}.timer ({timeout_secs}s -> ${{ROLLBACK_GEN}})\""),
+    ];
+    format!("{}\n", lines.join("\n"))
+}
+
+/// Disarm the host-side dead-man's-switch transient rollback timer (`onix-deploy-rollback-<id>.timer`).
+#[must_use]
+pub fn build_rollback_timer_disarm_script(deploy_id: &str) -> String {
+    let clean_id = sanitize_deploy_id(deploy_id);
+    let unit = format!("onix-deploy-rollback-{clean_id}");
+    let lines = [
+        String::from("set -eu"),
+        String::from(
+            "if ! command -v systemctl >/dev/null 2>&1 || [ ! -d /run/systemd/system ]; then",
+        ),
+        String::from("  exit 0"),
+        String::from("fi"),
+        format!("systemctl stop {unit}.timer >/dev/null 2>&1 || true"),
+        format!("systemctl reset-failed {unit}.timer {unit}.service >/dev/null 2>&1 || true"),
+        format!("echo \"DISARMED {unit}.timer\""),
+    ];
+    format!("{}\n", lines.join("\n"))
+}
+
+/// A critical session/transport unit that changed between `/run/current-system` and `$TARGET`
+/// without `X-RestartIfChanged=false` (or `X-StopIfChanged=false` where permitted).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRestartViolation {
+    pub unit_rel_path: String,
+    pub unit_name: String,
+    pub allow_stop_if_changed: bool,
+    pub removed: bool,
+}
+
+impl SessionRestartViolation {
+    #[must_use]
+    pub fn diagnostic(&self) -> String {
+        if self.removed {
+            return format!(
+                "critical session/transport unit {} ({}) is present in current system but missing in target; pass --allow-session-restart to override",
+                self.unit_name, self.unit_rel_path
+            );
+        }
+        let directive = if self.allow_stop_if_changed {
+            "X-RestartIfChanged=false or X-StopIfChanged=false"
+        } else {
+            "X-RestartIfChanged=false"
+        };
+        format!(
+            "critical session/transport unit {} ({}) changed without {directive}; pass --allow-session-restart to override or add `restartIfChanged = false;` to the NixOS unit config",
+            self.unit_name, self.unit_rel_path
+        )
+    }
+}
+
+fn render_unit_with_dropins(system_root: &Path, rel_path: &str) -> Option<String> {
+    let unit_path = system_root.join(rel_path);
+    let dropin_dir = system_root.join(format!("{rel_path}.d"));
+    let mut rendered = String::new();
+    let mut found = false;
+
+    if let Ok(content) = fs::read_to_string(&unit_path) {
+        found = true;
+        rendered.push_str(&content);
+        if !rendered.ends_with('\n') {
+            rendered.push('\n');
+        }
+    }
+
+    if let Ok(entries) = fs::read_dir(&dropin_dir) {
+        let mut conf_paths: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("conf"))
+            .collect();
+        conf_paths.sort();
+        for conf in conf_paths {
+            if let Ok(content) = fs::read_to_string(&conf) {
+                found = true;
+                let name = conf
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("override.conf");
+                rendered.push_str(&format!("# dropin:{name}\n"));
+                rendered.push_str(&content);
+                if !rendered.ends_with('\n') {
+                    rendered.push('\n');
+                }
+            }
+        }
+    }
+
+    found.then_some(rendered)
+}
+
+fn unit_has_safe_restart_directive(rendered: &str, allow_stop_if_changed: bool) -> bool {
+    let mut restart_val: Option<String> = None;
+    let mut stop_val: Option<String> = None;
+
+    for raw_line in rendered.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            let k = key.trim();
+            let v = val
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if k == "X-RestartIfChanged" {
+                restart_val = Some(v);
+            } else if k == "X-StopIfChanged" {
+                stop_val = Some(v);
+            }
+        }
+    }
+
+    restart_val.as_deref() == Some("false")
+        || (allow_stop_if_changed && stop_val.as_deref() == Some("false"))
+}
+
+/// Pure-Rust pre-switch suicide lint comparing critical session/transport units between
+/// `current_root` (e.g. `/run/current-system`) and `target_root` (`$TARGET`).
+pub fn lint_session_restart_units(
+    current_root: &Path,
+    target_root: &Path,
+) -> Result<(), Vec<SessionRestartViolation>> {
+    let mut violations = Vec::new();
+    for &(rel_path, allow_stop_if_changed) in SESSION_TRANSPORT_UNITS {
+        let Some(cur_rendered) = render_unit_with_dropins(current_root, rel_path) else {
+            continue;
+        };
+        let unit_name = Path::new(rel_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(rel_path)
+            .to_owned();
+        let Some(tgt_rendered) = render_unit_with_dropins(target_root, rel_path) else {
+            violations.push(SessionRestartViolation {
+                unit_rel_path: rel_path.to_owned(),
+                unit_name,
+                allow_stop_if_changed,
+                removed: true,
+            });
+            continue;
+        };
+        if cur_rendered == tgt_rendered {
+            continue;
+        }
+        if !unit_has_safe_restart_directive(&tgt_rendered, allow_stop_if_changed) {
+            violations.push(SessionRestartViolation {
+                unit_rel_path: rel_path.to_owned(),
+                unit_name,
+                allow_stop_if_changed,
+                removed: false,
+            });
+        }
+    }
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
+}
+
+/// Build the target-side pre-switch suicide lint script comparing `/run/current-system`
+/// against `target_path` for critical session/transport units.
+#[must_use]
+pub fn build_session_restart_lint_script(target_path: &str) -> String {
+    build_session_restart_lint_script_with_current(DEFAULT_CURRENT_SYSTEM, target_path)
+}
+
+/// Build the target-side pre-switch suicide lint script with an explicit `current_root`
+/// (allowing deterministic POSIX `sh` fixture tests).
+#[must_use]
+pub fn build_session_restart_lint_script_with_current(
+    current_root: &str,
+    target_path: &str,
+) -> String {
+    let q_cur = shell_quote(current_root);
+    let q_tgt = shell_quote(target_path);
+    let mut lines = vec![
+        String::from("set -eu"),
+        format!("CURRENT={q_cur}"),
+        format!("TARGET={q_tgt}"),
+        String::from("render_unit() {"),
+        String::from("  root=\"$1\""),
+        String::from("  rel=\"$2\""),
+        String::from("  unit_path=\"${root}/${rel}\""),
+        String::from("  if [ -r \"$unit_path\" ]; then"),
+        String::from("    cat \"$unit_path\""),
+        String::from("    printf '\\n'"),
+        String::from("  fi"),
+        String::from("  dropin_dir=\"${unit_path}.d\""),
+        String::from("  if [ -d \"$dropin_dir\" ]; then"),
+        String::from("    for conf in \"$dropin_dir\"/*.conf; do"),
+        String::from("      [ -r \"$conf\" ] || continue"),
+        String::from("      printf '# dropin:%s\\n' \"$(basename \"$conf\")\""),
+        String::from("      cat \"$conf\""),
+        String::from("      printf '\\n'"),
+        String::from("    done"),
+        String::from("  fi"),
+        String::from("}"),
+        String::from("unit_present() {"),
+        String::from("  root=\"$1\""),
+        String::from("  rel=\"$2\""),
+        String::from("  if [ -r \"${root}/${rel}\" ]; then return 0; fi"),
+        String::from("  if [ -d \"${root}/${rel}.d\" ]; then"),
+        String::from("    for conf in \"${root}/${rel}.d\"/*.conf; do"),
+        String::from("      [ -r \"$conf\" ] && return 0"),
+        String::from("    done"),
+        String::from("  fi"),
+        String::from("  return 1"),
+        String::from("}"),
+        String::from("check_unit() {"),
+        String::from("  rel=\"$1\""),
+        String::from("  allow_stop=\"$2\""),
+        String::from("  unit_name=\"$(basename \"$rel\")\""),
+        String::from("  if ! unit_present \"$CURRENT\" \"$rel\"; then"),
+        String::from("    return 0"),
+        String::from("  fi"),
+        String::from("  if ! unit_present \"$TARGET\" \"$rel\"; then"),
+        String::from("    echo \"SUICIDE_LINT_FAIL:${rel}\" >&2"),
+        String::from(
+            "    echo \"ERROR: critical session/transport unit ${unit_name} (${rel}) is present in ${CURRENT} but missing in ${TARGET} (pass --allow-session-restart to override)\" >&2",
+        ),
+        String::from("    return 1"),
+        String::from("  fi"),
+        String::from("  cur_content=\"$(render_unit \"$CURRENT\" \"$rel\")\""),
+        String::from("  tgt_content=\"$(render_unit \"$TARGET\" \"$rel\")\""),
+        String::from("  if [ \"$cur_content\" = \"$tgt_content\" ]; then"),
+        String::from("    return 0"),
+        String::from("  fi"),
+        String::from(
+            "  if printf '%s\\n' \"$tgt_content\" | awk -v allow_stop=\"$allow_stop\" 'BEGIN { r=\"\"; s=\"\" } /^[[:space:]]*X-RestartIfChanged[[:space:]]*=/ { v=$0; sub(/^[^=]*=[[:space:]]*/, \"\", v); sub(/[[:space:]]*(#.*)?$/, \"\", v); r=tolower(v) } /^[[:space:]]*X-StopIfChanged[[:space:]]*=/ { v=$0; sub(/^[^=]*=[[:space:]]*/, \"\", v); sub(/[[:space:]]*(#.*)?$/, \"\", v); s=tolower(v) } END { if (r == \"false\") exit 0; if (allow_stop == \"1\" && s == \"false\") exit 0; exit 1 }'; then",
+        ),
+        String::from("    return 0"),
+        String::from("  fi"),
+        String::from("  if [ \"$allow_stop\" = \"1\" ]; then"),
+        String::from("    req_dir=\"X-RestartIfChanged=false or X-StopIfChanged=false\""),
+        String::from("  else"),
+        String::from("    req_dir=\"X-RestartIfChanged=false\""),
+        String::from("  fi"),
+        String::from("  echo \"SUICIDE_LINT_FAIL:${rel}\" >&2"),
+        String::from(
+            "  echo \"ERROR: critical session/transport unit ${unit_name} (${rel}) changed between ${CURRENT} and ${TARGET} without ${req_dir} (pass --allow-session-restart to override, or add 'restartIfChanged = false;' to the NixOS unit config)\" >&2",
+        ),
+        String::from("  return 1"),
+        String::from("}"),
+        String::from("FAILED=0"),
+    ];
+    for &(rel_path, allow_stop) in SESSION_TRANSPORT_UNITS {
+        let allow_flag = if allow_stop { "1" } else { "0" };
+        lines.push(format!(
+            "check_unit {} {allow_flag} || FAILED=1",
+            shell_quote(rel_path)
+        ));
+    }
+    lines.extend([
+        String::from("if [ \"$FAILED\" -ne 0 ]; then"),
+        String::from("  exit 1"),
+        String::from("fi"),
+        String::from("echo \"OK   session/transport suicide lint passed\""),
+    ]);
+    format!("{}\n", lines.join("\n"))
 }
 
 #[must_use]
@@ -933,6 +1383,8 @@ pub struct DryRunPlanInput<'a> {
     pub microvm_gate_cmd: Option<&'a str>,
     pub fleet_canary_targets: &'a [String],
     pub slo_url: Option<&'a str>,
+    pub allow_session_restart: bool,
+    pub rollback_timer_secs: u64,
 }
 
 #[must_use]
@@ -998,6 +1450,13 @@ pub fn format_dry_run_plan(input: &DryRunPlanInput<'_>) -> String {
             "{step_num}. capture PREV_GEN & baseline failed units via {ssh_cmd_str}"
         ));
         step_num = step_num.saturating_add(1);
+        if input.rollback_timer_secs > 0 {
+            lines.push(format!(
+                "{step_num}. arm dead-man rollback timer via {ssh_cmd_str}: systemd-run --on-active={}s --unit=onix-deploy-rollback-<id>",
+                input.rollback_timer_secs
+            ));
+            step_num = step_num.saturating_add(1);
+        }
         lines.push(format!(
             "{step_num}. clan deploy (vars + build + copy + switch): {}",
             shell_join(clan_cmd)
@@ -1025,14 +1484,31 @@ pub fn format_dry_run_plan(input: &DryRunPlanInput<'_>) -> String {
             ));
             step_num = step_num.saturating_add(1);
         }
+        if input.allow_session_restart {
+            lines.push(format!(
+                "{step_num}. pre-switch suicide lint: skipped (--allow-session-restart)"
+            ));
+        } else {
+            lines.push(format!(
+                "{step_num}. pre-switch suicide lint via {ssh_cmd_str}: verify rex.service, sshd.service, tailscaled.service"
+            ));
+        }
+        step_num = step_num.saturating_add(1);
+        if input.rollback_timer_secs > 0 {
+            lines.push(format!(
+                "{step_num}. arm dead-man rollback timer via {ssh_cmd_str}: systemd-run --on-active={}s --unit=onix-deploy-rollback-<id>",
+                input.rollback_timer_secs
+            ));
+            step_num = step_num.saturating_add(1);
+        }
         lines.push(format!(
-            "{step_num}. capture PREV_GEN & switch via {ssh_cmd_str}:"
+            "{step_num}. capture PREV_GEN & detached switch via {ssh_cmd_str}:"
         ));
         lines.push(String::from(
             "   PREV_GEN=$(readlink -f /nix/var/nix/profiles/system)",
         ));
         lines.push(String::from(
-            "   nix-env -p /nix/var/nix/profiles/system --set \"$TARGET\" && \"$TARGET/bin/switch-to-configuration\" switch",
+            "   systemd-run --unit=onix-deploy-switch-<id> --property=StandardOutput=journal --property=StandardError=journal ...",
         ));
         step_num = step_num.saturating_add(1);
     }
@@ -1057,6 +1533,13 @@ pub fn format_dry_run_plan(input: &DryRunPlanInput<'_>) -> String {
             .map_or_else(String::new, |u| format!(" + HTTP 200 {u}"));
         lines.push(format!(
             "{step_num}. canary SLO gate: zero new failed/auto-restart units{slo_note}"
+        ));
+    }
+
+    if input.rollback_timer_secs > 0 {
+        step_num = step_num.saturating_add(1);
+        lines.push(format!(
+            "{step_num}. disarm dead-man rollback timer via {ssh_cmd_str}: systemctl stop onix-deploy-rollback-<id>.timer"
         ));
     }
 

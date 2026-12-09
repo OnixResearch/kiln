@@ -27,11 +27,12 @@ use super::deploy_scripts::{
     build_clan_update_cmd, build_deploy_guard_confirm_script, build_deploy_receipt,
     build_kiln_microvm_gate_cmd, build_microvm_gate_cmd, build_nix_build_cmd, build_nix_copy_cmd,
     build_post_switch_status_script, build_prev_gen_script, build_rollback_script,
-    build_smoke_script, build_ssh_command, build_switch_script, encode_osc7501,
-    evaluate_switch_exit_4, format_dry_run_plan, parse_gen_and_failed_units,
-    parse_switch_warning_failed_units, resolve_fleet_canary_targets, ssh_destination,
-    validate_host, validate_lease_minutes, validate_session, validate_slo_url,
-    write_deploy_receipt,
+    build_rollback_timer_arm_script, build_rollback_timer_disarm_script,
+    build_session_restart_lint_script, build_smoke_script, build_ssh_command, build_switch_script,
+    encode_osc7501, evaluate_switch_exit_4, format_dry_run_plan, make_deploy_id,
+    parse_gen_and_failed_units, parse_switch_warning_failed_units, resolve_fleet_canary_targets,
+    rollback_unit_name, ssh_destination, validate_host, validate_lease_minutes,
+    validate_rollback_timer_secs, validate_session, validate_slo_url, write_deploy_receipt,
 };
 
 fn emit_osc(err: &mut dyn Write, enabled: bool, state: &str, msg: &str) {
@@ -164,44 +165,46 @@ pub fn run_with_env(
 
     let osc_enabled = args.osc7501 || denv.stderr_is_tty;
 
-    let (host, session, lease_minutes, slo_url, fleet_canary_targets) = match (|| {
-        let h = validate_host(&args.host)?;
-        let s = validate_session(&args.session)?;
-        let l = validate_lease_minutes(args.lease_minutes)?;
-        if args.require_fence && args.no_claim {
-            return Err(DeployError::new(
-                "--require-fence cannot be combined with --no-claim",
-                2,
-            ));
-        }
-        if args.microvm_gate && args.microvm_gate_cmd.is_some() {
-            return Err(DeployError::new(
-                "--microvm-gate cannot be combined with --microvm-gate-cmd",
-                2,
-            ));
-        }
-        let slo = match args.slo_url.as_deref() {
-            Some(u) => Some(validate_slo_url(u)?),
-            None => None,
+    let (host, session, lease_minutes, rollback_timer_secs, slo_url, fleet_canary_targets) =
+        match (|| {
+            let h = validate_host(&args.host)?;
+            let s = validate_session(&args.session)?;
+            let l = validate_lease_minutes(args.lease_minutes)?;
+            let rts = validate_rollback_timer_secs(args.rollback_timer_secs)?;
+            if args.require_fence && args.no_claim {
+                return Err(DeployError::new(
+                    "--require-fence cannot be combined with --no-claim",
+                    2,
+                ));
+            }
+            if args.microvm_gate && args.microvm_gate_cmd.is_some() {
+                return Err(DeployError::new(
+                    "--microvm-gate cannot be combined with --microvm-gate-cmd",
+                    2,
+                ));
+            }
+            let slo = match args.slo_url.as_deref() {
+                Some(u) => Some(validate_slo_url(u)?),
+                None => None,
+            };
+            if let Some(ref tmpl) = args.microvm_gate_cmd {
+                build_microvm_gate_cmd(tmpl, &h, None)?;
+            }
+            let targets = if args.fleet_canary {
+                resolve_fleet_canary_targets(&h, args.fleet_hosts.as_deref())?
+            } else {
+                Vec::new()
+            };
+            Ok((h, s, l, rts, slo, targets))
+        })() {
+            Ok(v) => v,
+            Err(exc) => {
+                let _ = writeln!(err, "ERROR: {exc}");
+                let _ = err.flush();
+                emit_osc(err, osc_enabled, "error", &exc.message);
+                return exc.exit_code;
+            }
         };
-        if let Some(ref tmpl) = args.microvm_gate_cmd {
-            build_microvm_gate_cmd(tmpl, &h, None)?;
-        }
-        let targets = if args.fleet_canary {
-            resolve_fleet_canary_targets(&h, args.fleet_hosts.as_deref())?
-        } else {
-            Vec::new()
-        };
-        Ok((h, s, l, slo, targets))
-    })() {
-        Ok(v) => v,
-        Err(exc) => {
-            let _ = writeln!(err, "ERROR: {exc}");
-            let _ = err.flush();
-            emit_osc(err, osc_enabled, "error", &exc.message);
-            return exc.exit_code;
-        }
-    };
 
     let (mut ssh_dest, mut is_local) =
         ssh_destination(&host, &denv.local_hostname, Some(&args.repo));
@@ -331,6 +334,8 @@ pub fn run_with_env(
             microvm_gate_cmd: dry_run_microvm_gate_cmd.as_deref(),
             fleet_canary_targets: &fleet_canary_targets,
             slo_url: slo_url.as_deref(),
+            allow_session_restart: args.allow_session_restart,
+            rollback_timer_secs,
         });
         let _ = out.write_all(plan.as_bytes());
         let _ = out.flush();
@@ -508,6 +513,11 @@ pub fn run_with_env(
                 sec_argv.push(String::from("--microvm-gate-cmd"));
                 sec_argv.push(gate_cmd.clone());
             }
+            if args.allow_session_restart {
+                sec_argv.push(String::from("--allow-session-restart"));
+            }
+            sec_argv.push(String::from("--rollback-timer-secs"));
+            sec_argv.push(rollback_timer_secs.to_string());
             sec_argv.push(String::from("--receipt-dir"));
             sec_argv.push(args.receipt_dir.clone());
 
@@ -578,6 +588,8 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
     let err = &mut *ctx.err;
     let denv = ctx.denv;
     let lease_minutes = ctx.lease_minutes;
+    let deploy_id = make_deploy_id(host);
+    let mut rollback_timer_armed = false;
     let run_result = (|| -> Result<(), ExecOutcome> {
         check_sig(trap)?;
 
@@ -657,11 +669,86 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
                 Ok((generation, baseline_failed))
             };
 
+        let arm_rollback_timer =
+            |prev_gen_path: &str,
+             armed: &mut bool,
+             runner: &mut dyn CommandRunner,
+             out: &mut dyn Write,
+             err: &mut dyn Write|
+             -> Result<(), ExecOutcome> {
+                if args.rollback_timer_secs == 0 {
+                    return Ok(());
+                }
+                check_sig(trap)?;
+                let arm_res = run_ssh_script(
+                    runner,
+                    ssh_dest,
+                    &build_rollback_timer_arm_script(
+                        prev_gen_path,
+                        &deploy_id,
+                        args.rollback_timer_secs,
+                    ),
+                    Some((out, err)),
+                );
+                check_sig(trap)?;
+                if arm_res.code != 0 {
+                    return Err(ExecOutcome::DeployErr(DeployError::new(
+                        format!(
+                            "failed to arm host-side dead-man rollback timer on {host} (exit {})",
+                            arm_res.code
+                        ),
+                        arm_res.code,
+                    )));
+                }
+                *armed = true;
+                Ok(())
+            };
+
+        let disarm_rollback_timer =
+            |armed: &mut bool,
+             strict: bool,
+             runner: &mut dyn CommandRunner,
+             out: &mut dyn Write,
+             err: &mut dyn Write|
+             -> Result<(), ExecOutcome> {
+                if !*armed {
+                    return Ok(());
+                }
+                let disarm_res = run_ssh_script(
+                    runner,
+                    ssh_dest,
+                    &build_rollback_timer_disarm_script(&deploy_id),
+                    Some((out, err)),
+                );
+                if disarm_res.code == 0 {
+                    *armed = false;
+                    return Ok(());
+                }
+                let unit = rollback_unit_name(&deploy_id);
+                if strict {
+                    return Err(ExecOutcome::DeployErr(DeployError::new(
+                        format!(
+                            "failed to disarm host-side rollback timer {unit}.timer on {host} (exit {})",
+                            disarm_res.code
+                        ),
+                        disarm_res.code,
+                    )));
+                }
+                let _ = writeln!(
+                    err,
+                    "WARNING: failed to disarm host-side rollback timer {unit}.timer on {host} (exit {})",
+                    disarm_res.code
+                );
+                let _ = err.flush();
+                Ok(())
+            };
+
         let rollback_and_err =
             |prev_gen_path: &str,
              reason: &str,
              code: i32,
              has_claim: bool,
+             armed: &mut bool,
              runner: &mut dyn CommandRunner,
              out: &mut dyn Write,
              err: &mut dyn Write|
@@ -688,6 +775,14 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
                     Some((out, err)),
                 );
                 if rb_res.code != 0 {
+                    if *armed {
+                        let unit = rollback_unit_name(&deploy_id);
+                        let _ = writeln!(
+                            err,
+                            "WARNING: dead-man rollback timer {unit}.timer remains armed on {host} as fallback to {prev_gen_path}"
+                        );
+                        let _ = err.flush();
+                    }
                     return ExecOutcome::DeployErr(DeployError::new(
                         format!(
                             "{reason} AND rollback to {prev_gen_path} failed on {host} (exit {})",
@@ -696,6 +791,7 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
                         rb_res.code,
                     ));
                 }
+                let _ = disarm_rollback_timer(armed, false, runner, out, err);
                 ExecOutcome::DeployErr(DeployError::new(
                     format!("{reason} on {host}; rolled back to {prev_gen_path}"),
                     if code == 0 { 1 } else { code },
@@ -776,6 +872,7 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
             run_microvm_gate(None, runner, out, err)?;
             assert_fence_before_switch(claim_handle, renewer)?;
             let (pg, pf) = capture_prev_gen(runner, out, err)?;
+            arm_rollback_timer(&pg, &mut rollback_timer_armed, runner, out, err)?;
             let clan_res = runner.run(ccmd, None);
             if !clan_res.stdout.is_empty() {
                 let _ = out.write_all(clan_res.stdout.as_bytes());
@@ -787,13 +884,16 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
             }
             check_sig(trap)?;
             if clan_res.code != 0 {
-                return Err(ExecOutcome::DeployErr(DeployError::new(
-                    format!(
-                        "clan machines update failed for {host} (exit {})",
-                        clan_res.code
-                    ),
+                return Err(rollback_and_err(
+                    &pg,
+                    &format!("clan machines update failed (exit {})", clan_res.code),
                     clan_res.code,
-                )));
+                    claim_handle.is_some(),
+                    &mut rollback_timer_armed,
+                    runner,
+                    out,
+                    err,
+                ));
             }
             (pg, pf)
         } else {
@@ -860,11 +960,38 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
                 }
             }
 
+            if args.allow_session_restart {
+                let _ = writeln!(
+                    err,
+                    "WARNING: skipping pre-switch session/transport suicide lint (--allow-session-restart)"
+                );
+                let _ = err.flush();
+            } else {
+                check_sig(trap)?;
+                let lint_res = run_ssh_script(
+                    runner,
+                    ssh_dest,
+                    &build_session_restart_lint_script(&target_path),
+                    Some((out, err)),
+                );
+                check_sig(trap)?;
+                if lint_res.code != 0 {
+                    return Err(ExecOutcome::DeployErr(DeployError::new(
+                        format!(
+                            "pre-switch session/transport suicide lint failed on {host} (exit {}); pass --allow-session-restart to override or add `restartIfChanged = false;`",
+                            lint_res.code
+                        ),
+                        lint_res.code,
+                    )));
+                }
+            }
+
             let (pg, pf) = capture_prev_gen(runner, out, err)?;
+            arm_rollback_timer(&pg, &mut rollback_timer_armed, runner, out, err)?;
             let switch_res = run_ssh_script(
                 runner,
                 ssh_dest,
-                &build_switch_script(&target_path),
+                &build_switch_script(&target_path, &deploy_id),
                 Some((out, err)),
             );
             check_sig(trap)?;
@@ -885,6 +1012,7 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
                         ),
                         SWITCH_PARTIAL_FAILURE_EXIT_CODE,
                         claim_handle.is_some(),
+                        &mut rollback_timer_armed,
                         runner,
                         out,
                         err,
@@ -919,6 +1047,7 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
                         &format!("switch-to-configuration exited 4 ({reason})"),
                         SWITCH_PARTIAL_FAILURE_EXIT_CODE,
                         claim_handle.is_some(),
+                        &mut rollback_timer_armed,
                         runner,
                         out,
                         err,
@@ -930,6 +1059,7 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
                     &format!("switch-to-configuration failed (exit {})", switch_res.code),
                     switch_res.code,
                     claim_handle.is_some(),
+                    &mut rollback_timer_armed,
                     runner,
                     out,
                     err,
@@ -972,6 +1102,14 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
                     Some((out, err)),
                 );
                 if rb_res.code != 0 {
+                    if rollback_timer_armed {
+                        let unit = rollback_unit_name(&deploy_id);
+                        let _ = writeln!(
+                            err,
+                            "WARNING: dead-man rollback timer {unit}.timer remains armed on {host} as fallback to {prev_gen}"
+                        );
+                        let _ = err.flush();
+                    }
                     return Err(ExecOutcome::DeployErr(DeployError::new(
                         format!(
                             "smoke failed AND rollback to {prev_gen} failed on {host} (exit {})",
@@ -980,6 +1118,7 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
                         rb_res.code,
                     )));
                 }
+                let _ = disarm_rollback_timer(&mut rollback_timer_armed, false, runner, out, err);
                 return Err(ExecOutcome::DeployErr(DeployError::new(
                     format!("smoke failed on {host}; rolled back to {prev_gen}"),
                     smoke_res.code,
@@ -1001,6 +1140,7 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
                     &format!("canary SLO check failed (exit {})", slo_res.code),
                     slo_res.code,
                     claim_handle.is_some(),
+                    &mut rollback_timer_armed,
                     runner,
                     out,
                     err,
@@ -1014,6 +1154,7 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
                     &slo_exc.message,
                     slo_exc.exit_code,
                     claim_handle.is_some(),
+                    &mut rollback_timer_armed,
                     runner,
                     out,
                     err,
@@ -1022,6 +1163,9 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
             let _ = writeln!(out, "SLO_PASSED {host}");
             let _ = out.flush();
         }
+
+        check_sig(trap)?;
+        disarm_rollback_timer(&mut rollback_timer_armed, true, runner, out, err)?;
 
         if explicit_confirm_guard {
             check_sig(trap)?;

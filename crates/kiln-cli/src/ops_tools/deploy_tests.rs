@@ -1,5 +1,7 @@
 //! Unit and integration tests for `onix-deploy`.
 
+use super::super::deploy_cli;
+use super::super::deploy_scripts;
 use super::*;
 use serde_json::{Value, json};
 use std::fs;
@@ -356,6 +358,11 @@ struct FakeRunner {
     prev_gen: String,
     pre_failed: Vec<String>,
     post_failed: Vec<String>,
+    lint_rc: i32,
+    lint_stderr: String,
+    arm_timer_rc: i32,
+    disarm_timer_rc: i32,
+    rollback_rc: i32,
     switch_rc: i32,
     smoke_rc: i32,
     slo_rc: i32,
@@ -372,6 +379,11 @@ impl FakeRunner {
             prev_gen: String::from("/nix/store/prev-gen-nixos-system-britton-desktop"),
             pre_failed: Vec::new(),
             post_failed: Vec::new(),
+            lint_rc: 0,
+            lint_stderr: String::new(),
+            arm_timer_rc: 0,
+            disarm_timer_rc: 0,
+            rollback_rc: 0,
             switch_rc: 0,
             smoke_rc: 0,
             slo_rc: 0,
@@ -437,11 +449,70 @@ impl CommandRunner for FakeRunner {
                     stderr: String::new(),
                 };
             }
+            if script.contains("SUICIDE_LINT_FAIL:") {
+                return CmdResult {
+                    code: self.lint_rc,
+                    stdout: if self.lint_rc == 0 {
+                        String::from("OK   session/transport suicide lint passed\n")
+                    } else {
+                        String::new()
+                    },
+                    stderr: if self.lint_rc == 0 {
+                        String::new()
+                    } else if self.lint_stderr.is_empty() {
+                        String::from(
+                            "SUICIDE_LINT_FAIL:etc/systemd/user/rex.service\nERROR: critical session/transport unit rex.service changed without X-RestartIfChanged=false\n",
+                        )
+                    } else {
+                        self.lint_stderr.clone()
+                    },
+                };
+            }
+            if script.contains("onix-deploy-rollback-") && script.contains("--on-active=") {
+                return CmdResult {
+                    code: self.arm_timer_rc,
+                    stdout: if self.arm_timer_rc == 0 {
+                        String::from("ARMED rollback timer\n")
+                    } else {
+                        String::new()
+                    },
+                    stderr: if self.arm_timer_rc == 0 {
+                        String::new()
+                    } else {
+                        String::from("failed to arm timer\n")
+                    },
+                };
+            }
+            if script.contains("systemctl stop onix-deploy-rollback-")
+                && !script.contains("--on-active=")
+            {
+                return CmdResult {
+                    code: self.disarm_timer_rc,
+                    stdout: if self.disarm_timer_rc == 0 {
+                        String::from("DISARMED rollback timer\n")
+                    } else {
+                        String::new()
+                    },
+                    stderr: if self.disarm_timer_rc == 0 {
+                        String::new()
+                    } else {
+                        String::from("failed to disarm timer\n")
+                    },
+                };
+            }
             if script.contains("PREV_GEN=") && script.contains("switch-to-configuration") {
                 return CmdResult {
-                    code: 0,
-                    stdout: String::from("rolled back\n"),
-                    stderr: String::new(),
+                    code: self.rollback_rc,
+                    stdout: if self.rollback_rc == 0 {
+                        String::from("rolled back\n")
+                    } else {
+                        String::new()
+                    },
+                    stderr: if self.rollback_rc == 0 {
+                        String::new()
+                    } else {
+                        String::from("rollback failed\n")
+                    },
                 };
             }
             if script.contains("TARGET=") && script.contains("switch-to-configuration") {
@@ -807,4 +878,561 @@ fn switch_exit_4_evaluation_contracts() {
         &[String::from("old.service"), String::from("new-broken.service")],
     );
     assert!(!new_fail.ok);
+}
+
+#[test]
+fn detached_switch_script_uses_journal_unit_receipt_polling_and_fallback() -> Result<(), String> {
+    let script = build_switch_script("/nix/store/new-gen-system", "britton-desktop-42");
+
+    assert!(script.contains("systemd-run --unit=onix-deploy-switch-britton-desktop-42"));
+    assert!(script.contains("--property=StandardInput=null"));
+    assert!(script.contains("--property=StandardOutput=journal"));
+    assert!(script.contains("--property=StandardError=journal"));
+    assert!(!script.contains(" --pipe"));
+    assert!(!script.contains(" --pty"));
+    assert!(!script.contains(" --wait"));
+    assert!(script.contains("/run/onix-deploy/britton-desktop-42.rc"));
+    assert!(script.contains("journalctl -u onix-deploy-switch-britton-desktop-42"));
+    assert!(script.contains("while [ ! -f \"$RC_FILE\" ]; do"));
+    assert!(script.contains("if ! command -v systemd-run >/dev/null 2>&1"));
+
+    // Verify graceful fallback executes cleanly under POSIX sh when systemd-run is absent.
+    let td = TempDir::new("detached-fallback")?;
+    let fake_bin = td.0.join("bin");
+    let fake_target = td.0.join("target-gen");
+    let fake_target_bin = fake_target.join("bin");
+    fs::create_dir_all(&fake_bin).map_err(|e| format!("mkdir bin: {e}"))?;
+    fs::create_dir_all(&fake_target_bin).map_err(|e| format!("mkdir target bin: {e}"))?;
+
+    let marker = td.0.join("invocations.log");
+    let nix_env_path = fake_bin.join("nix-env");
+    fs::write(
+        &nix_env_path,
+        format!("#!/bin/sh\necho \"nix-env $*\" >> {}\n", marker.display()),
+    )
+    .map_err(|e| format!("write nix-env: {e}"))?;
+    let switch_bin_path = fake_target_bin.join("switch-to-configuration");
+    fs::write(
+        &switch_bin_path,
+        format!("#!/bin/sh\necho \"switch $*\" >> {}\n", marker.display()),
+    )
+    .map_err(|e| format!("write switch-to-configuration: {e}"))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&nix_env_path, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod nix-env: {e}"))?;
+        fs::set_permissions(&switch_bin_path, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod switch: {e}"))?;
+    }
+
+    let fallback_script = build_switch_script(&fake_target.to_string_lossy(), "fallback-1");
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(&fallback_script)
+        .env("PATH", format!("{}:/bin:/usr/bin", fake_bin.display()))
+        .output()
+        .map_err(|e| format!("run fallback sh: {e}"))?;
+    assert!(
+        out.status.success(),
+        "fallback stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let logged = fs::read_to_string(&marker).map_err(|e| format!("read log: {e}"))?;
+    assert!(logged.contains("nix-env -p /nix/var/nix/profiles/system --set"));
+    assert!(logged.contains("switch switch"));
+
+    // Verify detached execution path end-to-end when /run/systemd/system is present.
+    if Path::new("/run/systemd/system").is_dir() {
+        let mock_bin = td.0.join("mock-systemd-bin");
+        fs::create_dir_all(&mock_bin).map_err(|e| format!("mkdir mock-systemd-bin: {e}"))?;
+        let rc_file = td.0.join("detached-test.rc");
+        let sr_log = td.0.join("systemd-run.log");
+
+        // Mock systemd-run writes the receipt file with exit code 4 (partial failure) and logs args.
+        let mock_sr = mock_bin.join("systemd-run");
+        fs::write(
+            &mock_sr,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" > {}\nprintf '4\\n' > {}\n",
+                sr_log.display(),
+                rc_file.display()
+            ),
+        )
+        .map_err(|e| format!("write mock systemd-run: {e}"))?;
+        let mock_sc = mock_bin.join("systemctl");
+        fs::write(&mock_sc, "#!/bin/sh\necho active\n")
+            .map_err(|e| format!("write mock systemctl: {e}"))?;
+        let mock_jc = mock_bin.join("journalctl");
+        fs::write(
+            &mock_jc,
+            "#!/bin/sh\necho 'warning: the following units failed: foo.service'\n",
+        )
+        .map_err(|e| format!("write mock journalctl: {e}"))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&mock_sr, &mock_sc, &mock_jc] {
+                fs::set_permissions(p, fs::Permissions::from_mode(0o755))
+                    .map_err(|e| format!("chmod {}: {e}", p.display()))?;
+            }
+        }
+
+        let base_path = env::var("PATH").unwrap_or_else(|_| String::from("/bin:/usr/bin"));
+        let detached_out = Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .env("PATH", format!("{}:{base_path}", mock_bin.display()))
+            .env("ONIX_DEPLOY_RC_FILE", &rc_file)
+            .output()
+            .map_err(|e| format!("run detached mock sh: {e}"))?;
+        assert_eq!(
+            detached_out.status.code(),
+            Some(4),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&detached_out.stdout),
+            String::from_utf8_lossy(&detached_out.stderr)
+        );
+        let stdout_str = String::from_utf8_lossy(&detached_out.stdout);
+        assert!(stdout_str.contains("warning: the following units failed: foo.service"));
+        assert!(!rc_file.exists(), "receipt file should be cleaned up after read");
+        let sr_args = fs::read_to_string(&sr_log).map_err(|e| format!("read sr_log: {e}"))?;
+        assert!(sr_args.contains("--unit=onix-deploy-switch-britton-desktop-42"));
+        assert!(sr_args.contains("--property=StandardOutput=journal"));
+        assert!(sr_args.contains("--property=StandardError=journal"));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn rollback_timer_arm_disarm_scripts_and_cli_env_options() -> Result<(), String> {
+    let arm = build_rollback_timer_arm_script("/nix/store/prev-gen-system", "aspen3-99", 240);
+    assert!(arm.contains("systemd-run --on-active=240s --unit=onix-deploy-rollback-aspen3-99"));
+    assert!(arm.contains("--property=StandardOutput=journal"));
+    assert!(arm.contains("--property=StandardError=journal"));
+    assert!(arm.contains("ROLLBACK_GEN=/nix/store/prev-gen-system"));
+    assert!(arm.contains("nix-env -p /nix/var/nix/profiles/system --set \"$ROLLBACK_GEN\""));
+    assert!(arm.contains("\"$ROLLBACK_GEN/bin/switch-to-configuration\" switch"));
+
+    let disarm = build_rollback_timer_disarm_script("aspen3-99");
+    assert!(disarm.contains("systemctl stop onix-deploy-rollback-aspen3-99.timer"));
+    assert!(disarm.contains(
+        "systemctl reset-failed onix-deploy-rollback-aspen3-99.timer onix-deploy-rollback-aspen3-99.service"
+    ));
+
+    // CLI + env parsing for rollback timer and --allow-session-restart
+    let parsed_env = deploy_cli::parse_args_with_env(&[String::from("aspen3")], |k| {
+        (k == "ONIX_DEPLOY_ROLLBACK_SECS").then(|| String::from("300"))
+    })
+    .map_err(|e| e.message)?;
+    let ParseOutcome::Args(env_args) = parsed_env else {
+        return Err(String::from("expected parsed args"));
+    };
+    assert_eq!(env_args.rollback_timer_secs, 300);
+    assert!(!env_args.allow_session_restart);
+
+    let parsed_cli = deploy_cli::parse_args_with_env(
+        &[
+            String::from("aspen3"),
+            String::from("--rollback-timer-secs=120"),
+            String::from("--allow-session-restart"),
+        ],
+        |_| None,
+    )
+    .map_err(|e| e.message)?;
+    let ParseOutcome::Args(cli_args) = parsed_cli else {
+        return Err(String::from("expected parsed args"));
+    };
+    assert_eq!(cli_args.rollback_timer_secs, 120);
+    assert!(cli_args.allow_session_restart);
+
+    assert_eq!(validate_rollback_timer_secs(0).map_err(|e| e.message)?, 0);
+    assert_eq!(validate_rollback_timer_secs(180).map_err(|e| e.message)?, 180);
+    assert!(validate_rollback_timer_secs(5).is_err());
+    assert!(validate_rollback_timer_secs(4000).is_err());
+    Ok(())
+}
+
+#[test]
+fn rollback_timer_armed_before_switch_and_disarmed_on_success_and_rollback() -> Result<(), String> {
+    let td = TempDir::new("timer-flow")?;
+    let repo = make_temp_git_repo(&td.0, "main", false)?;
+    let receipt_dir = td.0.join("receipts");
+    let srv = MockKilnServer::start(MockKilnState::new())?;
+    let denv = make_env(&no_which);
+
+    // 1. Happy path: lint -> prev_gen -> arm timer -> detached switch -> smoke -> disarm timer
+    let mut runner = FakeRunner::new();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let rc = run_with_env(
+        &[
+            String::from("aspen3"),
+            String::from("--repo"),
+            repo.clone(),
+            String::from("--backend"),
+            String::from("raw"),
+            String::from("--claims-url"),
+            srv.url.clone(),
+            String::from("--rollback-timer-secs"),
+            String::from("210"),
+            String::from("--receipt-dir"),
+            receipt_dir.to_string_lossy().into_owned(),
+        ],
+        &mut runner,
+        &mut out,
+        &mut err,
+        &denv,
+    );
+    assert_eq!(rc, 0, "stderr: {}", String::from_utf8_lossy(&err));
+
+    let ssh_scripts: Vec<&str> = runner
+        .calls
+        .iter()
+        .filter(|(cmd, _)| cmd.first().map(String::as_str) == Some("ssh"))
+        .filter_map(|(_, inp)| inp.as_deref())
+        .collect();
+    let lint_idx = ssh_scripts
+        .iter()
+        .position(|s| s.contains("SUICIDE_LINT_FAIL:"))
+        .ok_or_else(|| String::from("missing suicide lint call"))?;
+    let arm_idx = ssh_scripts
+        .iter()
+        .position(|s| s.contains("--on-active=210s") && s.contains("onix-deploy-rollback-"))
+        .ok_or_else(|| String::from("missing rollback timer arm call"))?;
+    let switch_idx = ssh_scripts
+        .iter()
+        .position(|s| s.contains("onix-deploy-switch-") && s.contains("StandardOutput=journal"))
+        .ok_or_else(|| String::from("missing detached switch call"))?;
+    let smoke_idx = ssh_scripts
+        .iter()
+        .position(|s| s.contains("systemctl --failed") && !s.contains("PRE_FAILED:"))
+        .ok_or_else(|| String::from("missing smoke call"))?;
+    let disarm_idx = ssh_scripts
+        .iter()
+        .position(|s| {
+            s.contains("systemctl stop onix-deploy-rollback-") && !s.contains("--on-active=")
+        })
+        .ok_or_else(|| String::from("missing rollback timer disarm call"))?;
+
+    assert!(lint_idx < arm_idx, "lint must precede timer arm");
+    assert!(arm_idx < switch_idx, "timer arm must precede detached switch");
+    assert!(switch_idx < smoke_idx, "detached switch must precede smoke");
+    assert!(smoke_idx < disarm_idx, "smoke must precede timer disarm");
+
+    // 2. Smoke failure + explicit rollback failure: timer must NOT be disarmed so host auto-recovers.
+    let mut fail_runner = FakeRunner::new();
+    fail_runner.smoke_rc = 1;
+    fail_runner.rollback_rc = 255;
+    let mut out_f = Vec::new();
+    let mut err_f = Vec::new();
+    let rc_f = run_with_env(
+        &[
+            String::from("aspen3"),
+            String::from("--repo"),
+            repo,
+            String::from("--backend"),
+            String::from("raw"),
+            String::from("--claims-url"),
+            srv.url.clone(),
+            String::from("--receipt-dir"),
+            receipt_dir.to_string_lossy().into_owned(),
+        ],
+        &mut fail_runner,
+        &mut out_f,
+        &mut err_f,
+        &denv,
+    );
+    assert_eq!(rc_f, 255);
+    assert!(
+        String::from_utf8_lossy(&err_f).contains("remains armed"),
+        "stderr should note timer remains armed: {}",
+        String::from_utf8_lossy(&err_f)
+    );
+    let disarmed_after_rb_fail = fail_runner.calls.iter().any(|(cmd, inp)| {
+        cmd.first().map(String::as_str) == Some("ssh")
+            && inp.as_deref().is_some_and(|s| {
+                s.contains("systemctl stop onix-deploy-rollback-") && !s.contains("--on-active=")
+            })
+    });
+    assert!(
+        !disarmed_after_rb_fail,
+        "rollback timer must stay armed when explicit rollback fails"
+    );
+    Ok(())
+}
+
+fn write_unit_file(root: &Path, rel: &str, content: &str) -> Result<(), String> {
+    let full = root.join(rel);
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    fs::write(&full, content).map_err(|e| format!("write {}: {e}", full.display()))
+}
+
+#[test]
+fn suicide_lint_catches_unsafe_session_restarts_and_allows_safe_configs() -> Result<(), String> {
+    let td = TempDir::new("suicide-lint")?;
+
+    // Case 1 (positive): changed rex.service without X-RestartIfChanged=false MUST fail closed.
+    let cur1 = td.0.join("cur1");
+    let tgt1 = td.0.join("tgt1");
+    write_unit_file(
+        &cur1,
+        "etc/systemd/user/rex.service",
+        "[Service]\nExecStart=/nix/store/aaa-rex/bin/rex server run\n",
+    )?;
+    write_unit_file(
+        &tgt1,
+        "etc/systemd/user/rex.service",
+        "[Service]\nExecStart=/nix/store/bbb-rex/bin/rex server run\n",
+    )?;
+    let err1 = deploy_scripts::lint_session_restart_units(&cur1, &tgt1)
+        .err()
+        .ok_or_else(|| String::from("expected rex.service violation"))?;
+    assert_eq!(err1.len(), 1);
+    let diag1 = err1.first().map(|v| v.diagnostic()).unwrap_or_default();
+    assert!(diag1.contains("rex.service"));
+    assert!(diag1.contains("--allow-session-restart"));
+    assert!(diag1.contains("restartIfChanged = false;"));
+
+    let sh1 = Command::new("sh")
+        .arg("-c")
+        .arg(
+            deploy_scripts::build_session_restart_lint_script_with_current(
+                &cur1.to_string_lossy(),
+                &tgt1.to_string_lossy(),
+            ),
+        )
+        .output()
+        .map_err(|e| format!("run sh1: {e}"))?;
+    assert!(!sh1.status.success(), "shell lint must fail for unsafe rex.service");
+    let sh1_err = String::from_utf8_lossy(&sh1.stderr);
+    assert!(sh1_err.contains("rex.service"));
+    assert!(sh1_err.contains("--allow-session-restart"));
+    assert!(sh1_err.contains("restartIfChanged = false;"));
+
+    // Case 2 (positive): rex.service with ONLY X-StopIfChanged=false still fails closed.
+    let tgt1_stop = td.0.join("tgt1-stop");
+    write_unit_file(
+        &tgt1_stop,
+        "etc/systemd/user/rex.service",
+        "[Service]\nX-StopIfChanged=false\nExecStart=/nix/store/bbb-rex/bin/rex server run\n",
+    )?;
+    assert!(deploy_scripts::lint_session_restart_units(&cur1, &tgt1_stop).is_err());
+
+    // Case 3 (negative): rex.service changed WITH X-RestartIfChanged=false passes.
+    let tgt2 = td.0.join("tgt2");
+    write_unit_file(
+        &tgt2,
+        "etc/systemd/user/rex.service",
+        "[Unit]\nX-RestartIfChanged=false\n[Service]\nExecStart=/nix/store/bbb-rex/bin/rex server run\n",
+    )?;
+    assert!(deploy_scripts::lint_session_restart_units(&cur1, &tgt2).is_ok());
+    let sh2 = Command::new("sh")
+        .arg("-c")
+        .arg(
+            deploy_scripts::build_session_restart_lint_script_with_current(
+                &cur1.to_string_lossy(),
+                &tgt2.to_string_lossy(),
+            ),
+        )
+        .output()
+        .map_err(|e| format!("run sh2: {e}"))?;
+    assert!(
+        sh2.status.success(),
+        "shell lint should pass with X-RestartIfChanged=false: {}",
+        String::from_utf8_lossy(&sh2.stderr)
+    );
+
+    // Case 4 (negative): rex.service unchanged without X-RestartIfChanged=false passes.
+    let tgt3 = td.0.join("tgt3");
+    write_unit_file(
+        &tgt3,
+        "etc/systemd/user/rex.service",
+        "[Service]\nExecStart=/nix/store/aaa-rex/bin/rex server run\n",
+    )?;
+    assert!(deploy_scripts::lint_session_restart_units(&cur1, &tgt3).is_ok());
+    let sh3 = Command::new("sh")
+        .arg("-c")
+        .arg(
+            deploy_scripts::build_session_restart_lint_script_with_current(
+                &cur1.to_string_lossy(),
+                &tgt3.to_string_lossy(),
+            ),
+        )
+        .output()
+        .map_err(|e| format!("run sh3: {e}"))?;
+    assert!(sh3.status.success(), "unchanged rex.service must pass");
+
+    // Case 5 (negative + drop-in): sshd.service and tailscaled.service pass with X-StopIfChanged=false
+    // including via NixOS drop-in overrides.conf; without it they fail closed.
+    let cur_net = td.0.join("cur-net");
+    let tgt_net_safe = td.0.join("tgt-net-safe");
+    let tgt_net_unsafe = td.0.join("tgt-net-unsafe");
+    write_unit_file(
+        &cur_net,
+        "etc/systemd/system/sshd.service",
+        "[Service]\nExecStart=/nix/store/old-ssh/bin/sshd\n",
+    )?;
+    write_unit_file(
+        &cur_net,
+        "etc/systemd/system/tailscaled.service",
+        "[Service]\nExecStart=/nix/store/old-ts/bin/tailscaled\n",
+    )?;
+    write_unit_file(
+        &tgt_net_safe,
+        "etc/systemd/system/sshd.service",
+        "[Service]\nX-StopIfChanged=false\nExecStart=/nix/store/new-ssh/bin/sshd\n",
+    )?;
+    write_unit_file(
+        &tgt_net_safe,
+        "etc/systemd/system/tailscaled.service",
+        "[Service]\nExecStart=/nix/store/new-ts/bin/tailscaled\n",
+    )?;
+    write_unit_file(
+        &tgt_net_safe,
+        "etc/systemd/system/tailscaled.service.d/overrides.conf",
+        "[Service]\nX-StopIfChanged=false\n",
+    )?;
+    assert!(deploy_scripts::lint_session_restart_units(&cur_net, &tgt_net_safe).is_ok());
+    let sh_safe = Command::new("sh")
+        .arg("-c")
+        .arg(
+            deploy_scripts::build_session_restart_lint_script_with_current(
+                &cur_net.to_string_lossy(),
+                &tgt_net_safe.to_string_lossy(),
+            ),
+        )
+        .output()
+        .map_err(|e| format!("run sh_safe: {e}"))?;
+    assert!(
+        sh_safe.status.success(),
+        "sshd/tailscaled with X-StopIfChanged=false must pass: {}",
+        String::from_utf8_lossy(&sh_safe.stderr)
+    );
+
+    write_unit_file(
+        &tgt_net_unsafe,
+        "etc/systemd/system/sshd.service",
+        "[Service]\nExecStart=/nix/store/new-ssh/bin/sshd\n",
+    )?;
+    write_unit_file(
+        &tgt_net_unsafe,
+        "etc/systemd/system/tailscaled.service",
+        "[Service]\nExecStart=/nix/store/new-ts/bin/tailscaled\n",
+    )?;
+    let net_errs = deploy_scripts::lint_session_restart_units(&cur_net, &tgt_net_unsafe)
+        .err()
+        .ok_or_else(|| String::from("expected sshd + tailscaled violations"))?;
+    assert_eq!(net_errs.len(), 2);
+    let sh_unsafe = Command::new("sh")
+        .arg("-c")
+        .arg(
+            deploy_scripts::build_session_restart_lint_script_with_current(
+                &cur_net.to_string_lossy(),
+                &tgt_net_unsafe.to_string_lossy(),
+            ),
+        )
+        .output()
+        .map_err(|e| format!("run sh_unsafe: {e}"))?;
+    assert!(!sh_unsafe.status.success());
+    let sh_unsafe_err = String::from_utf8_lossy(&sh_unsafe.stderr);
+    assert!(sh_unsafe_err.contains("sshd.service"));
+    assert!(sh_unsafe_err.contains("tailscaled.service"));
+
+    Ok(())
+}
+
+#[test]
+fn suicide_lint_blocks_switch_and_respects_allow_session_restart_override() -> Result<(), String> {
+    let td = TempDir::new("lint-override")?;
+    let repo = make_temp_git_repo(&td.0, "main", false)?;
+    let receipt_dir = td.0.join("receipts");
+    let srv = MockKilnServer::start(MockKilnState::new())?;
+    let denv = make_env(&no_which);
+
+    // Without --allow-session-restart, failing suicide lint aborts BEFORE arming timer or switching.
+    let mut runner_block = FakeRunner::new();
+    runner_block.lint_rc = 1;
+    let mut out_b = Vec::new();
+    let mut err_b = Vec::new();
+    let rc_b = run_with_env(
+        &[
+            String::from("britton-desktop"),
+            String::from("--repo"),
+            repo.clone(),
+            String::from("--backend"),
+            String::from("raw"),
+            String::from("--claims-url"),
+            srv.url.clone(),
+            String::from("--receipt-dir"),
+            receipt_dir.to_string_lossy().into_owned(),
+        ],
+        &mut runner_block,
+        &mut out_b,
+        &mut err_b,
+        &denv,
+    );
+    assert_eq!(rc_b, 1);
+    let err_b_str = String::from_utf8_lossy(&err_b);
+    assert!(err_b_str.contains("rex.service"));
+    assert!(err_b_str.contains("--allow-session-restart"));
+    assert!(err_b_str.contains("restartIfChanged = false;"));
+    let touched_switch_or_timer = runner_block.calls.iter().any(|(cmd, inp)| {
+        cmd.first().map(String::as_str) == Some("ssh")
+            && inp.as_deref().is_some_and(|s| {
+                s.contains("switch-to-configuration") || s.contains("onix-deploy-rollback-")
+            })
+    });
+    assert!(
+        !touched_switch_or_timer,
+        "suicide lint failure must abort before arming rollback timer or switching"
+    );
+
+    // With --allow-session-restart, suicide lint is skipped and deploy succeeds.
+    let mut runner_allow = FakeRunner::new();
+    runner_allow.lint_rc = 1;
+    let mut out_a = Vec::new();
+    let mut err_a = Vec::new();
+    let rc_a = run_with_env(
+        &[
+            String::from("britton-desktop"),
+            String::from("--repo"),
+            repo,
+            String::from("--backend"),
+            String::from("raw"),
+            String::from("--claims-url"),
+            srv.url.clone(),
+            String::from("--allow-session-restart"),
+            String::from("--receipt-dir"),
+            receipt_dir.to_string_lossy().into_owned(),
+        ],
+        &mut runner_allow,
+        &mut out_a,
+        &mut err_a,
+        &denv,
+    );
+    assert_eq!(rc_a, 0, "stderr: {}", String::from_utf8_lossy(&err_a));
+    assert!(
+        String::from_utf8_lossy(&err_a).contains("skipping pre-switch session/transport suicide lint")
+    );
+    let ran_lint = runner_allow.calls.iter().any(|(cmd, inp)| {
+        cmd.first().map(String::as_str) == Some("ssh")
+            && inp
+                .as_deref()
+                .is_some_and(|s| s.contains("SUICIDE_LINT_FAIL:"))
+    });
+    assert!(!ran_lint, "--allow-session-restart must skip suicide lint");
+
+    let guard = srv
+        .state
+        .0
+        .lock()
+        .map_err(|_| String::from("lock poisoned"))?;
+    assert_eq!(guard.release_requests.len(), 2);
+    Ok(())
 }
