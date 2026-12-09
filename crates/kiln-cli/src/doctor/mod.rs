@@ -7,6 +7,7 @@
 mod config;
 pub(crate) mod core;
 mod fleet;
+pub(crate) mod host;
 mod inspect;
 mod report;
 #[cfg(test)]
@@ -14,6 +15,10 @@ mod tests;
 
 pub(crate) const USAGE: &str = "\
 usage: kiln doctor [--config PATH] [--fleet-url URL] [--json]
+       kiln doctor host <host> [--json] [--claims-url URL] [--user UID_OR_NAME]
+
+subcommands:
+  host <host>       run 5-section forensic diagnostics on a target NixOS host
 
 options:
   --config PATH     path to kiln.json (kiln.factory-workspace.v1) to validate
@@ -30,11 +35,13 @@ const EXIT_USAGE: i32 = 2;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Action {
     Help,
+    HostHelp,
     Run {
         config: Option<std::path::PathBuf>,
         fleet_url: Option<String>,
         is_json: bool,
     },
+    Host(host::HostArgs),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -68,6 +75,11 @@ pub(crate) struct Report {
 /// Parse `kiln doctor` arguments without touching the filesystem.
 pub(crate) fn parse_args(arguments: impl Iterator<Item = String>) -> Result<Action, Error> {
     let mut args: Vec<String> = arguments.collect();
+    if args.first().is_some_and(|arg| arg == "host") {
+        let mut iter = args.into_iter();
+        let _sub = iter.next();
+        return host::parse_host_args(iter);
+    }
     if args.len() == 1
         && args
             .first()
@@ -136,14 +148,23 @@ pub(crate) fn run(
             return EXIT_USAGE;
         }
     };
-    let Action::Run {
-        config,
-        fleet_url,
-        is_json,
-    } = action
-    else {
-        println!("{USAGE}");
-        return EXIT_OK;
+    let (config, fleet_url, is_json) = match action {
+        Action::Help => {
+            println!("{USAGE}");
+            return EXIT_OK;
+        }
+        Action::HostHelp => {
+            println!("{}", host::HOST_USAGE);
+            return EXIT_OK;
+        }
+        Action::Host(host_args) => {
+            return host::run_host(&host_args);
+        }
+        Action::Run {
+            config,
+            fleet_url,
+            is_json,
+        } => (config, fleet_url, is_json),
     };
 
     let mut checks = Vec::new();

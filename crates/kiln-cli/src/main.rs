@@ -39,8 +39,9 @@ Factory & Service API:
   init --repo PATH --out DIR [--project ID]
       generate a minimal, self-contained local workspace (kiln.json,
       service.json, access.json, sources.json, START_HERE.txt) for a local Git repository
-  doctor [--config PATH] [--json]
-      validate a kiln.json workspace configuration and inspect local tool availability
+  doctor [--config PATH] [--fleet-url URL] [--json] | doctor host <host> [--json] [--claims-url URL] [--user UID_OR_NAME]
+      validate a kiln.json workspace configuration, inspect local tool availability,
+      or run a 5-section forensic host diagnosis over SSH
   check --config PATH | --profile PATH [...]
       validate workspace or service configuration without starting the server
   serve --config PATH | --profile PATH [...]
