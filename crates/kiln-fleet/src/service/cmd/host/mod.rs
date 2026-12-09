@@ -133,6 +133,12 @@ fn serve_with_console_url(
                 &flags.peers,
                 &flags.key_file,
             )?;
+            if let Some(tick_ms) = flags.tick_ms {
+                settings = settings.with_tick(std::time::Duration::from_millis(tick_ms));
+            }
+            if let Some(preferred_leader) = &flags.preferred_leader {
+                settings = settings.with_preferred_leader(preferred_leader.clone());
+            }
             settings = settings.with_peer_api_specs(&flags.peer_apis)?;
             settings.state_dir = Some(
                 flags
@@ -141,6 +147,7 @@ fn serve_with_console_url(
                     .unwrap_or_else(|| default_state_dir.clone()),
             );
             settings.bootstrap = flags.is_bootstrap;
+            settings.validate()?;
             Ok::<_, crate::orchestrate::plane::cluster::RaftClusterError>(settings)
         })
         .transpose()

@@ -366,6 +366,7 @@ impl RaftNode {
             snapshot_threshold_entries,
             max_snapshot_bytes,
             bootstrap,
+            preferred_leader,
             listener,
         } = settings;
         let peer_ids: BTreeSet<String> = peers.keys().cloned().collect();
@@ -381,6 +382,7 @@ impl RaftNode {
                 snapshot_threshold_entries,
                 max_snapshot_bytes,
                 is_bootstrap: bootstrap,
+                preferred_leader,
                 state_dir,
             },
             apply_tx,

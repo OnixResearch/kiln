@@ -650,18 +650,41 @@ pub struct GenesisSeed {
     pub image: Arc<SnapshotImage>,
 }
 
-/// One frame on a peer connection: a Raft envelope plus the fenced commit
-/// records whose content refs its `AppendEntries` entries commit, and (on the
-/// dedicated snapshot lane) an `Arc`-shared verified store snapshot image
-/// transmitted as a raw binary attachment under the same BLAKE3 MAC.
+/// Authenticated control payload carried inside a [`PeerFrame`] outside the
+/// `molten-raft-core` envelope (for example Raft Section 3.10 leadership
+/// transfer). Every frame is authenticated under the cluster's keyed BLAKE3 MAC.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WirePayload {
+    /// Raft Section 3.10 leadership transfer request sent by the current leader
+    /// (`from`) to the preferred follower (`to`) for `term`.
+    TransferLeadership {
+        from: String,
+        to: String,
+        term: u64,
+    },
+}
+
+/// Payload of a standard Raft protocol frame: a Raft envelope plus the fenced
+/// commit records whose content refs its `AppendEntries` entries commit, and
+/// (on the dedicated snapshot lane) an `Arc`-shared verified store snapshot
+/// image transmitted as a raw binary attachment under the same BLAKE3 MAC.
 #[derive(Clone, Debug)]
-pub struct PeerFrame {
+pub struct RaftPeerFrame {
     pub envelope: WireEnvelope,
     pub records: Vec<CommitRecord>,
     pub snapshot_image: Option<Arc<SnapshotImage>>,
     pub genesis_seed: Option<GenesisSeed>,
     pub bootstrap_seed: bool,
     pub sender_seeded: bool,
+}
+
+/// One authenticated frame on a peer connection: either a Raft protocol frame
+/// or an authenticated control payload such as [`WirePayload::TransferLeadership`].
+#[derive(Clone, Debug)]
+pub enum PeerFrame {
+    Raft(Box<RaftPeerFrame>),
+    Control(WirePayload),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -673,7 +696,7 @@ struct GenesisSeedHeader {
 }
 
 #[derive(Serialize, Deserialize)]
-struct PeerFrameHeader {
+struct RaftFrameHeader {
     envelope: WireEnvelope,
     records: Vec<CommitRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -686,6 +709,13 @@ struct PeerFrameHeader {
     sender_seeded: bool,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum PeerFrameHeader {
+    Control(WirePayload),
+    Raft(Box<RaftFrameHeader>),
+}
+
 /// Encode, authenticate under `key`, and write one frame using raw binary
 /// attachment layout:
 /// `tag[32] | total_len[4, BE] | meta_len[4, BE] | meta_json | raw_attachment`.
@@ -695,29 +725,34 @@ pub fn write_frame(
     frame: &PeerFrame,
 ) -> Result<(), RaftClusterError> {
     let mut raw_attachment = Vec::new();
-    let (snapshot_meta, genesis_seed_header) = if let Some(image) = &frame.snapshot_image {
-        (Some(image.write_binary_attachment(&mut raw_attachment)), None)
-    } else if let Some(seed) = &frame.genesis_seed {
-        let meta = seed.image.write_binary_attachment(&mut raw_attachment);
-        (
-            None,
-            Some(GenesisSeedHeader {
-                snapshot_index: seed.snapshot_index,
-                term: seed.term,
-                application_state_ref: seed.application_state_ref.clone(),
-                meta,
-            }),
-        )
-    } else {
-        (None, None)
-    };
-    let header = PeerFrameHeader {
-        envelope: frame.envelope.clone(),
-        records: frame.records.clone(),
-        snapshot_meta,
-        genesis_seed_header,
-        bootstrap_seed: frame.bootstrap_seed,
-        sender_seeded: frame.sender_seeded,
+    let header = match frame {
+        PeerFrame::Control(payload) => PeerFrameHeader::Control(payload.clone()),
+        PeerFrame::Raft(raft) => {
+            let (snapshot_meta, genesis_seed_header) = if let Some(image) = &raft.snapshot_image {
+                (Some(image.write_binary_attachment(&mut raw_attachment)), None)
+            } else if let Some(seed) = &raft.genesis_seed {
+                let meta = seed.image.write_binary_attachment(&mut raw_attachment);
+                (
+                    None,
+                    Some(GenesisSeedHeader {
+                        snapshot_index: seed.snapshot_index,
+                        term: seed.term,
+                        application_state_ref: seed.application_state_ref.clone(),
+                        meta,
+                    }),
+                )
+            } else {
+                (None, None)
+            };
+            PeerFrameHeader::Raft(Box::new(RaftFrameHeader {
+                envelope: raft.envelope.clone(),
+                records: raft.records.clone(),
+                snapshot_meta,
+                genesis_seed_header,
+                bootstrap_seed: raft.bootstrap_seed,
+                sender_seeded: raft.sender_seeded,
+            }))
+        }
     };
     let mut bytes = vec![0_u8; FRAME_PREFIX_BYTES + FRAME_META_LEN_BYTES];
     serde_json::to_writer(&mut bytes, &header)
@@ -827,50 +862,65 @@ impl<'key> FrameReader<'key> {
             .ok_or_else(|| RaftClusterError::Codec("peer frame attachment truncated".to_owned()))?;
         let parsed: PeerFrameHeader = serde_json::from_slice(meta_bytes)
             .map_err(|err| RaftClusterError::Codec(format!("decode peer frame header: {err}")))?;
-        let (snapshot_image, genesis_seed) = match (parsed.snapshot_meta, parsed.genesis_seed_header) {
-            (Some(meta), None) => (
-                Some(Arc::new(SnapshotImage::from_binary_attachment(
-                    meta,
-                    raw_attachment,
-                )?)),
-                None,
-            ),
-            (None, Some(seed_hdr)) => {
-                let image = Arc::new(SnapshotImage::from_binary_attachment(
-                    seed_hdr.meta,
-                    raw_attachment,
-                )?);
-                (
-                    None,
-                    Some(GenesisSeed {
-                        snapshot_index: seed_hdr.snapshot_index,
-                        term: seed_hdr.term,
-                        application_state_ref: seed_hdr.application_state_ref,
-                        image,
-                    }),
-                )
-            }
-            (None, None) => {
+        let frame = match parsed {
+            PeerFrameHeader::Control(payload) => {
                 if !raw_attachment.is_empty() {
                     return Err(RaftClusterError::Codec(
-                        "unexpected binary attachment on frame without snapshot metadata".to_owned(),
+                        "unexpected binary attachment on control frame".to_owned(),
                     ));
                 }
-                (None, None)
+                PeerFrame::Control(payload)
             }
-            (Some(_), Some(_)) => {
-                return Err(RaftClusterError::Codec(
-                    "peer frame cannot carry both snapshot_image and genesis_seed".to_owned(),
-                ));
+            PeerFrameHeader::Raft(raft) => {
+                let (snapshot_image, genesis_seed) =
+                    match (raft.snapshot_meta, raft.genesis_seed_header) {
+                        (Some(meta), None) => (
+                            Some(Arc::new(SnapshotImage::from_binary_attachment(
+                                meta,
+                                raw_attachment,
+                            )?)),
+                            None,
+                        ),
+                        (None, Some(seed_hdr)) => {
+                            let image = Arc::new(SnapshotImage::from_binary_attachment(
+                                seed_hdr.meta,
+                                raw_attachment,
+                            )?);
+                            (
+                                None,
+                                Some(GenesisSeed {
+                                    snapshot_index: seed_hdr.snapshot_index,
+                                    term: seed_hdr.term,
+                                    application_state_ref: seed_hdr.application_state_ref,
+                                    image,
+                                }),
+                            )
+                        }
+                        (None, None) => {
+                            if !raw_attachment.is_empty() {
+                                return Err(RaftClusterError::Codec(
+                                    "unexpected binary attachment on frame without snapshot metadata"
+                                        .to_owned(),
+                                ));
+                            }
+                            (None, None)
+                        }
+                        (Some(_), Some(_)) => {
+                            return Err(RaftClusterError::Codec(
+                                "peer frame cannot carry both snapshot_image and genesis_seed"
+                                    .to_owned(),
+                            ));
+                        }
+                    };
+                PeerFrame::Raft(Box::new(RaftPeerFrame {
+                    envelope: raft.envelope,
+                    records: raft.records,
+                    snapshot_image,
+                    genesis_seed,
+                    bootstrap_seed: raft.bootstrap_seed,
+                    sender_seeded: raft.sender_seeded,
+                }))
             }
-        };
-        let frame = PeerFrame {
-            envelope: parsed.envelope,
-            records: parsed.records,
-            snapshot_image,
-            genesis_seed,
-            bootstrap_seed: parsed.bootstrap_seed,
-            sender_seeded: parsed.sender_seeded,
         };
         self.buffer
             .drain(..FRAME_PREFIX_BYTES.saturating_add(length));

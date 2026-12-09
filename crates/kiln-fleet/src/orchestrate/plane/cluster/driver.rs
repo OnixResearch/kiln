@@ -34,7 +34,9 @@ use super::fence::{
 use super::storage::{
     GenesisSeedMeta, HARD_STATE_SCHEMA, PersistedHardState, RaftStateStore, SnapshotImage,
 };
-use super::wire::{GenesisSeed, PeerFrame, WireEnvelope, WireMessage, WireSnapshot};
+use super::wire::{
+    GenesisSeed, PeerFrame, RaftPeerFrame, WireEnvelope, WireMessage, WirePayload, WireSnapshot,
+};
 use super::{ClusterTelemetry, RaftClusterError, ReplicaApplier, ReplicaSnapshotter};
 use crate::orchestrate::runner::cycle::molten_coord::KilnRaftIdentity;
 
@@ -99,6 +101,8 @@ const MAX_APPLIED_HISTORY: usize = 64;
 const MAX_REJECTED_COMMITS: usize = 64;
 const RECORD_PRUNE_SLACK: usize = 64;
 const SNAPSHOT_RESEND_BACKOFF_TICKS: u64 = 20;
+const TRANSFER_STABILIZE_TICKS: u64 = 10;
+const TRANSFER_COOLDOWN_TICKS: u64 = 40;
 
 /// A proposed commit awaiting quorum commit and apply.
 #[derive(Clone, Debug)]
@@ -205,6 +209,7 @@ pub struct RejectedCommit {
 pub(super) struct NodeCore {
     state: ReplicaState,
     voters: Vec<String>,
+    preferred_leader: Option<String>,
     quorum_size: usize,
     schema_ref: String,
     max_snapshot_bytes: usize,
@@ -212,6 +217,9 @@ pub(super) struct NodeCore {
     is_bootstrap_seed: bool,
     needs_genesis_snapshot: bool,
     peers_known_seeded: BTreeSet<String>,
+    peer_last_response_tick: BTreeMap<String, u64>,
+    transfer_ready_ticks: u64,
+    last_transfer_sent_tick: Option<u64>,
     last_snapshot_sent_tick: BTreeMap<String, u64>,
     storage: Option<RaftStateStore>,
     records: BTreeMap<String, CommitRecord>,
@@ -247,19 +255,22 @@ pub(super) struct NodeCore {
     frames_dropped: u64,
 }
 
-fn election_ticks(profile: &ReplicaProfile, timer_ref: &str) -> u64 {
-    let span = profile
-        .election_max_ticks
-        .saturating_sub(profile.election_min_ticks)
-        .saturating_add(1);
+fn election_ticks(profile: &ReplicaProfile, timer_ref: &str, deprioritized: bool) -> u64 {
+    let (min_ticks, max_ticks) = if deprioritized {
+        (
+            profile.election_min_ticks.saturating_mul(2),
+            profile.election_max_ticks.saturating_mul(2),
+        )
+    } else {
+        (profile.election_min_ticks, profile.election_max_ticks)
+    };
+    let span = max_ticks.saturating_sub(min_ticks).saturating_add(1);
     let digest = blake3::hash(timer_ref.as_bytes());
     let seed = digest
         .as_bytes()
         .first_chunk::<8>()
         .map_or(0, |bytes| u64::from_le_bytes(*bytes));
-    profile
-        .election_min_ticks
-        .saturating_add(seed.checked_rem(span).unwrap_or(0))
+    min_ticks.saturating_add(seed.checked_rem(span).unwrap_or(0))
 }
 
 fn raft_error(err: impl std::fmt::Display) -> RaftClusterError {
@@ -351,6 +362,7 @@ pub(super) struct OpenNodeCoreConfig {
     pub(super) snapshot_threshold_entries: usize,
     pub(super) max_snapshot_bytes: usize,
     pub(super) is_bootstrap: bool,
+    pub(super) preferred_leader: Option<String>,
     pub(super) state_dir: Option<PathBuf>,
 }
 
@@ -370,6 +382,7 @@ impl NodeCore {
             snapshot_threshold_entries,
             max_snapshot_bytes,
             is_bootstrap,
+            preferred_leader,
             state_dir,
         } = cfg;
         let (state, quorum_size) = bootstrap(&node_id, &voters, snapshot_threshold_entries)?;
@@ -378,10 +391,18 @@ impl NodeCore {
             Some(store) => store.load(&node_id)?,
             None => None,
         };
-        let election_deadline = election_ticks(&state.profile, &state.active_election_timer_ref);
+        let deprioritized = preferred_leader
+            .as_deref()
+            .is_some_and(|pref| pref != node_id);
+        let election_deadline = election_ticks(
+            &state.profile,
+            &state.active_election_timer_ref,
+            deprioritized,
+        );
         let mut core = Self {
             state,
             voters,
+            preferred_leader,
             quorum_size,
             schema_ref: KilnRaftIdentity::labeled_ref("schema", COMMIT_RECORD_SCHEMA),
             max_snapshot_bytes,
@@ -389,6 +410,9 @@ impl NodeCore {
             is_bootstrap_seed: is_bootstrap,
             needs_genesis_snapshot: is_bootstrap,
             peers_known_seeded: BTreeSet::new(),
+            peer_last_response_tick: BTreeMap::new(),
+            transfer_ready_ticks: 0,
+            last_transfer_sent_tick: None,
             last_snapshot_sent_tick: BTreeMap::new(),
             storage,
             records: BTreeMap::new(),
@@ -478,8 +502,11 @@ impl NodeCore {
         validate_recovered_replica_state(&self.state, &KilnRaftIdentity).map_err(raft_error)?;
 
         let (sqlite_cursor_index, sqlite_cursor_token) = snapshotter.read_cursor()?;
-        self.election_deadline =
-            election_ticks(&self.state.profile, &self.state.active_election_timer_ref);
+        self.election_deadline = election_ticks(
+            &self.state.profile,
+            &self.state.active_election_timer_ref,
+            self.is_non_preferred_voter(),
+        );
         self.records = loaded.records;
         self.snapshot_image = loaded.snapshot_image;
         self.genesis_seed_meta = self.snapshot_image.as_ref().and_then(|(img_ref, _)| {
@@ -767,6 +794,135 @@ impl NodeCore {
         Ok(())
     }
 
+    fn is_non_preferred_voter(&self) -> bool {
+        self.preferred_leader
+            .as_deref()
+            .is_some_and(|pref| pref != self.state.node_id)
+    }
+
+    const fn is_seeded(&self) -> bool {
+        self.seeded
+    }
+
+    fn last_log_index(&self) -> u64 {
+        self.state.log.last().map_or_else(
+            || self.state.snapshot.as_ref().map_or(0, |s| s.last_included_index),
+            |entry| entry.index,
+        )
+    }
+
+    /// On a ready non-preferred leader, initiate safe Raft Section 3.10
+    /// leadership transfer once the configured `preferred_leader` is seeded,
+    /// recently responsive, and continuously caught up to `last_log_index`.
+    fn maybe_transfer_leadership(&mut self, senders: &PeerSenders) {
+        let Some(target) = self
+            .preferred_leader
+            .as_ref()
+            .filter(|pref| pref.as_str() != self.state.node_id)
+            .cloned()
+        else {
+            self.transfer_ready_ticks = 0;
+            return;
+        };
+        if self.ready_leader_fence().is_err() {
+            self.transfer_ready_ticks = 0;
+            return;
+        }
+        let last_log_index = self.last_log_index();
+        let target_match = self.state.match_index.get(&target).copied().unwrap_or(0);
+        let target_recent = self
+            .peer_last_response_tick
+            .get(&target)
+            .is_some_and(|last| self.tick.saturating_sub(*last) <= ELECTION_MIN_TICKS);
+        let caught_up = last_log_index > 0
+            && self.state.commit_index >= last_log_index
+            && target_match >= last_log_index
+            && target_recent
+            && self.peers_known_seeded.contains(&target);
+        if !caught_up {
+            self.transfer_ready_ticks = 0;
+            return;
+        }
+        self.transfer_ready_ticks = self.transfer_ready_ticks.saturating_add(1);
+        if self.transfer_ready_ticks < TRANSFER_STABILIZE_TICKS {
+            return;
+        }
+        let in_cooldown = self
+            .last_transfer_sent_tick
+            .is_some_and(|last| self.tick.saturating_sub(last) < TRANSFER_COOLDOWN_TICKS);
+        if in_cooldown {
+            return;
+        }
+        let Some(channel) = senders.get(&target) else {
+            self.frames_dropped = self.frames_dropped.saturating_add(1);
+            return;
+        };
+        let frame = PeerFrame::Control(WirePayload::TransferLeadership {
+            from: self.state.node_id.clone(),
+            to: target.clone(),
+            term: self.state.current_term,
+        });
+        if channel.control.try_send(frame).is_ok() {
+            self.last_transfer_sent_tick = Some(self.tick);
+            self.transfer_ready_ticks = 0;
+            crate::log::info(
+                "cluster.leadership_transfer_sent",
+                serde_json::json!({
+                    "from": self.state.node_id,
+                    "to": target,
+                    "term": self.state.current_term,
+                    "log_index": last_log_index,
+                }),
+            );
+        } else {
+            self.frames_dropped = self.frames_dropped.saturating_add(1);
+        }
+    }
+
+    /// Handle an authenticated Raft Section 3.10 leadership transfer request.
+    /// Every precondition is checked strictly so an invalid or stale transfer
+    /// can never disturb Raft safety.
+    fn on_transfer_leadership(
+        &mut self,
+        from: &str,
+        to: &str,
+        term: u64,
+        senders: &PeerSenders,
+    ) -> Result<(), RaftClusterError> {
+        let valid_target = to == self.state.node_id
+            && from != self.state.node_id
+            && self.voters.iter().any(|voter| voter == from);
+        let preconditions_met = valid_target
+            && self.state.lifecycle == ReplicaLifecycle::Running
+            && self.preferred_leader.as_deref() == Some(self.state.node_id.as_str())
+            && self.state.role == ReplicaRole::Follower
+            && term == self.state.current_term
+            && self.state.leader_id.as_deref() == Some(from)
+            && self.is_seeded()
+            && self.last_log_index() >= self.state.commit_index
+            && matches!(self.state.rejoin, ReplicaRejoin::Voter)
+            && self.apply_halted.is_none();
+        if !preconditions_met {
+            self.frames_rejected = self.frames_rejected.saturating_add(1);
+            return Ok(());
+        }
+        self.frames_received = self.frames_received.saturating_add(1);
+        let timer_ref = self.state.active_election_timer_ref.clone();
+        let last_log_index = self.last_log_index();
+        self.step(ReplicaEvent::ElectionTimeout { timer_ref }, senders)?;
+        crate::log::info(
+            "cluster.leadership_transfer_accepted",
+            serde_json::json!({
+                "node_id": self.state.node_id,
+                "from": from,
+                "from_term": term,
+                "new_term": self.state.current_term,
+                "log_index": last_log_index,
+            }),
+        );
+        Ok(())
+    }
+
     /// Advance one logical tick, firing the heartbeat or election timer.
     /// Returns `true` when a consistent store snapshot should be captured.
     pub(super) fn on_tick(&mut self, senders: &PeerSenders) -> Result<bool, RaftClusterError> {
@@ -783,6 +939,7 @@ impl NodeCore {
             if self.tick >= self.heartbeat_deadline {
                 self.step(ReplicaEvent::HeartbeatTimeout, senders)?;
             }
+            self.maybe_transfer_leadership(senders);
         } else if self.tick >= self.election_deadline {
             let timer_ref = self.state.active_election_timer_ref.clone();
             self.step(ReplicaEvent::ElectionTimeout { timer_ref }, senders)?;
@@ -796,19 +953,22 @@ impl NodeCore {
         &mut self,
         frame: &PeerFrame,
     ) -> Result<Option<GenesisSeedPlan>, RaftClusterError> {
+        let PeerFrame::Raft(raft) = frame else {
+            return Ok(None);
+        };
         if self.seeded {
             return Ok(None);
         }
-        let Some(seed) = &frame.genesis_seed else {
+        let Some(seed) = &raft.genesis_seed else {
             return Ok(None);
         };
         let WireMessage::AppendEntries {
             term, leader_id, ..
-        } = &frame.envelope.message
+        } = &raft.envelope.message
         else {
             return Ok(None);
         };
-        let envelope = ReplicaMessageEnvelope::from(frame.envelope.clone());
+        let envelope = ReplicaMessageEnvelope::from(raft.envelope.clone());
         if let Err(err) = validate_envelope(&envelope, &KilnRaftIdentity) {
             self.frames_rejected = self.frames_rejected.saturating_add(1);
             return Err(RaftClusterError::Raft(format!(
@@ -885,16 +1045,19 @@ impl NodeCore {
         &mut self,
         frame: &PeerFrame,
     ) -> Result<Option<InstallSnapshotPlan>, RaftClusterError> {
+        let PeerFrame::Raft(raft) = frame else {
+            return Ok(None);
+        };
         let WireMessage::InstallSnapshot {
             term,
             leader_id,
             snapshot,
             ..
-        } = &frame.envelope.message
+        } = &raft.envelope.message
         else {
             return Ok(None);
         };
-        let envelope = ReplicaMessageEnvelope::from(frame.envelope.clone());
+        let envelope = ReplicaMessageEnvelope::from(raft.envelope.clone());
         if let Err(err) = validate_envelope(&envelope, &KilnRaftIdentity) {
             self.frames_rejected = self.frames_rejected.saturating_add(1);
             return Err(RaftClusterError::Raft(format!(
@@ -918,7 +1081,7 @@ impl NodeCore {
                 "snapshot last_included_term exceeds leader term".to_owned(),
             ));
         }
-        let Some(image) = frame.snapshot_image.clone() else {
+        let Some(image) = raft.snapshot_image.clone() else {
             self.frames_rejected = self.frames_rejected.saturating_add(1);
             return Err(RaftClusterError::Codec(format!(
                 "InstallSnapshot at index {} arrived without a snapshot image payload",
@@ -968,14 +1131,21 @@ impl NodeCore {
         frame: PeerFrame,
         senders: &PeerSenders,
     ) -> Result<(), RaftClusterError> {
-        let PeerFrame {
+        let raft = match frame {
+            PeerFrame::Control(WirePayload::TransferLeadership { from, to, term }) => {
+                self.pending_install_image = None;
+                return self.on_transfer_leadership(&from, &to, term, senders);
+            }
+            PeerFrame::Raft(raft) => *raft,
+        };
+        let RaftPeerFrame {
             envelope,
             records,
             snapshot_image: _,
             genesis_seed: _,
             bootstrap_seed,
             sender_seeded,
-        } = frame;
+        } = raft;
         let envelope = ReplicaMessageEnvelope::from(envelope);
         if let Err(err) = validate_envelope(&envelope, &KilnRaftIdentity) {
             self.frames_rejected = self.frames_rejected.saturating_add(1);
@@ -1043,9 +1213,23 @@ impl NodeCore {
                 }
             }
         }
+        let response_peer = match &envelope.message {
+            Message::AppendResponse { term, .. }
+            | Message::SnapshotResponse { term, .. }
+            | Message::ReadAcknowledgement { term, .. }
+            | Message::VoteResponse { term, .. } => Some((envelope.from.clone(), *term)),
+            _ => None,
+        };
         self.frames_received = self.frames_received.saturating_add(1);
         let result = self.step(ReplicaEvent::Message { envelope }, senders);
         self.pending_install_image = None;
+        if result.is_ok()
+            && self.state.role == ReplicaRole::Leader
+            && let Some((peer, msg_term)) = response_peer
+            && msg_term == self.state.current_term
+        {
+            self.peer_last_response_tick.insert(peer, self.tick);
+        }
         if result.is_err() {
             self.frames_rejected = self.frames_rejected.saturating_add(1);
         }
@@ -1284,10 +1468,7 @@ impl NodeCore {
             ReplicaRole::Candidate => false,
         };
         let is_running = state.lifecycle == ReplicaLifecycle::Running;
-        let last_log_index = state.log.last().map_or_else(
-            || state.snapshot.as_ref().map_or(0, |s| s.last_included_index),
-            |entry| entry.index,
-        );
+        let last_log_index = self.last_log_index();
         ClusterTelemetry {
             enabled: true,
             node_id: state.node_id.clone(),
@@ -1299,6 +1480,7 @@ impl NodeCore {
             lifecycle: state.lifecycle.as_str().to_owned(),
             term: state.current_term,
             leader_id: state.leader_id.clone(),
+            preferred_leader: self.preferred_leader.clone(),
             commit_index: state.commit_index,
             last_log_index,
             has_quorum: has_quorum && is_running,
@@ -1339,6 +1521,11 @@ impl NodeCore {
         if self.state.current_term > prev_term {
             self.peers_known_seeded.clear();
             self.last_snapshot_sent_tick.clear();
+            self.peer_last_response_tick.clear();
+            self.transfer_ready_ticks = 0;
+        }
+        if self.state.role != ReplicaRole::Leader {
+            self.transfer_ready_ticks = 0;
         }
 
         let mut need_persist_hard = false;
@@ -1368,7 +1555,11 @@ impl NodeCore {
                 }
                 ReplicaEffect::Send { envelope } => outbound.push(envelope),
                 ReplicaEffect::ArmElectionTimer { timer_ref } => {
-                    let ticks = election_ticks(&self.state.profile, &timer_ref);
+                    let ticks = election_ticks(
+                        &self.state.profile,
+                        &timer_ref,
+                        self.is_non_preferred_voter(),
+                    );
                     self.election_deadline = self.tick.saturating_add(ticks);
                 }
                 ReplicaEffect::ArmHeartbeatTimer => {
@@ -1469,14 +1660,14 @@ impl NodeCore {
             }
             self.last_snapshot_sent_tick
                 .insert(envelope.to.clone(), self.tick);
-            let frame = PeerFrame {
+            let frame = PeerFrame::Raft(Box::new(RaftPeerFrame {
                 envelope: WireEnvelope::from(envelope),
                 records: Vec::new(),
                 snapshot_image: Some(Arc::clone(image)),
                 genesis_seed: None,
                 bootstrap_seed: self.is_bootstrap_seed,
                 sender_seeded: self.seeded,
-            };
+            }));
             channel.snapshot.replace(frame);
             return;
         }
@@ -1494,14 +1685,14 @@ impl NodeCore {
         // lightweight on the dedicated control channel so large snapshot
         // transfers can never starve follower election timers.
         let wire_envelope = WireEnvelope::from(envelope);
-        let control_frame = PeerFrame {
+        let control_frame = PeerFrame::Raft(Box::new(RaftPeerFrame {
             envelope: wire_envelope.clone(),
             records,
             snapshot_image: None,
             genesis_seed: None,
             bootstrap_seed: self.is_bootstrap_seed,
             sender_seeded: self.seeded,
-        };
+        }));
         if channel.control.try_send(control_frame).is_err() {
             self.frames_dropped = self.frames_dropped.saturating_add(1);
         }
@@ -1550,7 +1741,7 @@ impl NodeCore {
             }
             self.last_snapshot_sent_tick
                 .insert(envelope.to.clone(), self.tick);
-            let seed_frame = PeerFrame {
+            let seed_frame = PeerFrame::Raft(Box::new(RaftPeerFrame {
                 envelope: seed_envelope,
                 records: Vec::new(),
                 snapshot_image: None,
@@ -1562,7 +1753,7 @@ impl NodeCore {
                 }),
                 bootstrap_seed: self.is_bootstrap_seed,
                 sender_seeded: self.seeded,
-            };
+            }));
             channel.snapshot.replace(seed_frame);
         }
     }

@@ -46,7 +46,9 @@ pub(in crate::service::cmd) fn parse_run(
             | "--cluster-node-id"
             | "--cluster-listen"
             | "--cluster-key-file"
-            | "--cluster-state-dir" => {
+            | "--cluster-state-dir"
+            | "--cluster-tick-ms"
+            | "--cluster-preferred-leader" => {
                 let value = iterator
                     .next()
                     .ok_or_else(|| super::super::args::Usage(format!("{arg} needs a value")))?;
@@ -98,8 +100,9 @@ pub(in crate::service::cmd) fn parse_run(
 
 /// All-or-none: `--cluster-node-id`, `--cluster-listen`, `--cluster-key-file`
 /// and at least two `--cluster-peer` values, or none of them. Optional
-/// `--cluster-peer-api`, `--cluster-state-dir`, and `--cluster-bootstrap` are
-/// only valid when cluster mode is active.
+/// `--cluster-peer-api`, `--cluster-state-dir`, `--cluster-bootstrap`,
+/// `--cluster-tick-ms`, and `--cluster-preferred-leader` are only valid when
+/// cluster mode is active.
 fn parse_cluster_flags(
     parsed: &super::super::args::Flags,
     peers: Vec<String>,
@@ -114,11 +117,15 @@ fn parse_cluster_flags(
     let state_dir = parsed
         .get("--cluster-state-dir")
         .map(std::path::PathBuf::from);
+    let raw_tick_ms = parsed.get("--cluster-tick-ms");
+    let preferred_leader = parsed.get("--cluster-preferred-leader").cloned();
     if present == 0
         && peers.is_empty()
         && peer_apis.is_empty()
         && state_dir.is_none()
         && !is_bootstrap
+        && raw_tick_ms.is_none()
+        && preferred_leader.is_none()
     {
         return Ok(None);
     }
@@ -133,6 +140,28 @@ fn parse_cluster_flags(
                 .into(),
         ));
     }
+    let tick_ms = raw_tick_ms
+        .map(|raw| {
+            let min = crate::orchestrate::plane::cluster::MIN_TICK_MS;
+            let max = crate::orchestrate::plane::cluster::MAX_TICK_MS;
+            let ms = raw.parse::<u64>().map_err(|_| {
+                super::super::args::Usage(format!(
+                    "--cluster-tick-ms must be an integer in {min}..={max}"
+                ))
+            })?;
+            if !(min..=max).contains(&ms) {
+                return Err(super::super::args::Usage(format!(
+                    "--cluster-tick-ms must be in {min}..={max}, got {ms}"
+                )));
+            }
+            Ok(ms)
+        })
+        .transpose()?;
+    if preferred_leader.as_deref().is_some_and(str::is_empty) {
+        return Err(super::super::args::Usage(
+            "--cluster-preferred-leader must be non-empty".into(),
+        ));
+    }
     Ok(Some(super::super::args::ClusterFlags {
         node_id: super::super::args::required(parsed, "--cluster-node-id")?,
         listen: super::super::args::required(parsed, "--cluster-listen")?,
@@ -144,6 +173,8 @@ fn parse_cluster_flags(
         )?),
         state_dir,
         is_bootstrap,
+        tick_ms,
+        preferred_leader,
     }))
 }
 

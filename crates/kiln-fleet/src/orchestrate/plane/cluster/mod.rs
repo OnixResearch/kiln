@@ -197,8 +197,15 @@ impl fmt::Debug for ReplicaSnapshotter {
     }
 }
 
-/// Default logical tick driving election and heartbeat timers.
+/// Default logical tick driving election and heartbeat timers (fast default for unit tests).
 pub const DEFAULT_TICK: Duration = Duration::from_millis(25);
+/// Default logical tick for production `kiln-fleet run` (`ClusterSettings::from_flags`):
+/// 300ms heartbeat, 900ms–1800ms election timeout, 6x lower CPU, <2s failover.
+pub const DEFAULT_PRODUCTION_TICK: Duration = Duration::from_millis(150);
+/// Minimum admitted cluster logical tick in milliseconds (`--cluster-tick-ms`).
+pub const MIN_TICK_MS: u64 = 10;
+/// Maximum admitted cluster logical tick in milliseconds (`--cluster-tick-ms`).
+pub const MAX_TICK_MS: u64 = 2_000;
 /// Default bound a leader waits for a fenced commit to reach quorum.
 pub const DEFAULT_COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default retained applied entry threshold before creating a Raft snapshot.
@@ -259,11 +266,22 @@ pub struct ClusterSettings {
     /// Required when starting at Raft genesis on top of a non-empty SQLite DB
     /// or to seed empty followers before any election can succeed.
     pub bootstrap: bool,
+    /// Optional preferred leader voter node ID (`--cluster-preferred-leader`).
+    /// Non-preferred voters double their election timeout window, and a ready
+    /// non-preferred leader transfers leadership to the preferred voter once it
+    /// is healthy and caught up.
+    pub preferred_leader: Option<String>,
     /// An already-bound peer listener (tests bind port 0 up front).
     listener: Option<TcpListener>,
 }
 
 impl ClusterSettings {
+    /// Fast logical tick used by [`ClusterSettings::new`] (unit tests).
+    pub const DEFAULT_TICK: Duration = DEFAULT_TICK;
+    /// Production logical tick used by [`ClusterSettings::from_flags`] when
+    /// `--cluster-tick-ms` is omitted.
+    pub const DEFAULT_PRODUCTION_TICK: Duration = DEFAULT_PRODUCTION_TICK;
+
     /// Build settings from `run` flag values: the node id, the `host:port`
     /// peer listen address, `<node-id>=<host:port>` peer specs, and the path of
     /// the shared-secret key file.
@@ -295,7 +313,8 @@ impl ClusterSettings {
                 )));
             }
         }
-        let settings = Self::new(node_id, listen, peers, cluster_key);
+        let settings =
+            Self::new(node_id, listen, peers, cluster_key).with_tick(Self::DEFAULT_PRODUCTION_TICK);
         settings.validate()?;
         Ok(settings)
     }
@@ -313,14 +332,30 @@ impl ClusterSettings {
             peers,
             peer_api_urls: BTreeMap::new(),
             cluster_key,
-            tick: DEFAULT_TICK,
+            tick: Self::DEFAULT_TICK,
             commit_timeout: DEFAULT_COMMIT_TIMEOUT,
             state_dir: None,
             snapshot_threshold_entries: DEFAULT_SNAPSHOT_THRESHOLD,
             max_snapshot_bytes: MAX_SNAPSHOT_IMAGE_BYTES,
             bootstrap: false,
+            preferred_leader: None,
             listener: None,
         }
+    }
+
+    /// Override the logical tick interval driving Raft election and heartbeat timers.
+    #[must_use]
+    pub const fn with_tick(mut self, tick: Duration) -> Self {
+        self.tick = tick;
+        self
+    }
+
+    /// Designate a preferred leader voter node ID for election priority and
+    /// safe Raft Section 3.10 leadership transfer.
+    #[must_use]
+    pub fn with_preferred_leader(mut self, preferred_leader: impl Into<String>) -> Self {
+        self.preferred_leader = Some(preferred_leader.into());
+        self
     }
 
     /// Configure voter HTTP API base URLs (`http://host:port`) for transparent
@@ -444,10 +479,26 @@ impl ClusterSettings {
                 "peer and listen addresses must be distinct".to_owned(),
             ));
         }
-        if self.tick.is_zero() || self.commit_timeout.is_zero() {
+        if self.tick < Duration::from_millis(MIN_TICK_MS)
+            || self.tick > Duration::from_millis(MAX_TICK_MS)
+        {
+            return Err(RaftClusterError::InvalidConfig(format!(
+                "cluster tick {}ms must be in {MIN_TICK_MS}..={MAX_TICK_MS}ms",
+                self.tick.as_millis()
+            )));
+        }
+        if self.commit_timeout.is_zero() {
             return Err(RaftClusterError::InvalidConfig(
-                "tick and commit timeout must be positive".to_owned(),
+                "commit timeout must be positive".to_owned(),
             ));
+        }
+        if let Some(preferred) = &self.preferred_leader
+            && preferred != &self.node_id
+            && !self.peers.contains_key(preferred)
+        {
+            return Err(RaftClusterError::InvalidConfig(format!(
+                "preferred leader {preferred:?} is not a configured cluster voter"
+            )));
         }
         if self.snapshot_threshold_entries == 0
             || self.snapshot_threshold_entries >= molten_raft_core::model::MAX_REPLICA_LOG_ENTRIES
@@ -582,6 +633,7 @@ pub struct ClusterTelemetry {
     pub lifecycle: String,
     pub term: u64,
     pub leader_id: Option<String>,
+    pub preferred_leader: Option<String>,
     pub commit_index: u64,
     pub last_log_index: u64,
     /// Leader: a quorum acknowledged its term within one election timeout.

@@ -28,6 +28,8 @@ pub(super) struct ClusterFlags {
     pub(super) key_file: std::path::PathBuf,
     pub(super) state_dir: Option<std::path::PathBuf>,
     pub(super) is_bootstrap: bool,
+    pub(super) tick_ms: Option<u64>,
+    pub(super) preferred_leader: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

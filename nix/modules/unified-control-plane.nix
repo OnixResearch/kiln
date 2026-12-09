@@ -74,6 +74,14 @@ let
       (utils.escapeSystemdExecArg cluster.stateDir)
     ]
     ++ lib.optional cluster.bootstrap "--cluster-bootstrap"
+    ++ lib.optionals (cluster.tickMs != null) [
+      "--cluster-tick-ms"
+      (toString cluster.tickMs)
+    ]
+    ++ lib.optionals (cluster.preferredLeader != null) [
+      "--cluster-preferred-leader"
+      (utils.escapeSystemdExecArg cluster.preferredLeader)
+    ]
   );
 
   clusterFlags = lib.optionalString cluster.enable (" " + lib.concatStringsSep " " clusterArgs);
@@ -268,6 +276,31 @@ in
           `raft-state` ignore it on restart).
         '';
       };
+
+      tickMs = lib.mkOption {
+        type = lib.types.nullOr (lib.types.ints.between 10 2000);
+        default = null;
+        example = 150;
+        description = ''
+          Optional Raft logical tick interval in milliseconds
+          (`--cluster-tick-ms`, 10..=2000). Emitted only when non-null; when
+          null, `kiln-fleet run` uses its 150ms production default (300ms
+          heartbeat, 900-1800ms election timeout).
+        '';
+      };
+
+      preferredLeader = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "britton-desktop";
+        description = ''
+          Optional preferred leader voter node ID (`--cluster-preferred-leader`).
+          Non-preferred voters double their election timeout window, and a ready
+          non-preferred leader automatically transfers leadership back to this
+          voter once it is healthy and caught up. Must match `cluster.nodeId` or
+          a key in `cluster.peers` when set.
+        '';
+      };
     };
   };
 
@@ -316,6 +349,13 @@ in
       {
         assertion = lib.all isValidPeerApiUrl peerApiValues;
         message = "services.kiln.unifiedControlPlane.cluster.peerApiUrls values must be valid http://host:port URLs";
+      }
+      {
+        assertion =
+          cluster.preferredLeader == null
+          || cluster.preferredLeader == cluster.nodeId
+          || builtins.hasAttr cluster.preferredLeader cluster.peers;
+        message = "services.kiln.unifiedControlPlane.cluster.preferredLeader must match cluster.nodeId or a key in cluster.peers when set";
       }
     ];
 
