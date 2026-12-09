@@ -213,7 +213,7 @@ impl KilnAspenHostRuntime {
         let output_ref = outcome.output_refs.first().ok_or_else(|| {
             HostBridgeError::Protocol("Aspen callback omitted the Kiln output value".to_string())
         })?;
-        let maximum_bytes = u64::try_from(self.profile.profile.bounds.max_materialized_value_bytes)
+        let maximum_bytes = u64::try_from(self.profile.profile().bounds.max_materialized_value_bytes)
             .map_err(|_| {
                 HostBridgeError::Protocol("callback output bound does not fit u64".to_string())
             })?;
@@ -228,8 +228,8 @@ impl KilnAspenHostRuntime {
             .map_err(|error| HostBridgeError::Protocol(error.message))?;
         let decoded = decode_callback_outcome(
             &value.bytes,
-            self.profile.profile.bounds.max_materialized_value_bytes,
-            self.profile.profile.bounds.max_effects,
+            self.profile.profile().bounds.max_materialized_value_bytes,
+            self.profile.profile().bounds.max_effects,
         )
         .map_err(|error| HostBridgeError::Protocol(error.to_string()))?;
         Ok((receipt, decoded, value.bytes))

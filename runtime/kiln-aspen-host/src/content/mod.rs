@@ -14,8 +14,8 @@ use kiln_core::types::ExternalRef;
 use kiln_provider_api::PortFailure;
 use molten::chunk_store::{CapabilityChunkRoot, open_capability_chunk_root};
 use molten::content_store_adapter::{
-    ContentAdapterClass, ContentAdapterProfile, ContentCommandInput, ContentOperation,
-    Publication, content_command,
+    CommandInput, ContentAdapterClass, ContentAdapterProfile, ContentOperation, Publication,
+    command as content_command,
 };
 
 #[cfg(test)]
@@ -164,7 +164,7 @@ impl MoltenContentPort {
         );
         content_command(
             profile,
-            ContentCommandInput {
+            CommandInput {
                 operation_ref,
                 operation,
                 manifest,

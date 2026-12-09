@@ -5,8 +5,8 @@ use super::value::*;
 use crate::profile::{ASPEN_NATIVE_CALLBACK_ENVELOPE_SCHEMA, ASPEN_NATIVE_FRAMING};
 use crate::protocol::ProtocolError;
 
-const ENVELOPE_RECORD: &str = "native-callback-envelope-v2";
-const ENVELOPE_FIELD_COUNT: usize = 18;
+const ENVELOPE_RECORD: &str = "native-callback-envelope-v3";
+const ENVELOPE_FIELD_COUNT: usize = 19;
 
 // r[impl kiln.aspen_runtime.callback] r[impl kiln.aspen_runtime.conformance]
 pub fn encode_aspen_native_envelope(
@@ -44,6 +44,7 @@ pub fn encode_aspen_native_envelope(
             IOValue::new(envelope.extension_id.clone()),
             IOValue::new(envelope.service_id.clone()),
             IOValue::new(envelope.generation),
+            IOValue::new(envelope.incarnation),
             IOValue::new(envelope.callback.clone()),
             IOValue::new(envelope.sequence),
             IOValue::new(envelope.event_ref.clone()),
@@ -77,6 +78,7 @@ pub fn decode_aspen_native_envelope(
         extension_id,
         service_id,
         generation,
+        incarnation,
         callback,
         sequence,
         event_ref,
@@ -107,6 +109,7 @@ pub fn decode_aspen_native_envelope(
         extension_id: string_field(extension_id)?,
         service_id: string_field(service_id)?,
         generation: u64_field(generation)?,
+        incarnation: u64_field(incarnation)?,
         callback: string_field(callback)?,
         sequence: u64_field(sequence)?,
         event_ref: content_ref_field(event_ref)?,

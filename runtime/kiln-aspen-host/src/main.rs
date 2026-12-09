@@ -60,7 +60,7 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<()> {
         path: runtime_profile,
         profile,
     } = load_aspen_profile(&arguments.aspen_profile)?;
-    if arguments.maximum_requests > profile.profile.bounds.max_records {
+    if arguments.maximum_requests > profile.profile().bounds.max_records {
         return Err(HostBridgeError::Admission(
             "host request limit exceeds its uncertain-operation retention bound".to_string(),
         ));
@@ -76,15 +76,15 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<()> {
         ));
     }
     let content = open_content_store(&state_root)?;
-    let maximum_records = radicle.shell.maximum_replay_records;
+    let maximum_records = radicle.shell().maximum_replay_records;
     let lattice_transport = UnixWorkflowExchange::new(
-        radicle.shell.socket_path.clone(),
-        radicle.transport,
-        radicle.lattice.contract.clone(),
+        radicle.shell().socket_path.clone(),
+        radicle.transport().clone(),
+        radicle.lattice().contract.clone(),
         maximum_records,
     )
     .map_err(|error| HostBridgeError::Admission(format!("Lattice transport: {error:?}")))?;
-    let lattice = LatticeAdapter::new(radicle.lattice, lattice_transport)
+    let lattice = LatticeAdapter::new(radicle.lattice().clone(), lattice_transport)
         .map_err(|error| HostBridgeError::Admission(format!("Lattice adapter: {error:?}")))?;
     let cohort = HostCohort::build(
         profile.clone(),
@@ -96,7 +96,7 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<()> {
     )?;
     let effects = LatticeEffectPort::new(LatticeEffectPortOptions {
         profile: profile.clone(),
-        radicle: radicle.shell,
+        radicle: radicle.shell().clone(),
         lattice,
         values: cohort.values.clone(),
         ledger: cohort.ledger.clone(),
@@ -108,10 +108,10 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<()> {
     })?;
     let mut runtime = KilnAspenHostRuntime::start(cohort, effects)?;
     let maximum_frame_bytes = profile
-        .profile
+        .profile()
         .bounds
         .max_callback_input_bytes
-        .max(profile.profile.bounds.max_callback_output_bytes);
+        .max(profile.profile().bounds.max_callback_output_bytes);
     serve(
         &profile,
         &mut runtime,

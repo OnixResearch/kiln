@@ -162,10 +162,10 @@ struct ExpectedProducerFixture {
 #[test]
 fn independent_consumer_accepts_the_static_producer_fixture() {
     const PRODUCER: &[u8] = include_bytes!(
-        "../../../../fixtures/aspen/runtime/a81dc0322abc71c67e16c78816112a4741cdbf99/producer-callback-request.preserves"
+        "../../../../fixtures/aspen/runtime/3fc6b73dbffe105eb9bc6ad5a901c642823772b8/producer-callback-request.preserves"
     );
     const EXPECTED: &str = include_str!(
-        "../../../../fixtures/aspen/runtime/a81dc0322abc71c67e16c78816112a4741cdbf99/consumer-expected.json"
+        "../../../../fixtures/aspen/runtime/3fc6b73dbffe105eb9bc6ad5a901c642823772b8/consumer-expected.json"
     );
     let expected: ExpectedProducerFixture =
         serde_json::from_str(EXPECTED).unwrap_or_else(|_| unreachable!("expected fixture"));
@@ -192,9 +192,11 @@ fn independent_consumer_accepts_the_static_producer_fixture() {
 // r[verify kiln.aspen_molten.host_cohort_port]
 // r[verify kiln.aspen_molten.host_cohort_port.scenario]
 #[test]
-fn ported_cohort_admits_a81dc0322_and_rejects_stale_revisions_fail_closed() -> Result<(), String> {
-    const EXPECTED_REV: &str = "a81dc0322abc71c67e16c78816112a4741cdbf99";
-    const STALE_REVS: [&str; 3] = [
+fn ported_cohort_admits_current_molten_and_rejects_stale_revisions_fail_closed()
+-> Result<(), String> {
+    const EXPECTED_REV: &str = "3fc6b73dbffe105eb9bc6ad5a901c642823772b8";
+    const STALE_REVS: [&str; 4] = [
+        "a81dc0322abc71c67e16c78816112a4741cdbf99",
         "22f8ded26ca1907c29948e08b53f35df23080733",
         "171f25b5a9e878390af8f20b9797f6096cca5097",
         "mutable-main",

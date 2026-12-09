@@ -81,7 +81,7 @@ in
     {
       id = "aspen-runtime-v2",
       role = "runtime",
-      source_revision = "22f8ded26ca1907c29948e08b53f35df23080733",
+      source_revision = "3fc6b73dbffe105eb9bc6ad5a901c642823772b8",
       capabilities = ["service_hosting", "durable_state", "content_store", "bounded_execution", "transport", "time", "scheduling", "evidence"],
       unsupported_capabilities = ["ci_state", "provider_success", "release", "sandboxing", "exact_once_delivery"],
       authority_boundary = "Aspen owns admitted runtime mechanisms; Kiln owns CI commands, events, policy, provider selection, and outcomes",

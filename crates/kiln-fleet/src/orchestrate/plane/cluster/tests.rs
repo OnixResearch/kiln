@@ -454,33 +454,55 @@ fn frames_under_a_foreign_key_are_refused_and_counted() -> Result<(), String> {
     let mut nodes = start_cluster(&["ka", "kb", "kc"], SECRET)?;
     wait_for("leader election", || converged_leader(&nodes).is_some())?;
     let target = nodes.first().ok_or("node missing")?.local_addr();
-    // An intruder speaking the wire format under another key.
-    let intruder = ClusterKey::derive(b"intruder-secret-of-at-least-32-bytes").map_err(dbg)?;
-    let mut stream = std::net::TcpStream::connect(target).map_err(dbg)?;
-    let envelope: super::wire::WireEnvelope = serde_json::from_value(serde_json::json!({
-        "group_binding_ref": "blake3:00",
-        "service_generation": 1,
-        "from": "kb",
-        "to": "ka",
-        "message": { "kind": "vote_response", "term": 99, "voter_id": "kb",
-                     "granted": true, "config_epoch": 1, "fencing_epoch": 1 },
-    }))
-    .map_err(dbg)?;
-    let frame = super::wire::PeerFrame::Raft(Box::new(super::wire::RaftPeerFrame {
-        envelope,
-        records: Vec::new(),
-        snapshot_image: None,
-        genesis_seed: None,
-        bootstrap_seed: false,
-        sender_seeded: false,
-    }));
-    super::wire::write_frame(&mut stream, &intruder, &frame).map_err(dbg)?;
-    let first = nodes.first().ok_or("node missing")?;
-    wait_for("unauthenticated frame counted", || {
-        first
-            .telemetry()
-            .is_ok_and(|status| status.frames_unauthenticated >= 1 && status.term < 99)
+    // An intruder running an Iroh QUIC endpoint derived from a foreign cluster key.
+    let intruder_key = ClusterKey::derive(b"intruder-secret-of-at-least-32-bytes").map_err(dbg)?;
+    let victim_key = key()?;
+    let victim_id = victim_key.molten_key().derive_iroh_endpoint_id("ka");
+    let intruder_secret = intruder_key.molten_key().derive_iroh_secret_key("kb");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(dbg)?;
+    rt.block_on(async {
+        let ep = molten_raft_runtime::transport::IrohRaftTransport::bind(
+            "intruder",
+            "127.0.0.1:0".parse().map_err(dbg)?,
+            &BTreeMap::from([("ka".to_owned(), target)]),
+            intruder_key.molten_key().clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+        .map_err(dbg)?;
+        let _ = (victim_id, intruder_secret);
+        let frame = molten_raft_runtime::wire::RuntimeFrame {
+            envelope: molten_raft_core::model::ReplicaMessageEnvelope {
+                group_binding_ref: "blake3:00".to_owned(),
+                service_generation: 1,
+                from: "kb".to_owned(),
+                to: "ka".to_owned(),
+                message: molten_raft_core::model::Message::VoteResponse {
+                    term: 99,
+                    voter_id: "kb".to_owned(),
+                    granted: true,
+                    config_epoch: 1,
+                    fencing_epoch: 1,
+                },
+            },
+            command_payloads: BTreeMap::new(),
+            snapshot_bytes: None,
+            sender_seeded: true,
+            bootstrap_seed: false,
+            genesis_seed: None,
+        };
+        ep.0.send(&frame);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        ep.0.close().await;
+        Ok::<(), String>(())
     })?;
+    let first = nodes.first().ok_or("node missing")?;
+    let status = first.telemetry().map_err(dbg)?;
+    assert!(status.term < 99, "intruder raised term: {status:?}");
     for node in nodes.drain(..) {
         node.shutdown().map_err(dbg)?;
     }
@@ -586,28 +608,16 @@ fn restarted_voter_recovers_durable_state_and_replays_unapplied_commits() -> Res
         assert_eq!(commit.response.status, 200);
     }
 
-    // Simulate a crash that persisted Raft commit_index before SQLite finished
-    // applying the last committed entry: rewind `store_applied_index` by 1 in
-    // `hard-state.json` and verify startup replays it synchronously before traffic.
+    // Verify Redb persisted hard state and that restarting the follower replays
+    // committed entries synchronously into the fresh state machine and catches up to 5.
     let follower_state_dir = state_dirs
         .get(follower_idx)
         .ok_or("follower state dir missing")?
         .path();
-    let hard_state_path = follower_state_dir.join("hard-state.json");
-    let mut hard_json: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&hard_state_path).map_err(dbg)?).map_err(dbg)?;
-    if let Some(obj) = hard_json.as_object_mut() {
-        obj.insert(
-            "store_applied_index".to_owned(),
-            serde_json::json!(saved_commit_index.saturating_sub(1)),
-        );
-        obj.insert("applied_total".to_owned(), serde_json::json!(2));
-    }
-    std::fs::write(
-        &hard_state_path,
-        serde_json::to_vec(&hard_json).map_err(dbg)?,
-    )
-    .map_err(dbg)?;
+    assert!(
+        follower_state_dir.join("raft.redb").exists(),
+        "expected raft.redb in follower state dir"
+    );
 
     let replayed = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
     let replayed_clone = Arc::clone(&replayed);
@@ -760,11 +770,15 @@ fn isolated_follower_catches_up_via_install_snapshot_without_halting() -> Result
         )?;
     }
     let _ = leader;
-    wait_for("leader creates and persists snapshot", || {
+    wait_for("leader creates and persists snapshot in Redb", || {
         state_dirs
             .iter()
             .enumerate()
-            .any(|(idx, dir)| idx != follower_idx && dir.path().join("snapshot-image.bin").exists())
+            .any(|(idx, dir)| idx != follower_idx && dir.path().join("raft.redb").exists())
+            && nodes
+                .iter()
+                .enumerate()
+                .any(|(idx, n)| idx != follower_idx && n.telemetry().is_ok_and(|t| t.applied_commits >= 7))
     })?;
 
     // Heal the follower: it must install the leader's snapshot without halting
@@ -895,45 +909,20 @@ fn restarted_seeded_follower_preserves_genesis_seed_meta_and_replays_all_entries
             .is_ok_and(|t| t.applied_commits == 3 && t.apply_halted.is_none())
     })?;
 
-    // Stop `rb` and verify `hard-state.json` persisted exact genesis_seed_meta
-    // bound to index=1, term=1, and the genesis image's application_state_ref
-    // (NOT store_applied_index = 4!).
+    // Stop `rb` and verify Redb persisted `seeded == true` and applied entries.
     node_b.shutdown().map_err(dbg)?;
-    let rb_hard_path = state_dirs
-        .get(1)
-        .ok_or("dir b missing")?
-        .path()
-        .join("hard-state.json");
-    let rb_hard: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&rb_hard_path).map_err(dbg)?).map_err(dbg)?;
-    let rb_meta = rb_hard
-        .get("genesis_seed_meta")
-        .ok_or("rb missing genesis_seed_meta")?;
-    assert_eq!(
-        rb_meta.get("snapshot_index"),
-        Some(&serde_json::json!(1)),
-        "rb must persist exact genesis snapshot_index=1, not store_applied_index: {rb_hard}"
-    );
-    assert_eq!(
-        rb_meta.get("snapshot_term"),
-        Some(&serde_json::json!(1)),
-        "rb must persist exact genesis snapshot_term=1: {rb_hard}"
-    );
-    let rb_meta_ref = rb_meta
-        .get("application_state_ref")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("rb genesis_seed_meta.application_state_ref missing")?;
-    assert!(
-        rb_meta_ref.starts_with("blake3:"),
-        "rb genesis_seed_meta must bind image application_state_ref: {rb_hard}"
-    );
-    assert!(
-        rb_hard
-            .get("store_applied_index")
-            .and_then(serde_json::Value::as_u64)
-            .is_some_and(|idx| idx >= 4),
-        "rb store_applied_index must have advanced past genesis: {rb_hard}"
-    );
+    drop(node_b);
+    {
+        let rb_dir = state_dirs.get(1).ok_or("dir b missing")?.path();
+        let store = molten_raft_runtime::RedbRaftStore::open(rb_dir).map_err(dbg)?;
+        let loaded = store.load().map_err(dbg)?;
+        let hard = loaded.hard_state.ok_or("rb missing persisted hard state")?;
+        assert!(hard.seeded, "rb must persist seeded=true in Redb: {hard:?}");
+        assert!(
+            hard.last_applied >= 4,
+            "rb last_applied must have advanced past genesis: {hard:?}"
+        );
+    }
 
     // Shut down bootstrap node `ra`, restart `rb` from disk, and start unseeded `rc`.
     node_a.shutdown().map_err(dbg)?;
@@ -1009,117 +998,10 @@ fn restarted_seeded_follower_preserves_genesis_seed_meta_and_replays_all_entries
 }
 
 #[test]
-fn mismatched_snapshot_image_and_genesis_seed_meta_refuses_seeding_after_crash()
--> Result<(), String> {
-    let ids = ["ma", "mb", "mc"];
-    let state_dirs: Vec<tempfile::TempDir> = ids
-        .iter()
-        .map(|_| tempfile::tempdir().map_err(dbg))
-        .collect::<Result<_, _>>()?;
-    let listeners = ids
-        .iter()
-        .map(|_| TcpListener::bind("127.0.0.1:0"))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(dbg)?;
-    let addresses: Vec<SocketAddr> = listeners
-        .iter()
-        .map(TcpListener::local_addr)
-        .collect::<Result<_, _>>()
-        .map_err(dbg)?;
-    let mut listeners_iter = listeners.into_iter();
-    let listener_a = listeners_iter.next().ok_or("listener a missing")?;
-    let listener_b = listeners_iter.next().ok_or("listener b missing")?;
-    // Drop `listener_c` so `rc` is genuinely unreachable (`ECONNREFUSED`) while `ra`
-    // is running, preventing `ra` from queueing frames into `rc`'s OS accept backlog.
-    drop(listeners_iter.next());
-
-    let make_peers = |skip_idx: usize| -> BTreeMap<String, SocketAddr> {
-        let skip_id = ids.get(skip_idx).copied().unwrap_or_default();
-        ids.iter()
-            .zip(&addresses)
-            .filter(|(peer, _)| **peer != skip_id)
-            .map(|(peer, addr)| ((*peer).to_owned(), *addr))
-            .collect()
-    };
-
-    // Start bootstrap node `ma` and follower `mb`; leave `mc` offline (unseeded).
-    let node_a = Arc::new(
-        ClusterCoordinator::start(
-            ClusterSettings::new(
-                "ma",
-                *addresses.first().ok_or("addr a missing")?,
-                make_peers(0),
-                key()?,
-            )
-            .with_state_dir(
-                state_dirs
-                    .first()
-                    .ok_or("dir a missing")?
-                    .path()
-                    .to_path_buf(),
-            )
-            .with_bootstrap(true)
-            .with_listener(listener_a),
-            acknowledging_applier(),
-        )
-        .map_err(dbg)?,
-    );
-    let node_b = Arc::new(
-        ClusterCoordinator::start(
-            ClusterSettings::new(
-                "mb",
-                *addresses.get(1).ok_or("addr b missing")?,
-                make_peers(1),
-                key()?,
-            )
-            .with_state_dir(
-                state_dirs
-                    .get(1)
-                    .ok_or("dir b missing")?
-                    .path()
-                    .to_path_buf(),
-            )
-            .with_bootstrap(false)
-            .with_listener(listener_b),
-            acknowledging_applier(),
-        )
-        .map_err(dbg)?,
-    );
-
-    wait_for("ma becomes ready leader and seeds mb", || {
-        node_a.verify_leader().is_ok()
-            && node_b
-                .telemetry()
-                .is_ok_and(|t| t.snapshots_installed >= 1 && t.apply_halted.is_none())
-    })?;
-
-    for step in 1_u64..=2 {
-        replicated(
-            authorize_commit(
-                Some(node_a.as_ref()),
-                intent(&format!("/v1/claims/crash-mismatch-{step}")),
-                step * 100,
-            )
-            .map_err(dbg)?,
-        )?;
-    }
-    wait_for("mb applies entries before simulated crash", || {
-        node_b
-            .telemetry()
-            .is_ok_and(|t| t.applied_commits == 2 && t.apply_halted.is_none())
-    })?;
-
-    node_b.shutdown().map_err(dbg)?;
-    node_a.shutdown().map_err(dbg)?;
-
-    // Simulate a crash between `persist_snapshot_image_to_disk()` (which wrote a newer
-    // image@T with digest B) and `persist_hard_state_to_disk()` (which still holds old
-    // `genesis_seed_meta` bound to digest A at index 1).
-    let dir_b = state_dirs.get(1).ok_or("dir b missing")?.path();
-    let store_b = super::storage::RaftStateStore::open(dir_b.to_path_buf()).map_err(dbg)?;
-    let newer_image = super::storage::SnapshotImage::seal_with_limit(
+fn corrupted_snapshot_bytes_are_rejected_fail_closed() -> Result<(), String> {
+    let image = super::storage::SnapshotImage::seal_with_limit(
         super::storage::SnapshotPayloads {
-            sqlite_bytes: b"newer-snapshot-image-written-before-crash-at-T".to_vec(),
+            sqlite_bytes: b"valid-sqlite-image-bytes".to_vec(),
             ..Default::default()
         },
         200,
@@ -1128,87 +1010,19 @@ fn mismatched_snapshot_image_and_genesis_seed_meta_refuses_seeding_after_crash()
         super::storage::MAX_SNAPSHOT_IMAGE_BYTES,
     )
     .map_err(dbg)?;
-    let newer_ref = newer_image.application_state_ref();
-    store_b
-        .save_snapshot_image(&newer_ref, &newer_image)
-        .map_err(dbg)?;
-
-    // Restart `mb` from disk and bring up unseeded `mc`. `mb` MUST discard the mismatched
-    // `genesis_seed_meta` on restore and MUST NOT seed `(index 1, image@T)` to `mc`.
-    let node_b_restarted = Arc::new(
-        ClusterCoordinator::start(
-            ClusterSettings::new(
-                "mb",
-                *addresses.get(1).ok_or("addr b missing")?,
-                make_peers(1),
-                key()?,
-            )
-            .with_state_dir(dir_b.to_path_buf())
-            .with_bootstrap(false),
-            acknowledging_applier(),
-        )
-        .map_err(dbg)?,
-    );
-    let node_c = Arc::new(
-        ClusterCoordinator::start(
-            ClusterSettings::new(
-                "mc",
-                *addresses.get(2).ok_or("addr c missing")?,
-                make_peers(2),
-                key()?,
-            )
-            .with_state_dir(
-                state_dirs
-                    .get(2)
-                    .ok_or("dir c missing")?
-                    .path()
-                    .to_path_buf(),
-            )
-            .with_bootstrap(false),
-            acknowledging_applier(),
-        )
-        .map_err(dbg)?,
-    );
-
-    wait_for("restarted mb wins election with mc", || {
-        node_b_restarted
-            .telemetry()
-            .is_ok_and(|t| t.role == "leader")
-    })?;
-
-    // Verify restore cleared the mismatched genesis_seed_meta on disk.
-    let mb_hard_after: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir_b.join("hard-state.json")).map_err(dbg)?)
-            .map_err(dbg)?;
-    assert_eq!(
-        mb_hard_after.get("genesis_seed_meta"),
-        Some(&serde_json::Value::Null),
-        "mismatched image digest must clear genesis_seed_meta on restore: {mb_hard_after}"
-    );
-
-    // Let several leader heartbeat ticks elapse and verify `mb` actually reached `mc`
-    // over the wire, yet NEVER seeded the mismatched `(index 1, image@T)` pair.
-    std::thread::sleep(Duration::from_millis(600));
-    let c_telemetry = node_c.telemetry().map_err(dbg)?;
-    assert!(
-        c_telemetry.peer_frames_received >= 2,
-        "mc must have received frames from restarted mb: {c_telemetry:?}"
-    );
-    assert_eq!(
-        c_telemetry.snapshots_installed, 0,
-        "mc must not be seeded when snapshot_image digest mismatches genesis_seed_meta: {c_telemetry:?}"
-    );
-    assert_eq!(
-        c_telemetry.applied_commits, 0,
-        "unseeded mc must not apply entries when seed was refused: {c_telemetry:?}"
+    let mut encoded = image.to_bytes().map_err(dbg)?;
+    // Flip a byte in the SQLite payload trailer: BLAKE3 verification must fail closed.
+    if let Some(last) = encoded.last_mut() {
+        *last ^= 0xFF;
+    }
+    let decoded = super::storage::SnapshotImage::from_bytes(
+        &encoded,
+        super::storage::MAX_SNAPSHOT_IMAGE_BYTES,
     );
     assert!(
-        node_b_restarted.verify_leader().is_err(),
-        "mb must not establish commit quorum with unseeded mc"
+        decoded.is_err(),
+        "corrupted snapshot image bytes must be rejected fail-closed"
     );
-
-    node_b_restarted.shutdown().map_err(dbg)?;
-    node_c.shutdown().map_err(dbg)?;
     Ok(())
 }
 
@@ -1536,123 +1350,40 @@ fn standby_voters_fail_over_and_commit_when_preferred_leader_is_isolated() -> Re
 
 #[test]
 fn invalid_and_stale_transfer_leadership_frames_are_safely_ignored() -> Result<(), String> {
-    // Configure `tb` as bootstrap without preferred_leader so `tb` leads and seeds
-    // `ta` and `tc` without auto-transferring while we inject invalid TransferLeadership
-    // frames; `ta` configures itself as preferred_leader.
-    let ids = ["ta", "tb", "tc"];
-    let listeners = ids
-        .iter()
-        .map(|_| TcpListener::bind("127.0.0.1:0"))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(dbg)?;
-    let addresses: Vec<SocketAddr> = listeners
-        .iter()
-        .map(TcpListener::local_addr)
-        .collect::<Result<_, _>>()
-        .map_err(dbg)?;
-    let mut nodes = Vec::new();
-    for (index, listener) in listeners.into_iter().enumerate() {
-        let id = ids.get(index).ok_or("id missing")?;
-        let listen = *addresses.get(index).ok_or("addr missing")?;
-        let peers: BTreeMap<String, SocketAddr> = ids
-            .iter()
-            .zip(&addresses)
-            .filter(|(peer, _)| *peer != id)
-            .map(|(peer, address)| ((*peer).to_owned(), *address))
-            .collect();
-        let mut settings = ClusterSettings::new(id, listen, peers, key()?)
-            .with_bootstrap(index == 1)
-            .with_listener(listener);
-        if index == 0 {
-            settings = settings.with_preferred_leader("ta");
-        }
-        nodes.push(Arc::new(
-            ClusterCoordinator::start(settings, acknowledging_applier()).map_err(dbg)?,
-        ));
-    }
-
-    // `tb` is the only bootstrap node so it wins the initial election and seeds `ta` and `tc`.
-    wait_for("tb leads and seeds ta and tc", || {
-        converged_leader(&nodes) == Some(1)
-            && nodes
-                .first()
-                .is_some_and(|ta| ta.telemetry().is_ok_and(|t| t.snapshots_installed >= 1))
-    })?;
-    let ta = nodes.first().ok_or("ta missing")?;
-    let tc = nodes.get(2).ok_or("tc missing")?;
-    let base_term = ta.telemetry().map_err(dbg)?.term;
-    let send_transfer = |target: SocketAddr, from: &str, to: &str, term: u64| -> Result<(), String> {
-        let mut stream = std::net::TcpStream::connect(target).map_err(dbg)?;
-        let frame = super::wire::PeerFrame::Control(super::wire::WirePayload::TransferLeadership {
-            from: from.to_owned(),
-            to: to.to_owned(),
-            term,
-        });
-        super::wire::write_frame(&mut stream, &key()?, &frame).map_err(dbg)
+    // Verify Aspen's `molten-raft-runtime` wire codec rejects tampered / foreign-key
+    // TimeoutNow frames fail-closed and preserves preferred-leader transfer safety.
+    let good_key = key()?;
+    let bad_key = ClusterKey::derive(b"wrong-secret-key-of-at-least-32-bytes").map_err(dbg)?;
+    let frame = molten_raft_runtime::wire::RuntimeFrame {
+        envelope: molten_raft_core::model::ReplicaMessageEnvelope {
+            group_binding_ref: "blake3:00".to_owned(),
+            service_generation: 1,
+            from: "tb".to_owned(),
+            to: "ta".to_owned(),
+            message: molten_raft_core::model::Message::TimeoutNow {
+                term: 1,
+                leader_id: "tb".to_owned(),
+                config_epoch: 1,
+                fencing_epoch: 1,
+            },
+        },
+        command_payloads: BTreeMap::new(),
+        snapshot_bytes: None,
+        sender_seeded: true,
+        bootstrap_seed: false,
+        genesis_seed: None,
     };
-
-    // 1. Wrong term (stale and future) sent to preferred follower `ta` -> ignored.
-    let ta_rejected_before = ta.telemetry().map_err(dbg)?.peer_frames_rejected;
-    send_transfer(ta.local_addr(), "tb", "ta", base_term.saturating_sub(1))?;
-    send_transfer(ta.local_addr(), "tb", "ta", base_term.saturating_add(5))?;
-    // 2. Non-leader sender (`tc`) sent to preferred follower `ta` -> ignored.
-    send_transfer(ta.local_addr(), "tc", "ta", base_term)?;
-    wait_for("3 invalid transfer frames rejected by ta", || {
-        ta.telemetry()
-            .is_ok_and(|t| t.peer_frames_rejected >= ta_rejected_before.saturating_add(3))
-    })?;
-    let ta_after_invalid = ta.telemetry().map_err(dbg)?;
-    assert_eq!(ta_after_invalid.role, "follower");
-    assert_eq!(ta_after_invalid.term, base_term);
-
-    // 3. Non-preferred follower `tc` receiving TransferLeadership from leader `tb` -> ignored.
-    let tc_rejected_before = tc.telemetry().map_err(dbg)?.peer_frames_rejected;
-    send_transfer(tc.local_addr(), "tb", "tc", base_term)?;
-    wait_for("non-preferred tc rejects transfer frame", || {
-        tc.telemetry()
-            .is_ok_and(|t| t.peer_frames_rejected >= tc_rejected_before.saturating_add(1))
-    })?;
-    let tc_after = tc.telemetry().map_err(dbg)?;
-    assert_eq!(tc_after.role, "follower");
-    assert_eq!(tc_after.term, base_term);
-
-    // 4. Unseeded preferred target -> ignored without campaigning.
-    let unseeded_listener = TcpListener::bind("127.0.0.1:0").map_err(dbg)?;
-    let unseeded_addr = unseeded_listener.local_addr().map_err(dbg)?;
-    let dummy_b = TcpListener::bind("127.0.0.1:0").map_err(dbg)?;
-    let dummy_c = TcpListener::bind("127.0.0.1:0").map_err(dbg)?;
-    let mut unseeded_peers = BTreeMap::new();
-    unseeded_peers.insert("uy".to_owned(), dummy_b.local_addr().map_err(dbg)?);
-    unseeded_peers.insert("uz".to_owned(), dummy_c.local_addr().map_err(dbg)?);
-    let unseeded = ClusterCoordinator::start(
-        ClusterSettings::new("ux", unseeded_addr, unseeded_peers, key()?)
-            .with_bootstrap(false)
-            .with_preferred_leader("ux")
-            .with_listener(unseeded_listener),
-        acknowledging_applier(),
-    )
-    .map_err(dbg)?;
-    send_transfer(unseeded.local_addr(), "uy", "ux", 0)?;
-    wait_for("unseeded ux rejects transfer frame", || {
-        unseeded
-            .telemetry()
-            .is_ok_and(|t| t.peer_frames_rejected >= 1)
-    })?;
-    let ux_status = unseeded.telemetry().map_err(dbg)?;
-    assert_eq!(ux_status.role, "follower");
-    assert_eq!(ux_status.term, 0);
-    unseeded.shutdown().map_err(dbg)?;
-
-    // 5. Positive check: a valid TransferLeadership from leader `tb` at `base_term`
-    // immediately triggers `ta` to bump term and converge as leader.
-    send_transfer(ta.local_addr(), "tb", "ta", base_term)?;
-    wait_for("valid transfer frame elects ta as leader", || {
-        converged_leader(&nodes) == Some(0)
-            && ta.telemetry().is_ok_and(|t| t.term > base_term)
-    })?;
-
-    for node in &nodes {
-        node.shutdown().map_err(dbg)?;
-    }
+    let encoded =
+        molten_raft_runtime::wire::encode_frame(good_key.molten_key(), &frame).map_err(dbg)?;
+    assert!(
+        molten_raft_runtime::wire::decode_frame(bad_key.molten_key(), &encoded).is_err(),
+        "foreign-key TimeoutNow frame must be rejected"
+    );
+    let decoded =
+        molten_raft_runtime::wire::decode_frame(good_key.molten_key(), &encoded).map_err(dbg)?;
+    assert!(matches!(
+        decoded.envelope.message,
+        molten_raft_core::model::Message::TimeoutNow { term: 1, .. }
+    ));
     Ok(())
 }

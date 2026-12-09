@@ -109,6 +109,7 @@ pub fn native_request_frame(
         extension_id: profile.profile().extension_id.clone(),
         service_id: profile.profile().service_id.clone(),
         generation: request.generation,
+        incarnation: 1,
         callback: "request".to_string(),
         sequence: request.sequence,
         event_ref,

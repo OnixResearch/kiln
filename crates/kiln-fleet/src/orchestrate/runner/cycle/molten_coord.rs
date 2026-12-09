@@ -301,7 +301,31 @@ impl MoltenCoordinationDriver {
             ));
         }
 
-        // Step 1: Candidate triggers ElectionTimeout -> broadcasts RequestVote.
+        // Step 0: Mark prior leader contact as lapsed on reachable followers so Raft §9.6
+        // Pre-Vote allows the failover election after an election timeout.
+        let reachable_followers: Vec<String> = guard
+            .replicas
+            .iter()
+            .filter(|(id, r)| {
+                !guard.partitioned_nodes.contains(id.as_str())
+                    && r.role == ReplicaRole::Follower
+                    && r.is_leader_contact_fresh
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for follower_id in reachable_followers {
+            if let Some(replica) = guard.replicas.get(&follower_id).cloned()
+                && let Ok(lapsed) = apply_replica_event(
+                    &replica,
+                    ReplicaEvent::LeaderContactLapsed,
+                    &KilnRaftIdentity,
+                )
+            {
+                guard.replicas.insert(follower_id, lapsed.next);
+            }
+        }
+
+        // Step 1: Candidate triggers ElectionTimeout -> PreVote -> RequestVote.
         let timer_ref = guard
             .replicas
             .get(candidate_id)

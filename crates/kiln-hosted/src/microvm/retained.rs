@@ -20,7 +20,7 @@ use super::{API_RESPONSE_BYTES, API_TIMEOUT, Runner, observe_confinement};
 use crate::execution::{Backend, Config, cleanup_unit, manager_request, unit_command};
 
 // r[impl kiln.aspen_molten.host_cohort_port]
-pub const SELECTED_MOLTEN_REVISION: &str = "a81dc0322abc71c67e16c78816112a4741cdbf99";
+pub const SELECTED_MOLTEN_REVISION: &str = "3fc6b73dbffe105eb9bc6ad5a901c642823772b8";
 const CPU_FACT_BYTES: u64 = 1_048_576;
 const MAX_DIAGNOSTIC_CHARS: usize = 512;
 

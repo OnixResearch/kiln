@@ -50,7 +50,7 @@ impl std::fmt::Debug for HostCohort {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("HostCohort")
-            .field("profile_identity", &self.profile.profile_identity)
+            .field("profile_identity", self.profile.profile_identity())
             .field("manifest_ref", &self.admitted.manifest_ref())
             .field("executable_ref", &self.executable.executable.executable_ref)
             .field("state_mode", &self.state_mode)
@@ -65,7 +65,7 @@ impl HostCohort {
         reason = "fresh in-memory canary ports must start from their explicit empty defaults"
     )]
     pub fn build(profile: AdmittedAspenRuntimeProfile, paths: &HostPaths) -> Result<Self> {
-        let refs = RoleRefs::new(profile.profile_identity.as_str());
+        let refs = RoleRefs::new(profile.profile_identity().as_str());
         let executable_bytes = std::fs::read(&paths.extension_executable)
             .map_err(|error| HostBridgeError::Io(format!("read extension executable: {error}")))?;
         let executable_bytes_ref =
@@ -102,7 +102,7 @@ impl HostCohort {
         })?;
         let cohort_identity = native_identity_ref(&[
             "kiln-aspen-host-cohort-v1",
-            profile.profile_identity.as_str(),
+            profile.profile_identity().as_str(),
             admitted.manifest_ref(),
             &executable.executable.executable_ref,
             &execution_profile.profile.descriptor.profile_ref,
@@ -195,11 +195,11 @@ impl HostCohort {
     ) -> Result<NativeIngressEnvelope> {
         let hosted = kiln_adapter_aspen::protocol::HostedCallbackInput {
             schema: kiln_adapter_aspen::protocol::HOSTED_CALLBACK_INPUT_SCHEMA.to_string(),
-            protocol_schema: self.profile.profile.extension_protocol_schema.clone(),
-            profile_identity: self.profile.profile_identity.clone(),
+            protocol_schema: self.profile.profile().extension_protocol_schema.clone(),
+            profile_identity: self.profile.profile_identity().clone(),
             operation_id: ingress.operation_id.clone(),
             authority_ref: ingress.authority_ref.clone(),
-            policy_ref: self.profile.profile.policy_ref.clone(),
+            policy_ref: self.profile.profile().policy_ref.clone(),
             resource_ref: ingress.resource_ref.clone(),
             command: kiln_adapter_aspen::protocol::CallbackCommand::SubmitTrigger {
                 trigger: Box::new(ingress.trigger.clone()),
@@ -209,21 +209,21 @@ impl HostCohort {
         };
         let payload = kiln_adapter_aspen::protocol::encode_hosted_callback_input(
             &hosted,
-            self.profile.profile.bounds.max_materialized_value_bytes,
+            self.profile.profile().bounds.max_materialized_value_bytes,
         )
         .map_err(|error| HostBridgeError::Protocol(error.to_string()))?;
         let accounted_bytes = to_u64(payload.len(), "native ingress payload")?;
         Ok(NativeIngressEnvelope {
             schema: NATIVE_INGRESS_SCHEMA.to_string(),
             request_ref: role_ref(
-                self.profile.profile_identity.as_str(),
+                self.profile.profile_identity().as_str(),
                 ingress.operation_id.native_id.as_str(),
             ),
             endpoint_ref: self.refs.endpoint.clone(),
             peer_ref: self.refs.peer.clone(),
             service_id: KILN_EXTENSION_SERVICE_ID.to_string(),
             manifest_ref: self.admitted.manifest_ref().to_string(),
-            generation: self.profile.profile.generation,
+            generation: molten::system_extension::Generation::new(self.profile.profile().generation),
             authority_ref: self.refs.authority.clone(),
             policy_ref: self.refs.policy.clone(),
             resource_ref: self.refs.resource.clone(),

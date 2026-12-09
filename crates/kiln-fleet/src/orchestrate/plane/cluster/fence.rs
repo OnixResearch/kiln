@@ -23,8 +23,6 @@
 use std::fmt;
 
 use molten_coordination_core::tokens::{fencing_token_value, parse_fencing_token};
-use molten_raft_core::identity::ReplicaIdentity as _;
-use molten_raft_core::model::ReplicatedEntry;
 use serde::{Deserialize, Serialize};
 
 use super::RaftClusterError;
@@ -33,17 +31,6 @@ use crate::orchestrate::runner::cycle::molten_coord::KilnRaftIdentity;
 /// Coordination key naming the unified-plane leader election.
 pub const FLEET_PLANE_FENCE_KEY: &str = "kiln-fleet-unified-plane-leader";
 const TERM_SHIFT_BITS: u32 = 32;
-const INDEX_MASK: u64 = 0xFFFF_FFFF;
-
-/// Pack `(term, term_start_index)` into a token ordered first by term.
-pub fn leader_fencing_token(term: u64, term_start_index: u64) -> Result<u64, RaftClusterError> {
-    if term == 0 || term > u64::from(u32::MAX) || term_start_index > INDEX_MASK {
-        return Err(RaftClusterError::Fence(format!(
-            "fence term {term} or index {term_start_index} exceeds the 32-bit token field"
-        )));
-    }
-    Ok((term << TERM_SHIFT_BITS) | term_start_index)
-}
 
 /// The Raft term a fencing token was issued for.
 #[must_use]
@@ -65,29 +52,21 @@ pub struct LeaderFence {
     pub commit_receipt_ref: String,
 }
 
-/// Issue the fencing token for `owner` leading `term` once `term_start` (its
-/// current-term no-op) has committed.
-pub fn issue_leader_fence(
+/// Issue a `molten-coordination-core` [`LeaderFence`] from an already-committed
+/// term-start receipt emitted by `molten-raft-runtime`.
+pub fn issue_leader_fence_from_receipt(
     owner: &str,
     term: u64,
-    term_start: &ReplicatedEntry,
+    term_start_index: u64,
+    token: u64,
+    commit_receipt_ref: &str,
 ) -> Result<LeaderFence, RaftClusterError> {
-    if term_start.term != term {
-        return Err(RaftClusterError::Fence(format!(
-            "term-start entry {} belongs to term {}, not {term}",
-            term_start.index, term_start.term
-        )));
-    }
-    let token = leader_fencing_token(term, term_start.index)?;
-    let commit_receipt_ref = KilnRaftIdentity
-        .entry_ref(term_start)
-        .map_err(|err| RaftClusterError::Fence(format!("term-start entry ref: {err:?}")))?;
     let value = fencing_token_value(
         FLEET_PLANE_FENCE_KEY,
         owner,
         token,
         term,
-        &commit_receipt_ref,
+        commit_receipt_ref,
     )
     .map_err(|err| RaftClusterError::Fence(format!("fencing token record: {err:?}")))?;
     let parsed = parse_fencing_token(&value)
@@ -95,7 +74,7 @@ pub fn issue_leader_fence(
     Ok(LeaderFence {
         owner: parsed.owner,
         term: parsed.lease_epoch,
-        term_start_index: term_start.index,
+        term_start_index,
         token: parsed.token,
         token_ref: parsed.token_ref,
         commit_receipt_ref: parsed.commit_receipt_ref,

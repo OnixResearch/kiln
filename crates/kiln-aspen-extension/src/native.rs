@@ -40,7 +40,7 @@ impl KilnAspenCallback {
             return Err("callback state exceeds the admitted materialized-value bound".to_string());
         }
         let state = AspenMaterializedValue::exact(state_bytes);
-        let effects = native_effects(&self.profile, &outcome.effects)?;
+        let effects = native_effects(&self.profile, envelope.incarnation, &outcome.effects)?;
         let checkpoint = (envelope.callback == "checkpoint").then(|| state.clone());
         let health = if outcome.state.stopped {
             STOPPED

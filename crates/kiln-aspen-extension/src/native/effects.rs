@@ -68,6 +68,7 @@ pub(super) fn completion_command(
 
 pub(super) fn native_effects(
     profile: &AdmittedAspenRuntimeProfile,
+    incarnation: u64,
     effects: &[CallbackEffectPlan],
 ) -> Result<Vec<AspenNativeEffect>, String> {
     if effects.len() > profile.profile().bounds.max_effects {
@@ -100,6 +101,7 @@ pub(super) fn native_effects(
                 output_schema: binding.output_schema.clone(),
                 request,
                 generation: effect.generation,
+                incarnation,
                 accounted_bytes,
             })
         })

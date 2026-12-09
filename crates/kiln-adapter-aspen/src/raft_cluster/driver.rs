@@ -428,6 +428,7 @@ impl NodeCore {
                 // The node keeps its Raft hard state, log, and commit index in
                 // memory; durable persistence belongs to the hosting process.
                 ReplicaEffect::PersistHardState { .. }
+                | ReplicaEffect::PersistRebuildMarker { .. }
                 | ReplicaEffect::PersistEntries { .. }
                 | ReplicaEffect::FlushLog { .. }
                 | ReplicaEffect::PersistCommit { .. }

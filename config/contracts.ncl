@@ -265,7 +265,7 @@ let AspenProfileId =
 in
 let AspenRevision =
   std.contract.from_predicate (fun value =>
-    std.is_string value && value == "a81dc0322abc71c67e16c78816112a4741cdbf99"
+    std.is_string value && value == "3fc6b73dbffe105eb9bc6ad5a901c642823772b8"
   )
 in
 let BoundedExecRevision =
@@ -280,17 +280,17 @@ let NativeHostSchema =
 in
 let NativeEnvelopeSchema =
   std.contract.from_predicate (fun value =>
-    std.is_string value && value == "molten.system-extension.native-callback-envelope.v2"
+    std.is_string value && value == "molten.system-extension.native-callback-envelope.v3"
   )
 in
 let NativeOutcomeSchema =
   std.contract.from_predicate (fun value =>
-    std.is_string value && value == "molten.system-extension.native-callback-outcome.v2"
+    std.is_string value && value == "molten.system-extension.native-callback-outcome.v3"
   )
 in
 let NativeInstanceSchema =
   std.contract.from_predicate (fun value =>
-    std.is_string value && value == "molten.system-extension.native-instance-state.v2"
+    std.is_string value && value == "molten.system-extension.native-instance-state.v3"
   )
 in
 let NativeIngressSchema =

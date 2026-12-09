@@ -5,8 +5,9 @@ use molten::chunk_store::{
     open_capability_chunk_root, put_bytes_with_root, read_manifest_with_root,
 };
 use molten::content_store_adapter::{
-    ContentAdapterClass, ContentCommandInput, ContentOperation, Identity, StreamGetInput,
-    assemble_verified, content_command, fetch_stream, manifest_descriptor, publish_chunks,
+    CommandInput, ContentAdapterClass, ContentOperation, Identity, StreamGetInput,
+    assemble_verified, command as content_command, fetch_stream, manifest_descriptor,
+    publish_chunks,
 };
 
 use super::support::build_profile_for;
@@ -191,7 +192,7 @@ async fn live_iroh_blobs_transfer_preserves_exact_identity() {
 
     let Ok(command) = content_command(
         &profile,
-        ContentCommandInput {
+        CommandInput {
             operation_ref: test_ref("kiln-live-get"),
             operation: ContentOperation::Get,
             manifest: publication.manifest(),

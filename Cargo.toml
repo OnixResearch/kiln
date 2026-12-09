@@ -161,7 +161,6 @@ exclude = [
   "vendor/durable-authority-state",
   "vendor/differential-execution-harness",
   "vendor/host-control",
-  "vendor/molten-cores",
   "verification/chaoscontrol",
 ]
 resolver = "3"
@@ -242,14 +241,16 @@ replay-ledger-core = { path = "vendor/durable-authority-state/crates/replay-ledg
 revocation-view-core = { path = "vendor/durable-authority-state/crates/revocation-view-core" }
 differential-execution-core = { path = "vendor/differential-execution-harness/crates/differential-execution-core" }
 host-control-core = { path = "vendor/host-control/crates/host-control-core" }
-molten-preserves-core = { path = "vendor/molten-cores/crates/molten-preserves-core", default-features = false }
-molten-core = { path = "vendor/molten-cores/crates/molten-core", default-features = false }
-molten-runtime-admission-core = { path = "vendor/molten-cores/crates/molten-runtime-admission-core", default-features = false }
-molten-raft-core = { path = "vendor/molten-cores/crates/molten-raft-core", default-features = false }
-molten-coordination-core = { path = "vendor/molten-cores/crates/molten-coordination-core", default-features = false }
-molten-job-dag-core = { path = "vendor/molten-cores/crates/molten-job-dag-core", default-features = false }
-molten-dataspace-core = { path = "vendor/molten-cores/crates/molten-dataspace-core", default-features = false }
-molten-capability-authority-core = { path = "vendor/molten-cores/crates/molten-capability-authority-core", default-features = false }
+content-identity-core = { git = "https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git", rev = "7f55597b5dc879b7601856e8d7fd0dbacaa2a498" }
+molten-preserves-core = { git = "https://github.com/brittonr/aspen.git", rev = "3fc6b73dbffe105eb9bc6ad5a901c642823772b8", default-features = false }
+molten-core = { git = "https://github.com/brittonr/aspen.git", rev = "3fc6b73dbffe105eb9bc6ad5a901c642823772b8", default-features = false }
+molten-runtime-admission-core = { git = "https://github.com/brittonr/aspen.git", rev = "3fc6b73dbffe105eb9bc6ad5a901c642823772b8", default-features = false }
+molten-raft-core = { git = "https://github.com/brittonr/aspen.git", rev = "3fc6b73dbffe105eb9bc6ad5a901c642823772b8", default-features = false }
+molten-raft-runtime = { git = "https://github.com/brittonr/aspen.git", rev = "3fc6b73dbffe105eb9bc6ad5a901c642823772b8" }
+molten-coordination-core = { git = "https://github.com/brittonr/aspen.git", rev = "3fc6b73dbffe105eb9bc6ad5a901c642823772b8", default-features = false }
+molten-job-dag-core = { git = "https://github.com/brittonr/aspen.git", rev = "3fc6b73dbffe105eb9bc6ad5a901c642823772b8", default-features = false }
+molten-dataspace-core = { git = "https://github.com/brittonr/aspen.git", rev = "3fc6b73dbffe105eb9bc6ad5a901c642823772b8", default-features = false }
+molten-capability-authority-core = { git = "https://github.com/brittonr/aspen.git", rev = "3fc6b73dbffe105eb9bc6ad5a901c642823772b8", default-features = false }
 # Package `onix-kiln-core`; the key and the library name stay `kiln-core`/`kiln_core`.
 kiln-types = { path = "crates/kiln-types" }
 kiln-ci-core = { path = "crates/kiln-ci-core" }
@@ -411,3 +412,6 @@ artifact-auth-core = { path = "vendor/artifact/crates/artifact-auth-core" }
 [patch."https://github.com/OnixResearch/onix-artifact.git"]
 artifact-auth-core = { path = "vendor/artifact/crates/artifact-auth-core" }
 artifact-auth-ed25519 = { path = "vendor/artifact/crates/artifact-auth-ed25519" }
+
+[patch."https://seed.radicle.garden/z4Tky6zvC8w4Y6c4YBzNxVbq5n752.git"]
+transactional-reconciliation-core = { path = "vendor/transactional-reconciliation-core/crates/transactional-reconciliation-core" }

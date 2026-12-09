@@ -574,22 +574,6 @@ const PINNED_VENDOR_CARGO_LOCKS: &[(&str, &str)] = &[
         "3ca6b18bd270a91987bb850034d8913cbb0883eea21e52cefd4c8efa485027da",
     ),
     (
-        "vendor/molten-cores/Cargo.lock",
-        "bad92821422e9fd33243f6fc85e44488da2ee4454b8f32f18697604eab9136ea",
-    ),
-    (
-        "vendor/molten-cores/deps/artifact-binding-core/crates/artifact-binding-core/Cargo.lock",
-        "bd9a59a7dcc561f696e8c3ee8fc19b26d76d942f2c95f013306af05767dcb6d8",
-    ),
-    (
-        "vendor/molten-cores/deps/schema-identity-core/crates/schema-identity-core/Cargo.lock",
-        "325db29669d9ad19b1ac6c6d2368445b1cb0524aab913803e20be53519bf31aa",
-    ),
-    (
-        "vendor/molten-cores/deps/schema-migration-core/crates/schema-migration-core/Cargo.lock",
-        "20be3f957b0e6a1ab79f0bcba81b281e232504e20c59b1ea3a3bae691a8f6986",
-    ),
-    (
         "vendor/radicle-cob-git-store/Cargo.lock",
         "4de2ce9c731569a4241765ca7c5a99f9b09337667dedff89866afbf78c39d2b6",
     ),
@@ -785,7 +769,6 @@ fn negative_vendor_lockfile_ratchet_rejects_unpinned_lockfiles() -> Result<(), S
     for stray in [
         "vendor/cairn/Cargo.lock",
         "vendor/durable-authority-state/Cargo.lock",
-        "vendor/molten-cores/deps/content-identity-core/Cargo.lock",
         "vendor/basalt/crates/basalt/Cargo.lock",
     ] {
         let mut polluted = pinned.clone();

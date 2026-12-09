@@ -29,7 +29,9 @@ let
     rustPlatform.buildRustPackage {
       pname = "kiln-aspen-host";
       version = "0.1.0";
-      src = root + "/runtime/kiln-aspen-host";
+      src = self;
+      cargoRoot = "runtime/kiln-aspen-host";
+      buildAndTestSubdir = "runtime/kiln-aspen-host";
       cargoLock = {
         lockFile = root + "/runtime/kiln-aspen-host/Cargo.lock";
         allowBuiltinFetchGit = true;

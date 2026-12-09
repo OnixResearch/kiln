@@ -5,15 +5,15 @@ pub const ASPEN_RUNTIME_PROFILE_SCHEMA: &str = "kiln.aspen-runtime.profile.v2";
 pub const ASPEN_RUNTIME_PROFILE_ID: &str = "aspen-runtime-v2";
 pub const ASPEN_SOURCE: &str = "ssh://git@github.com/brittonr/aspen.git";
 // r[impl kiln.aspen_molten.host_cohort_port]
-pub const ASPEN_REVISION: &str = "a81dc0322abc71c67e16c78816112a4741cdbf99";
+pub const ASPEN_REVISION: &str = "3fc6b73dbffe105eb9bc6ad5a901c642823772b8";
 pub const BOUNDED_EXEC_SOURCE: &str = "https://git.onix.computer/z2CpqLFpdP36fZXYUK5ZNWxMibpCo.git";
 pub const BOUNDED_EXEC_REVISION: &str = "29dac88ecded94457572db3fdfaaaab95fa91525";
 pub const ASPEN_NATIVE_HOST_PROFILE_SCHEMA: &str = "molten.system-extension.native-host-profile.v2";
 pub const ASPEN_NATIVE_CALLBACK_ENVELOPE_SCHEMA: &str =
-    "molten.system-extension.native-callback-envelope.v2";
+    "molten.system-extension.native-callback-envelope.v3";
 pub const ASPEN_NATIVE_CALLBACK_OUTCOME_SCHEMA: &str =
-    "molten.system-extension.native-callback-outcome.v2";
-pub const ASPEN_NATIVE_INSTANCE_SCHEMA: &str = "molten.system-extension.native-instance-state.v2";
+    "molten.system-extension.native-callback-outcome.v3";
+pub const ASPEN_NATIVE_INSTANCE_SCHEMA: &str = "molten.system-extension.native-instance-state.v3";
 pub const ASPEN_NATIVE_INGRESS_SCHEMA: &str = "molten.system-extension.native-ingress.v2";
 pub const ASPEN_NATIVE_ALPN: &str = "molten/system-extension/native/v2";
 pub const ASPEN_NATIVE_FRAMING: &str = "preserves-packed-materialized-values-v2";

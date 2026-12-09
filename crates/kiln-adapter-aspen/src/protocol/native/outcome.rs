@@ -6,11 +6,11 @@ use super::value::*;
 use crate::profile::ASPEN_NATIVE_CALLBACK_OUTCOME_SCHEMA;
 use crate::protocol::ProtocolError;
 
-const OUTCOME_RECORD: &str = "native-callback-outcome-v2";
-const EFFECT_RECORD: &str = "native-callback-effect-v2";
+const OUTCOME_RECORD: &str = "native-callback-outcome-v3";
+const EFFECT_RECORD: &str = "native-callback-effect-v3";
 const PORT_TARGET_RECORD: &str = "native-callback-port-target-v2";
 const OUTCOME_FIELD_COUNT: usize = 6;
-const EFFECT_FIELD_COUNT: usize = 8;
+const EFFECT_FIELD_COUNT: usize = 9;
 const PORT_TARGET_FIELD_COUNT: usize = 2;
 
 // r[impl kiln.aspen_runtime.callback] r[impl kiln.aspen_runtime.conformance]
@@ -123,6 +123,7 @@ fn effect_value(effect: &AspenNativeEffect) -> IOValue {
             IOValue::new(effect.output_schema.clone()),
             value_value(&effect.request),
             IOValue::new(effect.generation),
+            IOValue::new(effect.incarnation),
             IOValue::new(effect.accounted_bytes),
             IOValue::new(ASPEN_NATIVE_CALLBACK_OUTCOME_SCHEMA.to_string()),
         ],
@@ -142,6 +143,7 @@ fn parse_effect(
         output_schema,
         request,
         generation,
+        incarnation,
         accounted_bytes,
         schema,
     ] = fields.as_slice()
@@ -162,6 +164,7 @@ fn parse_effect(
         output_schema: string_field(output_schema)?,
         request: parse_value(request, maximum_value_bytes)?,
         generation: u64_field(generation)?,
+        incarnation: u64_field(incarnation)?,
         accounted_bytes: u64_field(accounted_bytes)?,
     })
 }

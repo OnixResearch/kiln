@@ -7,7 +7,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-content-identity-core = { path = "../../vendor/molten-cores/deps/content-identity-core" }
+content-identity-core.workspace = true
 kiln-ci-core.workspace = true
 kiln-review-core.workspace = true
 kiln-types.workspace = true

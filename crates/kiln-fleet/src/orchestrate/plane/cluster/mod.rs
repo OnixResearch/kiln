@@ -36,7 +36,6 @@
 //! lagging followers atomically replace their stores, refresh connections, and
 //! resume normal log apply without halting.
 
-mod driver;
 pub(crate) mod fence;
 pub(crate) mod forward;
 mod node;
@@ -55,13 +54,35 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-pub(crate) use driver::{AppliedCommit, RejectedCommit};
 use fence::{
-    ClusterCommit, CommitAuthority, CommitIntent, CommitRecord, CommitRefusal, LeaderFence,
-    VerifiedLeaderFence,
+    ClusterCommit, CommitAuthority, CommitIntent, CommitIntentSummary, CommitRecord, CommitRefusal,
+    LeaderFence, VerifiedLeaderFence,
 };
 pub use storage::{MAX_SNAPSHOT_IMAGE_BYTES, SnapshotImage, SnapshotPayloads};
 pub(crate) use wire::ClusterKey;
+
+/// One command this replica's state machine applied, in log order.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct AppliedCommit {
+    pub log_index: u64,
+    pub term: u64,
+    pub fencing_token: u64,
+    pub record_ref: String,
+    pub leader_node: String,
+    pub intent: CommitIntentSummary,
+    /// HTTP status of the local apply; a refused command (for example a
+    /// conflicting claim) is a deterministic no-op on every replica.
+    pub status: u16,
+}
+
+/// A committed entry every replica deterministically refused to apply.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct RejectedCommit {
+    pub log_index: u64,
+    pub term: u64,
+    pub record_ref: String,
+    pub reason: String,
+}
 
 type ApplyFn = dyn Fn(CommitAuthority, &CommitRecord) -> crate::http::Response + Send + Sync;
 type CreateSnapshotFn = dyn Fn() -> Result<SnapshotPayloads, RaftClusterError> + Send + Sync;
@@ -198,7 +219,7 @@ impl fmt::Debug for ReplicaSnapshotter {
 }
 
 /// Default logical tick driving election and heartbeat timers (fast default for unit tests).
-pub const DEFAULT_TICK: Duration = Duration::from_millis(25);
+pub const DEFAULT_TICK: Duration = Duration::from_millis(40);
 /// Default logical tick for production `kiln-fleet run` (`ClusterSettings::from_flags`):
 /// 300ms heartbeat, 900ms–1800ms election timeout, 6x lower CPU, <2s failover.
 pub const DEFAULT_PRODUCTION_TICK: Duration = Duration::from_millis(150);

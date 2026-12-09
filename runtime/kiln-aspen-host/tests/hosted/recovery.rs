@@ -42,7 +42,7 @@ fn accepted_but_unacknowledged_lattice_work_recovers_without_dispatch() {
     let first_config = radicle_config(lattice_socket.clone(), replay_path.clone(), user_id);
     let first_radicle =
         admit_config(first_config).unwrap_or_else(|_| unreachable!("first Radicle profile"));
-    let first_maximum_frame_bytes = first_radicle.transport.limits.maximum_frame_bytes;
+    let first_maximum_frame_bytes = first_radicle.transport().limits.maximum_frame_bytes;
     let first_server = std::thread::spawn(move || {
         let (mut stream, _address) = first_listener
             .accept()
@@ -56,19 +56,19 @@ fn accepted_but_unacknowledged_lattice_work_recovers_without_dispatch() {
     let profile =
         admit_profile(&profile_fixture()).unwrap_or_else(|_| unreachable!("Aspen profile"));
     let first_transport = UnixWorkflowExchange::new(
-        first_radicle.shell.socket_path.clone(),
-        first_radicle.transport,
-        first_radicle.lattice.contract.clone(),
-        first_radicle.shell.maximum_replay_records,
+        first_radicle.shell().socket_path.clone(),
+        first_radicle.transport().clone(),
+        first_radicle.lattice().contract.clone(),
+        first_radicle.shell().maximum_replay_records,
     )
     .unwrap_or_else(|_| unreachable!("first Lattice transport"));
-    let first_lattice = LatticeAdapter::new(first_radicle.lattice, first_transport)
+    let first_lattice = LatticeAdapter::new(first_radicle.lattice().clone(), first_transport)
         .unwrap_or_else(|_| unreachable!("first Lattice adapter"));
     let first_cohort = HostCohort::build(profile.clone(), &host_paths(&directory))
         .unwrap_or_else(|error| unreachable!("first Aspen cohort: {error}"));
     let first_effects = LatticeEffectPort::new(LatticeEffectPortOptions {
         profile: profile.clone(),
-        radicle: first_radicle.shell,
+        radicle: first_radicle.shell().clone(),
         lattice: first_lattice,
         values: first_cohort.values.clone(),
         ledger: first_cohort.ledger.clone(),
@@ -103,25 +103,25 @@ fn accepted_but_unacknowledged_lattice_work_recovers_without_dispatch() {
     let second_config = radicle_config(lattice_socket, replay_path, user_id);
     let second_radicle =
         admit_config(second_config).unwrap_or_else(|_| unreachable!("second Radicle profile"));
-    let second_server_profile = second_radicle.transport.clone();
+    let second_server_profile = second_radicle.transport().clone();
     let second_server = std::thread::spawn(move || {
         let mut service = WorkflowExchangeService::new(RecoveryOnlyHandler);
         serve_listener(&second_listener, &second_server_profile, &mut service)
     });
     let second_transport = UnixWorkflowExchange::new(
-        second_radicle.shell.socket_path.clone(),
-        second_radicle.transport,
-        second_radicle.lattice.contract.clone(),
-        second_radicle.shell.maximum_replay_records,
+        second_radicle.shell().socket_path.clone(),
+        second_radicle.transport().clone(),
+        second_radicle.lattice().contract.clone(),
+        second_radicle.shell().maximum_replay_records,
     )
     .unwrap_or_else(|_| unreachable!("second Lattice transport"));
-    let second_lattice = LatticeAdapter::new(second_radicle.lattice, second_transport)
+    let second_lattice = LatticeAdapter::new(second_radicle.lattice().clone(), second_transport)
         .unwrap_or_else(|_| unreachable!("second Lattice adapter"));
     let second_cohort = HostCohort::build(profile.clone(), &host_paths(&directory))
         .unwrap_or_else(|error| unreachable!("second Aspen cohort: {error}"));
     let second_effects = LatticeEffectPort::new(LatticeEffectPortOptions {
         profile: profile.clone(),
-        radicle: second_radicle.shell,
+        radicle: second_radicle.shell().clone(),
         lattice: second_lattice,
         values: second_cohort.values.clone(),
         ledger: second_cohort.ledger.clone(),

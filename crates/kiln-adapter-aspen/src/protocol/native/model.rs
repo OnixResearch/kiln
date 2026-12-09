@@ -21,6 +21,7 @@ pub struct AspenNativeCallbackEnvelope {
     pub extension_id: String,
     pub service_id: String,
     pub generation: u64,
+    pub incarnation: u64,
     pub callback: String,
     pub sequence: u64,
     pub event_ref: String,
@@ -42,6 +43,7 @@ pub struct AspenNativeEffect {
     pub output_schema: String,
     pub request: AspenMaterializedValue,
     pub generation: u64,
+    pub incarnation: u64,
     pub accounted_bytes: u64,
 }
 

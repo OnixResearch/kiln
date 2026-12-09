@@ -40,7 +40,7 @@ pub(super) fn recovered_effect_completion(
     };
     let bytes = encode_hosted_provider_completion(
         &completion,
-        profile.profile.bounds.max_materialized_value_bytes,
+        profile.profile().bounds.max_materialized_value_bytes,
     )
     .map_err(|error| HostBridgeError::Protocol(error.to_string()))?;
     let output_ref = molten::preserves_rail::content_ref_from_bytes(&bytes);

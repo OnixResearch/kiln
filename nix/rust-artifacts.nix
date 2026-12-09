@@ -21,9 +21,48 @@ let
         rustc = toolchain;
       };
 
+      # Aspen's git tree commits historical build logs under `evidence/` and
+      # `tests/fixtures/` containing literal `/nix/store/...` paths, which Nix
+      # rejects inside fixed-output derivations. Cone-mode sparse checkout keeps
+      # root manifests, `crates/`, `src/`, `vendor/`, and Rust test entrypoints
+      # while excluding `evidence/` and `tests/fixtures/`.
+      importCargoLock = pkgs.callPackage (
+        nixpkgs + "/pkgs/build-support/rust/import-cargo-lock.nix"
+      ) {
+        cargo = toolchain;
+        fetchgit =
+          args:
+          if args.url == "https://github.com/brittonr/aspen.git" then
+            pkgs.fetchgit (
+              args
+              // {
+                sparseCheckout = [
+                  "crates"
+                  "src"
+                  "vendor"
+                  "tests/content_replication"
+                  "tests/executable_extent"
+                  "tests/fabric_simulation_boundary"
+                  "tests/outside_in"
+                  "tests/job_dag_construction"
+                ];
+              }
+            )
+          else
+            pkgs.fetchgit args;
+      };
+
       # Single shared vendored Cargo dependency closure derived from Cargo.lock.
-      cargoDeps = rustPlatform.importCargoLock {
+      cargoDeps = importCargoLock {
         lockFile = root + "/Cargo.lock";
+        outputHashes = {
+          "artifact-binding-core-0.1.0" = "sha256-Xr7ocFkPN15XYb6NA4bv3I9Q42NvoSYtXWfsrj7I3WY=";
+          "choregraph-history-0.1.0" = "sha256-KK5bBPW77NuLA5lIno+YN0kf3HhArkQCTZ2itcAd9cM=";
+          "content-identity-core-0.1.0" = "sha256-dwcdRV9LBJEczU9fLN6AYT7cpLcke3auJa7ffPHmoyc=";
+          "schema-identity-core-0.1.0" = "sha256-gRrLAZUz+NE17zrRLSkxKMlwOwltF4yvCK0W++V63u0=";
+          "schema-migration-core-0.1.0" = "sha256-AnWxKYQTgvQwzLPMyiGmUroVNVuLos6ThjP0cGRiCcs=";
+          "molten-core-0.1.0" = "sha256-o/8so5+ZoqQwifUzaNi7Lzp/T53ny9gLaYxB9Phcz+4=";
+        };
       };
 
       # Dependency-only manifest closure: strictly workspace manifests, Cargo.lock,

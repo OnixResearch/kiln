@@ -667,9 +667,16 @@ fn lagging_follower_installs_sqlite_snapshot_and_enforces_pre_compaction_claims_
         )?;
         assert_eq!(status, 201, "claim {step}: {resp}");
     }
-    let leader_snap_file = leader.dir.path().join("raft-state").join("snapshot-image.bin");
-    wait_for("leader persists SQLite snapshot image", || {
-        leader_snap_file.exists()
+    let leader_redb_file = leader.dir.path().join("raft-state").join("raft.redb");
+    wait_for("leader persists SQLite snapshot in Redb", || {
+        leader_redb_file.exists()
+            && cluster_health(&planes).is_ok_and(|all| {
+                all.get(leader_idx).is_some_and(|c| {
+                    at(c, "/applied_commits")
+                        .as_u64()
+                        .is_some_and(|n| n >= 7)
+                })
+            })
     })?;
 
     // Heal the isolated follower and verify snapshot catch-up succeeds without halting.
@@ -957,13 +964,13 @@ fn swarm_merge_train_decision_and_token_mutations_replicate_across_failover() ->
     assert_eq!(at(&reload_resp, "/policy/autonomous_reconcile"), true);
     assert_eq!(at(&reload_resp, "/policy/auto_remediate"), true);
 
-    // Verify plaintext token secret never entered the persisted Raft log on disk.
+    // Verify plaintext token secret never entered the persisted Redb Raft log on disk.
     let log_bytes =
-        std::fs::read(leader.dir.path().join("raft-state").join("raft-log.json")).map_err(dbg)?;
+        std::fs::read(leader.dir.path().join("raft-state").join("raft.redb")).map_err(dbg)?;
     let log_text = String::from_utf8_lossy(&log_bytes);
     assert!(
         !log_text.contains(&plaintext_token),
-        "plaintext API token leaked into raft-log.json!"
+        "plaintext API token leaked into raft.redb!"
     );
 
     // Wait for all 3 planes to apply all 10 commits.
@@ -1295,18 +1302,19 @@ fn crash_window_sqlite_cursor_prevents_double_apply() -> Result<(), String> {
     );
 
     // Stop follower and simulate a crash AFTER SQLite apply+cursor write and
-    // BEFORE hard-state.json updated `store_applied_index` (rewind it to 0).
+    // BEFORE Redb updated `last_applied` (rewind `last_applied` in raft.redb to 0).
     let stopped = stop_plane_keep_dir(planes.remove(follower_idx))?;
-    let hard_state_path = stopped.dir.path().join("raft-state").join("hard-state.json");
-    let raw = std::fs::read(&hard_state_path).map_err(dbg)?;
-    let mut doc: serde_json::Value = serde_json::from_slice(&raw).map_err(dbg)?;
-    if let Some(obj) = doc.as_object_mut() {
-        obj.insert("store_applied_index".to_owned(), serde_json::json!(0));
+    {
+        let raft_dir = stopped.dir.path().join("raft-state");
+        let store = molten_raft_runtime::RedbRaftStore::open(&raft_dir).map_err(dbg)?;
+        let loaded = store.load().map_err(dbg)?;
+        let mut hard = loaded.hard_state.ok_or("missing persisted hard state")?;
+        hard.last_applied = 0;
+        store.save_hard_state(&hard).map_err(dbg)?;
     }
-    std::fs::write(&hard_state_path, serde_json::to_vec(&doc).map_err(dbg)?).map_err(dbg)?;
 
-    // Restart the follower: recovery MUST reconcile store_applied_index from
-    // SQLite's raft_applied_cursor without double-applying the already-applied entry!
+    // Restart the follower: recovery MUST reconcile from SQLite's raft_applied_cursor
+    // without double-applying the already-applied entry!
     let restarted = spawn_plane_in_dir(
         &stopped.node_id,
         stopped.peer_addr,
