@@ -1215,6 +1215,7 @@ fn mismatched_snapshot_image_and_genesis_seed_meta_refuses_seeding_after_crash()
 #[test]
 fn preferred_leader_reclaims_leadership_after_restart_without_lost_commits() -> Result<(), String> {
     let ids = ["pa", "pb", "pc"];
+    let tick = Duration::from_millis(40);
     let state_dirs: Vec<tempfile::TempDir> = ids
         .iter()
         .map(|_| tempfile::tempdir().map_err(dbg))
@@ -1247,6 +1248,7 @@ fn preferred_leader_reclaims_leadership_after_restart_without_lost_commits() -> 
             .with_state_dir(dir.path().to_path_buf())
             .with_bootstrap(index == 0)
             .with_preferred_leader("pa")
+            .with_tick(tick)
             .with_listener(listener);
         nodes.push(Arc::new(
             ClusterCoordinator::start(settings, acknowledging_applier()).map_err(dbg)?,
@@ -1267,6 +1269,21 @@ fn preferred_leader_reclaims_leadership_after_restart_without_lost_commits() -> 
             .as_deref(),
         Some("pa")
     );
+    for node in &nodes {
+        let status = node.telemetry().map_err(dbg)?;
+        assert_eq!(
+            status.tick_ms, 40,
+            "telemetry must report the configured Raft tick: {status:?}"
+        );
+        assert_eq!(
+            status.leadership_transfers_sent, 0,
+            "no leadership transfer is needed while the preferred voter leads: {status:?}"
+        );
+        assert_eq!(
+            status.leadership_transfers_accepted, 0,
+            "no leadership transfer was addressed before the preferred voter restarted: {status:?}"
+        );
+    }
 
     // Commit #1 on `pa` and replicate across all 3 voters.
     let commit1 = replicated(
@@ -1335,7 +1352,8 @@ fn preferred_leader_reclaims_leadership_after_restart_without_lost_commits() -> 
             )
             .with_state_dir(state_dirs.first().ok_or("pa dir missing")?.path().to_path_buf())
             .with_bootstrap(false)
-            .with_preferred_leader("pa"),
+            .with_preferred_leader("pa")
+            .with_tick(tick),
             acknowledging_applier(),
         )
         .map_err(dbg)?,
@@ -1352,6 +1370,21 @@ fn preferred_leader_reclaims_leadership_after_restart_without_lost_commits() -> 
                 .telemetry()
                 .is_ok_and(|t| t.applied_commits >= 2 && t.rejected_commits.is_empty())
     })?;
+    let reclaimed = pa_restarted.telemetry().map_err(dbg)?;
+    assert_eq!(reclaimed.tick_ms, 40);
+    assert!(
+        reclaimed.leadership_transfers_accepted >= 1,
+        "restarted preferred voter must count the accepted TransferLeadership: {reclaimed:?}"
+    );
+    let sent_total = healed_nodes
+        .iter()
+        .filter_map(|node| node.telemetry().ok())
+        .map(|status| status.leadership_transfers_sent)
+        .sum::<u64>();
+    assert!(
+        sent_total >= 1,
+        "the outgoing standby leader must count the sent TransferLeadership: sent_total={sent_total}"
+    );
 
     // Commit #3 on the reclaimed preferred leader and verify all 3 voters apply it.
     let commit3 = replicated(

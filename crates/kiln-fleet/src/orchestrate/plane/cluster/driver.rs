@@ -253,6 +253,8 @@ pub(super) struct NodeCore {
     frames_received: u64,
     frames_rejected: u64,
     frames_dropped: u64,
+    leadership_transfers_sent: u64,
+    leadership_transfers_accepted: u64,
 }
 
 fn election_ticks(profile: &ReplicaProfile, timer_ref: &str, deprioritized: bool) -> u64 {
@@ -440,6 +442,8 @@ impl NodeCore {
             frames_received: 0,
             frames_rejected: 0,
             frames_dropped: 0,
+            leadership_transfers_sent: 0,
+            leadership_transfers_accepted: 0,
         };
 
         if let Some(loaded) = loaded {
@@ -863,6 +867,7 @@ impl NodeCore {
             term: self.state.current_term,
         });
         if channel.control.try_send(frame).is_ok() {
+            self.leadership_transfers_sent = self.leadership_transfers_sent.saturating_add(1);
             self.last_transfer_sent_tick = Some(self.tick);
             self.transfer_ready_ticks = 0;
             crate::log::info(
@@ -910,6 +915,7 @@ impl NodeCore {
         let timer_ref = self.state.active_election_timer_ref.clone();
         let last_log_index = self.last_log_index();
         self.step(ReplicaEvent::ElectionTimeout { timer_ref }, senders)?;
+        self.leadership_transfers_accepted = self.leadership_transfers_accepted.saturating_add(1);
         crate::log::info(
             "cluster.leadership_transfer_accepted",
             serde_json::json!({
@@ -1460,6 +1466,7 @@ impl NodeCore {
         listen_addr: String,
         isolated: bool,
         frames_unauthenticated: u64,
+        tick_ms: u64,
     ) -> ClusterTelemetry {
         let state = &self.state;
         let has_quorum = match state.role {
@@ -1481,6 +1488,7 @@ impl NodeCore {
             term: state.current_term,
             leader_id: state.leader_id.clone(),
             preferred_leader: self.preferred_leader.clone(),
+            tick_ms,
             commit_index: state.commit_index,
             last_log_index,
             has_quorum: has_quorum && is_running,
@@ -1500,6 +1508,8 @@ impl NodeCore {
             peer_frames_rejected: self.frames_rejected,
             peer_frames_dropped: self.frames_dropped,
             frames_unauthenticated,
+            leadership_transfers_sent: self.leadership_transfers_sent,
+            leadership_transfers_accepted: self.leadership_transfers_accepted,
         }
     }
 

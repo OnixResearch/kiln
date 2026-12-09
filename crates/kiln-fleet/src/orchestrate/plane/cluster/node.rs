@@ -75,10 +75,12 @@ impl NodeShared {
 
     fn telemetry(&self) -> Result<ClusterTelemetry, RaftClusterError> {
         let core = self.lock_core()?;
+        let tick_ms = u64::try_from(self.tick.as_millis()).unwrap_or(u64::MAX);
         Ok(core.telemetry(
             self.local_addr.to_string(),
             self.is_isolated(),
             self.frames_unauthenticated.load(Ordering::Acquire),
+            tick_ms,
         ))
     }
 

@@ -634,6 +634,8 @@ pub struct ClusterTelemetry {
     pub term: u64,
     pub leader_id: Option<String>,
     pub preferred_leader: Option<String>,
+    /// Active logical Raft tick interval in milliseconds (`--cluster-tick-ms`).
+    pub tick_ms: u64,
     pub commit_index: u64,
     pub last_log_index: u64,
     /// Leader: a quorum acknowledged its term within one election timeout.
@@ -659,6 +661,12 @@ pub struct ClusterTelemetry {
     pub peer_frames_dropped: u64,
     /// Peer frames refused for failing cluster-key authentication.
     pub frames_unauthenticated: u64,
+    /// Raft §3.10 `TransferLeadership` frames this voter sent as the outgoing
+    /// leader toward the preferred voter.
+    pub leadership_transfers_sent: u64,
+    /// Raft §3.10 `TransferLeadership` frames this voter accepted and answered
+    /// by campaigning.
+    pub leadership_transfers_accepted: u64,
 }
 
 /// The running cluster voter shared by the API commit gate, the health status,
