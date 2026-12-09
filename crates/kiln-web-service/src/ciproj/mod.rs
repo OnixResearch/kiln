@@ -149,10 +149,22 @@ pub fn select_fact<'a>(
     facts: &'a [kiln_review_core::change_review::CiFact],
     query: &MatrixQuery,
 ) -> Option<&'a kiln_review_core::change_review::CiFact> {
+    select_fact_for_projects(facts, &[], query)
+}
+
+/// Latest canonical fact for the queried repository (and exact revision),
+/// matching facts either directly by `fact.repository` or through their
+/// enrolled project's canonical repository path.
+#[must_use]
+pub fn select_fact_for_projects<'a>(
+    facts: &'a [kiln_review_core::change_review::CiFact],
+    projects: &[crate::badges::ProjectVisibility],
+    query: &MatrixQuery,
+) -> Option<&'a kiln_review_core::change_review::CiFact> {
     facts
         .iter()
         .filter(|fact| {
-            crate::badges::repository_matches(&fact.repository, &query.owner, &query.name)
+            crate::badges::fact_matches_repository(fact, projects, &query.owner, &query.name)
         })
         .filter(|fact| {
             query
@@ -183,7 +195,18 @@ pub fn matrix_response(
     query: &MatrixQuery,
     facts: &[kiln_review_core::change_review::CiFact],
 ) -> crate::engine::ApiResponse {
-    let Some(fact) = select_fact(facts, query) else {
+    matrix_response_for_projects(query, &[], facts)
+}
+
+/// JSON response for an admitted matrix query, resolving local-digest CI facts
+/// through enrolled project repository paths.
+#[must_use]
+pub fn matrix_response_for_projects(
+    query: &MatrixQuery,
+    projects: &[crate::badges::ProjectVisibility],
+    facts: &[kiln_review_core::change_review::CiFact],
+) -> crate::engine::ApiResponse {
+    let Some(fact) = select_fact_for_projects(facts, projects, query) else {
         return crate::server::wire::framing::error_response(404, "matrix_not_found");
     };
     let rows = matrix_rows(fact);

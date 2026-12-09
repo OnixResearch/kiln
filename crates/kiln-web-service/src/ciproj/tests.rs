@@ -222,6 +222,37 @@ fn terminal_failed_gate_never_projects_green_matrix() {
     );
 }
 
+#[test]
+fn matrix_resolves_local_digest_facts_through_enrolled_project_repository() {
+    let mut local_fact = fact('d', 7, true, true, vec![check("test", "pass")]);
+    local_fact.project = "kiln-self-ci-v2".to_owned();
+    local_fact.repository =
+        "0f39cf5b4a1d841b012ec9cdec4db64cf65c1c9e0d76740269a2b2131eb8ecf7".to_owned();
+    let projects = vec![crate::badges::ProjectVisibility {
+        project_id: "kiln-self-ci-v2".to_owned(),
+        repository: "/home/brittonr/git/OnixResearch/kiln".to_owned(),
+        visibility: kiln_ci_core::forge_projection::RepoVisibility::Private,
+    }];
+    let response = super::matrix_response_for_projects(
+        &query(&format!(
+            "/api/v1/ci/matrix?repo=OnixResearch/kiln&revision={}",
+            "d".repeat(40)
+        )),
+        &projects,
+        &[local_fact],
+    );
+    assert_eq!(response.status, 200);
+    let value = body(&response);
+    assert_eq!(
+        value.get("project").and_then(serde_json::Value::as_str),
+        Some("kiln-self-ci-v2")
+    );
+    assert_eq!(
+        value.get("aggregate").and_then(serde_json::Value::as_str),
+        Some(CommitState::Success.as_str())
+    );
+}
+
 fn step_log_key(attempt: &str, step: &str) -> kiln_ci_core::ci_scheduler::step_logs::StepLogKey {
     kiln_ci_core::ci_scheduler::step_logs::StepLogKey {
         attempt_id: kiln_types::AttemptId::new(attempt).unwrap_or_else(|_| unreachable!()),

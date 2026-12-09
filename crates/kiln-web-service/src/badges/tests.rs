@@ -306,6 +306,40 @@ fn canonical_badge_denies_unauthenticated_private_repository_without_leaking_sta
         cache_control(&anonymous_public),
         Some("no-cache, max-age=0")
     );
+
+    // Local git runs store a 64-hex repository digest on `CiFact::repository`;
+    // badge projection resolves it through the enrolled project's canonical path.
+    let digest_facts = vec![kiln_review_core::change_review::CiFact {
+        project: "kiln-self-ci".to_owned(),
+        repository: "0f39cf5b4a1d841b012ec9cdec4db64cf65c1c9e0d76740269a2b2131eb8ecf7".to_owned(),
+        revision: "b".repeat(40),
+        run_id: "run-digest-pass".to_owned(),
+        ordinal: 99,
+        success: true,
+        full_run: true,
+        clean: true,
+        scope_identity: None,
+        terminal: true,
+        untrusted: None,
+        checks: vec![],
+    }];
+    let digest_projects = vec![super::ProjectVisibility {
+        project_id: "kiln-self-ci".to_owned(),
+        repository: "/home/brittonr/git/OnixResearch/kiln".to_owned(),
+        visibility: RepoVisibility::Public,
+    }];
+    let digest_badge = super::canonical_badge_response(&request(
+        ViewerAccess::Anonymous,
+        &digest_projects,
+        &digest_facts,
+        "kiln",
+    ));
+    assert_eq!(digest_badge.status, 200);
+    assert!(
+        String::from_utf8(digest_badge.body)
+            .unwrap_or_default()
+            .contains(": passing</title>")
+    );
 }
 
 #[test]

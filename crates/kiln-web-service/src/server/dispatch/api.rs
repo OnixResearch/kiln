@@ -215,7 +215,10 @@ pub(crate) fn matrix_response_for_request(
         Err(code) => return crate::server::wire::framing::error_response(400, code),
     };
     match canonical_ci_facts(context) {
-        Ok(ci) => crate::ci_projection::matrix_response(&query, &ci),
+        Ok(ci) => {
+            let projects = project_visibilities(context);
+            crate::ci_projection::matrix_response_for_projects(&query, &projects, &ci)
+        }
         Err(response) => response,
     }
 }

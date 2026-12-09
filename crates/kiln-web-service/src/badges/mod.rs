@@ -263,7 +263,12 @@ pub fn canonical_badge_response(request: &BadgeRequest<'_>) -> crate::engine::Ap
     match decide_badge_access(visibility, request.viewer) {
         decision @ BadgeAuthDecision::Render { .. } => svg_response(
             &badge_label(request.owner, request.repo, request.branch),
-            status_from_ci_facts(request.owner, request.repo, request.facts),
+            status_from_ci_facts_for_projects(
+                request.owner,
+                request.repo,
+                request.projects,
+                request.facts,
+            ),
             decision.cache_control(),
         ),
         decision @ (BadgeAuthDecision::Unauthenticated | BadgeAuthDecision::NotFound) => {
@@ -288,7 +293,12 @@ pub fn legacy_badge_response(request: &BadgeRequest<'_>) -> crate::engine::ApiRe
     match decide_badge_access(visibility, viewer) {
         decision @ BadgeAuthDecision::Render { .. } => svg_response(
             &label,
-            status_from_ci_facts(request.owner, request.repo, request.facts),
+            status_from_ci_facts_for_projects(
+                request.owner,
+                request.repo,
+                request.projects,
+                request.facts,
+            ),
             decision.cache_control(),
         ),
         BadgeAuthDecision::Unauthenticated | BadgeAuthDecision::NotFound => svg_response(
@@ -306,9 +316,22 @@ pub fn status_from_ci_facts(
     repo: &str,
     facts: &[kiln_review_core::change_review::CiFact],
 ) -> BadgeStatus {
+    status_from_ci_facts_for_projects(owner, repo, &[], facts)
+}
+
+/// Derive the latest [`BadgeStatus`] for `<owner>/<repo>`, matching facts either
+/// directly by `fact.repository` or through their enrolled project's canonical
+/// repository path (local git runs store a 64-hex repository digest on the fact).
+#[must_use]
+pub fn status_from_ci_facts_for_projects(
+    owner: &str,
+    repo: &str,
+    projects: &[ProjectVisibility],
+    facts: &[kiln_review_core::change_review::CiFact],
+) -> BadgeStatus {
     let latest = facts
         .iter()
-        .filter(|fact| repository_matches(&fact.repository, owner, repo))
+        .filter(|fact| fact_matches_repository(fact, projects, owner, repo))
         .max_by_key(|fact| fact.ordinal);
 
     match latest {
@@ -334,6 +357,22 @@ pub fn status_from_ci_facts(
             }
         }
     }
+}
+
+/// Whether a canonical `CiFact` belongs to `<owner>/<repo>` directly or through
+/// its enrolled project's canonical repository path.
+#[must_use]
+pub fn fact_matches_repository(
+    fact: &kiln_review_core::change_review::CiFact,
+    projects: &[ProjectVisibility],
+    owner: &str,
+    repo: &str,
+) -> bool {
+    repository_matches(&fact.repository, owner, repo)
+        || projects.iter().any(|project| {
+            project.project_id == fact.project
+                && repository_matches(&project.repository, owner, repo)
+        })
 }
 
 /// Whether a canonical repository (URL, SCP-style remote or path) names `<owner>/<repo>`.
