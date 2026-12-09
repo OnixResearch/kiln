@@ -12,8 +12,9 @@ use kiln_provider_api::PortResult;
 
 use super::super::shadow_status::{MatrixSource, execute_shadow_status, parse_request, read_matrix};
 use super::super::worker_daemon::{
-    DaemonSummary, JobPort, LoopConfig, MAX_RETRY_BACKOFF_MS, ReadyRun, ShadowDisposition,
-    ShadowPort, drive, parse_options, parse_ready_runs, retry_backoff_ms,
+    DaemonSummary, JobPort, LoopConfig, MAX_DISCOVERED_RUNS, MAX_RETRY_BACKOFF_MS, ReadyRun,
+    ShadowDisposition, ShadowPort, TerminalRun, TerminalRunPort, WORKER_DAEMON_USAGE, drive,
+    drive_shadow_only, parse_options, parse_ready_runs, parse_terminal_runs, retry_backoff_ms,
 };
 
 const REVISION: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -684,4 +685,567 @@ fn worker_capability_admits_project_discovery_and_nothing_wider() {
     ] {
         assert_eq!(resource(denied), None, "{denied}");
     }
+}
+
+const REVISION_2: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const REVISION_3: &str = "cccccccccccccccccccccccccccccccccccccccc";
+const REVISION_4: &str = "dddddddddddddddddddddddddddddddddddddddd";
+
+fn fact_for_revision(
+    run_id: &str,
+    revision: &str,
+    ordinal: u64,
+    terminal: bool,
+    checks: Vec<kiln_review_core::change_review::CiCheck>,
+) -> kiln_review_core::change_review::CiFact {
+    kiln_review_core::change_review::CiFact {
+        project: "kiln".to_owned(),
+        repository: "https://github.com/OnixResearch/kiln.git".to_owned(),
+        revision: revision.to_owned(),
+        run_id: run_id.to_owned(),
+        ordinal,
+        success: true,
+        full_run: true,
+        clean: true,
+        scope_identity: None,
+        terminal,
+        untrusted: None,
+        checks,
+    }
+}
+
+fn run_row(
+    id: &str,
+    attempt_id: &str,
+    revision: &str,
+    ordinal: u64,
+    phase: &str,
+    outcome: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "attempt_id": attempt_id,
+        "source_revision": revision,
+        "ordinal": ordinal,
+        "phase": phase,
+        "outcome": outcome,
+        "execution": null,
+    })
+}
+
+/// Scripted developer `/api/runs` endpoint that parses real JSON rows via
+/// `parse_terminal_runs` on every poll.
+struct FakeTerminalRuns {
+    rows: Mutex<Vec<serde_json::Value>>,
+    polls: AtomicU32,
+    failures: AtomicU32,
+    clock: AtomicU64,
+}
+
+impl FakeTerminalRuns {
+    fn new(rows: Vec<serde_json::Value>) -> Self {
+        Self {
+            rows: Mutex::new(rows),
+            polls: AtomicU32::new(0),
+            failures: AtomicU32::new(0),
+            clock: AtomicU64::new(0),
+        }
+    }
+}
+
+impl TerminalRunPort for FakeTerminalRuns {
+    fn terminal_runs(&self) -> Result<Vec<TerminalRun>, String> {
+        self.polls.fetch_add(1, Ordering::SeqCst);
+        if self
+            .failures
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+            .is_ok()
+        {
+            return Err("developer HTTPS request failed".to_owned());
+        }
+        let payload = serde_json::json!({
+            "runs": locked(&self.rows).clone(),
+            "next_cursor": null,
+        });
+        parse_terminal_runs(&payload)
+    }
+}
+
+#[test]
+fn shadow_only_cli_admission_accepts_full_shadow_flags_and_rejects_invalid_combinations() {
+    assert!(WORKER_DAEMON_USAGE.contains("--shadow-only"));
+
+    let base_shadow = [
+        "--profile",
+        "/etc/worker.json",
+        "--identity",
+        IDENTITY,
+        "--publish-shadow-repo",
+        "OnixResearch/kiln",
+        "--developer-profile",
+        "/etc/developer.json",
+        "--developer-identity",
+        IDENTITY,
+    ];
+    let without_flag = parse_options(&args(&base_shadow))
+        .unwrap_or_else(|error| unreachable!("{error}"));
+    assert!(!without_flag.shadow_only);
+
+    let mut with_flag = args(&base_shadow);
+    with_flag.push("--shadow-only".to_owned());
+    let parsed = parse_options(&with_flag).unwrap_or_else(|error| unreachable!("{error}"));
+    assert!(parsed.shadow_only);
+    assert_eq!(
+        parsed.shadow.as_ref().map(|shadow| shadow.repository.as_str()),
+        Some("OnixResearch/kiln")
+    );
+
+    // Flag order independence with --token-file.
+    let reordered = parse_options(&args(&[
+        "--shadow-only",
+        "--profile",
+        "/etc/worker.json",
+        "--identity",
+        IDENTITY,
+        "--developer-profile",
+        "/etc/developer.json",
+        "--developer-identity",
+        IDENTITY,
+        "--publish-shadow-repo",
+        "OnixResearch/kiln",
+        "--token-file",
+        "/run/github.token",
+    ]))
+    .unwrap_or_else(|error| unreachable!("{error}"));
+    assert!(reordered.shadow_only);
+    assert_eq!(
+        reordered
+            .shadow
+            .as_ref()
+            .and_then(|shadow| shadow.token_file.as_deref()),
+        Some("/run/github.token")
+    );
+
+    // Rejected without --publish-shadow-repo / shadow flags.
+    for bad in [
+        &[
+            "--profile",
+            "/etc/worker.json",
+            "--identity",
+            IDENTITY,
+            "--shadow-only",
+        ][..],
+        &[
+            "--profile",
+            "/etc/worker.json",
+            "--identity",
+            IDENTITY,
+            "--developer-profile",
+            "/etc/developer.json",
+            "--developer-identity",
+            IDENTITY,
+            "--shadow-only",
+        ],
+        &[
+            "--profile",
+            "/etc/worker.json",
+            "--identity",
+            IDENTITY,
+            "--publish-shadow-repo",
+            "OnixResearch/kiln",
+            "--shadow-only",
+        ],
+        // Duplicated --shadow-only.
+        &[
+            "--profile",
+            "/etc/worker.json",
+            "--identity",
+            IDENTITY,
+            "--publish-shadow-repo",
+            "OnixResearch/kiln",
+            "--developer-profile",
+            "/etc/developer.json",
+            "--developer-identity",
+            IDENTITY,
+            "--shadow-only",
+            "--shadow-only",
+        ],
+        // Unexpected value after boolean flag.
+        &[
+            "--profile",
+            "/etc/worker.json",
+            "--identity",
+            IDENTITY,
+            "--publish-shadow-repo",
+            "OnixResearch/kiln",
+            "--developer-profile",
+            "/etc/developer.json",
+            "--developer-identity",
+            IDENTITY,
+            "--shadow-only",
+            "true",
+        ],
+    ] {
+        assert!(parse_options(&args(bad)).is_err(), "{bad:?} must be refused");
+    }
+}
+
+#[test]
+fn parse_terminal_runs_keeps_only_valid_terminal_rows_and_bounds_envelope() {
+    let rows = serde_json::json!({
+        "runs": [
+            run_row("run-5", "att-5", REVISION, 5, "terminal", "Success"),
+            run_row("run-4", "att-4", REVISION_2, 4, "active", "Pending"),
+            run_row("run-3", "att-3", REVISION_2, 3, "unknown", "Unknown"),
+            run_row("run-2", "att-2", "short", 2, "terminal", "Success"),
+            run_row("bad/id", "att-1", REVISION, 1, "terminal", "Success"),
+            {"id": "run-0", "attempt_id": "att-0", "source_revision": REVISION, "phase": "terminal", "outcome": "Success"}
+        ],
+        "next_cursor": null
+    });
+    assert_eq!(
+        parse_terminal_runs(&rows),
+        Ok(vec![TerminalRun {
+            run_id: "run-5".to_owned(),
+            attempt_id: "att-5".to_owned(),
+            revision: REVISION.to_owned(),
+            ordinal: 5,
+            outcome: "Success".to_owned(),
+        }])
+    );
+    assert!(parse_terminal_runs(&serde_json::json!({"rows": []})).is_err());
+    assert!(parse_terminal_runs(&serde_json::json!({"runs": "none"})).is_err());
+    let oversized = serde_json::json!({
+        "runs": vec![run_row("run-1", "att-1", REVISION, 1, "terminal", "Success"); MAX_DISCOVERED_RUNS + 1]
+    });
+    assert!(parse_terminal_runs(&oversized).is_err());
+}
+
+#[test]
+fn shadow_only_ignores_long_active_run_across_many_polls_and_publishes_once_when_terminal() {
+    let discovery = FakeTerminalRuns::new(vec![run_row(
+        "run-long",
+        "att-1",
+        REVISION,
+        10,
+        "active",
+        "Pending",
+    )]);
+    let facts = Arc::new(Mutex::new(Vec::new()));
+    let shadow = LocalShadow {
+        matrix: FactMatrix {
+            facts: Arc::clone(&facts),
+        },
+        recorder: Recorder::default(),
+    };
+    let cancellation = Arc::new(AtomicBool::new(false));
+    let sleeps = AtomicU32::new(0);
+    let mut log = Vec::new();
+    let summary = drive_shadow_only(
+        &discovery,
+        &shadow,
+        &LoopConfig {
+            poll_ms: 2_000,
+            max_jobs: None,
+        },
+        &cancellation,
+        &|ms| {
+            discovery.clock.fetch_add(ms, Ordering::SeqCst);
+            let n = sleeps.fetch_add(1, Ordering::SeqCst) + 1;
+            // Stay active for 60 polls (well past MAX_SHADOW_POLLS = 30), then turn terminal.
+            if n == 60 {
+                *locked(&discovery.rows) = vec![run_row(
+                    "run-long",
+                    "att-1",
+                    REVISION,
+                    10,
+                    "terminal",
+                    "Success",
+                )];
+                *locked(&facts) = vec![fact_for_revision(
+                    "run-long",
+                    REVISION,
+                    10,
+                    true,
+                    vec![check("checks.x86_64-linux.build", "pass")],
+                )];
+            }
+            // Keep polling 5 more times after publication to prove it never double-publishes.
+            if n >= 65 {
+                cancellation.store(true, Ordering::SeqCst);
+            }
+        },
+        &|| discovery.clock.load(Ordering::SeqCst),
+        &mut |message| log.push(message.to_owned()),
+    );
+    assert_eq!(summary.completed, 1);
+    assert_eq!(summary.failed, 0);
+    assert_eq!(summary.shadow_published, 1);
+    assert!(summary.was_cancelled);
+    assert_eq!(sleeps.load(Ordering::SeqCst), 65);
+    let statuses = locked(&shadow.recorder.statuses).clone();
+    assert_eq!(statuses.len(), 1);
+    let rendered = format!("{statuses:?}");
+    assert!(rendered.contains("kiln/ci-shadow"), "{rendered}");
+    assert!(
+        log.iter()
+            .any(|line| line == &format!("published kiln/ci-shadow for run run-long ({REVISION})")),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn shadow_only_startup_catchup_publishes_only_newest_terminal_then_subsequent_completions() {
+    let discovery = FakeTerminalRuns::new(vec![
+        run_row("r4", "att-4", REVISION_4, 4, "active", "Pending"),
+        run_row("r3", "att-3", REVISION_3, 3, "terminal", "Success"),
+        run_row("r2", "att-2", REVISION_2, 2, "terminal", "Success"),
+        run_row("r1", "att-1", REVISION, 1, "terminal", "Success"),
+    ]);
+    // Every pre-existing terminal run has a valid terminal canonical fact;
+    // startup catch-up must still publish ONLY the newest one (r3).
+    let facts = Arc::new(Mutex::new(vec![
+        fact_for_revision("r1", REVISION, 1, true, vec![check("checks.build", "pass")]),
+        fact_for_revision("r2", REVISION_2, 2, true, vec![check("checks.build", "pass")]),
+        fact_for_revision("r3", REVISION_3, 3, true, vec![check("checks.build", "pass")]),
+    ]));
+    let shadow = LocalShadow {
+        matrix: FactMatrix {
+            facts: Arc::clone(&facts),
+        },
+        recorder: Recorder::default(),
+    };
+    let sleeps = AtomicU32::new(0);
+    let mut log = Vec::new();
+    let summary = drive_shadow_only(
+        &discovery,
+        &shadow,
+        &LoopConfig {
+            poll_ms: 10,
+            max_jobs: Some(2),
+        },
+        &AtomicBool::new(false),
+        &|ms| {
+            discovery.clock.fetch_add(ms, Ordering::SeqCst);
+            let n = sleeps.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 2 {
+                *locked(&discovery.rows) = vec![
+                    run_row("r4", "att-4", REVISION_4, 4, "terminal", "Success"),
+                    run_row("r3", "att-3", REVISION_3, 3, "terminal", "Success"),
+                    run_row("r2", "att-2", REVISION_2, 2, "terminal", "Success"),
+                    run_row("r1", "att-1", REVISION, 1, "terminal", "Success"),
+                ];
+                locked(&facts).push(fact_for_revision(
+                    "r4",
+                    REVISION_4,
+                    4,
+                    true,
+                    vec![check("checks.build", "pass")],
+                ));
+            }
+        },
+        &|| discovery.clock.load(Ordering::SeqCst),
+        &mut |message| log.push(message.to_owned()),
+    );
+    assert_eq!(summary.completed, 2);
+    assert_eq!(summary.failed, 0);
+    assert_eq!(summary.shadow_published, 2);
+    assert!(!summary.was_cancelled);
+    let statuses = locked(&shadow.recorder.statuses).clone();
+    assert_eq!(statuses.len(), 2);
+    let rendered_first = format!("{:?}", statuses.first());
+    let rendered_second = format!("{:?}", statuses.get(1));
+    assert!(rendered_first.contains(REVISION_3), "{rendered_first}");
+    assert!(rendered_second.contains(REVISION_4), "{rendered_second}");
+    assert!(
+        !log.iter().any(|line| line.contains("run r1") || line.contains("run r2")),
+        "historical runs must not be published: {log:?}"
+    );
+}
+
+struct FlakyShadow {
+    outcomes: Mutex<VecDeque<Result<ShadowDisposition, String>>>,
+    attempts_at: Mutex<Vec<u64>>,
+    clock: Arc<AtomicU64>,
+    fallback: Option<LocalShadow>,
+    cancel_on_attempt: Option<Arc<AtomicBool>>,
+}
+
+impl ShadowPort for FlakyShadow {
+    fn publish(&self, run: &ReadyRun) -> Result<ShadowDisposition, String> {
+        locked(&self.attempts_at).push(self.clock.load(Ordering::SeqCst));
+        if let Some(cancel) = &self.cancel_on_attempt {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        if let Some(outcome) = locked(&self.outcomes).pop_front() {
+            return outcome;
+        }
+        match &self.fallback {
+            Some(local) => local.publish(run),
+            None => Err("shadow status GitHub publication refused (permanent)".to_owned()),
+        }
+    }
+}
+
+#[test]
+fn shadow_only_retries_transient_failure_with_backoff_and_caps_permanent_failure() {
+    // Part 1: transient failure recovers after backoff and publishes via real LocalShadow.
+    let discovery = FakeTerminalRuns::new(vec![run_row(
+        "r1",
+        "att-1",
+        REVISION,
+        1,
+        "terminal",
+        "Success",
+    )]);
+    let facts = Arc::new(Mutex::new(vec![fact_for_revision(
+        "r1",
+        REVISION,
+        1,
+        true,
+        vec![check("checks.build", "pass")],
+    )]));
+    let clock = Arc::new(AtomicU64::new(0));
+    let recorder = Recorder::default();
+    let flaky = FlakyShadow {
+        outcomes: Mutex::new(VecDeque::from([Err(
+            "shadow status GitHub publication refused (transient)".to_owned(),
+        )])),
+        attempts_at: Mutex::new(Vec::new()),
+        clock: Arc::clone(&clock),
+        fallback: Some(LocalShadow {
+            matrix: FactMatrix { facts },
+            recorder: recorder.clone(),
+        }),
+        cancel_on_attempt: None,
+    };
+    let mut log = Vec::new();
+    let summary = drive_shadow_only(
+        &discovery,
+        &flaky,
+        &LoopConfig {
+            poll_ms: 10,
+            max_jobs: Some(1),
+        },
+        &AtomicBool::new(false),
+        &|ms| {
+            clock.fetch_add(ms, Ordering::SeqCst);
+        },
+        &|| clock.load(Ordering::SeqCst),
+        &mut |message| log.push(message.to_owned()),
+    );
+    assert_eq!(summary.completed, 1);
+    assert_eq!(summary.failed, 0);
+    assert_eq!(summary.shadow_published, 1);
+    assert_eq!(*locked(&flaky.attempts_at), [0, 10]);
+    assert_eq!(locked(&recorder.statuses).len(), 1);
+
+    // Part 2: permanently failing run is retried MAX_JOB_ATTEMPTS (3) times at [0, 10, 30]
+    // then marked seen and never retried on subsequent polls.
+    let discovery2 = FakeTerminalRuns::new(vec![run_row(
+        "r2",
+        "att-2",
+        REVISION_2,
+        2,
+        "terminal",
+        "Success",
+    )]);
+    let clock2 = Arc::new(AtomicU64::new(0));
+    let permanent = FlakyShadow {
+        outcomes: Mutex::new(VecDeque::new()),
+        attempts_at: Mutex::new(Vec::new()),
+        clock: Arc::clone(&clock2),
+        fallback: None,
+        cancel_on_attempt: None,
+    };
+    let cancellation = Arc::new(AtomicBool::new(false));
+    let sleeps = AtomicU32::new(0);
+    let mut log2 = Vec::new();
+    let summary2 = drive_shadow_only(
+        &discovery2,
+        &permanent,
+        &LoopConfig {
+            poll_ms: 10,
+            max_jobs: None,
+        },
+        &cancellation,
+        &|ms| {
+            clock2.fetch_add(ms, Ordering::SeqCst);
+            if sleeps.fetch_add(1, Ordering::SeqCst) + 1 >= 6 {
+                cancellation.store(true, Ordering::SeqCst);
+            }
+        },
+        &|| clock2.load(Ordering::SeqCst),
+        &mut |message| log2.push(message.to_owned()),
+    );
+    assert_eq!(*locked(&permanent.attempts_at), [0, 10, 30]);
+    assert_eq!(summary2.completed, 1);
+    assert_eq!(summary2.failed, 1);
+    assert_eq!(summary2.shadow_published, 0);
+    assert!(summary2.was_cancelled);
+    assert!(
+        log2.iter()
+            .any(|line| line.contains("failed permanently after 3 attempt(s)")),
+        "{log2:?}"
+    );
+}
+
+#[test]
+fn shadow_only_graceful_cancellation_stops_cleanly_before_start_and_during_publish() {
+    let discovery = FakeTerminalRuns::new(vec![run_row(
+        "r1",
+        "att-1",
+        REVISION,
+        1,
+        "terminal",
+        "Success",
+    )]);
+    let clock = Arc::new(AtomicU64::new(0));
+    let shadow = FlakyShadow {
+        outcomes: Mutex::new(VecDeque::new()),
+        attempts_at: Mutex::new(Vec::new()),
+        clock: Arc::clone(&clock),
+        fallback: None,
+        cancel_on_attempt: None,
+    };
+    let pre_cancelled = drive_shadow_only(
+        &discovery,
+        &shadow,
+        &LoopConfig {
+            poll_ms: 10,
+            max_jobs: Some(1),
+        },
+        &AtomicBool::new(true),
+        &|_| {},
+        &|| 0,
+        &mut |_| {},
+    );
+    assert!(pre_cancelled.was_cancelled);
+    assert_eq!(pre_cancelled.completed, 0);
+    assert_eq!(discovery.polls.load(Ordering::SeqCst), 0);
+
+    // Cancelled during a failing publish does not record a failure.
+    let cancellation = Arc::new(AtomicBool::new(false));
+    let interrupting_shadow = FlakyShadow {
+        outcomes: Mutex::new(VecDeque::from([Err("interrupted".to_owned())])),
+        attempts_at: Mutex::new(Vec::new()),
+        clock: Arc::clone(&clock),
+        fallback: None,
+        cancel_on_attempt: Some(Arc::clone(&cancellation)),
+    };
+    let during = drive_shadow_only(
+        &discovery,
+        &interrupting_shadow,
+        &LoopConfig {
+            poll_ms: 10,
+            max_jobs: None,
+        },
+        &cancellation,
+        &|_| {},
+        &|| 0,
+        &mut |_| {},
+    );
+    assert!(during.was_cancelled);
+    assert_eq!(during.completed, 0);
+    assert_eq!(during.failed, 0);
 }

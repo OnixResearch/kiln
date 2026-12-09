@@ -25,12 +25,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::transport::Client;
 
-pub const WORKER_DAEMON_USAGE: &str = "usage: kiln-web-service worker-daemon --profile <worker.json> --identity <original-profile BLAKE3>\n         [--poll-ms N (default 2000)] [--max-jobs N]\n         [--publish-shadow-repo OWNER/REPO --developer-profile <developer.json> --developer-identity <BLAKE3> [--token-file <absolute path>]]\n  Continuously executes the project's active runs with the reviewed worker profile.\n  --max-jobs N exits after N runs reach a final disposition. SIGINT/SIGTERM stop gracefully.\n  --publish-shadow-repo publishes kiln/ci-shadow (never kiln/ci) for each run once its CI\n  matrix is terminal; the matrix needs a developer credential because workers cannot read it.\n  Heartbeats stay a separate `heartbeat` process.";
+pub const WORKER_DAEMON_USAGE: &str = "usage: kiln-web-service worker-daemon --profile <worker.json> --identity <original-profile BLAKE3>\n         [--poll-ms N (default 2000)] [--max-jobs N]\n         [--publish-shadow-repo OWNER/REPO --developer-profile <developer.json> --developer-identity <BLAKE3> [--token-file <absolute path>] [--shadow-only]]\n  Continuously executes the project's active runs with the reviewed worker profile.\n  --max-jobs N exits after N runs reach a final disposition. SIGINT/SIGTERM stop gracefully.\n  --publish-shadow-repo publishes kiln/ci-shadow (never kiln/ci) for each run once its CI\n  matrix is terminal; the matrix needs a developer credential because workers cannot read it.\n  --shadow-only skips worker job execution and instead polls terminal runs via the developer\n  runs endpoint, publishing kiln/ci-shadow as each run becomes terminal (requires shadow flags).\n  Heartbeats stay a separate `heartbeat` process.";
 
 const DEFAULT_POLL_MS: u64 = 2_000;
 const MAX_POLL_MS: u64 = 3_600_000;
 const SLEEP_STEP_MS: u64 = 25;
-const MAX_DISCOVERED_RUNS: usize = 1_024;
+pub(super) const MAX_DISCOVERED_RUNS: usize = 1_024;
 /// Executions of one attempt that may fail before it is given up on.
 const MAX_JOB_ATTEMPTS: u32 = 3;
 /// Upper bound of the delay before an attempt is executed again.
@@ -51,6 +51,7 @@ pub(super) struct DaemonOptions {
     pub(super) poll_ms: u64,
     pub(super) max_jobs: Option<u64>,
     pub(super) shadow: Option<ShadowOptions>,
+    pub(super) shadow_only: bool,
 }
 
 /// Everything shadow publication needs beyond the worker profile.
@@ -72,6 +73,7 @@ struct RawOptions {
     developer_profile: Option<String>,
     developer_identity: Option<String>,
     token_file: Option<String>,
+    shadow_only: bool,
 }
 
 fn parse_bounded(value: &str, maximum: u64, what: &str) -> Result<u64, String> {
@@ -92,6 +94,13 @@ pub(super) fn parse_options(arguments: &[String]) -> Result<DaemonOptions, Strin
     let mut raw = RawOptions::default();
     let mut iter = arguments.iter();
     while let Some(flag) = iter.next() {
+        if flag == "--shadow-only" {
+            if raw.shadow_only {
+                return Err("worker-daemon option --shadow-only duplicated".into());
+            }
+            raw.shadow_only = true;
+            continue;
+        }
         let slot = match flag.as_str() {
             "--profile" => &mut raw.profile,
             "--identity" => &mut raw.identity,
@@ -148,12 +157,16 @@ pub(super) fn parse_options(arguments: &[String]) -> Result<DaemonOptions, Strin
             return Err("worker-daemon shadow publication needs --publish-shadow-repo, --developer-profile and --developer-identity together (--token-file only with them)".into());
         }
     };
+    if raw.shadow_only && shadow.is_none() {
+        return Err("worker-daemon --shadow-only requires --publish-shadow-repo, --developer-profile and --developer-identity".into());
+    }
     Ok(DaemonOptions {
         profile: profile.into(),
         identity,
         poll_ms,
         max_jobs,
         shadow,
+        shadow_only: raw.shadow_only,
     })
 }
 
@@ -206,6 +219,78 @@ pub(super) fn parse_ready_runs(value: &serde_json::Value) -> Result<Vec<ReadyRun
         });
     }
     Ok(ready)
+}
+
+/// One discovered terminal run eligible for shadow status publication.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct TerminalRun {
+    pub(super) run_id: String,
+    pub(super) attempt_id: String,
+    pub(super) revision: String,
+    pub(super) ordinal: u64,
+    pub(super) outcome: String,
+}
+
+impl TerminalRun {
+    pub(super) fn shadow_key(&self) -> (String, String) {
+        (self.run_id.clone(), self.revision.clone())
+    }
+
+    pub(super) fn as_ready_run(&self) -> ReadyRun {
+        ReadyRun {
+            run_id: self.run_id.clone(),
+            attempt_id: self.attempt_id.clone(),
+            revision: self.revision.clone(),
+        }
+    }
+}
+
+/// Parse `GET /api/runs?project_id=…` as seen by a developer, keeping only
+/// terminal runs (`phase == "terminal"`) with exact source revisions.
+///
+/// # Errors
+/// Fails closed when the envelope is not a bounded run list.
+pub(super) fn parse_terminal_runs(value: &serde_json::Value) -> Result<Vec<TerminalRun>, String> {
+    let rows = value
+        .get("runs")
+        .and_then(serde_json::Value::as_array)
+        .filter(|rows| rows.len() <= MAX_DISCOVERED_RUNS)
+        .ok_or("shadow run discovery response invalid")?;
+    let mut terminal = Vec::new();
+    for row in rows {
+        let text = |key: &str| row.get(key).and_then(serde_json::Value::as_str);
+        if text("phase") != Some("terminal") {
+            continue;
+        }
+        let (Some(run_id), Some(attempt_id), Some(revision), Some(ordinal), Some(outcome)) = (
+            text("id"),
+            text("attempt_id"),
+            text("source_revision"),
+            row.get("ordinal").and_then(serde_json::Value::as_u64),
+            text("outcome"),
+        ) else {
+            continue;
+        };
+        if !crate::jobrunner::exec::cfg::component(run_id)
+            || !crate::jobrunner::exec::cfg::hex(revision, 20)
+        {
+            continue;
+        }
+        terminal.push(TerminalRun {
+            run_id: run_id.to_owned(),
+            attempt_id: attempt_id.to_owned(),
+            revision: revision.to_owned(),
+            ordinal,
+            outcome: outcome.to_owned(),
+        });
+    }
+    Ok(terminal)
+}
+
+/// Discovery of terminal runs via the developer runs endpoint.
+pub(super) trait TerminalRunPort {
+    /// Recent terminal runs of the project, newest first.
+    fn terminal_runs(&self) -> Result<Vec<TerminalRun>, String>;
 }
 
 /// Discovery and execution of worker jobs.
@@ -408,6 +493,187 @@ pub(super) fn drive(
     summary
 }
 
+fn record_seen(seen: &mut BTreeMap<(String, String), u64>, key: (String, String), ordinal: u64) {
+    seen.insert(key, ordinal);
+    while seen.len() > MAX_DISCOVERED_RUNS {
+        let Some(oldest_key) = seen
+            .iter()
+            .min_by(|(ka, oa), (kb, ob)| oa.cmp(ob).then_with(|| ka.cmp(kb)))
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        seen.remove(&oldest_key);
+    }
+}
+
+/// Shadow-only daemon loop. Never executes worker jobs; instead polls
+/// terminal runs via the developer runs endpoint and publishes
+/// `kiln/ci-shadow` once per `(run_id, revision)`.
+///
+/// On the first successful poll, all older terminal runs except the single
+/// newest terminal run are seeded as already seen so startup catch-up
+/// publishes only the latest terminal run without replaying historical runs.
+/// Subsequent runs are published as soon as they transition to
+/// `phase == "terminal"`.
+pub(super) fn drive_shadow_only(
+    discovery: &dyn TerminalRunPort,
+    shadow: &dyn ShadowPort,
+    config: &LoopConfig,
+    cancellation: &AtomicBool,
+    sleep: &dyn Fn(u64),
+    now_ms: &dyn Fn() -> u64,
+    log: &mut dyn FnMut(&str),
+) -> DaemonSummary {
+    let is_cancelled = || cancellation.load(Ordering::SeqCst);
+    let mut summary = DaemonSummary::default();
+    let mut seen: BTreeMap<(String, String), u64> = BTreeMap::new();
+    let mut in_flight: BTreeMap<(String, String), Attempts> = BTreeMap::new();
+    let mut seeded = false;
+    let reached = |summary: &DaemonSummary| {
+        config
+            .max_jobs
+            .is_some_and(|maximum| summary.completed >= maximum)
+    };
+    while !reached(&summary) {
+        if is_cancelled() {
+            summary.was_cancelled = true;
+            return summary;
+        }
+        let mut did_work = false;
+        let mut soonest_retry_ms: Option<u64> = None;
+        match discovery.terminal_runs() {
+            Ok(mut runs) => {
+                if !seeded {
+                    seeded = true;
+                    let newest_key = runs
+                        .iter()
+                        .max_by(|a, b| {
+                            a.ordinal
+                                .cmp(&b.ordinal)
+                                .then_with(|| a.run_id.cmp(&b.run_id))
+                        })
+                        .map(TerminalRun::shadow_key);
+                    if let Some(newest_key) = newest_key {
+                        for run in &runs {
+                            let key = run.shadow_key();
+                            if key != newest_key {
+                                record_seen(&mut seen, key, run.ordinal);
+                            }
+                        }
+                    }
+                }
+                let live: std::collections::BTreeSet<(String, String)> =
+                    runs.iter().map(TerminalRun::shadow_key).collect();
+                in_flight.retain(|key, _| live.contains(key));
+                // Process oldest-first so chronological runs publish in order.
+                runs.sort_by(|a, b| {
+                    a.ordinal
+                        .cmp(&b.ordinal)
+                        .then_with(|| a.run_id.cmp(&b.run_id))
+                });
+                for run in runs {
+                    if reached(&summary) {
+                        break;
+                    }
+                    if is_cancelled() {
+                        summary.was_cancelled = true;
+                        return summary;
+                    }
+                    let key = run.shadow_key();
+                    if seen.contains_key(&key) {
+                        continue;
+                    }
+                    let now = now_ms();
+                    if let Some(attempts) = in_flight.get(&key)
+                        && attempts.next_eligible_ms > now
+                    {
+                        let remaining = attempts.next_eligible_ms.saturating_sub(now);
+                        soonest_retry_ms = Some(
+                            soonest_retry_ms.map_or(remaining, |soonest| soonest.min(remaining)),
+                        );
+                        continue;
+                    }
+                    let attempts = in_flight.entry(key.clone()).or_default();
+                    attempts.started = attempts.started.saturating_add(1);
+                    let attempt_num = attempts.started;
+                    match shadow.publish(&run.as_ready_run()) {
+                        Ok(ShadowDisposition::Published) => {
+                            in_flight.remove(&key);
+                            record_seen(&mut seen, key, run.ordinal);
+                            summary.completed = summary.completed.saturating_add(1);
+                            summary.shadow_published = summary.shadow_published.saturating_add(1);
+                            did_work = true;
+                            log(&format!(
+                                "published kiln/ci-shadow for run {} ({})",
+                                run.run_id, run.revision
+                            ));
+                        }
+                        Ok(ShadowDisposition::NotTerminal) => {
+                            if attempt_num >= MAX_JOB_ATTEMPTS {
+                                in_flight.remove(&key);
+                                record_seen(&mut seen, key, run.ordinal);
+                                summary.completed = summary.completed.saturating_add(1);
+                                summary.failed = summary.failed.saturating_add(1);
+                                did_work = true;
+                                log(&format!(
+                                    "shadow status for run {} ({}) abandoned: matrix not terminal after {} attempt(s)",
+                                    run.run_id, run.revision, attempt_num
+                                ));
+                            } else {
+                                let backoff = retry_backoff_ms(config.poll_ms, attempt_num);
+                                attempts.next_eligible_ms = now_ms().saturating_add(backoff);
+                                soonest_retry_ms = Some(
+                                    soonest_retry_ms
+                                        .map_or(backoff, |soonest| soonest.min(backoff)),
+                                );
+                                log(&format!(
+                                    "shadow status for run {} ({}) not terminal yet (attempt {attempt_num}/{MAX_JOB_ATTEMPTS}); retrying in {backoff}ms",
+                                    run.run_id, run.revision
+                                ));
+                            }
+                        }
+                        Err(_) if is_cancelled() => {
+                            summary.was_cancelled = true;
+                            return summary;
+                        }
+                        Err(error) => {
+                            if attempt_num >= MAX_JOB_ATTEMPTS {
+                                in_flight.remove(&key);
+                                record_seen(&mut seen, key, run.ordinal);
+                                summary.completed = summary.completed.saturating_add(1);
+                                summary.failed = summary.failed.saturating_add(1);
+                                did_work = true;
+                                log(&format!(
+                                    "shadow status for run {} ({}) failed permanently after {} attempt(s): {error}",
+                                    run.run_id, run.revision, attempt_num
+                                ));
+                            } else {
+                                let backoff = retry_backoff_ms(config.poll_ms, attempt_num);
+                                attempts.next_eligible_ms = now_ms().saturating_add(backoff);
+                                soonest_retry_ms = Some(
+                                    soonest_retry_ms
+                                        .map_or(backoff, |soonest| soonest.min(backoff)),
+                                );
+                                log(&format!(
+                                    "shadow status for run {} ({}) failed (attempt {attempt_num}/{MAX_JOB_ATTEMPTS}): {error}; retrying in {backoff}ms",
+                                    run.run_id, run.revision
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Err(error) => log(&format!("shadow run discovery failed: {error}")),
+        }
+        if !did_work && !reached(&summary) {
+            sleep(soonest_retry_ms.map_or(config.poll_ms, |remaining| remaining.min(config.poll_ms)));
+        }
+    }
+    summary.was_cancelled = is_cancelled();
+    summary
+}
+
 /// Production job port over the worker's pinned service client and profile.
 struct ServiceJobs {
     profile: crate::worker::WorkerProfile,
@@ -478,6 +744,22 @@ impl ShadowPort for GithubShadow {
     }
 }
 
+impl TerminalRunPort for GithubShadow {
+    fn terminal_runs(&self) -> Result<Vec<TerminalRun>, String> {
+        let path = format!(
+            "/api/runs?project_id={}",
+            super::shadow_status::percent_encode(&self.project)
+        );
+        let value = self.client.request(reqwest::Method::GET, &path, None)?;
+        parse_terminal_runs(&value)
+    }
+}
+
+enum DaemonMode {
+    Execute(Box<ServiceJobs>, Option<GithubShadow>),
+    ShadowOnly(GithubShadow),
+}
+
 fn sleep_until_cancelled(cancellation: &AtomicBool, milliseconds: u64) {
     for _ in 0..milliseconds.div_ceil(SLEEP_STEP_MS) {
         if cancellation.load(Ordering::SeqCst) {
@@ -500,7 +782,6 @@ pub fn worker_daemon_cli_args(arguments: &[String]) -> Result<i32, String> {
     }
     let options = parse_options(arguments)?;
     let profile = crate::worker::load_profile(&options.profile, &options.identity)?;
-    let service = crate::worker::ServiceClient::new(&profile)?;
     let shadow = options
         .shadow
         .as_ref()
@@ -516,6 +797,15 @@ pub fn worker_daemon_cli_args(arguments: &[String]) -> Result<i32, String> {
             })
         })
         .transpose()?;
+    let mode = if options.shadow_only {
+        let Some(shadow) = shadow else {
+            return Err("worker-daemon --shadow-only requires shadow configuration".into());
+        };
+        DaemonMode::ShadowOnly(shadow)
+    } else {
+        let service = crate::worker::ServiceClient::new(&profile)?;
+        DaemonMode::Execute(Box::new(ServiceJobs { profile, service }), shadow)
+    };
     let cancellation = Arc::new(AtomicBool::new(false));
     let mut registrations = Vec::with_capacity(2);
     for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
@@ -529,21 +819,31 @@ pub fn worker_daemon_cli_args(arguments: &[String]) -> Result<i32, String> {
             }
         }
     }
-    let jobs = ServiceJobs { profile, service };
     let config = LoopConfig {
         poll_ms: options.poll_ms,
         max_jobs: options.max_jobs,
     };
     let started = std::time::Instant::now();
-    let summary = drive(
-        &jobs,
-        shadow.as_ref().map(|shadow| shadow as &dyn ShadowPort),
-        &config,
-        &cancellation,
-        &|milliseconds| sleep_until_cancelled(&cancellation, milliseconds),
-        &|| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        &mut |message| eprintln!("kiln worker-daemon: {message}"),
-    );
+    let summary = match mode {
+        DaemonMode::ShadowOnly(shadow) => drive_shadow_only(
+            &shadow,
+            &shadow,
+            &config,
+            &cancellation,
+            &|milliseconds| sleep_until_cancelled(&cancellation, milliseconds),
+            &|| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            &mut |message| eprintln!("kiln worker-daemon: {message}"),
+        ),
+        DaemonMode::Execute(jobs, shadow) => drive(
+            jobs.as_ref(),
+            shadow.as_ref().map(|shadow| shadow as &dyn ShadowPort),
+            &config,
+            &cancellation,
+            &|milliseconds| sleep_until_cancelled(&cancellation, milliseconds),
+            &|| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            &mut |message| eprintln!("kiln worker-daemon: {message}"),
+        ),
+    };
     for id in registrations {
         signal_hook::low_level::unregister(id);
     }

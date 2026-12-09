@@ -44,6 +44,9 @@ let
       "--developer-identity"
       (utils.escapeSystemdExecArg shadow.developerIdentity)
     ]
+    ++ lib.optionals shadow.shadowOnly [
+      "--shadow-only"
+    ]
     ++ lib.optionals (shadow.tokenFile != null) [
       "--token-file"
       "%d/github-shadow-token"
@@ -129,6 +132,16 @@ in
         description = "64-character lowercase hex BLAKE3 digest of the developer profile (`--developer-identity`).";
       };
 
+      shadowOnly = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Run in shadow-only mode (`--shadow-only`): poll terminal runs via the
+          developer credential and publish `kiln/ci-shadow` commit statuses
+          without executing worker jobs. Requires `shadowPublication.enable`.
+        '';
+      };
+
       tokenFile = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
@@ -208,6 +221,10 @@ in
         message = "services.kiln.workerDaemon.shadowPublication.developerIdentity must be a 64-character lowercase hex BLAKE3 digest";
       }
       {
+        assertion = !shadow.shadowOnly || shadow.enable;
+        message = "services.kiln.workerDaemon.shadowPublication.shadowOnly requires services.kiln.workerDaemon.shadowPublication.enable";
+      }
+      {
         assertion = !shadow.enable || shadow.tokenFile == null || isAbsolutePath shadow.tokenFile;
         message = "services.kiln.workerDaemon.shadowPublication.tokenFile must be an absolute path when set";
       }
@@ -247,6 +264,7 @@ in
         Restart = "always";
         RestartSec = "5s";
         NoNewPrivileges = true;
+        PrivateTmp = true;
         ProtectSystem = "strict";
         ProtectHome = false;
         ProtectKernelTunables = true;
