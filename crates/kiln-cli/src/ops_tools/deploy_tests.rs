@@ -871,6 +871,18 @@ fn switch_exit_4_evaluation_contracts() {
     );
     assert!(!kiln_fail.ok);
 
+    let transient_switch_ok = evaluate_switch_exit_4(
+        Some(target),
+        target,
+        &[String::from("old-backup.service")],
+        &[
+            String::from("old-backup.service"),
+            String::from("onix-deploy-switch-britton-desktop-42.service"),
+        ],
+    );
+    assert!(transient_switch_ok.ok);
+    assert!(transient_switch_ok.new_failed.is_empty());
+
     let new_fail = evaluate_switch_exit_4(
         Some(target),
         target,

@@ -546,6 +546,7 @@ pub fn evaluate_switch_exit_4(
 
     let new_failed: Vec<String> = post_set
         .difference(&pre_set)
+        .filter(|u| !(u.starts_with("onix-deploy-switch-") && u.ends_with(".service")))
         .map(|s| (*s).to_owned())
         .collect();
     let kiln_failed: Vec<String> = post_set
@@ -677,6 +678,7 @@ pub fn build_switch_script(target_path: &str, deploy_id: &str) -> String {
         String::from("  RC=\"$(tr -d '[:space:]' < \"$RC_FILE\")\""),
         String::from("  rm -f \"$RC_FILE\""),
         String::from("fi"),
+        format!("systemctl reset-failed {unit}.service >/dev/null 2>&1 || true"),
         String::from("if [ -n \"$JCTL_PID\" ]; then"),
         String::from("  sleep 0.2 2>/dev/null || sleep 1"),
         String::from("  cleanup_jctl"),
