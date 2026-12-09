@@ -1157,3 +1157,29 @@ fn hc_window_controls_verify_observed_pane_and_invoke_send_keys_interrupt() {
         ]
     );
 }
+
+#[test]
+fn hc_json_kind_errors_classify_not_found_as_rejected_and_internal_as_unknown() {
+    LazyLock::force(&HC_EXECUTABLE);
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let home = dir.path();
+    let client = HerdrClient::new(hc_inventory(home)).unwrap_or_else(|err| unreachable!("{err}"));
+
+    fs::write(
+        home.join("kill.err"),
+        r#"{"error":{"hint":"see `hc ls --all`","kind":"not_found","message":"no terminal \"t9z\""}}"#,
+    )
+    .unwrap_or_else(|_| unreachable!());
+    let not_found = failure(client.close_workspace("aspen3", "t9z"));
+    assert_eq!(not_found.class, FailureClass::Rejected);
+    assert!(not_found.is_code("not_found"));
+
+    fs::write(
+        home.join("kill.err"),
+        r#"{"error":{"hint":"","kind":"internal","message":"cannot save terminals: registry writer stopped"}}"#,
+    )
+    .unwrap_or_else(|_| unreachable!());
+    let internal = failure(client.close_workspace("aspen3", "t9z"));
+    assert_eq!(internal.class, FailureClass::Unknown);
+    assert!(internal.is_code("internal"));
+}

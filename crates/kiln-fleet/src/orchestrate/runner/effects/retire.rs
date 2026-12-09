@@ -79,7 +79,20 @@ impl super::super::cycle::Dispatcher {
         now_ms: u64,
     ) -> Result<(), String> {
         if let Some(workspace) = &session.workspace {
-            let closure = herdr.close_workspace(&session.machine, &workspace.herdr_workspace);
+            let target =
+                if workspace.herdr_workspace == kiln_adapter_herdr::HC_DEFAULT_WORKSPACE_ID {
+                    if !workspace.pane.is_empty() {
+                        workspace.pane.as_str()
+                    } else {
+                        session
+                            .agent_name
+                            .as_deref()
+                            .unwrap_or(&workspace.herdr_workspace)
+                    }
+                } else {
+                    workspace.herdr_workspace.as_str()
+                };
+            let closure = herdr.close_workspace(&session.machine, target);
             let close_result = if is_explicit_unknown {
                 verify_explicit_closure(herdr, session, closure)
             } else {

@@ -19,7 +19,7 @@ pub use client::{
     AgentObservation, AgentStatus, CreatedWorktree, FailureClass, HerdrAgent, HerdrClient,
     HerdrFailure, HerdrPane, PaneScroll, PaneSize, StartedAgent, WorktreeEntry,
 };
-pub use hc::hc_run_args_with_dev_shell;
+pub use hc::{HC_DEFAULT_WORKSPACE_ID, hc_run_args_with_dev_shell};
 pub use inventory::{
     AgentKind, AgentSlots, HerdrBackend, HerdrEnvironment, HerdrInventory, HerdrMachine,
     INVENTORY_SCHEMA, detect_backend_from_executable,

@@ -247,6 +247,7 @@ struct ErrorEnvelope {
 
 #[derive(Deserialize)]
 struct ErrorBody {
+    #[serde(alias = "kind")]
     code: String,
     message: String,
 }
@@ -1776,7 +1777,9 @@ fn classify_hc_exit(output: &ExecutionOutput, effect: Effect, remote: bool) -> H
     if let Some(ref line) = text {
         let lower = line.to_ascii_lowercase();
         if lower.contains("not found")
+            || lower.contains("not_found")
             || lower.contains("no such terminal")
+            || lower.contains("no terminal ")
             || lower.contains("unknown terminal")
         {
             return HerdrFailure {
@@ -1868,7 +1871,9 @@ fn classify_exit(output: &ExecutionOutput, effect: Effect, remote: bool) -> Herd
 fn class_for_code(code: &str, effect: Effect, remote: bool) -> FailureClass {
     match code {
         codes::SERVER_NOT_RUNNING => FailureClass::Unavailable,
-        codes::TIMEOUT | codes::AGENT_PROMPT_STALLED | codes::AGENT_NOT_READY => effect.uncertain(),
+        codes::TIMEOUT | codes::AGENT_PROMPT_STALLED | codes::AGENT_NOT_READY | "internal" => {
+            effect.uncertain()
+        }
         connection
             if ["unavailable", "unreachable", "connect"]
                 .iter()
