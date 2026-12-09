@@ -1,7 +1,8 @@
 use std::io::Read;
 
 const READ_BYTES: usize = 8192;
-const FLUSH_INTERVAL_MS: u64 = 100;
+const INITIAL_FLUSH_INTERVAL_MS: u64 = 100;
+const STEADY_FLUSH_INTERVAL_MS: u64 = 5_000;
 const READ_INTERVAL_MS: u64 = 20;
 const READ_INTERVAL: std::time::Duration = std::time::Duration::from_millis(READ_INTERVAL_MS);
 
@@ -184,7 +185,12 @@ pub(super) fn drain(
             .mono_ms()
             .saturating_sub(state.last_flush_ms)
             .max(state.idle_ms);
-        if !state.pending.is_empty() && elapsed_ms >= FLUSH_INTERVAL_MS {
+        let flush_interval_ms = if state.has_sent {
+            STEADY_FLUSH_INTERVAL_MS
+        } else {
+            INITIAL_FLUSH_INTERVAL_MS
+        };
+        if !state.pending.is_empty() && elapsed_ms >= flush_interval_ms {
             flush_pending(spec, &mut state, &sender, false)?;
         }
     }
