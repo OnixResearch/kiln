@@ -200,6 +200,107 @@ pub fn hc_kill_args(machine: &HerdrMachine, target: &str) -> Vec<String> {
     vec!["kill".to_owned(), hc_address(machine, target)]
 }
 
+/// Build `hc exec [--on <alias>] -- git -C <checkout> worktree list --porcelain` arguments.
+#[must_use]
+pub fn hc_worktree_list_args(machine: &HerdrMachine, checkout: &str) -> Vec<String> {
+    let mut args = vec!["exec".to_owned()];
+    if let Some(alias) = &machine.herdr_machine {
+        args.push("--on".to_owned());
+        args.push(alias.clone());
+    }
+    args.extend([
+        "--".to_owned(),
+        "git".to_owned(),
+        "-C".to_owned(),
+        checkout.to_owned(),
+        "worktree".to_owned(),
+        "list".to_owned(),
+        "--porcelain".to_owned(),
+    ]);
+    args
+}
+
+/// Build `hc exec [--on <alias>] -- git -C <checkout> worktree add -B <branch> <path> <base>` arguments.
+#[must_use]
+pub fn hc_worktree_add_args(
+    machine: &HerdrMachine,
+    checkout: &str,
+    branch: &str,
+    path: &str,
+    base: &str,
+) -> Vec<String> {
+    let mut args = vec!["exec".to_owned()];
+    if let Some(alias) = &machine.herdr_machine {
+        args.push("--on".to_owned());
+        args.push(alias.clone());
+    }
+    args.extend([
+        "--".to_owned(),
+        "git".to_owned(),
+        "-C".to_owned(),
+        checkout.to_owned(),
+        "worktree".to_owned(),
+        "add".to_owned(),
+        "-B".to_owned(),
+        branch.to_owned(),
+        path.to_owned(),
+        base.to_owned(),
+    ]);
+    args
+}
+
+/// Parse `git worktree list --porcelain` output into bounded [`WorktreeEntry`] records.
+///
+/// # Errors
+/// Returns `FailureClass::Rejected` if the parsed worktree count exceeds `max_entries`.
+pub(crate) fn parse_git_worktree_porcelain(
+    stdout: &[u8],
+    max_entries: usize,
+) -> Result<Vec<crate::client::WorktreeEntry>, HerdrFailure> {
+    let text = String::from_utf8_lossy(stdout);
+    let mut entries = Vec::new();
+    let mut current_path: Option<String> = None;
+    let mut current_branch: Option<String> = None;
+
+    let flush = |entries: &mut Vec<crate::client::WorktreeEntry>,
+                 path: &mut Option<String>,
+                 branch: &mut Option<String>|
+     -> Result<(), HerdrFailure> {
+        if let Some(worktree_path) = path.take() {
+            if entries.len() >= max_entries {
+                return Err(HerdrFailure::rejected(
+                    "herdr worktree list exceeds its bound",
+                ));
+            }
+            entries.push(crate::client::WorktreeEntry {
+                path: worktree_path,
+                branch: branch.take(),
+                open_workspace_id: None,
+            });
+        } else {
+            *branch = None;
+        }
+        Ok(())
+    };
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            flush(&mut entries, &mut current_path, &mut current_branch)?;
+            continue;
+        }
+        if let Some(path) = trimmed.strip_prefix("worktree ") {
+            flush(&mut entries, &mut current_path, &mut current_branch)?;
+            current_path = Some(path.to_owned());
+        } else if let Some(ref_name) = trimmed.strip_prefix("branch ") {
+            let stripped = ref_name.strip_prefix("refs/heads/").unwrap_or(ref_name);
+            current_branch = Some(stripped.to_owned());
+        }
+    }
+    flush(&mut entries, &mut current_path, &mut current_branch)?;
+    Ok(entries)
+}
+
 #[derive(Debug, Deserialize)]
 struct HcLsResponse {
     #[serde(default)]

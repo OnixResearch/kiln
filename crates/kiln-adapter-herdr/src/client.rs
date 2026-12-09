@@ -28,7 +28,8 @@ use crate::hc::{
     HC_LIVE_STATE, agent_from_hc_get, decode_hc_agent_list, decode_hc_get, decode_hc_pane_list,
     decode_hc_read, decode_hc_run_output, enrich_pane_from_hc_get, hc_get_args, hc_interrupt_args,
     hc_keys_args, hc_kill_args, hc_ls_args, hc_read_args, hc_run_args, hc_run_args_with_dev_shell,
-    hc_send_args, observation_from_hc_get, validate_window_keys, validate_window_text,
+    hc_send_args, hc_worktree_add_args, hc_worktree_list_args, observation_from_hc_get,
+    parse_git_worktree_porcelain, validate_window_keys, validate_window_text,
 };
 pub use crate::hc::{MAX_WINDOW_KEY_BYTES, MAX_WINDOW_KEYS, MAX_WINDOW_TEXT_BYTES};
 use crate::inventory::{
@@ -779,11 +780,6 @@ impl HerdrClient {
         attempt: &ContentId,
     ) -> Result<CreatedWorktree, HerdrFailure> {
         let machine = self.machine(machine)?;
-        if self.inventory.effective_backend() == HerdrBackend::Hc {
-            return Err(HerdrFailure::rejected(
-                "hc backend does not support herdr worktree operations",
-            ));
-        }
         let checkout = machine.checkout(repository).ok_or_else(|| {
             HerdrFailure::rejected(format!(
                 "repository {} is not configured on machine {}",
@@ -805,41 +801,58 @@ impl HerdrClient {
             return Err(HerdrFailure::rejected("worktree path is invalid"));
         }
         let label = format!("{AGENT_NAME_PREFIX}{short}");
-        let args = [
-            "worktree",
-            "create",
-            "--cwd",
-            checkout,
-            "--branch",
-            branch,
-            "--base",
-            base,
-            "--path",
-            &path,
-            "--label",
-            &label,
-            "--no-focus",
-        ];
-        let stdout = self.execute(machine, &args, Effect::Mutation, self.timeout())?;
-        let created: WorktreeCreated = decode(&stdout, "worktree_created", Effect::Mutation)?;
-        if created.worktree.path != path || created.worktree.branch.as_deref() != Some(branch) {
-            return Err(HerdrFailure::new(
-                FailureClass::Unknown,
-                "herdr created a worktree other than the one requested",
-            ));
+        match self.inventory.effective_backend() {
+            HerdrBackend::Herdr => {
+                let args = [
+                    "worktree",
+                    "create",
+                    "--cwd",
+                    checkout,
+                    "--branch",
+                    branch,
+                    "--base",
+                    base,
+                    "--path",
+                    &path,
+                    "--label",
+                    &label,
+                    "--no-focus",
+                ];
+                let stdout = self.execute(machine, &args, Effect::Mutation, self.timeout())?;
+                let created: WorktreeCreated =
+                    decode(&stdout, "worktree_created", Effect::Mutation)?;
+                if created.worktree.path != path || created.worktree.branch.as_deref() != Some(branch)
+                {
+                    return Err(HerdrFailure::new(
+                        FailureClass::Unknown,
+                        "herdr created a worktree other than the one requested",
+                    ));
+                }
+                if !handle(&created.workspace.workspace_id) || !handle(&created.root_pane.pane_id) {
+                    return Err(HerdrFailure::new(
+                        FailureClass::Unknown,
+                        "herdr worktree response carries invalid handles",
+                    ));
+                }
+                Ok(CreatedWorktree {
+                    workspace_id: created.workspace.workspace_id,
+                    pane_id: created.root_pane.pane_id,
+                    path,
+                    branch: branch.to_owned(),
+                })
+            }
+            HerdrBackend::Hc => {
+                let args = hc_worktree_add_args(machine, checkout, branch, &path, base);
+                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                let _stdout = self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())?;
+                Ok(CreatedWorktree {
+                    workspace_id: label,
+                    pane_id: path.clone(),
+                    path,
+                    branch: branch.to_owned(),
+                })
+            }
         }
-        if !handle(&created.workspace.workspace_id) || !handle(&created.root_pane.pane_id) {
-            return Err(HerdrFailure::new(
-                FailureClass::Unknown,
-                "herdr worktree response carries invalid handles",
-            ));
-        }
-        Ok(CreatedWorktree {
-            workspace_id: created.workspace.workspace_id,
-            pane_id: created.root_pane.pane_id,
-            path,
-            branch: branch.to_owned(),
-        })
     }
 
     /// List the Git worktrees of one configured checkout; used to reconcile
@@ -853,11 +866,6 @@ impl HerdrClient {
         repository: &str,
     ) -> Result<Vec<WorktreeEntry>, HerdrFailure> {
         let machine = self.machine(machine)?;
-        if self.inventory.effective_backend() == HerdrBackend::Hc {
-            return Err(HerdrFailure::rejected(
-                "hc backend does not support herdr worktree operations",
-            ));
-        }
         let checkout = machine.checkout(repository).ok_or_else(|| {
             HerdrFailure::rejected(format!(
                 "repository {} is not configured on machine {}",
@@ -865,23 +873,33 @@ impl HerdrClient {
                 machine.label
             ))
         })?;
-        let args = ["worktree", "list", "--cwd", checkout];
-        let stdout = self.execute(machine, &args, Effect::Read, self.timeout())?;
-        let list: WorktreeList = decode(&stdout, "worktree_list", Effect::Read)?;
-        if list.worktrees.len() > MAX_LISTED_WORKTREES {
-            return Err(HerdrFailure::rejected(
-                "herdr worktree list exceeds its bound",
-            ));
+        match self.inventory.effective_backend() {
+            HerdrBackend::Herdr => {
+                let args = ["worktree", "list", "--cwd", checkout];
+                let stdout = self.execute(machine, &args, Effect::Read, self.timeout())?;
+                let list: WorktreeList = decode(&stdout, "worktree_list", Effect::Read)?;
+                if list.worktrees.len() > MAX_LISTED_WORKTREES {
+                    return Err(HerdrFailure::rejected(
+                        "herdr worktree list exceeds its bound",
+                    ));
+                }
+                Ok(list
+                    .worktrees
+                    .into_iter()
+                    .map(|worktree| WorktreeEntry {
+                        path: worktree.path,
+                        branch: worktree.branch,
+                        open_workspace_id: worktree.open_workspace_id,
+                    })
+                    .collect())
+            }
+            HerdrBackend::Hc => {
+                let args = hc_worktree_list_args(machine, checkout);
+                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                let stdout = self.execute(machine, &arg_refs, Effect::Read, self.timeout())?;
+                parse_git_worktree_porcelain(&stdout, MAX_LISTED_WORKTREES)
+            }
         }
-        Ok(list
-            .worktrees
-            .into_iter()
-            .map(|worktree| WorktreeEntry {
-                path: worktree.path,
-                branch: worktree.branch,
-                open_workspace_id: worktree.open_workspace_id,
-            })
-            .collect())
     }
 
     /// Provision a first-class Jujutsu workspace via `jj workspace add --name <slug> <path>`

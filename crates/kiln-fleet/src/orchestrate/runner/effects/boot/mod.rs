@@ -207,10 +207,14 @@ impl super::super::cycle::Dispatcher {
             let worktrees = herdr
                 .list_worktrees(&spec.machine.label, &spec.work.repository)
                 .map_err(|failure| failure.to_string())?;
+            let is_hc = herdr.inventory().effective_backend()
+                == kiln_adapter_herdr::HerdrBackend::Hc;
             if !worktrees.iter().any(|tree| {
                 tree.path == spec.path
                     && tree.branch.as_deref() == Some(spec.branch.as_str())
-                    && tree.open_workspace_id.as_deref() == Some(agent.workspace_id.as_str())
+                    && (is_hc
+                        || tree.open_workspace_id.as_deref()
+                            == Some(agent.workspace_id.as_str()))
             }) {
                 return Err(
                     "listed agent has no matching explicit worktree and workspace observation"

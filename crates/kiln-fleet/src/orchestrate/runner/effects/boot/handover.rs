@@ -31,27 +31,43 @@ impl super::super::super::cycle::Dispatcher {
                 "env_count": boot_env_entries.len(),
             }),
         );
-        if let Err(failure) =
-            herdr.start_agent(&spec.machine.label, &created.pane_id, &spec.name, spec.kind)
-        {
-            if failure.class == kiln_adapter_herdr::FailureClass::Rejected
-                && let Err(close_error) =
-                    herdr.close_workspace(&spec.machine.label, &created.workspace_id)
-            {
-                crate::log::warn(
-                    "dispatch.workspace_cleanup_failed",
-                    serde_json::json!({
-                        "machine": spec.machine.label,
-                        "workspace": created.workspace_id,
-                        "error": close_error.to_string(),
-                    }),
-                );
-            }
-            return self.start_failure(&spec.session, &failure, now_ms);
-        }
-        let workspace = kiln_fleet_core::SessionWorkspace::new(
-            &created.workspace_id,
+        let started = match herdr.start_agent(
+            &spec.machine.label,
             &created.pane_id,
+            &spec.name,
+            spec.kind,
+        ) {
+            Ok(started) => started,
+            Err(failure) => {
+                if failure.class == kiln_adapter_herdr::FailureClass::Rejected
+                    && let Err(close_error) =
+                        herdr.close_workspace(&spec.machine.label, &created.workspace_id)
+                {
+                    crate::log::warn(
+                        "dispatch.workspace_cleanup_failed",
+                        serde_json::json!({
+                            "machine": spec.machine.label,
+                            "workspace": created.workspace_id,
+                            "error": close_error.to_string(),
+                        }),
+                    );
+                }
+                return self.start_failure(&spec.session, &failure, now_ms);
+            }
+        };
+        let workspace_id = if started.agent.workspace_id.is_empty() {
+            created.workspace_id.as_str()
+        } else {
+            started.agent.workspace_id.as_str()
+        };
+        let pane_id = if started.agent.pane_id.is_empty() {
+            created.pane_id.as_str()
+        } else {
+            started.agent.pane_id.as_str()
+        };
+        let workspace = kiln_fleet_core::SessionWorkspace::new(
+            workspace_id,
+            pane_id,
             &created.path,
             &created.branch,
             &spec.base,

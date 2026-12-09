@@ -1020,11 +1020,11 @@ fn hc_backend_fails_unsupported_and_missing_targets_cleanly() {
     let home = dir.path();
     let client = HerdrClient::new(hc_inventory(home)).unwrap_or_else(|err| unreachable!("{err}"));
 
-    // Worktree operations are unsupported on hc and must fail before spawning.
+    // Invalid worktree arguments on hc must fail closed before spawning.
     assert_eq!(
         failure(client.create_worktree(
             "britton-desktop",
-            "OnixResearch/kiln",
+            "other/repo",
             BRANCH,
             BASE,
             &attempt()
@@ -1033,10 +1033,61 @@ fn hc_backend_fails_unsupported_and_missing_targets_cleanly() {
         FailureClass::Rejected
     );
     assert_eq!(
-        failure(client.list_worktrees("britton-desktop", "OnixResearch/kiln")).class,
+        failure(client.create_worktree(
+            "britton-desktop",
+            "OnixResearch/kiln",
+            "-bad",
+            BASE,
+            &attempt()
+        ))
+        .class,
+        FailureClass::Rejected
+    );
+    assert_eq!(
+        failure(client.list_worktrees("britton-desktop", "other/repo")).class,
         FailureClass::Rejected
     );
     assert!(!home.join("hc-argv.log").exists());
+
+    // Valid hc worktree create and list invoke `hc exec -- git -C <checkout> worktree ...`.
+    fs::write(home.join("exec.out"), "").unwrap_or_else(|_| unreachable!());
+    let created = client
+        .create_worktree("aspen3", "OnixResearch/kiln", BRANCH, BASE, &attempt())
+        .unwrap_or_else(|err| unreachable!("hc create_worktree must succeed: {err}"));
+    let attempt_id = attempt();
+    let short = attempt_id.as_str().get(..12).unwrap_or_default();
+    let expected_path = format!("/srv/kiln/worktrees/{short}");
+    assert_eq!(created.path, expected_path);
+    assert_eq!(created.pane_id, expected_path);
+    assert_eq!(created.branch, BRANCH);
+
+    fs::write(
+        home.join("exec.out"),
+        format!(
+            "worktree /srv/kiln\nHEAD {BASE}\nbranch refs/heads/main\n\nworktree {expected_path}\nHEAD {BASE}\nbranch refs/heads/{BRANCH}\n"
+        ),
+    )
+    .unwrap_or_else(|_| unreachable!());
+    let listed = client
+        .list_worktrees("aspen3", "OnixResearch/kiln")
+        .unwrap_or_else(|err| unreachable!("hc list_worktrees must succeed: {err}"));
+    assert_eq!(listed.len(), 2);
+    assert!(
+        listed
+            .iter()
+            .any(|tree| tree.path == expected_path && tree.branch.as_deref() == Some(BRANCH))
+    );
+    let argv_log = fs::read_to_string(home.join("hc-argv.log")).unwrap_or_else(|_| unreachable!());
+    assert!(
+        argv_log.contains(&format!(
+            "exec --on aspen3 -- git -C /srv/kiln/src/kiln worktree add -B {BRANCH} {expected_path} {BASE}"
+        )),
+        "{argv_log}"
+    );
+    assert!(
+        argv_log.contains("exec --on aspen3 -- git -C /srv/kiln/src/kiln worktree list --porcelain"),
+        "{argv_log}"
+    );
 
     // Missing terminal on status maps to AgentObservation::Gone.
     fs::write(home.join("get.err"), "error: terminal not found\n")
