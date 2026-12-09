@@ -1,0 +1,6 @@
+{
+  "depends_on": [
+    "harden-fleet-deploy-and-diagnostics",
+    "move-running-guest-workloads"
+  ]
+}
