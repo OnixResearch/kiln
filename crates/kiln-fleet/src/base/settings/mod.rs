@@ -271,6 +271,18 @@ pub struct FleetConfig {
         skip_serializing_if = "std::collections::BTreeMap::is_empty"
     )]
     pub iroh_peers: std::collections::BTreeMap<String, String>,
+    /// Opt-in real Iroh QUIC listener alongside (or instead of in `iroh_only` mode) TCP.
+    #[serde(
+        default = "crate::runtime::default_false",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub iroh_listen: bool,
+    /// Optional absolute path to a persisted 32-byte (or 64-hex) Iroh Ed25519 secret key.
+    #[serde(
+        default = "crate::runtime::default_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub iroh_secret_key_path: Option<std::path::PathBuf>,
     /// Source file path populated by [`FleetConfig::load`] for live disk reloads.
     #[serde(skip)]
     pub source_path: Option<std::path::PathBuf>,

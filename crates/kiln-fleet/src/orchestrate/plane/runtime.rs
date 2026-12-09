@@ -235,38 +235,97 @@ async fn supervise(supervision: Supervision) -> Result<(), String> {
     } = supervision;
     let clock = service.clock;
 
-    let server = match crate::service::net::serve_async_many_with_config(
-        &addresses,
-        Arc::clone(&service),
-        limits,
-        crate::service::net::default_pool_config(),
-        crate::service::net::default_watch_config(),
-    )
-    .await
+    let (tcp_server, shared_pool, shared_watch_hub) = if addresses.is_empty()
+        && service.config.iroh_listen
     {
-        Ok(server) => server,
-        Err(error) => {
-            status.set_component(PlaneComponent::Api, ComponentState::Failed, clock());
-            stop.store(true, Ordering::Release);
-            if let Some(setup) = triggers {
-                stop_actor(setup.actor).await;
+        let pool = kiln_http_shell::blocking_pool::BlockingPool::with_config(
+            crate::service::net::default_pool_config(),
+        );
+        let watch_hub = kiln_http_shell::watch_hub::WatchHub::with_config(
+            crate::service::net::default_watch_config(),
+        );
+        service.set_watch_hub(watch_hub.clone());
+        (None, pool, watch_hub)
+    } else {
+        let server = match crate::service::net::serve_async_many_with_config(
+            &addresses,
+            Arc::clone(&service),
+            limits,
+            crate::service::net::default_pool_config(),
+            crate::service::net::default_watch_config(),
+        )
+        .await
+        {
+            Ok(server) => server,
+            Err(error) => {
+                status.set_component(PlaneComponent::Api, ComponentState::Failed, clock());
+                stop.store(true, Ordering::Release);
+                if let Some(setup) = triggers {
+                    stop_actor(setup.actor).await;
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
+        let pool = server.blocking_pool().clone();
+        let watch_hub = server.watch_hub().clone();
+        (Some(server), pool, watch_hub)
     };
-    status.record_bound(
-        server
-            .local_addrs()
-            .iter()
-            .map(ToString::to_string)
-            .collect(),
-    );
+
+    let iroh_server = if service.config.iroh_listen {
+        let iroh_config = match crate::service::net::IrohServerConfig::from_fleet_config(
+            &service.config,
+        ) {
+            Ok(config) => config,
+            Err(error) => {
+                status.set_component(PlaneComponent::Api, ComponentState::Failed, clock());
+                stop.store(true, Ordering::Release);
+                if let Some(server) = tcp_server {
+                    let _ = server.shutdown().await;
+                }
+                if let Some(setup) = triggers {
+                    stop_actor(setup.actor).await;
+                }
+                return Err(error);
+            }
+        };
+        match crate::service::net::IrohFleetServer::bind(
+            Arc::clone(&service),
+            Some(shared_pool.clone()),
+            iroh_config,
+        )
+        .await
+        {
+            Ok(iroh_server) => Some(iroh_server),
+            Err(error) => {
+                status.set_component(PlaneComponent::Api, ComponentState::Failed, clock());
+                stop.store(true, Ordering::Release);
+                if let Some(server) = tcp_server {
+                    let _ = server.shutdown().await;
+                }
+                if let Some(setup) = triggers {
+                    stop_actor(setup.actor).await;
+                }
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut bound_addrs: Vec<String> = tcp_server
+        .as_ref()
+        .map(|server| server.local_addrs().iter().map(ToString::to_string).collect())
+        .unwrap_or_default();
+    if let Some(iroh) = &iroh_server {
+        bound_addrs.push(format!("iroh://{}", iroh.endpoint_id().to_hex()));
+    }
+    status.record_bound(bound_addrs.clone());
     status.set_component(PlaneComponent::Api, ComponentState::Running, clock());
 
     let (task_stop_tx, task_stop_rx) = tokio::sync::watch::channel(false);
     let observer = tokio::spawn(watch_observer(
         Arc::clone(&service),
-        server.watch_hub().clone(),
+        shared_watch_hub.clone(),
         Arc::clone(&status),
         task_stop_rx.clone(),
     ));
@@ -314,7 +373,8 @@ async fn supervise(supervision: Supervision) -> Result<(), String> {
             "mode": "unified",
             "machine": service.config.machine,
             "listen": service.config.listen,
-            "bound": server.local_addrs().iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "bound": bound_addrs,
+            "iroh_endpoint_id": iroh_server.as_ref().map(|iroh| iroh.endpoint_id().to_hex()),
             "dispatch": service.config.dispatch.enabled,
             "transport": "async",
             "wal": has_wal,
@@ -381,7 +441,17 @@ async fn supervise(supervision: Supervision) -> Result<(), String> {
             status.set_component(PlaneComponent::CiTriggers, ComponentState::Stopped, clock());
         }
     }
-    let shutdown_result = server.shutdown().await;
+    if let Some(iroh) = iroh_server {
+        iroh.shutdown().await;
+    }
+    let shutdown_result = match tcp_server {
+        Some(server) => server.shutdown().await,
+        None => {
+            shared_watch_hub.close();
+            shared_pool.close();
+            Ok(())
+        }
+    };
     status.set_component(PlaneComponent::Api, ComponentState::Stopped, clock());
     match (failure, shutdown_result) {
         (Some(failure), _) => Err(failure),

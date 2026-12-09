@@ -4140,6 +4140,7 @@ dependencies = [
  "getrandom 0.3.4",
  "hcloud",
  "host-control-core",
+ "iroh",
  "iroh-metrics",
  "iroh-tickets",
  "kiln-adapter-basalt",

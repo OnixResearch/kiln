@@ -188,7 +188,11 @@ impl super::FleetConfig {
     }
 
     fn validate_listen(&self) -> Result<(), String> {
-        if self.listen.is_empty() || self.listen.len() > super::MAX_LISTEN_ADDRESSES {
+        let allow_empty_tcp = self.iroh_listen
+            && self.transport_policy == kiln_fleet_core::iroh_peer::TransportPolicy::IrohOnly;
+        if (!allow_empty_tcp && self.listen.is_empty())
+            || self.listen.len() > super::MAX_LISTEN_ADDRESSES
+        {
             return Err(format!(
                 "listen must name 1 to {} addresses",
                 super::MAX_LISTEN_ADDRESSES

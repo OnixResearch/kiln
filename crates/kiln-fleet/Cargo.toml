@@ -31,6 +31,7 @@ ed25519-dalek.workspace = true
 getrandom.workspace = true
 hcloud = { workspace = true, optional = true }
 host-control-core = { workspace = true, features = ["serde"] }
+iroh.workspace = true
 iroh-metrics.workspace = true
 iroh-tickets.workspace = true
 kiln-adapter-herdr.workspace = true

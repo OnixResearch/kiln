@@ -66,6 +66,9 @@ impl super::FleetConfig {
         if let Some(key_path) = &self.workload_identity_key_path {
             super::rules::absolute(key_path, "workload_identity_key_path")?;
         }
+        if let Some(key_path) = &self.iroh_secret_key_path {
+            super::rules::absolute(key_path, "iroh_secret_key_path")?;
+        }
         if let Some(issuer) = &self.workload_identity_issuer {
             let _doc = kiln_fleet_core::workload_identity::build_oidc_discovery(issuer)
                 .map_err(|diag| format!("workload_identity_issuer: {}", diag.message))?;
