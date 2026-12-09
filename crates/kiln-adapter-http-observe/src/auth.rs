@@ -181,37 +181,18 @@ pub fn body_digest(body: &[u8]) -> String {
 }
 
 fn decode_hex(value: &str) -> ObserveResult<[u8; 32]> {
-    let bytes = value.as_bytes();
-    if bytes.len() != 64 {
+    if value.len() != kiln_types::BLAKE3_HEX_BYTES {
         return Err(ObserveError::new(
             "invalid_principal",
             "hex principal must contain 64 characters",
         ));
     }
-    let mut output = [0_u8; 32];
-    let mut index = 0;
-    while index < output.len() {
-        let high = hex_value(*bytes.get(index * 2).unwrap_or(&b'0'))?;
-        let low = hex_value(*bytes.get(index * 2 + 1).unwrap_or(&b'0'))?;
-        let slot = output.get_mut(index).ok_or_else(|| {
-            ObserveError::new("invalid_principal", "hex principal range is invalid")
-        })?;
-        *slot = (high << 4) | low;
-        index += 1;
-    }
-    Ok(output)
-}
-
-fn hex_value(byte: u8) -> ObserveResult<u8> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err(ObserveError::new(
+    kiln_types::decode_hex_32(value).ok_or_else(|| {
+        ObserveError::new(
             "invalid_principal",
             "principal contains a non-hexadecimal character",
-        )),
-    }
+        )
+    })
 }
 
 fn base58_decode(value: &str) -> ObserveResult<Vec<u8>> {

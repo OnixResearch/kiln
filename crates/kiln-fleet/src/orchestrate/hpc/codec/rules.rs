@@ -206,7 +206,7 @@ pub(in super::super) fn validate_slurm_job_lookup_id(
 }
 
 pub(in super::super) fn is_blake3_hex_id(raw: &str) -> bool {
-    raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+    kiln_types::is_valid_blake3_hex(raw)
 }
 
 pub(in super::super) fn extract_numeric_job_id(raw: &str) -> Option<&str> {

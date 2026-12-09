@@ -273,12 +273,5 @@ pub(super) fn default_cairn_verification_profile()
 }
 
 fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> String {
-    if value.len() <= max_bytes {
-        return value.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !value.is_char_boundary(end) {
-        end = end.saturating_sub(1);
-    }
-    value.get(..end).map_or_else(String::new, str::to_owned)
+    kiln_types::truncate_utf8(value, max_bytes)
 }

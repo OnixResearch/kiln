@@ -247,16 +247,5 @@ pub(super) fn sanitize_error(raw: &str) -> String {
 }
 
 pub(super) fn truncate_utf8(input: &str, max_bytes: usize) -> String {
-    if input.len() <= max_bytes {
-        return input.to_owned();
-    }
-    let mut end = 0_usize;
-    for (idx, ch) in input.char_indices() {
-        let next = idx + ch.len_utf8();
-        if next > max_bytes {
-            break;
-        }
-        end = next;
-    }
-    input.get(..end).unwrap_or("").to_owned()
+    kiln_types::truncate_utf8(input, max_bytes)
 }

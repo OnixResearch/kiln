@@ -166,14 +166,7 @@ pub(crate) fn default_operator_verification_profile() -> ContentId {
 }
 
 pub(crate) fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> String {
-    if value.len() <= max_bytes {
-        return value.to_owned();
-    }
-    let mut end = max_bytes;
-    while !value.is_char_boundary(end) && end > 0 {
-        end -= 1;
-    }
-    value.get(..end).unwrap_or_default().to_owned()
+    kiln_types::truncate_utf8(value, max_bytes)
 }
 
 pub(crate) fn remediation_attempt_key(fingerprint: &str, attempt_number: u32) -> String {

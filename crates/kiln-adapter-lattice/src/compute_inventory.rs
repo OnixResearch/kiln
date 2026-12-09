@@ -37,7 +37,6 @@ pub const MAX_COMPUTE_ITEMS: usize = 128;
 /// Producer token bound (`molten_core::compute_capacity::MAX_TEXT`).
 const MAX_TOKEN_BYTES: usize = 256;
 const REFERENCE_PREFIX: &str = "blake3:";
-const REFERENCE_HEX_BYTES: usize = 64;
 pub const EXECUTION_ALLOCATION_KIND: &str = "execution-allocation";
 pub const SERVING_ALLOCATION_KIND: &str = "serving-deployment-allocation";
 /// Pool amounts the observation never carries.
@@ -249,12 +248,9 @@ fn is_token(value: &str) -> bool {
 }
 
 fn is_reference(value: &str) -> bool {
-    value.strip_prefix(REFERENCE_PREFIX).is_some_and(|digest| {
-        digest.len() == REFERENCE_HEX_BYTES
-            && digest
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    })
+    value
+        .strip_prefix(REFERENCE_PREFIX)
+        .is_some_and(kiln_types::is_valid_lowercase_blake3_hex)
 }
 
 fn references(values: &[String]) -> Result<(), &'static str> {

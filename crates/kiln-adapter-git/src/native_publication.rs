@@ -378,11 +378,7 @@ fn sha256_hex_matches(actual: &[u8], expected: &str) -> bool {
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
+    kiln_types::decode_lowercase_hex_nibble(byte)
 }
 
 fn valid_ref(reference: &str) -> bool {

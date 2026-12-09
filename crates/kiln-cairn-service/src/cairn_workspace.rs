@@ -1524,14 +1524,7 @@ struct BuiltCairnObservation {
 }
 
 fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> String {
-    if value.len() <= max_bytes {
-        return value.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    value[..end].to_owned()
+    kiln_types::truncate_utf8(value, max_bytes)
 }
 
 fn build_cairn_observation(

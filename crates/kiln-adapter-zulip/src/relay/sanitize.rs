@@ -188,28 +188,7 @@ const TRUNCATION_SUFFIX_BYTES: u32 = 16;
 /// multi-byte scalar value.
 #[must_use]
 pub fn truncate_utf8_bytes(input: &str, max_bytes: u32) -> String {
-    let mut used_bytes: u32 = 0;
-    let mut end: usize = 0;
-    let mut is_truncated = false;
-    for (idx, ch) in input.char_indices() {
-        let ch_bytes: u32 = match ch.len_utf8() {
-            1 => 1,
-            2 => 2,
-            3 => 3,
-            _ => 4,
-        };
-        let next_used = used_bytes.saturating_add(ch_bytes);
-        if next_used > max_bytes {
-            is_truncated = true;
-            break;
-        }
-        used_bytes = next_used;
-        end = idx + ch.len_utf8();
-    }
-    if !is_truncated {
-        return input.to_owned();
-    }
-    input.get(..end).unwrap_or("").to_owned()
+    kiln_types::truncate_utf8(input, usize::try_from(max_bytes).unwrap_or(usize::MAX))
 }
 
 /// Format a deterministic, sanitized single-line Zulip topic bounded to `max_topic_bytes`.

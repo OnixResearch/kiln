@@ -355,26 +355,7 @@ pub fn ucan_request_binding(
 }
 
 fn decode_hex(value: &str) -> Result<Vec<u8>, ()> {
-    if value.len() != 64 {
-        return Err(());
-    }
-    let bytes = value.as_bytes();
-    let mut output = Vec::with_capacity(32);
-    let mut index = 0;
-    while index < 32 {
-        let high = hex_value(*bytes.get(index * 2).ok_or(())?).ok_or(())?;
-        let low = hex_value(*bytes.get(index * 2 + 1).ok_or(())?).ok_or(())?;
-        output.push((high << 4) | low);
-        index += 1;
-    }
-    Ok(output)
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+    kiln_types::decode_hex_32(value)
+        .map(|bytes| bytes.to_vec())
+        .ok_or(())
 }

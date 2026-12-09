@@ -855,11 +855,7 @@ fn take_text(rest: &[u8]) -> Option<(String, &[u8])> {
 }
 
 const fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
+    kiln_types::decode_lowercase_hex_nibble(byte)
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {

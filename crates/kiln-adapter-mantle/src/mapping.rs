@@ -864,10 +864,7 @@ fn count_metric(name: &str, value: usize) -> PortResult<MetricObservation> {
 }
 
 fn is_blake3_hex(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    kiln_types::is_valid_lowercase_blake3_hex(value)
 }
 
 pub(crate) fn shell_outcome(

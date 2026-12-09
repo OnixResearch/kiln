@@ -18,9 +18,11 @@ mod tests;
 
 pub use crate::digest::{Alias, ContentId, ExternalRef, encode_framed_parts, push_framed_bytes};
 pub use crate::scalars::{
-    BoundedText, ByteBound, bound_equals_u16, bounded_ascii_token, bounded_line, is_nonzero_bound,
-    is_valid_blake3_hex, is_valid_repository_slug, short_id, slice_get, slice_get_mut,
-    validate_bounded_ascii_token, validate_bounded_line, validate_repository_slug,
+    BoundedText, ByteBound, bound_equals_u16, bounded_ascii_token, bounded_line, decode_hex_32,
+    decode_hex_nibble, decode_lowercase_hex_nibble, is_nonzero_bound, is_valid_blake3_hex,
+    is_valid_lowercase_blake3_hex, is_valid_repository_slug, short_id, slice_get, slice_get_mut,
+    truncate_utf8, truncate_utf8_str, validate_bounded_ascii_token, validate_bounded_line,
+    validate_repository_slug,
 };
 
 pub const CONTRACT_VERSION_V1: u16 = 1;

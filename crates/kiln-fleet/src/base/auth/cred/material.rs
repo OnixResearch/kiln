@@ -31,36 +31,14 @@ pub(super) fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn decode_hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte.saturating_sub(b'0')),
-        b'a'..=b'f' => Some(byte.saturating_sub(b'a').saturating_add(10)),
-        b'A'..=b'F' => Some(byte.saturating_sub(b'A').saturating_add(10)),
-        _ => None,
-    }
-}
-
 pub(super) fn decode_hex_32(hex: &str, field: &str) -> Result<[u8; 32], String> {
-    if hex.len() != 64 {
+    if hex.len() != kiln_types::BLAKE3_HEX_BYTES {
         return Err(format!(
             "workload_identity_key_file: {field} must be 64 hex characters (32 bytes)"
         ));
     }
-    let mut out = [0u8; 32];
-    for (dst, chunk) in out.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
-        let Some(hi) = chunk.first().copied().and_then(decode_hex_nibble) else {
-            return Err(format!(
-                "workload_identity_key_file: {field} contains invalid hex"
-            ));
-        };
-        let Some(lo) = chunk.get(1).copied().and_then(decode_hex_nibble) else {
-            return Err(format!(
-                "workload_identity_key_file: {field} contains invalid hex"
-            ));
-        };
-        *dst = (hi << 4) | lo;
-    }
-    Ok(out)
+    kiln_types::decode_hex_32(hex)
+        .ok_or_else(|| format!("workload_identity_key_file: {field} contains invalid hex"))
 }
 
 pub(super) fn generate_signing_key() -> Result<(ed25519_dalek::SigningKey, String), String> {

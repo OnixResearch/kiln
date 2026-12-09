@@ -191,14 +191,7 @@ pub(super) fn priority_for_source(source: &super::FailureSource) -> &'static str
 }
 
 fn truncate_utf8(text: &str, max_bytes: usize) -> alloc::string::String {
-    if text.len() <= max_bytes {
-        return alloc::string::String::from(text);
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end = end.saturating_sub(1);
-    }
-    alloc::string::String::from(text.get(..end).unwrap_or(""))
+    kiln_types::truncate_utf8(text, max_bytes)
 }
 
 fn format_source_label(source: &super::FailureSource) -> alloc::string::String {

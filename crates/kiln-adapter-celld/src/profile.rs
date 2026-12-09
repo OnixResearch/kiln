@@ -72,10 +72,7 @@ pub struct CelldProfileBounds {
 }
 
 fn is_blake3(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    kiln_types::is_valid_lowercase_blake3_hex(value)
 }
 
 fn admit_observation(profile: &CelldProfile) -> CoreResult<()> {

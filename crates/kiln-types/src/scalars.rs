@@ -240,6 +240,75 @@ pub fn is_valid_blake3_hex(value: &str) -> bool {
     value.len() == crate::BLAKE3_HEX_BYTES && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// Return `true` when `value` is a 64-character lowercase hexadecimal BLAKE3 digest string.
+#[must_use]
+pub fn is_valid_lowercase_blake3_hex(value: &str) -> bool {
+    value.len() == crate::BLAKE3_HEX_BYTES
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+/// Decode a single ASCII hexadecimal byte (upper or lower case) into its 4-bit value.
+#[must_use]
+pub const fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte.saturating_sub(b'0')),
+        b'a'..=b'f' => Some(byte.saturating_sub(b'a').saturating_add(10)),
+        b'A'..=b'F' => Some(byte.saturating_sub(b'A').saturating_add(10)),
+        _ => None,
+    }
+}
+
+/// Decode a single lowercase ASCII hexadecimal byte into its 4-bit value.
+#[must_use]
+pub const fn decode_lowercase_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte.saturating_sub(b'0')),
+        b'a'..=b'f' => Some(byte.saturating_sub(b'a').saturating_add(10)),
+        _ => None,
+    }
+}
+
+/// Decode a 64-character ASCII hexadecimal string into a 32-byte array.
+#[must_use]
+pub fn decode_hex_32(value: &str) -> Option<[u8; 32]> {
+    let bytes = value.as_bytes();
+    if bytes.len() != crate::BLAKE3_HEX_BYTES {
+        return None;
+    }
+    let (pairs, remainder) = bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let mut output = [0_u8; 32];
+    for (slot, &[hi, lo]) in output.iter_mut().zip(pairs) {
+        let high = decode_hex_nibble(hi)?;
+        let low = decode_hex_nibble(lo)?;
+        *slot = (high << 4) | low;
+    }
+    Some(output)
+}
+
+/// Return the longest UTF-8 prefix of `value` whose byte length is at most `max_bytes`.
+#[must_use]
+pub fn truncate_utf8_str(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    value.get(..end).unwrap_or("")
+}
+
+/// Return an owned copy of the longest UTF-8 prefix of `value` whose byte length is at most `max_bytes`.
+#[must_use]
+pub fn truncate_utf8(value: &str, max_bytes: usize) -> alloc::string::String {
+    alloc::string::String::from(truncate_utf8_str(value, max_bytes))
+}
+
 /// Return at most the first `max_chars` Unicode scalar values of `value` without panicking.
 #[must_use]
 pub fn short_id(value: &str, max_chars: impl ByteBound) -> &str {

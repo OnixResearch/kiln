@@ -16,7 +16,6 @@ pub struct ResolvedSigner {
 pub const SEED_BYTES: usize = 32;
 const HEX_CHARACTERS_PER_BYTE: usize = 2;
 const HEX_NIBBLE_BITS: u32 = 4;
-const HEX_ALPHA_OFFSET: u8 = 10;
 const HEX_SEED_LENGTH: usize = SEED_BYTES * HEX_CHARACTERS_PER_BYTE;
 
 impl fmt::Debug for ResolvedSigner {
@@ -99,14 +98,11 @@ fn seed_format_error() -> Diagnostic {
 }
 
 fn hex_value(byte: u8) -> CoreResult<u8> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + HEX_ALPHA_OFFSET),
-        b'A'..=b'F' => Ok(byte - b'A' + HEX_ALPHA_OFFSET),
-        _ => Err(Diagnostic::new(
+    kiln_types::decode_hex_nibble(byte).ok_or_else(|| {
+        Diagnostic::new(
             "radicle_status_signer_unresolved",
             "radicle_status.signer",
             "SecretSpec signer seed contains a non-hexadecimal character",
-        )),
-    }
+        )
+    })
 }

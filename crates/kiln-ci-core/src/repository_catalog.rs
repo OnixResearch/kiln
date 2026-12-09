@@ -1238,18 +1238,7 @@ fn path_slug(path: &str) -> String {
 }
 
 fn truncate_utf8(input: &str, max_bytes: usize) -> String {
-    if input.len() <= max_bytes {
-        return input.to_string();
-    }
-    let mut end = 0usize;
-    for (idx, ch) in input.char_indices() {
-        let next = idx.saturating_add(ch.len_utf8());
-        if next > max_bytes {
-            break;
-        }
-        end = next;
-    }
-    input.get(..end).unwrap_or_default().to_string()
+    kiln_types::truncate_utf8(input, max_bytes)
 }
 
 const fn provider_priority(provider: RemoteProvider) -> u8 {

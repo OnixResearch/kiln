@@ -106,6 +106,15 @@ fn repository_slug_and_blake3_helpers_enforce_bounds() {
     assert!(crate::is_valid_blake3_hex(
         &"a".repeat(crate::BLAKE3_HEX_BYTES)
     ));
+    assert!(crate::is_valid_blake3_hex(
+        &"A".repeat(crate::BLAKE3_HEX_BYTES)
+    ));
+    assert!(crate::is_valid_lowercase_blake3_hex(
+        &"a".repeat(crate::BLAKE3_HEX_BYTES)
+    ));
+    assert!(!crate::is_valid_lowercase_blake3_hex(
+        &"A".repeat(crate::BLAKE3_HEX_BYTES)
+    ));
     assert!(!crate::is_valid_blake3_hex(
         &"z".repeat(crate::BLAKE3_HEX_BYTES)
     ));
@@ -113,6 +122,24 @@ fn repository_slug_and_blake3_helpers_enforce_bounds() {
     assert_eq!(crate::short_id("abcdef1234", 6), "abcdef");
     assert_eq!(crate::short_id("short", 12), "short");
     assert_eq!(crate::short_id("αβγδ", 2), "αβ");
+
+    assert_eq!(crate::truncate_utf8("hello", 10), "hello");
+    assert_eq!(crate::truncate_utf8("hello", 3), "hel");
+    assert_eq!(crate::truncate_utf8("αβγ", 3), "α");
+    assert_eq!(crate::truncate_utf8("αβγ", 4), "αβ");
+    assert_eq!(crate::truncate_utf8("αβγ", 0), "");
+
+    assert_eq!(crate::decode_hex_nibble(b'0'), Some(0));
+    assert_eq!(crate::decode_hex_nibble(b'a'), Some(10));
+    assert_eq!(crate::decode_hex_nibble(b'F'), Some(15));
+    assert_eq!(crate::decode_hex_nibble(b'g'), None);
+    assert_eq!(crate::decode_lowercase_hex_nibble(b'f'), Some(15));
+    assert_eq!(crate::decode_lowercase_hex_nibble(b'F'), None);
+
+    let decoded = crate::decode_hex_32(&"ab".repeat(32));
+    assert_eq!(decoded, Some([0xab; 32]));
+    assert_eq!(crate::decode_hex_32("ab"), None);
+    assert_eq!(crate::decode_hex_32(&"zz".repeat(32)), None);
 }
 
 #[test]

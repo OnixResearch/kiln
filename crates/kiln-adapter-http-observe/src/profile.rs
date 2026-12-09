@@ -183,7 +183,7 @@ impl AuthProfile {
 }
 
 fn is_blake3_hex(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    kiln_types::is_valid_blake3_hex(value)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

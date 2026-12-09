@@ -34,100 +34,15 @@
 #   Node 17 : Enforce positive PASS from every mandatory gate & emit single-line `GC_VERDICT=PASS|FAIL`
 #   Node 18 : Condition (`GC_VERDICT=PASS` vs `GC_VERDICT=FAIL`)
 #   Node 19 : Terminal failure node on `fail` branch (`exit 1`)
-let Port = { id | Number, label | String, type_tag | String } in
-let Node = { id | Number, label | String, x | Number, y | Number, input_ports | Array Port, output_ports | Array Port } in
-let Edge = { source | Number, target | Number } in
-let EnvVar = { key | String, value | String } in
-let SecretEnvVar = { name | String, provider | String, key | String, field | Array String, value | optional | Dyn } in
-let ConditionBranch = { label | String, predicate | String } in
-let SubworkflowInputMapping = { parent_input | String, child_input | String } in
-let SubworkflowOutputMapping = { child_output | String, parent_output | String } in
-let ApprovalAuthority = { profile | String, local_actors | Array String, accepted_abilities | Array String, prohibit_self_approval | Bool, delegated_policy_reference | Dyn } in
-let ApprovalExpiry = { decision_ttl_millis | Number, resume_ttl_millis | Number, approval_must_be_fresh_at_resume | Bool, clock_source | String } in
-let ApprovalReason = { required | Bool, identity_bound | Bool, max_bytes | Number } in
-let ApprovalResumeValue = { name | String, type_tag | String } in
-let ApprovalResume = { values | Array ApprovalResumeValue, credential_bindings | Array String } in
-let ApprovalTerminal = { on_rejection | String, on_expiry | String } in
-let ApprovalNodeConfig = { gate_id | String, safe_summary | String, selected_input_ports | Array String, required_artifacts | Array String, authority | ApprovalAuthority, expiry | ApprovalExpiry, reason | ApprovalReason, resume | ApprovalResume, terminal | ApprovalTerminal, required_non_claims | Array String } in
-let NodeConfig = { node_id | Number, kind | String, runtime_kind | String, runtime_key | String, effect_policy | String, cache_policy | String, retry_policy | String, artifact_policy | String, command | String, cwd | Array String, env | Array EnvVar, secret_env | Array SecretEnvVar, http_method | String, url | String, headers | Array EnvVar, body | Array String, file_operation | String, file_path | String, file_content | Array String, overwrite | Bool, allowed_roots | Array String, image_path | String, image_allowed_roots | Array String, image_max_bytes | Number, agent_target | String, agent_prompt | String, agent_prompt_file | Array String, agent_output_mode | String, agent_model_hint | Array String, agent_tool_policy | String, agent_context_refs | Array String, agent_cwd | Array String, agent_session | Array String, condition_branches | Array ConditionBranch | default = [], merge_policy | String | default = "", merge_required_inputs | Array String | default = [], subworkflow_name | String | default = "", subworkflow_input_mappings | Array SubworkflowInputMapping | default = [], subworkflow_output_mappings | Array SubworkflowOutputMapping | default = [], approval | Array ApprovalNodeConfig | default = [], timeout_secs | Number, pipe_stdin | Bool } in
-let TriggerInputBinding = { input_label | String, source_kind | String, source_name | String, type_tag | String, required | Bool } in
-let Trigger = { id | String, workflow_name | String, enabled | Bool, kind | String, webhook_method | String, webhook_path | String, webhook_content_types | Array String, auth_kind | String, auth_provider | String, auth_key | String, auth_field | Array String, auth_header | String, schedule_interval_secs | Number, schedule_next_run_epoch_ms | Number, schedule_missed_run_policy | String, input_bindings | Array TriggerInputBinding, overlap_policy | String, idempotency_policy | String, idempotency_json_pointer | String } in
-let Meta = { name | String, description | String, created | String, modified | String } in
-let Workflow = { meta | Meta, nodes | Array Node, edges | Array Edge, configs | Array NodeConfig, triggers | Array Trigger } in
+let S = import "./shared_contracts.ncl" in
+let Workflow = S.Workflow in
 let kiln_dir = "/home/brittonr/git/OnixResearch/kiln" in
 let vein_dir = "/home/brittonr/git/OnixResearch/vein" in
-let make_shell = fun id dir cmd timeout pipe => {
-  node_id = id, kind = "shell", runtime_kind = "shell", runtime_key = "default",
-  effect_policy = "", cache_policy = "", retry_policy = "", artifact_policy = "",
-  command = cmd, cwd = [dir], env = [], secret_env = [],
-  http_method = "", url = "", headers = [], body = [],
-  file_operation = "", file_path = "", file_content = [], overwrite = false, allowed_roots = [],
-  image_path = "", image_allowed_roots = [], image_max_bytes = 0,
-  agent_target = "", agent_prompt = "", agent_prompt_file = [], agent_output_mode = "",
-  agent_model_hint = [], agent_tool_policy = "", agent_context_refs = [], agent_cwd = [], agent_session = [],
-  condition_branches = [], merge_policy = "", merge_required_inputs = [],
-  subworkflow_name = "", subworkflow_input_mappings = [], subworkflow_output_mappings = [], approval = [],
-  timeout_secs = timeout, pipe_stdin = pipe,
-} in
-let make_agent = fun id dir prompt_file => {
-  node_id = id, kind = "agent", runtime_kind = "agent", runtime_key = "pi",
-  effect_policy = "", cache_policy = "", retry_policy = "", artifact_policy = "",
-  command = "", cwd = [], env = [], secret_env = [],
-  http_method = "", url = "", headers = [], body = [],
-  file_operation = "", file_path = "", file_content = [], overwrite = false, allowed_roots = [],
-  image_path = "", image_allowed_roots = [], image_max_bytes = 0,
-  agent_target = "pi", agent_prompt = "", agent_prompt_file = [prompt_file], agent_output_mode = "text",
-  agent_model_hint = [], agent_tool_policy = "workspace-write-no-push", agent_context_refs = [], agent_cwd = [dir], agent_session = [],
-  condition_branches = [], merge_policy = "", merge_required_inputs = [],
-  subworkflow_name = "", subworkflow_input_mappings = [], subworkflow_output_mappings = [], approval = [],
-  timeout_secs = 0, pipe_stdin = false,
-} in
-let make_merge = fun id req_inputs => {
-  node_id = id, kind = "merge", runtime_kind = "merge", runtime_key = "default",
-  effect_policy = "", cache_policy = "", retry_policy = "", artifact_policy = "",
-  command = "", cwd = [], env = [], secret_env = [],
-  http_method = "", url = "", headers = [], body = [],
-  file_operation = "", file_path = "", file_content = [], overwrite = false, allowed_roots = [],
-  image_path = "", image_allowed_roots = [], image_max_bytes = 0,
-  agent_target = "", agent_prompt = "", agent_prompt_file = [], agent_output_mode = "",
-  agent_model_hint = [], agent_tool_policy = "", agent_context_refs = [], agent_cwd = [], agent_session = [],
-  condition_branches = [], merge_policy = "collect", merge_required_inputs = req_inputs,
-  subworkflow_name = "", subworkflow_input_mappings = [], subworkflow_output_mappings = [], approval = [],
-  timeout_secs = 0, pipe_stdin = false,
-} in
-let make_subworkflow = fun id name => {
-  node_id = id, kind = "subworkflow", runtime_kind = "subworkflow", runtime_key = "default",
-  effect_policy = "", cache_policy = "", retry_policy = "", artifact_policy = "",
-  command = "", cwd = [], env = [], secret_env = [],
-  http_method = "", url = "", headers = [], body = [],
-  file_operation = "", file_path = "", file_content = [], overwrite = false, allowed_roots = [],
-  image_path = "", image_allowed_roots = [], image_max_bytes = 0,
-  agent_target = "", agent_prompt = "", agent_prompt_file = [], agent_output_mode = "",
-  agent_model_hint = [], agent_tool_policy = "", agent_context_refs = [], agent_cwd = [], agent_session = [],
-  condition_branches = [], merge_policy = "", merge_required_inputs = [],
-  subworkflow_name = name,
-  subworkflow_input_mappings = [{ parent_input = "input", child_input = "stdin" }],
-  subworkflow_output_mappings = [{ child_output = "stdout", parent_output = "result" }],
-  approval = [],
-  timeout_secs = 0, pipe_stdin = false,
-} in
-let make_condition = fun id => {
-  node_id = id, kind = "condition", runtime_kind = "condition", runtime_key = "default",
-  effect_policy = "", cache_policy = "", retry_policy = "", artifact_policy = "",
-  command = "", cwd = [], env = [], secret_env = [],
-  http_method = "", url = "", headers = [], body = [],
-  file_operation = "", file_path = "", file_content = [], overwrite = false, allowed_roots = [],
-  image_path = "", image_allowed_roots = [], image_max_bytes = 0,
-  agent_target = "", agent_prompt = "", agent_prompt_file = [], agent_output_mode = "",
-  agent_model_hint = [], agent_tool_policy = "", agent_context_refs = [], agent_cwd = [], agent_session = [],
-  condition_branches = [
-    { label = "pass", predicate = "contains:GC_VERDICT=PASS" },
-    { label = "fail", predicate = "contains:GC_VERDICT=FAIL" },
-  ],
-  merge_policy = "", merge_required_inputs = [],
-  subworkflow_name = "", subworkflow_input_mappings = [], subworkflow_output_mappings = [], approval = [],
-  timeout_secs = 0, pipe_stdin = false,
-} in
+let make_shell = S.make_shell_in_dir in
+let make_agent = fun id dir prompt_file => S.make_agent id dir prompt_file "workspace-write-no-push" in
+let make_merge = S.make_merge in
+let make_subworkflow = S.make_subworkflow in
+let make_condition = fun id => S.make_verdict_condition id "GC_VERDICT" in
 let preflight_cmd = "nu \"%{kiln_dir}/tools/kiln-wf\" gc-preflight --repo \"%{kiln_dir}\"" in
 let worktree_scan_cmd = "nu \"%{kiln_dir}/tools/kiln-wf\" gc-audit-worktree --repo \"%{kiln_dir}\"" in
 let vein_scan_cmd = "nu \"%{kiln_dir}/tools/kiln-wf\" gc-audit-vein --repo \"%{kiln_dir}\" --vein-dir \"%{vein_dir}\"" in
