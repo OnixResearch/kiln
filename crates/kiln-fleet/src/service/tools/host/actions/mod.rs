@@ -2,6 +2,7 @@
 
 mod access;
 mod compute;
+pub(in crate::service::tools::host) mod ergonomics;
 mod group;
 mod leases;
 mod policy;
@@ -30,9 +31,15 @@ pub(super) struct TextRequest {
     pub(super) max_bytes: u64,
 }
 
+pub(super) struct StatusRequest {
+    pub(super) repo: Option<String>,
+    pub(super) work_limit: usize,
+}
+
 pub(super) enum PreparedRequest {
     Json(JsonRequest),
     Text(TextRequest),
+    StatusDigest(StatusRequest),
 }
 
 pub(super) fn resolve_request(
@@ -43,7 +50,9 @@ pub(super) fn resolve_request(
 ) -> Result<PreparedRequest, String> {
     match name {
         "kiln_claims" => Ok(json_get("/v1/claims".to_owned())),
-        "kiln_work" => Ok(json_get("/v1/work".to_owned())),
+        "kiln_work" => self::ergonomics::build_work(arguments),
+        "kiln_status" => self::ergonomics::build_status(arguments),
+        "kiln_fence" => self::ergonomics::build_fence(arguments, holder_tool, tracker),
         "kiln_attempts" => Ok(json_get("/v1/attempts".to_owned())),
         "kiln_decisions" => Ok(json_get("/v1/decisions".to_owned())),
         "kiln_claim" => self::leases::build_acquire(arguments, holder_tool),

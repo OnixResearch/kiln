@@ -25,8 +25,8 @@ use fs2::FileExt;
 use kiln_microvm::admission::MachinePolicy;
 use kiln_microvm::archive::{self, EntryKind, SourceEntry};
 use kiln_microvm::backend::{
-    ColdBootPaths, VmmBackend, cloud_hypervisor_cold_boot, cloud_hypervisor_restore,
-    cloud_hypervisor_snapshot_requests,
+    ColdBootPaths, VmmBackend, admit_cloud_hypervisor_cold_boot, cloud_hypervisor_cold_boot,
+    cloud_hypervisor_snapshot_requests, validated_cloud_hypervisor_restore,
 };
 use kiln_microvm::confinement::{
     ConfinementFacts, ExpectedProcess, MAX_STATUS_BYTES, admit_status,
@@ -392,13 +392,21 @@ pub(crate) fn admit_pool_path(directory: &Path, work_root: &Path) -> Result<(), 
             )
         });
     let length = directory.as_os_str().len();
+    let Some(dir_text) = directory.to_str() else {
+        return Err(
+            "warm pool directory must be a short private path outside work_root and /nix/store"
+                .into(),
+        );
+    };
     if !normalized
         || directory == Path::new("/")
         || directory.starts_with("/nix/store")
         || directory.starts_with(work_root)
         || work_root.starts_with(directory)
         || length + POOL_SOCKET_SUFFIX_BYTES > MAX_SOCKET_PATH_BYTES
-        || directory.to_str().is_none()
+        || dir_text
+            .bytes()
+            .any(|b| b == 0 || b == b',' || b.is_ascii_control())
     {
         return Err(
             "warm pool directory must be a short private path outside work_root and /nix/store"
@@ -456,7 +464,15 @@ fn millis(since: Instant) -> u64 {
 
 fn text(path: &Path) -> Result<&str, String> {
     let text = path.to_str().ok_or("microVM path is not UTF-8")?;
-    if text.len() > 4096 || text.contains(',') {
+    if text.is_empty()
+        || text.len() > 4096
+        || text
+            .bytes()
+            .any(|b| b == 0 || b == b',' || b.is_ascii_control())
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
         return Err("microVM path rejected".into());
     }
     Ok(text)
@@ -1123,16 +1139,15 @@ fn vm_config(
     vsock: &Path,
     runner: &Runner<'_>,
 ) -> Result<Vec<u8>, String> {
-    let document = plan::vm_config(
-        &VmPaths {
-            kernel: text(&paths.kernel)?,
-            initrd: text(&paths.initrd)?,
-            source_image: text(image)?,
-            cache_image: cache_image.map(text).transpose()?,
-            vsock: text(vsock)?,
-        },
-        &runner.policy,
-    );
+    let vm_paths = VmPaths {
+        kernel: text(&paths.kernel)?,
+        initrd: text(&paths.initrd)?,
+        source_image: text(image)?,
+        cache_image: cache_image.map(text).transpose()?,
+        vsock: text(vsock)?,
+    };
+    plan::admit_vm_paths(&vm_paths)?;
+    let document = plan::vm_config(&vm_paths, &runner.policy);
     serde_json::to_vec(&document).map_err(|e| e.to_string())
 }
 
@@ -1198,16 +1213,15 @@ fn build_cloud_hypervisor_snapshot(
     let listener = UnixListener::bind(&listener_path).map_err(|_| "guest listener bind failed")?;
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let mut arguments = cloud_hypervisor_cold_boot(
-            text(&paths.vmm)?,
-            &ColdBootPaths {
-                kernel: text(&paths.kernel)?,
-                initrd: text(&paths.initrd)?,
-                source_image: text(&image)?,
-                vsock: text(&vsock)?,
-            },
-            &runner.policy,
-        );
+        let cold_paths = ColdBootPaths {
+            kernel: text(&paths.kernel)?,
+            initrd: text(&paths.initrd)?,
+            source_image: text(&image)?,
+            vsock: text(&vsock)?,
+        };
+        let vmm_bin = text(&paths.vmm)?;
+        admit_cloud_hypervisor_cold_boot(vmm_bin, &cold_paths)?;
+        let mut arguments = cloud_hypervisor_cold_boot(vmm_bin, &cold_paths, &runner.policy);
         arguments.extend([
             "--api-socket".into(),
             format!("path={}", text(&api_socket)?),
@@ -1877,22 +1891,21 @@ pub(crate) fn run_job(
                 if let Some(held) = &slot {
                     fs::rename(&image, held.path("source.img"))
                         .map_err(|_| "warm pool source image install failed")?;
-                    cloud_hypervisor_restore(
+                    validated_cloud_hypervisor_restore(
                         text(&paths.vmm)?,
                         text(&held.path("state"))?,
                         text(&api_socket)?,
-                    )
+                    )?
                 } else {
-                    cloud_hypervisor_cold_boot(
-                        text(&paths.vmm)?,
-                        &ColdBootPaths {
-                            kernel: text(&paths.kernel)?,
-                            initrd: text(&paths.initrd)?,
-                            source_image: text(&image)?,
-                            vsock: text(&vsock)?,
-                        },
-                        &runner.policy,
-                    )
+                    let cold_paths = ColdBootPaths {
+                        kernel: text(&paths.kernel)?,
+                        initrd: text(&paths.initrd)?,
+                        source_image: text(&image)?,
+                        vsock: text(&vsock)?,
+                    };
+                    let vmm_bin = text(&paths.vmm)?;
+                    admit_cloud_hypervisor_cold_boot(vmm_bin, &cold_paths)?;
+                    cloud_hypervisor_cold_boot(vmm_bin, &cold_paths, &runner.policy)
                 }
             } else {
                 vec![text(&paths.vmm)?.to_owned()]
@@ -2262,6 +2275,8 @@ mod tests {
             "/srv/kiln/work/pool",
             "/srv/kiln",
             "/srv/kiln/../pool",
+            "/srv/kiln/pool,resume=true",
+            "/srv/kiln/pool\nbad",
         ] {
             assert!(
                 admit_pool_path(Path::new(rejected), work).is_err(),
@@ -2313,5 +2328,19 @@ mod tests {
             "never overwrites"
         );
         assert!(source_image(&source, &root.path().join("tiny.img"), 2048).is_err());
+    }
+
+    #[test]
+    fn microvm_text_path_rejects_empty_commas_controls_and_parent_traversal() {
+        assert_eq!(text(Path::new("/run/kiln/v.sock")), Ok("/run/kiln/v.sock"));
+        for bad in [
+            "",
+            "/run/kiln/source.img,readonly=off",
+            "/run/kiln/../etc/passwd",
+            "/run/kiln/v\n.sock",
+            "/run/kiln/v\x7f.sock",
+        ] {
+            assert!(text(Path::new(bad)).is_err(), "must reject {bad:?}");
+        }
     }
 }

@@ -2346,3 +2346,355 @@ fn dispatcher_claim_specific_work_requires_authority_operator_on_voters() -> Res
     }
     Ok(())
 }
+
+#[test]
+fn idle_sweeps_produce_zero_raft_commits_and_nonempty_expiry_commits_once_with_now_ms()
+-> Result<(), String> {
+    let planes = start_planes_configured(true, Some("britton-desktop"))?;
+    let (leader_idx, _health) = wait_for_ready_leader(&planes)?;
+    let leader = planes.get(leader_idx).ok_or("leader missing")?;
+
+    let mut dispatcher = crate::dispatch::Dispatcher::new(Arc::clone(&leader.service))?;
+    let base_ms = (leader.service.clock)();
+
+    // 1. Idle `recover_expired` and `claim_expiry_pass` produce ZERO Raft commits.
+    for step in 0..3_u64 {
+        let tick_ms = base_ms + step * 15_000;
+        dispatcher.recover_expired(tick_ms)?;
+        dispatcher.claim_expiry_pass(tick_ms, "britton-desktop", &[])?;
+    }
+    let idle_health = cluster_health(&planes)?;
+    for cluster in &idle_health {
+        assert_eq!(
+            at(cluster, "/applied_commits"),
+            0,
+            "idle sweeps must produce 0 Raft commits: {cluster}"
+        );
+    }
+
+    // 2. Acquire a 1-minute claim -> 1 Raft commit.
+    let (claim_status, granted) = http_post(
+        &leader.address,
+        "/v1/claims",
+        &serde_json::json!({
+            "scope": "onix/kiln crates/sweep-guard",
+            "tool": "omp",
+            "session": "sweep-guard-session",
+            "purpose": "verify read-before-propose sweep guard",
+            "lease_minutes": 1,
+        }),
+    )?;
+    assert_eq!(claim_status, 201, "claim acquire: {granted}");
+    let expires_ms = at(&granted, "/claim/expires_ms")
+        .as_u64()
+        .ok_or("claim expires_ms missing")?;
+    wait_for("claim commit applied on all 3 planes", || {
+        cluster_health(&planes)
+            .is_ok_and(|all| all.iter().all(|c| at(c, "/applied_commits") == 1))
+    })?;
+
+    // Before expiry: claim_expiry_pass produces 0 additional Raft commits.
+    dispatcher.claim_expiry_pass(expires_ms.saturating_sub(1), "britton-desktop", &[])?;
+    let before_expiry_health = cluster_health(&planes)?;
+    for cluster in &before_expiry_health {
+        assert_eq!(
+            at(cluster, "/applied_commits"),
+            1,
+            "unexpired claim sweep must not commit to Raft: {cluster}"
+        );
+    }
+
+    // At expiry: claim_expiry_pass produces exactly 1 Raft commit carrying explicit now_ms.
+    let sweep_now_ms = expires_ms.saturating_add(5_000);
+    dispatcher.claim_expiry_pass(sweep_now_ms, "britton-desktop", &[])?;
+    wait_for("sweep-claims commit applied on all 3 planes", || {
+        cluster_health(&planes).is_ok_and(|all| {
+            all.iter().all(|c| {
+                at(c, "/applied_commits") == 2 && at(c, "/apply_halted").is_null()
+            })
+        })
+    })?;
+    for plane in &planes {
+        assert!(
+            claims_of(plane, "sweep-guard-session")?.is_empty(),
+            "expired claim must be swept on replica {}",
+            plane.node_id
+        );
+    }
+
+    // Repeat sweep after expiry: idle again -> 0 additional Raft commits.
+    dispatcher.claim_expiry_pass(sweep_now_ms + 15_000, "britton-desktop", &[])?;
+    let post_sweep_health = cluster_health(&planes)?;
+    for cluster in &post_sweep_health {
+        assert_eq!(
+            at(cluster, "/applied_commits"),
+            2,
+            "post-sweep idle pass must produce 0 Raft commits: {cluster}"
+        );
+    }
+
+    // 3. Admit work + claim an attempt (commits 3 & 4), verify recover_expired
+    // produces 0 commits before lease expiry and 1 commit once expired.
+    let (admit_status, admitted) = http_post(
+        &leader.address,
+        "/v1/work/admit",
+        &serde_json::json!({
+            "repository": "onix/kiln",
+            "title": "Sweep guard attempt expiry test",
+            "requested_outcome": "Verify read-before-propose recover-expired guard",
+            "priority": 100,
+            "permitted_paths": ["crates/kiln-fleet"],
+            "interactive": false,
+            "budget_attempts": 2,
+        }),
+    )?;
+    assert_eq!(admit_status, 201, "work admit: {admitted}");
+    let work_id_str = at(&admitted, "/work_id")
+        .as_str()
+        .ok_or("work_id missing")?
+        .to_owned();
+    let work_identity =
+        kiln_types::ContentId::from_blake3_hex(&work_id_str).map_err(|e| e.message)?;
+    let claim_op = crate::gateway::core::mux::dispatch_op::InternalDispatchOp::ClaimSpecificWork {
+        work_identity,
+        lease_ms: 60_000,
+    };
+    let attempt_now_ms = (leader.service.clock)();
+    let claimed = leader
+        .service
+        .replicate_dispatch_op::<Option<kiln_impl_core::ImplementationAttempt>>(
+            &claim_op,
+            attempt_now_ms,
+        )?
+        .flatten()
+        .ok_or("ClaimSpecificWork returned None")?;
+    let lease_until_ms = claimed.lease_until_ms;
+    wait_for("admit and attempt claim applied on all 3 planes", || {
+        cluster_health(&planes)
+            .is_ok_and(|all| all.iter().all(|c| at(c, "/applied_commits") == 4))
+    })?;
+
+    // Before attempt lease expiry: 0 additional Raft commits.
+    dispatcher.recover_expired(lease_until_ms.saturating_sub(1))?;
+    let pre_expire_health = cluster_health(&planes)?;
+    for cluster in &pre_expire_health {
+        assert_eq!(
+            at(cluster, "/applied_commits"),
+            4,
+            "unexpired attempt recover_expired must produce 0 Raft commits: {cluster}"
+        );
+    }
+
+    // At/after attempt lease expiry: exactly 1 deterministic commit with explicit now_ms.
+    let expire_ms = lease_until_ms.saturating_add(1_000);
+    dispatcher.recover_expired(expire_ms)?;
+    wait_for("recover-expired commit applied on all 3 planes", || {
+        cluster_health(&planes).is_ok_and(|all| {
+            all.iter().all(|c| {
+                at(c, "/applied_commits") == 5 && at(c, "/apply_halted").is_null()
+            })
+        })
+    })?;
+
+    // Calling recover_expired again after recovery: 0 additional Raft commits.
+    dispatcher.recover_expired(expire_ms + 15_000)?;
+    let final_health = cluster_health(&planes)?;
+    for cluster in &final_health {
+        assert_eq!(
+            at(cluster, "/applied_commits"),
+            5,
+            "idle recover_expired after recovery must produce 0 Raft commits: {cluster}"
+        );
+    }
+
+    for plane in planes {
+        stop_plane(plane)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn machine_status_deduplicates_fresh_unchanged_heartbeats_and_replicates_changes_and_refresh()
+-> Result<(), String> {
+    let planes = start_planes_configured(true, Some("britton-desktop"))?;
+    let (leader_idx, _health) = wait_for_ready_leader(&planes)?;
+    let follower_idx = (0..planes.len())
+        .find(|idx| *idx != leader_idx)
+        .ok_or("no follower")?;
+    let leader = planes.get(leader_idx).ok_or("leader missing")?;
+    let follower = planes.get(follower_idx).ok_or("follower missing")?;
+
+    let t0 = (leader.service.clock)();
+    let status_req = |body: serde_json::Value| crate::http::Request {
+        method: "POST".to_owned(),
+        path: "/v1/machines/aspen1/status".to_owned(),
+        query: None,
+        body: body.to_string().into_bytes(),
+        headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+        authorization: None,
+        if_none_match: None,
+    };
+
+    // Seed machine spec so we also verify observed_generation: 0 drift elimination end-to-end.
+    let spec_req = crate::http::Request {
+        method: "POST".to_owned(),
+        path: "/v1/machines/aspen1/spec".to_owned(),
+        query: None,
+        body: serde_json::json!({
+            "target_rev": "rev-alpha",
+            "target_flake_ref": "github:onixcomputer/onix-core/rev-alpha",
+            "expected_generation": 0,
+        })
+        .to_string()
+        .into_bytes(),
+        headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+        authorization: None,
+        if_none_match: None,
+    };
+    let spec_resp = leader.service.route("britton-desktop", &spec_req, t0);
+    assert_eq!(spec_resp.status, 200, "set spec: {}", spec_resp.body);
+    wait_for("spec commit applied on all 3 planes", || {
+        cluster_health(&planes)
+            .is_ok_and(|all| all.iter().all(|c| at(c, "/applied_commits") == 1))
+    })?;
+
+    // 1. First status observation (with legacy observed_generation: 0 + matching rev) commits!
+    let initial_body = serde_json::json!({
+        "observed_rev": "rev-alpha",
+        "observed_generation": 0,
+        "system_path": "/nix/store/fake-aspen1-alpha",
+        "conditions": [{
+            "kind": "ready",
+            "status": "true",
+            "observed_generation": 0,
+            "reason": "nixos active",
+            "updated_ms": t0 + 1_000,
+        }],
+    });
+    let first = leader
+        .service
+        .route("aspen1", &status_req(initial_body), t0 + 1_000);
+    assert_eq!(first.status, 200, "first status: {}", first.body);
+    assert_eq!(
+        at(&first.body, "/report/drift/state"),
+        "in_sync",
+        "matched rev with legacy observed_generation: 0 must classify in_sync: {}",
+        first.body
+    );
+    assert_eq!(
+        at(&first.body, "/report/status/observed_generation"),
+        1,
+        "resolved generation should align to spec_generation: {}",
+        first.body
+    );
+    wait_for("first status replicated to all 3 planes", || {
+        cluster_health(&planes)
+            .is_ok_and(|all| all.iter().all(|c| at(c, "/applied_commits") == 2))
+    })?;
+
+    // 2. Identical fresh heartbeat (+15s, with bumped condition updated_ms) -> 0 Raft commits!
+    let dup_body = serde_json::json!({
+        "observed_rev": "rev-alpha",
+        "observed_generation": 0,
+        "system_path": "/nix/store/fake-aspen1-alpha",
+        "conditions": [{
+            "kind": "ready",
+            "status": "true",
+            "observed_generation": 0,
+            "reason": "nixos active",
+            "updated_ms": t0 + 16_000,
+        }],
+    });
+    let dup_leader = leader
+        .service
+        .route("aspen1", &status_req(dup_body.clone()), t0 + 16_000);
+    assert_eq!(dup_leader.status, 200, "dup leader status: {}", dup_leader.body);
+    assert_eq!(at(&dup_leader.body, "/deduplicated"), true, "{}", dup_leader.body);
+
+    // Also send identical fresh heartbeat via FOLLOWER forwarding -> still 0 Raft commits!
+    let dup_follower = follower
+        .service
+        .route("aspen1", &status_req(dup_body), t0 + 20_000);
+    assert_eq!(
+        dup_follower.status, 200,
+        "dup follower status: {}",
+        dup_follower.body
+    );
+    let after_dup_health = cluster_health(&planes)?;
+    for cluster in &after_dup_health {
+        assert_eq!(
+            at(cluster, "/applied_commits"),
+            2,
+            "fresh unchanged heartbeats must not create Raft commits: {cluster}"
+        );
+    }
+
+    // 3. Changed observed_rev -> DOES replicate (commit #3)!
+    let changed_rev_body = serde_json::json!({
+        "observed_rev": "rev-beta",
+        "observed_generation": 2,
+        "system_path": "/nix/store/fake-aspen1-beta",
+        "conditions": [{
+            "kind": "ready",
+            "status": "true",
+            "observed_generation": 2,
+            "reason": "nixos active",
+            "updated_ms": t0 + 25_000,
+        }],
+    });
+    let rev_resp = leader
+        .service
+        .route("aspen1", &status_req(changed_rev_body), t0 + 25_000);
+    assert_eq!(rev_resp.status, 200, "changed rev: {}", rev_resp.body);
+    assert!(at(&rev_resp.body, "/deduplicated").is_null(), "{}", rev_resp.body);
+    wait_for("changed rev commit replicated to all 3 planes", || {
+        cluster_health(&planes)
+            .is_ok_and(|all| all.iter().all(|c| at(c, "/applied_commits") == 3))
+    })?;
+
+    // 4. Changed conditions -> DOES replicate (commit #4)!
+    let changed_cond_body = serde_json::json!({
+        "observed_rev": "rev-beta",
+        "observed_generation": 2,
+        "system_path": "/nix/store/fake-aspen1-beta",
+        "conditions": [{
+            "kind": "ready",
+            "status": "true",
+            "observed_generation": 2,
+            "reason": "nixos active",
+            "updated_ms": t0 + 30_000,
+        }, {
+            "kind": "smoke_passed",
+            "status": "true",
+            "observed_generation": 2,
+            "reason": "smoke passed",
+            "updated_ms": t0 + 30_000,
+        }],
+    });
+    let cond_resp = leader
+        .service
+        .route("aspen1", &status_req(changed_cond_body.clone()), t0 + 30_000);
+    assert_eq!(cond_resp.status, 200, "changed cond: {}", cond_resp.body);
+    wait_for("changed conditions commit replicated to all 3 planes", || {
+        cluster_health(&planes)
+            .is_ok_and(|all| all.iter().all(|c| at(c, "/applied_commits") == 4))
+    })?;
+
+    // 5. Same payload after stale refresh window (> half of DEFAULT_STATUS_STALE_AFTER_MS = 60s)
+    //    -> DOES replicate (commit #5) so reported_ms stays fresh!
+    let refresh_ts = t0 + 30_000 + (kiln_fleet_core::drift::DEFAULT_STATUS_STALE_AFTER_MS / 2) + 1_000;
+    let refresh_resp = leader
+        .service
+        .route("aspen1", &status_req(changed_cond_body), refresh_ts);
+    assert_eq!(refresh_resp.status, 200, "stale refresh: {}", refresh_resp.body);
+    assert!(at(&refresh_resp.body, "/deduplicated").is_null(), "{}", refresh_resp.body);
+    wait_for("stale-window refresh replicated to all 3 planes", || {
+        cluster_health(&planes)
+            .is_ok_and(|all| all.iter().all(|c| at(c, "/applied_commits") == 5))
+    })?;
+
+    for plane in planes {
+        stop_plane(plane)?;
+    }
+    Ok(())
+}

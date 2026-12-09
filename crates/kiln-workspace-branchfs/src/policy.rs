@@ -133,15 +133,22 @@ impl WriteScopePolicy {
     /// Returns [`PolicyError`] if any configured prefix fails lexical admission.
     pub fn compile(spec: &WriteScopePolicySpec) -> Result<Self, PolicyError> {
         let mut allowed_prefixes = Vec::with_capacity(spec.allowed_prefixes.len());
+        let mut whole_repo = false;
         for raw in &spec.allowed_prefixes {
             let trimmed = raw.trim();
             if trimmed == "." {
-                // Explicit "." grants whole-repo scope (subject to denied_prefixes).
-                allowed_prefixes.clear();
-                break;
+                // Explicit "." grants whole-repo scope (subject to denied_prefixes),
+                // while still validating every remaining configured prefix fail-closed.
+                whole_repo = true;
+                continue;
             }
             let admitted = admit_prefix(trimmed)?;
-            allowed_prefixes.push(admitted);
+            if !whole_repo {
+                allowed_prefixes.push(admitted);
+            }
+        }
+        if whole_repo {
+            allowed_prefixes.clear();
         }
 
         let mut denied_prefixes =
@@ -426,6 +433,18 @@ mod tests {
         assert!(matches!(
             policy.admit_open("crates/b/lib.rs", OpenMode::Write, true),
             PassthroughDecision::Deny(PolicyError::OutsideAllowedScope { .. })
+        ));
+    }
+
+    #[test]
+    fn whole_repo_dot_does_not_skip_validation_of_subsequent_escaping_prefixes() {
+        let bad = WriteScopePolicySpec::for_prefixes(vec![
+            ".".to_string(),
+            "../outside".to_string(),
+        ]);
+        assert!(matches!(
+            WriteScopePolicy::compile(&bad),
+            Err(PolicyError::LexicalAdmission { .. })
         ));
     }
 }

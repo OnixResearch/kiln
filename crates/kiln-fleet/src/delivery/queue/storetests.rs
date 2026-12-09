@@ -243,3 +243,126 @@ fn status_at_and_status_with_updated_ms_track_live_preview_events_and_timestamp(
     assert_eq!(store.status_at(12_000)?, live);
     Ok(())
 }
+
+#[test]
+fn store_initializes_conflict_aware_fast_flush_and_validates_policy_updates() -> Result<(), String>
+{
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let fleet_db = dir.path().join("fleet.sqlite");
+    let store = super::MergeTrainStore::open(&fleet_db)?;
+
+    let initial = store.status()?;
+    assert_eq!(
+        initial.policy.grouping_mode,
+        kiln_review_core::merge_train::BatchGroupingMode::ConflictAware
+    );
+    assert_eq!(
+        initial.policy.batch_wait_ms,
+        kiln_review_core::merge_train::DEFAULT_BATCH_WAIT_MS
+    );
+    assert_eq!(
+        initial.policy.idle_fast_flush_ms,
+        Some(kiln_review_core::merge_train::DEFAULT_IDLE_FAST_FLUSH_MS)
+    );
+
+    // Negative: invalid idle_fast_flush_ms > batch_wait_ms fails closed without mutating state.
+    let invalid_policy = kiln_review_core::merge_train::MergeTrainPolicy {
+        batch_wait_ms: 30_000,
+        idle_fast_flush_ms: Some(30_001),
+        ..kiln_review_core::merge_train::MergeTrainPolicy::autonomous_fast_flush()
+    };
+    let err = store.update_policy(invalid_policy, 20_000);
+    assert!(matches!(
+        err,
+        Err(super::MergeTrainStoreError::Domain(
+            kiln_review_core::merge_train::MergeTrainError::InvalidPolicy { ref field, .. }
+        )) if field == "idle_fast_flush_ms"
+    ));
+    assert_eq!(
+        store.status()?.policy.idle_fast_flush_ms,
+        Some(kiln_review_core::merge_train::DEFAULT_IDLE_FAST_FLUSH_MS)
+    );
+
+    // Positive: valid explicit update persists across reopen.
+    let custom_policy = kiln_review_core::merge_train::MergeTrainPolicy {
+        idle_fast_flush_ms: Some(5_000),
+        ..kiln_review_core::merge_train::MergeTrainPolicy::autonomous_fast_flush()
+    };
+    let updated = store
+        .update_policy(custom_policy, 25_000)
+        .map_err(|error| error.to_string())?;
+    assert_eq!(updated.policy.idle_fast_flush_ms, Some(5_000));
+    drop(store);
+
+    let reopened = super::MergeTrainStore::open(&fleet_db)?;
+    assert_eq!(reopened.status()?.policy.idle_fast_flush_ms, Some(5_000));
+    Ok(())
+}
+
+#[test]
+fn failure_trace_builders_emit_bounded_sanitized_kiln_failure_trace_v1() {
+    let oversized_paths: Vec<String> = (0..(super::MAX_CONFLICTED_PATHS_PER_EVENT + 10))
+        .map(|idx| format!("crates/mod-{idx}/src/lib.rs\n"))
+        .collect();
+    let record = super::build_merge_train_kickback_failure_trace(
+        &super::MergeTrainKickbackTraceInput {
+            repository: "OnixResearch/kiln",
+            host: "britton-desktop\r\n",
+            candidate_id: "pr-42",
+            target_branch: "dev",
+            reason: super::FailureTraceKickbackReason::LogicConflict,
+            conflicted_paths: &oversized_paths,
+            at_ms: 1_700_000_001_000,
+        },
+    );
+    assert_eq!(
+        record.get("schema").and_then(serde_json::Value::as_str),
+        Some(super::FAILURE_TRACE_SCHEMA_V1)
+    );
+    assert_eq!(
+        record.get("hosts"),
+        Some(&serde_json::json!(["britton-desktop"]))
+    );
+    assert_eq!(
+        record
+            .pointer("/events/0/kind/type")
+            .and_then(serde_json::Value::as_str),
+        Some("merge_train_kickback")
+    );
+    assert_eq!(
+        record
+            .pointer("/events/0/kind/reason")
+            .and_then(serde_json::Value::as_str),
+        Some("logic_conflict")
+    );
+    assert_eq!(
+        record
+            .pointer("/events/0/kind/conflicted_paths")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::len),
+        Some(super::MAX_CONFLICTED_PATHS_PER_EVENT)
+    );
+
+    // Invalid repository falls back safely to "unknown/unknown" and zero lease expiry clamps to >= 1.
+    let attempt_trace = super::build_attempt_failure_trace(&super::AttemptFailureTraceInput {
+        repository: "not-a-valid-repo",
+        host: "",
+        attempt_id: "att-1",
+        work_id: "work-1",
+        holder: "kiln@host/att-1",
+        lease_expired_by_ms: 0,
+        at_ms: 500,
+    });
+    assert_eq!(
+        attempt_trace
+            .get("repository")
+            .and_then(serde_json::Value::as_str),
+        Some("unknown/unknown")
+    );
+    assert_eq!(
+        attempt_trace
+            .pointer("/events/0/kind/lease_expired_by_ms")
+            .and_then(serde_json::Value::as_u64),
+        Some(1)
+    );
+}

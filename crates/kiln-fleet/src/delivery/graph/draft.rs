@@ -8,6 +8,7 @@ pub struct AutoImportWorkOptions<'a> {
     pub verification_profile: kiln_types::ContentId,
     pub base_commit: Option<&'a str>,
     pub revision: u64,
+    pub permitted_paths: Vec<String>,
 }
 
 /// Parameters for promoting one validated Cairn change into the work ledger.
@@ -95,6 +96,7 @@ pub fn build_cairn_auto_import_work(
             verification_profile,
             base_commit: None,
             revision: 1,
+            permitted_paths: Vec::new(),
         },
     )
 }
@@ -127,6 +129,7 @@ pub fn build_cairn_auto_import_work_with_base(
     )?;
     let (title, requested_outcome, acceptance_statement, project_slug) =
         build_cairn_text_fields(project, &change.change_id, &change.summary);
+    let permitted_paths = super::intake::sanitize_permitted_paths(options.permitted_paths);
 
     Ok(kiln_impl_core::ImplementationWork {
         schema: kiln_impl_core::IMPLEMENTATION_WORK_SCHEMA.to_owned(),
@@ -142,7 +145,7 @@ pub fn build_cairn_auto_import_work_with_base(
             statement: acceptance_statement,
         }],
         dependencies: Vec::new(),
-        permitted_paths: Vec::new(),
+        permitted_paths,
         permitted_effects: std::collections::BTreeSet::from([
             "write_source".to_owned(),
             kiln_impl_core::INTERACTIVE_AGENT_EFFECT.to_owned(),

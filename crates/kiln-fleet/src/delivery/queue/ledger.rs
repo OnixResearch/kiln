@@ -263,6 +263,42 @@ impl MergeTrainStore {
         Ok((state.status_at(updated_ms), outcomes))
     }
 
+    /// Atomically validate and update the persisted [`kiln_review_core::merge_train::MergeTrainPolicy`]
+    /// (for example enabling `ConflictAware` grouping or tuning `idle_fast_flush_ms`)
+    /// inside an `IMMEDIATE` SQLite transaction.
+    ///
+    /// # Errors
+    /// Returns [`MergeTrainStoreError::Domain`] if `policy` fails validation or forbids the
+    /// train's active `target_branch`, or [`MergeTrainStoreError::Storage`] on persistence failure.
+    pub fn update_policy(
+        &self,
+        policy: kiln_review_core::merge_train::MergeTrainPolicy,
+        updated_ms: u64,
+    ) -> Result<kiln_review_core::merge_train::MergeTrainStatus, MergeTrainStoreError> {
+        policy.validate().map_err(MergeTrainStoreError::Domain)?;
+        let mut guard = self.connection.lock().map_err(|_| {
+            MergeTrainStoreError::Storage("merge train store lock is poisoned".to_owned())
+        })?;
+        let tx = guard
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| {
+                MergeTrainStoreError::Storage(format!(
+                    "cannot start merge train policy transaction: {error}"
+                ))
+            })?;
+        let mut state =
+            super::codec::load_state_from_conn(&tx).map_err(MergeTrainStoreError::Storage)?;
+        policy
+            .check_target_branch(&state.target_branch)
+            .map_err(MergeTrainStoreError::Domain)?;
+        state.policy = policy;
+        super::codec::persist_state_tx(&tx, &state, updated_ms)?;
+        tx.commit().map_err(|error| {
+            MergeTrainStoreError::Storage(format!("cannot commit merge train policy: {error}"))
+        })?;
+        Ok(state.status_at(updated_ms))
+    }
+
     /// Atomically apply one [`kiln_ci_core::speculative_train::TrainEvent`] to
     /// the persisted [`kiln_ci_core::speculative_train::SpeculativeTrainState`]
     /// inside an `IMMEDIATE` SQLite transaction.

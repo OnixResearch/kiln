@@ -37,8 +37,8 @@ pub use branch::{
 pub use cache::{BuildCacheConfig, BuildCacheDriver, BuildCacheHandle};
 pub use control::{ControlClient, ControlRequest, ControlResponse, ControlServer};
 pub use fence::{
-    CLAIM_ID_HEX_LEN, ClaimFenceBinding, FencePolicyError, validate_cache_socket_path,
-    validate_claim_identity,
+    CLAIM_ID_HEX_LEN, ClaimFenceBinding, FencePolicyError, MAX_UNIX_SOCKET_PATH_BYTES,
+    validate_cache_socket_path, validate_claim_identity,
 };
 pub use policy::{OpenMode, PassthroughDecision, PolicyError, WriteScopePolicy};
 pub use storage::{StagedMerge, StorageQuota};

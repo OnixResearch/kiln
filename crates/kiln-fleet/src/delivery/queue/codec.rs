@@ -86,27 +86,13 @@ pub(super) fn persist_speculative_state_tx(
 }
 
 pub(super) fn initial_state() -> kiln_review_core::merge_train::MergeTrainState {
-    let mut allowed_targets = std::collections::BTreeSet::new();
-    allowed_targets.insert(kiln_review_core::merge_train::DEFAULT_TARGET_BRANCH.to_owned());
+    let policy = kiln_review_core::merge_train::MergeTrainPolicy::autonomous_fast_flush();
     kiln_review_core::merge_train::MergeTrainState {
         schema_version: kiln_review_core::merge_train::MERGE_TRAIN_STATE_VERSION,
         repository: None,
         target_branch: kiln_review_core::merge_train::DEFAULT_TARGET_BRANCH.to_owned(),
         target_base_sha: None,
-        policy: kiln_review_core::merge_train::MergeTrainPolicy {
-            allowed_targets,
-            forbid_main_target: true,
-            max_train_entries: kiln_review_core::merge_train::MAX_TRAIN_ENTRIES,
-            max_batch_size: kiln_review_core::merge_train::MAX_BATCH_SIZE,
-            batch_wait_ms: kiln_review_core::merge_train::DEFAULT_BATCH_WAIT_MS,
-            green_window_ms: kiln_review_core::merge_train::DEFAULT_GREEN_WINDOW_MS,
-            max_conflict_iterations: kiln_review_core::merge_train::DEFAULT_MAX_CONFLICT_ITERATIONS,
-            mechanical_allowlist: kiln_review_core::merge_train::MechanicalAllowlist {
-                rules: Vec::new(),
-            },
-            grouping_mode: kiln_review_core::merge_train::BatchGroupingMode::StrictFifo,
-            max_fifo_skips: kiln_review_core::merge_train::DEFAULT_MAX_FIFO_SKIPS,
-        },
+        policy,
         paused: false,
         paused_by: None,
         paused_reason: None,

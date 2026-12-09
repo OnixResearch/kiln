@@ -53,9 +53,12 @@ impl MergeTrainState {
         let Some(oldest) = self.queued.first() else {
             return Ok(None);
         };
+        let selection_plan = self.compute_batch_selection();
         let batch_full = self.queued.len() >= self.policy.max_batch_size;
-        let waited_enough =
-            now_ms.saturating_sub(oldest.enqueued_at_ms) >= self.policy.batch_wait_ms;
+        let wait_threshold_ms = self
+            .policy
+            .effective_wait_ms(self.is_idle_and_green_at(&selection_plan, now_ms));
+        let waited_enough = now_ms.saturating_sub(oldest.enqueued_at_ms) >= wait_threshold_ms;
         if !flush && !batch_full && !waited_enough {
             return Ok(None);
         }
@@ -74,6 +77,22 @@ impl MergeTrainState {
             batch: batch.clone(),
         };
         Ok(Some((batch, vec![effect])))
+    }
+
+    pub(super) fn is_idle_and_green_at(&self, plan: &BatchSelectionPlan, now_ms: u64) -> bool {
+        if self.paused
+            || self.active_batch.is_some()
+            || self.bisect.is_some()
+            || plan.selected_indices.is_empty()
+        {
+            return false;
+        }
+        plan.selected_indices.iter().all(|&idx| {
+            self.queued.get(idx).is_some_and(|entry| {
+                now_ms >= entry.enqueued_at_ms
+                    && now_ms.saturating_sub(entry.last_green_ms) <= self.policy.green_window_ms
+            })
+        })
     }
 
     pub(super) fn compute_batch_selection(&self) -> BatchSelectionPlan {

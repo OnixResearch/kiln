@@ -31,16 +31,24 @@ fn catalog_matches_rpc_registry_and_marks_untrusted_data() {
         .iter()
         .filter_map(|entry| entry.get("name").and_then(serde_json::Value::as_str))
         .collect();
+    let expected_total =
+        kiln_fleet_core::routes::FleetRpcId::COUNT + super::super::McpServer::COMPOSITE_TOOLS.len();
     assert_eq!(
         entries.len(),
-        kiln_fleet_core::routes::FleetRpcId::COUNT,
-        "MCP must expose 100% of registered FleetRpcId routes"
+        expected_total,
+        "MCP must expose 100% of registered FleetRpcId routes plus composite tools"
     );
     assert_eq!(
         names.len(),
-        kiln_fleet_core::routes::FleetRpcId::COUNT,
+        expected_total,
         "MCP tool names must all be unique"
     );
+    for composite in super::super::McpServer::COMPOSITE_TOOLS {
+        assert!(
+            names.contains(composite),
+            "composite MCP tool `{composite}` missing from McpServer::list_tools()"
+        );
+    }
     for entry in entries {
         let desc = entry
             .get("description")

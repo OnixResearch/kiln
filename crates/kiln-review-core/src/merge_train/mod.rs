@@ -51,6 +51,11 @@ pub const MAX_BATCH_SIZE: usize = 5;
 pub const MAX_BATCH_SIZE_CEILING: usize = 32;
 /// Default wait window before flushing a partial batch (30 minutes).
 pub const DEFAULT_BATCH_WAIT_MS: u64 = 30 * 60 * 1_000;
+/// Default bounded idle fast-flush threshold (15 seconds) used when the merge train
+/// has no active batch or bisection and every selected queued PR has fresh green CI.
+pub const DEFAULT_IDLE_FAST_FLUSH_MS: u64 = 15 * 1_000;
+/// Absolute upper bound on [`MergeTrainPolicy::idle_fast_flush_ms`] (30 minutes).
+pub const MAX_IDLE_FAST_FLUSH_MS: u64 = DEFAULT_BATCH_WAIT_MS;
 /// Default freshness window for a PR's last green CI run (8 hours).
 pub const DEFAULT_GREEN_WINDOW_MS: u64 = 8 * 60 * 60 * 1_000;
 /// Maximum number of rules permitted in a [`MechanicalAllowlist`].

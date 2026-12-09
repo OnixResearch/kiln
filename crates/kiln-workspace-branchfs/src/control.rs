@@ -22,7 +22,10 @@ use kiln_provider_api::workspace_branch::{
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
 use serde::{Deserialize, Serialize};
 
-use crate::branch::{BranchManager, FencedSandboxCreateRequest, FencedSandboxSummary};
+use crate::branch::{
+    BranchManager, FencedSandboxCreateRequest, FencedSandboxSummary, paths_overlap,
+};
+use crate::fence::validate_cache_socket_path;
 
 /// Maximum serialized request/response line length accepted on the control UDS.
 const MAX_CONTROL_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -93,8 +96,34 @@ impl ControlServer {
     /// Fails if `socket_path` cannot be bound or permissions cannot be set.
     #[cfg(unix)]
     pub fn bind(socket_path: PathBuf, manager: Arc<Mutex<BranchManager>>) -> io::Result<Self> {
+        validate_cache_socket_path(&socket_path).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("control socket path rejected: {error}"),
+            )
+        })?;
+        let base_root = {
+            let guard = manager
+                .lock()
+                .map_err(|_| io::Error::other("branch manager mutex is poisoned"))?;
+            guard.base_root().to_path_buf()
+        };
         if let Some(parent) = socket_path.parent() {
+            let preflight_parent = crate::branch::resolve_nearest_existing_ancestor(parent)?;
+            if paths_overlap(&base_root, &preflight_parent) || paths_overlap(&base_root, parent) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "control socket must live strictly outside immutable base_root",
+                ));
+            }
             fs::create_dir_all(parent)?;
+            let canonical_parent = parent.canonicalize()?;
+            if paths_overlap(&base_root, &canonical_parent) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "control socket must live strictly outside immutable base_root",
+                ));
+            }
         }
         if socket_path.exists() {
             fs::remove_file(&socket_path)?;
@@ -385,4 +414,66 @@ fn unexpected_response(response: &ControlResponse) -> PortFailure {
         code: "branchfs_control_protocol".to_string(),
         message: format!("unexpected control response variant: {response:?}"),
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::branch::BranchConfig;
+
+    #[test]
+    fn control_server_rejects_binding_inside_base_root_or_traversal_paths() {
+        let root = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+        let base = root.path().join("base");
+        let storage = root.path().join("storage");
+        fs::create_dir_all(&base).unwrap_or_else(|_| unreachable!());
+        let manager = BranchManager::new(BranchConfig {
+            base_root: base.clone(),
+            storage_root: storage,
+            base_snapshot_blake3: None,
+            default_quota_bytes: None,
+        })
+        .unwrap_or_else(|_| unreachable!());
+        let shared = Arc::new(Mutex::new(manager));
+
+        // Socket inside base_root must fail closed.
+        let inside_base = base.join("ctl.sock");
+        let err = ControlServer::bind(inside_base.clone(), Arc::clone(&shared))
+            .err()
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!inside_base.exists());
+
+        // Socket in nested subdir of base_root must fail closed without creating dirs.
+        let nested_in_base = base.join("hidden/ctl.sock");
+        let err = ControlServer::bind(nested_in_base, Arc::clone(&shared))
+            .err()
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!base.join("hidden").exists());
+
+        // Symlinked ancestor pointing to base_root must fail closed BEFORE create_dir_all mutates base_root.
+        #[cfg(unix)]
+        {
+            let link_to_base = root.path().join("link_to_base");
+            std::os::unix::fs::symlink(&base, &link_to_base).unwrap_or_else(|_| unreachable!());
+            let escaped = link_to_base.join("new_dir/ctl.sock");
+            let err = ControlServer::bind(escaped, Arc::clone(&shared))
+                .err()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert!(
+                !base.join("new_dir").exists(),
+                "symlinked socket parent must never create directories inside immutable base_root"
+            );
+        }
+
+        // Relative and traversal paths must fail closed.
+        for bad in [PathBuf::from("relative.sock"), root.path().join("../esc.sock")] {
+            let err = ControlServer::bind(bad, Arc::clone(&shared))
+                .err()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
 }

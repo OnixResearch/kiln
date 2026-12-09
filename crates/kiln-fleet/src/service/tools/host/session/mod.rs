@@ -1,5 +1,6 @@
 //! JSON-RPC 2.0 stdio session state and protocol method dispatch.
 
+mod digest;
 mod invoke;
 
 use std::io::BufRead;
@@ -23,6 +24,9 @@ impl Drop for McpServer {
 }
 
 impl McpServer {
+    /// Composite MCP tools exposed alongside the 1:1 `FLEET_RPC_REGISTRY` tools.
+    pub const COMPOSITE_TOOLS: &'static [&'static str] = &["kiln_status", "kiln_fence"];
+
     #[must_use]
     pub fn new(client: crate::client::ApiClient, tool: Option<String>) -> Self {
         Self {

@@ -25,7 +25,7 @@ pub use self::consts::{
     DEFAULT_CAIRN_IMPORT_ATTEMPTS, DEFAULT_CAIRN_IMPORT_MINUTES_PER_ATTEMPT,
     DEFAULT_CAIRN_IMPORT_PRIORITY, DEFAULT_CAIRN_PROMOTE_MINUTES_PER_ATTEMPT,
     DEFAULT_DRY_RUN_PARTITION, GIT_HEAD_MAX_OUTPUT_BYTES, GIT_HEAD_RESOLVE_TIMEOUT_MS,
-    MAX_GIT_COMMIT_HEX_BYTES, MIN_GIT_COMMIT_HEX_BYTES, SLURM_CAIRN_WAVE_DOMAIN,
+    MAX_GIT_COMMIT_HEX_BYTES, MAX_WORK_PATHS, MIN_GIT_COMMIT_HEX_BYTES, SLURM_CAIRN_WAVE_DOMAIN,
 };
 pub use self::draft::{
     AutoImportWorkOptions, CairnPromoteWorkParams, build_cairn_auto_import_work,
@@ -33,9 +33,11 @@ pub use self::draft::{
 };
 pub use self::fault::CairnDagError;
 pub use self::intake::{
-    CairnSyncOptions, PlannedCairnSync, PromoteCairnChangeRequest, admit_planned_cairn_sync,
-    admit_promoted_cairn_work, plan_project_cairn_sync, plan_promoted_cairn_work,
-    promote_cairn_change_work, sync_all_enrolled_cairns, sync_project_cairns,
+    CairnSyncOptions, CairnTasksStatus, PlannedCairnSync, PromoteCairnChangeRequest,
+    admit_planned_cairn_sync, admit_promoted_cairn_work, classify_tasks_markdown,
+    infer_cairn_permitted_paths, infer_permitted_paths_from_docs, is_cairn_tasks_ready_to_archive,
+    plan_project_cairn_sync, plan_promoted_cairn_work, promote_cairn_change_work,
+    sync_all_enrolled_cairns, sync_project_cairns,
 };
 pub use self::shell::{
     build_cairn_agent_command, cairn_stage_str, git_base_ref, is_cairn_change_eligible,

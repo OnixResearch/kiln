@@ -65,17 +65,23 @@ fn registry_has_exact_bidirectional_parity_with_mcp_tools_list() -> crate::fixtu
             spec.path
         );
     }
+    let expected_total = kiln_fleet_core::routes::FleetRpcId::COUNT
+        + kiln_fleet::mcp::McpServer::COMPOSITE_TOOLS.len();
     assert_eq!(
         mcp_tools.len(),
+        expected_total,
+        "live MCP tools/list must expose 100% ({}) of FleetRpcId routes plus {} composite tools",
         kiln_fleet_core::routes::FleetRpcId::COUNT,
-        "live MCP tools/list must expose 100% ({}) of FleetRpcId routes",
-        kiln_fleet_core::routes::FleetRpcId::COUNT
+        kiln_fleet::mcp::McpServer::COMPOSITE_TOOLS.len()
     );
     crate::verify::check_mcp_tool_parity(
         kiln_fleet_core::rpc_registry::FLEET_RPC_REGISTRY,
         &mcp_tools,
     )?;
     for tool in &mcp_tools {
+        if kiln_fleet::mcp::McpServer::COMPOSITE_TOOLS.contains(&tool.as_str()) {
+            continue;
+        }
         assert!(
             kiln_fleet_core::rpc_registry::lookup_mcp_tool(tool).is_some(),
             "lookup_mcp_tool failed for live tool `{tool}`"

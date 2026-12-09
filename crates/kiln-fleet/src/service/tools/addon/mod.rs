@@ -43,9 +43,28 @@ pub(crate) enum ResolvedResource {
 /// Resolver callback returning a valid claim fence for widen/narrow calls.
 pub(crate) type ClaimFenceResolver<'a> = &'a dyn Fn(&str, Option<u64>, &str) -> Result<u64, String>;
 
-/// Derive MCP `2025-06-18` annotations from `FLEET_RPC_REGISTRY`.
+/// Derive MCP `2025-06-18` annotations from `FLEET_RPC_REGISTRY` (and composite tools).
 #[must_use]
 pub(crate) fn annotations_for(name: &str) -> serde_json::Value {
+    match name {
+        "kiln_status" => {
+            return serde_json::json!({
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            });
+        }
+        "kiln_fence" => {
+            return serde_json::json!({
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false,
+            });
+        }
+        _ => {}
+    }
     let Some(spec) = kiln_fleet_core::rpc_registry::lookup_mcp_tool(name) else {
         return serde_json::json!({ "openWorldHint": false });
     };

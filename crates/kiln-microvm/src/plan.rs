@@ -2,8 +2,88 @@
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::admission::MachinePolicy;
+use crate::admission::{HostBounds, MAX_GUEST_PATH_BYTES, MachinePolicy, admit_machine};
 use crate::{AGENT_PORT, BOOT_ARGS, GUEST_CID};
+
+/// Linux `sockaddr_un.sun_path` usable byte limit (108 bytes minus NUL).
+pub const MAX_SOCKET_PATH_BYTES: usize = 107;
+
+/// Validate one absolute, normalized host path used in a VMM launch configuration.
+///
+/// Rejects empty paths, relative paths, `..` traversal, NUL/control characters,
+/// commas (which could inject key=value options on VMM CLIs), and paths exceeding
+/// `MAX_GUEST_PATH_BYTES`.
+pub fn admit_host_path(path: &str, label: &str) -> Result<(), String> {
+    if path.is_empty()
+        || path.len() > MAX_GUEST_PATH_BYTES
+        || !path.starts_with('/')
+        || path == "/"
+        || path.ends_with('/')
+        || path
+            .bytes()
+            .any(|b| b == 0 || b == b',' || b.is_ascii_control())
+        || path
+            .split('/')
+            .skip(1)
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(format!("microVM {label} path fails fail-closed admission"));
+    }
+    Ok(())
+}
+
+/// Fail-closed preflight admission for [`VmPaths`] before rendering Firecracker config.
+pub fn admit_vm_paths(paths: &VmPaths<'_>) -> Result<(), String> {
+    admit_host_path(paths.kernel, "kernel")?;
+    admit_host_path(paths.initrd, "initrd")?;
+    admit_host_path(paths.source_image, "source_image")?;
+    admit_host_path(paths.vsock, "vsock")?;
+    if host_listener_path(paths.vsock).len() > MAX_SOCKET_PATH_BYTES {
+        return Err("microVM vsock listener path exceeds Linux sun_path limit".into());
+    }
+    if paths.vsock == paths.source_image
+        || paths.vsock == paths.kernel
+        || paths.vsock == paths.initrd
+    {
+        return Err("microVM vsock path must not alias kernel, initrd, or source image".into());
+    }
+    if let Some(cache) = paths.cache_image {
+        admit_host_path(cache, "cache_image")?;
+        if cache == paths.source_image || cache == paths.vsock {
+            return Err("microVM cache image path must not alias source image or vsock".into());
+        }
+    }
+    Ok(())
+}
+
+/// Admit both machine policy bounds and host paths before producing the Firecracker config.
+///
+/// Enforces read-only drives and zero network devices fail-closed.
+pub fn validated_vm_config(
+    paths: &VmPaths<'_>,
+    policy: &MachinePolicy<'_>,
+    host: &HostBounds,
+) -> Result<Value, String> {
+    admit_machine(policy, host)?;
+    admit_vm_paths(paths)?;
+    let config = vm_config(paths, policy);
+    let has_network = config
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("network-interfaces"));
+    let all_drives_readonly = config
+        .pointer("/drives")
+        .and_then(Value::as_array)
+        .is_some_and(|drives| {
+            !drives.is_empty()
+                && drives
+                    .iter()
+                    .all(|d| d.get("is_read_only").and_then(Value::as_bool) == Some(true))
+        });
+    if has_network || !all_drives_readonly {
+        return Err("microVM launch config failed readonly-base or no-network invariant".into());
+    }
+    Ok(config)
+}
 
 /// Host paths for one VM. All are absolute UTF-8 paths in a private directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -334,5 +414,76 @@ mod tests {
             api_response_length(b"HTTP/1.1 400 \r\nContent-Length: x\r\n\r\n"),
             None
         );
+    }
+
+    #[test]
+    fn validated_vm_config_enforces_bounds_paths_readonly_base_and_no_aliasing() {
+        let host = HostBounds {
+            unit_memory_bytes: 512 * crate::MIB,
+            unit_tasks: 16,
+            maximum_concurrent: 2,
+            maximum_timeout_ms: 60_000,
+        };
+        let ok = validated_vm_config(&paths(), &policy(), &host);
+        assert!(ok.is_ok());
+
+        // Reject comma injection, traversal, relative paths, control chars, oversized vsock, and aliasing.
+        for bad in [
+            VmPaths {
+                source_image: "/tmp/vm/source.img,readonly=off",
+                ..paths()
+            },
+            VmPaths {
+                kernel: "relative/vmlinux",
+                ..paths()
+            },
+            VmPaths {
+                initrd: "/nix/store/../initrd",
+                ..paths()
+            },
+            VmPaths {
+                vsock: "/tmp/vm/v\n.sock",
+                ..paths()
+            },
+            VmPaths {
+                cache_image: Some("/tmp/vm/source.img"),
+                ..paths()
+            },
+            VmPaths {
+                vsock: "/tmp/vm/source.img",
+                ..paths()
+            },
+            VmPaths {
+                vsock: "/tmp/vm/./source.img",
+                ..paths()
+            },
+            VmPaths {
+                source_image: "/tmp//vm/source.img",
+                ..paths()
+            },
+            VmPaths {
+                kernel: "/nix/store/vmlinux/",
+                ..paths()
+            },
+        ] {
+            assert!(
+                validated_vm_config(&bad, &policy(), &host).is_err(),
+                "must reject invalid VmPaths: {bad:?}"
+            );
+        }
+
+        let long_vsock = format!("/{}", "v".repeat(MAX_SOCKET_PATH_BYTES));
+        let bad_vsock = VmPaths {
+            vsock: &long_vsock,
+            ..paths()
+        };
+        assert!(validated_vm_config(&bad_vsock, &policy(), &host).is_err());
+
+        // Out-of-bounds policy fails closed even with valid paths.
+        let bad_policy = MachinePolicy {
+            vcpus: 0,
+            ..policy()
+        };
+        assert!(validated_vm_config(&paths(), &bad_policy, &host).is_err());
     }
 }

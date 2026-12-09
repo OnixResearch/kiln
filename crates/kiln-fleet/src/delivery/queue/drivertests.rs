@@ -1017,3 +1017,124 @@ fn subprocess_port_lattice_json_failure_fails_closed() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn driver_step_fast_flushes_small_green_conflict_aware_batch_without_30m_wait()
+-> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let fleet_db = dir.path().join("fleet.sqlite");
+    let store = std::sync::Arc::new(super::MergeTrainStore::open(&fleet_db)?);
+
+    // Set base SHA and enqueue two PRs where PR 201 and PR 202 conflict on the same file,
+    // while PR 203 is disjoint — verifying ConflictAware grouping + idle fast-flush.
+    store
+        .apply_sequence(
+            vec![
+                kiln_review_core::merge_train::MergeTrainCommand::TargetMoved {
+                    target_branch: "dev".to_owned(),
+                    new_base_sha: "1111111111111111111111111111111111111111".to_owned(),
+                    observed_at_ms: 9_000,
+                },
+                kiln_review_core::merge_train::MergeTrainCommand::Enqueue {
+                    pr_number: 201,
+                    repository: "OnixResearch/kiln".to_owned(),
+                    target_branch: "dev".to_owned(),
+                    head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                    change_id: Some("kzvqplm1".to_owned()),
+                    author: "alice".to_owned(),
+                    reviewed: true,
+                    last_green_ms: Some(9_500),
+                    enqueued_at_ms: 10_000,
+                },
+                kiln_review_core::merge_train::MergeTrainCommand::SetTouchedPaths {
+                    pr_number: 201,
+                    touched_paths: vec!["crates/a/src/lib.rs".to_owned()],
+                },
+                kiln_review_core::merge_train::MergeTrainCommand::Enqueue {
+                    pr_number: 202,
+                    repository: "OnixResearch/kiln".to_owned(),
+                    target_branch: "dev".to_owned(),
+                    head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                    change_id: Some("kzvqplm2".to_owned()),
+                    author: "bob".to_owned(),
+                    reviewed: true,
+                    last_green_ms: Some(9_600),
+                    enqueued_at_ms: 10_100,
+                },
+                kiln_review_core::merge_train::MergeTrainCommand::SetTouchedPaths {
+                    pr_number: 202,
+                    touched_paths: vec!["crates/a/src/lib.rs".to_owned()],
+                },
+                kiln_review_core::merge_train::MergeTrainCommand::Enqueue {
+                    pr_number: 203,
+                    repository: "OnixResearch/kiln".to_owned(),
+                    target_branch: "dev".to_owned(),
+                    head_sha: "cccccccccccccccccccccccccccccccccccccccc".to_owned(),
+                    change_id: Some("kzvqplm3".to_owned()),
+                    author: "carol".to_owned(),
+                    reviewed: true,
+                    last_green_ms: Some(9_700),
+                    enqueued_at_ms: 10_200,
+                },
+                kiln_review_core::merge_train::MergeTrainCommand::SetTouchedPaths {
+                    pr_number: 203,
+                    touched_paths: vec!["crates/b/src/lib.rs".to_owned()],
+                },
+            ],
+            10_200,
+        )
+        .map_err(|error| error.to_string())?;
+
+    let port = std::sync::Arc::new(ScriptedTrainPort::new(&[]));
+    let mut driver = super::MergeTrainDriver::new(
+        std::sync::Arc::clone(&store),
+        std::sync::Arc::clone(&port) as std::sync::Arc<dyn super::SpeculativeTrainPort>,
+        Vec::new(),
+    );
+
+    // At t = 10_000 + DEFAULT_IDLE_FAST_FLUSH_MS (only 15s, well below 30m DEFAULT_BATCH_WAIT_MS):
+    // driver plans the non-overlapping batch [201, 203], leaving conflicting PR 202 queued cleanly.
+    let report = driver.step(10_000 + kiln_review_core::merge_train::DEFAULT_IDLE_FAST_FLUSH_MS)?;
+    assert_eq!(report.merge_train_batches_planned, 1);
+    let status = store.status()?;
+    let active = status
+        .active_batch
+        .as_ref()
+        .ok_or_else(|| "expected active batch planned via idle fast-flush".to_owned())?;
+    assert_eq!(active.pr_numbers(), vec![201, 203]);
+    Ok(())
+}
+
+#[test]
+fn failure_trace_sanitizes_host_whitespace_and_control_wrapped_blanks_for_kiln_sim() {
+    let record = super::failure_trace::build_claim_conflict_failure_trace(
+        &super::failure_trace::ClaimConflictTraceInput {
+            repository: "onixresearch/kiln",
+            host: "  aspen 3\t\n ",
+            scope: "\x00   \x00",
+            holder: "\x00\t  \x07",
+            competing_holder: "peer-1",
+            fence: 0,
+            orphaned: true,
+            at_ms: 42_000,
+        },
+    );
+    let host = record
+        .pointer("/hosts/0")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    assert_eq!(host, "aspen3");
+    assert!(!host.chars().any(char::is_whitespace));
+    assert_eq!(
+        record
+            .pointer("/events/0/kind/scope")
+            .and_then(serde_json::Value::as_str),
+        Some("unknown-scope")
+    );
+    assert_eq!(
+        record
+            .pointer("/events/0/kind/holder")
+            .and_then(serde_json::Value::as_str),
+        Some("unknown-holder")
+    );
+}

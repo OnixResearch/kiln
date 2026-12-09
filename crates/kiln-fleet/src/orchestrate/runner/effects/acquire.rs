@@ -316,6 +316,13 @@ impl super::super::cycle::Dispatcher {
         env: &ClaimEnv<'_>,
     ) -> Result<bool, String> {
         if *work_identity != attempt.work_identity {
+            emit_attempt_dispatch_failure_trace(
+                "unknown/unknown",
+                &env.config.machine,
+                attempt,
+                &format!("kiln@{}/{}", env.config.machine, machine_label),
+                env.now_ms,
+            );
             self.abandon(
                 attempt,
                 "claimed work differs from the placed work",
@@ -333,6 +340,13 @@ impl super::super::cycle::Dispatcher {
             match super::super::helpers::blueprint::interactive_plan(&work, attempt, &machine) {
                 Ok(plan) => plan,
                 Err(error) => {
+                    emit_attempt_dispatch_failure_trace(
+                        &work.repository,
+                        &env.config.machine,
+                        attempt,
+                        &format!("kiln@{}/{}", env.config.machine, machine.label),
+                        env.now_ms,
+                    );
                     self.abandon(attempt, &error, env.now_ms);
                     return Ok(true);
                 }
@@ -356,6 +370,13 @@ impl super::super::cycle::Dispatcher {
             Err(error) => Err(error),
         };
         if let Err(error) = reserve_res {
+            emit_attempt_dispatch_failure_trace(
+                &work.repository,
+                &env.config.machine,
+                attempt,
+                &format!("kiln@{}/{}", env.config.machine, machine.label),
+                env.now_ms,
+            );
             self.abandon(
                 attempt,
                 &format!("interactive plan refused: {error}"),
@@ -406,9 +427,11 @@ impl super::super::cycle::Dispatcher {
             session: short.clone(),
         };
         let purpose = format!("Kiln implementation attempt {short}");
+        let scope_text = scope.text();
+        let holder_label = format!("{}@{}/{}", holder.tool, holder.host, holder.session);
         let claim_op = crate::gateway::core::mux::dispatch_op::InternalDispatchOp::FleetClaim {
             command: crate::gateway::core::mux::dispatch_op::WireDispatchClaimCommand::Acquire {
-                scope: scope.text(),
+                scope: scope_text.clone(),
                 holder: holder.clone(),
                 purpose: purpose.clone(),
                 lease_ms,
@@ -443,6 +466,16 @@ impl super::super::cycle::Dispatcher {
                 .0,
         };
         if let kiln_fleet_core::ClaimOutcome::Conflict(conflict) = outcome {
+            let trace = build_claim_conflict_trace_for_dispatch(
+                &work.repository,
+                &env.config.machine,
+                &scope_text,
+                &holder_label,
+                &conflict,
+                attempt.fence,
+                env.now_ms,
+            );
+            crate::merge_train::emit_failure_trace(&trace);
             self.abandon(
                 attempt,
                 &format!(
@@ -589,4 +622,110 @@ fn evaluate_candidate(
     let identity = work.identity().ok()?;
     chosen.replace(Some((identity, machine)));
     None
+}
+
+fn build_claim_conflict_trace_for_dispatch(
+    repository: &str,
+    host: &str,
+    requested_scope: &str,
+    holder_label: &str,
+    conflict: &kiln_fleet_core::ClaimConflict,
+    fence: u64,
+    now_ms: u64,
+) -> serde_json::Value {
+    let (scope, competing_holder) = match conflict {
+        kiln_fleet_core::ClaimConflict::Claim { holder, scope, .. } => {
+            (scope.as_str(), holder.as_str())
+        }
+        kiln_fleet_core::ClaimConflict::Attempt { attempt, scope } => {
+            (scope.as_str(), attempt.as_str())
+        }
+        kiln_fleet_core::ClaimConflict::Foreign { author, scope, .. } => {
+            (scope.as_str(), author.as_str())
+        }
+    };
+    let effective_scope = if scope.is_empty() {
+        requested_scope
+    } else {
+        scope
+    };
+    crate::merge_train::build_claim_conflict_failure_trace(
+        &crate::merge_train::ClaimConflictTraceInput {
+            repository,
+            host,
+            scope: effective_scope,
+            holder: holder_label,
+            competing_holder,
+            fence,
+            orphaned: false,
+            at_ms: now_ms,
+        },
+    )
+}
+
+fn emit_attempt_dispatch_failure_trace(
+    repository: &str,
+    host: &str,
+    attempt: &kiln_impl_core::ImplementationAttempt,
+    holder_label: &str,
+    now_ms: u64,
+) {
+    let lease_expired_by_ms = now_ms.saturating_sub(attempt.lease_until_ms).max(1);
+    let record = crate::merge_train::build_attempt_failure_trace(
+        &crate::merge_train::AttemptFailureTraceInput {
+            repository,
+            host,
+            attempt_id: attempt.identity.as_str(),
+            work_id: attempt.work_identity.as_str(),
+            holder: holder_label,
+            lease_expired_by_ms,
+            at_ms: now_ms,
+        },
+    );
+    crate::merge_train::emit_failure_trace(&record);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claim_conflict_trace_emits_bounded_kiln_failure_trace_v1_record() {
+        let conflict = kiln_fleet_core::ClaimConflict::Foreign {
+            message_id: "<msg-1@swarm.blr.dev>".to_owned(),
+            author: "agent@aspen3/session-9".to_owned(),
+            scope: "onixresearch/kiln crates/kiln-fleet".to_owned(),
+        };
+        let trace = build_claim_conflict_trace_for_dispatch(
+            "onixresearch/kiln",
+            "britton-desktop",
+            "onixresearch/kiln crates/kiln-fleet",
+            "kiln@britton-desktop/attempt-1",
+            &conflict,
+            7,
+            1_700_000_000_000,
+        );
+        assert_eq!(
+            trace.get("schema").and_then(serde_json::Value::as_str),
+            Some(crate::merge_train::FAILURE_TRACE_SCHEMA_V1)
+        );
+        assert_eq!(
+            trace.get("repository").and_then(serde_json::Value::as_str),
+            Some("onixresearch/kiln")
+        );
+        assert_eq!(
+            trace.pointer("/events/0/kind/type").and_then(serde_json::Value::as_str),
+            Some("claim_conflict_orphan_race")
+        );
+        assert_eq!(
+            trace
+                .pointer("/events/0/kind/competing_holder")
+                .and_then(serde_json::Value::as_str),
+            Some("agent@aspen3/session-9")
+        );
+        assert_eq!(
+            trace.pointer("/events/0/kind/fence").and_then(serde_json::Value::as_u64),
+            Some(7)
+        );
+    }
 }

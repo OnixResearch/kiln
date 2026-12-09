@@ -881,3 +881,141 @@ fn encode_not_found(output: &mut Vec<u8>, view: &NotFoundView) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::collections::BTreeSet;
+    use alloc::string::String;
+    use alloc::vec;
+    use content_identity_core::{Domain, IdentityError, IdentityHasher};
+    use kiln_types::{AttemptId, RunId, StreamId};
+
+    use super::*;
+    use crate::profile::{ObservationBounds, RedactionPolicy, ReviewBounds};
+
+    // Pinned golden digests for `DOMAIN || NUL || b"golden-body"` (verified with `b3sum`).
+    const GOLDEN_PROFILE_DIGEST: &str =
+        "4814c72ce8e776c2e1a670ae2578cffb32ef41d27c99fb67aa0111ec7c0dda75";
+    const GOLDEN_VIEW_DIGEST: &str =
+        "feaf6a031405963a927f0d5ad3c2e609b6ef0f3aef166fcbc449fe53a8db3e1d";
+
+    #[test]
+    fn digest_matches_content_identity_core_framing_and_separates_domains() {
+        let profile = digest(PROFILE_IDENTITY_DOMAIN, b"golden-body");
+        let view = digest(VIEW_IDENTITY_DOMAIN, b"golden-body");
+        assert!(profile.is_ok());
+        assert!(view.is_ok());
+        assert_ne!(profile, view);
+
+        let domain = Domain::new(PROFILE_IDENTITY_DOMAIN);
+        assert!(domain.is_ok());
+        if let Ok(domain) = domain {
+            let mut hasher = IdentityHasher::new(domain);
+            hasher.update_raw(b"\0golden-body");
+            let expected = hasher.finish().to_hex();
+            assert_eq!(
+                profile.as_ref().map(ContentId::as_str),
+                Ok(expected.as_str())
+            );
+        }
+        assert_eq!(
+            profile.as_ref().map(ContentId::as_str),
+            Ok(GOLDEN_PROFILE_DIGEST)
+        );
+        assert_eq!(
+            view.as_ref().map(ContentId::as_str),
+            Ok(GOLDEN_VIEW_DIGEST)
+        );
+    }
+
+    #[test]
+    fn digest_rejects_invalid_domains_fail_closed() {
+        assert_eq!(
+            digest("", b"body")
+                .err()
+                .as_ref()
+                .map(|diag| diag.code.as_str()),
+            Some("identity_domain_empty")
+        );
+        assert_eq!(
+            digest("kiln.observe.profile", b"body")
+                .err()
+                .as_ref()
+                .map(|diag| diag.code.as_str()),
+            Some("identity_domain_unversioned")
+        );
+        assert_eq!(
+            digest("kiln.observe.secret.v1", b"body")
+                .err()
+                .as_ref()
+                .map(|diag| diag.code.as_str()),
+            Some("identity_domain_security_sensitive")
+        );
+        assert_eq!(
+            identity_diagnostic(IdentityError::LengthOverflow).code,
+            "identity_length_overflow"
+        );
+        assert_eq!(
+            identity_diagnostic(IdentityError::DuplicateMapKey {
+                key: String::from("k"),
+            })
+            .code,
+            "identity_duplicate_map_key"
+        );
+    }
+
+    #[test]
+    fn encode_view_body_distinguishes_not_found_targets_and_review_bounds() {
+        let run_target = RunId::new("same-id");
+        let attempt_target = AttemptId::new("same-id");
+        let stream_target = StreamId::new("same-id");
+        assert!(run_target.is_ok() && attempt_target.is_ok() && stream_target.is_ok());
+        if let (Ok(run_id), Ok(attempt_id), Ok(stream_id)) =
+            (run_target, attempt_target, stream_target)
+        {
+            let a = encode_view_body(&ViewBody::NotFound(NotFoundView {
+                target: NotFoundTarget::Run(run_id),
+            }));
+            let b = encode_view_body(&ViewBody::NotFound(NotFoundView {
+                target: NotFoundTarget::Attempt(attempt_id),
+            }));
+            let c = encode_view_body(&ViewBody::NotFound(NotFoundView {
+                target: NotFoundTarget::Stream(stream_id),
+            }));
+            assert_ne!(a, b);
+            assert_ne!(b, c);
+            assert_ne!(a, c);
+        }
+
+        let base = ObservationProfile {
+            schema_version: 1,
+            profile_id: String::from("p1"),
+            views: BTreeSet::from([ViewKind::StateSummary]),
+            bounds: ObservationBounds {
+                max_page_items: 10,
+                max_attempts_per_run: 4,
+                max_products_per_attempt: 4,
+                max_metrics_per_attempt: 4,
+                max_event_records: 16,
+                max_log_bytes: 1024,
+                max_log_window_bytes: 512,
+                max_log_segments: 4,
+                max_text_bytes: 256,
+                max_encoded_bytes: 4096,
+                review: None,
+            },
+            redaction: RedactionPolicy {
+                visible_fields: BTreeSet::new(),
+            },
+            non_claims: vec![String::from("non-claim")],
+        };
+        let mut with_review = base.clone();
+        with_review.bounds.review = Some(ReviewBounds {
+            max_review_changes: 8,
+            max_review_window_ms: 60_000,
+            max_review_patch_sets: 4,
+            max_review_suggestions_per_change: 8,
+        });
+        assert_ne!(profile_identity(&base), profile_identity(&with_review));
+    }
+}

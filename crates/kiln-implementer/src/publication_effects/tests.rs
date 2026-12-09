@@ -750,3 +750,96 @@ fn cairn_lifecycle_cannot_reuse_another_task_spec_candidate_or_authoritative_res
     work.terminal_policy = TerminalPolicy::VerifiedPullRequest;
     assert!(admit_lifecycle(&work, &attempt, &publication, &binding).is_err());
 }
+
+#[test]
+fn reconcile_state_machine_enforces_reserve_before_effect_recovery_and_conflict_rejection() {
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let path = dir.path().join("state.db");
+    let (_shell, work, attempt) = fixture(&path);
+    let work_id = work.identity().unwrap_or_else(|_| unreachable!());
+    let publication = attempt
+        .publication
+        .as_ref()
+        .unwrap_or_else(|| unreachable!());
+    let kind = PublicationEffectKind::Branch;
+    let binding = CanonicalBinding {
+        work_id: &work_id,
+        work_revision: work.revision,
+        attempt: &attempt.identity,
+        fence: attempt.fence,
+        kind: &kind,
+        plan: &publication.plan,
+    };
+
+    // 1. Fresh reservation admits FirstDispatch and starts PendingUnobserved.
+    let (transition, dispatch) = classify_reservation(None, &binding, publication)
+        .unwrap_or_else(|error| unreachable!("{error}"));
+    assert_eq!(dispatch, EffectDispatch::FirstDispatch);
+    let fresh = match transition {
+        ReservationTransition::CreateFresh(res) => res,
+        ReservationTransition::RecoverExisting(_) => unreachable!("expected fresh reservation"),
+    };
+    assert_eq!(
+        classify_recovery_state(&fresh),
+        PublicationEffectState::PendingUnobserved
+    );
+    assert!(fresh.expected_remote_head.is_none());
+    assert!(verify_readback_binding(&fresh, &binding, "conflict").is_ok());
+
+    // 2. Operation identity is deterministic and matches exact serialized BLAKE3 digest.
+    let mut recompute = fresh.clone();
+    recompute.operation = work_id.clone();
+    recompute.observed = None;
+    assert_eq!(
+        reconcile::operation_identity(&recompute).ok(),
+        Some(fresh.operation.clone())
+    );
+
+    // 3. Recovery after crash/timeout strictly yields ReconcileOnly, never FirstDispatch.
+    let (recovered_transition, recover_dispatch) =
+        classify_reservation(Some(fresh.clone()), &binding, publication)
+            .unwrap_or_else(|error| unreachable!("{error}"));
+    assert_eq!(recover_dispatch, EffectDispatch::ReconcileOnly);
+    assert_eq!(
+        recovered_transition,
+        ReservationTransition::RecoverExisting(fresh.clone())
+    );
+
+    // 4. Binding drift (fence, revision, candidate, or tampered operation digest) fails closed.
+    let mut wrong_fence = fresh.clone();
+    wrong_fence.fence = wrong_fence.fence.saturating_add(1);
+    assert!(classify_reservation(Some(wrong_fence), &binding, publication).is_err());
+
+    let mut tampered_op = fresh.clone();
+    tampered_op.operation = id('f');
+    assert!(verify_readback_binding(&tampered_op, &binding, "conflict").is_err());
+
+    // 5. Pending -> SettlePending; equal replay -> IdempotentReplay; conflicting observation -> Err.
+    let head_a = PublicationEffectResult::Branch(git("commit", 'a'));
+    let head_b = PublicationEffectResult::Branch(git("commit", 'f'));
+    assert_eq!(
+        classify_acknowledgement(&fresh, &fresh, &work_id, work.revision, &head_a),
+        Ok(AcknowledgementTransition::SettlePending)
+    );
+    let mut settled = fresh.clone();
+    settled.observed = Some(head_a.clone());
+    assert_eq!(
+        classify_recovery_state(&settled),
+        PublicationEffectState::Settled
+    );
+    assert_eq!(
+        classify_acknowledgement(&settled, &fresh, &work_id, work.revision, &head_a),
+        Ok(AcknowledgementTransition::IdempotentReplay)
+    );
+    assert!(classify_acknowledgement(&settled, &fresh, &work_id, work.revision, &head_b).is_err());
+    assert!(
+        classify_acknowledgement(
+            &fresh,
+            &fresh,
+            &work_id,
+            work.revision.saturating_add(1),
+            &head_a
+        )
+        .is_err()
+    );
+}

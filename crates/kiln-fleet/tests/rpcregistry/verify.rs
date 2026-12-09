@@ -103,6 +103,14 @@ pub fn check_mcp_tool_parity(
             registered_tools.insert(tool.to_owned());
         }
     }
+    for composite in kiln_fleet::mcp::McpServer::COMPOSITE_TOOLS {
+        if !mcp_tools.contains(*composite) {
+            return Err(format!(
+                "declared composite MCP tool `{composite}` missing from mcp.rs tools/list"
+            ));
+        }
+        registered_tools.insert((*composite).to_owned());
+    }
     for tool in mcp_tools {
         if !registered_tools.contains(tool) {
             return Err(format!(

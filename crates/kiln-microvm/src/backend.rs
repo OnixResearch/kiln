@@ -3,7 +3,8 @@
 //! This is deliberately a pure planning surface. Shells perform the returned
 //! effects; the trait grants no isolation claim by itself.
 
-use crate::admission::MachinePolicy;
+use crate::admission::{HostBounds, MachinePolicy, admit_machine};
+use crate::plan::{MAX_SOCKET_PATH_BYTES, admit_host_path, host_listener_path};
 use crate::{AGENT_PORT, BOOT_ARGS, GUEST_CID};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -212,6 +213,60 @@ pub fn cloud_hypervisor_snapshot_requests(state: &str) -> Vec<ApiRequest> {
     ]
 }
 
+/// Fail-closed preflight admission for Cloud Hypervisor cold-boot arguments.
+///
+/// Prevents comma option injection (e.g. `,readonly=off`), path traversal,
+/// relative paths, control characters, and oversized Unix socket paths.
+pub fn admit_cloud_hypervisor_cold_boot(
+    binary: &str,
+    paths: &ColdBootPaths<'_>,
+) -> Result<(), String> {
+    admit_host_path(binary, "cloud-hypervisor binary")?;
+    admit_host_path(paths.kernel, "kernel")?;
+    admit_host_path(paths.initrd, "initrd")?;
+    admit_host_path(paths.source_image, "source_image")?;
+    admit_host_path(paths.vsock, "vsock")?;
+    if host_listener_path(paths.vsock).len() > MAX_SOCKET_PATH_BYTES {
+        return Err("cloud-hypervisor vsock listener path exceeds Linux sun_path limit".into());
+    }
+    if paths.vsock == paths.source_image {
+        return Err("cloud-hypervisor vsock path must not alias source_image".into());
+    }
+    Ok(())
+}
+
+/// Validated Cloud Hypervisor cold-boot argv enforcing bounded machine policy and
+/// fail-closed host path admission before launching the VMM.
+pub fn validated_cloud_hypervisor_cold_boot(
+    binary: &str,
+    paths: &ColdBootPaths<'_>,
+    policy: &MachinePolicy<'_>,
+    host: &HostBounds,
+) -> Result<Vec<String>, String> {
+    admit_machine(policy, host)?;
+    admit_cloud_hypervisor_cold_boot(binary, paths)?;
+    Ok(cloud_hypervisor_cold_boot(binary, paths, policy))
+}
+
+/// Validated Cloud Hypervisor restore argv rejecting comma option injection
+/// (such as `,resume=true`), traversal, control chars, or oversized socket paths.
+pub fn validated_cloud_hypervisor_restore(
+    binary: &str,
+    state: &str,
+    api_socket: &str,
+) -> Result<Vec<String>, String> {
+    admit_host_path(binary, "cloud-hypervisor binary")?;
+    admit_host_path(state, "snapshot state")?;
+    admit_host_path(api_socket, "api_socket")?;
+    if api_socket.len() > MAX_SOCKET_PATH_BYTES {
+        return Err("cloud-hypervisor api_socket path exceeds Linux sun_path limit".into());
+    }
+    if state == api_socket {
+        return Err("cloud-hypervisor api_socket must not alias snapshot state".into());
+    }
+    Ok(cloud_hypervisor_restore(binary, state, api_socket))
+}
+
 /// Exact per-job Cloud Hypervisor restore argv. Restores paused; the caller
 /// resumes only after the confinement observation.
 pub fn cloud_hypervisor_restore(binary: &str, state: &str, api_socket: &str) -> Vec<String> {
@@ -262,5 +317,86 @@ mod tests {
                 .any(|arg| arg == "path=/run/ci/source.raw,readonly=on,image_type=raw")
         );
         assert!(!argv.iter().any(|arg| arg == "--net"));
+    }
+
+    #[test]
+    fn validated_cloud_hypervisor_launch_and_restore_block_comma_injection_and_traversal() {
+        let host = HostBounds {
+            unit_memory_bytes: 512 * crate::MIB,
+            unit_tasks: 16,
+            maximum_concurrent: 2,
+            maximum_timeout_ms: 60_000,
+        };
+        let policy = MachinePolicy {
+            vcpus: 1,
+            memory_mib: 256,
+            boot_timeout_ms: 5_000,
+            source_image_mib: 16,
+            warm_slots: None,
+            guest_shell: "/bin/sh",
+        };
+        let good = ColdBootPaths {
+            kernel: "/nix/store/kernel",
+            initrd: "/nix/store/initrd",
+            source_image: "/run/ci/source.raw",
+            vsock: "/run/ci/vsock.sock",
+        };
+        assert!(
+            validated_cloud_hypervisor_cold_boot(
+                "/nix/store/ch/bin/cloud-hypervisor",
+                &good,
+                &policy,
+                &host,
+            )
+            .is_ok()
+        );
+        assert!(
+            validated_cloud_hypervisor_restore(
+                "/nix/store/ch/bin/cloud-hypervisor",
+                "/run/pool/slot-0/state",
+                "/run/pool/slot-0/api.sock",
+            )
+            .is_ok()
+        );
+
+        // Comma injection attempting to override `readonly=on` or `resume=false` must fail closed.
+        let injected_disk = ColdBootPaths {
+            source_image: "/run/ci/source.raw,readonly=off",
+            ..good
+        };
+        assert!(
+            validated_cloud_hypervisor_cold_boot(
+                "/nix/store/ch/bin/cloud-hypervisor",
+                &injected_disk,
+                &policy,
+                &host,
+            )
+            .is_err()
+        );
+        assert!(
+            validated_cloud_hypervisor_restore(
+                "/nix/store/ch/bin/cloud-hypervisor",
+                "/run/pool/slot-0/state,resume=true",
+                "/run/pool/slot-0/api.sock",
+            )
+            .is_err()
+        );
+        assert!(
+            validated_cloud_hypervisor_restore(
+                "/nix/store/ch/bin/cloud-hypervisor",
+                "/run/pool/../escape",
+                "/run/pool/slot-0/api.sock",
+            )
+            .is_err()
+        );
+        let long_sock = format!("/{}", "a".repeat(MAX_SOCKET_PATH_BYTES + 1));
+        assert!(
+            validated_cloud_hypervisor_restore(
+                "/nix/store/ch/bin/cloud-hypervisor",
+                "/run/pool/slot-0/state",
+                &long_sock,
+            )
+            .is_err()
+        );
     }
 }

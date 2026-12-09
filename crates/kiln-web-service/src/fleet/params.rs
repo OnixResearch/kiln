@@ -69,6 +69,8 @@ pub(super) fn validated_tenant_param(value: &str) -> Option<String> {
         .map(kiln_fleet_core::wire_types::TenantId::into_inner)
 }
 
+const MAX_WORK_LIST_LIMIT: usize = 200;
+
 pub(super) fn validated_work_list_query(raw: &str) -> Option<String> {
     if raw.is_empty() || raw.len() > super::MAX_WORK_LIST_QUERY_BYTES {
         return None;
@@ -77,6 +79,11 @@ pub(super) fn validated_work_list_query(raw: &str) -> Option<String> {
     let mut owner: Option<&str> = None;
     let mut tenant: Option<String> = None;
     let mut mine: Option<&str> = None;
+    let mut actionable_only: Option<&str> = None;
+    let mut compact: Option<&str> = None;
+    let mut limit: Option<usize> = None;
+    let mut offset: Option<usize> = None;
+    let mut cursor: Option<usize> = None;
     for pair in raw.split('&') {
         let (key, value) = pair.split_once('=')?;
         match key {
@@ -92,10 +99,43 @@ pub(super) fn validated_work_list_query(raw: &str) -> Option<String> {
             "mine" if mine.is_none() && matches!(value, "true" | "false") => {
                 mine = Some(value);
             }
+            "actionable_only"
+                if actionable_only.is_none() && matches!(value, "true" | "false") =>
+            {
+                actionable_only = Some(value);
+            }
+            "compact" if compact.is_none() && matches!(value, "true" | "false") => {
+                compact = Some(value);
+            }
+            "limit" if limit.is_none() => {
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let parsed = value.parse::<usize>().ok()?;
+                if parsed == 0 || parsed > MAX_WORK_LIST_LIMIT {
+                    return None;
+                }
+                limit = Some(parsed);
+            }
+            "offset" if offset.is_none() => {
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                offset = Some(value.parse::<usize>().ok()?);
+            }
+            "cursor" if cursor.is_none() => {
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                cursor = Some(value.parse::<usize>().ok()?);
+            }
             _ => return None,
         }
     }
-    let mut parts = Vec::with_capacity(4);
+    if offset.is_some() && cursor.is_some() {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(9);
     if let Some(slug) = repo {
         parts.push(format!("repo={slug}"));
     }
@@ -107,6 +147,21 @@ pub(super) fn validated_work_list_query(raw: &str) -> Option<String> {
     }
     if let Some(flag) = mine {
         parts.push(format!("mine={flag}"));
+    }
+    if let Some(flag) = actionable_only {
+        parts.push(format!("actionable_only={flag}"));
+    }
+    if let Some(flag) = compact {
+        parts.push(format!("compact={flag}"));
+    }
+    if let Some(val) = limit {
+        parts.push(format!("limit={val}"));
+    }
+    if let Some(val) = offset {
+        parts.push(format!("offset={val}"));
+    }
+    if let Some(val) = cursor {
+        parts.push(format!("cursor={val}"));
     }
     (!parts.is_empty()).then(|| parts.join("&"))
 }

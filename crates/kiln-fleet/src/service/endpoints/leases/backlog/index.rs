@@ -94,45 +94,108 @@ pub(in crate::gateway) fn find_work_repository(
         .map(|work| work.repository.clone()))
 }
 
-pub(in crate::gateway) fn parse_work_list_query(
+/// Maximum page limit accepted by `GET /v1/work?limit=...`.
+pub(super) const MAX_WORK_PAGE_LIMIT: usize = 200;
+
+/// Parsed query options for `GET /v1/work`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct WorkEndpointQuery {
+    pub(super) base: crate::gateway::core::WorkListQuery,
+    pub(super) actionable_only: bool,
+    pub(super) compact: bool,
+    pub(super) offset: Option<usize>,
+}
+
+struct WorkQueryAccumulator {
+    filter: crate::gateway::core::WorkFilter,
+    has_seen_filter: bool,
+    has_seen_mine: bool,
+    actionable_only: Option<bool>,
+    compact: Option<bool>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    cursor: Option<usize>,
+}
+
+impl WorkQueryAccumulator {
+    const fn new() -> Self {
+        Self {
+            filter: crate::gateway::core::WorkFilter::empty(),
+            has_seen_filter: false,
+            has_seen_mine: false,
+            actionable_only: None,
+            compact: None,
+            limit: None,
+            offset: None,
+            cursor: None,
+        }
+    }
+}
+
+pub(super) fn parse_work_endpoint_query(
     query: Option<&str>,
     principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
-) -> Result<crate::gateway::core::WorkListQuery, crate::gateway::core::ReplyErr> {
+) -> Result<WorkEndpointQuery, crate::gateway::core::ReplyErr> {
     let Some(raw) = query else {
-        return Ok(crate::gateway::core::WorkListQuery::default());
+        return Ok(WorkEndpointQuery::default());
     };
     if raw.is_empty() {
-        return Ok(crate::gateway::core::WorkListQuery::default());
+        return Ok(WorkEndpointQuery::default());
     }
-    let mut filter = crate::gateway::core::WorkFilter::empty();
-    let mut has_seen_filter = false;
-    let mut has_seen_mine = false;
-    let mut limit: Option<usize> = None;
-    let mut cursor: Option<usize> = None;
+    let mut acc = WorkQueryAccumulator::new();
     for pair in raw.split('&').filter(|part| !part.is_empty()) {
-        apply_work_query_param(
-            &mut filter,
-            &mut has_seen_filter,
-            &mut has_seen_mine,
-            &mut limit,
-            &mut cursor,
-            pair,
-            principal,
-        )?;
+        apply_work_query_param(&mut acc, pair, principal)?;
     }
-    Ok(crate::gateway::core::WorkListQuery {
-        filter: has_seen_filter.then_some(filter),
-        limit,
-        cursor,
+    if acc.offset.is_some() && acc.cursor.is_some() {
+        return Err(crate::gateway::core::err_reply(
+            400,
+            "fleet_query",
+            "offset and cursor cannot both be specified",
+        ));
+    }
+    Ok(WorkEndpointQuery {
+        base: crate::gateway::core::WorkListQuery {
+            filter: acc.has_seen_filter.then_some(acc.filter),
+            limit: acc.limit,
+            cursor: acc.cursor,
+        },
+        actionable_only: acc.actionable_only.unwrap_or(false),
+        compact: acc.compact.unwrap_or(false),
+        offset: acc.offset,
+    })
+}
+
+fn parse_bool_param(key: &str, value: &str) -> Result<bool, crate::gateway::core::ReplyErr> {
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(crate::gateway::core::err_reply(
+            400,
+            "fleet_query",
+            format!("{key} must be true or false"),
+        )),
+    }
+}
+
+fn parse_unsigned_offset(key: &str, value: &str) -> Result<usize, crate::gateway::core::ReplyErr> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(crate::gateway::core::err_reply(
+            400,
+            "fleet_query",
+            format!("{key} must be an unsigned integer offset"),
+        ));
+    }
+    value.parse::<usize>().map_err(|_| {
+        crate::gateway::core::err_reply(
+            400,
+            "fleet_query",
+            format!("{key} must be an unsigned integer offset"),
+        )
     })
 }
 
 fn apply_work_query_param(
-    filter: &mut crate::gateway::core::WorkFilter,
-    has_seen_filter: &mut bool,
-    has_seen_mine: &mut bool,
-    limit: &mut Option<usize>,
-    cursor: &mut Option<usize>,
+    acc: &mut WorkQueryAccumulator,
     pair: &str,
     principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
 ) -> Result<(), crate::gateway::core::ReplyErr> {
@@ -144,11 +207,11 @@ fn apply_work_query_param(
         ));
     };
     match key {
-        "repo" if filter.repo.is_none() => {
-            *has_seen_filter = true;
-            filter.repo = Some(crate::gateway::core::diag::decode_query_repo(value)?);
+        "repo" if acc.filter.repo.is_none() => {
+            acc.has_seen_filter = true;
+            acc.filter.repo = Some(crate::gateway::core::diag::decode_query_repo(value)?);
         }
-        "owner" if filter.owner.is_none() => {
+        "owner" if acc.filter.owner.is_none() => {
             if value.is_empty() || value.len() > 128 || value.bytes().any(|b| b.is_ascii_control())
             {
                 return Err(crate::gateway::core::err_reply(
@@ -157,31 +220,36 @@ fn apply_work_query_param(
                     "owner must be non-empty single-line text within 128 bytes",
                 ));
             }
-            *has_seen_filter = true;
-            filter.owner = Some(value.to_owned());
+            acc.has_seen_filter = true;
+            acc.filter.owner = Some(value.to_owned());
         }
-        "tenant" if filter.tenant.is_none() => {
+        "tenant" if acc.filter.tenant.is_none() => {
             let parsed = kiln_fleet_core::wire_types::TenantId::parse(value)
                 .map_err(|msg| crate::gateway::core::err_reply(400, "fleet_query", msg))?;
-            *has_seen_filter = true;
-            filter.tenant = Some(parsed.into_inner());
+            acc.has_seen_filter = true;
+            acc.filter.tenant = Some(parsed.into_inner());
         }
-        "mine" if !*has_seen_mine => {
-            *has_seen_mine = true;
-            *has_seen_filter = true;
-            match value {
-                "true" => filter.mine_principal = Some(principal.display_name()),
-                "false" => {}
-                _ => {
-                    return Err(crate::gateway::core::err_reply(
-                        400,
-                        "fleet_query",
-                        "mine must be true or false",
-                    ));
-                }
+        "mine" if !acc.has_seen_mine => {
+            acc.has_seen_mine = true;
+            acc.has_seen_filter = true;
+            if parse_bool_param("mine", value)? {
+                acc.filter.mine_principal = Some(principal.display_name());
             }
         }
-        "limit" if limit.is_none() => {
+        "actionable_only" if acc.actionable_only.is_none() => {
+            acc.actionable_only = Some(parse_bool_param("actionable_only", value)?);
+        }
+        "compact" if acc.compact.is_none() => {
+            acc.compact = Some(parse_bool_param("compact", value)?);
+        }
+        "limit" if acc.limit.is_none() => {
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(crate::gateway::core::err_reply(
+                    400,
+                    "fleet_query",
+                    "limit must be a positive integer",
+                ));
+            }
             let parsed = value.parse::<usize>().map_err(|_| {
                 crate::gateway::core::err_reply(
                     400,
@@ -189,34 +257,20 @@ fn apply_work_query_param(
                     "limit must be a positive integer",
                 )
             })?;
-            if parsed == 0 || parsed > crate::gateway::core::MAX_LISTED_WORK {
+            if parsed == 0 || parsed > MAX_WORK_PAGE_LIMIT {
                 return Err(crate::gateway::core::err_reply(
                     400,
                     "fleet_query",
-                    format!(
-                        "limit must be within 1..={}",
-                        crate::gateway::core::MAX_LISTED_WORK
-                    ),
+                    format!("limit must be within 1..={MAX_WORK_PAGE_LIMIT}"),
                 ));
             }
-            *limit = Some(parsed);
+            acc.limit = Some(parsed);
         }
-        "cursor" if cursor.is_none() => {
-            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(crate::gateway::core::err_reply(
-                    400,
-                    "fleet_query",
-                    "cursor must be an unsigned integer offset",
-                ));
-            }
-            let parsed = value.parse::<usize>().map_err(|_| {
-                crate::gateway::core::err_reply(
-                    400,
-                    "fleet_query",
-                    "cursor must be an unsigned integer offset",
-                )
-            })?;
-            *cursor = Some(parsed);
+        "offset" if acc.offset.is_none() => {
+            acc.offset = Some(parse_unsigned_offset("offset", value)?);
+        }
+        "cursor" if acc.cursor.is_none() => {
+            acc.cursor = Some(parse_unsigned_offset("cursor", value)?);
         }
         _ => {
             return Err(crate::gateway::core::err_reply(

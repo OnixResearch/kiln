@@ -1,5 +1,6 @@
 //! Full MCP `2025-06-18` tool schema catalog assembly and annotation attachment.
 
+mod composite;
 mod control;
 mod group;
 mod leases;
@@ -11,12 +12,15 @@ pub(super) fn touched_entry() -> serde_json::Value {
 }
 
 pub(super) fn all_entries() -> serde_json::Value {
-    let mut list = Vec::with_capacity(kiln_fleet_core::routes::FleetRpcId::COUNT);
+    let mut list = Vec::with_capacity(
+        kiln_fleet_core::routes::FleetRpcId::COUNT + super::McpServer::COMPOSITE_TOOLS.len(),
+    );
     list.extend(self::leases::entries());
     list.extend(self::group::entries());
     list.extend(self::control::entries());
     list.extend(self::remedy::entries());
     list.extend(crate::service::tools::addon::definitions());
+    list.extend(self::composite::entries());
     attach_annotations(&mut list);
     serde_json::Value::Array(list)
 }

@@ -173,19 +173,56 @@ impl BranchManager {
     /// Fails if `base_root` is missing/not a directory or if `storage_root`
     /// cannot be created.
     pub fn new(config: BranchConfig) -> PortResult<Self> {
-        if !config.base_root.is_dir() {
-            return Err(PortFailure::Domain(Diagnostic::new(
+        validate_host_root_path(&config.base_root, "branchfs.base_root")?;
+        validate_host_root_path(&config.storage_root, "branchfs.storage_root")?;
+        let base_meta = fs::symlink_metadata(&config.base_root).map_err(|_| {
+            PortFailure::Domain(Diagnostic::new(
                 "branchfs_base_missing",
                 "branchfs.base_root",
                 "base workspace snapshot directory does not exist",
+            ))
+        })?;
+        if !base_meta.file_type().is_dir() {
+            return Err(PortFailure::Domain(Diagnostic::new(
+                "branchfs_base_missing",
+                "branchfs.base_root",
+                "base workspace snapshot root must be a real directory (not a file or symlink)",
             )));
         }
         let base_root = config.base_root.canonicalize().map_err(io_failure)?;
+        let preflight_storage = resolve_storage_preflight(&config.storage_root)?;
+        if paths_overlap(&base_root, &preflight_storage) {
+            return Err(PortFailure::Domain(Diagnostic::new(
+                "branchfs_storage_overlaps_base",
+                "branchfs.storage_root",
+                "storage_root must be strictly disjoint from immutable base_root",
+            )));
+        }
         let branches_dir = config.storage_root.join("branches");
         fs::create_dir_all(&branches_dir).map_err(io_failure)?;
         let storage_root = config.storage_root.canonicalize().map_err(io_failure)?;
+        if paths_overlap(&base_root, &storage_root) {
+            return Err(PortFailure::Domain(Diagnostic::new(
+                "branchfs_storage_overlaps_base",
+                "branchfs.storage_root",
+                "canonical storage_root overlaps immutable base_root",
+            )));
+        }
         let base_snapshot_blake3 = match config.base_snapshot_blake3 {
-            Some(digest) if !digest.is_empty() => digest,
+            Some(digest) if !digest.is_empty() => {
+                if digest.len() > 256
+                    || digest
+                        .bytes()
+                        .any(|b| b == 0 || b.is_ascii_control() || b.is_ascii_whitespace())
+                {
+                    return Err(PortFailure::Domain(Diagnostic::new(
+                        "branchfs_invalid_base_digest",
+                        "branchfs.base_snapshot_blake3",
+                        "base_snapshot_blake3 must be a bounded single-token digest",
+                    )));
+                }
+                digest
+            }
             _ => blake3_tree(&base_root).map_err(io_failure)?,
         };
         Ok(Self {
@@ -504,9 +541,137 @@ fn fence_error_to_port_failure(error: FencePolicyError) -> PortFailure {
     ))
 }
 
+fn validate_host_root_path(path: &Path, field: &str) -> PortResult<()> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty()
+        || bytes.contains(&0)
+        || path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(PortFailure::Domain(Diagnostic::new(
+            "branchfs_invalid_root_path",
+            field,
+            "workspace root path must be non-empty without NUL bytes or '..' traversal",
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_nearest_existing_ancestor(path: &Path) -> std::io::Result<PathBuf> {
+    if path.exists() {
+        return path.canonicalize();
+    }
+    let mut suffix = Vec::new();
+    let mut cursor = Some(path);
+    while let Some(current) = cursor {
+        if current.exists() {
+            let mut resolved = current.canonicalize()?;
+            for part in suffix.into_iter().rev() {
+                resolved.push(part);
+            }
+            return Ok(resolved);
+        }
+        if let Some(name) = current.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        cursor = current.parent();
+    }
+    Ok(path.to_path_buf())
+}
+
+fn resolve_storage_preflight(path: &Path) -> PortResult<PathBuf> {
+    resolve_nearest_existing_ancestor(path).map_err(io_failure)
+}
+
+pub(crate) fn paths_overlap(left: &Path, right: &Path) -> bool {
+    left == right || left.starts_with(right) || right.starts_with(left)
+}
+
 fn io_failure(error: std::io::Error) -> PortFailure {
     PortFailure::Infrastructure(InfrastructureFailure {
         code: "branchfs_io".to_string(),
         message: error.to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn branch_manager_rejects_overlapping_storage_root_and_symlink_base_root() {
+        let root = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+        let base = root.path().join("base");
+        fs::create_dir_all(&base).unwrap_or_else(|_| unreachable!());
+
+        // Storage inside base_root must fail closed before mutating base_root.
+        let nested_storage = base.join("overlay");
+        let err = BranchManager::new(BranchConfig {
+            base_root: base.clone(),
+            storage_root: nested_storage.clone(),
+            base_snapshot_blake3: None,
+            default_quota_bytes: None,
+        })
+        .err()
+        .unwrap_or_else(|| unreachable!());
+        assert!(matches!(
+            err,
+            PortFailure::Domain(ref diag) if diag.code == "branchfs_storage_overlaps_base"
+        ));
+        assert!(
+            !nested_storage.exists(),
+            "failed preflight must not create directories inside base_root"
+        );
+
+        // Storage equal to base_root or parent of base_root must fail closed.
+        for bad_storage in [base.clone(), root.path().to_path_buf()] {
+            let err = BranchManager::new(BranchConfig {
+                base_root: base.clone(),
+                storage_root: bad_storage,
+                base_snapshot_blake3: None,
+                default_quota_bytes: None,
+            })
+            .err()
+            .unwrap_or_else(|| unreachable!());
+            assert!(matches!(
+                err,
+                PortFailure::Domain(ref diag) if diag.code == "branchfs_storage_overlaps_base"
+            ));
+        }
+
+        // Parent traversal in storage_root fails closed.
+        let err = BranchManager::new(BranchConfig {
+            base_root: base.clone(),
+            storage_root: base.join("../storage"),
+            base_snapshot_blake3: None,
+            default_quota_bytes: None,
+        })
+        .err()
+        .unwrap_or_else(|| unreachable!());
+        assert!(matches!(
+            err,
+            PortFailure::Domain(ref diag) if diag.code == "branchfs_invalid_root_path"
+        ));
+
+        // Symlink base_root fails closed.
+        #[cfg(unix)]
+        {
+            let link_base = root.path().join("base-link");
+            std::os::unix::fs::symlink(&base, &link_base).unwrap_or_else(|_| unreachable!());
+            let storage = root.path().join("storage");
+            let err = BranchManager::new(BranchConfig {
+                base_root: link_base,
+                storage_root: storage,
+                base_snapshot_blake3: None,
+                default_quota_bytes: None,
+            })
+            .err()
+            .unwrap_or_else(|| unreachable!());
+            assert!(matches!(
+                err,
+                PortFailure::Domain(ref diag) if diag.code == "branchfs_base_missing"
+            ));
+        }
+    }
 }

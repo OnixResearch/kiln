@@ -55,11 +55,15 @@ impl super::Dispatcher {
         self.foreign_degraded_count
     }
 
-    pub(super) fn recover_expired(&mut self, now_ms: u64) -> Result<(), String> {
+    pub(crate) fn recover_expired(&mut self, now_ms: u64) -> Result<(), String> {
+        if !has_expired_attempts(&mut self.store, now_ms)? {
+            return Ok(());
+        }
+        let body = encode_internal_dispatch_clock(now_ms)?;
         if let Some(response) = self.service.replicate_internal(
             "INTERNAL",
             "/_cluster/dispatch/recover-expired",
-            b"{}",
+            &body,
             now_ms,
         )? {
             if !(200..300).contains(&response.status) {
@@ -134,16 +138,20 @@ impl super::Dispatcher {
         Vec::new()
     }
 
-    pub(super) fn claim_expiry_pass(
+    pub(crate) fn claim_expiry_pass(
         &mut self,
         now_ms: u64,
         coordinator: &str,
         foreign: &[kiln_fleet_core::ForeignClaim],
     ) -> Result<(), String> {
+        if !has_claim_sweep_work_in_store(&mut self.store, now_ms)? {
+            return Ok(());
+        }
+        let body = encode_internal_dispatch_clock(now_ms)?;
         if let Some(response) = self.service.replicate_internal(
             "INTERNAL",
             "/_cluster/dispatch/sweep-claims",
-            b"{}",
+            &body,
             now_ms,
         )? {
             if !(200..300).contains(&response.status) {
@@ -309,5 +317,133 @@ pub(super) fn run_cairn_auto_import_step(
                 serde_json::json!({ "error": error.message() }),
             );
         }
+    }
+}
+
+fn encode_internal_dispatch_clock(now_ms: u64) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(&serde_json::json!({ "now_ms": now_ms }))
+        .map_err(|err| format!("encode internal dispatch clock payload: {err}"))
+}
+
+/// Read-only local check: returns `true` iff at least one active attempt lease
+/// has expired at or before `now_ms`.
+pub(crate) fn has_expired_attempts(
+    store: &mut kiln_implementer::Implementer,
+    now_ms: u64,
+) -> Result<bool, String> {
+    let attempts = store.attempts()?;
+    Ok(attempts
+        .attempts()
+        .any(|attempt| attempt.phase.is_active() && attempt.lease_until_ms <= now_ms))
+}
+
+/// Pure read-only check matching `ClaimCommand::Sweep`: returns `true` iff any
+/// open claim or resource lease is expired at `now_ms`, or any waiter needs
+/// pruning / auto-carving.
+#[must_use]
+pub(crate) fn has_claim_sweep_work(
+    registry: &kiln_fleet_core::FleetClaimRegistry,
+    now_ms: u64,
+) -> bool {
+    let has_expired_claim = registry.claims.values().any(|claim| {
+        claim.state == kiln_fleet_core::ClaimState::Open && claim.expires_ms <= now_ms
+    });
+    if has_expired_claim {
+        return true;
+    }
+    let has_expired_resource_lease = registry.resource_leases.values().any(|lease| {
+        lease.state == kiln_fleet_core::ResourceLeaseState::Open && lease.expires_ms <= now_ms
+    });
+    if has_expired_resource_lease {
+        return true;
+    }
+    registry.waiters.iter().any(|waiter| {
+        match registry.claims.get(&waiter.claim_identity) {
+            None => true,
+            Some(claim) => {
+                !claim.is_live(now_ms)
+                    || (now_ms >= waiter.auto_carve_at_ms && claim.scope.is_whole_repo())
+            }
+        }
+    })
+}
+
+fn has_claim_sweep_work_in_store(
+    store: &mut kiln_implementer::Implementer,
+    now_ms: u64,
+) -> Result<bool, String> {
+    let state = store.fleet_state()?;
+    Ok(has_claim_sweep_work(&state.claims, now_ms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_holder(session: &str) -> kiln_fleet_core::FleetAgent {
+        kiln_fleet_core::FleetAgent {
+            tool: "omp".to_owned(),
+            host: "britton-desktop".to_owned(),
+            session: session.to_owned(),
+        }
+    }
+
+    #[test]
+    fn has_claim_sweep_work_detects_idle_vs_expired_claims() -> Result<(), String> {
+        let now_ms = 1_700_000_000_000_u64;
+        let empty = kiln_fleet_core::FleetClaimRegistry::default();
+        assert!(!has_claim_sweep_work(&empty, now_ms));
+
+        let scope = kiln_fleet_core::parse_scope("onix/kiln", "crates/a")
+            .map_err(|err| err.message)?;
+        let ctx = kiln_fleet_core::ClaimContext {
+            now_ms,
+            attempts: &[],
+            coordinator: "britton-desktop",
+            foreign: &[],
+        };
+        let (registry, _, _) = kiln_fleet_core::claims::decide(
+            &empty,
+            kiln_fleet_core::ClaimCommand::Acquire {
+                scope,
+                holder: test_holder("sess-1"),
+                purpose: "sweep guard test".to_owned(),
+                lease_ms: 60_000,
+                attempt: None,
+            },
+            &ctx,
+        )
+        .map_err(|err| err.message)?;
+
+        // Before expiry: read-only guard skips Sweep (0 commits).
+        assert!(!has_claim_sweep_work(&registry, now_ms + 59_999));
+        // At exact expiry boundary and after: guard permits Sweep (1 commit).
+        assert!(has_claim_sweep_work(&registry, now_ms + 60_000));
+        assert!(has_claim_sweep_work(&registry, now_ms + 60_001));
+
+        // After sweeping, the registry is idle again -> guard returns false.
+        let sweep_ctx = kiln_fleet_core::ClaimContext {
+            now_ms: now_ms + 60_000,
+            attempts: &[],
+            coordinator: "britton-desktop",
+            foreign: &[],
+        };
+        let (swept_registry, _, _) = kiln_fleet_core::claims::decide(
+            &registry,
+            kiln_fleet_core::ClaimCommand::Sweep,
+            &sweep_ctx,
+        )
+        .map_err(|err| err.message)?;
+        assert!(!has_claim_sweep_work(&swept_registry, now_ms + 120_000));
+        Ok(())
+    }
+
+    #[test]
+    fn encode_internal_dispatch_clock_roundtrips_now_ms() -> Result<(), String> {
+        let bytes = encode_internal_dispatch_clock(1_700_000_123_456)?;
+        let value: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
+        assert_eq!(value, serde_json::json!({ "now_ms": 1_700_000_123_456_u64 }));
+        Ok(())
     }
 }

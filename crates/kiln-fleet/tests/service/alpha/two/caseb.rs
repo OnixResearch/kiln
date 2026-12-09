@@ -43,12 +43,14 @@ fn assert_mcp_tools_list(
         .iter()
         .map(|tool| crate::support::harness::text(tool, "/name"))
         .collect();
+    let expected_total = kiln_fleet_core::routes::FleetRpcId::COUNT
+        + kiln_fleet::mcp::McpServer::COMPOSITE_TOOLS.len();
     assert_eq!(
         tools.len(),
-        kiln_fleet_core::routes::FleetRpcId::COUNT,
-        "MCP tools/list must expose 100% of FleetRpcId routes"
+        expected_total,
+        "MCP tools/list must expose 100% of FleetRpcId routes plus composite tools"
     );
-    assert_eq!(names.len(), kiln_fleet_core::routes::FleetRpcId::COUNT);
+    assert_eq!(names.len(), expected_total);
     for expected in [
         "kiln_claims",
         "kiln_claim",
@@ -57,6 +59,8 @@ fn assert_mcp_tools_list(
         "kiln_touched",
         "kiln_claim_units",
         "kiln_release_session",
+        "kiln_status",
+        "kiln_fence",
         "kiln_health",
         "kiln_metrics",
         "kiln_projects_sync_cairns",

@@ -16,6 +16,8 @@ use crate::policy::{PolicyError, WriteScopePolicy};
 
 /// Exact ASCII hexadecimal length of a BLAKE3 claim identity.
 pub const CLAIM_ID_HEX_LEN: usize = 64;
+/// Linux `sockaddr_un.sun_path` usable byte limit (108 bytes minus NUL).
+pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 107;
 
 /// Typed fail-closed refusal returned by claim-fence enforcement before any
 /// workspace state is mutated.
@@ -307,7 +309,12 @@ pub fn validate_claim_identity(claim_id: &str) -> Result<(), FencePolicyError> {
 /// Returns [`FencePolicyError::CacheSocketTraversal`] if validation fails.
 pub fn validate_cache_socket_path(path: &Path) -> Result<(), FencePolicyError> {
     let bytes = path.as_os_str().as_encoded_bytes();
-    if bytes.is_empty() || bytes.contains(&0) {
+    if bytes.is_empty()
+        || bytes.len() > MAX_UNIX_SOCKET_PATH_BYTES
+        || bytes
+            .iter()
+            .any(|byte| *byte == 0 || *byte < 0x20 || *byte == 0x7f)
+    {
         return Err(FencePolicyError::CacheSocketTraversal {
             path: path.to_string_lossy().into_owned(),
         });
@@ -322,15 +329,22 @@ pub fn validate_cache_socket_path(path: &Path) -> Result<(), FencePolicyError> {
             path: path.to_string_lossy().into_owned(),
         });
     }
+    if bytes
+        .split(|byte| *byte == b'/')
+        .any(|segment| segment == b"." || segment == b"..")
+    {
+        return Err(FencePolicyError::CacheSocketTraversal {
+            path: path.to_string_lossy().into_owned(),
+        });
+    }
     for component in path.components() {
         match component {
-            Component::ParentDir => {
+            Component::ParentDir | Component::CurDir => {
                 return Err(FencePolicyError::CacheSocketTraversal {
                     path: path.to_string_lossy().into_owned(),
                 });
             }
-            Component::Prefix(_) | Component::RootDir | Component::CurDir | Component::Normal(_) => {
-            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {}
         }
     }
     Ok(())
@@ -381,6 +395,8 @@ mod tests {
             "./cache.sock",
             "/run/mantle/../etc/shadow",
             "/run/mantle/sub/../../escape.sock",
+            "/run/./mantle/cache.sock",
+            "/run/mantle/bad\ncache.sock",
             "/",
             "",
         ] {
@@ -398,6 +414,17 @@ mod tests {
                 "expected CacheSocketTraversal for '{bad}'"
             );
         }
+        let oversized = format!("/{}", "s".repeat(MAX_UNIX_SOCKET_PATH_BYTES + 1));
+        assert!(matches!(
+            ClaimFenceBinding::new(
+                sample_claim_id(),
+                1,
+                1000,
+                vec!["crates/a".to_string()],
+                Some(PathBuf::from(oversized)),
+            ),
+            Err(FencePolicyError::CacheSocketTraversal { .. })
+        ));
     }
 
     #[test]

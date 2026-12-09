@@ -14,6 +14,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ATTEMPT_KIND, Implementer, WORK_KIND, load, save, text};
 
+mod reconcile;
+use reconcile::{
+    AcknowledgementTransition, CanonicalBinding, PublicationEffectState, ReservationTransition,
+    classify_acknowledgement, classify_recovery_state, classify_reservation,
+    verify_readback_binding,
+};
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PublicationEffectKind {
@@ -125,8 +132,9 @@ impl Implementer {
     ) -> Result<PublicationEffectReservation, String> {
         let (reservation, dispatch) =
             self.reserve_publication_effect(work, identity, fence, kind)?;
-        if reservation.observed.is_some() {
-            return Ok(reservation);
+        match classify_recovery_state(&reservation) {
+            PublicationEffectState::Settled => return Ok(reservation),
+            PublicationEffectState::PendingUnobserved => {}
         }
         let now_ms = self.now_ms();
         let currentness = self.attempt_currentness(identity, fence, now_ms);
@@ -184,9 +192,8 @@ impl Implementer {
         let attempt = attempts
             .authorize_publication(identity, fence)
             .map_err(diagnostic)?;
-        if attempt.work_identity != work.identity().map_err(diagnostic)?
-            || attempt.work_revision != work.revision
-        {
+        let work_id = work.identity().map_err(diagnostic)?;
+        if attempt.work_identity != work_id || attempt.work_revision != work.revision {
             return Err("publication work does not own the exact verified attempt".into());
         }
         let publication = attempt
@@ -194,43 +201,28 @@ impl Implementer {
             .as_ref()
             .ok_or("publication plan is not prepared")?;
         let key = effect_key(identity, &kind);
-        if let Some((existing, _)) = load_effect(&transaction, &key)? {
-            if existing.work != work.identity().map_err(diagnostic)?
-                || existing.revision != work.revision
-                || existing.attempt != *identity
-                || existing.fence != fence
-                || existing.kind != kind
-                || existing.candidate != publication.plan.candidate
-                || existing.publication.plan != publication.plan
-            {
-                return Err(
-                    "publication reservation conflicts with retained exact operation".into(),
-                );
-            }
-            transaction.commit().map_err(text)?;
-            return Ok((existing, EffectDispatch::ReconcileOnly));
+        let existing = load_effect(&transaction, &key)?.map(|(retained, _)| retained);
+        if existing.is_none() {
+            admit_stage(work, attempt, publication, &kind)?;
         }
-        admit_stage(work, attempt, publication, &kind)?;
-        let mut reservation = PublicationEffectReservation {
-            operation: work.identity().map_err(diagnostic)?,
-            work: work.identity().map_err(diagnostic)?,
-            revision: work.revision,
-            attempt: identity.clone(),
+        let binding = CanonicalBinding {
+            work_id: &work_id,
+            work_revision: work.revision,
+            attempt: identity,
             fence,
-            candidate: publication.plan.candidate.clone(),
-            expected_remote_head: if matches!(kind, PublicationEffectKind::Branch) {
-                None
-            } else {
-                publication.remote_head.clone()
-            },
-            kind,
-            publication: publication.clone(),
-            observed: None,
+            kind: &kind,
+            plan: &publication.plan,
         };
-        reservation.operation = operation_identity(&reservation)?;
-        save(&transaction, &key, 0, &reservation)?;
+        let (transition, dispatch) = classify_reservation(existing, &binding, publication)?;
+        let reservation = match transition {
+            ReservationTransition::RecoverExisting(retained) => retained,
+            ReservationTransition::CreateFresh(fresh) => {
+                save(&transaction, &key, 0, &fresh)?;
+                fresh
+            }
+        };
         transaction.commit().map_err(text)?;
-        Ok((reservation, EffectDispatch::FirstDispatch))
+        Ok((reservation, dispatch))
     }
 
     /// Read an existing publication intent without reserving or dispatching it.
@@ -248,9 +240,8 @@ impl Implementer {
         let attempt = attempts
             .authorize_publication(identity, fence)
             .map_err(diagnostic)?;
-        if attempt.work_identity != work.identity().map_err(diagnostic)?
-            || attempt.work_revision != work.revision
-        {
+        let work_id = work.identity().map_err(diagnostic)?;
+        if attempt.work_identity != work_id || attempt.work_revision != work.revision {
             return Err("publication readback differs from current work, attempt, or fence".into());
         }
         let publication = attempt
@@ -262,20 +253,19 @@ impl Implementer {
             transaction.commit().map_err(text)?;
             return Ok(None);
         };
-        let mut identity_input = reservation.clone();
-        identity_input.operation = work.identity().map_err(diagnostic)?;
-        identity_input.observed = None;
-        if reservation.operation != operation_identity(&identity_input)?
-            || reservation.work != work.identity().map_err(diagnostic)?
-            || reservation.revision != work.revision
-            || reservation.attempt != *identity
-            || reservation.fence != fence
-            || reservation.kind != kind
-            || reservation.candidate != publication.plan.candidate
-            || reservation.publication.plan != publication.plan
-        {
-            return Err("publication readback conflicts with canonical work, attempt, candidate, or operation".into());
-        }
+        let binding = CanonicalBinding {
+            work_id: &work_id,
+            work_revision: work.revision,
+            attempt: identity,
+            fence,
+            kind: &kind,
+            plan: &publication.plan,
+        };
+        verify_readback_binding(
+            &reservation,
+            &binding,
+            "publication readback conflicts with canonical work, attempt, candidate, or operation",
+        )?;
         transaction.commit().map_err(text)?;
         Ok(Some(reservation))
     }
@@ -315,27 +305,25 @@ impl Implementer {
         let attempt = attempts
             .authorize_publication(&reservation.attempt, reservation.fence)
             .map_err(diagnostic)?;
-        if attempt.work_identity != work.identity().map_err(diagnostic)?
-            || attempt.work_revision != work.revision
-        {
+        let work_id = work.identity().map_err(diagnostic)?;
+        if attempt.work_identity != work_id || attempt.work_revision != work.revision {
             return Err("publication acknowledgement belongs to different work".into());
         }
         let key = effect_key(&reservation.attempt, &reservation.kind);
         let (mut retained, version) =
             load_effect(&transaction, &key)?.ok_or("publication effect was not reserved")?;
-        if retained.operation != reservation.operation
-            || retained.work != work.identity().map_err(diagnostic)?
-            || retained.revision != work.revision
-            || retained.fence != reservation.fence
-        {
-            return Err("publication acknowledgement does not bind retained operation".into());
-        }
-        if let Some(existing) = &retained.observed {
-            if existing != &observed {
-                return Err("publication effect has a different retained observation".into());
+        match classify_acknowledgement(
+            &retained,
+            reservation,
+            &work_id,
+            work.revision,
+            &observed,
+        )? {
+            AcknowledgementTransition::IdempotentReplay => {
+                transaction.commit().map_err(text)?;
+                return Ok(retained);
             }
-            transaction.commit().map_err(text)?;
-            return Ok(retained);
+            AcknowledgementTransition::SettlePending => {}
         }
         let identity = &retained.attempt;
         let fence = retained.fence;
@@ -422,9 +410,8 @@ impl Implementer {
         let attempt = attempts
             .authorize_publication(identity, fence)
             .map_err(diagnostic)?;
-        if attempt.work_identity != work.identity().map_err(diagnostic)?
-            || attempt.work_revision != work.revision
-        {
+        let work_id = work.identity().map_err(diagnostic)?;
+        if attempt.work_identity != work_id || attempt.work_revision != work.revision {
             return Err("lifecycle readback differs from current work, attempt, or fence".into());
         }
         let publication = attempt
@@ -444,20 +431,19 @@ impl Implementer {
             transaction.commit().map_err(text)?;
             return Ok(None);
         };
-        let mut identity_input = reservation.clone();
-        identity_input.operation = work.identity().map_err(diagnostic)?;
-        identity_input.observed = None;
-        if reservation.operation != operation_identity(&identity_input)?
-            || reservation.work != work.identity().map_err(diagnostic)?
-            || reservation.revision != work.revision
-            || reservation.attempt != *identity
-            || reservation.fence != fence
-            || reservation.kind != kind
-            || reservation.candidate != publication.plan.candidate
-            || reservation.publication.plan != publication.plan
-        {
-            return Err("lifecycle readback conflicts with canonical work, attempt, candidate, or operation".into());
-        }
+        let canonical = CanonicalBinding {
+            work_id: &work_id,
+            work_revision: work.revision,
+            attempt: identity,
+            fence,
+            kind: &kind,
+            plan: &publication.plan,
+        };
+        verify_readback_binding(
+            &reservation,
+            &canonical,
+            "lifecycle readback conflicts with canonical work, attempt, candidate, or operation",
+        )?;
         let observation = match reservation.observed.as_ref() {
             None => {
                 transaction.commit().map_err(text)?;
@@ -572,11 +558,6 @@ fn admit_lifecycle(
 
 fn effect_key(identity: &ContentId, kind: &PublicationEffectKind) -> String {
     format!("publication-effect:{}:{}", identity.as_str(), kind.key())
-}
-
-fn operation_identity(reservation: &PublicationEffectReservation) -> Result<ContentId, String> {
-    let bytes = serde_json::to_vec(reservation).map_err(text)?;
-    ContentId::from_blake3_hex(blake3::hash(&bytes).to_hex().to_string()).map_err(diagnostic)
 }
 
 fn load_effect(

@@ -565,3 +565,108 @@ fn preview_next_batch_matches_conflict_aware_with_overlaps_allowlist_unknown_and
     let (barrier_batch, _) = must_some(must_ok(state.plan_next_batch(15_000, false)));
     assert_eq!(barrier_batch.pr_numbers(), barrier_preview.planned_prs);
 }
+
+#[test]
+fn idle_fast_flush_launches_small_green_batch_without_waiting_full_batch_window() {
+    let policy = MergeTrainPolicy::autonomous_fast_flush();
+    assert_eq!(policy.grouping_mode, BatchGroupingMode::ConflictAware);
+    assert_eq!(policy.batch_wait_ms, DEFAULT_BATCH_WAIT_MS);
+    assert_eq!(policy.idle_fast_flush_ms, Some(DEFAULT_IDLE_FAST_FLUSH_MS));
+    assert!(policy.validate().is_ok());
+
+    let mut state = must_ok(MergeTrainState::with_base(
+        "OnixResearch/kiln",
+        "dev",
+        "base-fast-flush-0",
+        policy,
+    ));
+    must_ok(state.apply(enqueue_cmd(101, 10_000)));
+    must_ok(state.apply(set_paths_cmd(101, &["crates/a/src/lib.rs"])));
+
+    // Before idle_fast_flush_ms: not ready yet, wait_remaining_ms counts down from 15s (not 30m).
+    let early = must_some(state.preview_next_batch(10_000 + DEFAULT_IDLE_FAST_FLUSH_MS - 1));
+    assert!(!early.flush_ready);
+    assert_eq!(early.wait_remaining_ms, 1);
+    assert_eq!(
+        must_ok(state.plan_next_batch(10_000 + DEFAULT_IDLE_FAST_FLUSH_MS - 1, false)),
+        None
+    );
+
+    // At idle_fast_flush_ms: train is empty & green -> fast-flushes immediately.
+    let ready = must_some(state.preview_next_batch(10_000 + DEFAULT_IDLE_FAST_FLUSH_MS));
+    assert!(ready.flush_ready);
+    assert_eq!(ready.wait_remaining_ms, 0);
+    assert_eq!(ready.planned_prs, vec![101]);
+
+    let (batch, _effects) = must_some(must_ok(
+        state.plan_next_batch(10_000 + DEFAULT_IDLE_FAST_FLUSH_MS, false),
+    ));
+    assert_eq!(batch.pr_numbers(), vec![101]);
+
+    // While batch 101 is active, a newly queued PR 102 does NOT see idle fast-flush.
+    let enq_102_at = 10_000 + DEFAULT_IDLE_FAST_FLUSH_MS + 1_000;
+    must_ok(state.apply(enqueue_cmd(102, enq_102_at)));
+    let busy_preview = must_some(state.preview_next_batch(enq_102_at + DEFAULT_IDLE_FAST_FLUSH_MS));
+    assert!(!busy_preview.flush_ready);
+    assert_eq!(
+        busy_preview.wait_remaining_ms,
+        DEFAULT_BATCH_WAIT_MS.saturating_sub(DEFAULT_IDLE_FAST_FLUSH_MS)
+    );
+}
+
+#[test]
+fn idle_fast_flush_fails_closed_on_invalid_bounds_or_stale_green_ci() {
+    let too_large = MergeTrainPolicy {
+        batch_wait_ms: 60_000,
+        idle_fast_flush_ms: Some(60_001),
+        ..MergeTrainPolicy::default()
+    };
+    assert!(matches!(
+        too_large.validate(),
+        Err(MergeTrainError::InvalidPolicy { ref field, .. }) if field == "idle_fast_flush_ms"
+    ));
+
+    let over_ceiling = MergeTrainPolicy {
+        batch_wait_ms: MAX_IDLE_FAST_FLUSH_MS + 10_000,
+        idle_fast_flush_ms: Some(MAX_IDLE_FAST_FLUSH_MS + 1),
+        ..MergeTrainPolicy::default()
+    };
+    assert!(matches!(
+        over_ceiling.validate(),
+        Err(MergeTrainError::InvalidPolicy { ref field, .. }) if field == "idle_fast_flush_ms"
+    ));
+
+    // When a queued PR's green CI has gone stale beyond green_window_ms, fast-flush must NOT fire.
+    let policy = MergeTrainPolicy {
+        grouping_mode: BatchGroupingMode::ConflictAware,
+        batch_wait_ms: 60_000,
+        idle_fast_flush_ms: Some(5_000),
+        green_window_ms: 10_000,
+        ..MergeTrainPolicy::default()
+    };
+    let mut state = must_ok(MergeTrainState::with_base(
+        "OnixResearch/kiln",
+        "dev",
+        "base-stale-green",
+        policy,
+    ));
+    // Enqueued at t=10_000 with last_green_ms=1_000 (9s old at enqueue, valid <= 10s).
+    must_ok(state.apply(MergeTrainCommand::Enqueue {
+        pr_number: 201,
+        repository: "OnixResearch/kiln".to_string(),
+        target_branch: "dev".to_string(),
+        head_sha: "head-sha-201".to_string(),
+        change_id: None,
+        author: "alice".to_string(),
+        reviewed: true,
+        last_green_ms: Some(1_000),
+        enqueued_at_ms: 10_000,
+    }));
+
+    // At t=16_000: elapsed since enqueue is 6s (>= 5s fast-flush),
+    // BUT green CI is now 15s old (> 10s green_window_ms) -> must NOT fast-flush!
+    let stale_preview = must_some(state.preview_next_batch(16_000));
+    assert!(!stale_preview.flush_ready);
+    assert_eq!(stale_preview.wait_remaining_ms, 54_000);
+    assert_eq!(must_ok(state.plan_next_batch(16_000, false)), None);
+}

@@ -141,7 +141,7 @@ impl crate::gateway::core::Service {
         let spec = ctx.fleet_state.machine_specs.get(machine);
         let status = ctx.fleet_state.machine_statuses.get(machine);
         if spec.is_some() || status.is_some() {
-            let drift = kiln_fleet_core::drift::classify_machine_drift(
+            let drift = Self::classify_machine_drift_effective(
                 spec,
                 status,
                 kiln_fleet_core::drift::DEFAULT_STATUS_STALE_AFTER_MS,

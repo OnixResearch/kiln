@@ -45,6 +45,7 @@ pub mod claims {
 pub mod decision {
     pub use crate::vault::choices::*;
 }
+pub mod drain;
 pub mod drift {
     pub use crate::ops::skew::*;
 }

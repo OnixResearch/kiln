@@ -206,12 +206,15 @@ impl MergeTrainState {
             .collect();
         let elapsed = now_ms.saturating_sub(oldest.enqueued_at_ms);
         let batch_full = self.queued.len() >= self.policy.max_batch_size;
-        let waited_enough = elapsed >= self.policy.batch_wait_ms;
+        let wait_threshold_ms = self
+            .policy
+            .effective_wait_ms(self.is_idle_and_green_at(&plan, now_ms));
+        let waited_enough = elapsed >= wait_threshold_ms;
         let flush_ready = batch_full || waited_enough;
         let wait_remaining_ms = if flush_ready {
             0
         } else {
-            self.policy.batch_wait_ms.saturating_sub(elapsed)
+            wait_threshold_ms.saturating_sub(elapsed)
         };
         Some(NextBatchPreview {
             planned_prs,

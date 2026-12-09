@@ -69,6 +69,9 @@ impl super::McpServer {
         match prepared {
             super::super::actions::PreparedRequest::Json(req) => Ok(self.perform_json(req)),
             super::super::actions::PreparedRequest::Text(req) => Ok(self.perform_text(req)),
+            super::super::actions::PreparedRequest::StatusDigest(req) => {
+                Ok(self.perform_status_digest(req))
+            }
         }
     }
 
@@ -254,7 +257,7 @@ impl super::McpServer {
     }
 }
 
-fn wrap_call_result(
+pub(super) fn wrap_call_result(
     is_error: bool,
     structured: serde_json::Value,
     text: String,

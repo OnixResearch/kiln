@@ -7,6 +7,7 @@ mod driver;
 #[cfg(test)]
 mod drivertests;
 mod events;
+mod failure_trace;
 #[cfg(test)]
 mod hooktests;
 mod ledger;
@@ -16,4 +17,5 @@ mod storetests;
 pub use self::codec::*;
 pub use self::driver::*;
 pub use self::events::*;
+pub use self::failure_trace::*;
 pub use self::ledger::*;

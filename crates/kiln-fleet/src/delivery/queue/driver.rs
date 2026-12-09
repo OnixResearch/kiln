@@ -1285,6 +1285,10 @@ impl MergeTrainDriver {
         now_ms: u64,
         report: &mut MergeTrainStepReport,
     ) -> Result<kiln_review_core::merge_train::MergeTrainState, String> {
+        let current = self.store.load_state()?;
+        if current.paused || current.target_base_sha.is_none() {
+            return Ok(current);
+        }
         match self.store.apply(
             kiln_review_core::merge_train::MergeTrainCommand::Tick { now_ms },
             now_ms,
@@ -1418,12 +1422,23 @@ impl MergeTrainDriver {
                     candidates,
                 } => {
                     let jj_changes = resolve_jj_changes(state, candidates);
-                    let new_base = self.port.land_jj_prefix(
+                    let new_base = match self.port.land_jj_prefix(
                         stack_identity,
                         base_revision,
                         candidates,
                         &jj_changes,
-                    )?;
+                    ) {
+                        Ok(base) => base,
+                        Err(error) => {
+                            self.emit_driver_kickback_trace(
+                                candidates.first().map_or("stack", kiln_types::CandidateId::as_str),
+                                super::failure_trace::FailureTraceKickbackReason::LogicConflict,
+                                &[],
+                                now_ms,
+                            );
+                            return Err(error);
+                        }
+                    };
                     report.landed_prefixes.push(candidates.clone());
                     self.reconcile_landed_prs_in_store(candidates, &new_base, now_ms);
                     landed_new_base = Some(new_base);
@@ -1573,6 +1588,18 @@ impl MergeTrainDriver {
         let repo = mt_state.repository.clone().unwrap_or_default();
         let target_branch = mt_state.target_branch;
         let reason_text = format!("speculative train evicted culprit: {reason:?}");
+        let trace_record = super::failure_trace::build_merge_train_kickback_failure_trace(
+            &super::failure_trace::MergeTrainKickbackTraceInput {
+                repository: &repo,
+                host: "merge-train-driver",
+                candidate_id: candidate_id.as_str(),
+                target_branch: &target_branch,
+                reason: super::failure_trace::FailureTraceKickbackReason::BatchCiFailure,
+                conflicted_paths: &[],
+                at_ms: now_ms,
+            },
+        );
+        super::failure_trace::emit_failure_trace(&trace_record);
         let _ = self.store.apply(
             kiln_review_core::merge_train::MergeTrainCommand::Dequeue {
                 pr_number,
@@ -1592,6 +1619,36 @@ impl MergeTrainDriver {
             .with_pr_numbers(vec![pr_number])
             .with_details(reason_text),
         );
+    }
+
+    fn emit_driver_kickback_trace(
+        &self,
+        candidate_id: &str,
+        reason: super::failure_trace::FailureTraceKickbackReason,
+        conflicted_paths: &[String],
+        now_ms: u64,
+    ) {
+        let (repo, target_branch) = self.store.load_state().map_or_else(
+            |_| {
+                (
+                    String::new(),
+                    kiln_review_core::merge_train::DEFAULT_TARGET_BRANCH.to_owned(),
+                )
+            },
+            |mt| (mt.repository.unwrap_or_default(), mt.target_branch),
+        );
+        let record = super::failure_trace::build_merge_train_kickback_failure_trace(
+            &super::failure_trace::MergeTrainKickbackTraceInput {
+                repository: &repo,
+                host: "merge-train-driver",
+                candidate_id,
+                target_branch: &target_branch,
+                reason,
+                conflicted_paths,
+                at_ms: now_ms,
+            },
+        );
+        super::failure_trace::emit_failure_trace(&record);
     }
 }
 

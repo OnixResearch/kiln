@@ -6,6 +6,7 @@
 
 pub mod diff;
 mod diff_sqlite;
+pub mod failure_trace;
 pub mod rng;
 pub mod runner;
 pub mod workflow_lifecycle;
@@ -14,6 +15,15 @@ pub mod world;
 pub use diff::{
     DifferentialParityReport, SqliteFaultInjection, detect_sqlite_state_divergence,
     detect_synthetic_divergence, run_differential_parity,
+};
+pub use failure_trace::{
+    DEFAULT_REPLAY_STEPS_PER_EVENT, FAILURE_TRACE_SCHEMA_V1, FailureEvent, FailureEventKind,
+    FailureReplayOutcome, FailureReplayScenario, FailureTrace, FailureTraceError, KickbackReason,
+    MAX_CONFLICTED_PATHS_PER_EVENT, MAX_FAILURE_TRACE_EVENTS, MAX_FAILURE_TRACE_HOSTS,
+    MAX_FAILURE_TRACE_ID_LEN, MAX_FAILURE_TRACE_JSON_BYTES, MAX_FAILURE_TRACE_PATH_LEN,
+    MAX_REPLAY_STEPS, MIN_REPLAY_STEPS, build_replay_scenario, derive_replay_seed,
+    derive_trace_digest_hex, parse_failure_trace_json, replay_failure_trace,
+    replay_failure_trace_json, validate_failure_trace,
 };
 pub use rng::{DEFAULT_FALLBACK_SEED, SimRng};
 pub use runner::{run_simulation, run_simulation_with_faults};

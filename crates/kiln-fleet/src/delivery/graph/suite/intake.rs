@@ -384,3 +384,296 @@ fn resolve_checkout_git_head_tracks_origin_main_when_behind_and_keeps_head_when_
     );
     Ok(())
 }
+
+#[test]
+fn infer_cairn_permitted_paths_uses_claim_units_manifest_and_docs_and_sorts_dedups()
+-> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let checkout = dir.path().join("repo");
+    std::fs::create_dir_all(checkout.join("crates/kiln-fleet/src"))
+        .map_err(|err| err.to_string())?;
+    std::fs::create_dir_all(checkout.join("crates/kiln-core/src"))
+        .map_err(|err| err.to_string())?;
+    std::fs::create_dir_all(checkout.join("pkgs/kiln-cli")).map_err(|err| err.to_string())?;
+    std::fs::create_dir_all(checkout.join("modules/fleet")).map_err(|err| err.to_string())?;
+    std::fs::create_dir_all(checkout.join(".cairn/changes/infer-narrow"))
+        .map_err(|err| err.to_string())?;
+
+    std::fs::write(
+        checkout.join(".cairn/claim-units.ncl"),
+        r#"{
+  schema_version = 1,
+  units = [
+    "crates/*",
+    "pkgs/*",
+    "modules/*",
+    "docs",
+  ],
+  generated = [
+    "Cargo.lock",
+    "flake.lock",
+  ],
+  shared_append = [
+    "Cargo.toml",
+    "flake.nix",
+  ],
+}"#,
+    )
+    .map_err(|err| err.to_string())?;
+
+    let change_dir = checkout.join(".cairn/changes/infer-narrow");
+    std::fs::write(
+        change_dir.join("proposal.md"),
+        "# Proposal: infer-narrow\n\n\
+         ## Impact\n\
+         - Crates: `Cargo.toml`, `Cargo.lock`, `crates/kiln-fleet/src/delivery/graph/draft.rs:145`, `crates/kiln-core`\n\
+         - Packages: pkgs/kiln-cli/default.nix and modules/fleet/service.nix.\n\
+         - Ignored ghost: `crates/does-not-exist/src/lib.rs`, `docs/missing.md`\n\n\
+         ```sh\n\
+         # Code fences must be ignored:\n\
+         echo `docs` crates/kiln-ghost\n\
+         ```\n",
+    )
+    .map_err(|err| err.to_string())?;
+    std::fs::write(
+        change_dir.join("design.md"),
+        "# Design\nTouches `crates/kiln-fleet` and `crates/kiln-core/src/lib.rs`.\n",
+    )
+    .map_err(|err| err.to_string())?;
+    std::fs::write(
+        change_dir.join("tasks.md"),
+        "- [x] Inspect `crates/kiln-fleet/src/delivery/graph/draft.rs`\n\
+         - [ ] Update `pkgs/kiln-cli`\n",
+    )
+    .map_err(|err| err.to_string())?;
+
+    let inferred = super::super::infer_cairn_permitted_paths(&checkout, "infer-narrow");
+    assert_eq!(
+        inferred,
+        vec![
+            "crates/kiln-core".to_owned(),
+            "crates/kiln-fleet".to_owned(),
+            "modules/fleet".to_owned(),
+            "pkgs/kiln-cli".to_owned(),
+        ]
+    );
+
+    // Syncing into Implementer populates permitted_paths on the admitted work item.
+    let project = dispatchable_project(checkout.clone());
+    let (mut implementer, actors) = open_test_implementer(dir.path())?;
+    let summary = super::super::sync_project_cairns(
+        &project,
+        &mut implementer,
+        super::super::CairnSyncOptions {
+            enrolled_actors: &actors,
+            caller_actor: "operator",
+            include_incomplete: false,
+            now_ms: 20_000,
+            capture: None,
+        },
+    )
+    .map_err(|err| format!("{err:?}"))?;
+    assert_eq!(summary.imported, vec!["infer-narrow"]);
+    let current: Vec<_> = implementer.work()?.current().cloned().collect();
+    assert_eq!(current.len(), 1);
+    let admitted = current
+        .first()
+        .ok_or_else(|| "expected admitted work item".to_owned())?;
+    assert_eq!(admitted.permitted_paths, inferred);
+
+    // Second sweep is strictly idempotent (no redundant supersede).
+    let second = super::super::sync_project_cairns(
+        &project,
+        &mut implementer,
+        super::super::CairnSyncOptions {
+            enrolled_actors: &actors,
+            caller_actor: "operator",
+            include_incomplete: false,
+            now_ms: 21_000,
+            capture: None,
+        },
+    )
+    .map_err(|err| format!("{err:?}"))?;
+    assert!(second.imported.is_empty());
+    assert_eq!(second.skipped, vec!["infer-narrow"]);
+    Ok(())
+}
+
+#[test]
+fn infer_cairn_permitted_paths_fails_closed_on_forbidden_wildcards_traversal_and_empty_matches()
+-> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let checkout = dir.path().join("repo");
+    std::fs::create_dir_all(checkout.join("crates/kiln-fleet")).map_err(|err| err.to_string())?;
+    std::fs::create_dir_all(checkout.join("crates/.hidden")).map_err(|err| err.to_string())?;
+    std::fs::create_dir_all(checkout.join(".env")).map_err(|err| err.to_string())?;
+    std::fs::create_dir_all(checkout.join(".ssh")).map_err(|err| err.to_string())?;
+    std::fs::create_dir_all(checkout.join(".git")).map_err(|err| err.to_string())?;
+    let change_dir = checkout.join(".cairn/changes/bad-paths");
+    std::fs::create_dir_all(&change_dir).map_err(|err| err.to_string())?;
+
+    std::fs::write(
+        change_dir.join("proposal.md"),
+        "# Proposal: bad-paths\n\n\
+         ## Impact\n\
+         - Forbidden: `.`, `..`, `./`, `../escape`, `/etc/passwd`, `crates/*`, `crates/kiln-?`, `crates/{a,b}`\n\
+         - Hidden & metadata: `.git/config`, `.cairn/changes/bad-paths/proposal.md`, `.env`, `.ssh/id_ed25519`, `crates/.hidden/secret.txt`\n\
+         - Bare container without manifest: `crates`\n\
+         - Nonexistent crate: `crates/ghost-crate/src/lib.rs`, `pkgs/missing-pkg`\n",
+    )
+    .map_err(|err| err.to_string())?;
+    std::fs::write(change_dir.join("design.md"), "# Design\nNo concrete paths.\n")
+        .map_err(|err| err.to_string())?;
+    std::fs::write(change_dir.join("tasks.md"), "- [ ] Verify fail-closed\n")
+        .map_err(|err| err.to_string())?;
+
+    let inferred = super::super::infer_cairn_permitted_paths(&checkout, "bad-paths");
+    assert!(
+        inferred.is_empty(),
+        "forbidden/hidden/unknown/ambiguous paths must fail closed to empty Vec, got {inferred:?}"
+    );
+
+    // Symlinked intermediate `.cairn` directory must fail closed.
+    #[cfg(unix)]
+    {
+        let external = dir.path().join("external-cairn");
+        std::fs::create_dir_all(external.join("changes/sym-change"))
+            .map_err(|err| err.to_string())?;
+        std::fs::write(
+            external.join("changes/sym-change/proposal.md"),
+            "## Impact\n- `crates/kiln-fleet`\n",
+        )
+        .map_err(|err| err.to_string())?;
+        let sym_repo = dir.path().join("sym-repo");
+        std::fs::create_dir_all(sym_repo.join("crates/kiln-fleet"))
+            .map_err(|err| err.to_string())?;
+        std::os::unix::fs::symlink(&external, sym_repo.join(".cairn"))
+            .map_err(|err| err.to_string())?;
+        assert!(
+            super::super::infer_cairn_permitted_paths(&sym_repo, "sym-change").is_empty(),
+            "symlinked intermediate .cairn directory must fail closed"
+        );
+    }
+
+    // Pure bound check: inference caps output at MAX_WORK_PATHS deterministically.
+    let mut big_doc = String::from("## Impact\n");
+    for idx in 0..(super::super::MAX_WORK_PATHS + 16) {
+        big_doc.push_str(&format!("- `crates/unit-{idx:03}/src/lib.rs`\n"));
+    }
+    let bounded = super::super::infer_permitted_paths_from_docs(None, &[&big_doc], |_| true);
+    assert_eq!(bounded.len(), super::super::MAX_WORK_PATHS);
+    assert_eq!(bounded.first().map(String::as_str), Some("crates/unit-000"));
+    Ok(())
+}
+
+#[test]
+fn sync_heals_legacy_empty_permitted_paths_and_skips_all_tasks_checked_cairn_changes()
+-> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let checkout = dir.path().join("repo");
+    std::fs::create_dir_all(checkout.join("crates/kiln-fleet")).map_err(|err| err.to_string())?;
+
+    // Active change with real unit reference.
+    let active_dir = checkout.join(".cairn/changes/active-heal");
+    std::fs::create_dir_all(&active_dir).map_err(|err| err.to_string())?;
+    std::fs::write(
+        active_dir.join("proposal.md"),
+        "# Proposal: active-heal\n\n## Impact\n- `crates/kiln-fleet/src/delivery/graph/draft.rs`\n",
+    )
+    .map_err(|err| err.to_string())?;
+    std::fs::write(active_dir.join("design.md"), "# Design\n")
+        .map_err(|err| err.to_string())?;
+    std::fs::write(
+        active_dir.join("tasks.md"),
+        "- [x] First task\n- [ ] Remaining task\n",
+    )
+    .map_err(|err| err.to_string())?;
+
+    // Completed change: >= 1 checked task and 0 unchecked tasks (even with fenced `- [ ]`).
+    let done_dir = checkout.join(".cairn/changes/already-done");
+    std::fs::create_dir_all(&done_dir).map_err(|err| err.to_string())?;
+    std::fs::write(
+        done_dir.join("proposal.md"),
+        "# Proposal: already-done\n\n## Impact\n- `crates/kiln-fleet`\n",
+    )
+    .map_err(|err| err.to_string())?;
+    std::fs::write(done_dir.join("design.md"), "# Design\n")
+        .map_err(|err| err.to_string())?;
+    let done_tasks = "- [x] Done one\n- [X] Done two\n```md\n- [ ] example inside fence\n```\n";
+    std::fs::write(done_dir.join("tasks.md"), done_tasks).map_err(|err| err.to_string())?;
+
+    assert!(super::super::is_cairn_tasks_ready_to_archive(done_tasks));
+    assert_eq!(
+        super::super::classify_tasks_markdown(done_tasks),
+        super::super::CairnTasksStatus::AllComplete { done: 2 }
+    );
+    assert!(!super::super::is_cairn_tasks_ready_to_archive(
+        "Notes without checkboxes.\n"
+    ));
+
+    let project = dispatchable_project(checkout);
+    let (mut implementer, actors) = open_test_implementer(dir.path())?;
+
+    // Seed legacy auto-imported work item for `active-heal` with empty permitted_paths.
+    let legacy_change = super::summary(
+        "active-heal",
+        crate::cairn_lifecycle::CairnStage::Ready,
+        false,
+        &[],
+    );
+    let profile = super::super::draft::default_cairn_verification_profile()
+        .map_err(|err| format!("{err:?}"))?;
+    let legacy_work =
+        super::super::build_cairn_auto_import_work(&project, &legacy_change, "operator", profile)
+            .map_err(|err| format!("{err:?}"))?;
+    assert!(legacy_work.permitted_paths.is_empty());
+    implementer.admit(&legacy_work, None)?;
+
+    // Plan + sync must skip `already-done` and heal `active-heal` to rev 2 with inferred paths.
+    let planned = super::super::plan_project_cairn_sync(
+        &project,
+        &implementer.work()?,
+        super::super::CairnSyncOptions {
+            enrolled_actors: &actors,
+            caller_actor: "operator",
+            include_incomplete: true,
+            now_ms: 30_000,
+            capture: None,
+        },
+    )
+    .map_err(|err| format!("{err:?}"))?;
+    assert_eq!(planned.skipped, vec!["already-done"]);
+    assert_eq!(planned.works.len(), 1);
+    let (planned_id, planned_work) = planned
+        .works
+        .first()
+        .ok_or_else(|| "expected healed planned work".to_owned())?;
+    assert_eq!(planned_id, "active-heal");
+    assert_eq!(planned_work.revision, 2);
+    assert_eq!(planned_work.permitted_paths, vec!["crates/kiln-fleet"]);
+
+    let synced = super::super::sync_project_cairns(
+        &project,
+        &mut implementer,
+        super::super::CairnSyncOptions {
+            enrolled_actors: &actors,
+            caller_actor: "operator",
+            include_incomplete: true,
+            now_ms: 31_000,
+            capture: None,
+        },
+    )
+    .map_err(|err| format!("{err:?}"))?;
+    assert_eq!(synced.imported, vec!["active-heal"]);
+    assert_eq!(synced.skipped, vec!["already-done"]);
+    assert_eq!(implementer.work()?.current().count(), 1);
+    let healed = implementer
+        .work()?
+        .current()
+        .next()
+        .cloned()
+        .ok_or_else(|| "expected 1 healed work item".to_owned())?;
+    assert_eq!(healed.revision, 2);
+    assert_eq!(healed.permitted_paths, vec!["crates/kiln-fleet"]);
+    Ok(())
+}

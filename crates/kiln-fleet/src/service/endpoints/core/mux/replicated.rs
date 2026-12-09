@@ -580,9 +580,40 @@ impl crate::gateway::core::Service {
         c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
         let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| {
-            self.report_machine_status(m, name, &c.request.body, c.now_ms)
-        })
+        let b = &c.request.body;
+        let t = c.now_ms;
+        let Some(cluster) = self.cluster() else {
+            return self.report_machine_status(m, name, b, t);
+        };
+        let fence = cluster.verify_leader().map_err(|refusal| {
+            crate::log::info(
+                "cluster.commit_refused",
+                serde_json::json!({ "path": c.request.path, "refusal": refusal }),
+            );
+            refusal_reply(&refusal)
+        })?;
+        let resolved_body = match prepare_machine_status_commit(self, m, name, b, t)? {
+            std::ops::ControlFlow::Break(resp) => return Ok(resp),
+            std::ops::ControlFlow::Continue(bytes) => bytes,
+        };
+        let intent = self.stamped_intent(
+            &c.request.method,
+            &c.request.path,
+            c.principal,
+            &resolved_body,
+        );
+        let commit = cluster.commit(fence, intent, t).map_err(|refusal| {
+            crate::log::info(
+                "cluster.commit_refused",
+                serde_json::json!({ "path": c.request.path, "refusal": refusal }),
+            );
+            refusal_reply(&refusal)
+        })?;
+        let mut response = commit.response;
+        if let Some(object) = response.body.as_object_mut() {
+            object.insert("cluster_commit".to_owned(), serde_json::json!(commit.receipt));
+        }
+        Ok(response)
     }
 
     pub(super) fn d_machine_pause(
@@ -1125,7 +1156,14 @@ impl crate::gateway::core::Service {
         )
     }
 
-    fn apply_internal_dispatch(&self, action: &str, machine: &str, now_ms: u64) -> crate::gateway::core::Handled {
+    fn apply_internal_dispatch(
+        &self,
+        action: &str,
+        body: &[u8],
+        machine: &str,
+        now_ms: u64,
+    ) -> crate::gateway::core::Handled {
+        let effective_now_ms = parse_internal_dispatch_now_ms(body).unwrap_or(now_ms);
         let mut store = self
             .store
             .open_coordinator()
@@ -1133,7 +1171,7 @@ impl crate::gateway::core::Service {
         match action {
             "recover-expired" => {
                 let recovery = store
-                    .recover(now_ms)
+                    .recover(effective_now_ms)
                     .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
                 Ok(crate::http::Response::new(
                     200,
@@ -1142,7 +1180,12 @@ impl crate::gateway::core::Service {
             }
             "sweep-claims" => {
                 let (outcome, _) = store
-                    .fleet_claim(kiln_fleet_core::ClaimCommand::Sweep, now_ms, machine, &[])
+                    .fleet_claim(
+                        kiln_fleet_core::ClaimCommand::Sweep,
+                        effective_now_ms,
+                        machine,
+                        &[],
+                    )
                     .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
                 let swept = match outcome {
                     kiln_fleet_core::ClaimOutcome::Swept(ids) => ids,
@@ -1176,7 +1219,7 @@ impl crate::gateway::core::Service {
             let outcome = match intent.path.as_str() {
                 "/_cluster/dispatch/op" => self.apply_internal_dispatch_op(body, now_ms),
                 _ => match intent.path.strip_prefix("/_cluster/dispatch/") {
-                    Some(action) => self.apply_internal_dispatch(action, machine, now_ms),
+                    Some(action) => self.apply_internal_dispatch(action, body, machine, now_ms),
                     None => Err(no_route()),
                 },
             };
@@ -1287,5 +1330,50 @@ impl crate::gateway::core::Service {
             _ => Err(no_route()),
         };
         outcome.unwrap_or_else(crate::gateway::core::ReplyErr::into_response)
+    }
+}
+
+fn prepare_machine_status_commit(
+    service: &crate::gateway::core::Service,
+    machine: &str,
+    name: &str,
+    body: &[u8],
+    now_ms: u64,
+) -> Result<
+    std::ops::ControlFlow<crate::http::Response, Vec<u8>>,
+    crate::gateway::core::ReplyErr,
+> {
+    service.prepare_replicated_machine_status(machine, name, body, now_ms)
+}
+
+#[derive(serde::Deserialize)]
+struct InternalDispatchClockBody {
+    #[serde(default = "crate::runtime::default_none")]
+    now_ms: Option<u64>,
+}
+
+fn parse_internal_dispatch_now_ms(body: &[u8]) -> Option<u64> {
+    if body.is_empty() {
+        return None;
+    }
+    serde_json::from_slice::<InternalDispatchClockBody>(body)
+        .ok()
+        .and_then(|parsed| parsed.now_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_internal_dispatch_now_ms;
+
+    #[test]
+    fn parse_internal_dispatch_now_ms_handles_explicit_legacy_and_malformed_payloads() {
+        assert_eq!(
+            parse_internal_dispatch_now_ms(br#"{"now_ms":1700000012345}"#),
+            Some(1_700_000_012_345)
+        );
+        assert_eq!(parse_internal_dispatch_now_ms(b"{}"), None);
+        assert_eq!(parse_internal_dispatch_now_ms(b""), None);
+        assert_eq!(parse_internal_dispatch_now_ms(br#"{"now_ms":null}"#), None);
+        assert_eq!(parse_internal_dispatch_now_ms(b"not-json"), None);
     }
 }

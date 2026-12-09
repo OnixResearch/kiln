@@ -147,8 +147,36 @@ fn work_entries() -> Vec<serde_json::Value> {
     super::json_array_items(serde_json::json!([
         {
             "name": "kiln_work",
-            "description": format!("Ranked ready work and blocked reasons (GET /v1/work). Work text comes from issue authors. {untrusted}"),
-            "inputSchema": empty,
+            "description": format!("Ranked ready work and blocked reasons (GET /v1/work). Supports optional `repo`, `actionable_only`, `compact`, `limit` (1..=200), and `offset` parameters for compact paginated queries. Work text comes from issue authors. {untrusted}"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": {
+                        "type": "string",
+                        "description": "Filter work items to one `<owner>/<repo>` repository"
+                    },
+                    "actionable_only": {
+                        "type": "boolean",
+                        "description": "When true, exclude deferred, exhausted, blocked, or empty-permitted_paths items"
+                    },
+                    "compact": {
+                        "type": "boolean",
+                        "description": "When true, omit verbose requested_outcome and sources arrays"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "description": "Maximum number of items to return (1..=200)"
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Zero-based pagination offset"
+                    }
+                },
+                "additionalProperties": false
+            },
         },
         {
             "name": "kiln_attempts",

@@ -2,6 +2,7 @@
 
 struct SyncContext<'a> {
     project: &'a crate::projects::ProjectRecord,
+    checkout: &'a std::path::Path,
     actor: &'a str,
     verification_profile: &'a kiln_types::ContentId,
     checkout_head: Option<&'a str>,
@@ -14,7 +15,14 @@ fn has_valid_changes_dir(checkout: &std::path::Path) -> bool {
         .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
 }
 
-type ExistingWorkMap = std::collections::BTreeMap<String, (u64, bool)>;
+#[derive(Clone, Copy, Debug)]
+struct ExistingWorkMeta {
+    revision: u64,
+    has_git_base: bool,
+    has_permitted_paths: bool,
+}
+
+type ExistingWorkMap = std::collections::BTreeMap<String, ExistingWorkMeta>;
 
 fn resolve_project_verification_profile(
     repository: &str,
@@ -55,12 +63,20 @@ fn load_existing_work_state(
                 code: "cairn_import_store",
                 message: err,
             })?;
-    let existing_by_key: std::collections::BTreeMap<String, (u64, bool)> = ledger
+    let existing_by_key: ExistingWorkMap = ledger
         .current()
         .filter_map(|work| {
             let key = work.canonical_key().ok()?.as_str().to_owned();
             let has_git_base = crate::dispatch::git_base(work).is_some();
-            Some((key, (work.revision, has_git_base)))
+            let has_permitted_paths = !work.permitted_paths.is_empty();
+            Some((
+                key,
+                ExistingWorkMeta {
+                    revision: work.revision,
+                    has_git_base,
+                    has_permitted_paths,
+                },
+            ))
         })
         .collect();
     let verification_profile =
@@ -68,13 +84,38 @@ fn load_existing_work_state(
     Ok((existing_by_key, verification_profile))
 }
 
+fn should_heal_existing_work(
+    existing: ExistingWorkMeta,
+    has_checkout_head: bool,
+    has_inferred_paths: bool,
+) -> bool {
+    (!existing.has_git_base && has_checkout_head)
+        || (!existing.has_permitted_paths && has_inferred_paths)
+}
+
 fn sync_one_change(
     ctx: &SyncContext<'_>,
     change: &crate::cairn_lifecycle::CairnChangeSummary,
     implementer: &mut kiln_implementer::Implementer,
-    existing_by_key: &mut std::collections::BTreeMap<String, (u64, bool)>,
+    existing_by_key: &mut ExistingWorkMap,
     summary: &mut kiln_fleet_core::wire_types::CairnAutoImportSummaryDto,
 ) -> Result<(), super::super::fault::CairnDagError> {
+    let inspection = super::paths::inspect_cairn_change_checkout(ctx.checkout, &change.change_id);
+    if !change.archived && (change.tasks_complete || inspection.tasks_status.is_all_complete()) {
+        crate::log::info(
+            "cairn.auto_reconcile.ready_to_archive",
+            serde_json::json!({
+                "repository": ctx.project.repository,
+                "change_id": change.change_id,
+                "task_done": change.task_done,
+                "task_total": change.task_total,
+            }),
+        );
+        if summary.skipped.len() < super::super::consts::MAX_SYNC_CHANGES {
+            summary.skipped.push(change.change_id.clone());
+        }
+        return Ok(());
+    }
     if change.archived
         || !super::super::shell::is_cairn_change_eligible(
             change.stage,
@@ -88,6 +129,7 @@ fn sync_one_change(
         }
         return Ok(());
     }
+    let inferred_paths = inspection.permitted_paths;
     let probe = super::super::draft::build_cairn_auto_import_work_with_base(
         ctx.project,
         change,
@@ -96,6 +138,7 @@ fn sync_one_change(
             verification_profile: ctx.verification_profile.clone(),
             base_commit: ctx.checkout_head,
             revision: 1,
+            permitted_paths: inferred_paths.clone(),
         },
     )?;
     let canonical_key = match probe.canonical_key() {
@@ -112,7 +155,13 @@ fn sync_one_change(
     };
     let work = match existing_by_key.get(&canonical_key).copied() {
         None => probe,
-        Some((existing_rev, false)) if ctx.checkout_head.is_some() => {
+        Some(existing)
+            if should_heal_existing_work(
+                existing,
+                ctx.checkout_head.is_some(),
+                !inferred_paths.is_empty(),
+            ) =>
+        {
             super::super::draft::build_cairn_auto_import_work_with_base(
                 ctx.project,
                 change,
@@ -120,7 +169,8 @@ fn sync_one_change(
                     actor: ctx.actor,
                     verification_profile: ctx.verification_profile.clone(),
                     base_commit: ctx.checkout_head,
-                    revision: existing_rev.saturating_add(1),
+                    revision: existing.revision.saturating_add(1),
+                    permitted_paths: inferred_paths,
                 },
             )?
         }
@@ -153,16 +203,20 @@ struct SyncedCandidate<'a> {
 fn admit_synced_work(
     candidate: SyncedCandidate<'_>,
     implementer: &mut kiln_implementer::Implementer,
-    existing_by_key: &mut std::collections::BTreeMap<String, (u64, bool)>,
+    existing_by_key: &mut ExistingWorkMap,
     summary: &mut kiln_fleet_core::wire_types::CairnAutoImportSummaryDto,
 ) {
-    let has_base = candidate.work.base.is_some();
+    let meta = ExistingWorkMeta {
+        revision: candidate.work.revision,
+        has_git_base: candidate.work.base.is_some(),
+        has_permitted_paths: !candidate.work.permitted_paths.is_empty(),
+    };
     match implementer.admit(candidate.work, None) {
         Ok(
             kiln_impl_core::AdmissionDecision::Admitted { .. }
             | kiln_impl_core::AdmissionDecision::Superseded { .. },
         ) => {
-            existing_by_key.insert(candidate.canonical_key, (candidate.work.revision, has_base));
+            existing_by_key.insert(candidate.canonical_key, meta);
             if summary.imported.len() < super::super::consts::MAX_SYNC_CHANGES {
                 summary.imported.push(candidate.change_id.to_owned());
             }
@@ -171,7 +225,7 @@ fn admit_synced_work(
             kiln_impl_core::AdmissionDecision::Duplicate { .. }
             | kiln_impl_core::AdmissionDecision::Stale { .. },
         ) => {
-            existing_by_key.insert(candidate.canonical_key, (candidate.work.revision, has_base));
+            existing_by_key.insert(candidate.canonical_key, meta);
             if summary.skipped.len() < super::super::consts::MAX_SYNC_CHANGES {
                 summary.skipped.push(candidate.change_id.to_owned());
             }
@@ -248,7 +302,15 @@ pub fn plan_project_cairn_sync(
         .filter_map(|work| {
             let key = work.canonical_key().ok()?.as_str().to_owned();
             let has_git_base = crate::dispatch::git_base(work).is_some();
-            Some((key, (work.revision, has_git_base)))
+            let has_permitted_paths = !work.permitted_paths.is_empty();
+            Some((
+                key,
+                ExistingWorkMeta {
+                    revision: work.revision,
+                    has_git_base,
+                    has_permitted_paths,
+                },
+            ))
         })
         .collect();
     let verification_profile =
@@ -257,6 +319,23 @@ pub fn plan_project_cairn_sync(
         super::super::draft::resolve_enrolled_actor(options.enrolled_actors, options.caller_actor)?;
     let checkout_head = super::super::shell::resolve_checkout_git_head(checkout);
     for change in changes.iter().take(super::super::consts::MAX_SYNC_CHANGES) {
+        let inspection = super::paths::inspect_cairn_change_checkout(checkout, &change.change_id);
+        if !change.archived && (change.tasks_complete || inspection.tasks_status.is_all_complete())
+        {
+            crate::log::info(
+                "cairn.auto_reconcile.ready_to_archive",
+                serde_json::json!({
+                    "repository": project.repository,
+                    "change_id": change.change_id,
+                    "task_done": change.task_done,
+                    "task_total": change.task_total,
+                }),
+            );
+            if plan.skipped.len() < super::super::consts::MAX_SYNC_CHANGES {
+                plan.skipped.push(change.change_id.clone());
+            }
+            continue;
+        }
         if change.archived
             || !super::super::shell::is_cairn_change_eligible(
                 change.stage,
@@ -270,6 +349,7 @@ pub fn plan_project_cairn_sync(
             }
             continue;
         }
+        let inferred_paths = inspection.permitted_paths;
         let probe = super::super::draft::build_cairn_auto_import_work_with_base(
             project,
             change,
@@ -278,6 +358,7 @@ pub fn plan_project_cairn_sync(
                 verification_profile: verification_profile.clone(),
                 base_commit: checkout_head.as_deref(),
                 revision: 1,
+                permitted_paths: inferred_paths.clone(),
             },
         )?;
         let canonical_key = match probe.canonical_key() {
@@ -294,7 +375,13 @@ pub fn plan_project_cairn_sync(
         };
         let work = match existing_by_key.get(&canonical_key).copied() {
             None => probe,
-            Some((existing_rev, false)) if checkout_head.is_some() => {
+            Some(existing)
+                if should_heal_existing_work(
+                    existing,
+                    checkout_head.is_some(),
+                    !inferred_paths.is_empty(),
+                ) =>
+            {
                 super::super::draft::build_cairn_auto_import_work_with_base(
                     project,
                     change,
@@ -302,7 +389,8 @@ pub fn plan_project_cairn_sync(
                         actor: &actor,
                         verification_profile: verification_profile.clone(),
                         base_commit: checkout_head.as_deref(),
-                        revision: existing_rev.saturating_add(1),
+                        revision: existing.revision.saturating_add(1),
+                        permitted_paths: inferred_paths,
                     },
                 )?
             }
@@ -313,7 +401,14 @@ pub fn plan_project_cairn_sync(
                 continue;
             }
         };
-        existing_by_key.insert(canonical_key, (work.revision, work.base.is_some()));
+        existing_by_key.insert(
+            canonical_key,
+            ExistingWorkMeta {
+                revision: work.revision,
+                has_git_base: work.base.is_some(),
+                has_permitted_paths: !work.permitted_paths.is_empty(),
+            },
+        );
         plan.works.push((change.change_id.clone(), work));
     }
     Ok(plan)
@@ -422,6 +517,7 @@ pub fn sync_project_cairns(
     let checkout_head = super::super::shell::resolve_checkout_git_head(checkout);
     let ctx = SyncContext {
         project,
+        checkout,
         actor: &actor,
         verification_profile: &verification_profile,
         checkout_head: checkout_head.as_deref(),

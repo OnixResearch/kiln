@@ -65,17 +65,48 @@ fn selected(field: &mut Option<String>, value: &str) -> Result<(), &'static str>
     Ok(())
 }
 
-fn parse_u32(value: &str) -> Result<u32, &'static str> {
+fn parse_uniform_id(value: &str) -> Result<u32, &'static str> {
     let mut values = value.split_ascii_whitespace();
-    let first = values.next().ok_or_else(reject)?;
-    let parsed = first.parse::<u32>().map_err(|_| reject())?;
-    if values.next().is_none() {
+    let real = values
+        .next()
+        .ok_or_else(reject)?
+        .parse::<u32>()
+        .map_err(|_| reject())?;
+    let effective = values
+        .next()
+        .ok_or_else(reject)?
+        .parse::<u32>()
+        .map_err(|_| reject())?;
+    let saved = values
+        .next()
+        .ok_or_else(reject)?
+        .parse::<u32>()
+        .map_err(|_| reject())?;
+    let fs_id = values
+        .next()
+        .ok_or_else(reject)?
+        .parse::<u32>()
+        .map_err(|_| reject())?;
+    if values.next().is_some() || effective != real || saved != real || fs_id != real {
         return Err(reject());
     }
-    for value in values {
-        value.parse::<u32>().map_err(|_| reject())?;
+    Ok(real)
+}
+
+fn is_valid_exe_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= MAX_EXE_BYTES
+        && path.starts_with('/')
+        && !path.bytes().any(|b| b == 0 || b.is_ascii_control())
+        && !path.split('/').any(|part| part == "..")
+}
+
+fn linux_comm_name(name: &str) -> &str {
+    let mut end = name.len().min(15);
+    while end > 0 && !name.is_char_boundary(end) {
+        end -= 1;
     }
-    Ok(parsed)
+    name.get(..end).unwrap_or("")
 }
 
 fn parse_cap_eff(value: &str) -> Result<u64, &'static str> {
@@ -99,10 +130,10 @@ pub fn admit_status(
 ) -> Result<ConfinementFacts, &'static str> {
     if status.is_empty()
         || status.len() > MAX_STATUS_BYTES
-        || exe.is_empty()
-        || exe.len() > MAX_EXE_BYTES
-        || exe.contains('\0')
+        || !is_valid_exe_path(exe)
+        || !is_valid_exe_path(expected.exe)
         || exe != expected.exe
+        || (expected.require_name && expected.name.is_empty())
     {
         return Err(reject());
     }
@@ -127,12 +158,12 @@ pub fn admit_status(
         }
     }
     let name = fields.name.ok_or_else(reject)?;
-    let uid = parse_u32(fields.uid.as_deref().ok_or_else(reject)?)?;
-    let gid = parse_u32(fields.gid.as_deref().ok_or_else(reject)?)?;
+    let uid = parse_uniform_id(fields.uid.as_deref().ok_or_else(reject)?)?;
+    let gid = parse_uniform_id(fields.gid.as_deref().ok_or_else(reject)?)?;
     let cap_eff = parse_cap_eff(fields.cap_eff.as_deref().ok_or_else(reject)?)?;
     let no_new_privs = parse_u8(fields.no_new_privs.as_deref().ok_or_else(reject)?)?;
     let seccomp = parse_u8(fields.seccomp.as_deref().ok_or_else(reject)?)?;
-    let expected_name = &expected.name[..expected.name.len().min(15)];
+    let expected_name = linux_comm_name(expected.name);
     if expected.require_name && name != expected_name
         || uid != expected.uid
         || gid != expected.gid
@@ -291,5 +322,58 @@ mod tests {
         };
         assert!(admit_status(&bytes, EXE, strict).is_err());
         let _ = exe;
+    }
+
+    #[test]
+    fn split_effective_saved_or_fs_ids_and_non_canonical_exe_fail_closed() {
+        for (from, to) in [
+            (
+                "Uid:\t1000\t1000\t1000\t1000",
+                "Uid:\t1000\t0\t1000\t1000",
+            ),
+            (
+                "Uid:\t1000\t1000\t1000\t1000",
+                "Uid:\t1000\t1000\t0\t1000",
+            ),
+            (
+                "Uid:\t1000\t1000\t1000\t1000",
+                "Uid:\t1000\t1000\t1000\t0",
+            ),
+            (
+                "Gid:\t1000\t1000\t1000\t1000",
+                "Gid:\t1000\t0\t1000\t1000",
+            ),
+            (
+                "Uid:\t1000\t1000\t1000\t1000",
+                "Uid:\t1000\t1000",
+            ),
+            (
+                "Uid:\t1000\t1000\t1000\t1000",
+                "Uid:\t1000\t1000\t1000\t1000\t1000",
+            ),
+        ] {
+            let body = String::from_utf8(status())
+                .unwrap_or_default()
+                .replace(from, to);
+            assert!(
+                admit_status(body.as_bytes(), EXE, expected()).is_err(),
+                "must fail closed for {to}"
+            );
+        }
+
+        for bad_exe in [
+            "relative/firecracker",
+            "/nix/store/../bin/firecracker",
+            "/nix/store/bad\n/firecracker",
+        ] {
+            let bad_expected = ExpectedProcess {
+                exe: bad_exe,
+                ..expected()
+            };
+            assert!(
+                admit_status(&status(), bad_exe, bad_expected).is_err(),
+                "must reject non-canonical exe {bad_exe}"
+            );
+        }
     }
 }

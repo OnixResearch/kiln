@@ -8,9 +8,10 @@ use super::conflict::{AllowlistRule, MechanicalAllowlist};
 use super::error::MergeTrainError;
 use super::validation::{is_forbidden_main_branch, validate_ident};
 use super::{
-    DEFAULT_BATCH_WAIT_MS, DEFAULT_GREEN_WINDOW_MS, DEFAULT_MAX_CONFLICT_ITERATIONS,
-    DEFAULT_MAX_FIFO_SKIPS, DEFAULT_TARGET_BRANCH, MAX_BATCH_SIZE, MAX_BATCH_SIZE_CEILING,
-    MAX_FIFO_SKIPS_CEILING, MAX_TRAIN_ENTRIES,
+    DEFAULT_BATCH_WAIT_MS, DEFAULT_GREEN_WINDOW_MS, DEFAULT_IDLE_FAST_FLUSH_MS,
+    DEFAULT_MAX_CONFLICT_ITERATIONS, DEFAULT_MAX_FIFO_SKIPS, DEFAULT_TARGET_BRANCH,
+    MAX_BATCH_SIZE, MAX_BATCH_SIZE_CEILING, MAX_FIFO_SKIPS_CEILING, MAX_IDLE_FAST_FLUSH_MS,
+    MAX_TRAIN_ENTRIES,
 };
 
 /// Strategy used to group queued pull requests into speculative CI batches.
@@ -43,6 +44,11 @@ pub struct MergeTrainPolicy {
     pub grouping_mode: BatchGroupingMode,
     #[serde(default = "default_max_fifo_skips")]
     pub max_fifo_skips: u32,
+    /// Optional shorter wait threshold (ms) applied only when the train is idle
+    /// (not paused, no active batch, no bisection) and every selected queued PR
+    /// still has fresh green CI within `green_window_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_fast_flush_ms: Option<u64>,
 }
 
 impl Default for MergeTrainPolicy {
@@ -60,11 +66,43 @@ impl Default for MergeTrainPolicy {
             mechanical_allowlist: MechanicalAllowlist::default(),
             grouping_mode: BatchGroupingMode::StrictFifo,
             max_fifo_skips: DEFAULT_MAX_FIFO_SKIPS,
+            idle_fast_flush_ms: None,
         }
     }
 }
 
 impl MergeTrainPolicy {
+    /// Ergonomic autonomous factory policy: `ConflictAware` grouping with bounded
+    /// idle fast-flush ([`DEFAULT_IDLE_FAST_FLUSH_MS`]) while preserving `dev`-only
+    /// target protection and [`DEFAULT_BATCH_WAIT_MS`] fallback when busy or stale.
+    #[must_use]
+    pub fn autonomous_fast_flush() -> Self {
+        Self {
+            grouping_mode: BatchGroupingMode::ConflictAware,
+            idle_fast_flush_ms: Some(DEFAULT_IDLE_FAST_FLUSH_MS),
+            ..Self::default()
+        }
+    }
+
+    /// Returns the effective wait threshold (ms) for batch readiness.
+    ///
+    /// When `is_train_idle_and_green` is true and `idle_fast_flush_ms` is set,
+    /// returns `min(idle_fast_flush_ms, batch_wait_ms)`; otherwise returns `batch_wait_ms`.
+    #[must_use]
+    pub const fn effective_wait_ms(&self, is_train_idle_and_green: bool) -> u64 {
+        if is_train_idle_and_green
+            && let Some(fast_ms) = self.idle_fast_flush_ms
+        {
+            if fast_ms < self.batch_wait_ms {
+                fast_ms
+            } else {
+                self.batch_wait_ms
+            }
+        } else {
+            self.batch_wait_ms
+        }
+    }
+
     /// Validates all policy bounds and safety invariants.
     pub fn validate(&self) -> Result<(), MergeTrainError> {
         if self.allowed_targets.is_empty() {
@@ -111,6 +149,20 @@ impl MergeTrainPolicy {
                 reason: format!("must be <= {MAX_FIFO_SKIPS_CEILING}"),
             });
         }
+        if let Some(fast_ms) = self.idle_fast_flush_ms {
+            if fast_ms > MAX_IDLE_FAST_FLUSH_MS {
+                return Err(MergeTrainError::InvalidPolicy {
+                    field: "idle_fast_flush_ms".to_string(),
+                    reason: format!("must be <= {MAX_IDLE_FAST_FLUSH_MS}"),
+                });
+            }
+            if fast_ms > self.batch_wait_ms {
+                return Err(MergeTrainError::InvalidPolicy {
+                    field: "idle_fast_flush_ms".to_string(),
+                    reason: "idle_fast_flush_ms must not exceed batch_wait_ms".to_string(),
+                });
+            }
+        }
         self.mechanical_allowlist.validate()?;
         Ok(())
     }
@@ -138,6 +190,7 @@ impl MergeTrainPolicy {
             grouping_mode: self.grouping_mode,
             max_batch_size: self.max_batch_size,
             batch_wait_ms: self.batch_wait_ms,
+            idle_fast_flush_ms: self.idle_fast_flush_ms,
             green_window_ms: self.green_window_ms,
             max_conflict_iterations: self.max_conflict_iterations,
             max_fifo_skips: self.max_fifo_skips,
@@ -154,6 +207,8 @@ pub struct MergeTrainPolicySummary {
     pub grouping_mode: BatchGroupingMode,
     pub max_batch_size: usize,
     pub batch_wait_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_fast_flush_ms: Option<u64>,
     pub green_window_ms: u64,
     pub max_conflict_iterations: u32,
     pub max_fifo_skips: u32,

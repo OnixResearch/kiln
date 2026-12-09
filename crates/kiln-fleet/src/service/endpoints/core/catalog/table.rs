@@ -71,6 +71,9 @@ const WATCH_QUERY_BOUNDS: &[QueryParamSpec] = &[
     },
 ];
 
+/// Maximum page size accepted by `GET /v1/work?limit=...`.
+pub const MAX_WORK_QUERY_LIMIT: u64 = 200;
+
 const WORK_LIST_QUERY_BOUNDS: &[QueryParamSpec] = &[
     QueryParamSpec {
         key: "repo",
@@ -89,10 +92,25 @@ const WORK_LIST_QUERY_BOUNDS: &[QueryParamSpec] = &[
         bound: QueryParamBound::Enum(&["true", "false"]),
     },
     QueryParamSpec {
+        key: "actionable_only",
+        bound: QueryParamBound::Enum(&["true", "false"]),
+    },
+    QueryParamSpec {
+        key: "compact",
+        bound: QueryParamBound::Enum(&["true", "false"]),
+    },
+    QueryParamSpec {
         key: "limit",
         bound: QueryParamBound::UnsignedRange {
             min: 1,
-            max: crate::gateway::core::MAX_LISTED_WORK as u64,
+            max: MAX_WORK_QUERY_LIMIT,
+        },
+    },
+    QueryParamSpec {
+        key: "offset",
+        bound: QueryParamBound::UnsignedRange {
+            min: 0,
+            max: u64::MAX,
         },
     },
     QueryParamSpec {

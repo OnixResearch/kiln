@@ -33,12 +33,17 @@ pub const GIT_HEAD_RESOLVE_TIMEOUT_MS: u64 = 5_000;
 pub const GIT_HEAD_MAX_OUTPUT_BYTES: usize = 4_096;
 /// Default per-attempt wall-clock minutes for promoted Cairn work items.
 pub const DEFAULT_CAIRN_PROMOTE_MINUTES_PER_ATTEMPT: u32 = 30;
+/// Maximum number of inferred or admitted `permitted_paths` per work item.
+pub const MAX_WORK_PATHS: usize = kiln_impl_core::MAX_PATHS;
 
 pub(super) const MAX_DAG_NODES: usize = 1_024;
 pub(super) const MAX_SYNC_PROJECTS: usize = 1_024;
 pub(super) const MAX_SYNC_CHANGES: usize = 1_024;
 pub(super) const MAX_PROJECT_SLUG_CHARS: usize = 100;
 pub(super) const WAVE_ID_HEX_CHARS: usize = 16;
+pub(super) const MAX_CAIRN_INFER_DOC_BYTES: u64 = 256 * 1_024;
+pub(super) const MAX_CAIRN_INFER_DOC_LIMIT: usize = 256 * 1_024;
+pub(super) const MAX_CAIRN_INFER_CANDIDATES: usize = 4_096;
 
 const _: () = {
     assert!(DEFAULT_CAIRN_DAG_CPUS > 0);
@@ -50,6 +55,8 @@ const _: () = {
     assert!(MIN_GIT_COMMIT_HEX_BYTES == 40);
     assert!(MAX_GIT_COMMIT_HEX_BYTES == 64);
     assert!(GIT_HEAD_RESOLVE_TIMEOUT_MS > 0);
+    assert!(MAX_WORK_PATHS > 0);
+    assert!(MAX_WORK_PATHS <= kiln_impl_core::MAX_PATHS);
     assert!(MAX_DAG_NODES > 0);
     assert!(MAX_SYNC_PROJECTS > 0);
     assert!(MAX_SYNC_CHANGES > 0);
