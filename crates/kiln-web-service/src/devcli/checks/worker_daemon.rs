@@ -1,7 +1,7 @@
 //! `worker-daemon`: loop semantics, argument admission, run discovery parsing,
 //! and shadow publication driven from the real canonical-fact matrix projection.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -10,11 +10,13 @@ use kiln_adapter_github::status::{Publication, StatusPlan, StatusPort, request_i
 use kiln_ci_core::parity_cutover::ShadowIsolationPolicy;
 use kiln_provider_api::PortResult;
 
+use super::super::ref_watch::{RefWatchPort, parse_known_revisions, validate_watch_ref};
 use super::super::shadow_status::{MatrixSource, execute_shadow_status, parse_request, read_matrix};
 use super::super::worker_daemon::{
     DaemonSummary, JobPort, LoopConfig, MAX_DISCOVERED_RUNS, MAX_RETRY_BACKOFF_MS, ReadyRun,
-    ShadowDisposition, ShadowPort, TerminalRun, TerminalRunPort, WORKER_DAEMON_USAGE, drive,
-    drive_shadow_only, parse_options, parse_ready_runs, parse_terminal_runs, retry_backoff_ms,
+    ShadowDisposition, ShadowOnlyPorts, ShadowPort, TerminalRun, TerminalRunPort,
+    WORKER_DAEMON_USAGE, drive, drive_shadow_only, drive_shadow_only_with_watch, parse_options,
+    parse_ready_runs, parse_terminal_runs, retry_backoff_ms,
 };
 
 const REVISION: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1248,4 +1250,157 @@ fn shadow_only_graceful_cancellation_stops_cleanly_before_start_and_during_publi
     assert!(during.was_cancelled);
     assert_eq!(during.completed, 0);
     assert_eq!(during.failed, 0);
+}
+
+struct FakeRefWatch {
+    tip: Mutex<String>,
+    known: Mutex<BTreeSet<String>>,
+    submitted: Mutex<Vec<String>>,
+    outcomes: Mutex<VecDeque<Result<String, String>>>,
+}
+
+impl RefWatchPort for FakeRefWatch {
+    fn resolve_revision(&self) -> Result<String, String> {
+        Ok(locked(&self.tip).clone())
+    }
+
+    fn known_revisions(&self) -> Result<BTreeSet<String>, String> {
+        Ok(locked(&self.known).clone())
+    }
+
+    fn submit_run(&self, revision: &str) -> Result<String, String> {
+        locked(&self.submitted).push(revision.to_owned());
+        let outcome = locked(&self.outcomes)
+            .pop_front()
+            .unwrap_or_else(|| Ok(format!("run-for-{revision}")));
+        if outcome.is_ok() {
+            locked(&self.known).insert(revision.to_owned());
+        }
+        outcome
+    }
+}
+
+#[test]
+fn watch_ref_option_admission_and_validation() -> Result<(), String> {
+    let base = vec![
+        "--profile".into(),
+        "/tmp/worker.json".into(),
+        "--identity".into(),
+        "0".repeat(64),
+        "--publish-shadow-repo".into(),
+        "OnixResearch/kiln".into(),
+        "--developer-profile".into(),
+        "/tmp/dev.json".into(),
+        "--developer-identity".into(),
+        "1".repeat(64),
+    ];
+    // --watch-ref without --shadow-only must fail closed.
+    let mut without_shadow_only = base.clone();
+    without_shadow_only.extend(["--watch-ref".into(), "refs/heads/main".into()]);
+    assert!(parse_options(&without_shadow_only).is_err());
+
+    // Valid --shadow-only + --watch-ref succeeds.
+    let mut valid = base.clone();
+    valid.extend([
+        "--shadow-only".into(),
+        "--watch-ref".into(),
+        "refs/heads/main".into(),
+    ]);
+    let parsed = parse_options(&valid)?;
+    assert_eq!(parsed.watch_ref.as_deref(), Some("refs/heads/main"));
+
+    // Malformed refs fail closed.
+    for bad in [
+        "main",
+        "refs/",
+        "refs/heads/../main",
+        "refs/heads/main.lock",
+        "refs/heads/a b",
+        "refs/heads/main/",
+    ] {
+        assert!(validate_watch_ref(bad).is_err(), "{bad} must be rejected");
+    }
+
+    let envelope = serde_json::json!({
+        "runs": [
+            { "source_revision": REVISION, "phase": "active" },
+            { "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "phase": "terminal" },
+            { "source_revision": "not-hex", "phase": "terminal" }
+        ]
+    });
+    let known = parse_known_revisions(&envelope)?;
+    assert_eq!(known.len(), 2);
+    assert!(known.contains(REVISION));
+    Ok(())
+}
+
+#[test]
+fn shadow_only_with_watch_ref_triggers_new_revision_once_and_skips_known() {
+    let rev_old = REVISION;
+    let rev_new = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let watcher = FakeRefWatch {
+        tip: Mutex::new(rev_old.to_owned()),
+        known: Mutex::new(BTreeSet::from([rev_old.to_owned()])),
+        submitted: Mutex::new(Vec::new()),
+        outcomes: Mutex::new(VecDeque::from([
+            Err("transient 503".to_owned()),
+            Ok("web-run-new".to_owned()),
+        ])),
+    };
+    let discovery = FakeTerminalRuns::new(Vec::new());
+    let clock = Arc::new(AtomicU64::new(0));
+    let shadow = FlakyShadow {
+        outcomes: Mutex::new(VecDeque::from([Ok(ShadowDisposition::Published)])),
+        attempts_at: Mutex::new(Vec::new()),
+        clock: Arc::clone(&clock),
+        fallback: None,
+        cancel_on_attempt: None,
+    };
+    let cancellation = AtomicBool::new(false);
+    let sleeps = AtomicU32::new(0);
+    let mut log = Vec::new();
+    let summary = drive_shadow_only_with_watch(
+        ShadowOnlyPorts {
+            discovery: &discovery,
+            shadow: &shadow,
+            ref_watch: Some(&watcher),
+        },
+        &LoopConfig {
+            poll_ms: 10,
+            max_jobs: Some(1),
+        },
+        &cancellation,
+        &|ms| {
+            clock.fetch_add(ms, Ordering::SeqCst);
+            let step = sleeps.fetch_add(1, Ordering::SeqCst) + 1;
+            if step == 1 {
+                // Move tip to a new revision with no existing run.
+                *locked(&watcher.tip) = rev_new.to_owned();
+            } else if step == 3 {
+                // Simulate the newly triggered run finishing terminal.
+                locked(&discovery.rows).push(run_row(
+                    "web-run-new",
+                    "att-new",
+                    rev_new,
+                    2,
+                    "terminal",
+                    "Success",
+                ));
+            } else if step >= 8 {
+                cancellation.store(true, Ordering::SeqCst);
+            }
+        },
+        &|| clock.load(Ordering::SeqCst),
+        &mut |message| log.push(message.to_owned()),
+    );
+    // Old revision was never submitted; new revision retried once then succeeded and was not re-submitted.
+    assert_eq!(*locked(&watcher.submitted), vec![rev_new, rev_new]);
+    assert_eq!(summary.completed, 1);
+    assert_eq!(summary.shadow_published, 1);
+    assert!(!summary.was_cancelled);
+    assert!(
+        log.iter()
+            .any(|line| line.contains("watch-ref triggered run web-run-new")),
+        "{log:?}"
+    );
 }

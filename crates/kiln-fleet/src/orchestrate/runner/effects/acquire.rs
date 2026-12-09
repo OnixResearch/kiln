@@ -537,6 +537,12 @@ fn evaluate_candidate_outcome(
     {
         return Err("work does not permit interactive_agent; left for Lattice".to_owned());
     }
+    if work.permitted_paths.is_empty() {
+        return Err(
+            "work has no permitted_paths; promote with explicit permitted_paths before interactive dispatch"
+                .to_owned(),
+        );
+    }
     if super::super::helpers::blueprint::git_base(work).is_none() {
         return Err("work has no exact git base commit".to_owned());
     }

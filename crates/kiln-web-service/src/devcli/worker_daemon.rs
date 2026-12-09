@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::transport::Client;
 
-pub const WORKER_DAEMON_USAGE: &str = "usage: kiln-web-service worker-daemon --profile <worker.json> --identity <original-profile BLAKE3>\n         [--poll-ms N (default 2000)] [--max-jobs N]\n         [--publish-shadow-repo OWNER/REPO --developer-profile <developer.json> --developer-identity <BLAKE3> [--token-file <absolute path>] [--shadow-only]]\n  Continuously executes the project's active runs with the reviewed worker profile.\n  --max-jobs N exits after N runs reach a final disposition. SIGINT/SIGTERM stop gracefully.\n  --publish-shadow-repo publishes kiln/ci-shadow (never kiln/ci) for each run once its CI\n  matrix is terminal; the matrix needs a developer credential because workers cannot read it.\n  --shadow-only skips worker job execution and instead polls terminal runs via the developer\n  runs endpoint, publishing kiln/ci-shadow as each run becomes terminal (requires shadow flags).\n  Heartbeats stay a separate `heartbeat` process.";
+pub const WORKER_DAEMON_USAGE: &str = "usage: kiln-web-service worker-daemon --profile <worker.json> --identity <original-profile BLAKE3>\n         [--poll-ms N (default 2000)] [--max-jobs N]\n         [--publish-shadow-repo OWNER/REPO --developer-profile <developer.json> --developer-identity <BLAKE3> [--token-file <absolute path>] [--shadow-only] [--watch-ref refs/heads/main]]\n  Continuously executes the project's active runs with the reviewed worker profile.\n  --max-jobs N exits after N runs reach a final disposition. SIGINT/SIGTERM stop gracefully.\n  --publish-shadow-repo publishes kiln/ci-shadow (never kiln/ci) for each run once its CI\n  matrix is terminal; the matrix needs a developer credential because workers cannot read it.\n  --shadow-only skips worker job execution and instead polls terminal runs via the developer\n  runs endpoint, publishing kiln/ci-shadow as each run becomes terminal (requires shadow flags).\n  --watch-ref REF (requires --shadow-only) watches REF in the worker profile's repository and\n  submits an idempotent CI run whenever REF moves to a commit with no existing project run.\n  Heartbeats stay a separate `heartbeat` process.";
 
 const DEFAULT_POLL_MS: u64 = 2_000;
 const MAX_POLL_MS: u64 = 3_600_000;
@@ -52,6 +52,7 @@ pub(super) struct DaemonOptions {
     pub(super) max_jobs: Option<u64>,
     pub(super) shadow: Option<ShadowOptions>,
     pub(super) shadow_only: bool,
+    pub(super) watch_ref: Option<String>,
 }
 
 /// Everything shadow publication needs beyond the worker profile.
@@ -74,6 +75,7 @@ struct RawOptions {
     developer_identity: Option<String>,
     token_file: Option<String>,
     shadow_only: bool,
+    watch_ref: Option<String>,
 }
 
 fn parse_bounded(value: &str, maximum: u64, what: &str) -> Result<u64, String> {
@@ -110,6 +112,7 @@ pub(super) fn parse_options(arguments: &[String]) -> Result<DaemonOptions, Strin
             "--developer-profile" => &mut raw.developer_profile,
             "--developer-identity" => &mut raw.developer_identity,
             "--token-file" => &mut raw.token_file,
+            "--watch-ref" => &mut raw.watch_ref,
             _ => return Err(format!("worker-daemon option {flag} unknown")),
         };
         if slot.is_some() {
@@ -160,6 +163,12 @@ pub(super) fn parse_options(arguments: &[String]) -> Result<DaemonOptions, Strin
     if raw.shadow_only && shadow.is_none() {
         return Err("worker-daemon --shadow-only requires --publish-shadow-repo, --developer-profile and --developer-identity".into());
     }
+    if let Some(watch_ref) = &raw.watch_ref {
+        if !raw.shadow_only {
+            return Err("worker-daemon --watch-ref requires --shadow-only".into());
+        }
+        super::ref_watch::validate_watch_ref(watch_ref)?;
+    }
     Ok(DaemonOptions {
         profile: profile.into(),
         identity,
@@ -167,6 +176,7 @@ pub(super) fn parse_options(arguments: &[String]) -> Result<DaemonOptions, Strin
         max_jobs,
         shadow,
         shadow_only: raw.shadow_only,
+        watch_ref: raw.watch_ref,
     })
 }
 
@@ -516,6 +526,13 @@ fn record_seen(seen: &mut BTreeMap<(String, String), u64>, key: (String, String)
 /// publishes only the latest terminal run without replaying historical runs.
 /// Subsequent runs are published as soon as they transition to
 /// `phase == "terminal"`.
+pub(super) struct ShadowOnlyPorts<'a> {
+    pub(super) discovery: &'a dyn TerminalRunPort,
+    pub(super) shadow: &'a dyn ShadowPort,
+    pub(super) ref_watch: Option<&'a dyn super::ref_watch::RefWatchPort>,
+}
+
+#[cfg(test)]
 pub(super) fn drive_shadow_only(
     discovery: &dyn TerminalRunPort,
     shadow: &dyn ShadowPort,
@@ -525,10 +542,38 @@ pub(super) fn drive_shadow_only(
     now_ms: &dyn Fn() -> u64,
     log: &mut dyn FnMut(&str),
 ) -> DaemonSummary {
+    drive_shadow_only_with_watch(
+        ShadowOnlyPorts {
+            discovery,
+            shadow,
+            ref_watch: None,
+        },
+        config,
+        cancellation,
+        sleep,
+        now_ms,
+        log,
+    )
+}
+
+pub(super) fn drive_shadow_only_with_watch(
+    ports: ShadowOnlyPorts<'_>,
+    config: &LoopConfig,
+    cancellation: &AtomicBool,
+    sleep: &dyn Fn(u64),
+    now_ms: &dyn Fn() -> u64,
+    log: &mut dyn FnMut(&str),
+) -> DaemonSummary {
+    let ShadowOnlyPorts {
+        discovery,
+        shadow,
+        ref_watch,
+    } = ports;
     let is_cancelled = || cancellation.load(Ordering::SeqCst);
     let mut summary = DaemonSummary::default();
     let mut seen: BTreeMap<(String, String), u64> = BTreeMap::new();
     let mut in_flight: BTreeMap<(String, String), Attempts> = BTreeMap::new();
+    let mut watch_tracker = super::ref_watch::RefWatchTracker::default();
     let mut seeded = false;
     let reached = |summary: &DaemonSummary| {
         config
@@ -542,6 +587,17 @@ pub(super) fn drive_shadow_only(
         }
         let mut did_work = false;
         let mut soonest_retry_ms: Option<u64> = None;
+        if let Some(watcher) = ref_watch {
+            let step = watch_tracker.step(watcher, config.poll_ms, cancellation, now_ms, log);
+            if step.was_cancelled {
+                summary.was_cancelled = true;
+                return summary;
+            }
+            did_work |= step.did_work;
+            if let Some(delay) = step.soonest_retry_ms {
+                soonest_retry_ms = Some(soonest_retry_ms.map_or(delay, |cur| cur.min(delay)));
+            }
+        }
         match discovery.terminal_runs() {
             Ok(mut runs) => {
                 if !seeded {
@@ -757,7 +813,11 @@ impl TerminalRunPort for GithubShadow {
 
 enum DaemonMode {
     Execute(Box<ServiceJobs>, Option<GithubShadow>),
-    ShadowOnly(GithubShadow),
+    ShadowOnly {
+        shadow: GithubShadow,
+        repository_path: std::path::PathBuf,
+        watch_ref: Option<String>,
+    },
 }
 
 fn sleep_until_cancelled(cancellation: &AtomicBool, milliseconds: u64) {
@@ -801,7 +861,11 @@ pub fn worker_daemon_cli_args(arguments: &[String]) -> Result<i32, String> {
         let Some(shadow) = shadow else {
             return Err("worker-daemon --shadow-only requires shadow configuration".into());
         };
-        DaemonMode::ShadowOnly(shadow)
+        DaemonMode::ShadowOnly {
+            shadow,
+            repository_path: profile.repository_path,
+            watch_ref: options.watch_ref,
+        }
     } else {
         let service = crate::worker::ServiceClient::new(&profile)?;
         DaemonMode::Execute(Box::new(ServiceJobs { profile, service }), shadow)
@@ -825,15 +889,34 @@ pub fn worker_daemon_cli_args(arguments: &[String]) -> Result<i32, String> {
     };
     let started = std::time::Instant::now();
     let summary = match mode {
-        DaemonMode::ShadowOnly(shadow) => drive_shadow_only(
-            &shadow,
-            &shadow,
-            &config,
-            &cancellation,
-            &|milliseconds| sleep_until_cancelled(&cancellation, milliseconds),
-            &|| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            &mut |message| eprintln!("kiln worker-daemon: {message}"),
-        ),
+        DaemonMode::ShadowOnly {
+            shadow,
+            repository_path,
+            watch_ref,
+        } => {
+            let watcher = watch_ref.as_deref().map(|reference| {
+                super::ref_watch::GitRefWatcher {
+                    client: &shadow.client,
+                    project: &shadow.project,
+                    repository_path: &repository_path,
+                    reference,
+                }
+            });
+            drive_shadow_only_with_watch(
+                ShadowOnlyPorts {
+                    discovery: &shadow,
+                    shadow: &shadow,
+                    ref_watch: watcher
+                        .as_ref()
+                        .map(|watcher| watcher as &dyn super::ref_watch::RefWatchPort),
+                },
+                &config,
+                &cancellation,
+                &|milliseconds| sleep_until_cancelled(&cancellation, milliseconds),
+                &|| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                &mut |message| eprintln!("kiln worker-daemon: {message}"),
+            )
+        }
         DaemonMode::Execute(jobs, shadow) => drive(
             jobs.as_ref(),
             shadow.as_ref().map(|shadow| shadow as &dyn ShadowPort),

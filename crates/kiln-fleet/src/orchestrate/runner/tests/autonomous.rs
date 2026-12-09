@@ -538,3 +538,48 @@ fn reconcile_driver_is_config_gated_between_subprocess_and_dry_run() -> Result<(
     );
     Ok(())
 }
+
+#[test]
+// r[verify kiln.fleet.cycle.autonomous_control]
+fn empty_permitted_paths_is_deferred_without_claiming_or_burning_attempts() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let service = build_test_service(dir.path(), false)?;
+    let mut dispatcher = super::super::Dispatcher::new(std::sync::Arc::clone(&service))?;
+    dispatcher.set_pressure_sampling_enabled(false);
+    let herdr = build_herdr_client(dir.path())?;
+    let occupancy = empty_occupancy();
+
+    let mut work = make_work("onixresearch/alpha", "cairn-auto-imported", "crates/a", 200, 1, 'a')?;
+    work.permitted_paths.clear();
+    let work_id = work.identity().map_err(|error| error.message)?;
+    {
+        let mut store = service.store.open_coordinator()?;
+        store.admit(&work, None)?;
+    }
+
+    let mut deferred = super::super::cycle::DeferredQueue::new();
+    let ctx = super::super::effects::EffectContext {
+        now_ms: 20_000,
+        occupancy: &occupancy,
+        foreign: Some(&[]),
+    };
+    let claimed = dispatcher.claim_next(&herdr, &ctx, &mut deferred)?;
+    assert!(
+        !claimed,
+        "work with empty permitted_paths must not be claimed or abandoned"
+    );
+    let deferred_items = deferred.into_vec();
+    assert!(
+        deferred_items.iter().any(|item| {
+            item.work.as_deref() == Some(work_id.as_str()) && item.reason.contains("permitted_paths")
+        }),
+        "expected explicit permitted_paths deferral, got {deferred_items:?}"
+    );
+    let mut store = service.store.open_coordinator()?;
+    let attempts = store.attempts()?;
+    assert!(
+        attempts.attempts().next().is_none(),
+        "empty permitted_paths work must burn zero attempts"
+    );
+    Ok(())
+}

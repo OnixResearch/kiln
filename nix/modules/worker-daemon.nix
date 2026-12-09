@@ -47,6 +47,10 @@ let
     ++ lib.optionals shadow.shadowOnly [
       "--shadow-only"
     ]
+    ++ lib.optionals (shadow.watchRef != null) [
+      "--watch-ref"
+      (utils.escapeSystemdExecArg shadow.watchRef)
+    ]
     ++ lib.optionals (shadow.tokenFile != null) [
       "--token-file"
       "%d/github-shadow-token"
@@ -142,6 +146,17 @@ in
         '';
       };
 
+      watchRef = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "refs/heads/main";
+        description = ''
+          Optional git ref (`--watch-ref`) in the worker profile's repository
+          to monitor for new commits and automatically submit idempotent CI
+          runs. Requires `shadowPublication.shadowOnly`.
+        '';
+      };
+
       tokenFile = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
@@ -223,6 +238,10 @@ in
       {
         assertion = !shadow.shadowOnly || shadow.enable;
         message = "services.kiln.workerDaemon.shadowPublication.shadowOnly requires services.kiln.workerDaemon.shadowPublication.enable";
+      }
+      {
+        assertion = shadow.watchRef == null || (shadow.shadowOnly && lib.hasPrefix "refs/" shadow.watchRef);
+        message = "services.kiln.workerDaemon.shadowPublication.watchRef requires shadowOnly and must start with refs/";
       }
       {
         assertion = !shadow.enable || shadow.tokenFile == null || isAbsolutePath shadow.tokenFile;
