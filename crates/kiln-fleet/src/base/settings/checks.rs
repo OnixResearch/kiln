@@ -193,6 +193,9 @@ impl super::FleetConfig {
                 .validate()
                 .map_err(|error| format!("linear_mirror is invalid: {error:?}"))?;
         }
+        if let Some(kek_file) = &self.secrets_kek_file {
+            super::rules::absolute(kek_file, "secrets_kek_file")?;
+        }
         Ok(())
     }
 }

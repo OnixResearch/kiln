@@ -5,6 +5,7 @@ pub(in crate::gateway) mod groups;
 pub(in crate::gateway) mod known;
 pub(in crate::gateway) mod ops;
 pub(in crate::gateway) mod replicated;
+pub(in crate::gateway) mod secrets;
 pub(in crate::gateway) mod tier;
 pub(in crate::gateway) mod triggers;
 
@@ -82,6 +83,7 @@ impl crate::gateway::core::Service {
         };
         let response = self
             .dispatch_trigger_ingress(method, rest, &ctx)
+            .or_else(|| self.dispatch_secrets_authority(method, rest, &ctx))
             .unwrap_or_else(|| self.dispatch_v1(method, rest, &ctx));
         if method != "GET" && (200..300).contains(&response.status) {
             self.notify_watch();

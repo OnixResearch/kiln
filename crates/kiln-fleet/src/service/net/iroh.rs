@@ -226,6 +226,7 @@ impl IrohFleetServer {
             .alpns(vec![
                 FleetAlpn::KilnRpcV1.as_bytes().to_vec(),
                 FleetAlpn::KilnRaftV1.as_bytes().to_vec(),
+                FleetAlpn::OnixSecretsV1.as_bytes().to_vec(),
             ]);
         if let Some(addr) = config.bind_addr {
             builder = builder
@@ -443,20 +444,51 @@ async fn serve_quic_stream(
         }
     };
 
-    let response = match crate::http::read_request(&mut Cursor::new(&raw_request)) {
-        Ok(request) => dispatch_iroh_request(service, pool, transport, request).await,
-        Err(error) => crate::http::Response::error(
-            400,
-            "bad_request",
-            format!("invalid HTTP request: {error:?}"),
-        ),
-    };
+    let encoded = if transport.verified_alpn == Some(FleetAlpn::OnixSecretsV1)
+        && is_json_payload(&raw_request)
+    {
+        let response = dispatch_iroh_secrets_json(service, pool, transport, raw_request).await;
+        let mut body = response.body;
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("status".to_owned(), serde_json::json!(response.status));
+        }
+        match serde_json::to_vec(&body) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                let _ = send.reset(0_u32.into());
+                return;
+            }
+        }
+    } else {
+        let response = match crate::http::read_request(&mut Cursor::new(&raw_request)) {
+            Ok(request) => {
+                if transport.verified_alpn == Some(FleetAlpn::OnixSecretsV1)
+                    && !(request.method == "POST"
+                        && request.path.trim_end_matches('/') == "/v1/secrets/fetch")
+                {
+                    crate::http::Response::error(
+                        403,
+                        "secret_alpn_scope",
+                        "ALPN /onix/secrets/1 only permits POST /v1/secrets/fetch",
+                    )
+                } else {
+                    dispatch_iroh_request(service, pool, transport, request).await
+                }
+            }
+            Err(error) => crate::http::Response::error(
+                400,
+                "bad_request",
+                format!("invalid HTTP request: {error:?}"),
+            ),
+        };
 
-    let mut encoded = Vec::new();
-    if crate::http::write_response(&mut encoded, &response).is_err() {
-        let _ = send.reset(0_u32.into());
-        return;
-    }
+        let mut http_encoded = Vec::new();
+        if crate::http::write_response(&mut http_encoded, &response).is_err() {
+            let _ = send.reset(0_u32.into());
+            return;
+        }
+        http_encoded
+    };
 
     let write_outcome = timeout(stream_timeout, async {
         send.write_all(&encoded)
@@ -470,6 +502,59 @@ async fn serve_quic_stream(
 
     if !matches!(write_outcome, Ok(Ok(()))) {
         let _ = send.reset(0_u32.into());
+    }
+}
+
+fn is_json_payload(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .copied()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|first| first == b'{')
+}
+
+async fn dispatch_iroh_secrets_json(
+    service: Arc<crate::api::Service>,
+    pool: Option<kiln_http_shell::blocking_pool::BlockingPool>,
+    transport: crate::identity::TransportPeerContext,
+    raw_request: Vec<u8>,
+) -> crate::http::Response {
+    let handle = move || {
+        let Some(remote_id) = transport.verified_iroh_peer else {
+            return crate::http::Response::error(
+                403,
+                "secret_peer_unauthorized",
+                "missing verified iroh endpoint id",
+            );
+        };
+        let peer = match service
+            .identity
+            .identify_verified_iroh_peer(remote_id, Some(FleetAlpn::OnixSecretsV1))
+        {
+            Ok(peer) => peer,
+            Err(reason) => {
+                return crate::http::Response::error(403, "secret_peer_unauthorized", reason);
+            }
+        };
+        let now_ms = (service.clock)();
+        service.secrets_fetch_for_verified_machine(&peer.machine, &raw_request, now_ms)
+    };
+    if let Some(pool) = pool {
+        match pool.read(handle).await {
+            Ok(response) => response,
+            Err(pool_error) => {
+                crate::http::Response::error(503, "fleet_busy", pool_error.to_string())
+            }
+        }
+    } else {
+        match tokio::task::spawn_blocking(handle).await {
+            Ok(response) => response,
+            Err(error) => crate::http::Response::error(
+                500,
+                "internal_error",
+                format!("iroh secrets task failed: {error}"),
+            ),
+        }
     }
 }
 
@@ -776,6 +861,70 @@ impl IrohFleetClient {
         .map_err(|_| "iroh request timed out".to_owned())??;
 
         parse_http_response(&raw_response)
+    }
+
+    /// Dial `target` with ALPN `/onix/secrets/1`, verify the server's Ed25519
+    /// `EndpointId`, send a direct JSON secret fetch request for `(id, unit)`,
+    /// and return the parsed JSON response.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if connecting, streaming, or JSON decoding fails.
+    pub async fn fetch_secret(
+        &self,
+        target: EndpointAddr,
+        id: &kiln_secrets_core::SecretId,
+        unit: &str,
+    ) -> Result<serde_json::Value, String> {
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "id": id,
+            "unit": unit,
+        }))
+        .map_err(|err| format!("cannot encode secret fetch request: {err}"))?;
+        self.fetch_secret_raw(target, &payload).await
+    }
+
+    /// Dial `target` with ALPN `/onix/secrets/1`, verify the server's Ed25519
+    /// `EndpointId`, write raw JSON request bytes, and return the parsed JSON response.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if connecting, streaming, or JSON decoding fails.
+    pub async fn fetch_secret_raw(
+        &self,
+        target: EndpointAddr,
+        payload: &[u8],
+    ) -> Result<serde_json::Value, String> {
+        let expected_id = target.id;
+        let raw_response = timeout(self.timeout, async {
+            let conn = self
+                .endpoint
+                .connect(target, FleetAlpn::OnixSecretsV1.as_bytes())
+                .await
+                .map_err(|error| format!("iroh secrets connect failed: {error}"))?;
+            if conn.remote_id() != expected_id {
+                conn.close(1_u32.into(), b"endpoint id mismatch");
+                return Err("iroh remote endpoint id mismatch".to_owned());
+            }
+            let (mut send, mut recv) = conn
+                .open_bi()
+                .await
+                .map_err(|error| format!("iroh secrets open_bi failed: {error}"))?;
+            send.write_all(payload)
+                .await
+                .map_err(|error| format!("iroh secrets write failed: {error}"))?;
+            send.finish()
+                .map_err(|error| format!("iroh secrets finish failed: {error}"))?;
+            let bytes = recv
+                .read_to_end(IROH_MAX_RESPONSE_BYTES)
+                .await
+                .map_err(|error| format!("iroh secrets read failed: {error}"))?;
+            conn.close(0_u32.into(), b"done");
+            Ok::<Vec<u8>, String>(bytes)
+        })
+        .await
+        .map_err(|_| "iroh secrets request timed out".to_owned())??;
+
+        serde_json::from_slice(&raw_response)
+            .map_err(|error| format!("iroh secrets response is not JSON: {error}"))
     }
 
     /// Close the underlying Iroh endpoint cleanly.

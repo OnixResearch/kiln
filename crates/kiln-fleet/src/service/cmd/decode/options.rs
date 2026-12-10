@@ -43,6 +43,7 @@ pub(in crate::service::cmd) fn parse_run(
             }
             "--config"
             | "--console-url"
+            | "--secrets-kek-file"
             | "--cluster-node-id"
             | "--cluster-listen"
             | "--cluster-key-file"
@@ -81,8 +82,12 @@ pub(in crate::service::cmd) fn parse_run(
         ));
     }
     let config = std::path::PathBuf::from(super::super::args::required(&parsed, "--config")?);
-    let cluster =
-        parse_cluster_flags(&parsed, cluster_peers, cluster_peer_apis, is_cluster_bootstrap)?;
+    let cluster = parse_cluster_flags(
+        &parsed,
+        cluster_peers,
+        cluster_peer_apis,
+        is_cluster_bootstrap,
+    )?;
     if cluster.is_some() && !is_unified {
         return Err(super::super::args::Usage(
             "--cluster-* flags require --unified".into(),
@@ -91,6 +96,9 @@ pub(in crate::service::cmd) fn parse_run(
     Ok(super::super::args::RunOptions {
         config,
         console_url: parsed.get("--console-url").cloned(),
+        secrets_kek_file: parsed
+            .get("--secrets-kek-file")
+            .map(std::path::PathBuf::from),
         is_legacy_sync,
         is_unified,
         is_wal_allowed,
@@ -109,7 +117,11 @@ fn parse_cluster_flags(
     peer_apis: Vec<String>,
     is_bootstrap: bool,
 ) -> Result<Option<super::super::args::ClusterFlags>, super::super::args::Usage> {
-    const SINGLE: [&str; 3] = ["--cluster-node-id", "--cluster-listen", "--cluster-key-file"];
+    const SINGLE: [&str; 3] = [
+        "--cluster-node-id",
+        "--cluster-listen",
+        "--cluster-key-file",
+    ];
     let present = SINGLE
         .iter()
         .filter(|name| parsed.contains_key(**name))

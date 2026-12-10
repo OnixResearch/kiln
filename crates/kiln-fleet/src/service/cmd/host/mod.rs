@@ -58,6 +58,7 @@ pub(super) fn run(options: &super::args::RunOptions) -> i32 {
     match serve_with_console_url(
         &options.config,
         options.console_url.as_deref(),
+        options.secrets_kek_file.as_deref(),
         mode,
         options.is_wal_allowed,
         options.cluster.as_ref(),
@@ -75,14 +76,18 @@ pub(super) fn run(options: &super::args::RunOptions) -> i32 {
 /// # Errors
 /// Returns a start-up diagnostic.
 pub fn serve(path: &std::path::Path) -> Result<(), String> {
-    serve_with_console_url(path, None, ServeMode::Async, true, None)
+    serve_with_console_url(path, None, None, ServeMode::Async, true, None)
 }
 
 fn load_config(
     path: &std::path::Path,
     cli_console_url: Option<&str>,
+    cli_secrets_kek_file: Option<&std::path::Path>,
 ) -> Result<crate::config::FleetConfig, String> {
     let mut config = crate::config::FleetConfig::load(path)?;
+    if let Some(kek_path) = cli_secrets_kek_file {
+        config.secrets_kek_file = Some(kek_path.to_path_buf());
+    }
     if let Some(raw) = cli_console_url {
         config.console_url = Some(crate::config::validate_console_url(raw)?);
     } else if config.console_url.is_none()
@@ -132,11 +137,12 @@ enum ServeMode {
 fn serve_with_console_url(
     path: &std::path::Path,
     cli_console_url: Option<&str>,
+    cli_secrets_kek_file: Option<&std::path::Path>,
     mode: ServeMode,
     is_wal_allowed: bool,
     cluster: Option<&super::args::ClusterFlags>,
 ) -> Result<(), String> {
-    let config = load_config(path, cli_console_url)?;
+    let config = load_config(path, cli_console_url, cli_secrets_kek_file)?;
     let has_wal = super::args::resolve_wal_mode(config.wal_mode, is_wal_allowed);
     let addresses = config.listen_addresses()?;
     // The key file is read (and the secret derived) before anything binds.
@@ -172,9 +178,10 @@ fn serve_with_console_url(
         .transpose()
         .map_err(|error| error.to_string())?;
     let service = std::sync::Arc::new(crate::api::Service::new_with_wal(config, has_wal)?);
-    if let Some(rex) =
-        kiln_adapter_rex::RexClient::discover_local(&service.config.machine, collect_rex_environment())
-    {
+    if let Some(rex) = kiln_adapter_rex::RexClient::discover_local(
+        &service.config.machine,
+        collect_rex_environment(),
+    ) {
         crate::log::info(
             "service.rex_attached",
             serde_json::json!({

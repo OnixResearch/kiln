@@ -65,6 +65,7 @@ fn route_command(command: &str, rest: &[String]) -> Result<i32, super::args::Usa
             .and_then(|parsed| super::live::monitor::watch(&parsed)),
         "hold" => handle_hold(rest),
         "swarm" => super::swarm::handle(rest),
+        "secrets" => super::secrets::handle(rest),
         other => Err(super::args::Usage(format!("unknown command {other}"))),
     }
 }

@@ -289,6 +289,12 @@ pub struct FleetConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub iroh_bind_addr: Option<String>,
+    /// Optional absolute path to a persisted 32-byte (or 64-hex) cluster KEK for the Secret Authority.
+    #[serde(
+        default = "crate::runtime::default_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub secrets_kek_file: Option<std::path::PathBuf>,
     /// Source file path populated by [`FleetConfig::load`] for live disk reloads.
     #[serde(skip)]
     pub source_path: Option<std::path::PathBuf>,

@@ -20,6 +20,7 @@ hcloud-provisioner = ["dep:hcloud"]
 
 [dependencies]
 bao-tree.workspace = true
+base64.workspace = true
 blake3.workspace = true
 bounded-cache.workspace = true
 bounded-cache-core.workspace = true
@@ -44,6 +45,7 @@ kiln-http-shell.workspace = true
 kiln-impl-core.workspace = true
 kiln-implementer.workspace = true
 kiln-review-core.workspace = true
+kiln-secrets-core.workspace = true
 kiln-types.workspace = true
 molten-coordination-core.workspace = true
 molten-core.workspace = true

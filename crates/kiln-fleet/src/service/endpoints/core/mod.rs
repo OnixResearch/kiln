@@ -267,6 +267,7 @@ pub struct Service {
     pub(in crate::gateway) pane_cache: crate::pane_hub::PaneCache,
     pub(in crate::gateway) pane_stream_broker: std::sync::Arc<crate::pane_hub::PaneStreamBroker>,
     pub(in crate::gateway) hc_connections: crate::hc_connections::HcConnectionStore,
+    pub(in crate::gateway) secrets: crate::secrets::SecretsStore,
     pub(in crate::gateway) work_meta:
         std::sync::Mutex<std::collections::BTreeMap<String, WorkMeta>>,
     pub(in crate::gateway) slurm: std::sync::Arc<crate::slurm::SlurmClusterBridge>,

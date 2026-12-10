@@ -84,6 +84,7 @@ dependencies = [
  "ctr 0.9.2",
  "ghash",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -4138,6 +4139,7 @@ name = "kiln-fleet"
 version = "0.1.0"
 dependencies = [
  "bao-tree",
+ "base64 0.22.1",
  "blake3",
  "bounded-cache",
  "bounded-cache-core",
@@ -4164,6 +4166,7 @@ dependencies = [
  "kiln-implementer",
  "kiln-provider-api",
  "kiln-review-core",
+ "kiln-secrets-core",
  "kiln-types",
  "molten-coordination-core",
  "molten-core",
@@ -4535,6 +4538,18 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "kiln-secrets-core"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "blake3",
+ "getrandom 0.3.4",
+ "serde",
+ "serde_json",
+ "zeroize",
 ]
 
 [[package]]

@@ -19,6 +19,7 @@ pub(crate) fn parse_claim_unit_manifest(source: &str) -> kiln_fleet_core::ClaimU
 }
 mod host;
 mod live;
+mod secrets;
 mod swarm;
 mod transport;
 
@@ -30,7 +31,7 @@ pub const EXIT_REFUSED: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 
 pub const USAGE: &str = "usage:
-  kiln-fleet run --config FILE [--console-url URL] [--unified | --legacy-sync] [--no-wal] [--cluster-node-id ID --cluster-listen HOST:PORT --cluster-peer ID=HOST:PORT... --cluster-key-file FILE [--cluster-peer-api ID=URL]... [--cluster-state-dir PATH] [--cluster-bootstrap] [--cluster-tick-ms MS] [--cluster-preferred-leader ID]]
+  kiln-fleet run --config FILE [--console-url URL] [--secrets-kek-file FILE] [--unified | --legacy-sync] [--no-wal] [--cluster-node-id ID --cluster-listen HOST:PORT --cluster-peer ID=HOST:PORT... --cluster-key-file FILE [--cluster-peer-api ID=URL]... [--cluster-state-dir PATH] [--cluster-bootstrap] [--cluster-tick-ms MS] [--cluster-preferred-leader ID]]
   kiln-fleet check-config --config FILE [--inventory FILE] [--enrollment FILE] [--skip-path-existence]
   kiln-fleet render-verification-profile --repository OWNER/REPO
   kiln-fleet mcp [--server URL] [--tool NAME]
@@ -66,6 +67,7 @@ pub const USAGE: &str = "usage:
   kiln-fleet answer --decision ID --text TEXT
   kiln-fleet cancel --attempt ID --reason TEXT
   kiln-fleet swarm list | status | create | spawn | member-state | post | read | verdict | watchdog | failover | graph ...
+  kiln-fleet secrets put | rotate | list | audit | revoke-machine | restore-machine | fetch ...
 client commands take --server URL (default $KILN_FLEET_SERVER, git config kiln.url, or hosts.toml; Bearer token from $KILN_FLEET_TOKEN or hosts.toml)";
 
 pub use dispatch::main_with;
