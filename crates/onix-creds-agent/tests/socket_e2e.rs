@@ -21,9 +21,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use onix_creds_agent::client::{
-    FetchRequestPayload, FetchResponsePayload, KilnSecretClient, ManualClock,
-};
+use onix_creds_agent::client::{FetchResponsePayload, KilnSecretClient, ManualClock};
 use onix_creds_agent::core::cache::{SEALING_KEY_LEN, SealingKey};
 use onix_creds_agent::core::mapping::{AgentConfig, CredentialMapping};
 use onix_creds_agent::core::protocol::PeerVerificationPolicy;
@@ -133,6 +131,32 @@ impl MockKilnServer {
     }
 }
 
+/// Exact mirror of `kiln-fleet`'s `POST /v1/secrets/fetch` wire contract
+/// (`FetchSecretBody` with `#[serde(deny_unknown_fields)]`) so any schema drift
+/// between `onix-creds-agent` and `kiln-fleet` fails this integration test.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KilnWireFetchBody {
+    id: String,
+    unit: String,
+    #[serde(default)]
+    machine: Option<String>,
+}
+
+fn is_valid_kiln_secret_id(raw: &str) -> bool {
+    let mut parts = raw.split('/');
+    let (Some(scope), Some(artifact), Some(file), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let valid_scope = scope == "shared"
+        || scope
+            .strip_prefix("machine:")
+            .is_some_and(|m| !m.is_empty());
+    valid_scope && !artifact.is_empty() && !file.is_empty()
+}
+
 async fn handle_mock_kiln_req(
     req: Request<Incoming>,
     secrets: Arc<HashMap<String, MockSecretRecord>>,
@@ -145,15 +169,21 @@ async fn handle_mock_kiln_req(
     }
 
     let body_bytes = req.into_body().collect().await?.to_bytes();
-    let Ok(payload) = serde_json::from_slice::<FetchRequestPayload>(&body_bytes) else {
+    let Ok(payload) = serde_json::from_slice::<KilnWireFetchBody>(&body_bytes) else {
         return Ok(json_response(
             StatusCode::BAD_REQUEST,
             b"{\"error\":\"invalid payload\"}",
         ));
     };
+    if !is_valid_kiln_secret_id(&payload.id) || payload.machine.as_deref().is_none_or(str::is_empty)
+    {
+        return Ok(json_response(
+            StatusCode::BAD_REQUEST,
+            b"{\"error\":\"invalid secret id or machine\"}",
+        ));
+    }
 
-    let key = format!("{}/{}/{}", payload.scope, payload.artifact, payload.file);
-    let Some(record) = secrets.get(&key) else {
+    let Some(record) = secrets.get(&payload.id) else {
         return Ok(json_response(
             StatusCode::NOT_FOUND,
             b"{\"error\":\"unknown secret\"}",

@@ -69,13 +69,16 @@ impl Clock for ManualClock {
 }
 
 /// JSON request payload sent to Kiln's `POST /v1/secrets/fetch` endpoint.
+///
+/// Mirrors `kiln-fleet`'s `FetchSecretBody` (`#[serde(deny_unknown_fields)]`):
+/// `id` is the canonical `kiln-secrets-core` `SecretId` (`<scope>/<artifact>/<file>`,
+/// where `<scope>` is `shared` or `machine:<name>`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FetchRequestPayload {
-    pub scope: String,
-    pub artifact: String,
-    pub file: String,
-    pub machine: String,
+    pub id: String,
     pub unit: String,
+    pub machine: String,
 }
 
 /// JSON response payload returned by Kiln's `POST /v1/secrets/fetch` endpoint.
@@ -244,11 +247,9 @@ impl KilnSecretClient {
     pub async fn fetch(&self, mapping: &CredentialMapping) -> Result<FetchedSecret, ClientError> {
         let secret_id = mapping.secret_id();
         let payload = FetchRequestPayload {
-            scope: mapping.scope.clone(),
-            artifact: mapping.artifact.clone(),
-            file: mapping.file.clone(),
-            machine: self.machine_name.clone(),
+            id: secret_id.clone(),
             unit: mapping.unit.clone(),
+            machine: self.machine_name.clone(),
         };
 
         let mut last_unreachable_err = String::from("no HTTP endpoints configured");
