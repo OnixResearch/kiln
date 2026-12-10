@@ -94,6 +94,7 @@ const fn try_spec_zeta(tag: u8) -> Option<crate::rpc_registry::FleetRpcSpec> {
         zeta::CLAIMS_UNITS_TAG => Some(zeta::CLAIMS_UNITS),
         zeta::CLAIMS_RELEASE_SESSION_TAG => Some(zeta::CLAIMS_RELEASE_SESSION),
         zeta::CLAIMS_LIVENESS_TAG => Some(zeta::CLAIMS_LIVENESS),
+        zeta::MACHINES_FORGET_TAG => Some(zeta::MACHINES_FORGET),
         _ => None,
     }
 }

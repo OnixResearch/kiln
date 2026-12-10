@@ -112,11 +112,8 @@ const CAIRN_DAG_REJECTED: &[(&str, &str)] = &[
 
 #[test]
 fn merge_train_flush_route_is_strictly_allowlisted() {
-    assert_eq!(kiln_fleet_core::routes::FLEET_RPC_SPECS.len(), 121);
-    assert_eq!(
-        kiln_fleet_core::rpc_registry::FLEET_RPC_REGISTRY.len(),
-        121
-    );
+    assert_eq!(kiln_fleet_core::routes::FLEET_RPC_SPECS.len(), 122);
+    assert_eq!(kiln_fleet_core::rpc_registry::FLEET_RPC_REGISTRY.len(), 122);
     let flush_spec = kiln_fleet_core::routes::FleetRpcId::MergeTrainFlush.spec();
     assert_eq!(flush_spec.path, "/v1/merge-train/flush");
     assert_eq!(
@@ -157,10 +154,7 @@ fn cairn_sync_and_slurm_dag_launch_routes_are_strictly_allowlisted() {
             route.id_param_kind(),
             kiln_fleet_core::routes::IdParamKind::None
         );
-        assert_eq!(
-            route.query_kind(),
-            kiln_fleet_core::routes::QueryKind::None
-        );
+        assert_eq!(route.query_kind(), kiln_fleet_core::routes::QueryKind::None);
     }
     super::assert_allowed(CAIRN_DAG_ALLOWED);
     super::assert_rejected(CAIRN_DAG_REJECTED);

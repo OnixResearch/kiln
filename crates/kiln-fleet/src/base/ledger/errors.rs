@@ -72,6 +72,8 @@ const CONFLICT: &[&str] = &[
     "fleet_resource_version_conflict",
     "fleet_disruption_budget_exceeded",
     "fleet_machine_degraded",
+    "fleet_machine_active_claim",
+    "fleet_machine_active_attempt",
     "fleet_finalizer_phase",
     "fleet_finalizer_not_pending",
 ];

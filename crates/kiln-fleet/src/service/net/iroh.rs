@@ -1112,4 +1112,28 @@ mod tests {
         assert_eq!(from_raw.public(), expected.public());
         Ok(())
     }
+
+    #[test]
+    fn rfc1918_lan_ipv4_iroh_urls_and_client_parse_cleanly() -> Result<(), String> {
+        let key = test_secret_key(0x77);
+        let endpoint_id = IrohEndpointId::from_bytes(*key.public().as_bytes());
+        let lan_url = format!("iroh://{}@192.168.1.252:9421", endpoint_id.to_hex());
+
+        let (parsed_id, parsed_addr) = super::parse_iroh_endpoint_url(&lan_url)?;
+        assert_eq!(parsed_id, endpoint_id);
+        assert_eq!(
+            parsed_addr,
+            std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+                Ipv4Addr::new(192, 168, 1, 252),
+                9421
+            ))
+        );
+
+        let endpoint_addr = super::endpoint_addr_from_parts(parsed_id, parsed_addr)?;
+        assert!(endpoint_addr.ip_addrs().any(|addr| *addr == parsed_addr));
+
+        // ApiClient accepts RFC1918 LAN IPv4 iroh:// URLs cleanly with zero Tailscale assumptions.
+        let _client = crate::client::ApiClient::new(&lan_url)?;
+        Ok(())
+    }
 }

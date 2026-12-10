@@ -3061,3 +3061,161 @@ fn follower_forwards_claims_and_machine_status_over_iroh_quic() -> Result<(), St
     }
     Ok(())
 }
+
+#[test]
+fn machine_forget_removes_retired_host_from_drift_and_replicates_across_raft_cluster()
+-> Result<(), String> {
+    let planes = start_planes_configured(true, Some("britton-desktop"))?;
+    let (leader_idx, _health) = wait_for_ready_leader(&planes)?;
+    let follower_idx = (0..planes.len())
+        .find(|idx| *idx != leader_idx)
+        .ok_or("no follower")?;
+    let leader = planes.get(leader_idx).ok_or("leader missing")?;
+    let follower = planes.get(follower_idx).ok_or("follower missing")?;
+
+    // 1. Record spec + observed status for a retired machine not in config.machines().
+    let (spec_code, spec_body) = http_post(
+        &leader.address,
+        "/v1/machines/retired-box/spec",
+        &serde_json::json!({
+            "target_rev": "rev-old",
+            "target_flake_ref": "github:onixcomputer/onix-core/rev-old",
+        }),
+    )?;
+    assert_eq!(spec_code, 200, "set retired spec: {spec_body}");
+
+    let (status_code, status_body) = http_post(
+        &leader.address,
+        "/v1/machines/retired-box/status",
+        &serde_json::json!({
+            "observed_rev": "rev-old",
+            "observed_generation": 4,
+            "system_path": "/nix/store/retired-4",
+            "conditions": [],
+        }),
+    )?;
+    assert_eq!(status_code, 200, "set retired status: {status_body}");
+
+    // Confirm retired-box appears in GET /v1/machines/drift on ALL 3 voters.
+    wait_for("retired-box visible in drift on all 3 voters", || {
+        planes.iter().all(|plane| {
+            http_get_json(&plane.address, "/v1/machines/drift")
+                .ok()
+                .is_some_and(|(code, doc)| {
+                    code == 200
+                        && at(&doc, "/machines/retired-box/status/observed_rev") == "rev-old"
+                })
+        })
+    })?;
+
+    // 2. While retired-box has an open claim (`retired-box system`), forget is refused with 409.
+    let (claim_code, claim_body) = http_post(
+        &leader.address,
+        "/v1/claims",
+        &serde_json::json!({
+            "scope": "retired-box system",
+            "tool": "onix-deploy",
+            "session": "retired-deploy-lock",
+            "purpose": "test active claim guard",
+            "lease_minutes": 10,
+        }),
+    )?;
+    assert_eq!(claim_code, 201, "acquire machine claim: {claim_body}");
+    let claim_id = at(&claim_body, "/claim/identity")
+        .as_str()
+        .ok_or("missing claim identity")?
+        .to_owned();
+    let claim_fence = at(&claim_body, "/claim/fence")
+        .as_u64()
+        .ok_or("missing claim fence")?;
+
+    let (blocked_code, blocked_body) = http_post(
+        &leader.address,
+        "/v1/machines/retired-box/forget",
+        &serde_json::json!({}),
+    )?;
+    assert_eq!(
+        blocked_code, 409,
+        "forget with open claim must return 409: {blocked_body}"
+    );
+    assert_eq!(at(&blocked_body, "/code"), "fleet_machine_active_claim");
+
+    // Release the claim so forget is permitted.
+    let (rel_code, rel_body) = http_post(
+        &leader.address,
+        &format!("/v1/claims/{claim_id}/release"),
+        &serde_json::json!({ "fence": claim_fence, "note": "done" }),
+    )?;
+    assert_eq!(rel_code, 200, "release machine claim: {rel_body}");
+
+    // 3. Call POST /v1/machines/retired-box/forget on a FOLLOWER: transparently forwards
+    //    to leader, commits through Raft, and erases retired-box on all 3 voters!
+    let (forget_code, forget_body) = http_post(
+        &follower.address,
+        "/v1/machines/retired-box/forget",
+        &serde_json::json!({}),
+    )?;
+    assert_eq!(
+        forget_code, 200,
+        "forwarded forget must succeed: {forget_body}"
+    );
+    assert_eq!(at(&forget_body, "/machine"), "retired-box");
+    assert_eq!(at(&forget_body, "/forgotten"), true);
+    assert_eq!(at(&forget_body, "/removed_spec"), true);
+    assert_eq!(at(&forget_body, "/removed_status"), true);
+    assert_eq!(
+        at(&forget_body, "/cluster_commit/leader_node"),
+        leader.node_id
+    );
+
+    wait_for("retired-box disappears from drift on all 3 voters", || {
+        planes.iter().all(|plane| {
+            http_get_json(&plane.address, "/v1/machines/drift")
+                .ok()
+                .is_some_and(|(code, doc)| {
+                    code == 200 && doc.pointer("/machines/retired-box").is_none()
+                })
+        })
+    })?;
+
+    for plane in planes {
+        stop_plane(plane)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cluster_settings_accept_rfc1918_lan_ipv4_raft_and_iroh_peer_urls() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(dbg)?;
+    let key_file = dir.path().join("cluster.key");
+    std::fs::write(&key_file, "a".repeat(64)).map_err(dbg)?;
+
+    let key1 = iroh::SecretKey::from_bytes(&[0x11; 32]);
+    let key2 = iroh::SecretKey::from_bytes(&[0x22; 32]);
+    let key3 = iroh::SecretKey::from_bytes(&[0x33; 32]);
+    let id1 = kiln_fleet_core::iroh_peer::IrohEndpointId::from_bytes(*key1.public().as_bytes());
+    let id2 = kiln_fleet_core::iroh_peer::IrohEndpointId::from_bytes(*key2.public().as_bytes());
+    let id3 = kiln_fleet_core::iroh_peer::IrohEndpointId::from_bytes(*key3.public().as_bytes());
+
+    let settings = ClusterSettings::from_flags(
+        "britton-desktop",
+        "192.168.1.252:9420",
+        &[
+            "aspen1=192.168.1.101:9420".to_owned(),
+            "aspen2=192.168.1.102:9420".to_owned(),
+        ],
+        &key_file,
+    )
+    .map_err(dbg)?
+    .with_peer_api_specs(&[
+        format!("britton-desktop=iroh://{}@192.168.1.252:9421", id1.to_hex()),
+        format!("aspen1=iroh://{}@192.168.1.101:9421", id2.to_hex()),
+        format!("aspen2=iroh://{}@192.168.1.102:9421", id3.to_hex()),
+    ])
+    .map_err(dbg)?;
+
+    assert_eq!(settings.listen.to_string(), "192.168.1.252:9420");
+    assert_eq!(settings.peers.len(), 2);
+    assert_eq!(settings.peer_api_urls.len(), 3);
+    Ok(())
+}

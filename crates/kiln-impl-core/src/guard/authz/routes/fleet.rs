@@ -159,6 +159,7 @@ pub(super) const ENTRIES: &[crate::guard::authz::EntryPoint] = &[
     super::observe(super::FLEET_MACHINES, "fleet_machine_drift"),
     super::operator(super::FLEET_MACHINES, "fleet_pause_machine"),
     super::operator(super::FLEET_MACHINES, "fleet_resume_machine"),
+    super::operator(super::FLEET_MACHINES, "fleet_forget_machine"),
     super::operator(super::FLEET_MACHINES, "fleet_set_machine_taints"),
     super::operator(super::FLEET_MACHINES, "fleet_set_disruption_budgets"),
     super::observe(super::FLEET_MACHINES, "fleet_scheduling_state"),

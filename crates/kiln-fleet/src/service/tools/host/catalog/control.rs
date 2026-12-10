@@ -56,6 +56,18 @@ fn machine_entries() -> Vec<serde_json::Value> {
             },
         },
         {
+            "name": "kiln_machine_forget",
+            "description": format!("Forget a retired machine's persisted spec, status, pause, and taint records (POST /v1/machines/{{host}}/forget). Refuses machines with open claims or active attempts. {untrusted}"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "machine": { "type": "string", "description": "Machine label" },
+                },
+                "required": ["machine"],
+                "additionalProperties": false,
+            },
+        },
+        {
             "name": "kiln_reconcile_plan",
             "description": format!("Compute a read-only dry-run fleet drift and finalizer reconciliation plan without mutating claims, pauses, or machine state (GET /v1/reconcile/plan). {untrusted}"),
             "inputSchema": empty,

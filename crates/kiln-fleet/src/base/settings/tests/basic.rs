@@ -177,3 +177,61 @@ fn tailnet_ranges_are_exact() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn iroh_bind_addr_accepts_rfc1918_lan_ipv4_without_tailscale() -> Result<(), String> {
+    // 1. iroh_only with empty TCP listen + RFC1918 LAN IPv4 iroh_bind_addr.
+    let mut iroh_only = super::document();
+    super::set(&mut iroh_only, "/listen", serde_json::json!([]));
+    super::set(
+        &mut iroh_only,
+        "/transport_policy",
+        serde_json::json!("iroh_only"),
+    );
+    super::set(&mut iroh_only, "/iroh_listen", serde_json::json!(true));
+    super::set(
+        &mut iroh_only,
+        "/iroh_bind_addr",
+        serde_json::json!("192.168.1.252:9421"),
+    );
+    let parsed_only = super::parse(&iroh_only)?;
+    assert_eq!(
+        parsed_only.iroh_bind_addr.as_deref(),
+        Some("192.168.1.252:9421")
+    );
+
+    // 2. dual_stack with loopback-only TCP listen + RFC1918 LAN IPv4 iroh_bind_addr.
+    let mut dual_stack = super::document();
+    super::set(
+        &mut dual_stack,
+        "/listen",
+        serde_json::json!(["127.0.0.1:8095"]),
+    );
+    super::set(
+        &mut dual_stack,
+        "/transport_policy",
+        serde_json::json!("dual_stack"),
+    );
+    super::set(&mut dual_stack, "/iroh_listen", serde_json::json!(true));
+    super::set(
+        &mut dual_stack,
+        "/iroh_bind_addr",
+        serde_json::json!("10.20.30.40:9421"),
+    );
+    let parsed_dual = super::parse(&dual_stack)?;
+    assert_eq!(
+        parsed_dual.iroh_bind_addr.as_deref(),
+        Some("10.20.30.40:9421")
+    );
+
+    // 3. Malformed iroh_bind_addr is rejected at config validation time.
+    for bad in ["not-an-addr", "192.168.1.252", "192.168.1.252:99999"] {
+        assert!(
+            super::is_refused(|doc| {
+                super::set(doc, "/iroh_bind_addr", serde_json::json!(bad));
+            }),
+            "expected invalid iroh_bind_addr `{bad}` to be refused"
+        );
+    }
+    Ok(())
+}

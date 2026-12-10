@@ -75,6 +75,7 @@ pub(super) fn resolve_request(
         "kiln_reconcile_plan" => Ok(json_get("/v1/reconcile/plan".to_owned())),
         "kiln_machine_pause" => self::compute::build_machine_pause(arguments),
         "kiln_machine_resume" => self::compute::build_machine_resume(arguments),
+        "kiln_machine_forget" => self::compute::build_machine_forget(arguments),
         "kiln_id_token" => self::access::build_id_token(arguments),
         "kiln_tokens" => Ok(json_get("/v1/tokens".to_owned())),
         "kiln_token_create" => self::access::build_token_create(arguments),

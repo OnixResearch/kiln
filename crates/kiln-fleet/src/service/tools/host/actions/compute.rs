@@ -39,6 +39,20 @@ pub(super) fn build_machine_resume(
     ))
 }
 
+pub(super) fn build_machine_forget(
+    arguments: &serde_json::Value,
+) -> Result<super::PreparedRequest, String> {
+    let host = super::super::codec::valid_machine_label(&super::require_str(
+        arguments,
+        "kiln_machine_forget",
+        "machine",
+    )?)?;
+    Ok(super::json_post(
+        format!("/v1/machines/{host}/forget"),
+        serde_json::json!({}),
+    ))
+}
+
 pub(super) fn build_remediate_plan(
     arguments: &serde_json::Value,
 ) -> Result<super::PreparedRequest, String> {

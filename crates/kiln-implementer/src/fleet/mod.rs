@@ -219,6 +219,16 @@ pub struct MachineDriftReport {
     pub drift: MachineDriftState,
 }
 
+/// Outcome of forgetting a retired machine's persisted fleet records.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MachineForgetOutcome {
+    pub machine: String,
+    pub removed_spec: bool,
+    pub removed_status: bool,
+    pub removed_pause: bool,
+    pub removed_taints: bool,
+}
+
 /// Persisted scheduling controls snapshot (pauses, static taints, disruption budgets).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FleetSchedulingState {

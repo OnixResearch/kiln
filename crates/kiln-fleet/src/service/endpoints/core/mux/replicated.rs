@@ -117,7 +117,10 @@ impl crate::gateway::core::Service {
             AuthorizedCommit::Replicated(commit) => {
                 let mut response = commit.response;
                 if let Some(object) = response.body.as_object_mut() {
-                    object.insert("cluster_commit".to_owned(), serde_json::json!(commit.receipt));
+                    object.insert(
+                        "cluster_commit".to_owned(),
+                        serde_json::json!(commit.receipt),
+                    );
                 }
                 Ok(response)
             }
@@ -161,14 +164,20 @@ impl crate::gateway::core::Service {
         })?;
         let mut response = commit.response;
         if let Some(object) = response.body.as_object_mut() {
-            object.insert("cluster_commit".to_owned(), serde_json::json!(commit.receipt));
+            object.insert(
+                "cluster_commit".to_owned(),
+                serde_json::json!(commit.receipt),
+            );
         }
         Ok(response)
     }
 
     // --- Claims (replicated) ---
 
-    pub(super) fn d_claim_acquire(&self, c: &super::DispatchCtx<'_>) -> crate::gateway::core::Handled {
+    pub(super) fn d_claim_acquire(
+        &self,
+        c: &super::DispatchCtx<'_>,
+    ) -> crate::gateway::core::Handled {
         let m = c.principal.machine.as_str();
         let b = &c.request.body;
         let t = c.now_ms;
@@ -203,7 +212,10 @@ impl crate::gateway::core::Service {
         })?;
         let mut response = commit.response;
         if let Some(object) = response.body.as_object_mut() {
-            object.insert("cluster_commit".to_owned(), serde_json::json!(commit.receipt));
+            object.insert(
+                "cluster_commit".to_owned(),
+                serde_json::json!(commit.receipt),
+            );
         }
         Ok(response)
     }
@@ -296,7 +308,9 @@ impl crate::gateway::core::Service {
     // --- Work (replicated) ---
 
     pub(super) fn d_work_admit(&self, c: &super::DispatchCtx<'_>) -> crate::gateway::core::Handled {
-        self.admit_replicated(c, |_| self.admit_work(c.principal, &c.request.body, c.now_ms))
+        self.admit_replicated(c, |_| {
+            self.admit_work(c.principal, &c.request.body, c.now_ms)
+        })
     }
 
     pub(super) fn d_work_priority(
@@ -475,9 +489,7 @@ impl crate::gateway::core::Service {
         c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
         let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| {
-            self.swarm_verdict(m, id, &c.request.body, c.now_ms)
-        })
+        self.admit_replicated(c, |_| self.swarm_verdict(m, id, &c.request.body, c.now_ms))
     }
 
     pub(super) fn d_swarm_watchdog(
@@ -486,9 +498,7 @@ impl crate::gateway::core::Service {
         c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
         let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| {
-            self.swarm_watchdog(m, id, &c.request.body, c.now_ms)
-        })
+        self.admit_replicated(c, |_| self.swarm_watchdog(m, id, &c.request.body, c.now_ms))
     }
 
     pub(super) fn d_swarm_failover(
@@ -497,9 +507,7 @@ impl crate::gateway::core::Service {
         c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
         let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| {
-            self.swarm_failover(m, id, &c.request.body, c.now_ms)
-        })
+        self.admit_replicated(c, |_| self.swarm_failover(m, id, &c.request.body, c.now_ms))
     }
 
     /// Replicate API token creation deterministically without placing the
@@ -547,7 +555,10 @@ impl crate::gateway::core::Service {
             if (200..300).contains(&response.status) {
                 object.insert("token".to_owned(), serde_json::json!(plaintext));
             }
-            object.insert("cluster_commit".to_owned(), serde_json::json!(commit.receipt));
+            object.insert(
+                "cluster_commit".to_owned(),
+                serde_json::json!(commit.receipt),
+            );
         }
         Ok(response)
     }
@@ -611,7 +622,10 @@ impl crate::gateway::core::Service {
         })?;
         let mut response = commit.response;
         if let Some(object) = response.body.as_object_mut() {
-            object.insert("cluster_commit".to_owned(), serde_json::json!(commit.receipt));
+            object.insert(
+                "cluster_commit".to_owned(),
+                serde_json::json!(commit.receipt),
+            );
         }
         Ok(response)
     }
@@ -657,6 +671,17 @@ impl crate::gateway::core::Service {
         let m = c.principal.machine.as_str();
         self.admit_replicated(c, |_| {
             self.drain_machine(m, name, &c.request.body, c.now_ms)
+        })
+    }
+
+    pub(super) fn d_machine_forget(
+        &self,
+        name: &str,
+        c: &super::DispatchCtx<'_>,
+    ) -> crate::gateway::core::Handled {
+        let m = c.principal.machine.as_str();
+        self.admit_replicated(c, |_| {
+            self.forget_machine(m, name, &c.request.body, c.now_ms)
         })
     }
 
@@ -761,9 +786,7 @@ impl crate::gateway::core::Service {
         c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
         let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| {
-            self.merge_train_pause(m, &c.request.body, c.now_ms)
-        })
+        self.admit_replicated(c, |_| self.merge_train_pause(m, &c.request.body, c.now_ms))
     }
 
     pub(super) fn d_merge_train_resume(
@@ -771,9 +794,7 @@ impl crate::gateway::core::Service {
         c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
         let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| {
-            self.merge_train_resume(m, &c.request.body, c.now_ms)
-        })
+        self.admit_replicated(c, |_| self.merge_train_resume(m, &c.request.body, c.now_ms))
     }
 
     pub(super) fn d_merge_train_reorder(
@@ -809,10 +830,7 @@ impl crate::gateway::core::Service {
         )
     }
 
-    pub(super) fn d_hc_remove(
-        &self,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
+    pub(super) fn d_hc_remove(&self, c: &super::DispatchCtx<'_>) -> crate::gateway::core::Handled {
         self.admit_replicated_prepared(
             c,
             || {
@@ -933,10 +951,7 @@ impl crate::gateway::core::Service {
         self.placement_submit(c.principal.machine.as_str(), c.request, c.now_ms)
     }
 
-    pub(super) fn d_place_move(
-        &self,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
+    pub(super) fn d_place_move(&self, c: &super::DispatchCtx<'_>) -> crate::gateway::core::Handled {
         self.require_leader_fence()?;
         self.move_submit(c.principal.machine.as_str(), c.request, c.now_ms)
     }
@@ -1029,7 +1044,9 @@ impl crate::gateway::core::Service {
         ReplicaSnapshotter::new(
             move || {
                 let service = create_svc.upgrade().ok_or_else(|| {
-                    RaftClusterError::Io("fleet service stopped before snapshot creation".to_owned())
+                    RaftClusterError::Io(
+                        "fleet service stopped before snapshot creation".to_owned(),
+                    )
                 })?;
                 let sqlite_bytes = service
                     .store
@@ -1043,11 +1060,9 @@ impl crate::gateway::core::Service {
                 );
                 let mut controls_state = service.controls.snapshot();
                 controls_state.live_policy = Some(service.live_policy_snapshot());
-                let controls_bytes = Some(
-                    serde_json::to_vec(&controls_state).map_err(|err| {
-                        RaftClusterError::Io(format!("encode controls snapshot: {err}"))
-                    })?,
-                );
+                let controls_bytes = Some(serde_json::to_vec(&controls_state).map_err(|err| {
+                    RaftClusterError::Io(format!("encode controls snapshot: {err}"))
+                })?);
                 let projects_overlay_bytes = Some(
                     service
                         .projects
@@ -1119,7 +1134,9 @@ impl crate::gateway::core::Service {
             },
             move |pending_index, pending_fencing_token| {
                 let service = begin_cursor_svc.upgrade().ok_or_else(|| {
-                    RaftClusterError::Io("fleet service stopped before recording apply intent".to_owned())
+                    RaftClusterError::Io(
+                        "fleet service stopped before recording apply intent".to_owned(),
+                    )
                 })?;
                 service
                     .store
@@ -1235,9 +1252,7 @@ impl crate::gateway::core::Service {
             ("POST", ["claims", "release-session"]) => {
                 self.release_session_claims(machine, body, now_ms)
             }
-            ("POST", ["claims", "liveness"]) => {
-                self.report_claims_liveness(machine, body, now_ms)
-            }
+            ("POST", ["claims", "liveness"]) => self.report_claims_liveness(machine, body, now_ms),
             ("POST", ["claims", id, action]) => match *action {
                 "renew" => self.apply_resolved_renew(machine, id, body, now_ms),
                 "release" => self.release(machine, id, body, now_ms),
@@ -1285,6 +1300,7 @@ impl crate::gateway::core::Service {
                 "resume" => self.resume_machine(machine, name, body, now_ms),
                 "taints" => self.set_machine_taints(machine, name, body, now_ms),
                 "drain" => self.drain_machine(machine, name, body, now_ms),
+                "forget" => self.forget_machine(machine, name, body, now_ms),
                 _ => Err(no_route()),
             },
             ("POST", ["machines", name, "windows", pane, "control", action]) => match *action {
@@ -1300,9 +1316,7 @@ impl crate::gateway::core::Service {
             ("POST", ["decisions", id, "answer"]) => self.answer(machine, id, body, now_ms),
             ("POST", ["approvals", id, "approve"]) => self.approve_pr(machine, id, body, now_ms),
             ("POST", ["remediate", "apply"]) => self.remediate_apply(machine, body, now_ms),
-            ("POST", ["config", "reload"]) => {
-                self.apply_reload_config_authorized(machine, body)
-            }
+            ("POST", ["config", "reload"]) => self.apply_reload_config_authorized(machine, body),
             ("POST", ["dispatch", action]) => match *action {
                 "pause" => self.dispatch_pause(machine, body, now_ms),
                 "resume" => self.dispatch_resume(machine, body, now_ms),
@@ -1339,10 +1353,7 @@ fn prepare_machine_status_commit(
     name: &str,
     body: &[u8],
     now_ms: u64,
-) -> Result<
-    std::ops::ControlFlow<crate::http::Response, Vec<u8>>,
-    crate::gateway::core::ReplyErr,
-> {
+) -> Result<std::ops::ControlFlow<crate::http::Response, Vec<u8>>, crate::gateway::core::ReplyErr> {
     service.prepare_replicated_machine_status(machine, name, body, now_ms)
 }
 

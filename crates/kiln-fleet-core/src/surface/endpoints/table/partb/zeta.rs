@@ -283,3 +283,17 @@ pub(super) const CLAIMS_LIVENESS: crate::rpc_registry::FleetRpcSpec =
         web_proxy: crate::rpc_registry::WebProxyPolicy::ExactPath,
         authority_route: "POST /v1/claims/liveness",
     };
+
+pub(super) const MACHINES_FORGET_TAG: u8 =
+    super::super::super::codes::FleetRpcId::MachinesForget as u8;
+pub(super) const MACHINES_FORGET: crate::rpc_registry::FleetRpcSpec =
+    crate::rpc_registry::FleetRpcSpec {
+        id: "fleet.machines.forget",
+        method: crate::rpc_registry::HttpMethod::Post,
+        path: "/v1/machines/{name}/forget",
+        access: crate::rpc_registry::AccessTier::OperatorWrite,
+        cli_command: Some("forget-machine"),
+        mcp_tool: Some("kiln_machine_forget"),
+        web_proxy: crate::rpc_registry::WebProxyPolicy::Parameterized,
+        authority_route: "POST /v1/machines/{name}/forget",
+    };

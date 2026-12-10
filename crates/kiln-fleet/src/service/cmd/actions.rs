@@ -93,6 +93,16 @@ pub(super) fn handle_queries_and_machines(
             )
         }
         "report-status" => handle_report_status(rest),
+        "forget-machine" => {
+            let parsed = super::args::flags(rest, &["--machine"], &["--server"])?;
+            let host = super::args::machine_flag(&parsed, "--machine")?;
+            super::transport::call(
+                &parsed,
+                "POST",
+                format!("/v1/machines/{host}/forget"),
+                Some(serde_json::json!({})),
+            )
+        }
         other => Err(super::args::Usage(format!("unknown command {other}"))),
     }
 }

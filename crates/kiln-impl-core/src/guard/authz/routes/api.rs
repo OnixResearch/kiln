@@ -12,6 +12,7 @@ pub(super) const ENTRIES: &[crate::guard::authz::EntryPoint] = &[
     super::operator(super::FLEET_API, "POST /v1/machines/{name}/pause"),
     super::operator(super::FLEET_API, "POST /v1/machines/{name}/resume"),
     super::operator(super::FLEET_API, "POST /v1/machines/{name}/taints"),
+    super::operator(super::FLEET_API, "POST /v1/machines/{name}/forget"),
     super::observe(super::FLEET_API, "GET /v1/disruption-budgets"),
     super::operator(super::FLEET_API, "POST /v1/disruption-budgets"),
     super::observe(super::FLEET_API, "GET /v1/finalizers"),

@@ -26,6 +26,7 @@ fn usage_documents_all_new_subcommands() {
         "scale-plan",
         "scale-apply",
         "check-config",
+        "forget-machine",
         "report-status",
         "--skip-path-existence",
         "--legacy-sync",

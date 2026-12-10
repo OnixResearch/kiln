@@ -323,6 +323,92 @@ fn report_status_end_to_end_invokes_machine_status_endpoint() -> Result<(), Stri
 }
 
 #[test]
+fn forget_machine_cli_posts_empty_json_to_machine_forget_endpoint() -> Result<(), String> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+    let addr = listener.local_addr().map_err(|error| error.to_string())?;
+    let (tx, rx) = std::sync::mpsc::channel::<(String, String, Vec<u8>)>();
+    let server = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut raw = Vec::new();
+            let mut buf = [0_u8; 4_096];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Some(chunk) = buf.get(..n) {
+                            raw.extend_from_slice(chunk);
+                        }
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(raw.get(..pos).unwrap_or_default());
+                            let content_len = head
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            let body_start = pos.saturating_add(4);
+                            let body_end = body_start.saturating_add(content_len);
+                            if raw.len() >= body_end {
+                                let first_line = head.lines().next().unwrap_or("");
+                                let mut parts = first_line.split_whitespace();
+                                let method = parts.next().unwrap_or("").to_owned();
+                                let path = parts.next().unwrap_or("").to_owned();
+                                let body =
+                                    raw.get(body_start..body_end).unwrap_or_default().to_vec();
+                                let _ = tx.send((method, path, body));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let payload = r#"{"machine":"aspen9","forgotten":true,"rv":2}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let server_url = format!("http://{addr}");
+    let exit_code = super::super::main_with(&super::args(&[
+        "forget-machine",
+        "--machine",
+        "aspen9",
+        "--server",
+        &server_url,
+    ]));
+    let _ = server.join();
+    assert_eq!(exit_code, super::super::EXIT_OK);
+
+    let (method, path, raw_body) = rx.recv().map_err(|error| error.to_string())?;
+    assert_eq!(method, "POST");
+    assert_eq!(path, "/v1/machines/aspen9/forget");
+    let decoded: serde_json::Value =
+        serde_json::from_slice(&raw_body).map_err(|error| error.to_string())?;
+    assert_eq!(decoded, serde_json::json!({}));
+
+    // Invalid machine label returns EXIT_USAGE without contacting any server.
+    assert_eq!(
+        super::super::main_with(&super::args(&[
+            "forget-machine",
+            "--machine",
+            "INVALID_HOST",
+            "--server",
+            &server_url,
+        ])),
+        super::super::EXIT_USAGE
+    );
+    Ok(())
+}
+
+#[test]
 fn mcp_cli_accepts_iroh_server_url_and_routes_over_quic() -> Result<(), String> {
     let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
     let server_key = iroh::SecretKey::from_bytes(&[0x31; 32]);

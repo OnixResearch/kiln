@@ -87,6 +87,7 @@ impl crate::gateway::core::Service {
             Some("resume") => self.d_machine_resume(name, c),
             Some("taints") => self.d_machine_taints(name, c),
             Some("drain") => self.d_machine_drain(name, c),
+            Some("forget") => self.d_machine_forget(name, c),
             Some(_) | None => Err(crate::gateway::core::err_reply(
                 404,
                 "fleet_route",

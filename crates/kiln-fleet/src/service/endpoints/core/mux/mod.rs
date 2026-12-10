@@ -3,8 +3,8 @@
 pub(crate) mod dispatch_op;
 pub(in crate::gateway) mod groups;
 pub(in crate::gateway) mod known;
-pub(in crate::gateway) mod replicated;
 pub(in crate::gateway) mod ops;
+pub(in crate::gateway) mod replicated;
 pub(in crate::gateway) mod tier;
 pub(in crate::gateway) mod triggers;
 
@@ -185,10 +185,9 @@ impl crate::gateway::core::Service {
                 ],
             ) => self.d_get_root(&segments, c),
             ("GET", ["claims"]) => self.list_claims(q, t),
-            (
-                "GET" | "POST",
-                ["disruption-budgets" | "presence" | "swarms" | "tokens"],
-            ) => self.d_rw_root(method, &segments, c),
+            ("GET" | "POST", ["disruption-budgets" | "presence" | "swarms" | "tokens"]) => {
+                self.d_rw_root(method, &segments, c)
+            }
             ("GET", ["machines", "drift"]) => self.machines_drift(t),
             ("GET", ["machines", name, "windows"]) if !has_slash => {
                 self.herdr_windows(c.principal, name, c.request, t)
@@ -198,7 +197,7 @@ impl crate::gateway::core::Service {
                 [
                     "machines",
                     name,
-                    "spec" | "status" | "pause" | "resume" | "taints" | "drain",
+                    "spec" | "status" | "pause" | "resume" | "taints" | "drain" | "forget",
                 ],
             ) => self.d_machine_post(&segments, name, c),
             (

@@ -122,11 +122,12 @@ pub enum FleetRpcId {
     HcConnectionsList,
     HcConnectionsRegister,
     HcConnectionsRemove,
+    MachinesForget,
 }
 
 impl FleetRpcId {
     /// Total number of registered Fleet `/v1/*` RPC routes.
-    pub const COUNT: usize = 121;
+    pub const COUNT: usize = 122;
 
     /// Canonical ordered list of every [`FleetRpcId`] variant.
     pub const ALL: [Self; Self::COUNT] = [
@@ -251,5 +252,6 @@ impl FleetRpcId {
         Self::HcConnectionsList,
         Self::HcConnectionsRegister,
         Self::HcConnectionsRemove,
+        Self::MachinesForget,
     ];
 }

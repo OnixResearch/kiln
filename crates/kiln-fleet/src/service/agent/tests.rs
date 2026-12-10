@@ -83,7 +83,7 @@ fn server_full_handshake_session_modes_and_read_only_refusal() -> TestResult {
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
     assert!(text.contains("kiln_slurm_cairn_dag_launch"));
-    assert!(text.contains("5 / 121"));
+    assert!(text.contains("5 / 122"));
 
     let mode_frames = server.handle_line(
         &serde_json::json!({

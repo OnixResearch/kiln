@@ -61,6 +61,10 @@ struct TaintsBody {
     expected_resource_version: Option<u64>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForgetBody {}
+
 impl crate::gateway::core::Service {
     /// Classify machine drift cleanly, eliminating false `drifted` noise from
     /// legacy/unset `observed_generation == 0` heartbeats when `observed_rev`
@@ -153,10 +157,8 @@ impl crate::gateway::core::Service {
         name: &str,
         body: &[u8],
         now_ms: u64,
-    ) -> Result<
-        std::ops::ControlFlow<crate::http::Response, Vec<u8>>,
-        crate::gateway::core::ReplyErr,
-    > {
+    ) -> Result<std::ops::ControlFlow<crate::http::Response, Vec<u8>>, crate::gateway::core::ReplyErr>
+    {
         if machine != name && !self.is_effective_operator(machine) {
             return Err(crate::gateway::core::err_reply(
                 403,
@@ -361,6 +363,39 @@ impl crate::gateway::core::Service {
         Ok(crate::http::Response::new(
             200,
             serde_json::json!({ "machine": name, "taints": taints, "rv": rv }),
+        ))
+    }
+
+    pub(in crate::gateway) fn forget_machine(
+        &self,
+        machine: &str,
+        name: &str,
+        body: &[u8],
+        now_ms: u64,
+    ) -> crate::gateway::core::Handled {
+        self.operator(machine)?;
+        validate_machine_name(name)?;
+        if !body.is_empty() {
+            let _body: ForgetBody = crate::gateway::core::diag::parse_body(body)?;
+        }
+        let mut pool = self.open("POST /v1/machines/{name}/forget")?;
+        let (outcome, rv) = crate::gateway::core::checked_out_mut(&mut pool)?
+            .fleet_forget_machine(name, self.is_effective_operator(machine), now_ms)
+            .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
+        Ok(crate::http::Response::new(
+            200,
+            serde_json::json!({
+                "machine": outcome.machine,
+                "forgotten": outcome.removed_spec
+                    || outcome.removed_status
+                    || outcome.removed_pause
+                    || outcome.removed_taints,
+                "removed_spec": outcome.removed_spec,
+                "removed_status": outcome.removed_status,
+                "removed_pause": outcome.removed_pause,
+                "removed_taints": outcome.removed_taints,
+                "rv": rv,
+            }),
         ))
     }
 }
@@ -622,8 +657,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn read_nixos_system_generation_reads_real_symlink_and_rejects_bad_paths()
-    -> Result<(), String> {
+    fn read_nixos_system_generation_reads_real_symlink_and_rejects_bad_paths() -> Result<(), String>
+    {
         let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
         let profile = dir.path().join("system");
         std::os::unix::fs::symlink("system-338-link", &profile).map_err(|err| err.to_string())?;
@@ -641,13 +676,16 @@ mod tests {
         assert_eq!(read_nixos_system_generation(&regular), None);
 
         // Missing path returns None.
-        assert_eq!(read_nixos_system_generation(&dir.path().join("missing")), None);
+        assert_eq!(
+            read_nixos_system_generation(&dir.path().join("missing")),
+            None
+        );
         Ok(())
     }
 
     #[test]
-    fn resolve_status_body_generation_handles_profile_spec_and_explicit_cases()
-    -> Result<(), String> {
+    fn resolve_status_body_generation_handles_profile_spec_and_explicit_cases() -> Result<(), String>
+    {
         let spec = sample_spec("rev-338", 338);
 
         // 1. Explicit non-zero lagging generation is NEVER overwritten.

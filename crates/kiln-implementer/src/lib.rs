@@ -44,8 +44,8 @@ use store_rows::*;
 
 pub use fleet::{
     DualWriteMode, FLEET_STATE_KIND, FLEET_STATE_SCHEMA, FleetSchedulingState, FleetSnapshot,
-    FleetState, MachineDriftReport, NormalizedBackfillReport, NormalizedParityMismatch,
-    NormalizedParityReport,
+    FleetState, MachineDriftReport, MachineForgetOutcome, NormalizedBackfillReport,
+    NormalizedParityMismatch, NormalizedParityReport,
 };
 pub use queue::{DeliveryQueue, DeliveryQueueError, QueuedDelivery};
 pub use runbook_routing::{RunbookRoutingLock, RunbookRoutingStore};

@@ -18,7 +18,7 @@ use super::helpers::{
     admission_context, admission_error, attempt_scopes, finalizer_error, spec_error,
 };
 use super::watch_log::record_watch_event;
-use super::{Access, FleetSchedulingState, MachineDriftReport};
+use super::{Access, FleetSchedulingState, MachineDriftReport, MachineForgetOutcome};
 use crate::Implementer;
 
 impl Implementer {
@@ -294,6 +294,84 @@ impl Implementer {
         })
     }
 
+    /// Forget a retired machine's persisted spec, observed status, pause, and
+    /// taint records (including normalized SQLite rows) after verifying that
+    /// the machine has no open fleet claims or active attempts.
+    ///
+    /// # Errors
+    /// Returns `fleet_operator_required`, `fleet_machine_active_claim`,
+    /// `fleet_machine_active_attempt`, or a store error.
+    pub fn fleet_forget_machine(
+        &mut self,
+        machine: &str,
+        actor_is_operator: bool,
+        now_ms: u64,
+    ) -> Result<(MachineForgetOutcome, u64), String> {
+        self.with_fleet_ledgers_tx(Access::Write, |transaction, ledgers, fleet| {
+            if !actor_is_operator {
+                return Err(
+                    "fleet_operator_required: only an operator may forget a machine".to_owned(),
+                );
+            }
+            if let Some(claim) = fleet.claims.live(now_ms).find(|claim| {
+                claim.holder.host == machine
+                    || std::iter::once(&claim.scope)
+                        .chain(&claim.extra_scopes)
+                        .any(|scope| {
+                            matches!(
+                                &scope.target,
+                                kiln_fleet_core::FleetTarget::Machine(target)
+                                    if target == machine
+                            )
+                        })
+            }) {
+                return Err(format!(
+                    "fleet_machine_active_claim: machine `{machine}` has an open claim ({})",
+                    claim.identity.as_str()
+                ));
+            }
+            if let Some(session) = fleet.sessions.sessions.values().find(|session| {
+                session.machine == machine
+                    && (!session.state.is_ended()
+                        || ledgers
+                            .attempts
+                            .is_current(&session.attempt, session.fence, now_ms))
+            }) {
+                return Err(format!(
+                    "fleet_machine_active_attempt: machine `{machine}` has an active attempt ({})",
+                    session.attempt.as_str()
+                ));
+            }
+            let removed_spec = fleet.machine_specs.remove(machine).is_some();
+            let removed_status = fleet.machine_statuses.remove(machine).is_some();
+            let removed_pause = fleet.machine_pauses.remove(machine).is_some();
+            let removed_taints = fleet.machine_taints.remove(machine).is_some();
+            let outcome = MachineForgetOutcome {
+                machine: machine.to_owned(),
+                removed_spec,
+                removed_status,
+                removed_pause,
+                removed_taints,
+            };
+            let rv = if removed_spec || removed_status || removed_pause || removed_taints {
+                let payload = serde_json::to_string(&outcome).ok();
+                record_watch_event(
+                    transaction,
+                    fleet,
+                    WatchEventKind::Deleted,
+                    WatchResourceKind::MachineDrift,
+                    machine.to_owned(),
+                    now_ms,
+                    payload,
+                )?
+                .rv
+            } else {
+                fleet.watch.head_rv()
+            };
+            Ok((outcome, rv))
+        })
+    }
+
     /// Replace active [`FleetDisruptionBudget`] policies.
     ///
     /// # Errors
@@ -402,5 +480,268 @@ impl Implementer {
         self.with_fleet_ledgers(Access::Read, |ledgers, _| {
             Ok(attempt_scopes(&ledgers.work, &ledgers.attempts, now_ms))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use kiln_fleet_core::drift::{MachineObservedStatus, SpecUpdateRequest};
+    use kiln_fleet_core::scheduling::{MachineTaint, TaintEffect};
+    use kiln_fleet_core::{
+        ClaimCommand, ClaimOutcome, FleetAgent, FleetSession, Placement, parse_scope,
+    };
+    use kiln_impl_core::Enrollment;
+    use kiln_types::ContentId;
+
+    use super::super::Access;
+    use crate::{Implementer, MachineForgetOutcome, text};
+
+    fn test_enrollment() -> Enrollment {
+        Enrollment {
+            repositories: BTreeSet::new(),
+            actors: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn fleet_forget_machine_clears_spec_status_pause_taints_and_normalized_tables()
+    -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(text)?;
+        let db_path = dir.path().join("ledger.sqlite");
+        let now_ms = 10_000;
+
+        {
+            let mut imp = Implementer::open(&db_path, test_enrollment())?;
+            let _ = imp.fleet_set_machine_spec(
+                &SpecUpdateRequest {
+                    machine: "retired-box".to_owned(),
+                    target_rev: "rev-old".to_owned(),
+                    target_flake_ref: "github:onixcomputer/onix-core/rev-old".to_owned(),
+                    expected_generation: None,
+                },
+                None,
+                "britton-desktop",
+                true,
+                now_ms,
+            )?;
+            let _ = imp.fleet_report_machine_status(
+                MachineObservedStatus {
+                    machine: "retired-box".to_owned(),
+                    observed_rev: Some("rev-old".to_owned()),
+                    observed_generation: 7,
+                    system_path: Some("/nix/store/retired-7".to_owned()),
+                    conditions: Vec::new(),
+                    reported_ms: now_ms,
+                },
+                now_ms,
+            )?;
+            let _ = imp.fleet_pause_machine(
+                "retired-box",
+                "decommissioning".to_owned(),
+                now_ms + 60_000,
+                None,
+                "britton-desktop",
+                true,
+                now_ms,
+            )?;
+            let _ = imp.fleet_set_machine_taints(
+                "retired-box",
+                vec![MachineTaint {
+                    key: "retired".to_owned(),
+                    value: "true".to_owned(),
+                    effect: TaintEffect::NoSchedule,
+                }],
+                None,
+                "britton-desktop",
+                true,
+                now_ms,
+            )?;
+
+            // Non-operator is refused cleanly.
+            let non_op = imp.fleet_forget_machine("retired-box", false, now_ms + 1);
+            assert!(
+                non_op
+                    .as_ref()
+                    .is_err_and(|err| err.starts_with("fleet_operator_required:")),
+                "expected fleet_operator_required, got {non_op:?}"
+            );
+
+            // Operator forget succeeds and removes all 4 records.
+            let (outcome, rv) = imp.fleet_forget_machine("retired-box", true, now_ms + 2)?;
+            assert_eq!(
+                outcome,
+                MachineForgetOutcome {
+                    machine: "retired-box".to_owned(),
+                    removed_spec: true,
+                    removed_status: true,
+                    removed_pause: true,
+                    removed_taints: true,
+                }
+            );
+            assert!(rv > 0);
+
+            // Drift report no longer contains the retired machine.
+            let drift = imp.fleet_machine_drift(&[], 120_000, now_ms + 3)?;
+            assert!(!drift.contains_key("retired-box"));
+
+            // Normalized SQLite tables have zero remaining rows for retired-box.
+            for table in [
+                "fleet_machine_specs",
+                "fleet_machine_statuses",
+                "fleet_pauses",
+                "fleet_taints",
+            ] {
+                let count: i64 = imp
+                    .connection
+                    .query_row(
+                        &format!("SELECT COUNT(*) FROM {table} WHERE host = ?1"),
+                        ["retired-box"],
+                        |row| row.get(0),
+                    )
+                    .map_err(text)?;
+                assert_eq!(count, 0, "stale row left in {table}");
+            }
+
+            // Re-forgetting is idempotent and does not bump rv.
+            let (repeat, rv_repeat) = imp.fleet_forget_machine("retired-box", true, now_ms + 4)?;
+            assert_eq!(
+                repeat,
+                MachineForgetOutcome {
+                    machine: "retired-box".to_owned(),
+                    removed_spec: false,
+                    removed_status: false,
+                    removed_pause: false,
+                    removed_taints: false,
+                }
+            );
+            assert_eq!(rv_repeat, rv);
+        }
+
+        // Reopen confirms deletion is durable.
+        let mut reopened = Implementer::open(&db_path, test_enrollment())?;
+        let drift = reopened.fleet_machine_drift(&[], 120_000, now_ms + 5)?;
+        assert!(!drift.contains_key("retired-box"));
+        Ok(())
+    }
+
+    #[test]
+    fn fleet_forget_machine_refuses_open_claims_and_active_attempts() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(text)?;
+        let db_path = dir.path().join("ledger.sqlite");
+        let now_ms = 50_000;
+        let mut imp = Implementer::open(&db_path, test_enrollment())?;
+
+        // 1. Open claim targeting the machine (`aspen-old system`) blocks forget.
+        let (outcome, _) = imp.fleet_claim(
+            ClaimCommand::Acquire {
+                scope: parse_scope("aspen-old", "system").map_err(|d| d.message)?,
+                holder: FleetAgent {
+                    tool: "onix-deploy".to_owned(),
+                    host: "britton-desktop".to_owned(),
+                    session: "deploy-1".to_owned(),
+                },
+                purpose: "deploy".to_owned(),
+                lease_ms: 60_000,
+                attempt: None,
+            },
+            now_ms,
+            "britton-desktop",
+            &[],
+        )?;
+        let target_claim = match outcome {
+            ClaimOutcome::Granted(claim) => claim,
+            other => return Err(format!("expected Granted, got {other:?}")),
+        };
+        let blocked = imp.fleet_forget_machine("aspen-old", true, now_ms + 10);
+        assert!(
+            blocked
+                .as_ref()
+                .is_err_and(|err| err.starts_with("fleet_machine_active_claim:")),
+            "expected fleet_machine_active_claim for target machine, got {blocked:?}"
+        );
+        let _ = imp.fleet_claim(
+            ClaimCommand::Release {
+                identity: target_claim.identity,
+                fence: target_claim.fence,
+                note: "done".to_owned(),
+            },
+            now_ms + 20,
+            "britton-desktop",
+            &[],
+        )?;
+
+        // 2. Open claim held by an agent ON the machine blocks forget.
+        let (outcome, _) = imp.fleet_claim(
+            ClaimCommand::Acquire {
+                scope: parse_scope("onixresearch/kiln", "crates/kiln-fleet")
+                    .map_err(|d| d.message)?,
+                holder: FleetAgent {
+                    tool: "omp".to_owned(),
+                    host: "aspen-old".to_owned(),
+                    session: "sess-1".to_owned(),
+                },
+                purpose: "edit".to_owned(),
+                lease_ms: 60_000,
+                attempt: None,
+            },
+            now_ms + 30,
+            "aspen-old",
+            &[],
+        )?;
+        let holder_claim = match outcome {
+            ClaimOutcome::Granted(claim) => claim,
+            other => return Err(format!("expected Granted, got {other:?}")),
+        };
+        let blocked_holder = imp.fleet_forget_machine("aspen-old", true, now_ms + 40);
+        assert!(
+            blocked_holder
+                .as_ref()
+                .is_err_and(|err| err.starts_with("fleet_machine_active_claim:")),
+            "expected fleet_machine_active_claim for holder host, got {blocked_holder:?}"
+        );
+        let _ = imp.fleet_claim(
+            ClaimCommand::Release {
+                identity: holder_claim.identity,
+                fence: holder_claim.fence,
+                note: "done".to_owned(),
+            },
+            now_ms + 50,
+            "aspen-old",
+            &[],
+        )?;
+
+        // 3. Active session/attempt on the machine blocks forget.
+        let attempt_id = ContentId::from_blake3_hex("a".repeat(64)).map_err(|d| d.message)?;
+        let work_id = ContentId::from_blake3_hex("b".repeat(64)).map_err(|d| d.message)?;
+        let session = FleetSession::placing(
+            Placement {
+                attempt: attempt_id,
+                fence: 1,
+                work: work_id,
+                work_revision: 1,
+                machine: "aspen-old".to_owned(),
+                kind: "omp".to_owned(),
+            },
+            now_ms + 60,
+        )
+        .map_err(|d| d.message)?;
+        imp.with_fleet(Access::Write, |fleet| {
+            fleet
+                .sessions
+                .sessions
+                .insert(session.identity.clone(), session);
+            Ok(())
+        })?;
+        let blocked_attempt = imp.fleet_forget_machine("aspen-old", true, now_ms + 70);
+        assert!(
+            blocked_attempt
+                .as_ref()
+                .is_err_and(|err| err.starts_with("fleet_machine_active_attempt:")),
+            "expected fleet_machine_active_attempt, got {blocked_attempt:?}"
+        );
+
+        Ok(())
     }
 }
