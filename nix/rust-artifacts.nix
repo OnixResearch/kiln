@@ -61,7 +61,7 @@ let
           "content-identity-core-0.1.0" = "sha256-dwcdRV9LBJEczU9fLN6AYT7cpLcke3auJa7ffPHmoyc=";
           "schema-identity-core-0.1.0" = "sha256-gRrLAZUz+NE17zrRLSkxKMlwOwltF4yvCK0W++V63u0=";
           "schema-migration-core-0.1.0" = "sha256-AnWxKYQTgvQwzLPMyiGmUroVNVuLos6ThjP0cGRiCcs=";
-          "molten-core-0.1.0" = "sha256-tlnrqmnpZkQdMZEliN/4Kl0+MV4ObuqtENHmrHyIopI=";
+          "molten-core-0.1.0" = "sha256-d73PfXWerVipbTzlZeQ0+VT/4/v/kTuyLYeg1rntaHU=";
         };
       };
 
