@@ -269,8 +269,8 @@ impl RaftStateMachine for KilnStateMachine {
             .state
             .lock()
             .map_err(|_| "replica apply state lock poisoned".to_owned())?;
-        let image =
-            SnapshotImage::from_bytes(bytes, self.max_snapshot_bytes).map_err(|err| err.to_string())?;
+        let image = SnapshotImage::from_bytes(bytes, self.max_snapshot_bytes)
+            .map_err(|err| err.to_string())?;
         self.snapshotter
             .install(&image)
             .map_err(|err| err.to_string())?;
@@ -301,6 +301,7 @@ pub(super) struct RaftNode {
     node_id: String,
     peer_ids: BTreeSet<String>,
     peer_api_urls: BTreeMap<String, String>,
+    iroh_secret_key_path: Option<std::path::PathBuf>,
     cluster_key: ClusterKey,
     commit_timeout: Duration,
     molten: MoltenRaftNode,
@@ -332,6 +333,7 @@ impl RaftNode {
             listen,
             peers,
             peer_api_urls,
+            iroh_secret_key_path,
             cluster_key,
             tick,
             commit_timeout,
@@ -428,6 +430,7 @@ impl RaftNode {
             node_id,
             peer_ids,
             peer_api_urls,
+            iroh_secret_key_path,
             cluster_key,
             commit_timeout,
             molten,
@@ -458,6 +461,14 @@ impl RaftNode {
 
     pub(super) fn peer_api_url(&self, node_id: &str) -> Option<&str> {
         self.peer_api_urls.get(node_id).map(String::as_str)
+    }
+
+    pub(super) fn iroh_secret_key_path(&self) -> Option<&std::path::Path> {
+        self.iroh_secret_key_path.as_deref()
+    }
+
+    pub(super) fn runtime_handle(&self) -> tokio::runtime::Handle {
+        self.runtime.handle().clone()
     }
 
     pub(super) fn leader_hint(&self) -> Option<String> {
@@ -601,13 +612,19 @@ impl RaftNode {
             observed_ms,
             intent,
         };
-        let record_ref = record.record_ref().map_err(|err| CommitRefusal::ProposalRefused {
-            reason: err.to_string(),
-        })?;
-        let payload = serde_json::to_vec(&record).map_err(|err| CommitRefusal::ProposalRefused {
-            reason: format!("encode commit record: {err}"),
-        })?;
-        let seq = self.proposal_seq.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        let record_ref = record
+            .record_ref()
+            .map_err(|err| CommitRefusal::ProposalRefused {
+                reason: err.to_string(),
+            })?;
+        let payload =
+            serde_json::to_vec(&record).map_err(|err| CommitRefusal::ProposalRefused {
+                reason: format!("encode commit record: {err}"),
+            })?;
+        let seq = self
+            .proposal_seq
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
         let request_ref = KilnRaftIdentity::labeled_ref(
             "kiln-fleet-req",
             &format!("{}:{}:{seq}:{record_ref}", self.node_id, proof.term),

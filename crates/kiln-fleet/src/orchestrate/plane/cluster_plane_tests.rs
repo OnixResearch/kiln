@@ -321,8 +321,16 @@ fn unified_planes_elect_a_leader_fence_commits_and_report_cluster_health() -> Re
         for route in replicated_routes {
             let (status, body) = http_post(&plane.address, route, &claim_body("crates/x"))?;
             assert_eq!(status, 503, "{route}: {body}");
-            assert_eq!(at(&body, "/code"), "fleet_cluster_not_leader", "{route}: {body}");
-            assert_eq!(at(&body, "/cluster/leader_hint"), leader_id, "{route}: {body}");
+            assert_eq!(
+                at(&body, "/code"),
+                "fleet_cluster_not_leader",
+                "{route}: {body}"
+            );
+            assert_eq!(
+                at(&body, "/cluster/leader_hint"),
+                leader_id,
+                "{route}: {body}"
+            );
         }
     }
 
@@ -404,7 +412,8 @@ fn claims_committed_by_a_dead_leader_are_enforced_by_its_successor() -> Result<(
     wait_for("claim applied to every replica store", || {
         cluster_health(&planes).is_ok_and(|all| {
             all.iter().all(|cluster| {
-                at(cluster, "/applied_commits") == 1 && at(cluster, "/recent_commits/0/status") == 201
+                at(cluster, "/applied_commits") == 1
+                    && at(cluster, "/recent_commits/0/status") == 201
             })
         })
     })
@@ -412,7 +421,10 @@ fn claims_committed_by_a_dead_leader_are_enforced_by_its_successor() -> Result<(
     for plane in &planes {
         let held = claims_of(plane, "failover-holder")?;
         assert_eq!(held.len(), 1, "{held:?}");
-        assert_eq!(held.first().map(|claim| at(claim, "/identity")), Some(identity.clone()));
+        assert_eq!(
+            held.first().map(|claim| at(claim, "/identity")),
+            Some(identity.clone())
+        );
     }
 
     // Kill the leader.
@@ -424,12 +436,16 @@ fn claims_committed_by_a_dead_leader_are_enforced_by_its_successor() -> Result<(
         survivors_health = cluster_health(&planes).unwrap_or_default();
         agreed_leader(&survivors_health).is_some_and(|index| {
             survivors_health.get(index).is_some_and(|cluster| {
-                at(cluster, "/term").as_u64().is_some_and(|term| term > old_term)
+                at(cluster, "/term")
+                    .as_u64()
+                    .is_some_and(|term| term > old_term)
             })
         })
     })?;
     let new_leader = agreed_leader(&survivors_health).ok_or("no new leader")?;
-    let new_health = survivors_health.get(new_leader).ok_or("new leader health missing")?;
+    let new_health = survivors_health
+        .get(new_leader)
+        .ok_or("new leader health missing")?;
     let new_term = at(new_health, "/term").as_u64().ok_or("term missing")?;
     let new_token = at(new_health, "/fencing_token")
         .as_u64()
@@ -441,7 +457,10 @@ fn claims_committed_by_a_dead_leader_are_enforced_by_its_successor() -> Result<(
     // The dead leader's claim is present in the new leader's store.
     let inherited = claims_of(new_plane, "failover-holder")?;
     assert_eq!(inherited.len(), 1, "{inherited:?}");
-    assert_eq!(inherited.first().map(|claim| at(claim, "/identity")), Some(identity));
+    assert_eq!(
+        inherited.first().map(|claim| at(claim, "/identity")),
+        Some(identity)
+    );
 
     // An overlapping claim from another session conflicts: no split-brain.
     let (status, conflict) = http_post(
@@ -450,7 +469,11 @@ fn claims_committed_by_a_dead_leader_are_enforced_by_its_successor() -> Result<(
         &scoped_claim_body(SCOPE_REPO, "crates/kiln-fleet", "failover-intruder"),
     )?;
     assert_eq!(status, 409, "{conflict}");
-    assert_eq!(at(&conflict, "/cluster_commit/fencing_token"), new_token, "{conflict}");
+    assert_eq!(
+        at(&conflict, "/cluster_commit/fencing_token"),
+        new_token,
+        "{conflict}"
+    );
     assert!(claims_of(new_plane, "failover-intruder")?.is_empty());
 
     // A disjoint claim is granted under the new leader's fence.
@@ -460,8 +483,16 @@ fn claims_committed_by_a_dead_leader_are_enforced_by_its_successor() -> Result<(
         &scoped_claim_body(SCOPE_REPO, "crates/kiln-cli", "failover-intruder"),
     )?;
     assert_eq!(status, 201, "{disjoint}");
-    assert_eq!(at(&disjoint, "/cluster_commit/fencing_token"), new_token, "{disjoint}");
-    assert_eq!(at(&disjoint, "/cluster_commit/term"), new_term, "{disjoint}");
+    assert_eq!(
+        at(&disjoint, "/cluster_commit/fencing_token"),
+        new_token,
+        "{disjoint}"
+    );
+    assert_eq!(
+        at(&disjoint, "/cluster_commit/term"),
+        new_term,
+        "{disjoint}"
+    );
 
     // The surviving follower applied both commands in the same order.
     wait_for("survivor state machines converge", || {
@@ -594,9 +625,7 @@ fn restarted_unified_plane_recovers_durable_raft_state_and_claims() -> Result<()
     let (status, work_list) = http_get_json(&restarted_plane.address, "/v1/work")?;
     assert_eq!(status, 200, "{work_list}");
     assert_eq!(
-        at(&work_list, "/ranked")
-            .as_array()
-            .map_or(0, Vec::len),
+        at(&work_list, "/ranked").as_array().map_or(0, Vec::len),
         1,
         "{work_list}"
     );
@@ -671,11 +700,8 @@ fn lagging_follower_installs_sqlite_snapshot_and_enforces_pre_compaction_claims_
     wait_for("leader persists SQLite snapshot in Redb", || {
         leader_redb_file.exists()
             && cluster_health(&planes).is_ok_and(|all| {
-                all.get(leader_idx).is_some_and(|c| {
-                    at(c, "/applied_commits")
-                        .as_u64()
-                        .is_some_and(|n| n >= 7)
-                })
+                all.get(leader_idx)
+                    .is_some_and(|c| at(c, "/applied_commits").as_u64().is_some_and(|n| n >= 7))
             })
     })?;
 
@@ -754,14 +780,15 @@ fn lagging_follower_installs_sqlite_snapshot_and_enforces_pre_compaction_claims_
         )?;
         planes.push(restarted);
         wait_for("3-node convergence before next step-down", || {
-            cluster_health(&planes)
-                .is_ok_and(|all| agreed_leader(&all).is_some())
+            cluster_health(&planes).is_ok_and(|all| agreed_leader(&all).is_some())
         })?;
     }
 
-    let healed_leader_idx = elected_target_idx
-        .ok_or("healed follower was not elected leader within 10 failovers")?;
-    let healed_leader = planes.get(healed_leader_idx).ok_or("healed leader missing")?;
+    let healed_leader_idx =
+        elected_target_idx.ok_or("healed follower was not elected leader within 10 failovers")?;
+    let healed_leader = planes
+        .get(healed_leader_idx)
+        .ok_or("healed leader missing")?;
     assert_eq!(healed_leader.node_id, target_follower_id);
 
     // Pre-compaction claim MUST be enforced with 409 Conflict by the healed leader.
@@ -957,10 +984,7 @@ fn swarm_merge_train_decision_and_token_mutations_replicate_across_failover() ->
         }),
     )?;
     assert_eq!(status, 200, "{reload_resp}");
-    assert_eq!(
-        at(&reload_resp, "/cluster_commit/fencing_token"),
-        old_token
-    );
+    assert_eq!(at(&reload_resp, "/cluster_commit/fencing_token"), old_token);
     assert_eq!(at(&reload_resp, "/policy/autonomous_reconcile"), true);
     assert_eq!(at(&reload_resp, "/policy/auto_remediate"), true);
 
@@ -989,9 +1013,9 @@ fn swarm_merge_train_decision_and_token_mutations_replicate_across_failover() ->
     wait_for("survivors elect new leader after failover", || {
         survivors_health = cluster_health(&planes).unwrap_or_default();
         agreed_leader(&survivors_health).is_some_and(|idx| {
-            survivors_health.get(idx).is_some_and(|c| {
-                at(c, "/term").as_u64().is_some_and(|t| t > old_term)
-            })
+            survivors_health
+                .get(idx)
+                .is_some_and(|c| at(c, "/term").as_u64().is_some_and(|t| t > old_term))
         })
     })?;
     let new_leader_idx = agreed_leader(&survivors_health).ok_or("no new leader")?;
@@ -1021,9 +1045,7 @@ fn swarm_merge_train_decision_and_token_mutations_replicate_across_failover() ->
         http_get_json(&new_leader.address, &format!("/v1/swarms/{swarm_id}/board"))?;
     assert_eq!(status, 200, "{board}");
     assert!(
-        board
-            .to_string()
-            .contains("replicated board entry #1"),
+        board.to_string().contains("replicated board entry #1"),
         "{board}"
     );
 
@@ -1065,12 +1087,15 @@ fn swarm_merge_train_decision_and_token_mutations_replicate_across_failover() ->
     assert_eq!(status, 200, "{revoked}");
     assert_eq!(at(&revoked, "/cluster_commit/fencing_token"), new_token);
 
-    wait_for("surviving follower converges on post-failover mutations", || {
-        planes.iter().all(|plane| {
-            http_get_json(&plane.address, "/v1/merge-train/status")
-                .is_ok_and(|(st, body)| st == 200 && at(&body, "/paused") == false)
-        })
-    })?;
+    wait_for(
+        "surviving follower converges on post-failover mutations",
+        || {
+            planes.iter().all(|plane| {
+                http_get_json(&plane.address, "/v1/merge-train/status")
+                    .is_ok_and(|(st, body)| st == 200 && at(&body, "/paused") == false)
+            })
+        },
+    )?;
 
     for plane in planes {
         stop_plane(plane)?;
@@ -1198,7 +1223,10 @@ fn genesis_bootstrap_seeding_and_unseeded_quorum_fencing() -> Result<(), String>
         "/v1/claims",
         &scoped_claim_body(SCOPE_REPO, "crates/kiln-fleet", "premature-caller"),
     )?;
-    assert_eq!(status, 503, "unseeded follower must refuse writes: {refused_claim}");
+    assert_eq!(
+        status, 503,
+        "unseeded follower must refuse writes: {refused_claim}"
+    );
 
     // 3. Now start Node A with pre-existing claims + `--cluster-bootstrap`!
     let plane_a = spawn_plane_in_dir(
@@ -1214,20 +1242,23 @@ fn genesis_bootstrap_seeding_and_unseeded_quorum_fencing() -> Result<(), String>
 
     // Node A must win leadership, capture genesis snapshot, and seed B & C!
     let mut health = Vec::new();
-    wait_for("bootstrap seed A elected and followers B & C seeded", || {
-        health = cluster_health(&planes).unwrap_or_default();
-        agreed_leader(&health) == Some(0)
-            && health.get(1).is_some_and(|c| {
-                at(c, "/snapshots_installed")
-                    .as_u64()
-                    .is_some_and(|n| n >= 1)
-            })
-            && health.get(2).is_some_and(|c| {
-                at(c, "/snapshots_installed")
-                    .as_u64()
-                    .is_some_and(|n| n >= 1)
-            })
-    })?;
+    wait_for(
+        "bootstrap seed A elected and followers B & C seeded",
+        || {
+            health = cluster_health(&planes).unwrap_or_default();
+            agreed_leader(&health) == Some(0)
+                && health.get(1).is_some_and(|c| {
+                    at(c, "/snapshots_installed")
+                        .as_u64()
+                        .is_some_and(|n| n >= 1)
+                })
+                && health.get(2).is_some_and(|c| {
+                    at(c, "/snapshots_installed")
+                        .as_u64()
+                        .is_some_and(|n| n >= 1)
+                })
+        },
+    )?;
 
     // Followers B and C must now hold Node A's pre-existing claim!
     for idx in [0usize, 1, 2] {
@@ -1248,7 +1279,9 @@ fn genesis_bootstrap_seeding_and_unseeded_quorum_fencing() -> Result<(), String>
         agreed_leader(&survivor_health).is_some()
     })?;
     let new_leader_idx = agreed_leader(&survivor_health).ok_or("no survivor leader")?;
-    let new_leader = planes.get(new_leader_idx).ok_or("survivor leader missing")?;
+    let new_leader = planes
+        .get(new_leader_idx)
+        .ok_or("survivor leader missing")?;
     let (status, conflict) = http_post(
         &new_leader.address,
         "/v1/claims",
@@ -1286,12 +1319,15 @@ fn crash_window_sqlite_cursor_prevents_double_apply() -> Result<(), String> {
     )?;
     assert_eq!(status, 201, "{created}");
 
-    wait_for("all 3 planes apply commit and advance SQLite cursor", || {
-        cluster_health(&planes).is_ok_and(|all| {
-            all.iter()
-                .all(|c| at(c, "/applied_commits") == 1 && at(c, "/apply_halted").is_null())
-        })
-    })?;
+    wait_for(
+        "all 3 planes apply commit and advance SQLite cursor",
+        || {
+            cluster_health(&planes).is_ok_and(|all| {
+                all.iter()
+                    .all(|c| at(c, "/applied_commits") == 1 && at(c, "/apply_halted").is_null())
+            })
+        },
+    )?;
 
     // Verify SQLite cursor was persisted on the follower before stopping it.
     let follower_plane = planes.get(follower_idx).ok_or("follower missing")?;
@@ -1405,10 +1441,9 @@ fn admin_bearer_token_from_non_operator_peer_cannot_escalate_in_cluster_mode() -
             .to_string()
             .into_bytes(),
     };
-    let refused =
-        leader
-            .service
-            .route_with_principal(&non_op_admin_token, &release_req, 1_001_000);
+    let refused = leader
+        .service
+        .route_with_principal(&non_op_admin_token, &release_req, 1_001_000);
     assert_eq!(
         refused.status, 403,
         "admin bearer token from non-operator peer must not bypass holder_check in cluster mode: {}",
@@ -1520,13 +1555,16 @@ fn stale_sqlite_cursor_at_genesis_refused_without_bootstrap_and_reset_with_boots
     )?;
     let planes = vec![plane_a, plane_b, plane_c];
     let mut health = Vec::new();
-    wait_for("bootstrapped cluster elects leader after cursor reset", || {
-        health = cluster_health(&planes).unwrap_or_default();
-        agreed_leader(&health) == Some(0)
-            && health
-                .get(1)
-                .is_some_and(|c| at(c, "/snapshots_installed").as_u64().unwrap_or(0) >= 1)
-    })?;
+    wait_for(
+        "bootstrapped cluster elects leader after cursor reset",
+        || {
+            health = cluster_health(&planes).unwrap_or_default();
+            agreed_leader(&health) == Some(0)
+                && health
+                    .get(1)
+                    .is_some_and(|c| at(c, "/snapshots_installed").as_u64().unwrap_or(0) >= 1)
+        },
+    )?;
 
     let leader = planes.first().ok_or("leader missing")?;
     let (status, created) = http_post(
@@ -1768,17 +1806,20 @@ fn follower_forwards_claims_and_machine_status_transparently_to_leader() -> Resu
         at(&machine_resp, "/report/status/observed_rev"),
         "abc123def456"
     );
-    wait_for("forwarded machine status replicates to all 3 voters", || {
-        planes.iter().all(|plane| {
-            http_get_json(&plane.address, "/v1/machines/drift")
-                .ok()
-                .is_some_and(|(code, doc)| {
-                    code == 200
-                        && at(&doc, "/machines/britton-desktop/status/observed_rev")
-                            == "abc123def456"
-                })
-        })
-    })?;
+    wait_for(
+        "forwarded machine status replicates to all 3 voters",
+        || {
+            planes.iter().all(|plane| {
+                http_get_json(&plane.address, "/v1/machines/drift")
+                    .ok()
+                    .is_some_and(|(code, doc)| {
+                        code == 200
+                            && at(&doc, "/machines/britton-desktop/status/observed_rev")
+                                == "abc123def456"
+                    })
+            })
+        },
+    )?;
 
     for plane in planes {
         stop_plane(plane)?;
@@ -1813,9 +1854,10 @@ fn non_operator_forwarded_through_follower_cannot_escalate_on_leader() -> Result
         authorization: None,
         if_none_match: None,
     };
-    let own_resp = follower
-        .service
-        .route("worker-host", &own_status_req, (follower.service.clock)());
+    let own_resp =
+        follower
+            .service
+            .route("worker-host", &own_status_req, (follower.service.clock)());
     assert_eq!(
         own_resp.status, 200,
         "worker-host reporting own status via follower must succeed: {}",
@@ -1843,9 +1885,11 @@ fn non_operator_forwarded_through_follower_cannot_escalate_on_leader() -> Result
         authorization: None,
         if_none_match: None,
     };
-    let denied = follower
-        .service
-        .route("worker-host", &foreign_status_req, (follower.service.clock)());
+    let denied = follower.service.route(
+        "worker-host",
+        &foreign_status_req,
+        (follower.service.clock)(),
+    );
     assert_eq!(
         denied.status, 403,
         "non-operator forwarded through follower must be rejected by leader: {}",
@@ -1875,9 +1919,10 @@ fn non_operator_forwarded_through_follower_cannot_escalate_on_leader() -> Result
         authorization: None,
         if_none_match: None,
     };
-    let denied_release = follower
-        .service
-        .route("worker-host", &release_req, (follower.service.clock)());
+    let denied_release =
+        follower
+            .service
+            .route("worker-host", &release_req, (follower.service.clock)());
     assert_eq!(
         denied_release.status, 403,
         "non-operator forwarded claim release must be rejected by leader: {}",
@@ -2104,7 +2149,10 @@ fn spoofed_forward_headers_rejected_by_leader_even_from_operator_ip() -> Result<
         code_cross_target, 403,
         "cross-target replay must fail forward MAC: {resp_cross_target}"
     );
-    assert_eq!(at(&resp_cross_target, "/code"), "fleet_cluster_forward_auth");
+    assert_eq!(
+        at(&resp_cross_target, "/code"),
+        "fleet_cluster_forward_auth"
+    );
 
     // Confirm zero spoofed claims were created so far.
     assert!(claims_of(leader, "spoof-session")?.is_empty());
@@ -2217,7 +2265,10 @@ fn already_forwarded_request_at_follower_returns_503_without_looping() -> Result
         ],
         &body,
     )?;
-    assert_eq!(status, 503, "hop-1 request at follower must not forward: {resp}");
+    assert_eq!(
+        status, 503,
+        "hop-1 request at follower must not forward: {resp}"
+    );
     assert_eq!(at(&resp, "/code"), "fleet_cluster_not_leader");
     assert!(claims_of(follower_a, "hop-session")?.is_empty());
 
@@ -2254,17 +2305,21 @@ fn dispatcher_claim_specific_work_requires_authority_operator_on_voters() -> Res
             "budget_attempts": 2,
         }),
     )?;
-    assert_eq!(no_auth_admit_status, 201, "no-auth work admit: {no_auth_admitted}");
+    assert_eq!(
+        no_auth_admit_status, 201,
+        "no-auth work admit: {no_auth_admitted}"
+    );
     let no_auth_work_id = kiln_types::ContentId::from_blake3_hex(
         at(&no_auth_admitted, "/work_id")
             .as_str()
             .ok_or("work_id missing in no-auth admit response")?,
     )
     .map_err(|err| err.message)?;
-    let missing_auth_op = crate::gateway::core::mux::dispatch_op::InternalDispatchOp::ClaimSpecificWork {
-        work_identity: no_auth_work_id,
-        lease_ms: 60_000,
-    };
+    let missing_auth_op =
+        crate::gateway::core::mux::dispatch_op::InternalDispatchOp::ClaimSpecificWork {
+            work_identity: no_auth_work_id,
+            lease_ms: 60_000,
+        };
     let err = no_auth_leader
         .service
         .replicate_dispatch_op::<Option<kiln_impl_core::ImplementationAttempt>>(
@@ -2327,19 +2382,22 @@ fn dispatcher_claim_specific_work_requires_authority_operator_on_voters() -> Res
         .ok_or("ClaimSpecificWork returned None for admitted work")?;
     assert_eq!(claimed.work_identity, work_identity);
 
-    wait_for("ClaimSpecificWork replicates to all 3 voters cleanly", || {
-        auth_planes.iter().all(|plane| {
-            http_get_json(&plane.address, "/v1/attempts")
-                .ok()
-                .is_some_and(|(code, doc)| {
-                    code == 200
-                        && at(&doc, "/attempts").as_array().is_some_and(|attempts| {
-                            attempts.iter().any(|a| at(a, "/work") == work_id_str)
-                        })
-                })
-        }) && cluster_health(&auth_planes)
-            .is_ok_and(|all| all.iter().all(|c| at(c, "/apply_halted").is_null()))
-    })?;
+    wait_for(
+        "ClaimSpecificWork replicates to all 3 voters cleanly",
+        || {
+            auth_planes.iter().all(|plane| {
+                http_get_json(&plane.address, "/v1/attempts")
+                    .ok()
+                    .is_some_and(|(code, doc)| {
+                        code == 200
+                            && at(&doc, "/attempts").as_array().is_some_and(|attempts| {
+                                attempts.iter().any(|a| at(a, "/work") == work_id_str)
+                            })
+                    })
+            }) && cluster_health(&auth_planes)
+                .is_ok_and(|all| all.iter().all(|c| at(c, "/apply_halted").is_null()))
+        },
+    )?;
 
     for plane in auth_planes {
         stop_plane(plane)?;
@@ -2389,8 +2447,7 @@ fn idle_sweeps_produce_zero_raft_commits_and_nonempty_expiry_commits_once_with_n
         .as_u64()
         .ok_or("claim expires_ms missing")?;
     wait_for("claim commit applied on all 3 planes", || {
-        cluster_health(&planes)
-            .is_ok_and(|all| all.iter().all(|c| at(c, "/applied_commits") == 1))
+        cluster_health(&planes).is_ok_and(|all| all.iter().all(|c| at(c, "/applied_commits") == 1))
     })?;
 
     // Before expiry: claim_expiry_pass produces 0 additional Raft commits.
@@ -2409,9 +2466,8 @@ fn idle_sweeps_produce_zero_raft_commits_and_nonempty_expiry_commits_once_with_n
     dispatcher.claim_expiry_pass(sweep_now_ms, "britton-desktop", &[])?;
     wait_for("sweep-claims commit applied on all 3 planes", || {
         cluster_health(&planes).is_ok_and(|all| {
-            all.iter().all(|c| {
-                at(c, "/applied_commits") == 2 && at(c, "/apply_halted").is_null()
-            })
+            all.iter()
+                .all(|c| at(c, "/applied_commits") == 2 && at(c, "/apply_halted").is_null())
         })
     })?;
     for plane in &planes {
@@ -2470,8 +2526,7 @@ fn idle_sweeps_produce_zero_raft_commits_and_nonempty_expiry_commits_once_with_n
         .ok_or("ClaimSpecificWork returned None")?;
     let lease_until_ms = claimed.lease_until_ms;
     wait_for("admit and attempt claim applied on all 3 planes", || {
-        cluster_health(&planes)
-            .is_ok_and(|all| all.iter().all(|c| at(c, "/applied_commits") == 4))
+        cluster_health(&planes).is_ok_and(|all| all.iter().all(|c| at(c, "/applied_commits") == 4))
     })?;
 
     // Before attempt lease expiry: 0 additional Raft commits.
@@ -2490,9 +2545,8 @@ fn idle_sweeps_produce_zero_raft_commits_and_nonempty_expiry_commits_once_with_n
     dispatcher.recover_expired(expire_ms)?;
     wait_for("recover-expired commit applied on all 3 planes", || {
         cluster_health(&planes).is_ok_and(|all| {
-            all.iter().all(|c| {
-                at(c, "/applied_commits") == 5 && at(c, "/apply_halted").is_null()
-            })
+            all.iter()
+                .all(|c| at(c, "/applied_commits") == 5 && at(c, "/apply_halted").is_null())
         })
     })?;
 
@@ -2554,8 +2608,7 @@ fn machine_status_deduplicates_fresh_unchanged_heartbeats_and_replicates_changes
     let spec_resp = leader.service.route("britton-desktop", &spec_req, t0);
     assert_eq!(spec_resp.status, 200, "set spec: {}", spec_resp.body);
     wait_for("spec commit applied on all 3 planes", || {
-        cluster_health(&planes)
-            .is_ok_and(|all| all.iter().all(|c| at(c, "/applied_commits") == 1))
+        cluster_health(&planes).is_ok_and(|all| all.iter().all(|c| at(c, "/applied_commits") == 1))
     })?;
 
     // 1. First status observation (with legacy observed_generation: 0 + matching rev) commits!
@@ -2588,8 +2641,7 @@ fn machine_status_deduplicates_fresh_unchanged_heartbeats_and_replicates_changes
         first.body
     );
     wait_for("first status replicated to all 3 planes", || {
-        cluster_health(&planes)
-            .is_ok_and(|all| all.iter().all(|c| at(c, "/applied_commits") == 2))
+        cluster_health(&planes).is_ok_and(|all| all.iter().all(|c| at(c, "/applied_commits") == 2))
     })?;
 
     // 2. Identical fresh heartbeat (+15s, with bumped condition updated_ms) -> 0 Raft commits!
@@ -2608,8 +2660,17 @@ fn machine_status_deduplicates_fresh_unchanged_heartbeats_and_replicates_changes
     let dup_leader = leader
         .service
         .route("aspen1", &status_req(dup_body.clone()), t0 + 16_000);
-    assert_eq!(dup_leader.status, 200, "dup leader status: {}", dup_leader.body);
-    assert_eq!(at(&dup_leader.body, "/deduplicated"), true, "{}", dup_leader.body);
+    assert_eq!(
+        dup_leader.status, 200,
+        "dup leader status: {}",
+        dup_leader.body
+    );
+    assert_eq!(
+        at(&dup_leader.body, "/deduplicated"),
+        true,
+        "{}",
+        dup_leader.body
+    );
 
     // Also send identical fresh heartbeat via FOLLOWER forwarding -> still 0 Raft commits!
     let dup_follower = follower
@@ -2646,10 +2707,13 @@ fn machine_status_deduplicates_fresh_unchanged_heartbeats_and_replicates_changes
         .service
         .route("aspen1", &status_req(changed_rev_body), t0 + 25_000);
     assert_eq!(rev_resp.status, 200, "changed rev: {}", rev_resp.body);
-    assert!(at(&rev_resp.body, "/deduplicated").is_null(), "{}", rev_resp.body);
+    assert!(
+        at(&rev_resp.body, "/deduplicated").is_null(),
+        "{}",
+        rev_resp.body
+    );
     wait_for("changed rev commit replicated to all 3 planes", || {
-        cluster_health(&planes)
-            .is_ok_and(|all| all.iter().all(|c| at(c, "/applied_commits") == 3))
+        cluster_health(&planes).is_ok_and(|all| all.iter().all(|c| at(c, "/applied_commits") == 3))
     })?;
 
     // 4. Changed conditions -> DOES replicate (commit #4)!
@@ -2671,27 +2735,326 @@ fn machine_status_deduplicates_fresh_unchanged_heartbeats_and_replicates_changes
             "updated_ms": t0 + 30_000,
         }],
     });
-    let cond_resp = leader
-        .service
-        .route("aspen1", &status_req(changed_cond_body.clone()), t0 + 30_000);
+    let cond_resp = leader.service.route(
+        "aspen1",
+        &status_req(changed_cond_body.clone()),
+        t0 + 30_000,
+    );
     assert_eq!(cond_resp.status, 200, "changed cond: {}", cond_resp.body);
-    wait_for("changed conditions commit replicated to all 3 planes", || {
-        cluster_health(&planes)
-            .is_ok_and(|all| all.iter().all(|c| at(c, "/applied_commits") == 4))
-    })?;
+    wait_for(
+        "changed conditions commit replicated to all 3 planes",
+        || {
+            cluster_health(&planes)
+                .is_ok_and(|all| all.iter().all(|c| at(c, "/applied_commits") == 4))
+        },
+    )?;
 
     // 5. Same payload after stale refresh window (> half of DEFAULT_STATUS_STALE_AFTER_MS = 60s)
     //    -> DOES replicate (commit #5) so reported_ms stays fresh!
-    let refresh_ts = t0 + 30_000 + (kiln_fleet_core::drift::DEFAULT_STATUS_STALE_AFTER_MS / 2) + 1_000;
+    let refresh_ts =
+        t0 + 30_000 + (kiln_fleet_core::drift::DEFAULT_STATUS_STALE_AFTER_MS / 2) + 1_000;
     let refresh_resp = leader
         .service
         .route("aspen1", &status_req(changed_cond_body), refresh_ts);
-    assert_eq!(refresh_resp.status, 200, "stale refresh: {}", refresh_resp.body);
-    assert!(at(&refresh_resp.body, "/deduplicated").is_null(), "{}", refresh_resp.body);
+    assert_eq!(
+        refresh_resp.status, 200,
+        "stale refresh: {}",
+        refresh_resp.body
+    );
+    assert!(
+        at(&refresh_resp.body, "/deduplicated").is_null(),
+        "{}",
+        refresh_resp.body
+    );
     wait_for("stale-window refresh replicated to all 3 planes", || {
-        cluster_health(&planes)
-            .is_ok_and(|all| all.iter().all(|c| at(c, "/applied_commits") == 5))
+        cluster_health(&planes).is_ok_and(|all| all.iter().all(|c| at(c, "/applied_commits") == 5))
     })?;
+
+    for plane in planes {
+        stop_plane(plane)?;
+    }
+    Ok(())
+}
+
+fn test_iroh_service(
+    root: &std::path::Path,
+    iroh_bind_addr: SocketAddr,
+    iroh_secret_key_path: &std::path::Path,
+    iroh_peers: &serde_json::Value,
+) -> Result<Arc<crate::api::Service>, String> {
+    let enrollment = kiln_impl_core::Enrollment {
+        repositories: std::collections::BTreeSet::from(["onix/kiln".to_owned()]),
+        actors: std::collections::BTreeSet::from(["operator".to_owned()]),
+    };
+    let enrollment_path = root.join("enrollment.json");
+    std::fs::write(
+        &enrollment_path,
+        serde_json::to_vec(&enrollment).map_err(dbg)?,
+    )
+    .map_err(dbg)?;
+    let doc = serde_json::json!({
+        "schema": "kiln.fleet.v1",
+        "machine": "britton-desktop",
+        "listen": ["127.0.0.1:0"],
+        "peers": {},
+        "operators": ["britton-desktop"],
+        "tailscale": root.join("tailscale"),
+        "implementer": {
+            "database": root.join("implementer.sqlite"),
+            "enrollment": enrollment_path,
+        },
+        "inventory": root.join("inventory.json"),
+        "swarm": null,
+        "capture": null,
+        "policy": {},
+        "dispatch": { "enabled": false, "kinds": [] },
+        "authority_operator": "britton-desktop",
+        "wal_mode": true,
+        "transport_policy": kiln_fleet_core::iroh_peer::TransportPolicy::IrohOnly,
+        "iroh_peers": iroh_peers,
+        "iroh_listen": true,
+        "iroh_bind_addr": iroh_bind_addr.to_string(),
+        "iroh_secret_key_path": iroh_secret_key_path,
+    });
+    let config = crate::config::FleetConfig::from_json(&serde_json::to_vec(&doc).map_err(dbg)?)?;
+    Ok(Arc::new(crate::api::Service::new(config)?))
+}
+
+#[test]
+fn follower_forwards_claims_and_machine_status_over_iroh_quic() -> Result<(), String> {
+    let raft_listeners = NODES
+        .iter()
+        .map(|_| TcpListener::bind("127.0.0.1:0"))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(dbg)?;
+    let peer_addresses: Vec<SocketAddr> = raft_listeners
+        .iter()
+        .map(TcpListener::local_addr)
+        .collect::<Result<_, _>>()
+        .map_err(dbg)?;
+
+    let iroh_udp_addrs: Vec<SocketAddr> = {
+        let sockets = NODES
+            .iter()
+            .map(|_| std::net::UdpSocket::bind("127.0.0.1:0"))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(dbg)?;
+        sockets
+            .iter()
+            .map(std::net::UdpSocket::local_addr)
+            .collect::<Result<_, _>>()
+            .map_err(dbg)?
+    };
+
+    let node_keys: Vec<iroh::SecretKey> = [0x41_u8, 0x42, 0x43]
+        .into_iter()
+        .map(|seed| iroh::SecretKey::from_bytes(&[seed; 32]))
+        .collect();
+    let client_key = iroh::SecretKey::from_bytes(&[0x44; 32]);
+    let client_id =
+        kiln_fleet_core::iroh_peer::IrohEndpointId::from_bytes(*client_key.public().as_bytes());
+    let wrong_key = iroh::SecretKey::from_bytes(&[0x45; 32]);
+    let wrong_id =
+        kiln_fleet_core::iroh_peer::IrohEndpointId::from_bytes(*wrong_key.public().as_bytes());
+
+    let mut iroh_peers_map = serde_json::Map::new();
+    iroh_peers_map.insert(client_id.to_hex(), serde_json::json!("britton-desktop"));
+    let mut peer_api_urls = BTreeMap::new();
+    for ((node, key), udp_addr) in NODES.iter().zip(&node_keys).zip(&iroh_udp_addrs) {
+        let ep_id =
+            kiln_fleet_core::iroh_peer::IrohEndpointId::from_bytes(*key.public().as_bytes());
+        iroh_peers_map.insert(ep_id.to_hex(), serde_json::json!("britton-desktop"));
+        peer_api_urls.insert(
+            (*node).to_owned(),
+            format!("iroh://{}@{udp_addr}", ep_id.to_hex()),
+        );
+    }
+    let iroh_peers_json = serde_json::Value::Object(iroh_peers_map);
+
+    let mut planes = Vec::new();
+    for (index, listener) in raft_listeners.into_iter().enumerate() {
+        let node_id = *NODES.get(index).ok_or("node id missing")?;
+        let listen = *peer_addresses.get(index).ok_or("address missing")?;
+        let iroh_addr = *iroh_udp_addrs.get(index).ok_or("iroh addr missing")?;
+        let node_key = node_keys.get(index).ok_or("node key missing")?;
+        let peers: BTreeMap<String, SocketAddr> = NODES
+            .iter()
+            .zip(&peer_addresses)
+            .filter(|(peer, _)| **peer != node_id)
+            .map(|(peer, address)| ((*peer).to_owned(), *address))
+            .collect();
+        let dir = tempfile::tempdir().map_err(dbg)?;
+        let key_path = dir.path().join("iroh-node.key");
+        std::fs::write(&key_path, node_key.to_bytes()).map_err(dbg)?;
+        let settings = ClusterSettings::new(
+            node_id,
+            listen,
+            peers.clone(),
+            ClusterKey::derive(SECRET).map_err(dbg)?,
+        )
+        .with_peer_api_urls(peer_api_urls.clone())
+        .with_state_dir(dir.path().join("raft-state"))
+        .with_snapshot_threshold_entries(DEFAULT_SNAPSHOT_THRESHOLD)
+        .with_bootstrap(index == 0)
+        .with_listener(listener);
+        let service = test_iroh_service(dir.path(), iroh_addr, &key_path, &iroh_peers_json)?;
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let plan = UnifiedPlan {
+            service: Arc::clone(&service),
+            addresses: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
+            limits: limits(),
+            has_wal: true,
+            cluster: Some(settings),
+        };
+        let supervisor = std::thread::spawn(move || run_with_shutdown(plan, shutdown_rx));
+        wait_for("iroh plane readiness", || {
+            service
+                .control_plane_snapshot()
+                .is_some_and(|snapshot| at(&snapshot, "/ready") == true)
+        })?;
+        let snapshot = service
+            .control_plane_snapshot()
+            .ok_or("control plane status missing")?;
+        let address = at(&snapshot, "/bound/0")
+            .as_str()
+            .ok_or("bound address missing")?
+            .to_owned();
+        planes.push(PlaneNode {
+            node_id: node_id.to_owned(),
+            peer_addr: listen,
+            peers,
+            snapshot_threshold: DEFAULT_SNAPSHOT_THRESHOLD,
+            service,
+            shutdown,
+            supervisor,
+            address,
+            dir,
+        });
+    }
+
+    let (leader_idx, _health) = wait_for_ready_leader(&planes)?;
+    let follower_idx = (0..planes.len())
+        .find(|idx| *idx != leader_idx)
+        .ok_or("no follower")?;
+    let leader = planes.get(leader_idx).ok_or("leader missing")?;
+    let follower = planes.get(follower_idx).ok_or("follower missing")?;
+
+    let client_key_dir = tempfile::tempdir().map_err(dbg)?;
+    let client_key_path = client_key_dir.path().join("client.key");
+    std::fs::write(&client_key_path, client_key.to_bytes()).map_err(dbg)?;
+
+    let leader_iroh_url = peer_api_urls
+        .get(&leader.node_id)
+        .ok_or("leader iroh url missing")?;
+    let follower_iroh_url = peer_api_urls
+        .get(&follower.node_id)
+        .ok_or("follower iroh url missing")?;
+
+    // 1. Verify /metrics over real Iroh QUIC exports `kiln_fleet_cluster_voters 3`.
+    let leader_client = crate::client::ApiClient::new(leader_iroh_url)?
+        .with_iroh_key_path(Some(client_key_path.clone()));
+    let (metrics_status, metrics_text) =
+        leader_client.request_text("GET", "/metrics", None, None, 1_024 * 1_024)?;
+    assert_eq!(metrics_status, 200);
+    assert!(
+        metrics_text.contains("kiln_fleet_cluster_voters 3\n"),
+        "missing kiln_fleet_cluster_voters 3 in:\n{metrics_text}"
+    );
+
+    // 2. POST /v1/claims sent to FOLLOWER over Iroh QUIC transparently forwards
+    //    over Iroh QUIC (`iroh://<leader_hex>@127.0.0.1:<port>`) to leader!
+    let follower_client =
+        crate::client::ApiClient::new(follower_iroh_url)?.with_iroh_key_path(Some(client_key_path));
+    let (claim_status, created) = follower_client.request(
+        "POST",
+        "/v1/claims",
+        Some(&scoped_claim_body(
+            "onix/kiln",
+            "crates/forward-iroh",
+            "iroh-forward-session",
+        )),
+    )?;
+    assert_eq!(claim_status, 201, "iroh-forwarded claim acquire: {created}");
+    assert_eq!(
+        at(&created, "/cluster_commit/leader_node"),
+        leader.node_id,
+        "claim must commit on leader: {created}"
+    );
+    wait_for("iroh-forwarded claim replicates to all 3 voters", || {
+        planes
+            .iter()
+            .all(|plane| claims_of(plane, "iroh-forward-session").is_ok_and(|list| list.len() == 1))
+    })?;
+
+    // 3. POST /v1/machines/britton-desktop/status sent to FOLLOWER over Iroh QUIC
+    //    transparently forwards over Iroh QUIC to leader and replicates!
+    let status_body = serde_json::json!({
+        "observed_rev": "iroh-rev-1",
+        "observed_generation": 11,
+        "system_path": "/nix/store/fake-iroh-system-11",
+        "conditions": [],
+    });
+    let (status_code, status_resp) = follower_client.request(
+        "POST",
+        "/v1/machines/britton-desktop/status",
+        Some(&status_body),
+    )?;
+    assert_eq!(
+        status_code, 200,
+        "iroh-forwarded machine status: {status_resp}"
+    );
+    assert_eq!(
+        at(&status_resp, "/report/status/observed_rev"),
+        "iroh-rev-1"
+    );
+    wait_for(
+        "iroh-forwarded machine status replicates to all 3 voters",
+        || {
+            planes.iter().all(|plane| {
+                http_get_json(&plane.address, "/v1/machines/drift")
+                    .ok()
+                    .is_some_and(|(code, doc)| {
+                        code == 200
+                            && at(&doc, "/machines/britton-desktop/status/observed_rev")
+                                == "iroh-rev-1"
+                    })
+            })
+        },
+    )?;
+
+    // 4. Forwarding to the leader's UDP address with a WRONG Ed25519 EndpointId
+    //    fails closed before sending (QUIC TLS verifies the peer EndpointId).
+    let leader_udp = *iroh_udp_addrs.get(leader_idx).ok_or("leader udp missing")?;
+    let mismatched_url = format!("iroh://{}@{leader_udp}", wrong_id.to_hex());
+    let follower_cluster = follower
+        .service
+        .cluster()
+        .ok_or("follower cluster missing")?;
+    let probe_req = crate::http::Request {
+        method: "POST".to_owned(),
+        path: "/v1/claims".to_owned(),
+        query: None,
+        body: b"{}".to_vec(),
+        headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+        authorization: None,
+        if_none_match: None,
+    };
+    let mismatch_outcome = super::cluster::forward::forward_to_leader(
+        follower_cluster,
+        &leader.node_id,
+        &mismatched_url,
+        "britton-desktop",
+        None,
+        &probe_req,
+        (follower.service.clock)(),
+    );
+    assert!(
+        matches!(
+            mismatch_outcome,
+            Err(super::cluster::forward::ForwardError::PreSend(_))
+        ),
+        "mismatched leader Ed25519 EndpointId must fail PreSend, got: {mismatch_outcome:?}"
+    );
 
     for plane in planes {
         stop_plane(plane)?;

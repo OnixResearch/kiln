@@ -92,8 +92,66 @@ pub(super) fn handle_queries_and_machines(
                 Some(body),
             )
         }
+        "report-status" => handle_report_status(rest),
         other => Err(super::args::Usage(format!("unknown command {other}"))),
     }
+}
+
+fn read_bounded_bytes(
+    reader: &mut dyn std::io::Read,
+    source_label: &str,
+) -> Result<Vec<u8>, super::args::Usage> {
+    let limit = u64::try_from(crate::http::MAX_BODY_BYTES).unwrap_or(u64::MAX);
+    let mut raw = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(reader, limit.saturating_add(1)),
+        &mut raw,
+    )
+    .map_err(|error| super::args::Usage(format!("cannot read {source_label}: {error}")))?;
+    if raw.len() > crate::http::MAX_BODY_BYTES {
+        return Err(super::args::Usage(format!(
+            "{source_label} exceeds {} bytes",
+            crate::http::MAX_BODY_BYTES
+        )));
+    }
+    Ok(raw)
+}
+
+pub(super) fn parse_report_status(
+    rest: &[String],
+    stdin: &mut dyn std::io::Read,
+) -> Result<(super::args::Flags, String, serde_json::Value), super::args::Usage> {
+    let parsed = super::args::flags(rest, &["--machine"], &["--body-file", "--server"])?;
+    let host = super::args::machine_flag(&parsed, "--machine")?;
+    let raw = match parsed.get("--body-file").map(String::as_str) {
+        Some(path) if path != "-" => {
+            let mut file = std::fs::File::open(path).map_err(|error| {
+                super::args::Usage(format!("cannot open --body-file {path}: {error}"))
+            })?;
+            read_bounded_bytes(&mut file, &format!("--body-file {path}"))?
+        }
+        _ => read_bounded_bytes(stdin, "stdin")?,
+    };
+    let body: serde_json::Value = serde_json::from_slice(&raw).map_err(|error| {
+        super::args::Usage(format!("report-status body is not valid JSON: {error}"))
+    })?;
+    if !body.is_object() {
+        return Err(super::args::Usage(
+            "report-status body must be a JSON object".into(),
+        ));
+    }
+    Ok((parsed, host, body))
+}
+
+fn handle_report_status(rest: &[String]) -> Result<i32, super::args::Usage> {
+    let mut stdin = std::io::stdin().lock();
+    let (parsed, host, body) = parse_report_status(rest, &mut stdin)?;
+    super::transport::call(
+        &parsed,
+        "POST",
+        format!("/v1/machines/{host}/status"),
+        Some(body),
+    )
 }
 
 fn handle_events(rest: &[String]) -> Result<i32, super::args::Usage> {

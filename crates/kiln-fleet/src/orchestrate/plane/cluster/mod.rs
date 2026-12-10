@@ -102,10 +102,7 @@ pub struct ReplicaApplier(Arc<ApplyFn>);
 impl ReplicaApplier {
     #[must_use]
     pub fn new(
-        apply: impl Fn(CommitAuthority, &CommitRecord) -> crate::http::Response
-        + Send
-        + Sync
-        + 'static,
+        apply: impl Fn(CommitAuthority, &CommitRecord) -> crate::http::Response + Send + Sync + 'static,
     ) -> Self {
         Self(Arc::new(apply))
     }
@@ -271,9 +268,13 @@ pub struct ClusterSettings {
     pub listen: SocketAddr,
     /// Every other voter's node id and peer address.
     pub peers: BTreeMap<String, SocketAddr>,
-    /// Optional voter API base URLs (`http://host:port`) used for transparent
-    /// follower-to-leader HTTP forwarding (`--cluster-peer-api ID=URL`).
+    /// Optional voter API base URLs (`http://host:port` or
+    /// `iroh://<64-hex>@<ip:port>`) used for transparent follower-to-leader
+    /// forwarding (`--cluster-peer-api ID=URL`).
     pub peer_api_urls: BTreeMap<String, String>,
+    /// Optional path to this voter's persisted Iroh Ed25519 secret key, used
+    /// when authenticating follower-to-leader forwarding over `iroh://` URLs.
+    pub iroh_secret_key_path: Option<PathBuf>,
     pub cluster_key: ClusterKey,
     pub tick: Duration,
     pub commit_timeout: Duration,
@@ -352,6 +353,7 @@ impl ClusterSettings {
             listen,
             peers,
             peer_api_urls: BTreeMap::new(),
+            iroh_secret_key_path: None,
             cluster_key,
             tick: Self::DEFAULT_TICK,
             commit_timeout: DEFAULT_COMMIT_TIMEOUT,
@@ -379,8 +381,9 @@ impl ClusterSettings {
         self
     }
 
-    /// Configure voter HTTP API base URLs (`http://host:port`) for transparent
-    /// follower-to-leader forwarding.
+    /// Configure voter API base URLs (`http://host:port` or
+    /// `iroh://<64-hex>@<ip:port>`) for transparent follower-to-leader
+    /// forwarding.
     #[must_use]
     pub fn with_peer_api_urls(mut self, peer_api_urls: BTreeMap<String, String>) -> Self {
         self.peer_api_urls = peer_api_urls
@@ -393,22 +396,34 @@ impl ClusterSettings {
         self
     }
 
+    /// Configure the local node's Ed25519 Iroh secret key file path for
+    /// authenticating follower-to-leader forwarding over `iroh://` URLs.
+    #[must_use]
+    pub fn with_iroh_secret_key_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.iroh_secret_key_path = Some(path.into());
+        self
+    }
+
     /// Parse repeatable `--cluster-peer-api ID=URL` CLI flag specs, attach them
     /// to these settings, and validate the resulting configuration.
     ///
     /// # Errors
     /// Returns a diagnostic for malformed specs, duplicate voter keys, unknown
-    /// voters, or invalid HTTP base URLs.
+    /// voters, or invalid `http://` / `iroh://` base URLs.
     pub fn with_peer_api_specs(mut self, specs: &[String]) -> Result<Self, RaftClusterError> {
         for spec in specs {
             let (peer_id, raw_url) = spec.split_once('=').ok_or_else(|| {
                 RaftClusterError::InvalidConfig(format!(
-                    "--cluster-peer-api {spec:?} must be <node-id>=<http://host:port>"
+                    "--cluster-peer-api {spec:?} must be <node-id>=<http://host:port|iroh://<64-hex>@<ip:port>>"
                 ))
             })?;
             let peer_id = peer_id.trim().to_owned();
             let normalized = normalize_peer_api_url(raw_url)?;
-            if self.peer_api_urls.insert(peer_id.clone(), normalized).is_some() {
+            if self
+                .peer_api_urls
+                .insert(peer_id.clone(), normalized)
+                .is_some()
+            {
                 return Err(RaftClusterError::InvalidConfig(format!(
                     "--cluster-peer-api {peer_id} is listed more than once"
                 )));
@@ -548,8 +563,9 @@ impl ClusterSettings {
     }
 }
 
-/// Validate and normalize one `--cluster-peer-api` URL (`http://host:port`,
-/// optional single trailing `/`, no control chars, whitespace, paths, or userinfo).
+/// Validate and normalize one `--cluster-peer-api` URL (`http://host:port` or
+/// `iroh://<64-hex>@<ip:port>`, optional single trailing `/`, no control chars
+/// or whitespace).
 pub(crate) fn normalize_peer_api_url(raw: &str) -> Result<String, RaftClusterError> {
     if raw
         .bytes()
@@ -559,8 +575,17 @@ pub(crate) fn normalize_peer_api_url(raw: &str) -> Result<String, RaftClusterErr
             "peer api url {raw:?} must not contain control characters or whitespace"
         )));
     }
+    if raw.starts_with(crate::service::net::IROH_URL_SCHEME) {
+        let (endpoint_id, socket_addr) = crate::service::net::parse_iroh_endpoint_url(raw)
+            .map_err(|err| {
+                RaftClusterError::InvalidConfig(format!("peer api url {raw:?}: {err}"))
+            })?;
+        return Ok(format!("iroh://{}@{socket_addr}", endpoint_id.to_hex()));
+    }
     let after_scheme = raw.strip_prefix("http://").ok_or_else(|| {
-        RaftClusterError::InvalidConfig(format!("peer api url {raw:?} must start with http://"))
+        RaftClusterError::InvalidConfig(format!(
+            "peer api url {raw:?} must start with http:// or iroh://"
+        ))
     })?;
     let authority = after_scheme.strip_suffix('/').unwrap_or(after_scheme);
     let host_port = authority.rsplit_once(':');
@@ -732,10 +757,23 @@ impl ClusterCoordinator {
         self.node.local_addr()
     }
 
-    /// Configured HTTP API base URL (`http://host:port`) for voter `node_id`, if any.
+    /// Configured API base URL (`http://host:port` or `iroh://<64-hex>@<ip:port>`)
+    /// for voter `node_id`, if any.
     #[must_use]
     pub fn peer_api_url(&self, node_id: &str) -> Option<&str> {
         self.node.peer_api_url(node_id)
+    }
+
+    /// Configured local Ed25519 Iroh secret key path used for `iroh://`
+    /// follower-to-leader forwarding, if any.
+    #[must_use]
+    pub fn iroh_secret_key_path(&self) -> Option<&std::path::Path> {
+        self.node.iroh_secret_key_path()
+    }
+
+    /// Handle to the cluster voter's dedicated multi-threaded Tokio runtime.
+    pub(crate) fn runtime_handle(&self) -> tokio::runtime::Handle {
+        self.node.runtime_handle()
     }
 
     /// Derived cluster-wide BLAKE3 authentication key.

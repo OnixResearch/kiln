@@ -28,14 +28,15 @@ pub use asyncrt::{
     AsyncFleetServer, serve_async, serve_async_many_with_config, serve_async_with_config,
     spawn_async_listeners, spawn_async_runtime,
 };
-pub use iroh::{
-    IROH_MAX_CONCURRENT_STREAMS, IROH_MAX_REQUEST_BYTES, IROH_MAX_RESPONSE_BYTES,
-    IROH_STREAM_TIMEOUT_MS, IrohFleetClient, IrohFleetServer, IrohHttpResponse, IrohServerConfig,
-    load_or_generate_secret_key,
-};
 pub(crate) use asyncrt::{
     DEFAULT_BLOCKING_KEEP_ALIVE_SECS, DEFAULT_RAFT_MAX_BLOCKING_THREADS,
     build_bounded_plane_runtime, default_pool_config, default_watch_config,
+};
+pub use iroh::{
+    IROH_MAX_CONCURRENT_STREAMS, IROH_MAX_REQUEST_BYTES, IROH_MAX_RESPONSE_BYTES,
+    IROH_STREAM_TIMEOUT_MS, IROH_URL_SCHEME, IrohFleetClient, IrohFleetServer, IrohHttpResponse,
+    IrohRawHttpBounds, IrohRawHttpError, IrohServerConfig, endpoint_addr_from_parts,
+    load_or_generate_secret_key, parse_iroh_endpoint_url,
 };
 pub use sync::{bind, spawn};
 pub use tasks::AsyncRuntimeHandle;

@@ -482,8 +482,7 @@ fn build_forwarded_head(spec: &OutboundForwardSpec<'_>) -> Result<String, Forwar
     if let Some(auth) = authorization {
         ensure_no_control_chars(auth, "Authorization header")?;
     }
-    let content_type =
-        extract_unique_content_type(spec.request).map_err(ForwardError::PreSend)?;
+    let content_type = extract_unique_content_type(spec.request).map_err(ForwardError::PreSend)?;
     if let Some(ct) = content_type {
         ensure_no_control_chars(ct, "Content-Type header")?;
     }
@@ -573,12 +572,12 @@ fn read_response_bounded(
                 ),
             });
         }
-        stream
-            .set_read_timeout(Some(remaining))
-            .map_err(|err| ForwardError::PostSendIndeterminate {
+        stream.set_read_timeout(Some(remaining)).map_err(|err| {
+            ForwardError::PostSendIndeterminate {
                 status: 502,
                 reason: format!("set leader read timeout: {err}"),
-            })?;
+            }
+        })?;
         match stream.read(&mut chunk) {
             Ok(0) => return Ok(raw),
             Ok(read_len) => {
@@ -612,15 +611,61 @@ fn read_response_bounded(
     }
 }
 
-/// Forward one request from this follower to `leader_id` at `leader_url` over
-/// bounded TCP HTTP/1.1 (`Connection: close`) with a single overall deadline,
-/// and parse the leader's JSON response.
-///
-/// # Errors
-/// Returns [`ForwardError::PreSend`] if the request failed before hitting the
-/// wire, or [`ForwardError::PostSendIndeterminate`] if the write or response
-/// failed after bytes started hitting the wire.
-pub fn forward_to_leader(
+/// Bounded timeout closing an ephemeral Iroh forwarding client endpoint.
+const FORWARD_IROH_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+async fn forward_over_iroh(
+    secret_key: iroh::SecretKey,
+    target: iroh::EndpointAddr,
+    socket_addr: SocketAddr,
+    head: String,
+    body: Vec<u8>,
+    authority: String,
+) -> Result<Vec<u8>, ForwardError> {
+    let client = crate::service::net::IrohFleetClient::bind_direct_for(secret_key, socket_addr)
+        .await
+        .map_err(|err| {
+            ForwardError::PreSend(format!("cannot bind iroh forwarding client: {err}"))
+        })?;
+    let outcome = client
+        .exchange_raw_http(
+            target,
+            head.as_bytes(),
+            &body,
+            crate::service::net::IrohRawHttpBounds {
+                connect_timeout: FORWARD_CONNECT_TIMEOUT,
+                write_timeout: FORWARD_WRITE_TIMEOUT,
+                read_timeout: FORWARD_TOTAL_TIMEOUT,
+                max_response_bytes: MAX_FORWARD_RESPONSE_BYTES,
+            },
+        )
+        .await;
+    if tokio::time::timeout(FORWARD_IROH_CLOSE_TIMEOUT, client.close())
+        .await
+        .is_err()
+    {
+        // Best-effort graceful close; never delay returning the outcome.
+    }
+    outcome.map_err(|err| match err {
+        crate::service::net::IrohRawHttpError::PreSend(reason) => {
+            ForwardError::PreSend(format!("cannot connect to leader {authority}: {reason}"))
+        }
+        crate::service::net::IrohRawHttpError::PostSendTimeout(reason) => {
+            ForwardError::PostSendIndeterminate {
+                status: 504,
+                reason: format!("leader {authority}: {reason}"),
+            }
+        }
+        crate::service::net::IrohRawHttpError::PostSendIo(reason) => {
+            ForwardError::PostSendIndeterminate {
+                status: 502,
+                reason: format!("leader {authority}: {reason}"),
+            }
+        }
+    })
+}
+
+fn forward_to_leader_iroh(
     cluster: &ClusterCoordinator,
     leader_id: &str,
     leader_url: &str,
@@ -628,11 +673,61 @@ pub fn forward_to_leader(
     peer_user_login: Option<&str>,
     request: &crate::http::Request,
     now_ms: u64,
-) -> Result<crate::http::Response, ForwardError> {
+) -> Result<Vec<u8>, ForwardError> {
+    let (endpoint_id, socket_addr) = crate::service::net::parse_iroh_endpoint_url(leader_url)
+        .map_err(|err| {
+            ForwardError::PreSend(format!("invalid leader iroh url {leader_url:?}: {err}"))
+        })?;
+    let target = crate::service::net::endpoint_addr_from_parts(endpoint_id, socket_addr)
+        .map_err(ForwardError::PreSend)?;
+    let authority = format!("{}@{socket_addr}", endpoint_id.to_hex());
+    let nonce = generate_forward_nonce()?;
+    let head = build_forwarded_head(&OutboundForwardSpec {
+        cluster_key: cluster.cluster_key(),
+        forwarding_node_id: cluster.node_id(),
+        target_node_id: leader_id,
+        leader_authority: &authority,
+        peer_machine,
+        peer_user_login,
+        request,
+        now_ms,
+        nonce: &nonce,
+    })?;
+    let secret_key = crate::service::net::load_or_generate_secret_key(
+        cluster.iroh_secret_key_path(),
+    )
+    .map_err(|err| ForwardError::PreSend(format!("cannot load iroh forwarding key: {err}")))?;
+    let body = request.body.clone();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let handle = cluster.runtime_handle();
+    handle.spawn(async move {
+        let outcome =
+            forward_over_iroh(secret_key, target, socket_addr, head, body, authority).await;
+        if tx.send(outcome).is_err() {
+            // Caller already dropped its receiver.
+        }
+    });
+    rx.recv().map_err(|_| ForwardError::PostSendIndeterminate {
+        status: 502,
+        reason: "iroh forwarding task terminated unexpectedly".to_owned(),
+    })?
+}
+
+fn forward_to_leader_http(
+    cluster: &ClusterCoordinator,
+    leader_id: &str,
+    leader_url: &str,
+    peer_machine: &str,
+    peer_user_login: Option<&str>,
+    request: &crate::http::Request,
+    now_ms: u64,
+) -> Result<Vec<u8>, ForwardError> {
     let authority = leader_url
         .strip_prefix("http://")
         .ok_or_else(|| {
-            ForwardError::PreSend(format!("leader url {leader_url:?} must start with http://"))
+            ForwardError::PreSend(format!(
+                "leader url {leader_url:?} must start with http:// or iroh://"
+            ))
         })?
         .trim_end_matches('/');
     let nonce = generate_forward_nonce()?;
@@ -680,7 +775,48 @@ pub fn forward_to_leader(
             status: 504,
             reason: "forward deadline clock overflow".to_owned(),
         })?;
-    let raw = read_response_bounded(&mut stream, authority, deadline)?;
+    read_response_bounded(&mut stream, authority, deadline)
+}
+
+/// Forward one request from this follower to `leader_id` at `leader_url` over
+/// bounded TCP HTTP/1.1 (`Connection: close`) or authenticated Iroh QUIC
+/// (`/onix/kiln-rpc/1` bidirectional stream) with a single overall deadline,
+/// and parse the leader's JSON response.
+///
+/// # Errors
+/// Returns [`ForwardError::PreSend`] if the request failed before hitting the
+/// wire, or [`ForwardError::PostSendIndeterminate`] if the write or response
+/// failed after bytes started hitting the wire.
+pub fn forward_to_leader(
+    cluster: &ClusterCoordinator,
+    leader_id: &str,
+    leader_url: &str,
+    peer_machine: &str,
+    peer_user_login: Option<&str>,
+    request: &crate::http::Request,
+    now_ms: u64,
+) -> Result<crate::http::Response, ForwardError> {
+    let raw = if leader_url.starts_with(crate::service::net::IROH_URL_SCHEME) {
+        forward_to_leader_iroh(
+            cluster,
+            leader_id,
+            leader_url,
+            peer_machine,
+            peer_user_login,
+            request,
+            now_ms,
+        )?
+    } else {
+        forward_to_leader_http(
+            cluster,
+            leader_id,
+            leader_url,
+            peer_machine,
+            peer_user_login,
+            request,
+            now_ms,
+        )?
+    };
     parse_forwarded_response(&raw).map_err(|reason| ForwardError::PostSendIndeterminate {
         status: 502,
         reason,
@@ -764,7 +900,10 @@ mod tests {
     fn signed_request(key: &ClusterKey, input: &ForwardMacInput<'_>) -> crate::http::Request {
         let mac = compute_forward_mac(key, input).to_hex().to_string();
         let mut headers = vec![
-            (HEADER_FORWARD_HOP.to_ascii_lowercase(), input.hop.to_owned()),
+            (
+                HEADER_FORWARD_HOP.to_ascii_lowercase(),
+                input.hop.to_owned(),
+            ),
             (
                 HEADER_FORWARD_NODE.to_ascii_lowercase(),
                 input.forwarding_node_id.to_owned(),
@@ -1075,7 +1214,9 @@ mod tests {
             "1",
             TEST_NONCE,
         );
-        assert!(verify_forwarded_headers(&key, "britton-desktop", has_peer, &expired, now).is_err());
+        assert!(
+            verify_forwarded_headers(&key, "britton-desktop", has_peer, &expired, now).is_err()
+        );
 
         let future = mk(
             "aspen1",
@@ -1086,10 +1227,14 @@ mod tests {
         assert!(verify_forwarded_headers(&key, "britton-desktop", has_peer, &future, now).is_err());
 
         let unknown = mk("rogue-node", now, "1", TEST_NONCE);
-        assert!(verify_forwarded_headers(&key, "britton-desktop", has_peer, &unknown, now).is_err());
+        assert!(
+            verify_forwarded_headers(&key, "britton-desktop", has_peer, &unknown, now).is_err()
+        );
 
         let self_node = mk("britton-desktop", now, "1", TEST_NONCE);
-        assert!(verify_forwarded_headers(&key, "britton-desktop", |_| true, &self_node, now).is_err());
+        assert!(
+            verify_forwarded_headers(&key, "britton-desktop", |_| true, &self_node, now).is_err()
+        );
 
         for bad_hop in ["0", "2", ""] {
             let wrong_hop = mk("aspen1", now, bad_hop, TEST_NONCE);
@@ -1122,7 +1267,9 @@ mod tests {
             HEADER_FORWARD_PEER.to_ascii_lowercase(),
             "britton-desktop".to_owned(),
         ));
-        assert!(verify_forwarded_headers(&key, "britton-desktop", has_peer, &dup_peer, now).is_err());
+        assert!(
+            verify_forwarded_headers(&key, "britton-desktop", has_peer, &dup_peer, now).is_err()
+        );
 
         let valid_req = mk("aspen1", now, "1", TEST_NONCE);
         assert!(verify_forwarded_request(None, &valid_req, now).is_err());
@@ -1134,11 +1281,23 @@ mod tests {
         let mut cache = ForwardReplayCache::default();
         let now = 1_700_000_000_000_u64;
 
-        assert!(cache.check_and_insert("aspen1", TEST_NONCE, now, now).is_ok());
+        assert!(
+            cache
+                .check_and_insert("aspen1", TEST_NONCE, now, now)
+                .is_ok()
+        );
         // Duplicate within skew window is rejected.
-        assert!(cache.check_and_insert("aspen1", TEST_NONCE, now, now + 100).is_err());
+        assert!(
+            cache
+                .check_and_insert("aspen1", TEST_NONCE, now, now + 100)
+                .is_err()
+        );
         // Different node with same nonce is independent.
-        assert!(cache.check_and_insert("aspen3", TEST_NONCE, now, now).is_ok());
+        assert!(
+            cache
+                .check_and_insert("aspen3", TEST_NONCE, now, now)
+                .is_ok()
+        );
         // Expired entry is pruned and accepted once past window.
         let after_window = now.saturating_add(FORWARD_MAX_SKEW_MS.saturating_add(1));
         assert!(

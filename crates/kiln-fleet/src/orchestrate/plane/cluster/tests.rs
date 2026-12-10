@@ -256,11 +256,12 @@ fn settings_require_three_or_five_distinct_voters() -> Result<(), String> {
         );
     }
 
-    // Valid `--cluster-peer-api` specs (including local node and trailing `/` stripped).
+    // Valid `--cluster-peer-api` specs (including local node, IPv6, Iroh, and trailing `/` stripped).
+    let valid_iroh_hex = "a".repeat(64);
     let with_apis = settings
         .with_peer_api_specs(&[
             "a=http://127.0.0.1:8095/".to_owned(),
-            "b=http://127.0.0.1:8096".to_owned(),
+            format!("b=iroh://{valid_iroh_hex}@127.0.0.1:9421/"),
             "c=http://[::1]:8097/".to_owned(),
         ])
         .map_err(dbg)?;
@@ -270,7 +271,7 @@ fn settings_require_three_or_five_distinct_voters() -> Result<(), String> {
     );
     assert_eq!(
         with_apis.peer_api_urls.get("b").map(String::as_str),
-        Some("http://127.0.0.1:8096")
+        Some(format!("iroh://{valid_iroh_hex}@127.0.0.1:9421").as_str())
     );
     assert_eq!(
         with_apis.peer_api_urls.get("c").map(String::as_str),
@@ -291,6 +292,13 @@ fn settings_require_three_or_five_distinct_voters() -> Result<(), String> {
         vec!["b=http://a:b:80".to_owned()],
         vec!["b=http://[::1:8096".to_owned()],
         vec!["b=http://[not-ipv6]:8096".to_owned()],
+        vec!["b=iroh://short@127.0.0.1:9421".to_owned()],
+        vec![format!("b=iroh://{}@127.0.0.1:9421", "A".repeat(64))],
+        vec![format!("b=iroh://{valid_iroh_hex}@127.0.0.1:0")],
+        vec![format!("b=iroh://{valid_iroh_hex}@127.0.0.1:9421/v1")],
+        vec![format!("b=iroh://{valid_iroh_hex}@127.0.0.1:9421//")],
+        vec![format!("b=iroh://{valid_iroh_hex}@not-an-ip:9421")],
+        vec![format!("b=iroh://{valid_iroh_hex}")],
         vec!["b_missing_equals".to_owned()],
         vec![
             "b=http://127.0.0.1:8096".to_owned(),
@@ -428,8 +436,7 @@ fn three_voters_elect_commit_fenced_and_refuse_stale_fences() -> Result<(), Stri
         .get(converged_leader(&nodes).ok_or("no new leader")?)
         .ok_or("new leader missing")?;
     let next = replicated(
-        authorize_commit(Some(new_leader.as_ref()), intent("/v1/work/admit"), 30)
-            .map_err(dbg)?,
+        authorize_commit(Some(new_leader.as_ref()), intent("/v1/work/admit"), 30).map_err(dbg)?,
     )?;
     let next_receipt = &next.receipt;
     assert!(next_receipt.fencing_token > receipt.fencing_token);
@@ -554,7 +561,9 @@ fn restarted_voter_recovers_durable_state_and_replays_unapplied_commits() -> Res
         ));
     }
 
-    wait_for("initial leader election", || converged_leader(&nodes).is_some())?;
+    wait_for("initial leader election", || {
+        converged_leader(&nodes).is_some()
+    })?;
     let leader_idx = converged_leader(&nodes).ok_or("no leader")?;
     let follower_idx = (0..nodes.len())
         .find(|idx| *idx != leader_idx)
@@ -564,8 +573,12 @@ fn restarted_voter_recovers_durable_state_and_replays_unapplied_commits() -> Res
     // Commit 3 entries and wait for all 3 voters to apply them.
     for step in 1_u64..=3 {
         let commit = replicated(
-            authorize_commit(Some(leader.as_ref()), intent(&format!("/v1/claims/s{step}")), step * 10)
-                .map_err(dbg)?,
+            authorize_commit(
+                Some(leader.as_ref()),
+                intent(&format!("/v1/claims/s{step}")),
+                step * 10,
+            )
+            .map_err(dbg)?,
         )?;
         assert_eq!(commit.response.status, 200);
     }
@@ -635,23 +648,26 @@ fn restarted_voter_recovers_durable_state_and_replays_unapplied_commits() -> Res
 
     let restarted_id = *ids.get(follower_idx).ok_or("follower id missing")?;
     let restarted_addr = *addresses.get(follower_idx).ok_or("follower addr missing")?;
-    let restarted_settings =
-        ClusterSettings::new(restarted_id, restarted_addr, make_peers(follower_idx), key()?)
-            .with_state_dir(follower_state_dir.to_path_buf());
-    let restarted = Arc::new(
-        ClusterCoordinator::start(restarted_settings, tracking_applier).map_err(dbg)?,
-    );
+    let restarted_settings = ClusterSettings::new(
+        restarted_id,
+        restarted_addr,
+        make_peers(follower_idx),
+        key()?,
+    )
+    .with_state_dir(follower_state_dir.to_path_buf());
+    let restarted =
+        Arc::new(ClusterCoordinator::start(restarted_settings, tracking_applier).map_err(dbg)?);
 
     // Startup must have synchronously replayed the committed-but-unapplied entry
     // and preserved the persisted term and fencing ceiling.
     let immediate = restarted.telemetry().map_err(dbg)?;
     assert!(immediate.term >= saved_term, "{immediate:?}");
-    assert!(immediate.highest_fencing_token >= saved_fence, "{immediate:?}");
     assert!(
-        replayed
-            .lock()
-            .map_err(dbg)?
-            .contains(&saved_commit_index),
+        immediate.highest_fencing_token >= saved_fence,
+        "{immediate:?}"
+    );
+    assert!(
+        replayed.lock().map_err(dbg)?.contains(&saved_commit_index),
         "startup did not synchronously replay committed-but-unapplied index {saved_commit_index}"
     );
 
@@ -775,10 +791,9 @@ fn isolated_follower_catches_up_via_install_snapshot_without_halting() -> Result
             .iter()
             .enumerate()
             .any(|(idx, dir)| idx != follower_idx && dir.path().join("raft.redb").exists())
-            && nodes
-                .iter()
-                .enumerate()
-                .any(|(idx, n)| idx != follower_idx && n.telemetry().is_ok_and(|t| t.applied_commits >= 7))
+            && nodes.iter().enumerate().any(|(idx, n)| {
+                idx != follower_idx && n.telemetry().is_ok_and(|t| t.applied_commits >= 7)
+            })
     })?;
 
     // Heal the follower: it must install the leader's snapshot without halting
@@ -791,7 +806,9 @@ fn isolated_follower_catches_up_via_install_snapshot_without_halting() -> Result
     })?;
 
     // Commit one more entry after snapshot catch-up to prove normal log apply resumed.
-    wait_for("post-heal leader ready", || converged_leader(&nodes).is_some())?;
+    wait_for("post-heal leader ready", || {
+        converged_leader(&nodes).is_some()
+    })?;
     commit_on_active_leader(None, "/v1/claims/post-snap", 80)?;
     wait_for("all 3 voters apply post-snapshot entry", || {
         nodes.iter().all(|node| {
@@ -970,12 +987,15 @@ fn restarted_seeded_follower_preserves_genesis_seed_meta_and_replays_all_entries
     // `rb` (restarted from disk) wins election with `rc`, seeds `rc` at genesis index 1
     // (NOT index 4!), and replicates ALL 3 post-genesis entries so `rc` applies all 3
     // with zero divergence!
-    wait_for("rc seeded by restarted rb and replays all 3 entries", || {
-        node_b_restarted.verify_leader().is_ok()
-            && node_c.telemetry().is_ok_and(|t| {
-                t.snapshots_installed >= 1 && t.applied_commits == 3 && t.apply_halted.is_none()
-            })
-    })?;
+    wait_for(
+        "rc seeded by restarted rb and replays all 3 entries",
+        || {
+            node_b_restarted.verify_leader().is_ok()
+                && node_c.telemetry().is_ok_and(|t| {
+                    t.snapshots_installed >= 1 && t.applied_commits == 3 && t.apply_halted.is_none()
+                })
+        },
+    )?;
 
     let c_applied = node_c.applied().map_err(dbg)?;
     let c_paths: Vec<&str> = c_applied
@@ -1164,7 +1184,13 @@ fn preferred_leader_reclaims_leadership_after_restart_without_lost_commits() -> 
                 make_peers(0),
                 key()?,
             )
-            .with_state_dir(state_dirs.first().ok_or("pa dir missing")?.path().to_path_buf())
+            .with_state_dir(
+                state_dirs
+                    .first()
+                    .ok_or("pa dir missing")?
+                    .path()
+                    .to_path_buf(),
+            )
             .with_bootstrap(false)
             .with_preferred_leader("pa")
             .with_tick(tick),
@@ -1178,12 +1204,15 @@ fn preferred_leader_reclaims_leadership_after_restart_without_lost_commits() -> 
         Arc::clone(standbys.get(1).ok_or("pc missing")?),
     ];
 
-    wait_for("automatic leadership transfer back to preferred voter pa", || {
-        converged_leader(&healed_nodes) == Some(0)
-            && pa_restarted
-                .telemetry()
-                .is_ok_and(|t| t.applied_commits >= 2 && t.rejected_commits.is_empty())
-    })?;
+    wait_for(
+        "automatic leadership transfer back to preferred voter pa",
+        || {
+            converged_leader(&healed_nodes) == Some(0)
+                && pa_restarted
+                    .telemetry()
+                    .is_ok_and(|t| t.applied_commits >= 2 && t.rejected_commits.is_empty())
+        },
+    )?;
     let reclaimed = pa_restarted.telemetry().map_err(dbg)?;
     assert_eq!(reclaimed.tick_ms, 40);
     assert!(
@@ -1296,16 +1325,19 @@ fn standby_voters_fail_over_and_commit_when_preferred_leader_is_isolated() -> Re
     let preferred = nodes.first().ok_or("ha missing")?;
     preferred.set_isolated(true);
     let standbys: Vec<Arc<ClusterCoordinator>> = nodes.iter().skip(1).cloned().collect();
-    wait_for("standby quorum elects leader while preferred is isolated", || {
-        standbys.iter().any(|node| {
-            node.telemetry().is_ok_and(|t| {
-                t.role == "leader"
-                    && t.leader_ready
-                    && t.has_quorum
-                    && t.term > first.receipt.term
+    wait_for(
+        "standby quorum elects leader while preferred is isolated",
+        || {
+            standbys.iter().any(|node| {
+                node.telemetry().is_ok_and(|t| {
+                    t.role == "leader"
+                        && t.leader_ready
+                        && t.has_quorum
+                        && t.term > first.receipt.term
+                })
             })
-        })
-    })?;
+        },
+    )?;
     let standby_leader = standbys
         .iter()
         .find(|node| {
@@ -1314,12 +1346,8 @@ fn standby_voters_fail_over_and_commit_when_preferred_leader_is_isolated() -> Re
         })
         .ok_or("standby leader missing")?;
     let second = replicated(
-        authorize_commit(
-            Some(standby_leader.as_ref()),
-            intent("/v1/claims/ha-2"),
-            20,
-        )
-        .map_err(dbg)?,
+        authorize_commit(Some(standby_leader.as_ref()), intent("/v1/claims/ha-2"), 20)
+            .map_err(dbg)?,
     )?;
     wait_for("second commit replicated across standbys", || {
         standbys.iter().all(|node| {
@@ -1333,14 +1361,17 @@ fn standby_voters_fail_over_and_commit_when_preferred_leader_is_isolated() -> Re
 
     // Heal the preferred voter and verify it catches up and reclaims leadership.
     preferred.set_isolated(false);
-    wait_for("preferred voter ha catches up and reclaims leadership", || {
-        converged_leader(&nodes) == Some(0)
-            && preferred.applied().is_ok_and(|applied| {
-                applied
-                    .iter()
-                    .any(|entry| entry.record_ref == second.receipt.record_ref)
-            })
-    })?;
+    wait_for(
+        "preferred voter ha catches up and reclaims leadership",
+        || {
+            converged_leader(&nodes) == Some(0)
+                && preferred.applied().is_ok_and(|applied| {
+                    applied
+                        .iter()
+                        .any(|entry| entry.record_ref == second.receipt.record_ref)
+                })
+        },
+    )?;
 
     for node in &nodes {
         node.shutdown().map_err(dbg)?;

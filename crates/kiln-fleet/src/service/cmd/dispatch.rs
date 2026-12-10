@@ -19,11 +19,12 @@ fn route_command(command: &str, rest: &[String]) -> Result<i32, super::args::Usa
         "run" => super::decode::options::parse_run(rest).map(|options| super::host::run(&options)),
         "check-config" => super::decode::options::parse_check_config(rest)
             .map(|options| super::host::check_config(&options)),
-        "render-verification-profile" => super::args::flags(rest, &[], &["--repository"])
-            .and_then(|parsed| {
+        "render-verification-profile" => {
+            super::args::flags(rest, &[], &["--repository"]).and_then(|parsed| {
                 let repo = super::args::required(&parsed, "--repository")?;
                 Ok(super::host::render_verification_profile(&repo))
-            }),
+            })
+        }
         "mcp" => super::args::flags(rest, &[], &["--server", "--tool"])
             .and_then(|parsed| handle_mcp(&parsed)),
         "acp" => super::decode::options::parse_acp_flags(rest).and_then(
@@ -51,9 +52,8 @@ fn route_command(command: &str, rest: &[String]) -> Result<i32, super::args::Usa
             }
         }
         "placement-plan" => super::decode::local_plan::run_placement_plan_local(rest),
-        "drift" | "budgets" | "reconcile-plan" | "events" | "pause" | "resume" => {
-            super::actions::handle_queries_and_machines(command, rest)
-        }
+        "drift" | "budgets" | "reconcile-plan" | "events" | "pause" | "resume"
+        | "report-status" => super::actions::handle_queries_and_machines(command, rest),
         "force-clear" | "handoff" | "answer" | "cancel" => {
             super::actions::handle_attempt_controls(command, rest)
         }

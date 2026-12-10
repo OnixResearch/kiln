@@ -5,12 +5,22 @@ fn servers_must_be_plain_http_authorities() {
     assert!(super::ApiClient::new("http://127.0.0.1:8095").is_ok());
     assert!(super::ApiClient::new("http://[::1]:8095/").is_ok());
     assert!(super::ApiClient::new("http://aspen3.example.ts.net:8095").is_ok());
+    let valid_hex = "a".repeat(64);
+    assert!(super::ApiClient::new(&format!("iroh://{valid_hex}@127.0.0.1:9421")).is_ok());
+    assert!(super::ApiClient::new(&format!("iroh://{valid_hex}@[::1]:9421/")).is_ok());
     for bad in [
         "https://x:1",
         "http://x",
         "http://x:1/v1",
         "127.0.0.1:8095",
         "http://u@x:1",
+        "iroh://short@127.0.0.1:9421",
+        &format!("iroh://{}@127.0.0.1:9421", "A".repeat(64)),
+        &format!("iroh://{valid_hex}@127.0.0.1:0"),
+        &format!("iroh://{valid_hex}@127.0.0.1:9421/v1"),
+        &format!("iroh://{valid_hex}@127.0.0.1:9421//"),
+        &format!("iroh://{valid_hex}@not-an-ip:9421"),
+        &format!("iroh://{valid_hex}"),
     ] {
         assert!(super::ApiClient::new(bad).is_err(), "{bad}");
     }

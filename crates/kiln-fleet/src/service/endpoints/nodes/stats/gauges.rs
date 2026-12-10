@@ -33,6 +33,7 @@ struct ProcessMemoryMetrics {
 /// Raft consensus telemetry mirrored from `/v1/health` into Prometheus gauges
 /// and counters. Present only while clustering is enabled and readable.
 struct ClusterMetrics {
+    voters: usize,
     term: u64,
     commit_index: u64,
     has_quorum: bool,
@@ -113,13 +114,21 @@ impl crate::gateway::core::Service {
         let cluster = self
             .cluster()
             .and_then(|node| node.telemetry().ok())
-            .map(|telemetry| ClusterMetrics {
-                term: telemetry.term,
-                commit_index: telemetry.commit_index,
-                has_quorum: telemetry.has_quorum,
-                tick_ms: telemetry.tick_ms,
-                leadership_transfers_sent: telemetry.leadership_transfers_sent,
-                leadership_transfers_accepted: telemetry.leadership_transfers_accepted,
+            .map(|telemetry| {
+                let voters = if telemetry.voters.is_empty() {
+                    telemetry.peer_count.saturating_add(1)
+                } else {
+                    telemetry.voters.len()
+                };
+                ClusterMetrics {
+                    voters,
+                    term: telemetry.term,
+                    commit_index: telemetry.commit_index,
+                    has_quorum: telemetry.has_quorum,
+                    tick_ms: telemetry.tick_ms,
+                    leadership_transfers_sent: telemetry.leadership_transfers_sent,
+                    leadership_transfers_accepted: telemetry.leadership_transfers_accepted,
+                }
             });
         Ok(MetricsCounts {
             version,
@@ -273,6 +282,11 @@ fn format_metrics_text(counts: &MetricsCounts) -> Result<String, std::fmt::Error
     if let Some(cluster) = &counts.cluster {
         writeln!(
             text,
+            "# HELP kiln_fleet_cluster_voters Total configured static Raft voters in this cluster.\n# TYPE kiln_fleet_cluster_voters gauge\nkiln_fleet_cluster_voters {}",
+            cluster.voters
+        )?;
+        writeln!(
+            text,
             "# HELP kiln_fleet_cluster_term Current Raft term of this voter.\n# TYPE kiln_fleet_cluster_term gauge\nkiln_fleet_cluster_term {}",
             cluster.term
         )?;
@@ -351,6 +365,7 @@ mod tests {
     #[test]
     fn clustered_metrics_render_raft_series() -> Result<(), String> {
         let text = render(Some(ClusterMetrics {
+            voters: 3,
             term: 9,
             commit_index: 128,
             has_quorum: true,
@@ -359,6 +374,7 @@ mod tests {
             leadership_transfers_accepted: 1,
         }))?;
         for expected in [
+            "# TYPE kiln_fleet_cluster_voters gauge\nkiln_fleet_cluster_voters 3\n",
             "# TYPE kiln_fleet_cluster_term gauge\nkiln_fleet_cluster_term 9\n",
             "# TYPE kiln_fleet_cluster_commit_index gauge\nkiln_fleet_cluster_commit_index 128\n",
             "# TYPE kiln_fleet_cluster_has_quorum gauge\nkiln_fleet_cluster_has_quorum 1\n",
@@ -374,6 +390,7 @@ mod tests {
     #[test]
     fn clustered_metrics_render_missing_quorum_as_zero() -> Result<(), String> {
         let text = render(Some(ClusterMetrics {
+            voters: 5,
             term: 10,
             commit_index: 130,
             has_quorum: false,
@@ -381,6 +398,10 @@ mod tests {
             leadership_transfers_sent: 0,
             leadership_transfers_accepted: 0,
         }))?;
+        assert!(
+            text.contains("# TYPE kiln_fleet_cluster_voters gauge\nkiln_fleet_cluster_voters 5\n"),
+            "{text}"
+        );
         assert!(
             text.contains(
                 "# TYPE kiln_fleet_cluster_has_quorum gauge\nkiln_fleet_cluster_has_quorum 0\n"

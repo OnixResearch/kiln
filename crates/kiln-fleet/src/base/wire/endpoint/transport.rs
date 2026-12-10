@@ -2,7 +2,6 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
 
 const SCHEME: &str = "http://";
-const IROH_SCHEME: &str = "iroh://";
 const IROH_KEY_FILE_ENV: &str = "KILN_FLEET_IROH_KEY_FILE";
 const MAX_RESPONSE_LIMIT: usize = 4 * 1_024 * 1_024;
 const TEXT_READ_CHUNK_BYTES: usize = 4_096;
@@ -23,6 +22,7 @@ enum ClientTarget {
 pub struct ApiClient {
     target: ClientTarget,
     bearer_token: Option<String>,
+    iroh_key_path: Option<std::path::PathBuf>,
 }
 
 impl ApiClient {
@@ -30,22 +30,15 @@ impl ApiClient {
     /// Refuses anything other than `http://host:port` or
     /// `iroh://<64-hex-endpoint-id>@<ip:port>` (with optional trailing `/`).
     pub fn new(server: &str) -> Result<Self, String> {
-        if let Some(rest) = server.strip_prefix(IROH_SCHEME) {
-            let trimmed = rest.trim_end_matches('/');
-            let (hex, addr_str) = trimmed
-                .split_once('@')
-                .ok_or("iroh server must be iroh://<64-hex-endpoint-id>@<ip:port>")?;
-            let endpoint_id = kiln_fleet_core::iroh_peer::IrohEndpointId::parse_hex(hex)
-                .map_err(|error| format!("invalid iroh endpoint id: {error}"))?;
-            let socket_addr = addr_str
-                .parse::<SocketAddr>()
-                .map_err(|error| format!("invalid iroh socket address `{addr_str}`: {error}"))?;
+        if server.starts_with(crate::service::net::IROH_URL_SCHEME) {
+            let (endpoint_id, socket_addr) = crate::service::net::parse_iroh_endpoint_url(server)?;
             return Ok(Self {
                 target: ClientTarget::Iroh {
                     endpoint_id,
                     socket_addr,
                 },
                 bearer_token: None,
+                iroh_key_path: None,
             });
         }
         let authority = server
@@ -69,6 +62,7 @@ impl ApiClient {
                 authority: authority.to_owned(),
             },
             bearer_token: None,
+            iroh_key_path: None,
         })
     }
 
@@ -76,6 +70,14 @@ impl ApiClient {
     #[must_use]
     pub fn with_bearer_token(mut self, token: Option<String>) -> Self {
         self.bearer_token = token;
+        self
+    }
+
+    /// Attach or clear an explicit Ed25519 Iroh secret key path (overrides
+    /// `$KILN_FLEET_IROH_KEY_FILE` when set).
+    #[must_use]
+    pub fn with_iroh_key_path(mut self, path: Option<std::path::PathBuf>) -> Self {
+        self.iroh_key_path = path;
         self
     }
 
@@ -187,22 +189,23 @@ impl ApiClient {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
 
-        let key_path = std::env::var(IROH_KEY_FILE_ENV)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(std::path::PathBuf::from);
+        let key_path = self.iroh_key_path.clone().or_else(|| {
+            std::env::var(IROH_KEY_FILE_ENV)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(std::path::PathBuf::from)
+        });
         let secret_key = crate::service::net::load_or_generate_secret_key(key_path.as_deref())?;
-        let remote_id = iroh::EndpointId::from_bytes(endpoint_id.as_bytes())
-            .map_err(|error| format!("invalid iroh endpoint id: {error}"))?;
-        let target =
-            iroh::EndpointAddr::from_parts(remote_id, [iroh::TransportAddr::Ip(socket_addr)]);
+        let target = crate::service::net::endpoint_addr_from_parts(endpoint_id, socket_addr)?;
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|error| format!("cannot start iroh client runtime: {error}"))?;
         rt.block_on(async move {
-            let client = crate::service::net::IrohFleetClient::bind_direct(secret_key).await?;
+            let client =
+                crate::service::net::IrohFleetClient::bind_direct_for(secret_key, socket_addr)
+                    .await?;
             let response = client
                 .request(target, method, path, &header_refs, &payload)
                 .await;

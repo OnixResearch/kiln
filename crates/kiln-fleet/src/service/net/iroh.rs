@@ -5,7 +5,7 @@
 //! (`conn.alpn()`), never from client-supplied HTTP headers.
 
 use std::io::Cursor;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +17,8 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
+/// URL scheme prefix for direct Iroh QUIC endpoints.
+pub const IROH_URL_SCHEME: &str = "iroh://";
 /// Default maximum concurrent bidirectional QUIC streams served at once.
 pub const IROH_MAX_CONCURRENT_STREAMS: usize = 64;
 /// Default per-stream read/write timeout in milliseconds.
@@ -80,6 +82,56 @@ impl IrohServerConfig {
             stream_timeout: Duration::from_millis(IROH_STREAM_TIMEOUT_MS),
         })
     }
+}
+
+/// Parse a direct Iroh endpoint URL of the form
+/// `iroh://<64-hex-endpoint-id>@<ip:port>` (with optional single trailing `/`).
+///
+/// Rejects control characters, whitespace, non-canonical hex endpoint IDs,
+/// invalid socket addresses, and zero ports.
+///
+/// # Errors
+/// Returns a concise validation diagnostic.
+pub fn parse_iroh_endpoint_url(raw: &str) -> Result<(IrohEndpointId, SocketAddr), String> {
+    if raw
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    {
+        return Err("iroh URL must not contain control characters or whitespace".to_owned());
+    }
+    let rest = raw
+        .strip_prefix(IROH_URL_SCHEME)
+        .ok_or_else(|| "iroh URL must start with iroh://".to_owned())?;
+    let trimmed = rest.strip_suffix('/').unwrap_or(rest);
+    let (hex, addr_str) = trimmed
+        .split_once('@')
+        .ok_or_else(|| "iroh URL must be iroh://<64-hex-endpoint-id>@<ip:port>".to_owned())?;
+    let endpoint_id = IrohEndpointId::parse_hex(hex)
+        .map_err(|error| format!("invalid iroh endpoint id: {error}"))?;
+    let socket_addr = addr_str
+        .parse::<SocketAddr>()
+        .map_err(|error| format!("invalid iroh socket address `{addr_str}`: {error}"))?;
+    if socket_addr.port() == 0 {
+        return Err("iroh socket port must be non-zero".to_owned());
+    }
+    Ok((endpoint_id, socket_addr))
+}
+
+/// Construct a direct [`EndpointAddr`] from a parsed [`IrohEndpointId`] and
+/// socket address, verifying that the 32-byte ID is a valid Ed25519 public key.
+///
+/// # Errors
+/// Returns a diagnostic if the bytes are not a valid Ed25519 `EndpointId`.
+pub fn endpoint_addr_from_parts(
+    endpoint_id: IrohEndpointId,
+    socket_addr: SocketAddr,
+) -> Result<EndpointAddr, String> {
+    let remote_id = iroh::EndpointId::from_bytes(endpoint_id.as_bytes())
+        .map_err(|error| format!("invalid iroh endpoint id: {error}"))?;
+    Ok(EndpointAddr::from_parts(
+        remote_id,
+        [iroh::TransportAddr::Ip(socket_addr)],
+    ))
 }
 
 /// Load a persisted Iroh Ed25519 secret key from `path`, or generate a fresh
@@ -493,6 +545,26 @@ impl IrohHttpResponse {
     }
 }
 
+/// Bounded timeouts and response size limit for a raw HTTP/1.1 exchange over an
+/// Iroh QUIC bidirectional stream.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IrohRawHttpBounds {
+    pub connect_timeout: Duration,
+    pub write_timeout: Duration,
+    pub read_timeout: Duration,
+    pub max_response_bytes: usize,
+}
+
+/// Staged failure of a raw HTTP/1.1 exchange over an Iroh QUIC stream,
+/// preserving the boundary between safe pre-send failures and post-send
+/// failures where the remote peer may already have committed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum IrohRawHttpError {
+    PreSend(String),
+    PostSendTimeout(String),
+    PostSendIo(String),
+}
+
 /// Real Iroh QUIC client that dials a target [`EndpointAddr`] with ALPN
 /// `/onix/kiln-rpc/1` and exchanges HTTP/1.1 requests over a bidirectional
 /// QUIC stream.
@@ -508,7 +580,11 @@ impl IrohFleetClient {
     /// # Errors
     /// Returns a diagnostic if binding the local Iroh endpoint fails.
     pub async fn bind_local(secret_key: SecretKey) -> Result<Self, String> {
-        Self::bind_on(secret_key, SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).await
+        Self::bind_on(
+            secret_key,
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+        )
+        .await
     }
 
     /// Bind an ephemeral direct-only IPv4 client [`Endpoint`] (`0.0.0.0:0`, no external relay)
@@ -517,10 +593,30 @@ impl IrohFleetClient {
     /// # Errors
     /// Returns a diagnostic if binding the client Iroh endpoint fails.
     pub async fn bind_direct(secret_key: SecretKey) -> Result<Self, String> {
-        Self::bind_on(secret_key, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await
+        Self::bind_on(
+            secret_key,
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+        )
+        .await
     }
 
-    async fn bind_on(secret_key: SecretKey, bind_addr: SocketAddrV4) -> Result<Self, String> {
+    /// Bind an ephemeral direct-only client [`Endpoint`] matching the IP family
+    /// of `target` (`0.0.0.0:0` for IPv4, `[::]:0` for IPv6).
+    ///
+    /// # Errors
+    /// Returns a diagnostic if binding the client Iroh endpoint fails.
+    pub async fn bind_direct_for(
+        secret_key: SecretKey,
+        target: SocketAddr,
+    ) -> Result<Self, String> {
+        let bind_addr = match target {
+            SocketAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+            SocketAddr::V6(_) => SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
+        };
+        Self::bind_on(secret_key, bind_addr).await
+    }
+
+    async fn bind_on(secret_key: SecretKey, bind_addr: SocketAddr) -> Result<Self, String> {
         let endpoint = Endpoint::builder(presets::Minimal)
             .secret_key(secret_key)
             .relay_mode(RelayMode::Disabled)
@@ -549,6 +645,95 @@ impl IrohFleetClient {
     #[must_use]
     pub fn endpoint_id(&self) -> IrohEndpointId {
         IrohEndpointId::from_bytes(*self.endpoint.id().as_bytes())
+    }
+
+    /// Dial `target` with ALPN `/onix/kiln-rpc/1`, verify the peer's Ed25519
+    /// `EndpointId`, write an exact pre-formatted HTTP/1.1 `head` + `body` over
+    /// one bidirectional QUIC stream, and return the bounded raw response bytes.
+    ///
+    /// # Errors
+    /// Returns [`IrohRawHttpError::PreSend`] if the connection or stream open
+    /// failed before any request bytes were written, or
+    /// [`IrohRawHttpError::PostSendTimeout`]/[`IrohRawHttpError::PostSendIo`]
+    /// if the write or response read failed after bytes started hitting the wire.
+    pub async fn exchange_raw_http(
+        &self,
+        target: EndpointAddr,
+        head: &[u8],
+        body: &[u8],
+        bounds: IrohRawHttpBounds,
+    ) -> Result<Vec<u8>, IrohRawHttpError> {
+        let expected_id = target.id;
+        let (conn, mut send, mut recv) = timeout(bounds.connect_timeout, async {
+            let conn = self
+                .endpoint
+                .connect(target, FleetAlpn::KilnRpcV1.as_bytes())
+                .await
+                .map_err(|error| format!("iroh connect failed: {error}"))?;
+            if conn.remote_id() != expected_id {
+                conn.close(1_u32.into(), b"endpoint id mismatch");
+                return Err("iroh remote endpoint id mismatch".to_owned());
+            }
+            let (send, recv) = conn
+                .open_bi()
+                .await
+                .map_err(|error| format!("iroh open_bi failed: {error}"))?;
+            Ok::<_, String>((conn, send, recv))
+        })
+        .await
+        .map_err(|_| IrohRawHttpError::PreSend("iroh connect timed out".to_owned()))?
+        .map_err(IrohRawHttpError::PreSend)?;
+
+        match timeout(bounds.write_timeout, async {
+            send.write_all(head)
+                .await
+                .map_err(|error| format!("iroh write request head failed: {error}"))?;
+            if !body.is_empty() {
+                send.write_all(body)
+                    .await
+                    .map_err(|error| format!("iroh write request body failed: {error}"))?;
+            }
+            send.finish()
+                .map_err(|error| format!("iroh finish request failed: {error}"))?;
+            Ok::<(), String>(())
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                conn.close(0_u32.into(), b"write error");
+                return Err(IrohRawHttpError::PostSendIo(error));
+            }
+            Err(_) => {
+                conn.close(0_u32.into(), b"write timeout");
+                return Err(IrohRawHttpError::PostSendTimeout(
+                    "iroh write request timed out".to_owned(),
+                ));
+            }
+        }
+
+        let raw = match timeout(
+            bounds.read_timeout,
+            recv.read_to_end(bounds.max_response_bytes),
+        )
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(error)) => {
+                conn.close(0_u32.into(), b"read error");
+                return Err(IrohRawHttpError::PostSendIo(format!(
+                    "iroh read response failed: {error}"
+                )));
+            }
+            Err(_) => {
+                conn.close(0_u32.into(), b"read timeout");
+                return Err(IrohRawHttpError::PostSendTimeout(
+                    "iroh read response timed out".to_owned(),
+                ));
+            }
+        };
+        conn.close(0_u32.into(), b"done");
+        Ok(raw)
     }
 
     /// Dial `target` with ALPN `/onix/kiln-rpc/1`, send an HTTP/1.1 request over
