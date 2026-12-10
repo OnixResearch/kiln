@@ -70,6 +70,7 @@ fn identity_diagnostic(error: IdentityError) -> Diagnostic {
         IdentityError::SecuritySensitiveDomain { .. } => "identity_domain_security_sensitive",
         IdentityError::LengthOverflow => "identity_length_overflow",
         IdentityError::DuplicateMapKey { .. } => "identity_duplicate_map_key",
+        IdentityError::InvalidHexDigest => "identity_invalid_hex_digest",
     };
     Diagnostic::new(
         code,
@@ -922,10 +923,7 @@ mod tests {
             profile.as_ref().map(ContentId::as_str),
             Ok(GOLDEN_PROFILE_DIGEST)
         );
-        assert_eq!(
-            view.as_ref().map(ContentId::as_str),
-            Ok(GOLDEN_VIEW_DIGEST)
-        );
+        assert_eq!(view.as_ref().map(ContentId::as_str), Ok(GOLDEN_VIEW_DIGEST));
     }
 
     #[test]

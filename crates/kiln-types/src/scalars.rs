@@ -243,31 +243,19 @@ pub fn is_valid_blake3_hex(value: &str) -> bool {
 /// Return `true` when `value` is a 64-character lowercase hexadecimal BLAKE3 digest string.
 #[must_use]
 pub fn is_valid_lowercase_blake3_hex(value: &str) -> bool {
-    value.len() == crate::BLAKE3_HEX_BYTES
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    content_identity_core::is_blake3_hex(value)
 }
 
 /// Decode a single ASCII hexadecimal byte (upper or lower case) into its 4-bit value.
 #[must_use]
 pub const fn decode_hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte.saturating_sub(b'0')),
-        b'a'..=b'f' => Some(byte.saturating_sub(b'a').saturating_add(10)),
-        b'A'..=b'F' => Some(byte.saturating_sub(b'A').saturating_add(10)),
-        _ => None,
-    }
+    content_identity_core::hex_nibble(byte)
 }
 
 /// Decode a single lowercase ASCII hexadecimal byte into its 4-bit value.
 #[must_use]
 pub const fn decode_lowercase_hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte.saturating_sub(b'0')),
-        b'a'..=b'f' => Some(byte.saturating_sub(b'a').saturating_add(10)),
-        _ => None,
-    }
+    content_identity_core::lower_hex_nibble(byte)
 }
 
 /// Decode a 64-character ASCII hexadecimal string into a 32-byte array.

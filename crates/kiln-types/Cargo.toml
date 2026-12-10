@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+content-identity-core.workspace = true
 serde.workspace = true
 
 [dev-dependencies]

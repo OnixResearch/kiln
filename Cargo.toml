@@ -241,7 +241,7 @@ replay-ledger-core = { path = "vendor/durable-authority-state/crates/replay-ledg
 revocation-view-core = { path = "vendor/durable-authority-state/crates/revocation-view-core" }
 differential-execution-core = { path = "vendor/differential-execution-harness/crates/differential-execution-core" }
 host-control-core = { path = "vendor/host-control/crates/host-control-core" }
-content-identity-core = { git = "https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git", rev = "7f55597b5dc879b7601856e8d7fd0dbacaa2a498" }
+content-identity-core = { git = "https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git", rev = "17a083188d360e09d0eb03b170b72a27a0977d88" }
 molten-preserves-core = { git = "https://github.com/brittonr/aspen.git", rev = "50226de910b02437a2ee5928ce8914c65fbd14e1", default-features = false }
 molten-core = { git = "https://github.com/brittonr/aspen.git", rev = "50226de910b02437a2ee5928ce8914c65fbd14e1", default-features = false }
 molten-runtime-admission-core = { git = "https://github.com/brittonr/aspen.git", rev = "50226de910b02437a2ee5928ce8914c65fbd14e1", default-features = false }
