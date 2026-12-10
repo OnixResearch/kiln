@@ -2,6 +2,8 @@
 
 use super::*;
 
+const WRITER_CACHE_SIZE_KIB: i64 = -1_024;
+
 impl Implementer {
     /// Open or create the durable ledger. The caller owns single-writer
     /// placement; conditional claims still serialize through SQLite.
@@ -13,6 +15,12 @@ impl Implementer {
         connection
             .pragma_update(None, "temp_store", "MEMORY")
             .map_err(text)?;
+        connection
+            .pragma_update(None, "cache_size", WRITER_CACHE_SIZE_KIB)
+            .map_err(text)?;
+        connection
+            .pragma_update(None, "mmap_size", 0_i64)
+            .map_err(text)?;
         connection.execute_batch(SCHEMA).map_err(text)?;
         fleet::auto_migrate_legacy_fleet_if_needed(&mut connection)?;
         Ok(Self::with_connection(connection, path, enrollment))
@@ -21,7 +29,7 @@ impl Implementer {
     /// Open or create the durable ledger in SQLite WAL mode for concurrent hot
     /// writer pools (`PRAGMA journal_mode = WAL`, `synchronous = NORMAL`,
     /// bounded `wal_autocheckpoint`, `busy_timeout = 5000`, `foreign_keys = ON`,
-    /// and `temp_store = MEMORY`).
+    /// `cache_size = -1024`, `mmap_size = 0`, and `temp_store = MEMORY`).
     ///
     /// # Errors
     /// Returns a diagnostic string when SQLite cannot open the database, enable
@@ -52,6 +60,12 @@ impl Implementer {
         connection
             .pragma_update(None, "temp_store", "MEMORY")
             .map_err(text)?;
+        connection
+            .pragma_update(None, "cache_size", WRITER_CACHE_SIZE_KIB)
+            .map_err(text)?;
+        connection
+            .pragma_update(None, "mmap_size", 0_i64)
+            .map_err(text)?;
         connection.execute_batch(SCHEMA).map_err(text)?;
         fleet::auto_migrate_legacy_fleet_if_needed(&mut connection)?;
         Ok(Self::with_connection(connection, path, enrollment))
@@ -65,9 +79,11 @@ impl Implementer {
     }
 
     /// Reclaim the underlying initialized SQLite connection for reuse in a caller pool.
-    /// Drops any request-scoped authority session or observer state.
+    /// Drops any request-scoped authority session or observer state and asks SQLite
+    /// to release transient heap pages back to the allocator.
     #[must_use]
     pub fn into_pooled(self) -> PooledConnection {
+        let _ = self.connection.execute_batch("PRAGMA shrink_memory;");
         PooledConnection(self.connection)
     }
 

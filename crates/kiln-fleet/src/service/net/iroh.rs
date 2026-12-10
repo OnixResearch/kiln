@@ -22,7 +22,8 @@ pub const IROH_MAX_CONCURRENT_STREAMS: usize = 64;
 /// Default per-stream read/write timeout in milliseconds.
 pub const IROH_STREAM_TIMEOUT_MS: u64 = 10_000;
 /// Maximum HTTP/1.1 request bytes accepted on one Iroh QUIC stream.
-pub const IROH_MAX_REQUEST_BYTES: usize = crate::http::MAX_HEADER_BYTES + crate::http::MAX_BODY_BYTES;
+pub const IROH_MAX_REQUEST_BYTES: usize =
+    crate::http::MAX_HEADER_BYTES + crate::http::MAX_BODY_BYTES;
 /// Maximum HTTP/1.1 response bytes accepted by [`IrohFleetClient`].
 pub const IROH_MAX_RESPONSE_BYTES: usize = 4 * 1_024 * 1_024;
 const IROH_SECRET_KEY_BYTES: usize = 32;
@@ -59,10 +60,22 @@ impl IrohServerConfig {
     /// Returns a diagnostic if loading or persisting the secret key fails.
     pub fn from_fleet_config(config: &crate::config::FleetConfig) -> Result<Self, String> {
         let secret_key = load_or_generate_secret_key(config.iroh_secret_key_path.as_deref())?;
+        let bind_addr = match config.iroh_bind_addr.as_deref() {
+            Some(raw) => Some(
+                raw.parse::<SocketAddr>()
+                    .map_err(|error| format!("invalid iroh_bind_addr `{raw}`: {error}"))?,
+            ),
+            None => None,
+        };
+        let relay_mode = if bind_addr.is_some() {
+            RelayMode::Disabled
+        } else {
+            RelayMode::Default
+        };
         Ok(Self {
             secret_key,
-            relay_mode: RelayMode::Default,
-            bind_addr: None,
+            relay_mode,
+            bind_addr,
             max_concurrent_streams: IROH_MAX_CONCURRENT_STREAMS,
             stream_timeout: Duration::from_millis(IROH_STREAM_TIMEOUT_MS),
         })
@@ -106,12 +119,8 @@ pub fn load_or_generate_secret_key(path: Option<&Path>) -> Result<SecretKey, Str
         })?;
     }
     let encoded = format!("{}\n", IrohEndpointId::from_bytes(key.to_bytes()).to_hex());
-    std::fs::write(path, encoded.as_bytes()).map_err(|error| {
-        format!(
-            "cannot persist iroh secret key {}: {error}",
-            path.display()
-        )
-    })?;
+    std::fs::write(path, encoded.as_bytes())
+        .map_err(|error| format!("cannot persist iroh secret key {}: {error}", path.display()))?;
     Ok(key)
 }
 
@@ -372,7 +381,8 @@ async fn serve_quic_stream(
     transport: crate::identity::TransportPeerContext,
     stream_timeout: Duration,
 ) {
-    let raw_request = match timeout(stream_timeout, recv.read_to_end(IROH_MAX_REQUEST_BYTES)).await {
+    let raw_request = match timeout(stream_timeout, recv.read_to_end(IROH_MAX_REQUEST_BYTES)).await
+    {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(_)) | Err(_) => {
             let _ = send.reset(0_u32.into());
@@ -437,8 +447,10 @@ async fn dispatch_iroh_request(
             }
         }
     } else {
-        match tokio::task::spawn_blocking(move || service.handle_with_transport(transport, &request))
-            .await
+        match tokio::task::spawn_blocking(move || {
+            service.handle_with_transport(transport, &request)
+        })
+        .await
         {
             Ok(response) => response,
             Err(error) => crate::http::Response::error(
@@ -496,11 +508,24 @@ impl IrohFleetClient {
     /// # Errors
     /// Returns a diagnostic if binding the local Iroh endpoint fails.
     pub async fn bind_local(secret_key: SecretKey) -> Result<Self, String> {
+        Self::bind_on(secret_key, SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).await
+    }
+
+    /// Bind an ephemeral direct-only IPv4 client [`Endpoint`] (`0.0.0.0:0`, no external relay)
+    /// capable of dialing both loopback and Tailscale/LAN IPv4 peers directly over QUIC.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if binding the client Iroh endpoint fails.
+    pub async fn bind_direct(secret_key: SecretKey) -> Result<Self, String> {
+        Self::bind_on(secret_key, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await
+    }
+
+    async fn bind_on(secret_key: SecretKey, bind_addr: SocketAddrV4) -> Result<Self, String> {
         let endpoint = Endpoint::builder(presets::Minimal)
             .secret_key(secret_key)
             .relay_mode(RelayMode::Disabled)
             .clear_ip_transports()
-            .bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .bind_addr(bind_addr)
             .map_err(|error| format!("cannot configure iroh client bind address: {error}"))?
             .bind()
             .await
@@ -582,17 +607,21 @@ fn encode_http_request(
 ) -> Result<Vec<u8>, String> {
     if method.is_empty()
         || path.is_empty()
-        || method.bytes().any(|byte| byte.is_ascii_control() || byte == b' ')
-        || path.bytes().any(|byte| byte.is_ascii_control() || byte == b' ')
+        || method
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte == b' ')
+        || path
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte == b' ')
     {
         return Err("invalid HTTP method or path".to_owned());
     }
-    let mut out = format!(
-        "{method} {path} HTTP/1.1\r\nHost: kiln-iroh\r\nConnection: close\r\n"
-    );
+    let mut out = format!("{method} {path} HTTP/1.1\r\nHost: kiln-iroh\r\nConnection: close\r\n");
     let mut has_content_length = false;
     for &(name, value) in headers {
-        if name.bytes().any(|byte| byte.is_ascii_control() || byte == b':')
+        if name
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte == b':')
             || value.bytes().any(|byte| byte.is_ascii_control())
         {
             return Err(format!("invalid HTTP header {name:?}"));
@@ -665,9 +694,7 @@ mod tests {
     use iroh::SecretKey;
     use kiln_fleet_core::iroh_peer::{HEADER_IROH_ENDPOINT_ID, IrohEndpointId, TransportPolicy};
 
-    use super::{
-        IrohFleetClient, IrohFleetServer, IrohServerConfig, load_or_generate_secret_key,
-    };
+    use super::{IrohFleetClient, IrohFleetServer, IrohServerConfig, load_or_generate_secret_key};
 
     fn test_secret_key(seed: u8) -> SecretKey {
         SecretKey::from_bytes(&[seed; 32])
@@ -717,7 +744,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn iroh_quic_allowlisted_client_fetches_health_metrics_and_whoami() -> Result<(), String> {
+    async fn iroh_quic_allowlisted_client_fetches_health_metrics_and_whoami() -> Result<(), String>
+    {
         let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
         let server_key = test_secret_key(0x11);
         let client_key = test_secret_key(0x22);
@@ -725,12 +753,9 @@ mod tests {
         let client_id = client.endpoint_id();
 
         let service = build_test_service(&dir, TransportPolicy::DualStack, &client_id)?;
-        let server = IrohFleetServer::bind(
-            service,
-            None,
-            IrohServerConfig::local_direct(server_key),
-        )
-        .await?;
+        let server =
+            IrohFleetServer::bind(service, None, IrohServerConfig::local_direct(server_key))
+                .await?;
         let addr = server.endpoint_addr();
 
         // GET /v1/health over real QUIC -> 200
@@ -797,12 +822,9 @@ mod tests {
         let allowed_id = IrohEndpointId::from_bytes(*allowed_key.public().as_bytes());
 
         let service = build_test_service(&dir, TransportPolicy::DualStack, &allowed_id)?;
-        let server = IrohFleetServer::bind(
-            service,
-            None,
-            IrohServerConfig::local_direct(server_key),
-        )
-        .await?;
+        let server =
+            IrohFleetServer::bind(service, None, IrohServerConfig::local_direct(server_key))
+                .await?;
         let client = IrohFleetClient::bind_local(unlisted_key).await?;
         let addr = server.endpoint_addr();
 
@@ -852,12 +874,8 @@ mod tests {
         })
         .to_string()
         .into_bytes();
-        let issue_req = crate::http::Request::new(
-            "POST".to_owned(),
-            "/v1/tokens".to_owned(),
-            None,
-            issue_body,
-        );
+        let issue_req =
+            crate::http::Request::new("POST".to_owned(), "/v1/tokens".to_owned(), None, issue_body);
         let issue_resp = service.handle(loopback, &issue_req);
         assert_eq!(issue_resp.status, 201, "{}", issue_resp.body);
         let bearer = issue_resp
@@ -881,12 +899,8 @@ mod tests {
 
         // 2) Plain TCP Tailscale peer with valid Admin bearer token is rejected (403) in IrohOnly mode.
         let tailscale_ip = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10));
-        let mut tcp_req = crate::http::Request::new(
-            "GET".to_owned(),
-            "/v1/whoami".to_owned(),
-            None,
-            Vec::new(),
-        );
+        let mut tcp_req =
+            crate::http::Request::new("GET".to_owned(), "/v1/whoami".to_owned(), None, Vec::new());
         tcp_req.authorization = Some(format!("Bearer {bearer}"));
         let tcp_resp = service.handle(tailscale_ip, &tcp_req);
         assert_eq!(tcp_resp.status, 403, "{}", tcp_resp.body);

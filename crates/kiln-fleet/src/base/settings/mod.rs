@@ -283,6 +283,12 @@ pub struct FleetConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub iroh_secret_key_path: Option<std::path::PathBuf>,
+    /// Optional explicit UDP `ip:port` bind address for the Iroh QUIC listener (e.g. `100.110.43.11:9421`).
+    #[serde(
+        default = "crate::runtime::default_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub iroh_bind_addr: Option<String>,
     /// Source file path populated by [`FleetConfig::load`] for live disk reloads.
     #[serde(skip)]
     pub source_path: Option<std::path::PathBuf>,
