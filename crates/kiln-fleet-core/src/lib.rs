@@ -39,6 +39,9 @@ pub mod autoscaler {
 pub mod cairn_dag {
     pub use crate::flow::graph::*;
 }
+pub mod canary_rollout {
+    pub use crate::ops::canary_rollout::*;
+}
 pub mod claims {
     pub use crate::vault::leases::*;
 }
@@ -99,6 +102,9 @@ pub mod scope {
 }
 pub mod session {
     pub use crate::vault::runs::*;
+}
+pub mod speculative_build {
+    pub use crate::ops::speculative_build::*;
 }
 pub mod swarm {
     pub use crate::vault::cluster::*;
