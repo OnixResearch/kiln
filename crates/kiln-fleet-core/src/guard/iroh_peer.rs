@@ -18,8 +18,6 @@ pub const HEADER_IROH_ENDPOINT_ID: &str = "x-iroh-endpoint-id";
 pub const ALPN_KILN_RAFT_V1: &[u8] = b"/onix/kiln-raft/1";
 /// ALPN protocol identifier for Kiln fleet RPC over Iroh QUIC.
 pub const ALPN_KILN_RPC_V1: &[u8] = b"/onix/kiln-rpc/1";
-/// ALPN protocol identifier for direct-LAN Kiln Secret Authority fetch over Iroh QUIC.
-pub const ALPN_ONIX_SECRETS_V1: &[u8] = b"/onix/secrets/1";
 
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
@@ -65,8 +63,6 @@ pub enum FleetAlpn {
     KilnRaftV1,
     /// `/onix/kiln-rpc/1`
     KilnRpcV1,
-    /// `/onix/secrets/1`
-    OnixSecretsV1,
 }
 
 impl FleetAlpn {
@@ -76,7 +72,6 @@ impl FleetAlpn {
         match self {
             Self::KilnRaftV1 => ALPN_KILN_RAFT_V1,
             Self::KilnRpcV1 => ALPN_KILN_RPC_V1,
-            Self::OnixSecretsV1 => ALPN_ONIX_SECRETS_V1,
         }
     }
 
@@ -86,7 +81,6 @@ impl FleetAlpn {
         match self {
             Self::KilnRaftV1 => "/onix/kiln-raft/1",
             Self::KilnRpcV1 => "/onix/kiln-rpc/1",
-            Self::OnixSecretsV1 => "/onix/secrets/1",
         }
     }
 
@@ -97,8 +91,6 @@ impl FleetAlpn {
             Some(Self::KilnRaftV1)
         } else if bytes == ALPN_KILN_RPC_V1 {
             Some(Self::KilnRpcV1)
-        } else if bytes == ALPN_ONIX_SECRETS_V1 {
-            Some(Self::OnixSecretsV1)
         } else {
             None
         }
@@ -315,9 +307,9 @@ impl fmt::Display for PeerAuthRejection {
         match self {
             Self::MalformedIrohEndpointId(err) => write!(f, "malformed iroh endpoint id: {err}"),
             Self::UnknownIrohPeer => f.write_str("iroh endpoint id is not in the peer allowlist"),
-            Self::TailscaleDisallowedByPolicy => f.write_str(
-                "tailscale peer authentication is disabled under iroh_only transport policy",
-            ),
+            Self::TailscaleDisallowedByPolicy => {
+                f.write_str("tailscale peer authentication is disabled under iroh_only transport policy")
+            }
             Self::UnknownPeer => f.write_str("peer is neither loopback nor an allowed fleet peer"),
         }
     }
@@ -356,9 +348,7 @@ pub fn evaluate_peer_auth(
         } => {
             let endpoint_id = match IrohEndpointId::parse_hex(raw_endpoint_id) {
                 Ok(id) => id,
-                Err(err) => {
-                    return PeerAuthDecision::Deny(PeerAuthRejection::MalformedIrohEndpointId(err));
-                }
+                Err(err) => return PeerAuthDecision::Deny(PeerAuthRejection::MalformedIrohEndpointId(err)),
             };
             let mut matched_machine: Option<&str> = None;
             for binding in allowlist {
@@ -416,13 +406,15 @@ mod tests {
     use alloc::vec;
 
     use super::{
-        ALPN_KILN_RAFT_V1, ALPN_KILN_RPC_V1, ALPN_ONIX_SECRETS_V1, AuthenticatedTransport,
-        FleetAlpn, IrohEndpointId, IrohEndpointIdError, IrohPeerBinding, PeerAuthDecision,
-        PeerAuthInput, PeerAuthRejection, TransportPolicy, evaluate_peer_auth,
+        ALPN_KILN_RAFT_V1, ALPN_KILN_RPC_V1, AuthenticatedTransport, FleetAlpn, IrohEndpointId,
+        IrohEndpointIdError, IrohPeerBinding, PeerAuthDecision, PeerAuthInput, PeerAuthRejection,
+        TransportPolicy, evaluate_peer_auth,
     };
 
-    const SAMPLE_HEX_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    const SAMPLE_HEX_B: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    const SAMPLE_HEX_A: &str =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const SAMPLE_HEX_B: &str =
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
     #[test]
     fn endpoint_id_parses_strict_lowercase_hex_and_roundtrips() -> Result<(), IrohEndpointIdError> {
@@ -470,7 +462,6 @@ mod tests {
     fn fleet_alpn_roundtrips_and_rejects_unknown() {
         assert_eq!(FleetAlpn::KilnRaftV1.as_bytes(), ALPN_KILN_RAFT_V1);
         assert_eq!(FleetAlpn::KilnRpcV1.as_bytes(), ALPN_KILN_RPC_V1);
-        assert_eq!(FleetAlpn::OnixSecretsV1.as_bytes(), ALPN_ONIX_SECRETS_V1);
         assert_eq!(
             FleetAlpn::from_bytes(b"/onix/kiln-raft/1"),
             Some(FleetAlpn::KilnRaftV1)
@@ -478,10 +469,6 @@ mod tests {
         assert_eq!(
             FleetAlpn::parse("/onix/kiln-rpc/1"),
             Some(FleetAlpn::KilnRpcV1)
-        );
-        assert_eq!(
-            FleetAlpn::parse("/onix/secrets/1"),
-            Some(FleetAlpn::OnixSecretsV1)
         );
         assert_eq!(FleetAlpn::parse("/onix/kiln-rpc/2"), None);
     }
@@ -589,11 +576,7 @@ mod tests {
             }
         );
         assert_eq!(
-            evaluate_peer_auth(
-                TransportPolicy::DualStack,
-                &allowlist,
-                &PeerAuthInput::Unknown
-            ),
+            evaluate_peer_auth(TransportPolicy::DualStack, &allowlist, &PeerAuthInput::Unknown),
             PeerAuthDecision::Deny(PeerAuthRejection::UnknownPeer)
         );
         Ok(())

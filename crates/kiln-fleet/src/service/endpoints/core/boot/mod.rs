@@ -47,7 +47,6 @@ impl crate::gateway::core::Service {
         let merge_train = crate::merge_train::MergeTrainStore::open(&config.implementer.database)?;
         let projects = crate::projects::ProjectRegistry::load(&config, &store.enrollment)?;
         let hc_connections = crate::hc_connections::HcConnectionStore::load(&config)?;
-        let secrets = crate::secrets::SecretsStore::load(&config)?;
         seed::seed_initial_scheduling_state(&config, &store);
         let (workload_identity_key_path, workload_issuer) = seed::build_workload_issuer(&config)?;
         let initial_live_policy = controls
@@ -83,9 +82,11 @@ impl crate::gateway::core::Service {
             control_plane: std::sync::OnceLock::new(),
             cluster: std::sync::OnceLock::new(),
             ci_triggers: std::sync::OnceLock::new(),
-            watch_hub: std::sync::RwLock::new(kiln_http_shell::watch_hub::WatchHub::with_config(
-                crate::service::net::default_watch_config(),
-            )),
+            watch_hub: std::sync::RwLock::new(
+                kiln_http_shell::watch_hub::WatchHub::with_config(
+                    crate::service::net::default_watch_config(),
+                ),
+            ),
             watch_publish_rv: std::sync::Mutex::new(initial_watch_rv),
             workload_issuer: std::sync::Mutex::new(workload_issuer),
             workload_identity_key_path,
@@ -98,7 +99,6 @@ impl crate::gateway::core::Service {
             pane_cache: crate::pane_hub::PaneCache::new(crate::pane_hub::DEFAULT_PANE_CACHE_TTL_MS),
             pane_stream_broker: std::sync::Arc::new(crate::pane_hub::PaneStreamBroker::new()),
             hc_connections,
-            secrets,
             work_meta: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             slurm,
             slurm_provisioner,
@@ -124,13 +124,6 @@ impl crate::gateway::core::Service {
     #[must_use]
     pub fn with_wal(mut self, is_enabled: bool) -> Self {
         self.store = self.store.with_wal(is_enabled);
-        self
-    }
-
-    /// Replace the Secret Authority cluster KEK (for deterministic tests).
-    #[must_use]
-    pub fn with_secrets_kek(mut self, kek: kiln_secrets_core::ClusterKek) -> Self {
-        self.secrets = self.secrets.with_kek(kek);
         self
     }
 
@@ -215,10 +208,7 @@ impl crate::gateway::core::Service {
         status: std::sync::Arc<crate::orchestrate::plane::ControlPlaneStatus>,
     ) {
         if self.control_plane.set(status).is_err() {
-            crate::log::warn(
-                "service.control_plane_already_attached",
-                serde_json::json!({}),
-            );
+            crate::log::warn("service.control_plane_already_attached", serde_json::json!({}));
         }
     }
 
@@ -251,7 +241,9 @@ impl crate::gateway::core::Service {
         }
     }
 
-    pub(crate) fn cluster(&self) -> Option<&crate::orchestrate::plane::ClusterCoordinator> {
+    pub(crate) fn cluster(
+        &self,
+    ) -> Option<&crate::orchestrate::plane::ClusterCoordinator> {
         self.cluster.get().map(std::sync::Arc::as_ref)
     }
 
@@ -314,10 +306,6 @@ fn initial_head_rv(store: &crate::store::Store) -> u64 {
     store
         .open_route("GET /v1/watch")
         .ok()
-        .and_then(|mut pool| {
-            pool.implementer_mut()
-                .ok()
-                .and_then(|imp| imp.fleet_head_rv().ok())
-        })
+        .and_then(|mut pool| pool.implementer_mut().ok().and_then(|imp| imp.fleet_head_rv().ok()))
         .unwrap_or(0)
 }

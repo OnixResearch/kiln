@@ -28,8 +28,6 @@ fn usage_documents_all_new_subcommands() {
         "check-config",
         "forget-machine",
         "report-status",
-        "secrets",
-        "--secrets-kek-file",
         "--skip-path-existence",
         "--legacy-sync",
         "--no-wal",

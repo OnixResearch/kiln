@@ -28,7 +28,6 @@ pub struct SnapshotPayloads {
     pub controls_bytes: Option<Vec<u8>>,
     pub projects_overlay_bytes: Option<Vec<u8>>,
     pub hc_connections_bytes: Option<Vec<u8>>,
-    pub secrets_bytes: Option<Vec<u8>>,
 }
 
 /// Consistent, BLAKE3-verified store snapshot transferred inside a
@@ -47,8 +46,6 @@ pub struct SnapshotImage {
     pub projects_overlay_bytes: Option<Vec<u8>>,
     #[serde(default, with = "super::fence::opt_hex_body")]
     pub hc_connections_bytes: Option<Vec<u8>>,
-    #[serde(default, with = "super::fence::opt_hex_body")]
-    pub secrets_bytes: Option<Vec<u8>>,
     #[serde(default)]
     pub last_applied_fencing_token: u64,
     #[serde(default)]
@@ -72,8 +69,6 @@ struct SnapshotImageMeta {
     #[serde(default)]
     hc_connections_len: Option<usize>,
     #[serde(default)]
-    secrets_len: Option<usize>,
-    #[serde(default)]
     last_applied_fencing_token: u64,
     #[serde(default)]
     applied_total: u64,
@@ -96,8 +91,7 @@ impl SnapshotImage {
             .saturating_add(self.merge_train_bytes.as_ref().map_or(0, Vec::len))
             .saturating_add(self.controls_bytes.as_ref().map_or(0, Vec::len))
             .saturating_add(self.projects_overlay_bytes.as_ref().map_or(0, Vec::len))
-            .saturating_add(self.hc_connections_bytes.as_ref().map_or(0, Vec::len))
-            .saturating_add(self.secrets_bytes.as_ref().map_or(0, Vec::len));
+            .saturating_add(self.hc_connections_bytes.as_ref().map_or(0, Vec::len));
         let mut out = Vec::with_capacity(
             META_LEN_BYTES
                 .saturating_add(meta_json.len())
@@ -110,14 +104,9 @@ impl SnapshotImage {
     }
 
     /// Decode and verify a binary snapshot produced by [`Self::to_bytes`].
-    pub(super) fn from_bytes(
-        raw: &[u8],
-        max_sqlite_bytes: usize,
-    ) -> Result<Self, RaftClusterError> {
+    pub(super) fn from_bytes(raw: &[u8], max_sqlite_bytes: usize) -> Result<Self, RaftClusterError> {
         let Some((len_slice, rest)) = raw.split_at_checked(META_LEN_BYTES) else {
-            return Err(RaftClusterError::Codec(
-                "truncated snapshot header".to_owned(),
-            ));
+            return Err(RaftClusterError::Codec("truncated snapshot header".to_owned()));
         };
         let len_arr: [u8; META_LEN_BYTES] = len_slice
             .try_into()
@@ -125,9 +114,7 @@ impl SnapshotImage {
         let meta_len = usize::try_from(u32::from_be_bytes(len_arr))
             .map_err(|_| RaftClusterError::Codec("snapshot meta length overflow".to_owned()))?;
         let Some((meta_slice, attachment)) = rest.split_at_checked(meta_len) else {
-            return Err(RaftClusterError::Codec(
-                "truncated snapshot meta json".to_owned(),
-            ));
+            return Err(RaftClusterError::Codec("truncated snapshot meta json".to_owned()));
         };
         let meta: SnapshotImageMeta = serde_json::from_slice(meta_slice)
             .map_err(|err| RaftClusterError::Codec(format!("decode snapshot meta: {err}")))?;
@@ -145,7 +132,6 @@ impl SnapshotImage {
             controls_len: self.controls_bytes.as_ref().map(Vec::len),
             projects_overlay_len: self.projects_overlay_bytes.as_ref().map(Vec::len),
             hc_connections_len: self.hc_connections_bytes.as_ref().map(Vec::len),
-            secrets_len: self.secrets_bytes.as_ref().map(Vec::len),
             last_applied_fencing_token: self.last_applied_fencing_token,
             applied_total: self.applied_total,
             term_fence: self.term_fence.clone(),
@@ -166,9 +152,6 @@ impl SnapshotImage {
         if let Some(bytes) = &self.hc_connections_bytes {
             out.extend_from_slice(bytes);
         }
-        if let Some(bytes) = &self.secrets_bytes {
-            out.extend_from_slice(bytes);
-        }
     }
 
     fn from_binary_attachment(
@@ -178,9 +161,9 @@ impl SnapshotImage {
     ) -> Result<Self, RaftClusterError> {
         let mut offset = 0usize;
         let mut take_slice = |len: usize, label: &str| -> Result<Vec<u8>, RaftClusterError> {
-            let end = offset.checked_add(len).ok_or_else(|| {
-                RaftClusterError::Codec(format!("snapshot {label} length overflow"))
-            })?;
+            let end = offset
+                .checked_add(len)
+                .ok_or_else(|| RaftClusterError::Codec(format!("snapshot {label} length overflow")))?;
             let slice = raw.get(offset..end).ok_or_else(|| {
                 RaftClusterError::Codec(format!("snapshot {label} truncated in binary attachment"))
             })?;
@@ -204,10 +187,6 @@ impl SnapshotImage {
             .hc_connections_len
             .map(|len| take_slice(len, "hc_connections"))
             .transpose()?;
-        let secrets_bytes = meta
-            .secrets_len
-            .map(|len| take_slice(len, "secrets"))
-            .transpose()?;
         if offset != raw.len() {
             return Err(RaftClusterError::Codec(format!(
                 "snapshot binary attachment has {} trailing bytes",
@@ -221,7 +200,6 @@ impl SnapshotImage {
             controls_bytes,
             projects_overlay_bytes,
             hc_connections_bytes,
-            secrets_bytes,
             last_applied_fencing_token: meta.last_applied_fencing_token,
             applied_total: meta.applied_total,
             term_fence: meta.term_fence,
@@ -246,7 +224,6 @@ impl SnapshotImage {
             controls_bytes: payloads.controls_bytes,
             projects_overlay_bytes: payloads.projects_overlay_bytes,
             hc_connections_bytes: payloads.hc_connections_bytes,
-            secrets_bytes: payloads.secrets_bytes,
             last_applied_fencing_token,
             applied_total,
             term_fence,
@@ -270,8 +247,7 @@ impl SnapshotImage {
             .saturating_add(self.merge_train_bytes.as_ref().map_or(0, Vec::len))
             .saturating_add(self.controls_bytes.as_ref().map_or(0, Vec::len))
             .saturating_add(self.projects_overlay_bytes.as_ref().map_or(0, Vec::len))
-            .saturating_add(self.hc_connections_bytes.as_ref().map_or(0, Vec::len))
-            .saturating_add(self.secrets_bytes.as_ref().map_or(0, Vec::len));
+            .saturating_add(self.hc_connections_bytes.as_ref().map_or(0, Vec::len));
         if total > MAX_SNAPSHOT_BUNDLE_BYTES {
             return Err(RaftClusterError::Codec(format!(
                 "snapshot bundle {total} bytes exceeds {MAX_SNAPSHOT_BUNDLE_BYTES}-byte bound"
@@ -288,7 +264,6 @@ impl SnapshotImage {
         hash_opt_slice(&mut hasher, self.controls_bytes.as_deref());
         hash_opt_slice(&mut hasher, self.projects_overlay_bytes.as_deref());
         hash_opt_slice(&mut hasher, self.hc_connections_bytes.as_deref());
-        hash_opt_slice(&mut hasher, self.secrets_bytes.as_deref());
         hasher.update(&self.last_applied_fencing_token.to_le_bytes());
         hasher.update(&self.applied_total.to_le_bytes());
         match &self.term_fence {

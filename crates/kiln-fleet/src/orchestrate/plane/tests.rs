@@ -25,14 +25,6 @@ pub(super) fn test_service_with_authority(
     root: &std::path::Path,
     authority_operator: Option<&str>,
 ) -> Result<Arc<crate::api::Service>, String> {
-    test_service_with_authority_and_kek(root, authority_operator, None)
-}
-
-pub(super) fn test_service_with_authority_and_kek(
-    root: &std::path::Path,
-    authority_operator: Option<&str>,
-    secrets_kek_file: Option<&std::path::Path>,
-) -> Result<Arc<crate::api::Service>, String> {
     let enrollment = kiln_impl_core::Enrollment {
         repositories: std::collections::BTreeSet::from(["onix/kiln".to_owned()]),
         actors: std::collections::BTreeSet::from(["operator".to_owned()]),
@@ -65,11 +57,6 @@ pub(super) fn test_service_with_authority_and_kek(
         && let Some(obj) = doc.as_object_mut()
     {
         obj.insert("authority_operator".to_owned(), serde_json::json!(op));
-    }
-    if let Some(kek) = secrets_kek_file
-        && let Some(obj) = doc.as_object_mut()
-    {
-        obj.insert("secrets_kek_file".to_owned(), serde_json::json!(kek));
     }
     let config = crate::config::FleetConfig::from_json(&serde_json::to_vec(&doc).map_err(dbg)?)?;
     Ok(Arc::new(crate::api::Service::new(config)?))

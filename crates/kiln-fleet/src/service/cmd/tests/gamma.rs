@@ -103,7 +103,6 @@ fn parses_run_options_and_wal_precedence() {
         Ok(super::super::args::RunOptions {
             config: std::path::PathBuf::from("/etc/kiln/fleet.json"),
             console_url: None,
-            secrets_kek_file: None,
             is_legacy_sync: false,
             is_unified: false,
             is_wal_allowed: true,
@@ -116,15 +115,12 @@ fn parses_run_options_and_wal_precedence() {
             "/etc/kiln/fleet.json",
             "--console-url",
             "https://kiln.example",
-            "--secrets-kek-file",
-            "/run/kiln/secrets.kek",
             "--legacy-sync",
             "--no-wal",
         ])),
         Ok(super::super::args::RunOptions {
             config: std::path::PathBuf::from("/etc/kiln/fleet.json"),
             console_url: Some("https://kiln.example".to_owned()),
-            secrets_kek_file: Some(std::path::PathBuf::from("/run/kiln/secrets.kek")),
             is_legacy_sync: true,
             is_unified: false,
             is_wal_allowed: false,
@@ -151,12 +147,7 @@ fn rejects_invalid_run_options() {
         &["--config", "/etc/kiln/fleet.json", "--no-wal", "--no-wal"],
         &["--config", "/etc/kiln/fleet.json", "--bogus"],
         &["--config", "/etc/kiln/fleet.json", "--unified", "--unified"],
-        &[
-            "--config",
-            "/etc/kiln/fleet.json",
-            "--unified",
-            "--legacy-sync",
-        ],
+        &["--config", "/etc/kiln/fleet.json", "--unified", "--legacy-sync"],
         // Cluster flags are all-or-none, need two peers, and need --unified.
         &[
             "--config",
@@ -375,7 +366,6 @@ fn parses_unified_run_option() {
         Ok(super::super::args::RunOptions {
             config: std::path::PathBuf::from("/etc/kiln/fleet.json"),
             console_url: None,
-            secrets_kek_file: None,
             is_legacy_sync: false,
             is_unified: true,
             is_wal_allowed: false,
@@ -401,7 +391,6 @@ fn parses_unified_run_option() {
         Ok(super::super::args::RunOptions {
             config: std::path::PathBuf::from("/etc/kiln/fleet.json"),
             console_url: None,
-            secrets_kek_file: None,
             is_legacy_sync: false,
             is_unified: true,
             is_wal_allowed: true,
@@ -448,7 +437,6 @@ fn parses_unified_run_option() {
         Ok(super::super::args::RunOptions {
             config: std::path::PathBuf::from("/etc/kiln/fleet.json"),
             console_url: None,
-            secrets_kek_file: None,
             is_legacy_sync: false,
             is_unified: true,
             is_wal_allowed: true,

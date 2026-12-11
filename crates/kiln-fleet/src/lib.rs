@@ -101,7 +101,6 @@ pub mod repositories {
     pub use crate::delivery::repos::*;
 }
 pub mod runtime;
-pub mod secrets;
 pub mod server {
     pub use crate::service::net::*;
 }

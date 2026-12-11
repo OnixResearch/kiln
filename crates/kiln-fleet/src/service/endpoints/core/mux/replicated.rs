@@ -94,7 +94,7 @@ impl crate::gateway::core::Service {
     /// it via the route-specific closure under the minted [`CommitAuthority`];
     /// clustered, answer with the response the leader's own state machine
     /// produced when the command applied in log order.
-    pub(super) fn admit_replicated(
+    fn admit_replicated(
         &self,
         c: &super::DispatchCtx<'_>,
         single_node: impl FnOnce(CommitAuthority) -> crate::gateway::core::Handled,
@@ -132,7 +132,7 @@ impl crate::gateway::core::Service {
     /// invokes `build_payload` ONCE on the leader to resolve non-deterministic
     /// inputs (live foreign claims, `.cairn/claim-units.ncl`, Cairn checkout
     /// details, disk config), and commits the resolved payload through Raft.
-    pub(super) fn admit_replicated_prepared(
+    fn admit_replicated_prepared(
         &self,
         c: &super::DispatchCtx<'_>,
         build_payload: impl FnOnce() -> Result<Vec<u8>, crate::gateway::core::ReplyErr>,
@@ -1075,19 +1075,12 @@ impl crate::gateway::core::Service {
                         .snapshot_bytes()
                         .map_err(RaftClusterError::Io)?,
                 );
-                let secrets_bytes = Some(
-                    service
-                        .secrets
-                        .snapshot_bytes()
-                        .map_err(RaftClusterError::Io)?,
-                );
                 Ok(SnapshotPayloads {
                     sqlite_bytes,
                     merge_train_bytes,
                     controls_bytes,
                     projects_overlay_bytes,
                     hc_connections_bytes,
-                    secrets_bytes,
                 })
             },
             move |image| {
@@ -1122,12 +1115,6 @@ impl crate::gateway::core::Service {
                 if let Some(bytes) = &image.hc_connections_bytes {
                     service
                         .hc_connections
-                        .restore_snapshot_bytes(bytes)
-                        .map_err(RaftClusterError::Io)?;
-                }
-                if let Some(bytes) = &image.secrets_bytes {
-                    service
-                        .secrets
                         .restore_snapshot_bytes(bytes)
                         .map_err(RaftClusterError::Io)?;
                 }
@@ -1352,16 +1339,6 @@ impl crate::gateway::core::Service {
             ("POST", ["hc", "connections", action]) => match *action {
                 "register" => self.register_hc_connection_replicated(principal, body, now_ms),
                 "remove" => self.remove_hc_connection_replicated(principal, body),
-                _ => Err(no_route()),
-            },
-            ("POST", ["secrets", action]) => match *action {
-                "put" => self.apply_replicated_secret_put(body, now_ms),
-                "revoke-machine" => {
-                    self.apply_replicated_secret_revoke_machine(machine, body, now_ms)
-                }
-                "restore-machine" => {
-                    self.apply_replicated_secret_restore_machine(machine, body, now_ms)
-                }
                 _ => Err(no_route()),
             },
             _ => Err(no_route()),
