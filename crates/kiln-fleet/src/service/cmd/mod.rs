@@ -3,7 +3,7 @@
 
 mod actions;
 mod args;
-mod decode;
+pub(crate) mod decode;
 mod dispatch;
 mod guard;
 

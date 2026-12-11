@@ -4,4 +4,5 @@ mod ergonomics;
 mod guards;
 mod handshake;
 mod leases;
+mod rollout_plan;
 mod touched;

@@ -132,7 +132,11 @@ pub(super) fn required_token_action(
 fn required_post_token_action(trimmed: &str) -> kiln_fleet_core::tokens::ApiTokenAction {
     if matches!(
         trimmed,
-        "/v1/presence" | "/v1/remediate/plan" | "/v1/compute/scale/plan"
+        "/v1/presence"
+            | "/v1/remediate/plan"
+            | "/v1/compute/scale/plan"
+            | "/v1/fleet/speculative-plan"
+            | "/v1/fleet/canary-plan"
     ) {
         return kiln_fleet_core::tokens::ApiTokenAction::ReadFleet;
     }

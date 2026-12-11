@@ -24,8 +24,13 @@ impl Drop for McpServer {
 }
 
 impl McpServer {
-    /// Composite MCP tools exposed alongside the 1:1 `FLEET_RPC_REGISTRY` tools.
-    pub const COMPOSITE_TOOLS: &'static [&'static str] = &["kiln_status", "kiln_fence"];
+    /// Composite and rollout-planning MCP tools exposed alongside the 1:1 `FLEET_RPC_REGISTRY` tools.
+    pub const COMPOSITE_TOOLS: &'static [&'static str] = &[
+        "kiln_status",
+        "kiln_fence",
+        "kiln_speculative_plan",
+        "kiln_canary_plan",
+    ];
 
     #[must_use]
     pub fn new(client: crate::client::ApiClient, tool: Option<String>) -> Self {

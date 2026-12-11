@@ -63,6 +63,14 @@ pub(crate) fn annotations_for(name: &str) -> serde_json::Value {
                 "openWorldHint": false,
             });
         }
+        "kiln_speculative_plan" | "kiln_canary_plan" => {
+            return serde_json::json!({
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            });
+        }
         _ => {}
     }
     let Some(spec) = kiln_fleet_core::rpc_registry::lookup_mcp_tool(name) else {

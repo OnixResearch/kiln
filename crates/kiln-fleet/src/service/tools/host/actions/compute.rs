@@ -81,6 +81,86 @@ pub(super) fn build_scale_apply(
     Ok(super::json_post("/v1/compute/scale/apply".to_owned(), body))
 }
 
+pub(super) fn build_speculative_plan(
+    arguments: &serde_json::Value,
+) -> Result<super::PreparedRequest, String> {
+    let Some(obj) = arguments.as_object() else {
+        return Err("kiln_speculative_plan requires a JSON object".to_owned());
+    };
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "commit" | "builders" | "cached_closures" | "default_cas_publish_target"
+        ) {
+            return Err(format!(
+                "kiln_speculative_plan does not accept unknown parameter `{key}`"
+            ));
+        }
+    }
+    let commit = obj
+        .get("commit")
+        .filter(|value| value.is_object())
+        .ok_or("kiln_speculative_plan needs an object commit")?;
+    let builders = obj
+        .get("builders")
+        .filter(|value| value.is_array())
+        .ok_or("kiln_speculative_plan needs an array builders")?;
+    let mut body = serde_json::json!({
+        "commit": commit,
+        "builders": builders,
+    });
+    if let Some(target) = body.as_object_mut() {
+        if let Some(cached) = obj.get("cached_closures") {
+            if !cached.is_array() {
+                return Err("kiln_speculative_plan cached_closures must be an array".to_owned());
+            }
+            target.insert("cached_closures".into(), cached.clone());
+        }
+        if let Some(cas) = obj.get("default_cas_publish_target") {
+            if !cas.is_null() && !cas.is_string() {
+                return Err(
+                    "kiln_speculative_plan default_cas_publish_target must be a string or null"
+                        .to_owned(),
+                );
+            }
+            target.insert("default_cas_publish_target".into(), cas.clone());
+        }
+    }
+    Ok(super::json_post(
+        "/v1/fleet/speculative-plan".to_owned(),
+        body,
+    ))
+}
+
+pub(super) fn build_canary_plan(
+    arguments: &serde_json::Value,
+) -> Result<super::PreparedRequest, String> {
+    let Some(obj) = arguments.as_object() else {
+        return Err("kiln_canary_plan requires a JSON object".to_owned());
+    };
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "plan" | "events") {
+            return Err(format!(
+                "kiln_canary_plan does not accept unknown parameter `{key}`"
+            ));
+        }
+    }
+    let plan = obj
+        .get("plan")
+        .filter(|value| value.is_object())
+        .ok_or("kiln_canary_plan needs an object plan")?;
+    let mut body = serde_json::json!({ "plan": plan });
+    if let Some(target) = body.as_object_mut()
+        && let Some(events) = obj.get("events")
+    {
+        if !events.is_array() {
+            return Err("kiln_canary_plan events must be an array".to_owned());
+        }
+        target.insert("events".into(), events.clone());
+    }
+    Ok(super::json_post("/v1/fleet/canary-plan".to_owned(), body))
+}
+
 fn build_remediate_body(
     operation: &str,
     arguments: &serde_json::Value,

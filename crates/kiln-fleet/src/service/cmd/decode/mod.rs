@@ -6,4 +6,4 @@ pub(super) mod local_plan;
 pub(super) mod options;
 pub(super) mod policy;
 pub(super) mod review;
-pub(super) mod rollout_plan;
+pub(crate) mod rollout_plan;

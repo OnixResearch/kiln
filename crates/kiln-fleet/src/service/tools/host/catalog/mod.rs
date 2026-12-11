@@ -5,6 +5,7 @@ mod control;
 mod group;
 mod leases;
 mod remedy;
+mod rollout;
 
 #[cfg(test)]
 pub(super) fn touched_entry() -> serde_json::Value {
@@ -21,6 +22,7 @@ pub(super) fn all_entries() -> serde_json::Value {
     list.extend(self::remedy::entries());
     list.extend(crate::service::tools::addon::definitions());
     list.extend(self::composite::entries());
+    list.extend(self::rollout::entries());
     attach_annotations(&mut list);
     serde_json::Value::Array(list)
 }
