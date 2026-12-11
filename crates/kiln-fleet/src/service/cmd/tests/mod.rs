@@ -6,6 +6,7 @@ mod delta;
 mod epsilon;
 mod gamma;
 mod guard;
+mod rollout_plan;
 
 pub(super) fn args(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_owned()).collect()
@@ -25,6 +26,9 @@ fn usage_documents_all_new_subcommands() {
         "config-reload",
         "scale-plan",
         "scale-apply",
+        "placement-plan",
+        "speculative-plan",
+        "canary-plan",
         "check-config",
         "forget-machine",
         "report-status",

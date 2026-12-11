@@ -35,7 +35,9 @@ fn strip_local_flag(arguments: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn parse_provider(raw: &str) -> Result<kiln_fleet_core::autoscaler::ComputeProviderKind, super::super::args::Usage> {
+fn parse_provider(
+    raw: &str,
+) -> Result<kiln_fleet_core::autoscaler::ComputeProviderKind, super::super::args::Usage> {
     match raw {
         "micro_vm_pool" => Ok(kiln_fleet_core::autoscaler::ComputeProviderKind::MicroVmPool),
         "cloud_api" => Ok(kiln_fleet_core::autoscaler::ComputeProviderKind::CloudApi),
@@ -75,7 +77,10 @@ fn optional_u64(
 
 pub(in crate::service::cmd) fn evaluate_scale_plan_local(
     arguments: &[String],
-) -> Result<Result<kiln_fleet_core::autoscaler::AutoscaleDecision, kiln_types::Diagnostic>, super::super::args::Usage> {
+) -> Result<
+    Result<kiln_fleet_core::autoscaler::AutoscaleDecision, kiln_types::Diagnostic>,
+    super::super::args::Usage,
+> {
     let filtered = strip_local_flag(arguments);
     let parsed = super::super::args::flags(
         &filtered,
@@ -151,7 +156,10 @@ pub(in crate::service::cmd) fn evaluate_scale_plan_local(
         last_scale_ms,
     };
 
-    Ok(kiln_fleet_core::autoscaler::plan_compute_scale(&spec, &observation))
+    Ok(kiln_fleet_core::autoscaler::plan_compute_scale(
+        &spec,
+        &observation,
+    ))
 }
 
 pub(in crate::service::cmd) fn run_scale_plan_local(
@@ -183,13 +191,14 @@ pub(in crate::service::cmd) fn evaluate_placement_plan_local(
     let mut split_units = Vec::with_capacity(input.units.len());
     let mut raw_by_attempt = std::collections::BTreeMap::new();
     for unit in &input.units {
-        let attempt = kiln_types::ContentId::from_blake3_hex(unit.attempt.clone()).map_err(|diag| {
-            serde_json::json!({
-                "code": diag.code,
-                "field": diag.field,
-                "error": diag.message,
-            })
-        })?;
+        let attempt =
+            kiln_types::ContentId::from_blake3_hex(unit.attempt.clone()).map_err(|diag| {
+                serde_json::json!({
+                    "code": diag.code,
+                    "field": diag.field,
+                    "error": diag.message,
+                })
+            })?;
         split_units.push(kiln_fleet_core::placement::SplitUnit {
             attempt: attempt.clone(),
             fence: unit.fence,
@@ -227,15 +236,14 @@ pub(in crate::service::cmd) fn evaluate_placement_plan_local(
                 "error": "ordered split unit missing from input map",
             }));
         };
-        let scope = kiln_fleet_core::parse_scope(&raw_unit.repository, &raw_unit.path).map_err(
-            |diag| {
+        let scope =
+            kiln_fleet_core::parse_scope(&raw_unit.repository, &raw_unit.path).map_err(|diag| {
                 serde_json::json!({
                     "code": diag.code,
                     "field": diag.field,
                     "error": diag.message,
                 })
-            },
-        )?;
+            })?;
         if scope.path_text() == kiln_fleet_core::WHOLE_REPOSITORY_PATH {
             return Err(serde_json::json!({
                 "code": "fleet_placement_overlap",
@@ -284,25 +292,41 @@ pub(in crate::service::cmd) fn evaluate_placement_plan_local(
     }))
 }
 
-pub(in crate::service::cmd) fn run_placement_plan_local(
+pub(super) fn read_local_input(
     arguments: &[String],
-) -> Result<i32, super::super::args::Usage> {
-    if !arguments.iter().any(|arg| arg == "--local") {
-        return Err(super::super::args::Usage(
-            "placement-plan requires --local --input <PATH>".into(),
-        ));
+    command_name: &str,
+    io_error_code: &str,
+) -> Result<Result<String, serde_json::Value>, super::super::args::Usage> {
+    let local_count = arguments
+        .iter()
+        .filter(|arg| arg.as_str() == "--local")
+        .count();
+    if local_count == 0 {
+        return Err(super::super::args::Usage(format!(
+            "{command_name} requires --local --input <PATH>"
+        )));
+    }
+    if local_count > 1 {
+        return Err(super::super::args::Usage("--local is repeated".into()));
     }
     let filtered = strip_local_flag(arguments);
     let parsed = super::super::args::flags(&filtered, &["--input"], &[])?;
     let input_path = super::super::args::required(&parsed, "--input")?;
-    let raw = match std::fs::read_to_string(&input_path) {
+    match std::fs::read_to_string(&input_path) {
+        Ok(content) => Ok(Ok(content)),
+        Err(error) => Ok(Err(serde_json::json!({
+            "code": io_error_code,
+            "error": format!("failed to read {input_path}: {error}"),
+        }))),
+    }
+}
+
+pub(in crate::service::cmd) fn run_placement_plan_local(
+    arguments: &[String],
+) -> Result<i32, super::super::args::Usage> {
+    let raw = match read_local_input(arguments, "placement-plan", "fleet_placement_io")? {
         Ok(content) => content,
-        Err(error) => {
-            return Ok(super::super::transport::refused(&serde_json::json!({
-                "code": "fleet_placement_io",
-                "error": format!("failed to read {input_path}: {error}"),
-            })));
-        }
+        Err(error) => return Ok(super::super::transport::refused(&error)),
     };
     match evaluate_placement_plan_local(&raw) {
         Ok(plan) => {
