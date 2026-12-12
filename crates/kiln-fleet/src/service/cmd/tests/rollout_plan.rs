@@ -1,4 +1,4 @@
-//! Unit and CLI-dispatch tests for `speculative-plan --local` and `canary-plan --local`.
+//! Unit and CLI-dispatch tests for `speculative-plan` and `canary-plan` (`--local` and `--live`).
 
 fn write_json_fixture(dir: &std::path::Path, name: &str, body: &str) -> String {
     let path = dir.join(name);
@@ -784,4 +784,421 @@ fn local_canary_plan_evaluates_watchdog_probes_and_refuses_use_live_fleet_offlin
         live_canary_err,
         Err(ref value) if value.get("code").and_then(serde_json::Value::as_str) == Some("fleet_canary_input")
     ));
+}
+
+struct LoopbackLiveFleet {
+    _dir: tempfile::TempDir,
+    url: String,
+}
+
+fn spawn_live_rollout_loopback_fleet() -> Result<LoopbackLiveFleet, Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let enrollment = kiln_impl_core::Enrollment {
+        repositories: std::collections::BTreeSet::from(["onixcomputer/onix-core".to_owned()]),
+        actors: std::collections::BTreeSet::from(["operator".to_owned()]),
+    };
+    std::fs::write(
+        dir.path().join("enrollment.json"),
+        serde_json::to_vec(&enrollment)?,
+    )?;
+    let ep_aspen1 = "1111111111111111111111111111111111111111111111111111111111111111";
+    let ep_aspen2 = "2222222222222222222222222222222222222222222222222222222222222222";
+    let ep_mac_pro = "3333333333333333333333333333333333333333333333333333333333333333";
+    let cfg_json = serde_json::json!({
+        "schema": "kiln.fleet.v1",
+        "machine": "britton-desktop",
+        "listen": ["127.0.0.1:0"],
+        "peers": {
+            "aspen1.tail.ts.net": "aspen1",
+            "aspen2.tail.ts.net": "aspen2",
+            "britton-mac-pro.tail.ts.net": "britton-mac-pro"
+        },
+        "iroh_peers": {
+            ep_aspen1: "aspen1",
+            ep_aspen2: "aspen2",
+            ep_mac_pro: "britton-mac-pro"
+        },
+        "operators": ["britton-desktop"],
+        "tailscale": "/run/current-system/sw/bin/tailscale",
+        "implementer": {
+            "database": dir.path().join("implementer.sqlite"),
+            "enrollment": dir.path().join("enrollment.json"),
+        },
+        "inventory": dir.path().join("inventory.json"),
+        "swarm": null,
+        "capture": null,
+        "policy": {},
+        "dispatch": { "enabled": false, "kinds": [] },
+        "authority_operator": "britton-desktop",
+    });
+    let parsed = crate::config::FleetConfig::from_json(&serde_json::to_vec(&cfg_json)?)?;
+    let service = std::sync::Arc::new(crate::api::Service::new(parsed)?);
+    let listeners = crate::server::bind(&["127.0.0.1:0".parse()?])?;
+    let address = listeners
+        .first()
+        .ok_or("missing loopback listener")?
+        .local_addr()?;
+    let _threads = crate::server::spawn(listeners, &service)?;
+    Ok(LoopbackLiveFleet {
+        _dir: dir,
+        url: format!("http://{address}"),
+    })
+}
+
+fn report_live_host_status(
+    client: &crate::client::ApiClient,
+    machine: &str,
+    rev: &str,
+    generation: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let payload = serde_json::json!({
+        "observed_rev": rev,
+        "observed_generation": generation,
+        "system_path": format!("/nix/store/00000000000000000000000000000000-nixos-system-{machine}"),
+        "conditions": [
+            {
+                "kind": "ready",
+                "status": "true",
+                "observed_generation": generation,
+                "reason": "systemd ready",
+                "updated_ms": crate::log::now_ms()
+            },
+            {
+                "kind": "smoke_passed",
+                "status": "true",
+                "observed_generation": generation,
+                "reason": "onix-watchdog green",
+                "updated_ms": crate::log::now_ms()
+            }
+        ]
+    });
+    let (status, body) = client.request(
+        "POST",
+        &format!("/v1/machines/{machine}/status"),
+        Some(&payload),
+    )?;
+    assert_eq!(status, 200, "failed to report status for {machine}: {body}");
+    Ok(())
+}
+
+#[test]
+fn live_cli_decoders_build_expected_requests_and_reject_invalid_flags() {
+    let spec_req =
+        super::super::decode::rollout_plan::parse_speculative_plan_live(&super::args(&[
+            "--live",
+            "--rev",
+            "deadbeef0123456789",
+            "--arch",
+            "x86_64-linux,aarch64-linux",
+            "--server",
+            "http://127.0.0.1:8095",
+        ]));
+    assert_eq!(
+        spec_req,
+        Ok(Ok(super::super::args::ParsedRequest {
+            server: Some("http://127.0.0.1:8095".to_owned()),
+            method: "POST",
+            path: "/v1/fleet/speculative-plan".to_owned(),
+            body: Some(serde_json::json!({
+                "commit_rev": "deadbeef0123456789",
+                "use_live_fleet": true,
+                "arches": ["x86_64-linux", "aarch64-linux"],
+            })),
+        }))
+    );
+
+    let spec_repo_req =
+        super::super::decode::rollout_plan::parse_speculative_plan_live(&super::args(&[
+            "--live",
+            "--rev",
+            "abc12345",
+            "--repo",
+            "OnixResearch/kiln",
+            "--change-id",
+            "kvwllrqv",
+        ]));
+    assert_eq!(
+        spec_repo_req,
+        Ok(Ok(super::super::args::ParsedRequest {
+            server: None,
+            method: "POST",
+            path: "/v1/fleet/speculative-plan".to_owned(),
+            body: Some(serde_json::json!({
+                "commit_rev": "abc12345",
+                "use_live_fleet": true,
+                "repo": "OnixResearch/kiln",
+                "change_id": "kvwllrqv",
+            })),
+        }))
+    );
+
+    // Reject invalid live speculative-plan flag combinations fail-closed.
+    for bad in [
+        &["--live"][..],
+        &["--live", "--live", "--rev", "abc123"][..],
+        &["--live", "--local", "--rev", "abc123"][..],
+        &["--live", "--rev", ""][..],
+        &["--live", "--rev", "has space"][..],
+        &["--live", "--rev", "abc123", "--arch", "riscv64-linux"][..],
+        &["--live", "--rev", "abc123", "--arch", ""][..],
+        &["--live", "--rev", "abc123", "--input", "/tmp/a.json"][..],
+        &["--live", "--input", "/tmp/a.json", "--arch", "x86_64-linux"][..],
+    ] {
+        assert!(
+            super::super::decode::rollout_plan::parse_speculative_plan_live(&super::args(bad))
+                .is_err(),
+            "expected usage error for {bad:?}"
+        );
+    }
+
+    // Canary --live hydrates use_live_fleet: true into the JSON input object.
+    let dir = tempfile::tempdir().unwrap_or_else(|error| unreachable!("{error}"));
+    let canary_body = serde_json::json!({
+        "plan": three_wave_canary_plan(700),
+        "events": [
+            { "start": { "event_fence": 700 } },
+            { "fence_acquired": { "event_fence": 700 } }
+        ]
+    });
+    let canary_path = write_json_fixture(dir.path(), "canary-live.json", &canary_body.to_string());
+    let canary_req = super::super::decode::rollout_plan::parse_canary_plan_live(&super::args(&[
+        "--live",
+        "--input",
+        &canary_path,
+        "--server",
+        "http://127.0.0.1:8095",
+    ]));
+    let expected_canary_body = serde_json::json!({
+        "plan": three_wave_canary_plan(700),
+        "events": [
+            { "start": { "event_fence": 700 } },
+            { "fence_acquired": { "event_fence": 700 } }
+        ],
+        "use_live_fleet": true
+    });
+    assert_eq!(
+        canary_req,
+        Ok(Ok(super::super::args::ParsedRequest {
+            server: Some("http://127.0.0.1:8095".to_owned()),
+            method: "POST",
+            path: "/v1/fleet/canary-plan".to_owned(),
+            body: Some(expected_canary_body),
+        }))
+    );
+
+    // Reject invalid live canary-plan flags.
+    for bad in [
+        &["--live"][..],
+        &["--live", "--live", "--input", &canary_path][..],
+        &["--live", "--local", "--input", &canary_path][..],
+        &["--live", "--input", &canary_path, "--rev", "abc"][..],
+    ] {
+        assert!(
+            super::super::decode::rollout_plan::parse_canary_plan_live(&super::args(bad)).is_err(),
+            "expected usage error for {bad:?}"
+        );
+    }
+    assert_eq!(
+        super::super::main_with(&super::args(&[
+            "canary-plan",
+            "--live",
+            "--input",
+            "/nonexistent/canary-live.json",
+            "--server",
+            "http://127.0.0.1:9",
+        ])),
+        super::super::EXIT_REFUSED
+    );
+}
+
+#[test]
+fn live_cli_speculative_and_canary_plan_roundtrip_against_loopback_server()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fleet = spawn_live_rollout_loopback_fleet()?;
+    let client = crate::client::ApiClient::new(&fleet.url)?;
+
+    report_live_host_status(&client, "britton-desktop", "base-rev", 10)?;
+    report_live_host_status(&client, "aspen1", "base-rev", 52)?;
+    report_live_host_status(&client, "aspen2", "base-rev", 41)?;
+    report_live_host_status(&client, "britton-mac-pro", "base-rev", 18)?;
+
+    // Pause aspen1 and claim-fence britton-desktop on the live server.
+    let (pause_status, _) = client.request(
+        "POST",
+        "/v1/machines/aspen1/pause",
+        Some(&serde_json::json!({ "reason": "live cli test pause" })),
+    )?;
+    assert_eq!(pause_status, 200);
+    let (claim_status, _) = client.request(
+        "POST",
+        "/v1/claims",
+        Some(&serde_json::json!({
+            "scope": "britton-desktop system",
+            "purpose": "live cli fence test",
+            "tool": "onix-deploy",
+            "session": "live-cli-test",
+            "lease_minutes": 15
+        })),
+    )?;
+    assert_eq!(claim_status, 201);
+
+    // 1. CLI `speculative-plan --live --rev ... --arch ... --server ...` end-to-end exit 0.
+    let spec_args = super::args(&[
+        "speculative-plan",
+        "--live",
+        "--rev",
+        "deadbeef0123456789",
+        "--arch",
+        "x86_64-linux,aarch64-linux",
+        "--server",
+        &fleet.url,
+    ]);
+    assert_eq!(super::super::main_with(&spec_args), super::super::EXIT_OK);
+
+    // Verify exact server response for the CLI-constructed speculative-plan payload.
+    let parsed_spec = super::super::decode::rollout_plan::parse_speculative_plan_live(
+        spec_args.get(1..).unwrap_or(&[]),
+    )
+    .map_err(|usage| usage.0)?
+    .map_err(|err| err.to_string())?;
+    let (spec_status, spec_body) = client.request(
+        parsed_spec.method,
+        &parsed_spec.path,
+        parsed_spec.body.as_ref(),
+    )?;
+    assert_eq!(
+        spec_status, 200,
+        "live speculative-plan failed: {spec_body}"
+    );
+    assert_eq!(
+        spec_body.get("schema").and_then(serde_json::Value::as_str),
+        Some("kiln.fleet-speculative.v1")
+    );
+    assert_eq!(
+        spec_body
+            .get("commit_sha")
+            .and_then(serde_json::Value::as_str),
+        Some("deadbeef0123456789")
+    );
+    let jobs = spec_body
+        .get("jobs")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("missing jobs array")?;
+    assert_eq!(jobs.len(), 4);
+    for job in jobs {
+        let assigned = job
+            .get("assigned_builder")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("missing assigned_builder")?;
+        assert_ne!(assigned, "aspen1", "paused aspen1 must not be assigned");
+        assert_ne!(
+            assigned, "britton-desktop",
+            "fenced britton-desktop must not be assigned"
+        );
+    }
+
+    // Arch filter (`--arch aarch64-linux`) schedules ONLY aarch64-linux targets.
+    let arm_req = super::super::decode::rollout_plan::parse_speculative_plan_live(&super::args(&[
+        "--live",
+        "--rev",
+        "deadbeef0123456789",
+        "--arch",
+        "aarch64-linux",
+        "--server",
+        &fleet.url,
+    ]))
+    .map_err(|usage| usage.0)?
+    .map_err(|err| err.to_string())?;
+    let (arm_status, arm_body) =
+        client.request(arm_req.method, &arm_req.path, arm_req.body.as_ref())?;
+    assert_eq!(arm_status, 200);
+    assert_eq!(
+        arm_body
+            .get("job_count")
+            .and_then(serde_json::Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        arm_body.pointer("/jobs/0/assigned_builder"),
+        Some(&serde_json::json!("britton-mac-pro"))
+    );
+
+    // 2. CLI `canary-plan --live --input PATH --server ...` hydrates use_live_fleet: true
+    //    and gates Wave 1 onto paused aspen1 fail-closed!
+    let dir = tempfile::tempdir()?;
+    let canary_input = serde_json::json!({
+        "plan": three_wave_canary_plan(800),
+        "events": [
+            { "start": { "event_fence": 800 } },
+            { "fence_acquired": { "event_fence": 800 } },
+            {
+                "host_deploy_succeeded": {
+                    "event_fence": 800,
+                    "wave_idx": 0,
+                    "host": "aspen2"
+                }
+            },
+            {
+                "watchdog_probe_reported": {
+                    "event_fence": 800,
+                    "wave_idx": 0,
+                    "probe": {
+                        "host": "aspen2",
+                        "systemd_units_active": true,
+                        "creds_agent_healthy": true,
+                        "vault_unsealed": true,
+                        "tailscale_reachable": true,
+                        "generation_digest": "sha256:gen42",
+                        "probe_age_secs": 3
+                    },
+                    "policy": {
+                        "max_probe_age_secs": 60,
+                        "expected_generation_digest": "sha256:gen42"
+                    }
+                }
+            },
+            { "advance_wave": { "event_fence": 800 } }
+        ]
+    });
+    let canary_path = write_json_fixture(
+        dir.path(),
+        "canary-live-roundtrip.json",
+        &canary_input.to_string(),
+    );
+    let canary_args = super::args(&[
+        "canary-plan",
+        "--live",
+        "--input",
+        &canary_path,
+        "--server",
+        &fleet.url,
+    ]);
+    assert_eq!(super::super::main_with(&canary_args), super::super::EXIT_OK);
+
+    let parsed_canary = super::super::decode::rollout_plan::parse_canary_plan_live(
+        canary_args.get(1..).unwrap_or(&[]),
+    )
+    .map_err(|usage| usage.0)?
+    .map_err(|err| err.to_string())?;
+    let (canary_status, canary_body) = client.request(
+        parsed_canary.method,
+        &parsed_canary.path,
+        parsed_canary.body.as_ref(),
+    )?;
+    assert_eq!(canary_status, 200, "live canary-plan failed: {canary_body}");
+    assert_eq!(
+        canary_body
+            .get("schema")
+            .and_then(serde_json::Value::as_str),
+        Some("kiln.fleet-canary.v1")
+    );
+    assert_eq!(
+        canary_body.pointer("/state/aborted_and_rolled_back/failed_host"),
+        Some(&serde_json::json!("aspen1"))
+    );
+    assert_eq!(
+        canary_body.pointer("/live_fleet/blocked_hosts"),
+        Some(&serde_json::json!(["aspen1"]))
+    );
+    Ok(())
 }

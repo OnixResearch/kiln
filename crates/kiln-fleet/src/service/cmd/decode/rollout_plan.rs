@@ -10,6 +10,8 @@ const LOCAL_CANARY_SCHEMA: &str = "kiln.fleet-canary-local.v1";
 pub(crate) const HTTP_SPECULATIVE_SCHEMA: &str = "kiln.fleet-speculative.v1";
 pub(crate) const HTTP_CANARY_SCHEMA: &str = "kiln.fleet-canary.v1";
 const DEFAULT_SPECULATIVE_CAS_PUBLISH_TARGET: &str = "iroh-cas://fleet-cache";
+const DEFAULT_LIVE_SPECULATIVE_REPO: &str = "onixcomputer/onix-core";
+const DEFAULT_LIVE_HOST_PRIORITY: u32 = 100;
 
 /// Structured evaluation error shared by HTTP and CLI planners.
 #[derive(Clone, Debug, PartialEq)]
@@ -20,16 +22,35 @@ pub(crate) struct RolloutPlanEvalError {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SpeculativePlanWire {
+    #[serde(default)]
+    commit: Option<kiln_fleet_core::speculative_build::CommitEvent>,
+    #[serde(default)]
+    commit_rev: Option<String>,
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
+    change_id: Option<String>,
+    #[serde(default)]
+    arches: Option<Vec<kiln_fleet_core::speculative_build::TargetArch>>,
+    #[serde(default)]
+    builders: Option<Vec<kiln_fleet_core::speculative_build::BuilderNode>>,
+    #[serde(default)]
+    use_live_fleet: bool,
+    #[serde(default)]
+    cached_closures: Vec<kiln_fleet_core::speculative_build::CachedClosure>,
+    #[serde(default)]
+    default_cas_publish_target: Option<String>,
+}
+
 pub(crate) struct SpeculativePlanInput {
     pub(crate) commit: kiln_fleet_core::speculative_build::CommitEvent,
-    #[serde(default)]
     pub(crate) builders: Option<Vec<kiln_fleet_core::speculative_build::BuilderNode>>,
-    #[serde(default)]
     pub(crate) use_live_fleet: bool,
-    #[serde(default)]
     pub(crate) cached_closures: Vec<kiln_fleet_core::speculative_build::CachedClosure>,
-    #[serde(default)]
     pub(crate) default_cas_publish_target: Option<String>,
+    target_arches: Option<Vec<kiln_fleet_core::speculative_build::TargetArch>>,
+    synthesized_from_rev: bool,
 }
 
 /// Live fleet builder pool and audit summary hydrated by the HTTP service when
@@ -76,13 +97,91 @@ pub(crate) fn parse_speculative_plan_body(
 fn parse_speculative_plan_str(
     raw_json: &str,
 ) -> Result<SpeculativePlanInput, RolloutPlanEvalError> {
-    serde_json::from_str(raw_json).map_err(|error| RolloutPlanEvalError {
-        status: 400,
-        body: serde_json::json!({
-            "code": "fleet_speculative_input",
-            "error": format!("invalid speculative plan input JSON: {error}"),
+    let wire: SpeculativePlanWire =
+        serde_json::from_str(raw_json).map_err(|error| RolloutPlanEvalError {
+            status: 400,
+            body: serde_json::json!({
+                "code": "fleet_speculative_input",
+                "error": format!("invalid speculative plan input JSON: {error}"),
+            }),
+        })?;
+    match (wire.commit, wire.commit_rev) {
+        (Some(_), Some(_)) => Err(RolloutPlanEvalError {
+            status: 400,
+            body: serde_json::json!({
+                "code": "fleet_speculative_input",
+                "error": "specify either `commit` or `commit_rev`, not both",
+            }),
         }),
-    })
+        (None, None) => Err(RolloutPlanEvalError {
+            status: 400,
+            body: serde_json::json!({
+                "code": "fleet_speculative_input",
+                "error": "speculative plan requires `commit` or `commit_rev`",
+            }),
+        }),
+        (Some(commit), None) => {
+            if wire.repo.is_some() || wire.change_id.is_some() {
+                return Err(RolloutPlanEvalError {
+                    status: 400,
+                    body: serde_json::json!({
+                        "code": "fleet_speculative_input",
+                        "error": "`repo` and `change_id` may only be specified with `commit_rev`",
+                    }),
+                });
+            }
+            Ok(SpeculativePlanInput {
+                commit,
+                builders: wire.builders,
+                use_live_fleet: wire.use_live_fleet,
+                cached_closures: wire.cached_closures,
+                default_cas_publish_target: wire.default_cas_publish_target,
+                target_arches: wire.arches,
+                synthesized_from_rev: false,
+            })
+        }
+        (None, Some(rev)) => {
+            if rev.is_empty()
+                || rev
+                    .bytes()
+                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+            {
+                return Err(RolloutPlanEvalError {
+                    status: 400,
+                    body: serde_json::json!({
+                        "code": "fleet_speculative_input",
+                        "error": "`commit_rev` must be a non-empty token without whitespace",
+                    }),
+                });
+            }
+            if !wire.use_live_fleet {
+                return Err(RolloutPlanEvalError {
+                    status: 400,
+                    body: serde_json::json!({
+                        "code": "fleet_speculative_input",
+                        "error": "`commit_rev` shorthand requires `use_live_fleet: true`",
+                    }),
+                });
+            }
+            let commit = kiln_fleet_core::speculative_build::CommitEvent {
+                repo: wire
+                    .repo
+                    .unwrap_or_else(|| DEFAULT_LIVE_SPECULATIVE_REPO.to_owned()),
+                change_id: wire.change_id.unwrap_or_else(|| rev.clone()),
+                commit_sha: rev,
+                affected_hosts: Vec::new(),
+            };
+            Ok(SpeculativePlanInput {
+                commit,
+                builders: wire.builders,
+                use_live_fleet: wire.use_live_fleet,
+                cached_closures: wire.cached_closures,
+                default_cas_publish_target: wire.default_cas_publish_target,
+                target_arches: wire.arches,
+                synthesized_from_rev: true,
+            })
+        }
+    }
 }
 
 pub(crate) fn evaluate_speculative_plan_parsed(
@@ -107,8 +206,9 @@ pub(crate) fn evaluate_speculative_plan_parsed(
             .default_cas_publish_target
             .as_deref()
             .unwrap_or(DEFAULT_SPECULATIVE_CAS_PUBLISH_TARGET);
+        let effective_commit = resolve_live_speculative_commit(input, &ctx.builders);
         let plan = kiln_fleet_core::speculative_build::plan_speculative_builds(
-            &input.commit,
+            &effective_commit,
             &ctx.builders,
             &input.cached_closures,
             default_cas,
@@ -156,6 +256,57 @@ pub(crate) fn evaluate_speculative_plan_parsed(
     })?;
 
     Ok(build_speculative_response(schema, &plan, live_summary))
+}
+
+fn resolve_live_speculative_commit(
+    input: &SpeculativePlanInput,
+    builders: &[kiln_fleet_core::speculative_build::BuilderNode],
+) -> kiln_fleet_core::speculative_build::CommitEvent {
+    let default_arches = [
+        kiln_fleet_core::speculative_build::TargetArch::X86_64Linux,
+        kiln_fleet_core::speculative_build::TargetArch::Aarch64Linux,
+    ];
+    let allowed_arches: &[kiln_fleet_core::speculative_build::TargetArch] =
+        match input.target_arches.as_deref() {
+            Some(list) if !list.is_empty() => list,
+            _ => &default_arches,
+        };
+    if input.synthesized_from_rev && input.commit.affected_hosts.is_empty() {
+        let affected_hosts = builders
+            .iter()
+            .filter(|builder| allowed_arches.contains(&builder.arch))
+            .map(|builder| kiln_fleet_core::speculative_build::AffectedHost {
+                host: builder.machine.clone(),
+                target_arch: builder.arch,
+                priority: DEFAULT_LIVE_HOST_PRIORITY,
+                cas_publish_target: None,
+            })
+            .collect();
+        return kiln_fleet_core::speculative_build::CommitEvent {
+            repo: input.commit.repo.clone(),
+            change_id: input.commit.change_id.clone(),
+            commit_sha: input.commit.commit_sha.clone(),
+            affected_hosts,
+        };
+    }
+    if let Some(filter) = input.target_arches.as_deref()
+        && !filter.is_empty()
+    {
+        let affected_hosts = input
+            .commit
+            .affected_hosts
+            .iter()
+            .filter(|target| filter.contains(&target.target_arch))
+            .cloned()
+            .collect();
+        return kiln_fleet_core::speculative_build::CommitEvent {
+            repo: input.commit.repo.clone(),
+            change_id: input.commit.change_id.clone(),
+            commit_sha: input.commit.commit_sha.clone(),
+            affected_hosts,
+        };
+    }
+    input.commit.clone()
 }
 
 fn build_speculative_response(
@@ -414,5 +565,270 @@ pub(in crate::service::cmd) fn run_canary_plan_local(
             Ok(super::super::EXIT_OK)
         }
         Err(error) => Ok(super::super::transport::refused(&error)),
+    }
+}
+
+fn strip_live_flag(arguments: &[String]) -> Result<Vec<String>, super::super::args::Usage> {
+    let live_count = arguments
+        .iter()
+        .filter(|arg| arg.as_str() == "--live")
+        .count();
+    if live_count == 0 {
+        return Err(super::super::args::Usage("--live is required".into()));
+    }
+    if live_count > 1 {
+        return Err(super::super::args::Usage("--live is repeated".into()));
+    }
+    Ok(arguments
+        .iter()
+        .filter(|arg| arg.as_str() != "--live")
+        .cloned()
+        .collect())
+}
+
+fn parse_arch_csv(
+    raw: &str,
+) -> Result<Vec<kiln_fleet_core::speculative_build::TargetArch>, super::super::args::Usage> {
+    let mut arches = Vec::new();
+    for part in raw.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            return Err(super::super::args::Usage(
+                "--arch must be a non-empty comma-separated list of x86_64-linux,aarch64-linux"
+                    .into(),
+            ));
+        }
+        let arch = match token {
+            "x86_64-linux" => kiln_fleet_core::speculative_build::TargetArch::X86_64Linux,
+            "aarch64-linux" => kiln_fleet_core::speculative_build::TargetArch::Aarch64Linux,
+            other => {
+                return Err(super::super::args::Usage(format!(
+                    "invalid --arch `{other}` (expected x86_64-linux or aarch64-linux)"
+                )));
+            }
+        };
+        if !arches.contains(&arch) {
+            arches.push(arch);
+        }
+    }
+    if arches.is_empty() {
+        return Err(super::super::args::Usage(
+            "--arch must specify at least one architecture".into(),
+        ));
+    }
+    Ok(arches)
+}
+
+fn read_json_object_with_live_fleet(
+    input_path: &str,
+    io_error_code: &str,
+    input_error_code: &str,
+) -> Result<serde_json::Value, serde_json::Value> {
+    let raw = std::fs::read_to_string(input_path).map_err(|error| {
+        serde_json::json!({
+            "code": io_error_code,
+            "error": format!("failed to read {input_path}: {error}"),
+        })
+    })?;
+    let mut value: serde_json::Value = serde_json::from_str(&raw).map_err(|error| {
+        serde_json::json!({
+            "code": input_error_code,
+            "error": format!("invalid plan input JSON: {error}"),
+        })
+    })?;
+    let Some(obj) = value.as_object_mut() else {
+        return Err(serde_json::json!({
+            "code": input_error_code,
+            "error": "plan input JSON must be an object",
+        }));
+    };
+    obj.insert("use_live_fleet".to_owned(), serde_json::json!(true));
+    Ok(value)
+}
+
+pub(in crate::service::cmd) fn parse_speculative_plan_live(
+    arguments: &[String],
+) -> Result<Result<super::super::args::ParsedRequest, serde_json::Value>, super::super::args::Usage>
+{
+    if arguments.iter().any(|arg| arg.as_str() == "--local") {
+        return Err(super::super::args::Usage(
+            "speculative-plan accepts either --local or --live, not both".into(),
+        ));
+    }
+    let filtered = strip_live_flag(arguments)?;
+    let parsed = super::super::args::flags(
+        &filtered,
+        &[],
+        &[
+            "--rev",
+            "--arch",
+            "--repo",
+            "--change-id",
+            "--input",
+            "--server",
+        ],
+    )?;
+    let has_rev = parsed.contains_key("--rev");
+    let has_input = parsed.contains_key("--input");
+    if has_rev && has_input {
+        return Err(super::super::args::Usage(
+            "speculative-plan --live accepts either --rev or --input, not both".into(),
+        ));
+    }
+    if !has_rev && !has_input {
+        return Err(super::super::args::Usage(
+            "speculative-plan --live requires --rev <REV> or --input <PATH>".into(),
+        ));
+    }
+    let server = parsed.get("--server").cloned();
+    if has_input {
+        if parsed.contains_key("--arch")
+            || parsed.contains_key("--repo")
+            || parsed.contains_key("--change-id")
+        {
+            return Err(super::super::args::Usage(
+                "--arch, --repo, and --change-id cannot be combined with --input".into(),
+            ));
+        }
+        let input_path = super::super::args::required(&parsed, "--input")?;
+        let body = match read_json_object_with_live_fleet(
+            &input_path,
+            "fleet_speculative_io",
+            "fleet_speculative_input",
+        ) {
+            Ok(body) => body,
+            Err(error) => return Ok(Err(error)),
+        };
+        return Ok(Ok(super::super::args::ParsedRequest {
+            server,
+            method: "POST",
+            path: "/v1/fleet/speculative-plan".to_owned(),
+            body: Some(body),
+        }));
+    }
+
+    let rev = super::super::args::required(&parsed, "--rev")?;
+    if rev.is_empty()
+        || rev
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(super::super::args::Usage(
+            "--rev must be a non-empty revision token without whitespace".into(),
+        ));
+    }
+    let mut body = serde_json::json!({
+        "commit_rev": rev,
+        "use_live_fleet": true,
+    });
+    if let Some(raw_arches) = parsed.get("--arch") {
+        let arches = parse_arch_csv(raw_arches)?;
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("arches".to_owned(), serde_json::json!(arches));
+        }
+    }
+    if let Some(repo) = parsed.get("--repo") {
+        if repo.is_empty()
+            || repo
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err(super::super::args::Usage(
+                "--repo must be a non-empty OWNER/REPO token".into(),
+            ));
+        }
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("repo".to_owned(), serde_json::json!(repo));
+        }
+    }
+    if let Some(change_id) = parsed.get("--change-id") {
+        if change_id.is_empty()
+            || change_id
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err(super::super::args::Usage(
+                "--change-id must be a non-empty token".into(),
+            ));
+        }
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("change_id".to_owned(), serde_json::json!(change_id));
+        }
+    }
+
+    Ok(Ok(super::super::args::ParsedRequest {
+        server,
+        method: "POST",
+        path: "/v1/fleet/speculative-plan".to_owned(),
+        body: Some(body),
+    }))
+}
+
+pub(in crate::service::cmd) fn parse_canary_plan_live(
+    arguments: &[String],
+) -> Result<Result<super::super::args::ParsedRequest, serde_json::Value>, super::super::args::Usage>
+{
+    if arguments.iter().any(|arg| arg.as_str() == "--local") {
+        return Err(super::super::args::Usage(
+            "canary-plan accepts either --local or --live, not both".into(),
+        ));
+    }
+    let filtered = strip_live_flag(arguments)?;
+    let parsed = super::super::args::flags(&filtered, &["--input"], &["--server"])?;
+    let input_path = super::super::args::required(&parsed, "--input")?;
+    let body = match read_json_object_with_live_fleet(
+        &input_path,
+        "fleet_canary_io",
+        "fleet_canary_input",
+    ) {
+        Ok(body) => body,
+        Err(error) => return Ok(Err(error)),
+    };
+    Ok(Ok(super::super::args::ParsedRequest {
+        server: parsed.get("--server").cloned(),
+        method: "POST",
+        path: "/v1/fleet/canary-plan".to_owned(),
+        body: Some(body),
+    }))
+}
+
+pub(in crate::service::cmd) fn run_speculative_plan(
+    arguments: &[String],
+) -> Result<i32, super::super::args::Usage> {
+    let has_local = arguments.iter().any(|arg| arg.as_str() == "--local");
+    let has_live = arguments.iter().any(|arg| arg.as_str() == "--live");
+    match (has_local, has_live) {
+        (true, true) => Err(super::super::args::Usage(
+            "speculative-plan accepts either --local or --live, not both".into(),
+        )),
+        (true, false) => run_speculative_plan_local(arguments),
+        (false, true) => match parse_speculative_plan_live(arguments)? {
+            Ok(request) => super::super::transport::execute_parsed(request),
+            Err(error) => Ok(super::super::transport::refused(&error)),
+        },
+        (false, false) => Err(super::super::args::Usage(
+            "speculative-plan requires --local --input <PATH> or --live --rev <REV> [--arch <ARCHES>] [--server <URL>]".into(),
+        )),
+    }
+}
+
+pub(in crate::service::cmd) fn run_canary_plan(
+    arguments: &[String],
+) -> Result<i32, super::super::args::Usage> {
+    let has_local = arguments.iter().any(|arg| arg.as_str() == "--local");
+    let has_live = arguments.iter().any(|arg| arg.as_str() == "--live");
+    match (has_local, has_live) {
+        (true, true) => Err(super::super::args::Usage(
+            "canary-plan accepts either --local or --live, not both".into(),
+        )),
+        (true, false) => run_canary_plan_local(arguments),
+        (false, true) => match parse_canary_plan_live(arguments)? {
+            Ok(request) => super::super::transport::execute_parsed(request),
+            Err(error) => Ok(super::super::transport::refused(&error)),
+        },
+        (false, false) => Err(super::super::args::Usage(
+            "canary-plan requires --local --input <PATH> or --live --input <PATH> [--server <URL>]"
+                .into(),
+        )),
     }
 }

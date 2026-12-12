@@ -1,0 +1,1033 @@
+//! Bounded, config-gated autonomous speculative-build & watchdog-probe
+//! reconciliation loop inside [`super::Dispatcher`].
+//!
+//! Reuses Wave 30's live Kiln fleet hydration (`POST /v1/fleet/speculative-plan`
+//! and `POST /v1/fleet/canary-plan` with `use_live_fleet: true`) in-process via
+//! [`crate::api::Service::route_with_principal`] so:
+//! - New target revisions trigger exactly one deterministic multi-arch
+//!   speculative build plan (`x86_64-linux`, `aarch64-linux`) while duplicate
+//!   ticks on the same revision are clean no-ops.
+//! - Paused, offline, draining, tainted, or Kiln-claim-fenced hosts are excluded
+//!   from speculative builder assignment and halt canary promotion fail-closed.
+//! - Reported `onix-watchdog` probes are evaluated fail-closed through
+//!   [`kiln_fleet_core::canary_rollout::evaluate_watchdog_health_gate`] to emit
+//!   deterministic `AdvanceNextWave` / `HoldAndRetry` / `AutoRollback` actions.
+
+/// Hard bound on retained recent watchdog health-gate evaluation records.
+pub const MAX_RETAINED_ROLLOUT_EVALUATIONS: usize = 64;
+
+/// Default repository identifier when none is explicitly provided in a tick input.
+const DEFAULT_AUTONOMOUS_ROLLOUT_REPO: &str = "onixcomputer/onix-core";
+
+/// Input supplied to one autonomous speculative-build & watchdog-probe tick.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RolloutTickInput {
+    /// Repository identifier (defaults to `onixcomputer/onix-core`).
+    pub repo: Option<String>,
+    /// Optional `jj` change identifier (defaults to `target_rev`).
+    pub change_id: Option<String>,
+    /// Target commit revision to plan speculatively (deduped against
+    /// [`AutonomousRolloutState::last_speculative_rev`]).
+    pub target_rev: Option<String>,
+    /// Optional explicit affected hosts. When empty, derived deterministically
+    /// from the live hydrated fleet builders filtered by `target_arches`.
+    pub affected_hosts: Vec<kiln_fleet_core::speculative_build::AffectedHost>,
+    /// Optional target architecture filter (defaults to both `x86_64-linux` and
+    /// `aarch64-linux`).
+    pub target_arches: Vec<kiln_fleet_core::speculative_build::TargetArch>,
+    /// Already-cached `(commit_sha, target_host)` closures in Iroh CAS.
+    pub cached_closures: Vec<kiln_fleet_core::speculative_build::CachedClosure>,
+    /// Optional CAS publish target override.
+    pub default_cas_publish_target: Option<String>,
+    /// Optional incoming `onix-watchdog` health probes to evaluate fail-closed.
+    pub watchdog_probes: Vec<kiln_fleet_core::canary_rollout::WatchdogHealthProbe>,
+    /// Optional watchdog health-gate policy bounds.
+    pub watchdog_policy: Option<kiln_fleet_core::canary_rollout::WatchdogGatePolicy>,
+    /// Optional canary rollout plan to gate against live fleet readiness.
+    pub canary_plan: Option<kiln_fleet_core::canary_rollout::RolloutPlan>,
+    /// Optional rollout events applied to `canary_plan` under live fleet gating.
+    pub canary_events: Vec<kiln_fleet_core::canary_rollout::RolloutEvent>,
+}
+
+/// Bounded revision-dedup and evaluation telemetry owned by [`super::Dispatcher`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AutonomousRolloutState {
+    /// Config gate: disabled by default so default `Dispatcher::tick` loops have
+    /// zero unexpected side effects.
+    pub enabled: bool,
+    /// Last commit revision already planned speculatively (idempotent per-rev dedup).
+    pub last_speculative_rev: Option<String>,
+    /// Total speculative build plans produced across ticks.
+    pub speculative_plans_total: u64,
+    /// Total duplicate-revision ticks skipped as clean no-ops.
+    pub speculative_dedup_skips_total: u64,
+    /// Total `onix-watchdog` probes evaluated across ticks.
+    pub watchdog_probes_evaluated_total: u64,
+    /// Total `AdvanceNextWave` actions emitted by watchdog evaluation.
+    pub watchdog_advances_total: u64,
+    /// Total `HoldAndRetry` actions emitted by watchdog evaluation.
+    pub watchdog_holds_total: u64,
+    /// Total `AutoRollback` actions emitted by watchdog evaluation.
+    pub watchdog_rollbacks_total: u64,
+    /// Bounded FIFO history of recent watchdog evaluations.
+    pub recent_watchdog_evaluations:
+        std::collections::VecDeque<kiln_fleet_core::canary_rollout::WatchdogGateEvaluation>,
+    /// Optional queued tick input consumed on the next enabled `Dispatcher::tick`.
+    pub pending_input: Option<RolloutTickInput>,
+}
+
+impl AutonomousRolloutState {
+    fn record_watchdog_evaluation(
+        &mut self,
+        evaluation: kiln_fleet_core::canary_rollout::WatchdogGateEvaluation,
+    ) {
+        self.watchdog_probes_evaluated_total =
+            self.watchdog_probes_evaluated_total.saturating_add(1);
+        match evaluation.action {
+            kiln_fleet_core::canary_rollout::WatchdogRolloutAction::AdvanceNextWave => {
+                self.watchdog_advances_total = self.watchdog_advances_total.saturating_add(1);
+            }
+            kiln_fleet_core::canary_rollout::WatchdogRolloutAction::HoldAndRetry { .. } => {
+                self.watchdog_holds_total = self.watchdog_holds_total.saturating_add(1);
+            }
+            kiln_fleet_core::canary_rollout::WatchdogRolloutAction::AutoRollback => {
+                self.watchdog_rollbacks_total = self.watchdog_rollbacks_total.saturating_add(1);
+            }
+        }
+        while self.recent_watchdog_evaluations.len() >= MAX_RETAINED_ROLLOUT_EVALUATIONS {
+            let _ = self.recent_watchdog_evaluations.pop_front();
+        }
+        self.recent_watchdog_evaluations.push_back(evaluation);
+    }
+}
+
+/// Deterministic report returned by one autonomous rollout reconciliation step.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RolloutTickReport {
+    pub observed_ms: u64,
+    /// Revision evaluated in this tick, if any.
+    pub target_rev: Option<String>,
+    /// True when `target_rev` matched `last_speculative_rev` and was skipped as a no-op.
+    pub speculative_skipped_duplicate: bool,
+    /// Speculative build plan produced on a new revision (`None` if no rev or duplicate).
+    pub speculative_plan: Option<kiln_fleet_core::speculative_build::SpeculativeBuildPlan>,
+    /// Live hydrated builder summary returned by Wave 30's fleet hydration.
+    pub speculative_live_fleet: Option<serde_json::Value>,
+    /// Watchdog health-gate evaluations for every probe in `input.watchdog_probes`.
+    pub watchdog_evaluations: Vec<kiln_fleet_core::canary_rollout::WatchdogGateEvaluation>,
+    /// Deterministic `(host, action)` pairs derived from `watchdog_evaluations`.
+    pub watchdog_actions: Vec<(
+        String,
+        kiln_fleet_core::canary_rollout::WatchdogRolloutAction,
+    )>,
+    /// Optional live-gated canary plan evaluation result (when `canary_plan` is supplied).
+    pub canary_evaluation: Option<serde_json::Value>,
+}
+
+impl super::Dispatcher {
+    /// Enable or disable the bounded autonomous rollout reconciliation step
+    /// during [`Self::tick`]. Disabled by default for backwards compatibility.
+    pub fn set_autonomous_rollout_enabled(&mut self, is_enabled: bool) {
+        self.rollout_state.enabled = is_enabled;
+    }
+
+    /// Queue one [`RolloutTickInput`] to be consumed on the next enabled
+    /// [`Self::tick`].
+    pub fn queue_rollout_tick_input(&mut self, input: RolloutTickInput) {
+        self.rollout_state.pending_input = Some(input);
+    }
+
+    /// Inspect bounded autonomous rollout state and telemetry.
+    #[must_use]
+    pub const fn rollout_state(&self) -> &AutonomousRolloutState {
+        &self.rollout_state
+    }
+
+    /// Most recently planned speculative commit revision, if any.
+    #[must_use]
+    pub fn last_speculative_rev(&self) -> Option<&str> {
+        self.rollout_state.last_speculative_rev.as_deref()
+    }
+
+    /// Execute one bounded autonomous speculative-build & watchdog-probe
+    /// reconciliation step against the live [`crate::api::Service`] fleet
+    /// snapshot.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if live speculative or canary planning fails closed
+    /// (without advancing `last_speculative_rev`).
+    pub fn autonomous_rollout_reconcile(
+        &mut self,
+        input: &RolloutTickInput,
+        now_ms: u64,
+    ) -> Result<RolloutTickReport, String> {
+        run_autonomous_rollout_reconcile(&self.service, &mut self.rollout_state, input, now_ms)
+    }
+
+    /// Config-gated autonomous rollout step invoked inside [`Self::tick`].
+    ///
+    /// No-op unless [`AutonomousRolloutState::enabled`] is `true`.
+    pub(super) fn autonomous_rollout_step(&mut self, now_ms: u64, is_autonomous_reconcile: bool) {
+        if !self.rollout_state.enabled {
+            return;
+        }
+        let input = if let Some(queued) = self.rollout_state.pending_input.take() {
+            queued
+        } else if is_autonomous_reconcile {
+            let Some(detected_rev) = detect_latest_target_rev(&mut self.store) else {
+                return;
+            };
+            RolloutTickInput {
+                target_rev: Some(detected_rev),
+                ..RolloutTickInput::default()
+            }
+        } else {
+            return;
+        };
+        if let Err(error) =
+            run_autonomous_rollout_reconcile(&self.service, &mut self.rollout_state, &input, now_ms)
+        {
+            crate::log::warn(
+                "dispatch.autonomous_rollout_failed",
+                serde_json::json!({ "observed_ms": now_ms, "error": error }),
+            );
+        }
+    }
+}
+
+fn detect_latest_target_rev(store: &mut kiln_implementer::Implementer) -> Option<String> {
+    let state = store.fleet_state().ok()?;
+    state
+        .machine_specs
+        .values()
+        .filter(|spec| !spec.target_rev.trim().is_empty())
+        .max_by(|a, b| {
+            a.updated_ms
+                .cmp(&b.updated_ms)
+                .then_with(|| a.machine.cmp(&b.machine))
+        })
+        .map(|spec| spec.target_rev.clone())
+}
+
+fn coordinator_principal(machine: &str) -> kiln_fleet_core::multi_user::PrincipalIdentity {
+    kiln_fleet_core::multi_user::PrincipalIdentity {
+        machine: machine.to_owned(),
+        user_login: None,
+        token_id: None,
+        role: kiln_fleet_core::tokens::TokenRole::Admin,
+        allowed_repos: vec!["*".to_owned()],
+    }
+}
+
+fn route_live_json_post(
+    service: &crate::api::Service,
+    principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
+    path: &str,
+    payload: &serde_json::Value,
+    now_ms: u64,
+) -> Result<serde_json::Value, String> {
+    let body = serde_json::to_vec(payload)
+        .map_err(|error| format!("failed to serialize {path} payload: {error}"))?;
+    let request = crate::http::Request::new("POST".to_owned(), path.to_owned(), None, body);
+    let response = service.route_with_principal(principal, &request, now_ms);
+    if response.status != 200 {
+        return Err(format!(
+            "{path} rejected with HTTP {}: {}",
+            response.status, response.body
+        ));
+    }
+    Ok(response.body)
+}
+
+fn build_live_speculative_payload(rev: &str, input: &RolloutTickInput) -> serde_json::Value {
+    let repo = input
+        .repo
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(DEFAULT_AUTONOMOUS_ROLLOUT_REPO);
+    let change_id = input
+        .change_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(rev);
+    let mut payload = if input.affected_hosts.is_empty() {
+        let mut obj = serde_json::json!({
+            "commit_rev": rev,
+            "repo": repo,
+            "change_id": change_id,
+            "use_live_fleet": true,
+            "cached_closures": input.cached_closures,
+        });
+        if !input.target_arches.is_empty()
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert("arches".to_owned(), serde_json::json!(input.target_arches));
+        }
+        obj
+    } else {
+        let mut obj = serde_json::json!({
+            "commit": {
+                "repo": repo,
+                "change_id": change_id,
+                "commit_sha": rev,
+                "affected_hosts": input.affected_hosts,
+            },
+            "use_live_fleet": true,
+            "cached_closures": input.cached_closures,
+        });
+        if !input.target_arches.is_empty()
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert("arches".to_owned(), serde_json::json!(input.target_arches));
+        }
+        obj
+    };
+    if let Some(cas_target) = &input.default_cas_publish_target
+        && let Some(map) = payload.as_object_mut()
+    {
+        map.insert(
+            "default_cas_publish_target".to_owned(),
+            serde_json::json!(cas_target),
+        );
+    }
+    payload
+}
+
+fn decode_speculative_plan_response(
+    response: &serde_json::Value,
+) -> Result<
+    (
+        kiln_fleet_core::speculative_build::SpeculativeBuildPlan,
+        Option<serde_json::Value>,
+    ),
+    String,
+> {
+    let repo = response
+        .get("repo")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "live speculative-plan response missing `repo`".to_owned())?
+        .to_owned();
+    let change_id = response
+        .get("change_id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "live speculative-plan response missing `change_id`".to_owned())?
+        .to_owned();
+    let commit_sha = response
+        .get("commit_sha")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "live speculative-plan response missing `commit_sha`".to_owned())?
+        .to_owned();
+    let jobs: Vec<kiln_fleet_core::speculative_build::SpeculativeBuildJob> =
+        serde_json::from_value(
+            response
+                .get("jobs")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!([])),
+        )
+        .map_err(|error| format!("invalid speculative-plan jobs payload: {error}"))?;
+    let skipped: Vec<kiln_fleet_core::speculative_build::SkippedHostBuild> =
+        serde_json::from_value(
+            response
+                .get("skipped")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!([])),
+        )
+        .map_err(|error| format!("invalid speculative-plan skipped payload: {error}"))?;
+    let live_fleet = response.get("live_fleet").cloned();
+    Ok((
+        kiln_fleet_core::speculative_build::SpeculativeBuildPlan {
+            repo,
+            change_id,
+            commit_sha,
+            jobs,
+            skipped,
+        },
+        live_fleet,
+    ))
+}
+
+fn run_autonomous_rollout_reconcile(
+    service: &crate::api::Service,
+    state: &mut AutonomousRolloutState,
+    input: &RolloutTickInput,
+    now_ms: u64,
+) -> Result<RolloutTickReport, String> {
+    let principal = coordinator_principal(&service.config.machine);
+    let mut report = RolloutTickReport {
+        observed_ms: now_ms,
+        ..RolloutTickReport::default()
+    };
+
+    // 1. Idempotent per-revision speculative build planning over live hydrated builders.
+    if let Some(rev) = input
+        .target_rev
+        .as_deref()
+        .map(str::trim)
+        .filter(|rev| !rev.is_empty())
+    {
+        report.target_rev = Some(rev.to_owned());
+        if state.last_speculative_rev.as_deref() == Some(rev) {
+            report.speculative_skipped_duplicate = true;
+            state.speculative_dedup_skips_total =
+                state.speculative_dedup_skips_total.saturating_add(1);
+        } else {
+            let payload = build_live_speculative_payload(rev, input);
+            let body = route_live_json_post(
+                service,
+                &principal,
+                "/v1/fleet/speculative-plan",
+                &payload,
+                now_ms,
+            )?;
+            let (plan, live_fleet) = decode_speculative_plan_response(&body)?;
+            state.last_speculative_rev = Some(rev.to_owned());
+            state.speculative_plans_total = state.speculative_plans_total.saturating_add(1);
+            crate::log::info(
+                "dispatch.autonomous_speculative_plan",
+                serde_json::json!({
+                    "observed_ms": now_ms,
+                    "commit_sha": plan.commit_sha,
+                    "job_count": plan.jobs.len(),
+                    "skipped_count": plan.skipped.len(),
+                }),
+            );
+            report.speculative_plan = Some(plan);
+            report.speculative_live_fleet = live_fleet;
+        }
+    }
+
+    // 2. Fail-closed `onix-watchdog` health-gate evaluation on reported probes.
+    let policy = input.watchdog_policy.clone().unwrap_or_default();
+    for probe in &input.watchdog_probes {
+        let evaluation =
+            kiln_fleet_core::canary_rollout::evaluate_watchdog_health_gate(probe, &policy);
+        report
+            .watchdog_actions
+            .push((evaluation.host.clone(), evaluation.action));
+        state.record_watchdog_evaluation(evaluation.clone());
+        report.watchdog_evaluations.push(evaluation);
+    }
+
+    // 3. Optional live-gated canary promotion evaluation reusing Wave 30 live host hydration.
+    if let Some(canary_plan) = &input.canary_plan {
+        let mut payload = serde_json::json!({
+            "use_live_fleet": true,
+            "plan": canary_plan,
+            "events": input.canary_events,
+            "watchdog_probes": input.watchdog_probes,
+        });
+        if let Some(policy_override) = &input.watchdog_policy
+            && let Some(map) = payload.as_object_mut()
+        {
+            map.insert(
+                "watchdog_policy".to_owned(),
+                serde_json::json!(policy_override),
+            );
+        }
+        let body = route_live_json_post(
+            service,
+            &principal,
+            "/v1/fleet/canary-plan",
+            &payload,
+            now_ms,
+        )?;
+        report.canary_evaluation = Some(body);
+    }
+
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_RETAINED_ROLLOUT_EVALUATIONS, RolloutTickInput};
+    use crate::orchestrate::runner::cycle::Dispatcher;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    struct TestFleet {
+        _dir: tempfile::TempDir,
+        service: std::sync::Arc<crate::api::Service>,
+        dispatcher: Dispatcher,
+    }
+
+    fn spawn_multi_arch_dispatcher() -> TestResult<TestFleet> {
+        let dir = tempfile::tempdir()?;
+        let enrollment = kiln_impl_core::Enrollment {
+            repositories: std::collections::BTreeSet::from(["onixcomputer/onix-core".to_owned()]),
+            actors: std::collections::BTreeSet::from(["operator".to_owned()]),
+        };
+        std::fs::write(
+            dir.path().join("enrollment.json"),
+            serde_json::to_vec(&enrollment)?,
+        )?;
+        let ep_aspen1 = "1111111111111111111111111111111111111111111111111111111111111111";
+        let ep_aspen2 = "2222222222222222222222222222222222222222222222222222222222222222";
+        let ep_mac_pro = "3333333333333333333333333333333333333333333333333333333333333333";
+        let cfg_json = serde_json::json!({
+            "schema": "kiln.fleet.v1",
+            "machine": "britton-desktop",
+            "listen": ["127.0.0.1:0"],
+            "peers": {
+                "aspen1.tail.ts.net": "aspen1",
+                "aspen2.tail.ts.net": "aspen2",
+                "britton-mac-pro.tail.ts.net": "britton-mac-pro"
+            },
+            "iroh_peers": {
+                ep_aspen1: "aspen1",
+                ep_aspen2: "aspen2",
+                ep_mac_pro: "britton-mac-pro"
+            },
+            "operators": ["britton-desktop"],
+            "tailscale": "/run/current-system/sw/bin/tailscale",
+            "implementer": {
+                "database": dir.path().join("implementer.sqlite"),
+                "enrollment": dir.path().join("enrollment.json"),
+            },
+            "inventory": dir.path().join("inventory.json"),
+            "swarm": null,
+            "capture": null,
+            "policy": {},
+            "dispatch": { "enabled": false, "kinds": [] },
+            "authority_operator": "britton-desktop",
+        });
+        let parsed = crate::config::FleetConfig::from_json(&serde_json::to_vec(&cfg_json)?)?;
+        let service = std::sync::Arc::new(crate::api::Service::new(parsed)?);
+        let mut dispatcher = Dispatcher::new(std::sync::Arc::clone(&service))?;
+        dispatcher.set_pressure_sampling_enabled(false);
+        Ok(TestFleet {
+            _dir: dir,
+            service,
+            dispatcher,
+        })
+    }
+
+    fn route_operator_post(
+        service: &crate::api::Service,
+        path: &str,
+        body: &serde_json::Value,
+        now_ms: u64,
+    ) -> TestResult<serde_json::Value> {
+        let principal = super::coordinator_principal(&service.config.machine);
+        let req = crate::http::Request::new(
+            "POST".to_owned(),
+            path.to_owned(),
+            None,
+            serde_json::to_vec(body)?,
+        );
+        let resp = service.route_with_principal(&principal, &req, now_ms);
+        if !(200..300).contains(&resp.status) {
+            return Err(format!("{path} failed ({}): {}", resp.status, resp.body).into());
+        }
+        Ok(resp.body)
+    }
+
+    fn report_healthy_host(
+        service: &crate::api::Service,
+        machine: &str,
+        rev: &str,
+        generation: u64,
+        now_ms: u64,
+    ) -> TestResult {
+        let payload = serde_json::json!({
+            "observed_rev": rev,
+            "observed_generation": generation,
+            "system_path": format!("/nix/store/00000000000000000000000000000000-nixos-system-{machine}"),
+            "conditions": [
+                {
+                    "kind": "ready",
+                    "status": "true",
+                    "observed_generation": generation,
+                    "reason": "systemd ready",
+                    "updated_ms": now_ms
+                },
+                {
+                    "kind": "smoke_passed",
+                    "status": "true",
+                    "observed_generation": generation,
+                    "reason": "onix-watchdog green",
+                    "updated_ms": now_ms
+                }
+            ]
+        });
+        let _ = route_operator_post(
+            service,
+            &format!("/v1/machines/{machine}/status"),
+            &payload,
+            now_ms,
+        )?;
+        Ok(())
+    }
+
+    fn three_wave_plan(fence_epoch: u64) -> kiln_fleet_core::canary_rollout::RolloutPlan {
+        let gates = kiln_fleet_core::canary_rollout::HealthGate::standard_fleet_gates();
+        kiln_fleet_core::canary_rollout::RolloutPlan {
+            rollout_id: "rollout-wave31-loop".to_owned(),
+            commit_sha: "rev-wave31-001".to_owned(),
+            fence_epoch,
+            waves: vec![
+                kiln_fleet_core::canary_rollout::RolloutWave {
+                    name: "wave0-canary-aspen2".to_owned(),
+                    hosts: vec![kiln_fleet_core::canary_rollout::RolloutHostTarget {
+                        host: "aspen2".to_owned(),
+                        previous_generation: "/nix/var/nix/profiles/system-41-link".to_owned(),
+                    }],
+                    required_health_gates: gates.clone(),
+                    watchdog_timeout_ms: 60_000,
+                },
+                kiln_fleet_core::canary_rollout::RolloutWave {
+                    name: "wave1-aspen1".to_owned(),
+                    hosts: vec![kiln_fleet_core::canary_rollout::RolloutHostTarget {
+                        host: "aspen1".to_owned(),
+                        previous_generation: "/nix/var/nix/profiles/system-52-link".to_owned(),
+                    }],
+                    required_health_gates: gates.clone(),
+                    watchdog_timeout_ms: 60_000,
+                },
+                kiln_fleet_core::canary_rollout::RolloutWave {
+                    name: "wave2-britton-mac-pro".to_owned(),
+                    hosts: vec![kiln_fleet_core::canary_rollout::RolloutHostTarget {
+                        host: "britton-mac-pro".to_owned(),
+                        previous_generation: "/nix/var/nix/profiles/system-18-link".to_owned(),
+                    }],
+                    required_health_gates: gates,
+                    watchdog_timeout_ms: 90_000,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn new_rev_triggers_single_multi_arch_speculative_plan_and_dedups_second_tick() -> TestResult {
+        let mut fleet = spawn_multi_arch_dispatcher()?;
+        let now_ms = 1_770_000_000_000;
+        report_healthy_host(&fleet.service, "britton-desktop", "base-rev", 10, now_ms)?;
+        report_healthy_host(&fleet.service, "aspen1", "base-rev", 52, now_ms)?;
+        report_healthy_host(&fleet.service, "aspen2", "base-rev", 41, now_ms)?;
+        report_healthy_host(&fleet.service, "britton-mac-pro", "base-rev", 18, now_ms)?;
+
+        let tick1_input = RolloutTickInput {
+            target_rev: Some("rev-wave31-aaa".to_owned()),
+            ..RolloutTickInput::default()
+        };
+        let report1 = fleet
+            .dispatcher
+            .autonomous_rollout_reconcile(&tick1_input, now_ms)?;
+        assert!(!report1.speculative_skipped_duplicate);
+        assert_eq!(report1.target_rev.as_deref(), Some("rev-wave31-aaa"));
+        let plan1 = report1
+            .speculative_plan
+            .as_ref()
+            .ok_or("expected speculative plan on first rev")?;
+        assert_eq!(plan1.commit_sha, "rev-wave31-aaa");
+        assert!(plan1.skipped.is_empty());
+        assert_eq!(plan1.jobs.len(), 4);
+        assert!(
+            plan1.jobs.iter().any(|job| job.target_arch
+                == kiln_fleet_core::speculative_build::TargetArch::X86_64Linux),
+            "expected x86_64-linux speculative build job"
+        );
+        assert!(
+            plan1.jobs.iter().any(|job| job.target_arch
+                == kiln_fleet_core::speculative_build::TargetArch::Aarch64Linux
+                && job.assigned_builder == "britton-mac-pro"),
+            "expected aarch64-linux speculative build job on britton-mac-pro"
+        );
+        assert_eq!(
+            fleet.dispatcher.last_speculative_rev(),
+            Some("rev-wave31-aaa")
+        );
+        assert_eq!(fleet.dispatcher.rollout_state().speculative_plans_total, 1);
+        assert_eq!(
+            fleet
+                .dispatcher
+                .rollout_state()
+                .speculative_dedup_skips_total,
+            0
+        );
+
+        // Second tick on the SAME revision must be a clean no-op!
+        let report2 = fleet
+            .dispatcher
+            .autonomous_rollout_reconcile(&tick1_input, now_ms + 5_000)?;
+        assert!(report2.speculative_skipped_duplicate);
+        assert!(report2.speculative_plan.is_none());
+        assert!(report2.speculative_live_fleet.is_none());
+        assert_eq!(fleet.dispatcher.rollout_state().speculative_plans_total, 1);
+        assert_eq!(
+            fleet
+                .dispatcher
+                .rollout_state()
+                .speculative_dedup_skips_total,
+            1
+        );
+
+        // Advancing to a NEW revision triggers a fresh speculative plan.
+        let tick3_input = RolloutTickInput {
+            target_rev: Some("rev-wave31-bbb".to_owned()),
+            ..RolloutTickInput::default()
+        };
+        let report3 = fleet
+            .dispatcher
+            .autonomous_rollout_reconcile(&tick3_input, now_ms + 10_000)?;
+        assert!(!report3.speculative_skipped_duplicate);
+        assert_eq!(
+            report3
+                .speculative_plan
+                .as_ref()
+                .map(|p| p.commit_sha.as_str()),
+            Some("rev-wave31-bbb")
+        );
+        assert_eq!(
+            fleet.dispatcher.last_speculative_rev(),
+            Some("rev-wave31-bbb")
+        );
+        assert_eq!(fleet.dispatcher.rollout_state().speculative_plans_total, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn watchdog_probes_emit_advance_hold_and_fail_closed_auto_rollback() -> TestResult {
+        let mut fleet = spawn_multi_arch_dispatcher()?;
+        let now_ms = 1_770_000_000_000;
+
+        let policy = kiln_fleet_core::canary_rollout::WatchdogGatePolicy {
+            max_probe_age_secs: 60,
+            expected_generation_digest: Some("sha256:gen42".to_owned()),
+            max_degraded_retries: 2,
+        };
+        let healthy = kiln_fleet_core::canary_rollout::WatchdogHealthProbe {
+            host: "aspen2".to_owned(),
+            systemd_units_active: true,
+            failed_units: Vec::new(),
+            creds_agent_healthy: true,
+            vault_unsealed: true,
+            tailscale_reachable: true,
+            generation_digest: Some("sha256:gen42".to_owned()),
+            expected_generation_digest: None,
+            probe_age_secs: 5,
+            max_probe_age_secs: None,
+            retry_attempt: 0,
+        };
+        let degraded = kiln_fleet_core::canary_rollout::WatchdogHealthProbe {
+            host: "aspen1".to_owned(),
+            systemd_units_active: false,
+            failed_units: vec!["onix-creds-agent.service".to_owned()],
+            creds_agent_healthy: false,
+            vault_unsealed: true,
+            tailscale_reachable: true,
+            generation_digest: Some("sha256:gen42".to_owned()),
+            expected_generation_digest: None,
+            probe_age_secs: 8,
+            max_probe_age_secs: None,
+            retry_attempt: 0,
+        };
+        let stale = kiln_fleet_core::canary_rollout::WatchdogHealthProbe {
+            host: "aspen2-stale".to_owned(),
+            probe_age_secs: 95,
+            ..healthy.clone()
+        };
+        let vault_sealed = kiln_fleet_core::canary_rollout::WatchdogHealthProbe {
+            host: "aspen2-sealed".to_owned(),
+            vault_unsealed: false,
+            ..healthy.clone()
+        };
+        let digest_mismatch = kiln_fleet_core::canary_rollout::WatchdogHealthProbe {
+            host: "aspen2-mismatch".to_owned(),
+            generation_digest: Some("sha256:wrong-gen41".to_owned()),
+            ..healthy.clone()
+        };
+
+        let input = RolloutTickInput {
+            watchdog_probes: vec![healthy, degraded, stale, vault_sealed, digest_mismatch],
+            watchdog_policy: Some(policy),
+            ..RolloutTickInput::default()
+        };
+        let report = fleet
+            .dispatcher
+            .autonomous_rollout_reconcile(&input, now_ms)?;
+        assert_eq!(report.watchdog_evaluations.len(), 5);
+        assert_eq!(
+            report.watchdog_actions,
+            vec![
+                (
+                    "aspen2".to_owned(),
+                    kiln_fleet_core::canary_rollout::WatchdogRolloutAction::AdvanceNextWave,
+                ),
+                (
+                    "aspen1".to_owned(),
+                    kiln_fleet_core::canary_rollout::WatchdogRolloutAction::HoldAndRetry {
+                        next_attempt: 1,
+                        remaining_retries: 1,
+                    },
+                ),
+                (
+                    "aspen2-stale".to_owned(),
+                    kiln_fleet_core::canary_rollout::WatchdogRolloutAction::AutoRollback,
+                ),
+                (
+                    "aspen2-sealed".to_owned(),
+                    kiln_fleet_core::canary_rollout::WatchdogRolloutAction::AutoRollback,
+                ),
+                (
+                    "aspen2-mismatch".to_owned(),
+                    kiln_fleet_core::canary_rollout::WatchdogRolloutAction::AutoRollback,
+                ),
+            ]
+        );
+        let state = fleet.dispatcher.rollout_state();
+        assert_eq!(state.watchdog_probes_evaluated_total, 5);
+        assert_eq!(state.watchdog_advances_total, 1);
+        assert_eq!(state.watchdog_holds_total, 1);
+        assert_eq!(state.watchdog_rollbacks_total, 3);
+        assert_eq!(state.recent_watchdog_evaluations.len(), 5);
+
+        // Verify recent_watchdog_evaluations stays strictly bounded at MAX_RETAINED_ROLLOUT_EVALUATIONS.
+        for idx in 0..(MAX_RETAINED_ROLLOUT_EVALUATIONS + 10) {
+            let probe = kiln_fleet_core::canary_rollout::WatchdogHealthProbe {
+                host: format!("host-{idx}"),
+                systemd_units_active: true,
+                failed_units: Vec::new(),
+                creds_agent_healthy: true,
+                vault_unsealed: true,
+                tailscale_reachable: true,
+                generation_digest: None,
+                expected_generation_digest: None,
+                probe_age_secs: 1,
+                max_probe_age_secs: None,
+                retry_attempt: 0,
+            };
+            let _ = fleet.dispatcher.autonomous_rollout_reconcile(
+                &RolloutTickInput {
+                    watchdog_probes: vec![probe],
+                    ..RolloutTickInput::default()
+                },
+                now_ms + idx as u64,
+            )?;
+        }
+        assert_eq!(
+            fleet
+                .dispatcher
+                .rollout_state()
+                .recent_watchdog_evaluations
+                .len(),
+            MAX_RETAINED_ROLLOUT_EVALUATIONS
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn paused_and_fenced_hosts_excluded_from_speculative_dispatch_and_halt_canary_promotion()
+    -> TestResult {
+        let mut fleet = spawn_multi_arch_dispatcher()?;
+        let now_ms = 1_770_000_000_000;
+        report_healthy_host(&fleet.service, "britton-desktop", "base-rev", 10, now_ms)?;
+        report_healthy_host(&fleet.service, "aspen1", "base-rev", 52, now_ms)?;
+        report_healthy_host(&fleet.service, "aspen2", "base-rev", 41, now_ms)?;
+        report_healthy_host(&fleet.service, "britton-mac-pro", "base-rev", 18, now_ms)?;
+
+        // Pause aspen1 and acquire an active Kiln claim fence on britton-desktop system!
+        let _ = route_operator_post(
+            &fleet.service,
+            "/v1/machines/aspen1/pause",
+            &serde_json::json!({ "reason": "maintenance window" }),
+            now_ms,
+        )?;
+        let _ = route_operator_post(
+            &fleet.service,
+            "/v1/claims",
+            &serde_json::json!({
+                "scope": "britton-desktop system",
+                "purpose": "manual deploy hold",
+                "tool": "onix-deploy",
+                "session": "deploy-fence-wave31",
+                "lease_minutes": 15
+            }),
+            now_ms,
+        )?;
+
+        let healthy_aspen2_probe = kiln_fleet_core::canary_rollout::WatchdogHealthProbe {
+            host: "aspen2".to_owned(),
+            systemd_units_active: true,
+            failed_units: Vec::new(),
+            creds_agent_healthy: true,
+            vault_unsealed: true,
+            tailscale_reachable: true,
+            generation_digest: Some("sha256:gen42".to_owned()),
+            expected_generation_digest: None,
+            probe_age_secs: 3,
+            max_probe_age_secs: None,
+            retry_attempt: 0,
+        };
+        let policy = kiln_fleet_core::canary_rollout::WatchdogGatePolicy {
+            max_probe_age_secs: 60,
+            expected_generation_digest: Some("sha256:gen42".to_owned()),
+            max_degraded_retries: 0,
+        };
+
+        let input = RolloutTickInput {
+            target_rev: Some("rev-wave31-paused-fenced".to_owned()),
+            canary_plan: Some(three_wave_plan(300)),
+            canary_events: vec![
+                kiln_fleet_core::canary_rollout::RolloutEvent::Start { event_fence: 300 },
+                kiln_fleet_core::canary_rollout::RolloutEvent::FenceAcquired { event_fence: 300 },
+                kiln_fleet_core::canary_rollout::RolloutEvent::HostDeploySucceeded {
+                    event_fence: 300,
+                    wave_idx: 0,
+                    host: "aspen2".to_owned(),
+                },
+                kiln_fleet_core::canary_rollout::RolloutEvent::WatchdogProbeReported {
+                    event_fence: 300,
+                    wave_idx: 0,
+                    probe: healthy_aspen2_probe,
+                    policy: Some(policy),
+                },
+                kiln_fleet_core::canary_rollout::RolloutEvent::AdvanceWave { event_fence: 300 },
+            ],
+            ..RolloutTickInput::default()
+        };
+
+        let report = fleet
+            .dispatcher
+            .autonomous_rollout_reconcile(&input, now_ms)?;
+        let spec_plan = report
+            .speculative_plan
+            .as_ref()
+            .ok_or("expected speculative plan")?;
+        // Neither paused `aspen1` nor fenced `britton-desktop` may EVER be assigned as a builder.
+        for job in &spec_plan.jobs {
+            assert_ne!(
+                job.assigned_builder, "aspen1",
+                "paused aspen1 must be excluded from speculative dispatch"
+            );
+            assert_ne!(
+                job.assigned_builder, "britton-desktop",
+                "fenced britton-desktop must be excluded from speculative dispatch"
+            );
+            match job.target_arch {
+                kiln_fleet_core::speculative_build::TargetArch::X86_64Linux => {
+                    assert_eq!(job.assigned_builder, "aspen2");
+                }
+                kiln_fleet_core::speculative_build::TargetArch::Aarch64Linux => {
+                    assert_eq!(job.assigned_builder, "britton-mac-pro");
+                }
+            }
+        }
+
+        // Canary promotion onto Wave 1 (`aspen1`, paused) must halt fail-closed BEFORE deploy!
+        let canary = report
+            .canary_evaluation
+            .as_ref()
+            .ok_or("expected canary evaluation")?;
+        assert_eq!(
+            canary.pointer("/state/aborted_and_rolled_back/failed_wave"),
+            Some(&serde_json::json!(1))
+        );
+        assert_eq!(
+            canary.pointer("/state/aborted_and_rolled_back/failed_host"),
+            Some(&serde_json::json!("aspen1"))
+        );
+        assert_eq!(
+            canary.pointer("/live_fleet/blocked_hosts"),
+            Some(&serde_json::json!(["aspen1"]))
+        );
+        let cmds = canary
+            .get("commands")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("missing commands array")?;
+        assert!(
+            !cmds.iter().any(|cmd| {
+                cmd.pointer("/deploy_host/host")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("aspen1")
+            }),
+            "paused aspen1 must never receive deploy_host"
+        );
+
+        // A canary rollout targeting fenced `britton-desktop` in Wave 0 halts fail-closed immediately.
+        let fenced_plan = kiln_fleet_core::canary_rollout::RolloutPlan {
+            rollout_id: "rollout-wave31-fenced".to_owned(),
+            commit_sha: "rev-wave31-paused-fenced".to_owned(),
+            fence_epoch: 400,
+            waves: vec![kiln_fleet_core::canary_rollout::RolloutWave {
+                name: "wave0-desktop".to_owned(),
+                hosts: vec![kiln_fleet_core::canary_rollout::RolloutHostTarget {
+                    host: "britton-desktop".to_owned(),
+                    previous_generation: "/nix/var/nix/profiles/system-9-link".to_owned(),
+                }],
+                required_health_gates:
+                    kiln_fleet_core::canary_rollout::HealthGate::standard_fleet_gates(),
+                watchdog_timeout_ms: 60_000,
+            }],
+        };
+        let fenced_report = fleet.dispatcher.autonomous_rollout_reconcile(
+            &RolloutTickInput {
+                canary_plan: Some(fenced_plan),
+                canary_events: vec![
+                    kiln_fleet_core::canary_rollout::RolloutEvent::Start { event_fence: 400 },
+                    kiln_fleet_core::canary_rollout::RolloutEvent::FenceAcquired {
+                        event_fence: 400,
+                    },
+                ],
+                ..RolloutTickInput::default()
+            },
+            now_ms,
+        )?;
+        let fenced_canary = fenced_report
+            .canary_evaluation
+            .as_ref()
+            .ok_or("expected fenced canary evaluation")?;
+        assert_eq!(
+            fenced_canary.pointer("/state/aborted_and_rolled_back/failed_host"),
+            Some(&serde_json::json!("britton-desktop"))
+        );
+        assert_eq!(
+            fenced_canary.pointer("/live_fleet/blocked_hosts"),
+            Some(&serde_json::json!(["britton-desktop"]))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn default_dispatcher_tick_is_noop_and_config_gated_tick_consumes_queued_rollout() -> TestResult
+    {
+        let mut fleet = spawn_multi_arch_dispatcher()?;
+        let now_ms = 1_770_000_000_000;
+        report_healthy_host(&fleet.service, "aspen2", "base-rev", 41, now_ms)?;
+        report_healthy_host(&fleet.service, "britton-mac-pro", "base-rev", 18, now_ms)?;
+
+        // Default Dispatcher has autonomous rollout disabled: tick is a clean no-op.
+        assert!(!fleet.dispatcher.rollout_state().enabled);
+        fleet.dispatcher.queue_rollout_tick_input(RolloutTickInput {
+            target_rev: Some("rev-queued-tick".to_owned()),
+            ..RolloutTickInput::default()
+        });
+        let _ = fleet.dispatcher.tick(now_ms)?;
+        assert_eq!(fleet.dispatcher.rollout_state().speculative_plans_total, 0);
+        assert!(fleet.dispatcher.last_speculative_rev().is_none());
+
+        // Enabling autonomous rollout causes tick() to execute the queued rollout input cleanly.
+        fleet.dispatcher.set_autonomous_rollout_enabled(true);
+        let _ = fleet.dispatcher.tick(now_ms + 1_000)?;
+        assert_eq!(fleet.dispatcher.rollout_state().speculative_plans_total, 1);
+        assert_eq!(
+            fleet.dispatcher.last_speculative_rev(),
+            Some("rev-queued-tick")
+        );
+
+        // Re-queueing the same revision in a subsequent tick deduplicates cleanly.
+        fleet.dispatcher.queue_rollout_tick_input(RolloutTickInput {
+            target_rev: Some("rev-queued-tick".to_owned()),
+            ..RolloutTickInput::default()
+        });
+        let _ = fleet.dispatcher.tick(now_ms + 2_000)?;
+        assert_eq!(fleet.dispatcher.rollout_state().speculative_plans_total, 1);
+        assert_eq!(
+            fleet
+                .dispatcher
+                .rollout_state()
+                .speculative_dedup_skips_total,
+            1
+        );
+        Ok(())
+    }
+}

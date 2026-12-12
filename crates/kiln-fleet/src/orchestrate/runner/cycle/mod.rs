@@ -6,6 +6,7 @@ mod init;
 pub(crate) mod molten_coord;
 pub(crate) mod occupancy;
 pub(crate) mod reconcile_driver;
+pub(crate) mod rollout_loop;
 pub(crate) mod sessions;
 pub(crate) mod swarm;
 pub(crate) mod sweep;
@@ -76,6 +77,7 @@ pub struct Dispatcher {
     pub(crate) coordination_gate: std::sync::Arc<dyn concurrent::CoordinatorLeaseGate>,
     pub(crate) molten_driver: Option<std::sync::Arc<molten_coord::MoltenCoordinationDriver>>,
     pub(crate) fast_lane_interval_override_ms: Option<u64>,
+    pub(crate) rollout_state: rollout_loop::AutonomousRolloutState,
 }
 
 impl Dispatcher {
@@ -108,13 +110,8 @@ impl Dispatcher {
         );
         let total_slots = super::helpers::fairness::compute_total_attempt_slots(&service)
             .unwrap_or(kiln_fleet_core::fairness::DEFAULT_MAX_ACTIVE_ATTEMPTS);
-        let tenant_quotas = super::helpers::fairness::build_tenant_quotas(
-            &service,
-            &[],
-            &[],
-            &[],
-            total_slots,
-        );
+        let tenant_quotas =
+            super::helpers::fairness::build_tenant_quotas(&service, &[], &[], &[], total_slots);
         let merge_train_driver = init_merge_train_driver(&config, &deploy_working_dir);
         let coordination_gate: std::sync::Arc<dyn concurrent::CoordinatorLeaseGate> =
             std::sync::Arc::new(concurrent::SingleHostCoordinatorLease::new(&config.machine));
@@ -152,6 +149,7 @@ impl Dispatcher {
             coordination_gate,
             molten_driver: None,
             fast_lane_interval_override_ms: None,
+            rollout_state: rollout_loop::AutonomousRolloutState::default(),
         })
     }
 
@@ -233,8 +231,8 @@ impl Dispatcher {
             lease_ttl_ms,
         )?);
         let token = driver.elect_leader(initial_leader, now_ms)?;
-        self.coordination_gate = std::sync::Arc::clone(&driver)
-            as std::sync::Arc<dyn concurrent::CoordinatorLeaseGate>;
+        self.coordination_gate =
+            std::sync::Arc::clone(&driver) as std::sync::Arc<dyn concurrent::CoordinatorLeaseGate>;
         self.molten_driver = Some(driver);
         Ok(token.token)
     }
@@ -417,6 +415,7 @@ impl Dispatcher {
         if live_policy.autonomous_reconcile {
             self.autonomous_reconcile_step(now_ms, &effective_foreign);
         }
+        self.autonomous_rollout_step(now_ms, live_policy.autonomous_reconcile);
         self.merge_train_driver_step(now_ms);
         let Some(herdr) = self.herdr.clone() else {
             self.service
