@@ -27,6 +27,12 @@ use core::fmt;
 
 use crate::support::{bounded_line, bounded_token};
 
+pub use crate::ops::watchdog_gate::{
+    DEFAULT_MAX_WATCHDOG_PROBE_AGE_SECS, LiveHostGateStatus, MAX_WATCHDOG_FAILED_UNITS,
+    WatchdogGateEvaluation, WatchdogGateFailureReason, WatchdogGatePolicy, WatchdogHealthOutcome,
+    WatchdogHealthProbe, WatchdogRolloutAction, evaluate_watchdog_health_gate,
+};
+
 /// Maximum UTF-8 byte length accepted for identifier tokens.
 pub const MAX_ROLLOUT_TOKEN_BYTES: usize = 256;
 
@@ -273,6 +279,16 @@ pub enum RolloutEvent {
         host: String,
         elapsed_ms: u64,
     },
+    WatchdogProbeReported {
+        event_fence: u64,
+        wave_idx: usize,
+        probe: WatchdogHealthProbe,
+        #[serde(
+            default = "crate::support::none",
+            skip_serializing_if = "Option::is_none"
+        )]
+        policy: Option<WatchdogGatePolicy>,
+    },
     AdvanceWave {
         event_fence: u64,
     },
@@ -292,6 +308,7 @@ impl RolloutEvent {
             | Self::HostDeployFailed { event_fence, .. }
             | Self::HealthCheckReported { event_fence, .. }
             | Self::WatchdogTimeout { event_fence, .. }
+            | Self::WatchdogProbeReported { event_fence, .. }
             | Self::AdvanceWave { event_fence }
             | Self::Abort { event_fence, .. } => *event_fence,
         }
@@ -306,6 +323,7 @@ impl RolloutEvent {
             Self::HostDeployFailed { .. } => "host_deploy_failed",
             Self::HealthCheckReported { .. } => "health_check_reported",
             Self::WatchdogTimeout { .. } => "watchdog_timeout",
+            Self::WatchdogProbeReported { .. } => "watchdog_probe_reported",
             Self::AdvanceWave { .. } => "advance_wave",
             Self::Abort { .. } => "abort",
         }
@@ -693,6 +711,22 @@ impl CanaryRolloutMachine {
             }
 
             (
+                RolloutState::AwaitingHealthProof { wave_idx: cur },
+                RolloutEvent::WatchdogProbeReported {
+                    event_fence,
+                    wave_idx,
+                    probe,
+                    policy,
+                },
+            ) => {
+                let _ = cur;
+                let effective_policy = policy.unwrap_or_default();
+                let (_eval, commands) =
+                    self.apply_watchdog_probe(event_fence, wave_idx, &probe, &effective_policy)?;
+                Ok(commands)
+            }
+
+            (
                 RolloutState::Advancing { completed_wave },
                 RolloutEvent::AdvanceWave { event_fence },
             ) => {
@@ -763,6 +797,7 @@ impl CanaryRolloutMachine {
                 | RolloutEvent::HostDeployFailed { .. }
                 | RolloutEvent::HealthCheckReported { .. }
                 | RolloutEvent::WatchdogTimeout { .. }
+                | RolloutEvent::WatchdogProbeReported { .. }
                 | RolloutEvent::AdvanceWave { .. }),
             )
             | (
@@ -772,6 +807,7 @@ impl CanaryRolloutMachine {
                 | RolloutEvent::HostDeployFailed { .. }
                 | RolloutEvent::HealthCheckReported { .. }
                 | RolloutEvent::WatchdogTimeout { .. }
+                | RolloutEvent::WatchdogProbeReported { .. }
                 | RolloutEvent::AdvanceWave { .. }),
             )
             | (
@@ -779,6 +815,7 @@ impl CanaryRolloutMachine {
                 event @ (RolloutEvent::Start { .. }
                 | RolloutEvent::FenceAcquired { .. }
                 | RolloutEvent::HealthCheckReported { .. }
+                | RolloutEvent::WatchdogProbeReported { .. }
                 | RolloutEvent::AdvanceWave { .. }),
             )
             | (
@@ -796,7 +833,8 @@ impl CanaryRolloutMachine {
                 | RolloutEvent::HostDeploySucceeded { .. }
                 | RolloutEvent::HostDeployFailed { .. }
                 | RolloutEvent::HealthCheckReported { .. }
-                | RolloutEvent::WatchdogTimeout { .. }),
+                | RolloutEvent::WatchdogTimeout { .. }
+                | RolloutEvent::WatchdogProbeReported { .. }),
             ) => Err(RolloutError::InvalidTransition {
                 state: String::from(self.state.label()),
                 event: String::from(event.label()),
@@ -810,9 +848,225 @@ impl CanaryRolloutMachine {
                 | RolloutEvent::HostDeployFailed { .. }
                 | RolloutEvent::HealthCheckReported { .. }
                 | RolloutEvent::WatchdogTimeout { .. }
+                | RolloutEvent::WatchdogProbeReported { .. }
                 | RolloutEvent::AdvanceWave { .. },
             ) => Err(RolloutError::AlreadyTerminal),
         }
+    }
+
+    /// Evaluate a structured `onix-watchdog` probe via
+    /// [`evaluate_watchdog_health_gate`] and apply its outcome directly to the
+    /// active wave in [`RolloutState::AwaitingHealthProof`].
+    ///
+    /// - [`WatchdogHealthOutcome::Healthy`]: marks the standard fleet health
+    ///   gates (`tailscale`, `onix_creds_agent`, `aspen_vault`, `onix_watchdog`)
+    ///   satisfied for `probe.host`, transitioning to [`RolloutState::Advancing`]
+    ///   once every host and required gate in the wave is satisfied.
+    /// - [`WatchdogHealthOutcome::Degraded`]: holds in
+    ///   [`RolloutState::AwaitingHealthProof`] for retry within budget.
+    /// - [`WatchdogHealthOutcome::Failed`]: immediately aborts, halts
+    ///   subsequent waves, and emits [`RolloutCommand::RollbackHost`] for every
+    ///   host in the wave plus [`RolloutCommand::ReleaseFleetFence`].
+    pub fn apply_watchdog_probe(
+        &mut self,
+        event_fence: u64,
+        wave_idx: usize,
+        probe: &WatchdogHealthProbe,
+        policy: &WatchdogGatePolicy,
+    ) -> Result<(WatchdogGateEvaluation, Vec<RolloutCommand>), RolloutError> {
+        if event_fence < self.active_fence_epoch {
+            return Err(RolloutError::StaleFence {
+                expected_min: self.active_fence_epoch,
+                observed: event_fence,
+            });
+        }
+        if self.state.is_terminal() {
+            return Err(RolloutError::AlreadyTerminal);
+        }
+        let RolloutState::AwaitingHealthProof { wave_idx: cur } = self.state else {
+            return Err(RolloutError::InvalidTransition {
+                state: String::from(self.state.label()),
+                event: String::from("watchdog_probe_reported"),
+            });
+        };
+        if wave_idx != cur {
+            return Err(RolloutError::WaveMismatch {
+                expected: cur,
+                observed: wave_idx,
+            });
+        }
+        let wave = self.wave_ref(cur)?;
+        if !wave.hosts.iter().any(|t| t.host == probe.host) {
+            return Err(RolloutError::UnknownHostInWave {
+                wave_idx: cur,
+                host: probe.host.clone(),
+            });
+        }
+
+        let evaluation = evaluate_watchdog_health_gate(probe, policy);
+        self.ratchet_fence(event_fence);
+
+        match evaluation.outcome {
+            WatchdogHealthOutcome::Healthy => {
+                let required_standard: Vec<HealthGate> = self
+                    .wave_ref(cur)?
+                    .required_health_gates
+                    .iter()
+                    .filter(|gate| {
+                        matches!(
+                            gate,
+                            HealthGate::Tailscale
+                                | HealthGate::OnixCredsAgent
+                                | HealthGate::AspenVault
+                                | HealthGate::OnixWatchdog
+                        )
+                    })
+                    .cloned()
+                    .collect();
+                let passed_entry = self
+                    .passed_gates_in_wave
+                    .entry(probe.host.clone())
+                    .or_default();
+                for gate in required_standard {
+                    passed_entry.insert(gate);
+                }
+
+                let wave = self.wave_ref(cur)?;
+                let all_healthy = wave.hosts.iter().all(|target| {
+                    self.passed_gates_in_wave
+                        .get(&target.host)
+                        .is_some_and(|passed| {
+                            wave.required_health_gates
+                                .iter()
+                                .all(|req| passed.contains(req))
+                        })
+                });
+                if all_healthy {
+                    self.completed_waves.push(cur);
+                    self.state = RolloutState::Advancing {
+                        completed_wave: cur,
+                    };
+                }
+                Ok((evaluation, Vec::new()))
+            }
+            WatchdogHealthOutcome::Degraded => Ok((evaluation, Vec::new())),
+            WatchdogHealthOutcome::Failed => {
+                let reason =
+                    sanitize_reason(&evaluation.summary, "onix-watchdog health gate failed");
+                let commands = self.abort_and_rollback_wave(cur, probe.host.clone(), reason);
+                Ok((evaluation, commands))
+            }
+        }
+    }
+
+    /// Apply one [`RolloutEvent`] while enforcing live Kiln fleet host-readiness
+    /// checks fail-closed BEFORE promoting into any wave.
+    ///
+    /// Whenever `FenceAcquired` (Wave 0) or `AdvanceWave` (Wave `N+1`) would
+    /// deploy onto a host that is missing, offline/stale, paused, draining,
+    /// tainted, or fenced by an active Kiln claim, promotion halts fail-closed
+    /// before emitting any [`RolloutCommand::DeployHost`], releases the fleet
+    /// fence, and transitions to [`RolloutState::AbortedAndRolledBack`].
+    pub fn handle_event_with_live_fleet(
+        &mut self,
+        event: RolloutEvent,
+        live_hosts: &[LiveHostGateStatus],
+    ) -> Result<Vec<RolloutCommand>, RolloutError> {
+        let observed_fence = event.fence();
+        if observed_fence < self.active_fence_epoch {
+            return Err(RolloutError::StaleFence {
+                expected_min: self.active_fence_epoch,
+                observed: observed_fence,
+            });
+        }
+        if self.state.is_terminal() {
+            return Err(RolloutError::AlreadyTerminal);
+        }
+
+        let target_wave = match (&self.state, &event) {
+            (RolloutState::Fencing, RolloutEvent::FenceAcquired { .. }) => Some(0usize),
+            (RolloutState::Advancing { completed_wave }, RolloutEvent::AdvanceWave { .. }) => {
+                let next_wave = completed_wave.saturating_add(1);
+                if next_wave < self.plan.waves.len() {
+                    Some(next_wave)
+                } else {
+                    None
+                }
+            }
+            (
+                RolloutState::Pending
+                | RolloutState::Fencing
+                | RolloutState::DeployingWave { .. }
+                | RolloutState::AwaitingHealthProof { .. }
+                | RolloutState::Advancing { .. }
+                | RolloutState::Completed
+                | RolloutState::AbortedAndRolledBack { .. },
+                RolloutEvent::Start { .. }
+                | RolloutEvent::FenceAcquired { .. }
+                | RolloutEvent::HostDeploySucceeded { .. }
+                | RolloutEvent::HostDeployFailed { .. }
+                | RolloutEvent::HealthCheckReported { .. }
+                | RolloutEvent::WatchdogTimeout { .. }
+                | RolloutEvent::WatchdogProbeReported { .. }
+                | RolloutEvent::AdvanceWave { .. }
+                | RolloutEvent::Abort { .. },
+            ) => None,
+        };
+
+        if let Some(wave_idx) = target_wave
+            && let Some((blocked_host, reason)) = self.find_blocked_live_host(wave_idx, live_hosts)
+        {
+            self.ratchet_fence(observed_fence);
+            self.deployed_hosts_in_wave.clear();
+            self.passed_gates_in_wave.clear();
+            self.state = RolloutState::AbortedAndRolledBack {
+                failed_wave: wave_idx,
+                failed_host: blocked_host,
+                reason,
+            };
+            return Ok(vec![RolloutCommand::ReleaseFleetFence {
+                rollout_id: self.plan.rollout_id.clone(),
+                fence_epoch: self.active_fence_epoch,
+            }]);
+        }
+
+        self.handle_event(event)
+    }
+
+    fn find_blocked_live_host(
+        &self,
+        wave_idx: usize,
+        live_hosts: &[LiveHostGateStatus],
+    ) -> Option<(String, String)> {
+        let wave = self.plan.waves.get(wave_idx)?;
+        for target in &wave.hosts {
+            match live_hosts.iter().find(|entry| entry.host == target.host) {
+                None => {
+                    let reason = sanitize_reason(
+                        &format!(
+                            "live fleet gate blocked wave {wave_idx} (`{}`): host `{}` not present in live fleet snapshot",
+                            wave.name, target.host
+                        ),
+                        "live fleet gate blocked host",
+                    );
+                    return Some((target.host.clone(), reason));
+                }
+                Some(status) if !status.is_promotable() => {
+                    let reason = sanitize_reason(
+                        &format!(
+                            "live fleet gate blocked wave {wave_idx} (`{}`): host `{}` is not promotable ({})",
+                            wave.name,
+                            target.host,
+                            status.blocking_summary()
+                        ),
+                        "live fleet gate blocked host",
+                    );
+                    return Some((target.host.clone(), reason));
+                }
+                Some(_) => {}
+            }
+        }
+        None
     }
 
     fn ratchet_fence(&mut self, event_fence: u64) {
@@ -1504,5 +1758,317 @@ mod tests {
             fsm.state(),
             &RolloutState::AwaitingHealthProof { wave_idx: 0 }
         );
+    }
+
+    #[test]
+    fn watchdog_probe_healthy_degraded_retry_and_rollback_transitions() {
+        use super::{
+            WatchdogGatePolicy, WatchdogHealthOutcome, WatchdogHealthProbe, WatchdogRolloutAction,
+        };
+
+        let mut fsm = CanaryRolloutMachine::new(fleet_three_wave_plan())
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        let _ = fsm
+            .handle_event(RolloutEvent::Start { event_fence: 10 })
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        let _ = fsm
+            .handle_event(RolloutEvent::FenceAcquired { event_fence: 10 })
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        let _ = fsm
+            .handle_event(RolloutEvent::HostDeploySucceeded {
+                event_fence: 10,
+                wave_idx: 0,
+                host: String::from("aspen2"),
+            })
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+
+        let policy = WatchdogGatePolicy {
+            max_probe_age_secs: 60,
+            expected_generation_digest: Some(String::from("sha256:gen413")),
+            max_degraded_retries: 2,
+        };
+
+        // 1. Transient degraded probe (attempt 0 < 2) holds in AwaitingHealthProof.
+        let degraded = WatchdogHealthProbe {
+            host: String::from("aspen2"),
+            systemd_units_active: false,
+            failed_units: vec![String::from("onix-creds-agent.service")],
+            creds_agent_healthy: false,
+            vault_unsealed: true,
+            tailscale_reachable: true,
+            generation_digest: Some(String::from("sha256:gen413")),
+            expected_generation_digest: None,
+            probe_age_secs: 5,
+            max_probe_age_secs: None,
+            retry_attempt: 0,
+        };
+        let (eval_deg, cmds_deg) = fsm
+            .apply_watchdog_probe(11, 0, &degraded, &policy)
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert_eq!(eval_deg.outcome, WatchdogHealthOutcome::Degraded);
+        assert_eq!(
+            eval_deg.action,
+            WatchdogRolloutAction::HoldAndRetry {
+                next_attempt: 1,
+                remaining_retries: 1,
+            }
+        );
+        assert!(cmds_deg.is_empty());
+        assert_eq!(
+            fsm.state(),
+            &RolloutState::AwaitingHealthProof { wave_idx: 0 }
+        );
+
+        // 2. Subsequent healthy probe satisfies all standard gates and transitions to Advancing(0).
+        let healthy = WatchdogHealthProbe {
+            host: String::from("aspen2"),
+            systemd_units_active: true,
+            failed_units: vec![],
+            creds_agent_healthy: true,
+            vault_unsealed: true,
+            tailscale_reachable: true,
+            generation_digest: Some(String::from("sha256:gen413")),
+            expected_generation_digest: None,
+            probe_age_secs: 6,
+            max_probe_age_secs: None,
+            retry_attempt: 1,
+        };
+        let (eval_ok, cmds_ok) = fsm
+            .apply_watchdog_probe(12, 0, &healthy, &policy)
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert_eq!(eval_ok.outcome, WatchdogHealthOutcome::Healthy);
+        assert_eq!(eval_ok.action, WatchdogRolloutAction::AdvanceNextWave);
+        assert!(cmds_ok.is_empty());
+        assert_eq!(fsm.state(), &RolloutState::Advancing { completed_wave: 0 });
+        assert_eq!(fsm.completed_waves, vec![0]);
+
+        // 3. Advance into wave 1 (aspen1) and test stale probe -> immediate AutoRollback!
+        let _ = fsm
+            .handle_event(RolloutEvent::AdvanceWave { event_fence: 12 })
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        let _ = fsm
+            .handle_event(RolloutEvent::HostDeploySucceeded {
+                event_fence: 12,
+                wave_idx: 1,
+                host: String::from("aspen1"),
+            })
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+
+        let stale = WatchdogHealthProbe {
+            host: String::from("aspen1"),
+            systemd_units_active: true,
+            failed_units: vec![],
+            creds_agent_healthy: true,
+            vault_unsealed: true,
+            tailscale_reachable: true,
+            generation_digest: Some(String::from("sha256:gen413")),
+            expected_generation_digest: None,
+            probe_age_secs: 90,
+            max_probe_age_secs: None,
+            retry_attempt: 0,
+        };
+        let (eval_stale, rollback_cmds) = fsm
+            .apply_watchdog_probe(13, 1, &stale, &policy)
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert_eq!(eval_stale.outcome, WatchdogHealthOutcome::Failed);
+        assert_eq!(eval_stale.action, WatchdogRolloutAction::AutoRollback);
+        assert_eq!(
+            rollback_cmds,
+            vec![
+                RolloutCommand::RollbackHost {
+                    host: String::from("aspen1"),
+                    target_generation: String::from("gen-509-aspen1"),
+                },
+                RolloutCommand::ReleaseFleetFence {
+                    rollout_id: String::from("wave26-topology-001"),
+                    fence_epoch: 13,
+                },
+            ]
+        );
+        assert!(matches!(
+            fsm.state(),
+            RolloutState::AbortedAndRolledBack {
+                failed_wave: 1,
+                failed_host,
+                reason,
+            } if failed_host == "aspen1" && reason.contains("stale watchdog probe")
+        ));
+    }
+
+    #[test]
+    fn watchdog_digest_mismatch_triggers_auto_rollback_via_rollout_event() {
+        use super::{WatchdogGatePolicy, WatchdogHealthProbe};
+
+        let mut fsm = CanaryRolloutMachine::new(fleet_three_wave_plan())
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        let _ = fsm
+            .handle_event(RolloutEvent::Start { event_fence: 10 })
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        let _ = fsm
+            .handle_event(RolloutEvent::FenceAcquired { event_fence: 10 })
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        let _ = fsm
+            .handle_event(RolloutEvent::HostDeploySucceeded {
+                event_fence: 10,
+                wave_idx: 0,
+                host: String::from("aspen2"),
+            })
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+
+        let mismatch_cmds = fsm
+            .handle_event(RolloutEvent::WatchdogProbeReported {
+                event_fence: 11,
+                wave_idx: 0,
+                probe: WatchdogHealthProbe {
+                    host: String::from("aspen2"),
+                    systemd_units_active: true,
+                    failed_units: vec![],
+                    creds_agent_healthy: true,
+                    vault_unsealed: true,
+                    tailscale_reachable: true,
+                    generation_digest: Some(String::from("sha256:old-gen")),
+                    expected_generation_digest: None,
+                    probe_age_secs: 2,
+                    max_probe_age_secs: None,
+                    retry_attempt: 0,
+                },
+                policy: Some(WatchdogGatePolicy {
+                    max_probe_age_secs: 60,
+                    expected_generation_digest: Some(String::from("sha256:new-gen")),
+                    max_degraded_retries: 2,
+                }),
+            })
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+
+        assert_eq!(
+            mismatch_cmds,
+            vec![
+                RolloutCommand::RollbackHost {
+                    host: String::from("aspen2"),
+                    target_generation: String::from("gen-412-aspen2"),
+                },
+                RolloutCommand::ReleaseFleetFence {
+                    rollout_id: String::from("wave26-topology-001"),
+                    fence_epoch: 11,
+                },
+            ]
+        );
+        assert!(matches!(
+            fsm.state(),
+            RolloutState::AbortedAndRolledBack {
+                failed_wave: 0,
+                failed_host,
+                reason,
+            } if failed_host == "aspen2" && reason.contains("generation_digest mismatch")
+        ));
+    }
+
+    #[test]
+    fn live_fleet_gate_blocks_paused_or_fenced_host_before_promoting_wave() {
+        use super::{LiveHostGateStatus, WatchdogGatePolicy, WatchdogHealthProbe};
+
+        let live_hosts = vec![
+            LiveHostGateStatus {
+                host: String::from("aspen2"),
+                known_in_fleet: true,
+                online: true,
+                paused: false,
+                draining: false,
+                tainted: false,
+                fenced: false,
+                blocking_reasons: vec![],
+            },
+            LiveHostGateStatus {
+                host: String::from("aspen1"),
+                known_in_fleet: true,
+                online: true,
+                paused: true,
+                draining: false,
+                tainted: false,
+                fenced: false,
+                blocking_reasons: vec![String::from("maintenance pause")],
+            },
+            LiveHostGateStatus {
+                host: String::from("britton-mac-pro"),
+                known_in_fleet: true,
+                online: true,
+                paused: false,
+                draining: false,
+                tainted: false,
+                fenced: false,
+                blocking_reasons: vec![],
+            },
+        ];
+
+        let mut fsm = CanaryRolloutMachine::new(fleet_three_wave_plan())
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        let _ = fsm
+            .handle_event_with_live_fleet(RolloutEvent::Start { event_fence: 10 }, &live_hosts)
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        let wave0_cmds = fsm
+            .handle_event_with_live_fleet(
+                RolloutEvent::FenceAcquired { event_fence: 10 },
+                &live_hosts,
+            )
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert!(matches!(
+            wave0_cmds.first(),
+            Some(RolloutCommand::DeployHost { host, .. }) if host == "aspen2"
+        ));
+        let _ = fsm
+            .handle_event_with_live_fleet(
+                RolloutEvent::HostDeploySucceeded {
+                    event_fence: 10,
+                    wave_idx: 0,
+                    host: String::from("aspen2"),
+                },
+                &live_hosts,
+            )
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        let _ = fsm
+            .apply_watchdog_probe(
+                10,
+                0,
+                &WatchdogHealthProbe {
+                    host: String::from("aspen2"),
+                    systemd_units_active: true,
+                    failed_units: vec![],
+                    creds_agent_healthy: true,
+                    vault_unsealed: true,
+                    tailscale_reachable: true,
+                    generation_digest: Some(String::from("sha256:gen413")),
+                    expected_generation_digest: None,
+                    probe_age_secs: 3,
+                    max_probe_age_secs: None,
+                    retry_attempt: 0,
+                },
+                &WatchdogGatePolicy::default(),
+            )
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert_eq!(fsm.state(), &RolloutState::Advancing { completed_wave: 0 });
+
+        // Attempting to promote into Wave 1 (aspen1 is paused!) halts fail-closed BEFORE DeployHost.
+        let blocked_cmds = fsm
+            .handle_event_with_live_fleet(
+                RolloutEvent::AdvanceWave { event_fence: 10 },
+                &live_hosts,
+            )
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert_eq!(
+            blocked_cmds,
+            vec![RolloutCommand::ReleaseFleetFence {
+                rollout_id: String::from("wave26-topology-001"),
+                fence_epoch: 10,
+            }]
+        );
+        assert!(fsm.rolled_back_hosts.is_empty());
+        assert!(matches!(
+            fsm.state(),
+            RolloutState::AbortedAndRolledBack {
+                failed_wave: 1,
+                failed_host,
+                reason,
+            } if failed_host == "aspen1" && reason.contains("paused")
+        ));
     }
 }

@@ -14,7 +14,7 @@ fn speculative_plan_entry(untrusted: &str) -> serde_json::Value {
     serde_json::json!({
         "name": "kiln_speculative_plan",
         "description": format!(
-            "Compute a deterministic multi-arch speculative fleet build plan routing affected hosts to matching x86_64-linux/aarch64-linux builders and skipping already-cached closures (POST /v1/fleet/speculative-plan). {untrusted}"
+            "Compute a deterministic multi-arch speculative fleet build plan routing affected hosts to matching x86_64-linux/aarch64-linux builders and skipping already-cached closures, with optional live Kiln fleet hydration via use_live_fleet (POST /v1/fleet/speculative-plan). {untrusted}"
         ),
         "inputSchema": {
             "type": "object",
@@ -44,9 +44,13 @@ fn speculative_plan_entry(untrusted: &str) -> serde_json::Value {
                     "required": ["repo", "change_id", "commit_sha"],
                     "additionalProperties": false
                 },
+                "use_live_fleet": {
+                    "type": "boolean",
+                    "description": "When true, hydrate candidate builders directly from Kiln's live fleet machine status, pauses/drains, taints, slots, Iroh endpoints, and active claim fences; `builders` may be omitted or supplied as overrides."
+                },
                 "builders": {
                     "type": "array",
-                    "description": "Live fleet builder inventory with architecture, health, pause state, slot capacity, and Iroh endpoint IDs",
+                    "description": "Fleet builder inventory with architecture, health, pause state, slot capacity, and Iroh endpoint IDs (required unless use_live_fleet is true)",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -87,7 +91,7 @@ fn speculative_plan_entry(untrusted: &str) -> serde_json::Value {
                     "description": "Optional default Iroh CAS publish target overriding iroh-cas://fleet-cache"
                 }
             },
-            "required": ["commit", "builders"],
+            "required": ["commit"],
             "additionalProperties": false
         }
     })
@@ -97,7 +101,7 @@ fn canary_plan_entry(untrusted: &str) -> serde_json::Value {
     serde_json::json!({
         "name": "kiln_canary_plan",
         "description": format!(
-            "Evaluate a deterministic canary-gated rolling fleet upgrade plan and event sequence, enforcing monotonic fence_epoch checks, health-gate proofs, and automatic rollback/halt of subsequent waves on failure (POST /v1/fleet/canary-plan). {untrusted}"
+            "Evaluate a deterministic canary-gated rolling fleet upgrade plan and event sequence, enforcing monotonic fence_epoch checks, onix-watchdog health-gate probes, optional live Kiln fleet host gating via use_live_fleet, and automatic rollback/halt of subsequent waves on failure (POST /v1/fleet/canary-plan). {untrusted}"
         ),
         "inputSchema": {
             "type": "object",
@@ -180,6 +184,52 @@ fn canary_plan_entry(untrusted: &str) -> serde_json::Value {
                     "type": "array",
                     "description": "Optional ordered RolloutEvent sequence to step through CanaryRolloutMachine",
                     "items": { "type": "object" }
+                },
+                "watchdog_probes": {
+                    "type": "array",
+                    "description": "Optional structured onix-watchdog host probes evaluated fail-closed via evaluate_watchdog_health_gate",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "host": { "type": "string" },
+                            "systemd_units_active": { "type": "boolean" },
+                            "failed_units": {
+                                "type": "array",
+                                "items": { "type": "string" }
+                            },
+                            "creds_agent_healthy": { "type": "boolean" },
+                            "vault_unsealed": { "type": "boolean" },
+                            "tailscale_reachable": { "type": "boolean" },
+                            "generation_digest": { "type": ["string", "null"] },
+                            "expected_generation_digest": { "type": ["string", "null"] },
+                            "probe_age_secs": { "type": "integer", "minimum": 0 },
+                            "max_probe_age_secs": { "type": ["integer", "null"], "minimum": 1 },
+                            "retry_attempt": { "type": "integer", "minimum": 0 }
+                        },
+                        "required": [
+                            "host",
+                            "systemd_units_active",
+                            "creds_agent_healthy",
+                            "vault_unsealed",
+                            "tailscale_reachable",
+                            "probe_age_secs"
+                        ],
+                        "additionalProperties": false
+                    }
+                },
+                "watchdog_policy": {
+                    "type": "object",
+                    "description": "Optional fail-closed policy bounds for watchdog_probes evaluation",
+                    "properties": {
+                        "max_probe_age_secs": { "type": "integer", "minimum": 1 },
+                        "expected_generation_digest": { "type": ["string", "null"] },
+                        "max_degraded_retries": { "type": "integer", "minimum": 0 }
+                    },
+                    "additionalProperties": false
+                },
+                "use_live_fleet": {
+                    "type": "boolean",
+                    "description": "When true, hydrate host online/paused/draining/fenced status from live Kiln state and fail-closed before promoting waves onto blocked hosts"
                 }
             },
             "required": ["plan"],

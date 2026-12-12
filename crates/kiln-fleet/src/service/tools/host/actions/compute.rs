@@ -90,7 +90,11 @@ pub(super) fn build_speculative_plan(
     for key in obj.keys() {
         if !matches!(
             key.as_str(),
-            "commit" | "builders" | "cached_closures" | "default_cas_publish_target"
+            "commit"
+                | "builders"
+                | "use_live_fleet"
+                | "cached_closures"
+                | "default_cas_publish_target"
         ) {
             return Err(format!(
                 "kiln_speculative_plan does not accept unknown parameter `{key}`"
@@ -101,15 +105,30 @@ pub(super) fn build_speculative_plan(
         .get("commit")
         .filter(|value| value.is_object())
         .ok_or("kiln_speculative_plan needs an object commit")?;
-    let builders = obj
-        .get("builders")
-        .filter(|value| value.is_array())
-        .ok_or("kiln_speculative_plan needs an array builders")?;
+    let use_live_fleet = match obj.get("use_live_fleet") {
+        Some(value) => value
+            .as_bool()
+            .ok_or("kiln_speculative_plan use_live_fleet must be a boolean")?,
+        None => false,
+    };
     let mut body = serde_json::json!({
         "commit": commit,
-        "builders": builders,
     });
     if let Some(target) = body.as_object_mut() {
+        if let Some(builders) = obj.get("builders") {
+            if !builders.is_array() {
+                return Err("kiln_speculative_plan needs an array builders".to_owned());
+            }
+            target.insert("builders".into(), builders.clone());
+        } else if !use_live_fleet {
+            return Err(
+                "kiln_speculative_plan needs an array builders unless use_live_fleet is true"
+                    .to_owned(),
+            );
+        }
+        if obj.contains_key("use_live_fleet") {
+            target.insert("use_live_fleet".into(), serde_json::json!(use_live_fleet));
+        }
         if let Some(cached) = obj.get("cached_closures") {
             if !cached.is_array() {
                 return Err("kiln_speculative_plan cached_closures must be an array".to_owned());
@@ -139,7 +158,10 @@ pub(super) fn build_canary_plan(
         return Err("kiln_canary_plan requires a JSON object".to_owned());
     };
     for key in obj.keys() {
-        if !matches!(key.as_str(), "plan" | "events") {
+        if !matches!(
+            key.as_str(),
+            "plan" | "events" | "watchdog_probes" | "watchdog_policy" | "use_live_fleet"
+        ) {
             return Err(format!(
                 "kiln_canary_plan does not accept unknown parameter `{key}`"
             ));
@@ -150,13 +172,31 @@ pub(super) fn build_canary_plan(
         .filter(|value| value.is_object())
         .ok_or("kiln_canary_plan needs an object plan")?;
     let mut body = serde_json::json!({ "plan": plan });
-    if let Some(target) = body.as_object_mut()
-        && let Some(events) = obj.get("events")
-    {
-        if !events.is_array() {
-            return Err("kiln_canary_plan events must be an array".to_owned());
+    if let Some(target) = body.as_object_mut() {
+        if let Some(events) = obj.get("events") {
+            if !events.is_array() {
+                return Err("kiln_canary_plan events must be an array".to_owned());
+            }
+            target.insert("events".into(), events.clone());
         }
-        target.insert("events".into(), events.clone());
+        if let Some(probes) = obj.get("watchdog_probes") {
+            if !probes.is_array() {
+                return Err("kiln_canary_plan watchdog_probes must be an array".to_owned());
+            }
+            target.insert("watchdog_probes".into(), probes.clone());
+        }
+        if let Some(policy) = obj.get("watchdog_policy") {
+            if !policy.is_object() {
+                return Err("kiln_canary_plan watchdog_policy must be an object".to_owned());
+            }
+            target.insert("watchdog_policy".into(), policy.clone());
+        }
+        if let Some(use_live) = obj.get("use_live_fleet") {
+            let flag = use_live
+                .as_bool()
+                .ok_or("kiln_canary_plan use_live_fleet must be a boolean")?;
+            target.insert("use_live_fleet".into(), serde_json::json!(flag));
+        }
     }
     Ok(super::json_post("/v1/fleet/canary-plan".to_owned(), body))
 }

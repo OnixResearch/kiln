@@ -765,3 +765,552 @@ fn mcp_tools_list_and_call_roundtrip_speculative_and_canary_plans() -> TestResul
     );
     Ok(())
 }
+
+fn spawn_multi_host_loopback_fleet() -> TestResult<LoopbackFleet> {
+    let dir = tempfile::tempdir()?;
+    let enrollment = kiln_impl_core::Enrollment {
+        repositories: std::collections::BTreeSet::from(["onix/kiln".to_owned()]),
+        actors: std::collections::BTreeSet::from(["operator".to_owned()]),
+    };
+    std::fs::write(
+        dir.path().join("enrollment.json"),
+        serde_json::to_vec(&enrollment)?,
+    )?;
+    let ep_aspen1 = "1111111111111111111111111111111111111111111111111111111111111111";
+    let ep_aspen2 = "2222222222222222222222222222222222222222222222222222222222222222";
+    let ep_mac_pro = "3333333333333333333333333333333333333333333333333333333333333333";
+    let cfg_json = serde_json::json!({
+        "schema": "kiln.fleet.v1",
+        "machine": "britton-desktop",
+        "listen": ["127.0.0.1:0"],
+        "peers": {
+            "aspen1.tail.ts.net": "aspen1",
+            "aspen2.tail.ts.net": "aspen2",
+            "britton-mac-pro.tail.ts.net": "britton-mac-pro"
+        },
+        "iroh_peers": {
+            ep_aspen1: "aspen1",
+            ep_aspen2: "aspen2",
+            ep_mac_pro: "britton-mac-pro"
+        },
+        "operators": ["britton-desktop"],
+        "tailscale": "/run/current-system/sw/bin/tailscale",
+        "implementer": {
+            "database": dir.path().join("implementer.sqlite"),
+            "enrollment": dir.path().join("enrollment.json"),
+        },
+        "inventory": dir.path().join("inventory.json"),
+        "swarm": null,
+        "capture": null,
+        "policy": {},
+        "dispatch": { "enabled": false, "kinds": [] },
+        "authority_operator": "britton-desktop",
+    });
+    let parsed = crate::config::FleetConfig::from_json(&serde_json::to_vec(&cfg_json)?)?;
+    let service = std::sync::Arc::new(crate::api::Service::new(parsed)?);
+    let listeners = crate::server::bind(&["127.0.0.1:0".parse()?])?;
+    let address = listeners
+        .first()
+        .ok_or("missing loopback listener")?
+        .local_addr()?;
+    let _threads = crate::server::spawn(listeners, &service)?;
+    Ok(LoopbackFleet {
+        _dir: dir,
+        service,
+        url: format!("http://{address}"),
+    })
+}
+
+fn report_healthy_machine_status(
+    client: &crate::client::ApiClient,
+    machine: &str,
+    rev: &str,
+    generation: u64,
+) -> TestResult {
+    let payload = serde_json::json!({
+        "observed_rev": rev,
+        "observed_generation": generation,
+        "system_path": format!("/nix/store/00000000000000000000000000000000-nixos-system-{machine}"),
+        "conditions": [
+            {
+                "kind": "ready",
+                "status": "true",
+                "observed_generation": generation,
+                "reason": "systemd ready",
+                "updated_ms": crate::log::now_ms()
+            },
+            {
+                "kind": "smoke_passed",
+                "status": "true",
+                "observed_generation": generation,
+                "reason": "onix-watchdog green",
+                "updated_ms": crate::log::now_ms()
+            }
+        ]
+    });
+    let (status, body) = client.request(
+        "POST",
+        &format!("/v1/machines/{machine}/status"),
+        Some(&payload),
+    )?;
+    assert_eq!(status, 200, "failed to report status for {machine}: {body}");
+    Ok(())
+}
+
+#[test]
+fn http_and_mcp_speculative_plan_live_fleet_hydrates_builders_pauses_claims_and_iroh_endpoints()
+-> TestResult {
+    let fleet = spawn_multi_host_loopback_fleet()?;
+    let client = crate::client::ApiClient::new(&fleet.url)?;
+
+    // Report live healthy status on aspen1, aspen2, britton-mac-pro, and britton-desktop.
+    report_healthy_machine_status(&client, "britton-desktop", "deadbeef0123456789", 10)?;
+    report_healthy_machine_status(&client, "aspen1", "deadbeef0123456789", 52)?;
+    report_healthy_machine_status(&client, "aspen2", "deadbeef0123456789", 41)?;
+    report_healthy_machine_status(&client, "britton-mac-pro", "deadbeef0123456789", 18)?;
+
+    // Pause aspen1 via live Kiln HTTP endpoint.
+    let (pause_status, pause_body) = client.request(
+        "POST",
+        "/v1/machines/aspen1/pause",
+        Some(&serde_json::json!({ "reason": "kernel upgrade maintenance" })),
+    )?;
+    assert_eq!(pause_status, 200, "pause aspen1 failed: {pause_body}");
+
+    // Fence britton-desktop with an active live whole-machine claim.
+    let (claim_status, claim_body) = client.request(
+        "POST",
+        "/v1/claims",
+        Some(&serde_json::json!({
+            "scope": "britton-desktop system",
+            "purpose": "onix-deploy britton-desktop",
+            "tool": "onix-deploy",
+            "session": "deploy-001",
+            "lease_minutes": 15
+        })),
+    )?;
+    assert_eq!(
+        claim_status, 201,
+        "claim britton-desktop failed: {claim_body}"
+    );
+
+    // Request speculative-plan with use_live_fleet: true and builders OMITTED!
+    let live_req = serde_json::json!({
+        "use_live_fleet": true,
+        "commit": {
+            "repo": "onixcomputer/onix-core",
+            "change_id": "kvwllrqv",
+            "commit_sha": "deadbeef0123456789",
+            "affected_hosts": [
+                {
+                    "host": "britton-mac-pro",
+                    "target_arch": "aarch64-linux",
+                    "priority": 50
+                },
+                {
+                    "host": "aspen2",
+                    "target_arch": "x86_64-linux",
+                    "priority": 100
+                },
+                {
+                    "host": "aspen1",
+                    "target_arch": "x86_64-linux",
+                    "priority": 80
+                }
+            ]
+        },
+        "cached_closures": []
+    });
+    let (status, body) = client.request("POST", "/v1/fleet/speculative-plan", Some(&live_req))?;
+    assert_eq!(status, 200, "live speculative-plan failed: {body}");
+    assert_eq!(
+        body.get("job_count").and_then(serde_json::Value::as_u64),
+        Some(3)
+    );
+    assert_eq!(
+        body.get("skipped_count")
+            .and_then(serde_json::Value::as_u64),
+        Some(0)
+    );
+
+    let jobs = body
+        .get("jobs")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("missing jobs array")?;
+    // Both x86_64 jobs (aspen2, aspen1) MUST route to aspen2 (since aspen1 is paused and britton-desktop is fenced!).
+    for idx in [0usize, 1usize] {
+        let job = jobs.get(idx).ok_or("missing x86_64 job")?;
+        assert_eq!(
+            job.get("assigned_builder")
+                .and_then(serde_json::Value::as_str),
+            Some("aspen2")
+        );
+        assert_eq!(
+            job.get("builder_iroh_endpoint_id")
+                .and_then(serde_json::Value::as_str),
+            Some("2222222222222222222222222222222222222222222222222222222222222222")
+        );
+    }
+    // aarch64 job routes to britton-mac-pro with its real 64-hex Iroh EndpointId.
+    let arm_job = jobs.get(2).ok_or("missing aarch64 job")?;
+    assert_eq!(
+        arm_job
+            .get("assigned_builder")
+            .and_then(serde_json::Value::as_str),
+        Some("britton-mac-pro")
+    );
+    assert_eq!(
+        arm_job
+            .get("builder_iroh_endpoint_id")
+            .and_then(serde_json::Value::as_str),
+        Some("3333333333333333333333333333333333333333333333333333333333333333")
+    );
+
+    // live_fleet audit summary reflects paused aspen1 and claim-fenced britton-desktop.
+    let hydrated = body
+        .pointer("/live_fleet/builders")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("missing live_fleet.builders")?;
+    let aspen1_row = hydrated
+        .iter()
+        .find(|row| row.get("machine").and_then(serde_json::Value::as_str) == Some("aspen1"))
+        .ok_or("missing aspen1 row")?;
+    assert_eq!(aspen1_row.get("paused"), Some(&serde_json::json!(true)));
+    assert_eq!(
+        aspen1_row.get("schedulable"),
+        Some(&serde_json::json!(false))
+    );
+    let desktop_row = hydrated
+        .iter()
+        .find(|row| {
+            row.get("machine").and_then(serde_json::Value::as_str) == Some("britton-desktop")
+        })
+        .ok_or("missing britton-desktop row")?;
+    assert_eq!(desktop_row.get("fenced"), Some(&serde_json::json!(true)));
+    assert_eq!(
+        desktop_row.get("schedulable"),
+        Some(&serde_json::json!(false))
+    );
+
+    // MCP kiln_speculative_plan with use_live_fleet: true and builders omitted works end-to-end.
+    let mut server = super::super::McpServer::new(
+        crate::client::ApiClient::new(&fleet.url)?,
+        Some("antigravity".to_owned()),
+    );
+    let mcp_resp = mcp_rpc(
+        &mut server,
+        10,
+        "tools/call",
+        serde_json::json!({
+            "name": "kiln_speculative_plan",
+            "arguments": live_req
+        }),
+    )?;
+    assert_eq!(
+        mcp_resp.pointer("/result/isError"),
+        Some(&serde_json::json!(false)),
+        "MCP live speculative plan failed: {mcp_resp}"
+    );
+    assert_eq!(
+        mcp_resp.pointer("/result/structuredContent/response/job_count"),
+        Some(&serde_json::json!(3))
+    );
+    assert_eq!(
+        mcp_resp.pointer("/result/structuredContent/response/live_fleet/hydrated_builder_count"),
+        Some(&serde_json::json!(4))
+    );
+    Ok(())
+}
+
+#[test]
+fn http_and_mcp_canary_plan_watchdog_probes_and_live_fleet_gating_fail_closed() -> TestResult {
+    let fleet = spawn_multi_host_loopback_fleet()?;
+    let client = crate::client::ApiClient::new(&fleet.url)?;
+
+    report_healthy_machine_status(&client, "aspen2", "deadbeef0123456789", 41)?;
+    report_healthy_machine_status(&client, "aspen1", "deadbeef0123456789", 52)?;
+    report_healthy_machine_status(&client, "britton-mac-pro", "deadbeef0123456789", 18)?;
+
+    // Pause aspen1 so live fleet gating must block Wave 1 promotion fail-closed.
+    let (pause_status, pause_body) = client.request(
+        "POST",
+        "/v1/machines/aspen1/pause",
+        Some(&serde_json::json!({ "reason": "canary hold test" })),
+    )?;
+    assert_eq!(pause_status, 200, "pause aspen1 failed: {pause_body}");
+
+    // 1. Healthy watchdog probe advances Wave 0 (aspen2) to Advancing(0).
+    let healthy_probe_req = serde_json::json!({
+        "plan": three_wave_canary_plan(100),
+        "events": [
+            { "start": { "event_fence": 100 } },
+            { "fence_acquired": { "event_fence": 100 } },
+            {
+                "host_deploy_succeeded": {
+                    "event_fence": 100,
+                    "wave_idx": 0,
+                    "host": "aspen2"
+                }
+            }
+        ],
+        "watchdog_probes": [
+            {
+                "host": "aspen2",
+                "systemd_units_active": true,
+                "failed_units": [],
+                "creds_agent_healthy": true,
+                "vault_unsealed": true,
+                "tailscale_reachable": true,
+                "generation_digest": "sha256:gen42",
+                "probe_age_secs": 4
+            }
+        ],
+        "watchdog_policy": {
+            "max_probe_age_secs": 60,
+            "expected_generation_digest": "sha256:gen42",
+            "max_degraded_retries": 2
+        }
+    });
+    let (ok_status, ok_body) =
+        client.request("POST", "/v1/fleet/canary-plan", Some(&healthy_probe_req))?;
+    assert_eq!(ok_status, 200, "healthy watchdog probe failed: {ok_body}");
+    assert_eq!(
+        ok_body.pointer("/state/advancing/completed_wave"),
+        Some(&serde_json::json!(0))
+    );
+    assert_eq!(
+        ok_body.pointer("/watchdog_evaluations/0/outcome"),
+        Some(&serde_json::json!("healthy"))
+    );
+    assert_eq!(
+        ok_body.pointer("/watchdog_evaluations/0/action"),
+        Some(&serde_json::json!("advance_next_wave"))
+    );
+
+    // 2. Stale / mismatched-digest watchdog probe triggers immediate AutoRollback to prev_gen!
+    let bad_probe_req = serde_json::json!({
+        "plan": three_wave_canary_plan(200),
+        "events": [
+            { "start": { "event_fence": 200 } },
+            { "fence_acquired": { "event_fence": 200 } },
+            {
+                "host_deploy_succeeded": {
+                    "event_fence": 200,
+                    "wave_idx": 0,
+                    "host": "aspen2"
+                }
+            }
+        ],
+        "watchdog_probes": [
+            {
+                "host": "aspen2",
+                "systemd_units_active": true,
+                "failed_units": [],
+                "creds_agent_healthy": true,
+                "vault_unsealed": true,
+                "tailscale_reachable": true,
+                "generation_digest": "sha256:stale-gen41",
+                "probe_age_secs": 120
+            }
+        ],
+        "watchdog_policy": {
+            "max_probe_age_secs": 60,
+            "expected_generation_digest": "sha256:gen42",
+            "max_degraded_retries": 2
+        }
+    });
+    let (rb_status, rb_body) =
+        client.request("POST", "/v1/fleet/canary-plan", Some(&bad_probe_req))?;
+    assert_eq!(rb_status, 200, "watchdog rollback failed: {rb_body}");
+    assert_eq!(
+        rb_body.pointer("/watchdog_evaluations/0/outcome"),
+        Some(&serde_json::json!("failed"))
+    );
+    assert_eq!(
+        rb_body.pointer("/watchdog_evaluations/0/action"),
+        Some(&serde_json::json!("auto_rollback"))
+    );
+    assert_eq!(
+        rb_body.get("rollback_hosts"),
+        Some(&serde_json::json!(["aspen2"]))
+    );
+    assert_eq!(
+        rb_body.get("halted_subsequent_waves"),
+        Some(&serde_json::json!([
+            "wave1-aspen1",
+            "wave2-britton-mac-pro"
+        ]))
+    );
+
+    // 3. use_live_fleet: true completes Wave 0 (aspen2 healthy) and blocks Wave 1 (aspen1 paused)
+    //    fail-closed BEFORE deploying aspen1!
+    let live_blocked_req = serde_json::json!({
+        "use_live_fleet": true,
+        "plan": three_wave_canary_plan(300),
+        "events": [
+            { "start": { "event_fence": 300 } },
+            { "fence_acquired": { "event_fence": 300 } },
+            {
+                "host_deploy_succeeded": {
+                    "event_fence": 300,
+                    "wave_idx": 0,
+                    "host": "aspen2"
+                }
+            },
+            {
+                "watchdog_probe_reported": {
+                    "event_fence": 300,
+                    "wave_idx": 0,
+                    "probe": {
+                        "host": "aspen2",
+                        "systemd_units_active": true,
+                        "creds_agent_healthy": true,
+                        "vault_unsealed": true,
+                        "tailscale_reachable": true,
+                        "generation_digest": "sha256:gen42",
+                        "probe_age_secs": 3
+                    },
+                    "policy": {
+                        "max_probe_age_secs": 60,
+                        "expected_generation_digest": "sha256:gen42"
+                    }
+                }
+            },
+            { "advance_wave": { "event_fence": 300 } }
+        ]
+    });
+    let (live_status, live_body) =
+        client.request("POST", "/v1/fleet/canary-plan", Some(&live_blocked_req))?;
+    assert_eq!(live_status, 200, "live canary-plan failed: {live_body}");
+    assert_eq!(
+        live_body.pointer("/state/aborted_and_rolled_back/failed_wave"),
+        Some(&serde_json::json!(1))
+    );
+    assert_eq!(
+        live_body.pointer("/state/aborted_and_rolled_back/failed_host"),
+        Some(&serde_json::json!("aspen1"))
+    );
+    assert_eq!(
+        live_body.get("rollback_hosts"),
+        Some(&serde_json::json!([]))
+    );
+    assert_eq!(
+        live_body.get("halted_subsequent_waves"),
+        Some(&serde_json::json!([
+            "wave1-aspen1",
+            "wave2-britton-mac-pro"
+        ]))
+    );
+    assert_eq!(
+        live_body.pointer("/live_fleet/blocked_hosts"),
+        Some(&serde_json::json!(["aspen1"]))
+    );
+    let live_cmds = live_body
+        .get("commands")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("missing commands")?;
+    assert!(
+        !live_cmds.iter().any(|cmd| {
+            cmd.pointer("/deploy_host/host")
+                .and_then(serde_json::Value::as_str)
+                == Some("aspen1")
+        }),
+        "paused aspen1 must NEVER receive DeployHost: {live_body}"
+    );
+
+    // 4. MCP kiln_canary_plan forwards watchdog_probes, watchdog_policy, and use_live_fleet end-to-end.
+    let mut server = super::super::McpServer::new(
+        crate::client::ApiClient::new(&fleet.url)?,
+        Some("antigravity".to_owned()),
+    );
+    let mcp_canary = mcp_rpc(
+        &mut server,
+        11,
+        "tools/call",
+        serde_json::json!({
+            "name": "kiln_canary_plan",
+            "arguments": live_blocked_req
+        }),
+    )?;
+    assert_eq!(
+        mcp_canary.pointer("/result/isError"),
+        Some(&serde_json::json!(false)),
+        "MCP live canary plan failed: {mcp_canary}"
+    );
+    assert_eq!(
+        mcp_canary.pointer("/result/structuredContent/response/live_fleet/blocked_hosts"),
+        Some(&serde_json::json!(["aspen1"]))
+    );
+    Ok(())
+}
+
+#[test]
+fn http_canary_plan_live_fleet_blocks_fenced_and_offline_hosts_fail_closed() -> TestResult {
+    let fleet = spawn_multi_host_loopback_fleet()?;
+    let client = crate::client::ApiClient::new(&fleet.url)?;
+
+    // Only report live status for aspen2 and aspen1; leave britton-mac-pro offline (no heartbeat)!
+    report_healthy_machine_status(&client, "aspen2", "deadbeef0123456789", 41)?;
+    report_healthy_machine_status(&client, "aspen1", "deadbeef0123456789", 52)?;
+
+    // Acquire an active whole-machine Kiln claim fence on aspen2 system!
+    let (claim_status, claim_body) = client.request(
+        "POST",
+        "/v1/claims",
+        Some(&serde_json::json!({
+            "scope": "aspen2 system",
+            "purpose": "manual deploy in progress",
+            "tool": "onix-deploy",
+            "session": "deploy-fence-test",
+            "lease_minutes": 15
+        })),
+    )?;
+    assert_eq!(claim_status, 201, "claim aspen2 failed: {claim_body}");
+
+    // Wave 0 promotion onto fenced aspen2 must halt fail-closed BEFORE emitting DeployHost(aspen2).
+    let req = serde_json::json!({
+        "use_live_fleet": true,
+        "plan": three_wave_canary_plan(400),
+        "events": [
+            { "start": { "event_fence": 400 } },
+            { "fence_acquired": { "event_fence": 400 } }
+        ]
+    });
+    let (status, body) = client.request("POST", "/v1/fleet/canary-plan", Some(&req))?;
+    assert_eq!(status, 200, "fenced canary-plan failed: {body}");
+    assert_eq!(
+        body.pointer("/state/aborted_and_rolled_back/failed_wave"),
+        Some(&serde_json::json!(0))
+    );
+    assert_eq!(
+        body.pointer("/state/aborted_and_rolled_back/failed_host"),
+        Some(&serde_json::json!("aspen2"))
+    );
+    assert_eq!(
+        body.get("halted_subsequent_waves"),
+        Some(&serde_json::json!([
+            "wave0-canary-aspen2",
+            "wave1-aspen1",
+            "wave2-britton-mac-pro"
+        ]))
+    );
+    assert_eq!(body.get("rollback_hosts"), Some(&serde_json::json!([])));
+    assert_eq!(
+        body.pointer("/live_fleet/all_hosts_promotable"),
+        Some(&serde_json::json!(false))
+    );
+    // Both fenced aspen2 and offline britton-mac-pro appear in live_fleet.blocked_hosts.
+    assert_eq!(
+        body.pointer("/live_fleet/blocked_hosts"),
+        Some(&serde_json::json!(["aspen2", "britton-mac-pro"]))
+    );
+    let cmds = body
+        .get("commands")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("missing commands")?;
+    assert!(
+        !cmds.iter().any(|cmd| cmd.get("deploy_host").is_some()),
+        "no DeployHost may be emitted when wave 0 host is fenced: {body}"
+    );
+    Ok(())
+}

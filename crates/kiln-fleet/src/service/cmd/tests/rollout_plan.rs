@@ -703,3 +703,85 @@ fn canary_plan_rejects_stale_fence_epoch_invalid_plan_and_unknown_fields() {
         super::super::EXIT_REFUSED
     );
 }
+
+#[test]
+fn local_canary_plan_evaluates_watchdog_probes_and_refuses_use_live_fleet_offline() {
+    // 1. Degraded probe holds within retry budget, while stale probe triggers AutoRollback.
+    let degraded_input = serde_json::json!({
+        "plan": three_wave_canary_plan(300),
+        "events": [
+            { "start": { "event_fence": 300 } },
+            { "fence_acquired": { "event_fence": 300 } },
+            {
+                "host_deploy_succeeded": {
+                    "event_fence": 300,
+                    "wave_idx": 0,
+                    "host": "aspen2"
+                }
+            }
+        ],
+        "watchdog_probes": [
+            {
+                "host": "aspen2",
+                "systemd_units_active": false,
+                "failed_units": ["onix-creds-agent.service"],
+                "creds_agent_healthy": false,
+                "vault_unsealed": true,
+                "tailscale_reachable": true,
+                "generation_digest": "sha256:gen42",
+                "probe_age_secs": 5,
+                "retry_attempt": 0
+            }
+        ],
+        "watchdog_policy": {
+            "max_probe_age_secs": 60,
+            "expected_generation_digest": "sha256:gen42",
+            "max_degraded_retries": 2
+        }
+    })
+    .to_string();
+    let deg_res = super::super::decode::rollout_plan::evaluate_canary_plan_local(&degraded_input)
+        .unwrap_or_else(|error| unreachable!("expected degraded hold output, got {error}"));
+    assert_eq!(
+        deg_res.pointer("/state/awaiting_health_proof/wave_idx"),
+        Some(&serde_json::json!(0))
+    );
+    assert_eq!(
+        deg_res.pointer("/watchdog_evaluations/0/outcome"),
+        Some(&serde_json::json!("degraded"))
+    );
+    assert_eq!(
+        deg_res.pointer("/watchdog_evaluations/0/action/hold_and_retry/remaining_retries"),
+        Some(&serde_json::json!(1))
+    );
+
+    // 2. Offline --local refuses use_live_fleet: true fail-closed on both planners.
+    let live_spec = serde_json::json!({
+        "use_live_fleet": true,
+        "commit": {
+            "repo": "onixcomputer/onix-core",
+            "change_id": "kvwllrqv",
+            "commit_sha": "deadbeef0123456789",
+            "affected_hosts": []
+        }
+    })
+    .to_string();
+    let live_spec_err =
+        super::super::decode::rollout_plan::evaluate_speculative_plan_local(&live_spec);
+    assert!(matches!(
+        live_spec_err,
+        Err(ref value) if value.get("code").and_then(serde_json::Value::as_str) == Some("fleet_speculative_input")
+    ));
+
+    let live_canary = serde_json::json!({
+        "use_live_fleet": true,
+        "plan": three_wave_canary_plan(10)
+    })
+    .to_string();
+    let live_canary_err =
+        super::super::decode::rollout_plan::evaluate_canary_plan_local(&live_canary);
+    assert!(matches!(
+        live_canary_err,
+        Err(ref value) if value.get("code").and_then(serde_json::Value::as_str) == Some("fleet_canary_input")
+    ));
+}
