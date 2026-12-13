@@ -14,9 +14,11 @@
 )]
 
 pub mod export_store;
+pub mod job_runtime;
 pub mod outbox_store;
 pub mod profile;
 pub mod replay_store;
+pub mod service_runtime;
 
 use std::ffi::OsString;
 use std::path::PathBuf;

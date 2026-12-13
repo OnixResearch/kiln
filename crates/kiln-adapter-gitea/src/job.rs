@@ -1,41 +1,44 @@
 use std::collections::BTreeMap;
-use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::process::{Child, Command};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
-use bounded_exec::{
-    CommandSpec, Disposition, EnvironmentMode, ExecutionLimits, Input, OutcomePolicy, RunRequest,
-    TerminationScope, run, run_with_cancellation,
-};
 use git2::{Cred, FetchOptions, Oid, RemoteCallbacks, Repository};
 use kiln_adapter_git::{GitSourceProfile, LocalGitAdapter, resolve_and_acquire};
-use kiln_ci_core::source::GitSnapshotLimits;
-use kiln_provider_api::PortResult;
-use kiln_types::{ContentId, ProviderProfileId};
-use serde::{Deserialize, Serialize};
-
-use crate::secret::{ResolvedSecret, SecretReference, admit_secret_reference, resolve_secret};
-use crate::url::admit_https_origin;
-use crate::{domain, infrastructure};
-
 use kiln_ci_core::forge_adapter::deserialize_snapshot_limits;
 pub use kiln_ci_core::forge_adapter::{
     JOB_SCHEMA_VERSION, JobOutcome, JobTermination, SourceContext,
 };
+use kiln_ci_core::source::GitSnapshotLimits;
+pub use kiln_forge_shell::job_runtime::MAXIMUM_PROFILE_BYTES;
+#[cfg(test)]
+use kiln_forge_shell::job_runtime::execute_command;
+use kiln_forge_shell::job_runtime::{
+    JobSchema, LifelineListener, LifelineStream, SupervisorTransport,
+    admit_job_profile as admit_shared_job_profile,
+    admit_source_context as admit_shared_source_context, cli as run_shared_cli,
+    job_io as shared_job_io, load_job_profile as load_shared_job_profile,
+    source_failure as shared_source_failure, supervised_job as run_shared_supervised_job,
+};
+use kiln_provider_api::PortResult;
+use kiln_types::{ContentId, ProviderProfileId};
+use serde::{Deserialize, Serialize};
 
-pub const MAXIMUM_PROFILE_BYTES: usize = 1_048_576;
-const SOURCE_RESULT_BYTES: usize = 4096;
-const POLL_INTERVAL_MS: u64 = 10;
-const MAXIMUM_DECLARATIONS: usize = 4096;
-const MAXIMUM_TEXT_BYTES: usize = 65_536;
-const MAXIMUM_SOURCE_SECRET_BYTES: usize = 4096;
+use crate::domain;
+use crate::secret::SecretReference;
+use crate::url::admit_https_origin;
+
+const JOB_SCHEMA: JobSchema = kiln_forge_shell::job_schema!(
+    prefix: "gitea",
+    display_name: "Gitea",
+    forbidden_env_prefixes: &["GITEA_", "FORGEJO_"],
+);
 
 // r[impl kiln.gitea.profile] r[impl kiln.gitea.source]
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -59,90 +62,24 @@ pub struct JobProfile {
     pub teardown_grace_ms: u64,
 }
 
-fn valid_component(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 100
-        && value != "."
-        && value != ".."
-        && value.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_.".contains(&byte)
-        })
-}
-
-fn valid_revision(value: &str) -> bool {
-    value.len() == 40
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        && value.bytes().any(|byte| byte != b'0')
-}
-
-fn valid_environment_name(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    !name.is_empty()
-        && name.len() <= 256
-        && name.bytes().enumerate().all(|(index, byte)| {
-            byte == b'_' || byte.is_ascii_alphabetic() || (index != 0 && byte.is_ascii_digit())
-        })
-        && !upper.starts_with("LATTICE_")
-        && !upper.starts_with("GITEA_")
-        && !upper.starts_with("FORGEJO_")
-        && !upper.starts_with("GIT_")
-        && !upper.starts_with("SECRETSPEC_")
-        && !["TOKEN", "SECRET", "PASSWORD", "CREDENTIAL"]
-            .iter()
-            .any(|part| upper.contains(part))
-}
-
-fn valid_text(value: &str) -> bool {
-    value.len() <= MAXIMUM_TEXT_BYTES && !value.contains('\0')
-}
+kiln_forge_shell::impl_forge_job_profile!(
+    JobProfile,
+    schema: JOB_SCHEMA,
+    admit_extra: |profile| {
+        let origin = admit_https_origin(&profile.git_base, false)?;
+        if origin.value != profile.git_base {
+            return Err(domain(
+                "gitea_job_origin",
+                "gitea.job.git_base",
+                "Gitea job Git base must be normalized without a trailing slash or default port",
+            ));
+        }
+        Ok(())
+    }
+);
 
 pub fn admit_job_profile(profile: &JobProfile) -> PortResult<()> {
-    let limits = &profile.snapshot_limits;
-    let origin = admit_https_origin(&profile.git_base, false)?;
-    if origin.value != profile.git_base {
-        return Err(domain(
-            "gitea_job_origin",
-            "gitea.job.git_base",
-            "Gitea job Git base must be normalized without a trailing slash or default port",
-        ));
-    }
-    if profile.schema_version != JOB_SCHEMA_VERSION
-        || !valid_component(&profile.owner)
-        || !valid_component(&profile.repository)
-        || !profile.program_path.is_absolute()
-        || profile
-            .program_path
-            .to_str()
-            .is_none_or(|value| !valid_text(value))
-        || profile.args.len() > MAXIMUM_DECLARATIONS
-        || profile.args.iter().any(|value| !valid_text(value))
-        || profile.environment.len() > MAXIMUM_DECLARATIONS
-        || profile
-            .environment
-            .iter()
-            .any(|(key, value)| !valid_environment_name(key) || !valid_text(value))
-        || limits.max_entries == 0
-        || limits.max_path_bytes == 0
-        || limits.max_file_bytes == 0
-        || limits.max_total_bytes == 0
-        || profile.maximum_transfer_bytes == 0
-        || profile.acquisition_timeout_ms == 0
-        || profile.command_timeout_ms == 0
-        || profile.maximum_output_bytes == 0
-        || profile.teardown_grace_ms == 0
-    {
-        return Err(domain(
-            "gitea_job_profile",
-            "gitea.job",
-            "Gitea job profile is invalid",
-        ));
-    }
-    if let Some(reference) = &profile.source_secret {
-        admit_secret_reference(reference)?;
-    }
-    Ok(())
+    admit_shared_job_profile(profile)
 }
 
 pub fn admit_source_context(
@@ -151,91 +88,89 @@ pub fn admit_source_context(
     repository: &str,
     revision: &str,
 ) -> PortResult<SourceContext> {
-    admit_job_profile(profile)?;
-    if provider != "gitea"
-        || repository != format!("{}/{}", profile.owner, profile.repository)
-        || !valid_revision(revision)
-    {
-        return Err(domain(
-            "gitea_job_source",
-            "gitea.job.source",
-            "Gitea job source context is invalid",
-        ));
-    }
-    Ok(SourceContext {
-        repository: repository.to_owned(),
-        revision: revision.to_owned(),
-    })
+    admit_shared_source_context(profile, provider, repository, revision)
 }
 
 // The digest covers the original bounded bytes, not a JSON reserialization.
 pub fn load_job_profile(path: &Path, identity: &str) -> PortResult<JobProfile> {
-    if identity.len() != 64
-        || !identity
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Err(domain(
-            "gitea_job_identity",
-            "gitea.job.identity",
-            "Gitea job profile identity is invalid",
-        ));
-    }
-    let file = File::open(path).map_err(|_| job_io())?;
-    if !file.metadata().map_err(|_| job_io())?.is_file() {
-        return Err(job_io());
-    }
-    let mut bytes = Vec::new();
-    file.take((MAXIMUM_PROFILE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|_| job_io())?;
-    if bytes.len() > MAXIMUM_PROFILE_BYTES || blake3::hash(&bytes).to_hex().as_str() != identity {
-        return Err(domain(
-            "gitea_job_identity",
-            "gitea.job.identity",
-            "Gitea job profile identity does not match",
-        ));
-    }
-    let profile: JobProfile = serde_json::from_slice(&bytes).map_err(|_| {
-        domain(
-            "gitea_job_profile",
-            "gitea.job",
-            "Gitea job profile could not be decoded",
-        )
-    })?;
-    admit_job_profile(&profile)?;
-    Ok(profile)
+    load_shared_job_profile(path, identity)
 }
 
 fn job_io() -> kiln_provider_api::PortFailure {
-    infrastructure("gitea_job_io", "Gitea job local resource operation failed")
+    shared_job_io(&JOB_SCHEMA)
 }
 
 fn source_failure() -> kiln_provider_api::PortFailure {
-    infrastructure(
-        "gitea_job_acquisition",
-        "Gitea exact source acquisition failed",
-    )
+    shared_source_failure(&JOB_SCHEMA)
 }
 
-fn execution_limits(profile: &JobProfile, timeout_ms: u64, output_bytes: usize) -> ExecutionLimits {
-    ExecutionLimits {
-        timeout_ms,
-        stdin_max_bytes: 1,
-        stdout_max_bytes: output_bytes,
-        stderr_max_bytes: output_bytes,
-        poll_interval_ms: POLL_INTERVAL_MS.min(timeout_ms),
-        teardown_timeout_ms: profile.teardown_grace_ms,
+struct LifelineUnixStream(UnixStream);
+
+impl Read for LifelineUnixStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
     }
 }
 
-fn request(command: CommandSpec, limits: ExecutionLimits) -> PortResult<RunRequest> {
-    Ok(RunRequest {
-        command,
-        limits,
-        termination_scope: TerminationScope::ProcessGroup,
-        outcome_policy: OutcomePolicy::new(vec![0], true, true).map_err(|_| job_io())?,
-    })
+impl Write for LifelineUnixStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl LifelineStream for LifelineUnixStream {
+    fn set_read_timeout(&self, duration: Option<Duration>) -> std::io::Result<()> {
+        self.0.set_read_timeout(duration)
+    }
+
+    fn try_clone(&self) -> std::io::Result<Self> {
+        self.0.try_clone().map(Self)
+    }
+
+    fn shutdown_write(&self) -> std::io::Result<()> {
+        self.0.shutdown(Shutdown::Write)
+    }
+
+    fn shutdown_both(&self) -> std::io::Result<()> {
+        self.0.shutdown(Shutdown::Both)
+    }
+}
+
+struct LifelineUnixListener(UnixListener);
+
+impl LifelineListener for LifelineUnixListener {
+    type Stream = LifelineUnixStream;
+
+    fn accept_nonblocking(&self) -> std::io::Result<Self::Stream> {
+        self.0
+            .accept()
+            .map(|(stream, _)| LifelineUnixStream(stream))
+    }
+}
+
+struct UnixLifelineTransport;
+
+impl SupervisorTransport for UnixLifelineTransport {
+    type Stream = LifelineUnixStream;
+    type Listener = LifelineUnixListener;
+
+    fn bind_listener(&self, socket_path: &Path) -> std::io::Result<Self::Listener> {
+        let listener = UnixListener::bind(socket_path)?;
+        listener.set_nonblocking(true)?;
+        Ok(LifelineUnixListener(listener))
+    }
+
+    fn connect_stream(&self, socket_path: &Path) -> std::io::Result<Self::Stream> {
+        UnixStream::connect(socket_path).map(LifelineUnixStream)
+    }
+
+    fn spawn_detached(&self, command: &mut Command) -> std::io::Result<Child> {
+        command.process_group(0).spawn()
+    }
 }
 
 // r[impl kiln.gitea.source] r[impl kiln.gitea.secrets]
@@ -246,7 +181,7 @@ fn acquire_source(
     revision: &str,
     root: &Path,
     fixture: Option<&Path>,
-    secret: Option<ResolvedSecret>,
+    secret: Option<kiln_forge_shell::ResolvedSecret>,
 ) -> PortResult<ContentId> {
     let url = format!(
         "{}/{}/{}.git",
@@ -289,7 +224,7 @@ fn acquire_source(
             Some(token) => Cred::userpass_plaintext(
                 "x-access-token",
                 token
-                    .as_str()
+                    .as_str_for(JOB_SCHEMA.prefix)
                     .map_err(|_| git2::Error::from_str("source authentication denied"))?,
             ),
             None => Err(git2::Error::from_str("source authentication unavailable")),
@@ -420,61 +355,14 @@ fn materialize_tree(
     Ok(())
 }
 
-fn execute_command(
-    profile: &JobProfile,
-    context: &SourceContext,
-    canonical_tree: ContentId,
-    checkout: &Path,
-    cancellation: Option<&AtomicBool>,
-) -> PortResult<JobOutcome> {
-    let request = request(
-        CommandSpec {
-            program: profile.program_path.clone(),
-            args: profile.args.iter().map(OsString::from).collect(),
-            current_dir: checkout.to_path_buf(),
-            environment_mode: EnvironmentMode::Clear,
-            environment: profile
-                .environment
-                .iter()
-                .map(|(key, value)| (OsString::from(key), OsString::from(value)))
-                .collect(),
-            input: Input::Null,
-        },
-        execution_limits(
-            profile,
-            profile.command_timeout_ms,
-            profile.maximum_output_bytes,
-        ),
-    )?;
-    let result = match cancellation {
-        Some(flag) => run_with_cancellation(request, flag),
-        None => run(request),
-    }
-    .map_err(|_| {
-        infrastructure(
-            "gitea_job_execution",
-            "Gitea job process could not be observed to completion",
-        )
-    })?;
-    let termination = match result.disposition {
-        Disposition::Succeeded | Disposition::ExitFailed => JobTermination::Exited {
-            code: result.exit_code,
-            signal: result.signal,
-        },
-        Disposition::TimedOut => JobTermination::TimedOut,
-        Disposition::Cancelled => JobTermination::Cancelled,
-        Disposition::OutputLimitExceeded(_) => JobTermination::OutputLimitExceeded,
-    };
-    // Deliberately discard stdout/stderr: commands may print source secrets.
-    Ok(JobOutcome {
-        revision: context.revision.clone(),
-        canonical_tree,
-        termination,
-    })
-}
-
 pub fn run_job(profile: &JobProfile, context: &SourceContext) -> PortResult<JobOutcome> {
-    supervised_job(profile, context, None, &AtomicBool::new(false))
+    run_shared_supervised_job(
+        &UnixLifelineTransport,
+        profile,
+        context,
+        None,
+        &AtomicBool::new(false),
+    )
 }
 
 pub fn run_job_with_cancellation(
@@ -482,313 +370,7 @@ pub fn run_job_with_cancellation(
     context: &SourceContext,
     cancellation: &AtomicBool,
 ) -> PortResult<JobOutcome> {
-    supervised_job(profile, context, None, cancellation)
-}
-
-fn run_job_inner(
-    profile: &JobProfile,
-    context: &SourceContext,
-    fixture: Option<&Path>,
-    cancellation: Option<&AtomicBool>,
-) -> PortResult<JobOutcome> {
-    let _ = admit_source_context(profile, "gitea", &context.repository, &context.revision)?;
-    if cancellation.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-        return Err(job_io());
-    }
-    let root = tempfile::Builder::new()
-        .prefix("kiln-gitea-job-")
-        .tempdir()
-        .map_err(|_| job_io())?;
-    let profile_path = root.path().join("profile.json");
-    let bytes = serde_json::to_vec(profile).map_err(|_| job_io())?;
-    if bytes.len() > MAXIMUM_PROFILE_BYTES {
-        return Err(job_io());
-    }
-    fs::write(&profile_path, &bytes).map_err(|_| job_io())?;
-    let mut args = vec![
-        OsString::from("--acquire"),
-        profile_path.into_os_string(),
-        OsString::from(blake3::hash(&bytes).to_hex().as_str()),
-        root.path().as_os_str().to_owned(),
-        OsString::from(&context.revision),
-    ];
-    if let Some(path) = fixture {
-        args.push(path.as_os_str().to_owned());
-    }
-    // Resolve outside the network child so killing that child cannot orphan a
-    // nested resolver process group. Credentials cross only its bounded stdin.
-    if cancellation.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-        return Err(job_io());
-    }
-    let secret = profile
-        .source_secret
-        .as_ref()
-        .map(|reference| resolve_secret(reference, "Gitea read-only exact source acquisition"))
-        .transpose()?;
-    let input = secret.as_ref().map_or(Input::Null, |secret| {
-        Input::Bytes(secret.as_bytes().to_vec())
-    });
-    let mut limits = execution_limits(profile, profile.acquisition_timeout_ms, SOURCE_RESULT_BYTES);
-    limits.stdin_max_bytes = MAXIMUM_SOURCE_SECRET_BYTES;
-    let acquisition_request = request(
-        CommandSpec {
-            program: std::env::current_exe().map_err(|_| job_io())?,
-            args,
-            current_dir: root.path().to_path_buf(),
-            environment_mode: EnvironmentMode::Clear,
-            environment: vec![
-                (OsString::from("HOME"), root.path().as_os_str().to_owned()),
-                (
-                    OsString::from("XDG_CONFIG_HOME"),
-                    root.path().as_os_str().to_owned(),
-                ),
-                (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1")),
-            ],
-            input,
-        },
-        limits,
-    )?;
-    let output = match cancellation {
-        Some(flag) => run_with_cancellation(acquisition_request, flag),
-        None => run(acquisition_request),
-    }
-    .map_err(|_| source_failure())?;
-    drop(secret);
-    if output.disposition != Disposition::Succeeded {
-        return Err(source_failure());
-    }
-    let canonical_tree: ContentId =
-        serde_json::from_slice(&output.stdout.bytes).map_err(|_| source_failure())?;
-    execute_command(
-        profile,
-        context,
-        canonical_tree,
-        &root.path().join("checkout"),
-        cancellation,
-    )
-}
-
-// The workflow runtime may SIGKILL the entire outer job group. A detached
-// supervisor retains ownership of the Bounded Exec groups, while an EOF-only
-// lifeline converts even that uncatchable parent death into cancellation.
-struct SocketRootCleanup(PathBuf);
-
-impl Drop for SocketRootCleanup {
-    fn drop(&mut self) {
-        // Never recursively remove a caller-supplied path.
-        let _ = fs::remove_file(self.0.join("lifeline.sock"));
-        let _ = fs::remove_file(self.0.join("profile.json"));
-        let _ = fs::remove_dir(&self.0);
-    }
-}
-
-fn supervisor(args: &[OsString], cancellation: &AtomicBool) -> PortResult<i32> {
-    let fixture = fixture_argument(args, 6)?;
-    if args.len() != 6 && !(args.len() == 7 && fixture.is_some()) {
-        return Err(job_io());
-    }
-    let [
-        _,
-        profile_path,
-        identity,
-        socket_argument,
-        repository,
-        revision,
-        ..,
-    ] = args
-    else {
-        return Err(job_io());
-    };
-    let socket = Path::new(socket_argument);
-    let root = socket.parent().ok_or_else(job_io)?;
-    if socket
-        .file_name()
-        .is_none_or(|name| name != "lifeline.sock")
-        || !root.is_absolute()
-        || root
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_none_or(|name| !name.starts_with("kiln-gitea-lifeline-"))
-        || !fs::symlink_metadata(root)
-            .map_err(|_| job_io())?
-            .file_type()
-            .is_dir()
-    {
-        return Err(job_io());
-    }
-    let _cleanup = SocketRootCleanup(root.to_path_buf());
-    let mut stream = UnixStream::connect(socket).map_err(|_| job_io())?;
-    // External effects require an explicit start byte from an accepted parent.
-    // Bootstrap failure can therefore safely kill this still-childless process.
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .map_err(|_| job_io())?;
-    let mut start = [0u8; 1];
-    stream.read_exact(&mut start).map_err(|_| job_io())?;
-    if start != *b"S" {
-        return Err(job_io());
-    }
-    stream
-        .set_read_timeout(Some(Duration::from_millis(POLL_INTERVAL_MS)))
-        .map_err(|_| job_io())?;
-    let mut monitor = stream.try_clone().map_err(|_| job_io())?;
-    let stop = AtomicBool::new(false);
-    let result = std::thread::scope(|scope| {
-        let lifeline = scope.spawn(|| {
-            let mut byte = [0u8; 1];
-            while !stop.load(Ordering::Acquire) {
-                match monitor.read(&mut byte) {
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::WouldBlock
-                                | std::io::ErrorKind::TimedOut
-                                | std::io::ErrorKind::Interrupted
-                        ) => {}
-                    _ => {
-                        cancellation.store(true, Ordering::Release);
-                        break;
-                    }
-                }
-            }
-        });
-        let result = (|| {
-            let profile = load_job_profile(
-                Path::new(profile_path),
-                identity.to_str().ok_or_else(job_io)?,
-            )?;
-            let context = admit_source_context(
-                &profile,
-                "gitea",
-                repository.to_str().ok_or_else(job_io)?,
-                revision.to_str().ok_or_else(job_io)?,
-            )?;
-            run_job_inner(&profile, &context, fixture, Some(cancellation))
-        })();
-        stop.store(true, Ordering::Release);
-        lifeline.join().map_err(|_| job_io())?;
-        Ok::<_, kiln_provider_api::PortFailure>(result.ok())
-    })?;
-    let bytes = serde_json::to_vec(&result).map_err(|_| job_io())?;
-    stream.write_all(&bytes).map_err(|_| job_io())?;
-    stream.shutdown(Shutdown::Write).map_err(|_| job_io())?;
-    Ok(0)
-}
-
-fn supervised_job(
-    profile: &JobProfile,
-    context: &SourceContext,
-    fixture: Option<&Path>,
-    cancellation: &AtomicBool,
-) -> PortResult<JobOutcome> {
-    let _ = admit_source_context(profile, "gitea", &context.repository, &context.revision)?;
-    if cancellation.load(Ordering::Acquire) {
-        return Err(job_io());
-    }
-    let root = tempfile::Builder::new()
-        .prefix("kiln-gitea-lifeline-")
-        .tempdir()
-        .map_err(|_| job_io())?;
-    let profile_path = root.path().join("profile.json");
-    let bytes = serde_json::to_vec(profile).map_err(|_| job_io())?;
-    if bytes.len() > MAXIMUM_PROFILE_BYTES {
-        return Err(job_io());
-    }
-    fs::write(&profile_path, &bytes).map_err(|_| job_io())?;
-    let identity = blake3::hash(&bytes).to_hex().to_string();
-    let socket = root.path().join("lifeline.sock");
-    let listener = UnixListener::bind(&socket).map_err(|_| job_io())?;
-    listener.set_nonblocking(true).map_err(|_| job_io())?;
-    let mut command = Command::new(std::env::current_exe().map_err(|_| job_io())?);
-    command
-        .arg("--supervise")
-        .arg(profile_path)
-        .arg(identity)
-        .arg(&socket)
-        .arg(&context.repository)
-        .arg(&context.revision);
-    if let Some(fixture) = fixture {
-        command.arg(fixture.canonicalize().map_err(|_| job_io())?);
-    }
-    let mut child = command
-        .env_clear()
-        .current_dir(root.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .map_err(|_| job_io())?;
-    // No secret or external child exists before the supervisor connects. It is
-    // safe to terminate a failed bootstrap directly; after connection, only the
-    // lifeline may request teardown of its separately owned process groups.
-    let bootstrap_deadline = Instant::now() + Duration::from_secs(5);
-    let stream = loop {
-        match listener.accept() {
-            Ok((stream, _)) => break Ok(stream),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(_) => break Err(job_io()),
-        }
-        if cancellation.load(Ordering::Acquire) || Instant::now() >= bootstrap_deadline {
-            break Err(job_io());
-        }
-        match child.try_wait() {
-            Ok(Some(_)) | Err(_) => break Err(job_io()),
-            Ok(None) => std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS)),
-        }
-    };
-    let mut stream = match stream {
-        Ok(stream) => stream,
-        Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
-        }
-    };
-    let result = (|| {
-        stream
-            .set_read_timeout(Some(Duration::from_millis(POLL_INTERVAL_MS)))
-            .map_err(|_| job_io())?;
-        stream.write_all(b"S").map_err(|_| job_io())?;
-        let mut bytes = Vec::new();
-        let mut buffer = [0u8; SOURCE_RESULT_BYTES];
-        loop {
-            if cancellation.load(Ordering::Acquire) {
-                let _ = stream.shutdown(Shutdown::Write);
-            }
-            match stream.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(count) => {
-                    if bytes.len() + count > SOURCE_RESULT_BYTES {
-                        return Err(job_io());
-                    }
-                    bytes.extend_from_slice(buffer.get(..count).ok_or_else(job_io)?);
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock
-                            | std::io::ErrorKind::TimedOut
-                            | std::io::ErrorKind::Interrupted
-                    ) => {}
-                Err(_) => return Err(job_io()),
-            }
-        }
-        let result: Option<JobOutcome> = serde_json::from_slice(&bytes).map_err(|_| job_io())?;
-        if cancellation.load(Ordering::Acquire) {
-            return Err(job_io());
-        }
-        result.ok_or_else(source_failure)
-    })();
-    let _ = stream.shutdown(Shutdown::Both);
-    drop(stream);
-    // The connection is closed before waiting, including every error path.
-    // Thus the supervisor's monitor always has permission to cancel and reap.
-    let status = child.wait().map_err(|_| job_io())?;
-    if !status.success() {
-        return Err(job_io());
-    }
-    result
+    run_shared_supervised_job(&UnixLifelineTransport, profile, context, None, cancellation)
 }
 
 // Fixed diagnostics only: neither Git/library errors nor process output is logged.
@@ -807,7 +389,13 @@ pub fn cli_main() -> i32 {
             }
         }
     }
-    let result = cli(std::env::args_os().skip(1).collect(), &cancellation);
+    let result = run_shared_cli(
+        &UnixLifelineTransport,
+        std::env::args_os().skip(1).collect(),
+        cfg!(feature = "protocol-fixtures"),
+        &cancellation,
+        acquire_source,
+    );
     for id in registrations {
         signal_hook::low_level::unregister(id);
     }
@@ -817,90 +405,6 @@ pub fn cli_main() -> i32 {
             eprintln!("Gitea job failed");
             1
         }
-    }
-}
-
-fn cli(args: Vec<OsString>, cancellation: &AtomicBool) -> PortResult<i32> {
-    if args.first().is_some_and(|arg| arg == "--supervise") {
-        return supervisor(&args, cancellation);
-    }
-    if args.first().is_some_and(|arg| arg == "--acquire") {
-        let fixture = fixture_argument(&args, 5)?;
-        if args.len() != 5 && !(fixture.is_some() && args.len() == 6) {
-            return Err(job_io());
-        }
-        let [_, profile_path, identity, root, revision, ..] = args.as_slice() else {
-            return Err(job_io());
-        };
-        let profile = load_job_profile(
-            Path::new(profile_path),
-            identity.to_str().ok_or_else(job_io)?,
-        )?;
-        let revision = revision.to_str().ok_or_else(job_io)?;
-        if !valid_revision(revision) {
-            return Err(source_failure());
-        }
-        let secret = if profile.source_secret.is_some() {
-            let mut bytes = Vec::new();
-            std::io::stdin()
-                .take((MAXIMUM_SOURCE_SECRET_BYTES + 1) as u64)
-                .read_to_end(&mut bytes)
-                .map_err(|_| source_failure())?;
-            Some(ResolvedSecret::from_bytes(bytes)?)
-        } else {
-            None
-        };
-        let canonical = acquire_source(&profile, revision, Path::new(root), fixture, secret)?;
-        let output = serde_json::to_vec(&canonical).map_err(|_| job_io())?;
-        std::io::stdout().write_all(&output).map_err(|_| job_io())?;
-        return Ok(0);
-    }
-    let fixture = fixture_argument(&args, 5)?;
-    if args.len() != 4 && !(fixture.is_some() && args.len() == 6) {
-        return Err(job_io());
-    }
-    let [profile_flag, profile_path, identity_flag, identity, ..] = args.as_slice() else {
-        return Err(job_io());
-    };
-    if profile_flag != "--profile" || identity_flag != "--identity" {
-        return Err(job_io());
-    }
-    if fixture.is_some()
-        && args
-            .get(4)
-            .is_none_or(|argument| argument != "--fixture-source")
-    {
-        return Err(job_io());
-    }
-    let profile = load_job_profile(
-        Path::new(profile_path),
-        identity.to_str().ok_or_else(job_io)?,
-    )?;
-    let provider = std::env::var("LATTICE_SOURCE_PROVIDER").map_err(|_| source_failure())?;
-    let repository = std::env::var("LATTICE_SOURCE_REPOSITORY").map_err(|_| source_failure())?;
-    let revision = std::env::var("LATTICE_SOURCE_REVISION").map_err(|_| source_failure())?;
-    let context = admit_source_context(&profile, &provider, &repository, &revision)?;
-    let outcome = supervised_job(&profile, &context, fixture, cancellation)?;
-    Ok(match outcome.termination {
-        JobTermination::Exited {
-            code: Some(code),
-            signal: None,
-        } if (0..=255).contains(&code) => code,
-        _ => 1,
-    })
-}
-
-fn fixture_argument(args: &[OsString], index: usize) -> PortResult<Option<&Path>> {
-    #[cfg(feature = "protocol-fixtures")]
-    {
-        Ok(args.get(index).map(Path::new))
-    }
-    #[cfg(not(feature = "protocol-fixtures"))]
-    {
-        if args.len() > index {
-            return Err(job_io());
-        }
-        Ok(None)
     }
 }
 

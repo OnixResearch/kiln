@@ -193,14 +193,7 @@ pub struct StatusConfig {
     pub timeout_ms: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum StatusState {
-    Pending,
-    Success,
-    Failure,
-    Error,
-}
+pub use kiln_forge_shell::service_runtime::{Publication, StatusState};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -242,13 +235,6 @@ impl StatusPlan {
                     && repository.eq_ignore_ascii_case(&self.repository)
                     && revision == self.revision)
     }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Publication {
-    pub status_id: u64,
-    pub request_identity: ContentId,
 }
 
 pub trait StatusPort {

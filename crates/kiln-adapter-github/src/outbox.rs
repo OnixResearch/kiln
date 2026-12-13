@@ -50,7 +50,7 @@ pub const OUTBOX_DATABASE_SCHEMA: &str = "kiln.github-status-outbox.v1";
 /// Largest admitted check-run summary, in characters.
 const MAX_CHECK_RUN_SUMMARY_CHARS: usize = 1_024;
 
-const OUTBOX_SCHEMA: OutboxStoreSchema = kiln_forge_shell::outbox_store_schema!(
+pub(crate) const OUTBOX_SCHEMA: OutboxStoreSchema = kiln_forge_shell::outbox_store_schema!(
     prefix: "github",
     display_name: "GitHub",
     database_schema: OUTBOX_DATABASE_SCHEMA,
@@ -336,6 +336,10 @@ impl<P: StatusPort + CheckRunPort> ForgeStatusSink for GithubOutboxSink<P> {
 pub struct SqliteOutboxStore(ForgeSqliteOutboxStore);
 
 impl SqliteOutboxStore {
+    pub(crate) fn into_inner(self) -> ForgeSqliteOutboxStore {
+        self.0
+    }
+
     /// Open or create the outbox database.
     ///
     /// # Errors

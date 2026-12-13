@@ -1,11 +1,9 @@
 use std::path::Path;
 
-use kiln_ci_core::forge_adapter::RunPhase;
 pub use kiln_ci_core::forge_adapter::{
     ReplayReservation as Reservation, ReplayStoreLimits as StoreLimits,
 };
-use kiln_forge_shell::export_store::{ExportableRun, ExportableRunRecord};
-use kiln_forge_shell::replay_store::{ForgeReplayStore, ReplayRunRecord, ReplayStoreSchema};
+use kiln_forge_shell::replay_store::{ForgeReplayStore, ReplayStoreSchema};
 use kiln_provider_api::PortResult;
 use kiln_types::ContentId;
 
@@ -20,60 +18,13 @@ pub(crate) const REPLAY_SCHEMA: ReplayStoreSchema = kiln_forge_shell::replay_sto
     busy_timeout_ms: DATABASE_BUSY_TIMEOUT_MS,
 );
 
-impl ReplayRunRecord for RunRecord {
-    fn run_identity(&self) -> &ContentId {
-        &self.run_identity
-    }
-
-    fn immutable_identity(&self) -> &ContentId {
-        &self.immutable_identity
-    }
-
-    fn profile_identity(&self) -> &ContentId {
-        &self.profile_identity
-    }
-
-    fn phase(&self) -> RunPhase {
-        self.phase
-    }
-
-    fn has_work(&self) -> bool {
-        RunRecord::has_work(self)
-    }
-
-    fn version(&self) -> u64 {
-        self.version
-    }
-
-    fn set_version(&mut self, version: u64) {
-        self.version = version;
-    }
-
-    fn restore_state(&mut self) -> PortResult<()> {
-        RunRecord::restore_state(self)
-    }
-}
-
-impl ExportableRunRecord for RunRecord {
-    fn into_exportable(self) -> PortResult<ExportableRun> {
-        let outcome = self.outcome()?;
-        Ok(ExportableRun {
-            run_identity: self.run_identity,
-            profile_identity: self.profile_identity,
-            run_id: self.run_id,
-            phase: self.phase,
-            outcome,
-            declared_source: self.plan.source,
-            ci_state: self.ci_state,
-            events: self.events,
-        })
-    }
-}
-
 #[derive(Debug)]
 pub struct SqliteStore(ForgeReplayStore<RunRecord>);
 
 impl SqliteStore {
+    pub(crate) fn into_inner(self) -> ForgeReplayStore<RunRecord> {
+        self.0
+    }
     // r[impl kiln.gitea.replay]
     // r[impl kiln.gitea.shell]
     pub fn open(path: &Path, profile_identity: ContentId, limits: StoreLimits) -> PortResult<Self> {

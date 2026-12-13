@@ -43,7 +43,7 @@ pub const FORGE: ForgeKind = ForgeKind::Gitea;
 /// Durable outbox database schema identity.
 pub const OUTBOX_DATABASE_SCHEMA: &str = "kiln.gitea-status-outbox.v1";
 
-const OUTBOX_SCHEMA: OutboxStoreSchema = kiln_forge_shell::outbox_store_schema!(
+pub(crate) const OUTBOX_SCHEMA: OutboxStoreSchema = kiln_forge_shell::outbox_store_schema!(
     prefix: "gitea",
     display_name: "Gitea",
     database_schema: OUTBOX_DATABASE_SCHEMA,
@@ -195,6 +195,10 @@ impl<P: StatusPort> ForgeStatusSink for GiteaOutboxSink<P> {
 pub struct SqliteOutboxStore(ForgeSqliteOutboxStore);
 
 impl SqliteOutboxStore {
+    pub(crate) fn into_inner(self) -> ForgeSqliteOutboxStore {
+        self.0
+    }
+
     /// Open or create the outbox database.
     ///
     /// # Errors
