@@ -1735,7 +1735,7 @@ fn rollout_status_follow_flag_validation_and_bounds() {
             initial_since_seq: None,
             interval_ms: 1_000,
             max_polls: None,
-            host: None,
+            hosts: Vec::new(),
             until_settled: false,
         }))
     );
@@ -1752,7 +1752,7 @@ fn rollout_status_follow_flag_validation_and_bounds() {
             initial_since_seq: None,
             interval_ms: 50,
             max_polls: Some(1),
-            host: None,
+            hosts: Vec::new(),
             until_settled: false,
         }))
     );
@@ -1773,7 +1773,7 @@ fn rollout_status_follow_flag_validation_and_bounds() {
             initial_since_seq: Some(42),
             interval_ms: 60_000,
             max_polls: Some(10_000),
-            host: None,
+            hosts: Vec::new(),
             until_settled: false,
         }))
     );
@@ -1915,7 +1915,7 @@ fn rollout_status_follow_cursor_advancement_idle_suppression_gap_and_errors()
         initial_since_seq: None,
         interval_ms: 75,
         max_polls: Some(5),
-        host: None,
+        hosts: Vec::new(),
         until_settled: false,
     };
     let exit_code = run_follow_loop(
@@ -2116,7 +2116,7 @@ fn cli_rollout_status_follow_streams_incremental_updates_and_resyncs_after_ring_
         initial_since_seq: None,
         interval_ms: 50,
         max_polls: Some(6),
-        host: None,
+        hosts: Vec::new(),
         until_settled: false,
     };
 
@@ -2328,12 +2328,15 @@ fn cli_rollout_status_follow_streams_incremental_updates_and_resyncs_after_ring_
 #[test]
 fn rollout_status_follow_host_and_until_settled_flag_validation() {
     use super::super::decode::rollout_plan::{RolloutStatusCommand, parse_rollout_status_command};
-    use super::super::live::rollout_follow::{MAX_FOLLOW_HOST_BYTES, RolloutFollowConfig};
+    use super::super::live::rollout_follow::{
+        MAX_FOLLOW_HOST_BYTES, MAX_FOLLOW_HOSTS, RolloutFollowConfig,
+    };
 
     let max_host = "a".repeat(MAX_FOLLOW_HOST_BYTES);
     let oversized_host = "a".repeat(MAX_FOLLOW_HOST_BYTES + 1);
 
-    // Valid --host and --until-settled combinations (including arbitrary flag ordering and max length).
+    // Valid --host and --until-settled combinations (including repeatable multi-host,
+    // declared order preservation, arbitrary flag ordering, max host length, and max count).
     assert_eq!(
         parse_rollout_status_command(&super::args(&["--follow", "--host", "aspen2"])),
         Ok(RolloutStatusCommand::Follow(RolloutFollowConfig {
@@ -2341,7 +2344,7 @@ fn rollout_status_follow_host_and_until_settled_flag_validation() {
             initial_since_seq: None,
             interval_ms: 1_000,
             max_polls: None,
-            host: Some("aspen2".to_owned()),
+            hosts: vec!["aspen2".to_owned()],
             until_settled: false,
         }))
     );
@@ -2357,7 +2360,31 @@ fn rollout_status_follow_host_and_until_settled_flag_validation() {
             initial_since_seq: None,
             interval_ms: 1_000,
             max_polls: None,
-            host: Some("aspen2".to_owned()),
+            hosts: vec!["aspen2".to_owned()],
+            until_settled: true,
+        }))
+    );
+    assert_eq!(
+        parse_rollout_status_command(&super::args(&[
+            "--follow",
+            "--host",
+            "aspen2",
+            "--host",
+            "aspen1",
+            "--host",
+            "britton-mac-pro",
+            "--until-settled",
+        ])),
+        Ok(RolloutStatusCommand::Follow(RolloutFollowConfig {
+            server: None,
+            initial_since_seq: None,
+            interval_ms: 1_000,
+            max_polls: None,
+            hosts: vec![
+                "aspen2".to_owned(),
+                "aspen1".to_owned(),
+                "britton-mac-pro".to_owned(),
+            ],
             until_settled: true,
         }))
     );
@@ -2381,7 +2408,7 @@ fn rollout_status_follow_host_and_until_settled_flag_validation() {
             initial_since_seq: Some(12),
             interval_ms: 50,
             max_polls: Some(8),
-            host: Some("britton-mac-pro.local".to_owned()),
+            hosts: vec!["britton-mac-pro.local".to_owned()],
             until_settled: true,
         }))
     );
@@ -2392,12 +2419,40 @@ fn rollout_status_follow_host_and_until_settled_flag_validation() {
             initial_since_seq: None,
             interval_ms: 1_000,
             max_polls: None,
-            host: Some(max_host),
+            hosts: vec![max_host],
             until_settled: false,
         }))
     );
 
-    // Fail-closed rejections for --host and --until-settled misuse or invalid hostnames.
+    // Exact MAX_FOLLOW_HOSTS distinct hosts accepted in declared order; MAX_FOLLOW_HOSTS + 1 rejected.
+    let mut max_hosts_args = vec!["--follow".to_owned()];
+    let mut expected_max_hosts = Vec::with_capacity(MAX_FOLLOW_HOSTS);
+    for idx in 0..MAX_FOLLOW_HOSTS {
+        let h = format!("host-{idx:02}");
+        max_hosts_args.push("--host".to_owned());
+        max_hosts_args.push(h.clone());
+        expected_max_hosts.push(h);
+    }
+    assert_eq!(
+        parse_rollout_status_command(&max_hosts_args),
+        Ok(RolloutStatusCommand::Follow(RolloutFollowConfig {
+            server: None,
+            initial_since_seq: None,
+            interval_ms: 1_000,
+            max_polls: None,
+            hosts: expected_max_hosts,
+            until_settled: false,
+        }))
+    );
+    let mut too_many_hosts_args = max_hosts_args;
+    too_many_hosts_args.push("--host".to_owned());
+    too_many_hosts_args.push("host-overflow".to_owned());
+    assert!(
+        parse_rollout_status_command(&too_many_hosts_args).is_err(),
+        "expected > MAX_FOLLOW_HOSTS hosts to be rejected"
+    );
+
+    // Fail-closed rejections for --host and --until-settled misuse, duplicates, or invalid hostnames.
     for bad in [
         vec!["--host".to_owned(), "aspen2".to_owned()],
         vec!["--until-settled".to_owned()],
@@ -2454,9 +2509,25 @@ fn rollout_status_follow_host_and_until_settled_flag_validation() {
         vec![
             "--follow".to_owned(),
             "--host".to_owned(),
+            "aspen2".to_owned(),
+            "--host".to_owned(),
+            "aspen2".to_owned(),
+        ],
+        vec![
+            "--follow".to_owned(),
+            "--host".to_owned(),
+            "aspen2".to_owned(),
+            "--host".to_owned(),
             "aspen1".to_owned(),
             "--host".to_owned(),
             "aspen2".to_owned(),
+        ],
+        vec![
+            "--follow".to_owned(),
+            "--host".to_owned(),
+            "aspen2".to_owned(),
+            "--host".to_owned(),
+            "aspen/1".to_owned(),
         ],
         vec![
             "--follow".to_owned(),
@@ -2479,6 +2550,14 @@ fn rollout_status_follow_host_and_until_settled_flag_validation() {
         &["rollout-status", "--follow", "--host", ""][..],
         &["rollout-status", "--follow", "--host", "aspen/2"][..],
         &["rollout-status", "--follow", "--host", "aspen 2"][..],
+        &[
+            "rollout-status",
+            "--follow",
+            "--host",
+            "aspen2",
+            "--host",
+            "aspen2",
+        ][..],
     ] {
         assert_eq!(
             super::super::main_with(&super::args(cli_bad)),
@@ -2486,6 +2565,13 @@ fn rollout_status_follow_host_and_until_settled_flag_validation() {
             "expected EXIT_USAGE for {cli_bad:?}"
         );
     }
+    let mut cli_too_many = vec!["rollout-status".to_owned()];
+    cli_too_many.extend(too_many_hosts_args);
+    assert_eq!(
+        super::super::main_with(&cli_too_many),
+        super::super::EXIT_USAGE,
+        "expected EXIT_USAGE for > MAX_FOLLOW_HOSTS"
+    );
 }
 
 #[test]
@@ -2735,7 +2821,7 @@ fn rollout_status_follow_host_filtering_and_settlement_unit_logic()
         initial_since_seq: None,
         interval_ms: 50,
         max_polls: Some(3),
-        host: Some("aspen2".to_owned()),
+        hosts: vec!["aspen2".to_owned()],
         until_settled: false,
     };
     let filter_exit = run_follow_loop(
@@ -2764,6 +2850,8 @@ fn rollout_status_follow_host_filtering_and_settlement_unit_logic()
         Some(&serde_json::json!(ROLLOUT_STATUS_STREAM_SCHEMA))
     );
     assert_eq!(fl0.get("host"), Some(&serde_json::json!("aspen2")));
+    assert!(fl0.get("hosts").is_none());
+    assert!(fl0.get("host_states").is_none());
     assert!(fl0.get("settled").is_none());
     assert_eq!(fl0.get("cursor_seq"), Some(&serde_json::json!(2)));
     assert_eq!(
@@ -2808,7 +2896,7 @@ fn rollout_status_follow_host_filtering_and_settlement_unit_logic()
         initial_since_seq: None,
         interval_ms: 50,
         max_polls: Some(6),
-        host: Some("aspen2".to_owned()),
+        hosts: vec!["aspen2".to_owned()],
         until_settled: true,
     };
     let healthy_exit = run_follow_loop(
@@ -2890,7 +2978,7 @@ fn rollout_status_follow_host_filtering_and_settlement_unit_logic()
         initial_since_seq: None,
         interval_ms: 50,
         max_polls: Some(2),
-        host: Some("aspen2".to_owned()),
+        hosts: vec!["aspen2".to_owned()],
         until_settled: true,
     };
     let timeout_exit = run_follow_loop(
@@ -2926,7 +3014,7 @@ fn rollout_status_follow_host_filtering_and_settlement_unit_logic()
         initial_since_seq: None,
         interval_ms: 50,
         max_polls: Some(2),
-        host: None,
+        hosts: Vec::new(),
         until_settled: true,
     };
     let bad_exit = run_follow_loop(
@@ -3057,7 +3145,7 @@ fn cli_rollout_status_follow_host_until_settled_loopback_e2e()
             initial_since_seq: None,
             interval_ms: 50,
             max_polls: Some(8),
-            host: Some("aspen2".to_owned()),
+            hosts: vec!["aspen2".to_owned()],
             until_settled: true,
         };
         let mut requested_cursors = Vec::new();
@@ -3196,7 +3284,7 @@ fn cli_rollout_status_follow_host_until_settled_loopback_e2e()
             initial_since_seq: None,
             interval_ms: 50,
             max_polls: Some(8),
-            host: Some("aspen2".to_owned()),
+            hosts: vec!["aspen2".to_owned()],
             until_settled: true,
         };
         let mut sleep_step = 0_u64;
@@ -3287,7 +3375,7 @@ fn cli_rollout_status_follow_host_until_settled_loopback_e2e()
             initial_since_seq: None,
             interval_ms: 50,
             max_polls: Some(2),
-            host: Some("aspen2".to_owned()),
+            hosts: vec!["aspen2".to_owned()],
             until_settled: true,
         };
         let mut stdout = Vec::new();
@@ -3317,6 +3405,789 @@ fn cli_rollout_status_follow_host_until_settled_loopback_e2e()
                 "--follow",
                 "--host",
                 "aspen2",
+                "--until-settled",
+                "--interval-ms",
+                "50",
+                "--max-polls",
+                "2",
+                "--server",
+                &fleet.url,
+            ])),
+            super::super::EXIT_REFUSED
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn rollout_status_follow_multi_host_wave_settlement_unit_logic()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::super::live::rollout_follow::{
+        HostSettlementState, ROLLOUT_STATUS_STREAM_SCHEMA, RolloutFollowConfig,
+        WaveSettlementState, evaluate_wave_settlement, run_follow_loop,
+    };
+
+    let probe_entry = |host: &str,
+                       outcome: &str,
+                       action: serde_json::Value,
+                       summary: &str|
+     -> serde_json::Value {
+        serde_json::json!({
+            "probe": { "host": host },
+            "ingested_at_ms": 1_000,
+            "evaluation": {
+                "host": host,
+                "outcome": outcome,
+                "action": action,
+                "summary": summary,
+            }
+        })
+    };
+
+    let make_snap = |total: u64,
+                     since_seq: Option<u64>,
+                     transitions: Vec<serde_json::Value>,
+                     probes: Vec<serde_json::Value>|
+     -> serde_json::Value {
+        let mut loop_state = serde_json::json!({
+            "transitions_total": total,
+            "transition_ring_capacity": 64,
+            "recent_transitions": transitions,
+        });
+        if let (Some(obj), Some(cursor)) = (loop_state.as_object_mut(), since_seq) {
+            obj.insert("filtered_since_seq".to_owned(), serde_json::json!(cursor));
+            obj.insert("cursor_gap_detected".to_owned(), serde_json::json!(false));
+        }
+        serde_json::json!({
+            "schema": "kiln.fleet-rollout-status.v1",
+            "loop_state": loop_state,
+            "watchdog_inbox": {
+                "count": probes.len(),
+                "max_hosts": 64,
+                "probes": probes,
+            }
+        })
+    };
+
+    let wave_hosts = vec!["aspen2".to_owned(), "aspen1".to_owned()];
+
+    // 1. Empty wave fails closed to Pending (never vacuously SettledHealthy).
+    let empty_snap = make_snap(0, None, vec![], vec![]);
+    let empty_eval = evaluate_wave_settlement(&[], &[], &empty_snap);
+    assert_eq!(empty_eval.state, WaveSettlementState::Pending);
+    assert!(empty_eval.host_states.is_empty());
+
+    // 2. All pending.
+    let all_pending = evaluate_wave_settlement(&wave_hosts, &[], &empty_snap);
+    assert_eq!(all_pending.state, WaveSettlementState::Pending);
+    assert_eq!(
+        all_pending.host_states_json(),
+        serde_json::json!({ "aspen1": "pending", "aspen2": "pending" })
+    );
+    assert_eq!(
+        all_pending.pending_hosts(&wave_hosts),
+        vec!["aspen2".to_owned(), "aspen1".to_owned()]
+    );
+
+    // 3. Partial healthy (aspen2 healthy, aspen1 still pending) -> stays Pending.
+    let aspen2_only_healthy = make_snap(
+        1,
+        None,
+        vec![],
+        vec![probe_entry(
+            "aspen2",
+            "healthy",
+            serde_json::json!("advance_next_wave"),
+            "aspen2 healthy",
+        )],
+    );
+    let partial_eval = evaluate_wave_settlement(&wave_hosts, &[], &aspen2_only_healthy);
+    assert_eq!(partial_eval.state, WaveSettlementState::Pending);
+    assert_eq!(
+        partial_eval.host_states.get("aspen2"),
+        Some(&HostSettlementState::SettledHealthy)
+    );
+    assert_eq!(
+        partial_eval.host_states.get("aspen1"),
+        Some(&HostSettlementState::Pending)
+    );
+    assert_eq!(
+        partial_eval.host_states_json(),
+        serde_json::json!({ "aspen1": "pending", "aspen2": "healthy" })
+    );
+    assert_eq!(
+        partial_eval.pending_hosts(&wave_hosts),
+        vec!["aspen1".to_owned()]
+    );
+
+    // 4. All healthy -> SettledHealthy.
+    let both_healthy = make_snap(
+        2,
+        Some(1),
+        vec![],
+        vec![
+            probe_entry(
+                "aspen2",
+                "healthy",
+                serde_json::json!("advance_next_wave"),
+                "aspen2 healthy",
+            ),
+            probe_entry(
+                "aspen1",
+                "healthy",
+                serde_json::json!("advance_next_wave"),
+                "aspen1 healthy",
+            ),
+        ],
+    );
+    let all_healthy_eval = evaluate_wave_settlement(&wave_hosts, &[], &both_healthy);
+    assert_eq!(all_healthy_eval.state, WaveSettlementState::SettledHealthy);
+    assert_eq!(
+        all_healthy_eval.host_states_json(),
+        serde_json::json!({ "aspen1": "healthy", "aspen2": "healthy" })
+    );
+    assert!(all_healthy_eval.pending_hosts(&wave_hosts).is_empty());
+
+    // 5. 1 healthy + 1 failed -> fail-fast SettledFailed naming failed host.
+    let aspen1_failed = make_snap(
+        3,
+        Some(1),
+        vec![],
+        vec![
+            probe_entry(
+                "aspen2",
+                "healthy",
+                serde_json::json!("advance_next_wave"),
+                "aspen2 healthy",
+            ),
+            probe_entry(
+                "aspen1",
+                "failed",
+                serde_json::json!("auto_rollback"),
+                "onix-watchdog gate failed on `aspen1`: aspen-vault sealed",
+            ),
+        ],
+    );
+    let fail_fast_eval = evaluate_wave_settlement(&wave_hosts, &[], &aspen1_failed);
+    assert_eq!(
+        fail_fast_eval.state,
+        WaveSettlementState::SettledFailed {
+            host: "aspen1".to_owned(),
+            reason: "auto_rollback".to_owned(),
+        }
+    );
+    assert_eq!(
+        fail_fast_eval.host_states_json(),
+        serde_json::json!({ "aspen1": "auto_rollback", "aspen2": "healthy" })
+    );
+
+    // 6. Both failed -> deterministically picks first failed host in declared order
+    //    while recording every host's failure state in host_states.
+    let both_failed = make_snap(
+        4,
+        Some(1),
+        vec![],
+        vec![
+            probe_entry(
+                "aspen2",
+                "stale",
+                serde_json::json!("hold"),
+                "aspen2 probe stale",
+            ),
+            probe_entry(
+                "aspen1",
+                "failed",
+                serde_json::json!("auto_rollback"),
+                "aspen1 failed",
+            ),
+        ],
+    );
+    let both_failed_eval = evaluate_wave_settlement(&wave_hosts, &[], &both_failed);
+    assert_eq!(
+        both_failed_eval.state,
+        WaveSettlementState::SettledFailed {
+            host: "aspen2".to_owned(),
+            reason: "stale".to_owned(),
+        }
+    );
+    assert_eq!(
+        both_failed_eval.host_states_json(),
+        serde_json::json!({ "aspen1": "auto_rollback", "aspen2": "stale" })
+    );
+
+    // 7. Incremental progress emission in run_follow_loop (probe-only state transition with
+    //    no new transitions still emits progress line; unchanged poll with unrelated host
+    //    noise advances cursor while suppressing duplicate line; final healthy settles EXIT_OK).
+    let mut progress_responses = std::collections::VecDeque::from(vec![
+        // Poll 1: both pending -> emits initial line.
+        Ok((200, make_snap(1, None, vec![], vec![]))),
+        // Poll 2: probe-only aspen2 -> healthy (0 new transitions!) -> MUST emit progress line!
+        Ok((
+            200,
+            make_snap(
+                1,
+                Some(1),
+                vec![],
+                vec![probe_entry(
+                    "aspen2",
+                    "healthy",
+                    serde_json::json!("advance_next_wave"),
+                    "aspen2 ok",
+                )],
+            ),
+        )),
+        // Poll 3: unchanged host_states + noisy britton-mac-pro transition -> MUST advance cursor to 3 & suppress stdout!
+        Ok((
+            200,
+            make_snap(
+                3,
+                Some(1),
+                vec![
+                    serde_json::json!({"seq": 2, "kind": "watchdog_canary_advanced", "host": "britton-mac-pro", "detail": "noise"}),
+                    serde_json::json!({"seq": 3, "kind": "speculative_work_admitted", "host": "britton-mac-pro", "detail": "noise2"}),
+                ],
+                vec![
+                    probe_entry(
+                        "aspen2",
+                        "healthy",
+                        serde_json::json!("advance_next_wave"),
+                        "aspen2 ok",
+                    ),
+                    probe_entry(
+                        "britton-mac-pro",
+                        "healthy",
+                        serde_json::json!("advance_next_wave"),
+                        "mac ok",
+                    ),
+                ],
+            ),
+        )),
+        // Poll 4: aspen1 settles healthy -> emits final settled line and exits EXIT_OK.
+        Ok((
+            200,
+            make_snap(
+                3,
+                Some(3),
+                vec![],
+                vec![
+                    probe_entry(
+                        "aspen2",
+                        "healthy",
+                        serde_json::json!("advance_next_wave"),
+                        "aspen2 ok",
+                    ),
+                    probe_entry(
+                        "aspen1",
+                        "healthy",
+                        serde_json::json!("advance_next_wave"),
+                        "aspen1 ok",
+                    ),
+                ],
+            ),
+        )),
+    ]);
+
+    let wave_cfg = RolloutFollowConfig {
+        server: None,
+        initial_since_seq: None,
+        interval_ms: 50,
+        max_polls: Some(8),
+        hosts: wave_hosts,
+        until_settled: true,
+    };
+    let mut requested_cursors = Vec::new();
+    let mut sleeps = 0_u64;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let exit_code = run_follow_loop(
+        &wave_cfg,
+        |since_seq| {
+            requested_cursors.push(since_seq);
+            progress_responses
+                .pop_front()
+                .unwrap_or_else(|| Err("unexpected extra poll".to_owned()))
+        },
+        |_| sleeps += 1,
+        &mut stdout,
+        &mut stderr,
+    );
+    assert_eq!(exit_code, super::super::EXIT_OK);
+    assert_eq!(sleeps, 3);
+    assert_eq!(requested_cursors, vec![None, Some(1), Some(1), Some(3)]);
+    assert!(stderr.is_empty());
+
+    let lines: Vec<serde_json::Value> = String::from_utf8(stdout)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<_>, _>>()?;
+    // Poll 1 (initial), Poll 2 (aspen2 pending -> healthy progress), Poll 4 (all healthy settled). Poll 3 suppressed!
+    assert_eq!(lines.len(), 3, "expected polls 1, 2, and 4: {lines:?}");
+
+    let l0 = lines.first().ok_or("missing line 0")?;
+    assert_eq!(
+        l0.get("schema"),
+        Some(&serde_json::json!(ROLLOUT_STATUS_STREAM_SCHEMA))
+    );
+    assert_eq!(l0.get("poll"), Some(&serde_json::json!(1)));
+    assert!(l0.get("host").is_none());
+    assert_eq!(
+        l0.get("hosts"),
+        Some(&serde_json::json!(["aspen2", "aspen1"]))
+    );
+    assert_eq!(
+        l0.get("host_states"),
+        Some(&serde_json::json!({"aspen1": "pending", "aspen2": "pending"}))
+    );
+    assert!(l0.get("settled").is_none());
+
+    let l1 = lines.get(1).ok_or("missing line 1")?;
+    assert_eq!(l1.get("poll"), Some(&serde_json::json!(2)));
+    assert_eq!(
+        l1.get("host_states"),
+        Some(&serde_json::json!({"aspen1": "pending", "aspen2": "healthy"}))
+    );
+    assert!(l1.get("settled").is_none());
+
+    let l2 = lines.get(2).ok_or("missing line 2")?;
+    assert_eq!(l2.get("poll"), Some(&serde_json::json!(4)));
+    assert_eq!(l2.get("requested_since_seq"), Some(&serde_json::json!(3)));
+    assert_eq!(l2.get("settled"), Some(&serde_json::json!("healthy")));
+    assert!(l2.get("failed_host").is_none());
+    assert_eq!(
+        l2.get("host_states"),
+        Some(&serde_json::json!({"aspen1": "healthy", "aspen2": "healthy"}))
+    );
+
+    Ok(())
+}
+
+#[test]
+fn cli_rollout_status_follow_multi_host_wave_loopback_e2e() -> Result<(), Box<dyn std::error::Error>>
+{
+    use super::super::live::rollout_follow::{
+        ROLLOUT_STATUS_STREAM_SCHEMA, RolloutFollowConfig, run_follow_loop,
+    };
+
+    let make_probe = |host: &str, healthy: bool, vault_unsealed: bool| -> serde_json::Value {
+        serde_json::json!({
+            "host": host,
+            "systemd_units_active": healthy,
+            "failed_units": if healthy { serde_json::json!([]) } else { serde_json::json!(["onix-creds-agent.service"]) },
+            "creds_agent_healthy": healthy,
+            "vault_unsealed": vault_unsealed,
+            "tailscale_reachable": true,
+            "generation_digest": "/nix/store/vnc1qqfyinw4ibp1gdrgl3034chdwvbd-onixos-system",
+            "probe_age_secs": 0,
+            "max_probe_age_secs": 60
+        })
+    };
+
+    struct LiveWaveFixture {
+        fleet: LoopbackLiveFleet,
+        client: crate::client::ApiClient,
+        dispatcher: crate::dispatch::Dispatcher,
+        _checkout: tempfile::TempDir,
+        base_ms: u64,
+    }
+
+    let setup_live_fleet = |commit: &str| -> Result<LiveWaveFixture, Box<dyn std::error::Error>> {
+        let base_ms = crate::log::now_ms();
+        let fleet = spawn_live_rollout_loopback_fleet()?;
+        let client = crate::client::ApiClient::new(&fleet.url)?;
+        let mut dispatcher =
+            crate::dispatch::Dispatcher::new(std::sync::Arc::clone(&fleet.service))?;
+        dispatcher.set_pressure_sampling_enabled(false);
+
+        report_live_host_status(&client, "aspen1", commit, 1)?;
+        report_live_host_status(&client, "aspen2", commit, 1)?;
+        report_live_host_status(&client, "britton-mac-pro", commit, 1)?;
+
+        let checkout_dir = tempfile::tempdir()?;
+        let git_dir = checkout_dir.path().join(".git");
+        std::fs::create_dir_all(git_dir.join("refs/heads"))?;
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n")?;
+        std::fs::write(git_dir.join("refs/heads/main"), format!("{commit}\n"))?;
+        let checkout_str = checkout_dir.path().display().to_string();
+
+        let (reload_status, reload_body) = client.request(
+            "POST",
+            "/v1/config/reload",
+            Some(&serde_json::json!({
+                "autonomous_rollout_enabled": true,
+                "autonomous_rollout_checkout": checkout_str,
+                "speculative_admission_mode": "admit_to_fleet_work"
+            })),
+        )?;
+        assert_eq!(reload_status, 200, "config reload failed: {reload_body}");
+        let _ = dispatcher.tick(base_ms + 1_000)?;
+        Ok(LiveWaveFixture {
+            fleet,
+            client,
+            dispatcher,
+            _checkout: checkout_dir,
+            base_ms,
+        })
+    };
+
+    // 1. Multi-host all-healthy wave (--host aspen2 --host aspen1 --until-settled):
+    //    - poll 1: both pending (emits initial line)
+    //    - between poll 1 & 2: noisy britton-mac-pro probe+tick filtered out (poll 2 suppressed, cursor advances!)
+    //    - between poll 2 & 3: aspen2 settles healthy (poll 3 emits progress line, keeps waiting!)
+    //    - between poll 3 & 4: aspen1 settles healthy (poll 4 emits final settled line, exits EXIT_OK!)
+    {
+        let LiveWaveFixture {
+            fleet,
+            client,
+            mut dispatcher,
+            _checkout,
+            base_ms,
+        } = setup_live_fleet("2222222222222222222222222222222222222222")?;
+        let mac_healthy = make_probe("britton-mac-pro", true, true);
+        let aspen2_healthy = make_probe("aspen2", true, true);
+        let aspen1_healthy = make_probe("aspen1", true, true);
+
+        let cfg = RolloutFollowConfig {
+            server: Some(fleet.url.clone()),
+            initial_since_seq: None,
+            interval_ms: 50,
+            max_polls: Some(8),
+            hosts: vec!["aspen2".to_owned(), "aspen1".to_owned()],
+            until_settled: true,
+        };
+        let mut requested_cursors = Vec::new();
+        let mut sleep_step = 0_u64;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut driver_error: Option<String> = None;
+
+        let exit_code = run_follow_loop(
+            &cfg,
+            |since_seq| {
+                requested_cursors.push(since_seq);
+                client.rollout_status_since(since_seq)
+            },
+            |_| {
+                sleep_step += 1;
+                let res: Result<(), String> = match sleep_step {
+                    1 => (|| {
+                        let (st, _) = client.request(
+                            "POST",
+                            "/v1/fleet/watchdog-probe",
+                            Some(&mac_healthy),
+                        )?;
+                        if st != 200 {
+                            return Err(format!("britton-mac-pro probe failed with HTTP {st}"));
+                        }
+                        dispatcher
+                            .tick(base_ms + 2_000)
+                            .map_err(|e| e.to_string())?;
+                        Ok(())
+                    })(),
+                    2 => (|| {
+                        let (st, _) = client.request(
+                            "POST",
+                            "/v1/fleet/watchdog-probe",
+                            Some(&aspen2_healthy),
+                        )?;
+                        if st != 200 {
+                            return Err(format!("aspen2 probe failed with HTTP {st}"));
+                        }
+                        dispatcher
+                            .tick(base_ms + 3_000)
+                            .map_err(|e| e.to_string())?;
+                        Ok(())
+                    })(),
+                    3 => (|| {
+                        let (st, _) = client.request(
+                            "POST",
+                            "/v1/fleet/watchdog-probe",
+                            Some(&aspen1_healthy),
+                        )?;
+                        if st != 200 {
+                            return Err(format!("aspen1 probe failed with HTTP {st}"));
+                        }
+                        dispatcher
+                            .tick(base_ms + 4_000)
+                            .map_err(|e| e.to_string())?;
+                        Ok(())
+                    })(),
+                    _ => Ok(()),
+                };
+                if let Err(err) = res {
+                    driver_error = Some(err);
+                }
+            },
+            &mut stdout,
+            &mut stderr,
+        );
+        assert!(driver_error.is_none(), "driver error: {driver_error:?}");
+        assert_eq!(exit_code, super::super::EXIT_OK);
+        assert_eq!(sleep_step, 3, "should settle on poll 4 before max_polls=8");
+        assert_eq!(
+            requested_cursors,
+            vec![None, Some(3), Some(4), Some(5)],
+            "cursor must advance monotonically past filtered britton-mac-pro seq 4"
+        );
+        assert!(stderr.is_empty());
+
+        let emitted: Vec<serde_json::Value> = String::from_utf8(stdout)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<Vec<_>, _>>()?;
+        // Poll 1 (initial), Poll 3 (aspen2 healthy progress), Poll 4 (all healthy settled). Poll 2 suppressed!
+        assert_eq!(emitted.len(), 3, "expected polls 1, 3, and 4: {emitted:?}");
+
+        let p1 = emitted.first().ok_or("missing poll 1")?;
+        assert_eq!(
+            p1.get("schema"),
+            Some(&serde_json::json!(ROLLOUT_STATUS_STREAM_SCHEMA))
+        );
+        assert_eq!(p1.get("poll"), Some(&serde_json::json!(1)));
+        assert!(p1.get("host").is_none());
+        assert_eq!(
+            p1.get("hosts"),
+            Some(&serde_json::json!(["aspen2", "aspen1"]))
+        );
+        assert_eq!(
+            p1.get("host_states"),
+            Some(&serde_json::json!({"aspen1": "pending", "aspen2": "pending"}))
+        );
+        assert!(p1.get("settled").is_none());
+
+        let p3 = emitted.get(1).ok_or("missing poll 3")?;
+        assert_eq!(p3.get("poll"), Some(&serde_json::json!(3)));
+        assert_eq!(p3.get("requested_since_seq"), Some(&serde_json::json!(4)));
+        assert_eq!(p3.get("cursor_seq"), Some(&serde_json::json!(5)));
+        assert_eq!(
+            p3.get("host_states"),
+            Some(&serde_json::json!({"aspen1": "pending", "aspen2": "healthy"}))
+        );
+        assert!(p3.get("settled").is_none());
+        assert_eq!(p3.get("new_transitions_count"), Some(&serde_json::json!(1)));
+
+        let p4 = emitted.get(2).ok_or("missing poll 4")?;
+        assert_eq!(p4.get("poll"), Some(&serde_json::json!(4)));
+        assert_eq!(p4.get("requested_since_seq"), Some(&serde_json::json!(5)));
+        assert_eq!(p4.get("cursor_seq"), Some(&serde_json::json!(6)));
+        assert_eq!(
+            p4.get("hosts"),
+            Some(&serde_json::json!(["aspen2", "aspen1"]))
+        );
+        assert_eq!(
+            p4.get("host_states"),
+            Some(&serde_json::json!({"aspen1": "healthy", "aspen2": "healthy"}))
+        );
+        assert_eq!(p4.get("settled"), Some(&serde_json::json!("healthy")));
+        assert!(p4.get("failed_host").is_none());
+
+        // Top-level CLI dispatch settles multi-host wave immediately with EXIT_OK.
+        assert_eq!(
+            super::super::main_with(&super::args(&[
+                "rollout-status",
+                "--follow",
+                "--host",
+                "aspen2",
+                "--host",
+                "aspen1",
+                "--until-settled",
+                "--interval-ms",
+                "50",
+                "--max-polls",
+                "2",
+                "--server",
+                &fleet.url,
+            ])),
+            super::super::EXIT_OK
+        );
+    }
+
+    // 2. Multi-host fail-fast wave (--host aspen2 --host aspen1 --until-settled):
+    //    aspen2 settles healthy, then aspen1 hits auto_rollback -> EXIT_REFUSED immediately
+    //    with failed_host="aspen1", settled="auto_rollback", and 1-line stderr summary.
+    {
+        let LiveWaveFixture {
+            fleet,
+            client,
+            mut dispatcher,
+            _checkout,
+            base_ms,
+        } = setup_live_fleet("3333333333333333333333333333333333333333")?;
+        let aspen2_healthy = make_probe("aspen2", true, true);
+        let aspen1_unhealthy = make_probe("aspen1", false, false);
+
+        let cfg = RolloutFollowConfig {
+            server: Some(fleet.url.clone()),
+            initial_since_seq: None,
+            interval_ms: 50,
+            max_polls: Some(8),
+            hosts: vec!["aspen2".to_owned(), "aspen1".to_owned()],
+            until_settled: true,
+        };
+        let mut sleep_step = 0_u64;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut driver_error: Option<String> = None;
+
+        let exit_code = run_follow_loop(
+            &cfg,
+            |since_seq| client.rollout_status_since(since_seq),
+            |_| {
+                sleep_step += 1;
+                let res: Result<(), String> = match sleep_step {
+                    1 => (|| {
+                        let (st, _) = client.request(
+                            "POST",
+                            "/v1/fleet/watchdog-probe",
+                            Some(&aspen2_healthy),
+                        )?;
+                        if st != 200 {
+                            return Err(format!("aspen2 probe failed with HTTP {st}"));
+                        }
+                        dispatcher
+                            .tick(base_ms + 2_000)
+                            .map_err(|e| e.to_string())?;
+                        Ok(())
+                    })(),
+                    2 => (|| {
+                        let (st, _) = client.request(
+                            "POST",
+                            "/v1/fleet/watchdog-probe",
+                            Some(&aspen1_unhealthy),
+                        )?;
+                        if st != 200 {
+                            return Err(format!("aspen1 unhealthy probe failed with HTTP {st}"));
+                        }
+                        dispatcher
+                            .tick(base_ms + 3_000)
+                            .map_err(|e| e.to_string())?;
+                        Ok(())
+                    })(),
+                    _ => Ok(()),
+                };
+                if let Err(err) = res {
+                    driver_error = Some(err);
+                }
+            },
+            &mut stdout,
+            &mut stderr,
+        );
+        assert!(driver_error.is_none(), "driver error: {driver_error:?}");
+        assert_eq!(exit_code, super::super::EXIT_REFUSED);
+        assert_eq!(sleep_step, 2, "should fail fast on poll 3");
+
+        let emitted: Vec<serde_json::Value> = String::from_utf8(stdout)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(emitted.len(), 3, "expected polls 1, 2, and 3: {emitted:?}");
+        let p3 = emitted.get(2).ok_or("missing poll 3")?;
+        assert_eq!(p3.get("poll"), Some(&serde_json::json!(3)));
+        assert_eq!(
+            p3.get("hosts"),
+            Some(&serde_json::json!(["aspen2", "aspen1"]))
+        );
+        assert_eq!(p3.get("failed_host"), Some(&serde_json::json!("aspen1")));
+        assert_eq!(p3.get("settled"), Some(&serde_json::json!("auto_rollback")));
+        assert_eq!(
+            p3.get("host_states"),
+            Some(&serde_json::json!({"aspen1": "auto_rollback", "aspen2": "healthy"}))
+        );
+
+        let stderr_str = String::from_utf8(stderr)?;
+        let stderr_lines: Vec<&str> = stderr_str.lines().collect();
+        assert_eq!(stderr_lines.len(), 1);
+        let summary = stderr_lines.first().copied().unwrap_or("");
+        assert!(summary.contains("aspen1"));
+        assert!(summary.contains("auto_rollback"));
+        assert!(summary.contains("aspen-vault sealed"));
+
+        // Top-level CLI dispatch fails fast immediately with EXIT_REFUSED.
+        assert_eq!(
+            super::super::main_with(&super::args(&[
+                "rollout-status",
+                "--follow",
+                "--host",
+                "aspen2",
+                "--host",
+                "aspen1",
+                "--until-settled",
+                "--interval-ms",
+                "50",
+                "--max-polls",
+                "2",
+                "--server",
+                &fleet.url,
+            ])),
+            super::super::EXIT_REFUSED
+        );
+    }
+
+    // 3. Multi-host timeout (--host aspen2 --host aspen1 --until-settled --max-polls 2):
+    //    aspen2 is healthy, aspen1 stays pending -> EXIT_REFUSED with pending_hosts=["aspen1"] in stderr JSON.
+    {
+        let LiveWaveFixture {
+            fleet,
+            client,
+            mut dispatcher,
+            _checkout,
+            base_ms,
+        } = setup_live_fleet("4444444444444444444444444444444444444444")?;
+        let aspen2_healthy = make_probe("aspen2", true, true);
+        let (st, body) =
+            client.request("POST", "/v1/fleet/watchdog-probe", Some(&aspen2_healthy))?;
+        assert_eq!(st, 200, "aspen2 probe failed: {body}");
+        let _ = dispatcher.tick(base_ms + 2_000)?;
+
+        let cfg = RolloutFollowConfig {
+            server: Some(fleet.url.clone()),
+            initial_since_seq: None,
+            interval_ms: 50,
+            max_polls: Some(2),
+            hosts: vec!["aspen2".to_owned(), "aspen1".to_owned()],
+            until_settled: true,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit_code = run_follow_loop(
+            &cfg,
+            |since_seq| client.rollout_status_since(since_seq),
+            |_| {},
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(exit_code, super::super::EXIT_REFUSED);
+        let err_json: serde_json::Value = serde_json::from_slice(&stderr)?;
+        assert_eq!(
+            err_json.get("pending_hosts"),
+            Some(&serde_json::json!(["aspen1"]))
+        );
+        assert_eq!(
+            err_json.get("hosts"),
+            Some(&serde_json::json!(["aspen2", "aspen1"]))
+        );
+        assert_eq!(
+            err_json.get("host_states"),
+            Some(&serde_json::json!({"aspen1": "pending", "aspen2": "healthy"}))
+        );
+        assert_eq!(err_json.get("max_polls"), Some(&serde_json::json!(2)));
+        let msg = err_json
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        assert!(
+            msg.contains("aspen1") && msg.contains("did not settle within 2 polls"),
+            "unexpected multi-host timeout stderr JSON: {err_json}"
+        );
+
+        // Top-level CLI dispatch fails closed on timeout with EXIT_REFUSED.
+        assert_eq!(
+            super::super::main_with(&super::args(&[
+                "rollout-status",
+                "--follow",
+                "--host",
+                "aspen2",
+                "--host",
+                "aspen1",
                 "--until-settled",
                 "--interval-ms",
                 "50",

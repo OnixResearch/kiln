@@ -1074,11 +1074,7 @@ fn parse_bounded_u64_flag(
     Ok(value)
 }
 
-fn parse_rollout_host_flag(
-    parsed: &super::super::args::Flags,
-    name: &str,
-) -> Result<String, super::super::args::Usage> {
-    let raw = super::super::args::required(parsed, name)?;
+fn validate_rollout_host(raw: &str, name: &str) -> Result<String, super::super::args::Usage> {
     let max_len = super::super::live::rollout_follow::MAX_FOLLOW_HOST_BYTES;
     if raw.is_empty()
         || raw.len() > max_len
@@ -1091,7 +1087,7 @@ fn parse_rollout_host_flag(
             "{name} must be a non-empty hostname (<= {max_len} bytes) without whitespace, control characters, '/', or leading '-'"
         )));
     }
-    Ok(raw)
+    Ok(raw.to_owned())
 }
 
 pub(in crate::service::cmd) fn parse_rollout_status_command(
@@ -1100,6 +1096,7 @@ pub(in crate::service::cmd) fn parse_rollout_status_command(
     let mut parsed = super::super::args::Flags::new();
     let mut follow = false;
     let mut until_settled = false;
+    let mut raw_hosts: Vec<String> = Vec::new();
     let mut iterator = arguments.iter();
     while let Some(name) = iterator.next() {
         match name.as_str() {
@@ -1117,7 +1114,13 @@ pub(in crate::service::cmd) fn parse_rollout_status_command(
                 }
                 until_settled = true;
             }
-            "--since-seq" | "--interval-ms" | "--max-polls" | "--host" | "--server" => {
+            "--host" => {
+                let value = iterator
+                    .next()
+                    .ok_or_else(|| super::super::args::Usage("--host needs a value".into()))?;
+                raw_hosts.push(value.clone());
+            }
+            "--since-seq" | "--interval-ms" | "--max-polls" | "--server" => {
                 super::super::args::insert_unique_flag(&mut parsed, name.as_str(), &mut iterator)?;
             }
             other => {
@@ -1145,7 +1148,7 @@ pub(in crate::service::cmd) fn parse_rollout_status_command(
                 "--max-polls requires --follow".into(),
             ));
         }
-        if parsed.contains_key("--host") {
+        if !raw_hosts.is_empty() {
             return Err(super::super::args::Usage("--host requires --follow".into()));
         }
         if until_settled {
@@ -1187,14 +1190,28 @@ pub(in crate::service::cmd) fn parse_rollout_status_command(
     } else {
         None
     };
-    let host = if parsed.contains_key("--host") {
-        Some(parse_rollout_host_flag(&parsed, "--host")?)
-    } else {
-        None
-    };
-    if until_settled && host.is_none() {
+
+    let max_hosts = super::super::live::rollout_follow::MAX_FOLLOW_HOSTS;
+    if raw_hosts.len() > max_hosts {
+        return Err(super::super::args::Usage(format!(
+            "--host may be specified at most {max_hosts} times"
+        )));
+    }
+    let mut hosts = Vec::with_capacity(raw_hosts.len());
+    let mut seen_hosts = std::collections::BTreeSet::new();
+    for raw_host in &raw_hosts {
+        let host = validate_rollout_host(raw_host, "--host")?;
+        if !seen_hosts.insert(host.clone()) {
+            return Err(super::super::args::Usage(format!(
+                "duplicate --host `{host}`"
+            )));
+        }
+        hosts.push(host);
+    }
+
+    if until_settled && hosts.is_empty() {
         return Err(super::super::args::Usage(
-            "--until-settled requires --host <HOST>".into(),
+            "--until-settled requires at least one --host <HOST>".into(),
         ));
     }
 
@@ -1204,7 +1221,7 @@ pub(in crate::service::cmd) fn parse_rollout_status_command(
             initial_since_seq: since_seq,
             interval_ms,
             max_polls,
-            host,
+            hosts,
             until_settled,
         },
     ))
