@@ -87,6 +87,92 @@ macro_rules! replay_store_schema {
     };
 }
 
+/// Define a forge-specific `replay` module surface (`Reservation`,
+/// `StoreLimits`, `REPLAY_SCHEMA`, `SqliteStore`) backed by
+/// [`crate::replay_store::ForgeReplayStore`].
+#[macro_export]
+macro_rules! define_forge_replay_store {
+    (
+        prefix: $prefix:literal,
+        display_name: $display:literal,
+        database_schema: $schema:literal,
+        busy_timeout_ms: $busy_ms:expr,
+        verified_event: $event:ty,
+        run_record: $run_record:ty $(,)?
+    ) => {
+        pub use kiln_ci_core::forge_adapter::{
+            ReplayReservation as Reservation, ReplayStoreLimits as StoreLimits,
+        };
+
+        pub(crate) const REPLAY_SCHEMA: $crate::replay_store::ReplayStoreSchema =
+            $crate::replay_store_schema!(
+                prefix: $prefix,
+                display_name: $display,
+                database_schema: $schema,
+                busy_timeout_ms: $busy_ms,
+            );
+
+        #[derive(Debug)]
+        pub struct SqliteStore($crate::replay_store::ForgeReplayStore<$run_record>);
+
+        impl SqliteStore {
+            pub(crate) fn into_inner(
+                self,
+            ) -> $crate::replay_store::ForgeReplayStore<$run_record> {
+                self.0
+            }
+
+            pub fn open(
+                path: &std::path::Path,
+                profile_identity: kiln_types::ContentId,
+                limits: StoreLimits,
+            ) -> kiln_provider_api::PortResult<Self> {
+                $crate::replay_store::ForgeReplayStore::open(
+                    REPLAY_SCHEMA,
+                    path,
+                    profile_identity,
+                    limits,
+                )
+                .map(Self)
+            }
+
+            pub fn reserve(
+                &mut self,
+                event: &$event,
+                record: $run_record,
+            ) -> kiln_provider_api::PortResult<Reservation> {
+                self.0
+                    .reserve(event.delivery_id(), event.body_identity(), record)
+            }
+
+            pub fn load(
+                &self,
+                run: &kiln_types::ContentId,
+            ) -> kiln_provider_api::PortResult<Option<$run_record>> {
+                self.0.load(run)
+            }
+
+            pub fn next_work(
+                &self,
+                after: Option<&str>,
+            ) -> kiln_provider_api::PortResult<Option<$run_record>> {
+                self.0.next_work(after)
+            }
+
+            pub fn active_count(&self) -> kiln_provider_api::PortResult<usize> {
+                self.0.active_count()
+            }
+
+            pub fn save(
+                &mut self,
+                record: &mut $run_record,
+            ) -> kiln_provider_api::PortResult<()> {
+                self.0.save(record)
+            }
+        }
+    };
+}
+
 /// Operations required on a durable forge run record persisted by
 /// [`ForgeReplayStore`].
 pub trait ReplayRunRecord: Serialize + DeserializeOwned {

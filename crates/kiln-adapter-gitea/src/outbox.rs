@@ -20,15 +20,15 @@
 use std::path::Path;
 
 use kiln_ci_core::forge_projection::{
-    CandidateBinding, CommitState, DeliveryChannel, DeliveryRequest, ForgeKind, OutboxLimits,
-    ProjectionError, RepositoryKey, SourceHint, StatusOutbox, StatusUpdate, bind_hint,
+    CandidateBinding, DeliveryChannel, DeliveryRequest, ForgeKind, OutboxLimits, ProjectionError,
+    RepositoryKey, SourceHint, StatusOutbox, StatusUpdate, bind_hint,
 };
 pub use kiln_forge_shell::outbox_store::{
     BindError, DrainReport, ForgeStatusSink, MAX_OUTBOX_SNAPSHOT_BYTES, classify_failure, drain,
 };
 use kiln_forge_shell::outbox_store::{
-    ForgeSqliteOutboxStore, OutboxStoreSchema, StatusPlanFields, build_status_update,
-    projection_failure,
+    ForgeSqliteOutboxStore, OutboxStoreSchema, commit_state_to_status_state, projection_failure,
+    update_from_forge_status_plan,
 };
 use kiln_provider_api::{PortFailure, PortResult};
 use kiln_types::ContentId;
@@ -36,7 +36,7 @@ use kiln_types::ContentId;
 use crate::domain;
 use crate::events::{EventSelector, VerifiedEvent};
 use crate::profile::DATABASE_BUSY_TIMEOUT_MS;
-use crate::status::{StatusPlan, StatusPort, StatusState};
+use crate::status::{StatusPlan, StatusPort};
 
 /// The forge every entry produced here belongs to.
 pub const FORGE: ForgeKind = ForgeKind::Gitea;
@@ -95,22 +95,10 @@ pub fn update_from_status_plan(
     plan: &StatusPlan,
     sequence: u64,
 ) -> PortResult<StatusUpdate> {
-    let state = match plan.state {
-        StatusState::Pending => CommitState::Pending,
-        StatusState::Success => CommitState::Success,
-        StatusState::Failure => CommitState::Failure,
-        StatusState::Error => CommitState::Error,
-    };
-    let description = plan.description();
-    build_status_update(
+    update_from_forge_status_plan(
         binding,
-        &StatusPlanFields {
-            revision: &plan.revision,
-            context: &plan.context,
-            state,
-            description: &description,
-            run_identity: &plan.run_identity,
-        },
+        plan,
+        &plan.description(),
         sequence,
         "gitea_outbox_revision",
     )
@@ -168,12 +156,7 @@ impl<P: StatusPort> ForgeStatusSink for GiteaOutboxSink<P> {
                 "Gitea has no check-run API; contexts are commit statuses",
             )),
             DeliveryChannel::CommitStatus => {
-                let state = match request.state {
-                    CommitState::Pending => StatusState::Pending,
-                    CommitState::Success => StatusState::Success,
-                    CommitState::Failure => StatusState::Failure,
-                    CommitState::Error => StatusState::Error,
-                };
+                let state = commit_state_to_status_state(request.state);
                 let plan = StatusPlan {
                     api_base: self.api_base.clone(),
                     owner: self.owner.clone(),

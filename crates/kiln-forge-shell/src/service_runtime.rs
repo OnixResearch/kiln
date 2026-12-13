@@ -140,6 +140,214 @@ pub trait ForgeServiceDriver {
     }
 }
 
+/// Define the complete forge `service` module wiring (`RUN_SCHEMA`,
+/// `StatusRecord`, `RunRecord`, `ForgeStatusPlan` impl, `workflow_plan`,
+/// `plan_event`, driver impl, and service wrapper struct) backed by
+/// [`crate::service_runtime`].
+#[macro_export]
+macro_rules! define_forge_service_module {
+    (
+        prefix: $prefix:literal,
+        display_name: $display:literal,
+        run_schema: $run_schema:literal,
+        forge: $forge:expr,
+        outbox_schema: $outbox_schema:expr,
+        pub struct $service:ident<W, P>;
+        driver: $driver:ident,
+        config: $config:ty,
+        admitted_config: $admitted:ty,
+        workflow_config: $workflow_config:ty,
+        verified_event: $verified_event:ty,
+        store: $store:ty,
+        outbox_store: $outbox_store:ty,
+        status_port: $status_port:path,
+        status_plan: $status_plan:ty,
+        plan_status: $plan_status:path,
+        request_identity: $request_identity:path,
+        update_from_status_plan: $update_from_status_plan:path
+        $(, admit_plan: $admit_plan:expr )? $(,)?
+    ) => {
+        pub use kiln_ci_core::forge_adapter::{PublicationPhase, RunPhase};
+        pub use $crate::service_runtime::error_code;
+
+        pub const RUN_SCHEMA: &str = $run_schema;
+
+        const SERVICE_SCHEMA: $crate::service_runtime::ServiceSchema = $crate::service_schema!(
+            prefix: $prefix,
+            display_name: $display,
+            run_schema: RUN_SCHEMA,
+            forge: $forge,
+        );
+
+        pub type StatusRecord = $crate::service_runtime::ForgeStatusRecord<$status_plan>;
+        pub type RunRecord = $crate::service_runtime::ForgeRunRecord<$status_plan>;
+
+        impl $crate::service_runtime::ForgeStatusPlan for $status_plan {
+            const SERVICE_SCHEMA: $crate::service_runtime::ServiceSchema = SERVICE_SCHEMA;
+
+            fn owner(&self) -> &str {
+                &self.owner
+            }
+            fn repository(&self) -> &str {
+                &self.repository
+            }
+            fn context(&self) -> &str {
+                &self.context
+            }
+            fn revision(&self) -> &str {
+                &self.revision
+            }
+            fn run_identity(&self) -> &kiln_types::ContentId {
+                &self.run_identity
+            }
+            fn status_state(&self) -> $crate::service_runtime::StatusState {
+                self.state
+            }
+            fn request_identity(&self) -> kiln_provider_api::PortResult<kiln_types::ContentId> {
+                $request_identity(self)
+            }
+            fn to_status_update(
+                &self,
+                binding: &kiln_ci_core::forge_projection::CandidateBinding,
+                sequence: u64,
+            ) -> kiln_provider_api::PortResult<kiln_ci_core::forge_projection::StatusUpdate> {
+                $update_from_status_plan(binding, self, sequence)
+            }
+        }
+
+        fn workflow_plan_spec(
+            config: &$workflow_config,
+        ) -> $crate::service_runtime::WorkflowPlanSpec<'_> {
+            $crate::service_runtime::WorkflowPlanSpec {
+                policy_id: &config.policy_id,
+                provider_profile_id: &config.provider_profile_id,
+                platform: &config.platform,
+                nodes: config
+                    .nodes
+                    .iter()
+                    .map(|node| $crate::service_runtime::WorkflowNodeSpec {
+                        id: &node.id,
+                        kind: &node.kind,
+                        effect_class: node.effect_class.into(),
+                        adapter_kind: &node.adapter_kind,
+                        operation_identity: &node.operation_identity,
+                    })
+                    .collect(),
+                edges: config
+                    .edges
+                    .iter()
+                    .map(|edge| $crate::service_runtime::WorkflowEdgeSpec {
+                        source: &edge.source,
+                        target: &edge.target,
+                    })
+                    .collect(),
+                controls: config.controls,
+                bounds: config.bounds,
+            }
+        }
+
+        pub fn workflow_plan(
+            config: &$workflow_config,
+            run: &kiln_types::ContentId,
+            pipeline: &kiln_types::ContentId,
+            candidate: &kiln_types::ContentId,
+            source: Option<kiln_ci_core::workflow::WorkflowSourceContext>,
+        ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowEffectPlan> {
+            $crate::service_runtime::build_workflow_plan(
+                &SERVICE_SCHEMA,
+                &workflow_plan_spec(config),
+                run,
+                pipeline,
+                candidate,
+                source,
+            )
+        }
+
+        pub fn plan_event(
+            admitted: &$admitted,
+            event: &$verified_event,
+        ) -> kiln_provider_api::PortResult<RunRecord> {
+            let spec = workflow_plan_spec(&admitted.config.workflow);
+            $crate::service_runtime::plan_forge_event(
+                &$crate::service_runtime::PlanEventInputs {
+                    profile_identity: &admitted.identity,
+                    pipeline_identity: &admitted.pipeline_identity,
+                    candidate_identity: event.candidate_identity(),
+                    repository: event.repository(),
+                    revision: event.revision(),
+                },
+                &spec,
+                |revision, identity| {
+                    $plan_status(
+                        &admitted.config.status,
+                        revision,
+                        identity,
+                        $crate::service_runtime::StatusState::Pending,
+                    )
+                },
+            )
+        }
+
+        #[derive(Debug)]
+        struct $driver($config);
+
+        impl $driver {
+            const fn new(config: $config) -> Self {
+                Self(config)
+            }
+        }
+
+        impl $crate::service_runtime::ForgeServiceDriver for $driver {
+            type Plan = $status_plan;
+
+            fn status_owner(&self) -> &str {
+                &self.0.status.owner
+            }
+            fn status_repository(&self) -> &str {
+                &self.0.status.repository
+            }
+            fn replay_database_path(&self) -> &std::path::Path {
+                &self.0.replay_database_path
+            }
+            fn maximum_active_runs(&self) -> usize {
+                self.0.maximum_active_runs
+            }
+            fn maximum_workflow_polls(&self) -> usize {
+                self.0.maximum_workflow_polls
+            }
+            fn outbox_schema(&self) -> $crate::outbox_store::OutboxStoreSchema {
+                $outbox_schema
+            }
+            fn plan_status(
+                &self,
+                revision: &str,
+                run_identity: kiln_types::ContentId,
+                state: $crate::service_runtime::StatusState,
+            ) -> kiln_provider_api::PortResult<Self::Plan> {
+                $plan_status(&self.0.status, revision, run_identity, state)
+            }
+            $(
+                fn admit_plan(&self, plan: &Self::Plan) -> kiln_provider_api::PortResult<()> {
+                    let admit: fn(&$config, &$status_plan) -> kiln_provider_api::PortResult<()> =
+                        $admit_plan;
+                    admit(&self.0, plan)
+                }
+            )?
+        }
+
+        $crate::define_forge_service!(
+            pub struct $service<W, P>;
+            config: $config,
+            store: $store,
+            outbox_store: $outbox_store,
+            run_record: RunRecord,
+            status_port: $status_port,
+            status_plan: $status_plan,
+            driver: $driver,
+        );
+    };
+}
+
 /// Define a forge-specific service wrapper (`GiteaService`, `GithubService`, etc.)
 /// delegating every public service method to [`ForgeService`].
 #[macro_export]
@@ -1317,7 +1525,9 @@ fn binding_for_plan<P: ForgeStatusPlan>(
     })
 }
 
-fn wall_clock_ms() -> u64 {
+/// Current UTC wall-clock timestamp in milliseconds since the Unix epoch.
+#[must_use]
+pub fn wall_clock_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))

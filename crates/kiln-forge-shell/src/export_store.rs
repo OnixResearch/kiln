@@ -46,6 +46,73 @@ macro_rules! export_schema {
     };
 }
 
+/// Define a forge-specific `export` module surface (`OBSERVATION_SCHEMA`,
+/// `MAXIMUM_EVENT_IDENTITY_BYTES`, `MAXIMUM_EXPORT_BYTES`,
+/// `encode_observation`, `export_observation`) backed by [`crate::export_store`].
+#[macro_export]
+macro_rules! define_forge_export {
+    (
+        prefix: $prefix:literal,
+        display_name: $display:literal,
+        observation_schema: $schema:literal,
+        admitted_config: $admitted:ty,
+        replay_schema: $replay_schema:expr,
+        run_record: $run_record:ty $(,)?
+    ) => {
+        pub use kiln_ci_core::forge_adapter::{
+            MAXIMUM_EVENT_IDENTITY_BYTES, MAXIMUM_OBSERVATION_EXPORT_BYTES as MAXIMUM_EXPORT_BYTES,
+        };
+
+        pub const OBSERVATION_SCHEMA: &str = $schema;
+
+        const EXPORT_SCHEMA: $crate::export_store::ExportSchema = $crate::export_schema!(
+            prefix: $prefix,
+            display_name: $display,
+            observation_schema: OBSERVATION_SCHEMA,
+        );
+
+        pub fn encode_observation(
+            admitted: &$admitted,
+            run: &kiln_types::ContentId,
+            database_snapshot: Option<&std::path::Path>,
+        ) -> kiln_provider_api::PortResult<Vec<u8>> {
+            $crate::export_store::encode_observation::<$run_record>(
+                &$replay_schema,
+                &EXPORT_SCHEMA,
+                &$crate::export_store::ExportRequest {
+                    replay_database_path: &admitted.config.replay_database_path,
+                    profile_identity: &admitted.identity,
+                    maximum_record_bytes: admitted.config.maximum_record_bytes,
+                    run,
+                    database_snapshot,
+                },
+            )
+        }
+
+        pub fn export_observation(
+            admitted: &$admitted,
+            profile_path: &std::path::Path,
+            run: &kiln_types::ContentId,
+            output: &std::path::Path,
+            database_snapshot: Option<&std::path::Path>,
+        ) -> kiln_provider_api::PortResult<()> {
+            $crate::export_store::export_observation::<$run_record>(
+                &$replay_schema,
+                &EXPORT_SCHEMA,
+                &$crate::export_store::ExportRequest {
+                    replay_database_path: &admitted.config.replay_database_path,
+                    profile_identity: &admitted.identity,
+                    maximum_record_bytes: admitted.config.maximum_record_bytes,
+                    run,
+                    database_snapshot,
+                },
+                profile_path,
+                output,
+            )
+        }
+    };
+}
+
 /// Owned fields extracted from a validated forge run record for observation export.
 #[derive(Debug)]
 pub struct ExportableRun {

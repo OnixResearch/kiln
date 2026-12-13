@@ -13,6 +13,7 @@ use kiln_provider_api::{PortFailure, PortResult};
 use kiln_types::ContentId;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
+use crate::service_runtime::{ForgeStatusPlan, StatusState};
 use crate::{domain_err, infra_err};
 
 /// Durable outbox database schema version.
@@ -47,6 +48,51 @@ pub struct StatusPlanFields<'a> {
     pub state: CommitState,
     pub description: &'a str,
     pub run_identity: &'a ContentId,
+}
+
+/// Convert a forge [`StatusState`] into a core projection [`CommitState`].
+#[must_use]
+pub const fn status_state_to_commit_state(state: StatusState) -> CommitState {
+    match state {
+        StatusState::Pending => CommitState::Pending,
+        StatusState::Success => CommitState::Success,
+        StatusState::Failure => CommitState::Failure,
+        StatusState::Error => CommitState::Error,
+    }
+}
+
+/// Convert a core projection [`CommitState`] into a forge [`StatusState`].
+#[must_use]
+pub const fn commit_state_to_status_state(state: CommitState) -> StatusState {
+    match state {
+        CommitState::Pending => StatusState::Pending,
+        CommitState::Success => StatusState::Success,
+        CommitState::Failure => StatusState::Failure,
+        CommitState::Error => StatusState::Error,
+    }
+}
+
+/// Bridge a [`ForgeStatusPlan`] and its canonical description into a
+/// [`StatusUpdate`] for `binding`.
+pub fn update_from_forge_status_plan<P: ForgeStatusPlan>(
+    binding: &CandidateBinding,
+    plan: &P,
+    description: &str,
+    sequence: u64,
+    revision_error_code: &str,
+) -> PortResult<StatusUpdate> {
+    build_status_update(
+        binding,
+        &StatusPlanFields {
+            revision: plan.revision(),
+            context: plan.context(),
+            state: status_state_to_commit_state(plan.status_state()),
+            description,
+            run_identity: plan.run_identity(),
+        },
+        sequence,
+        revision_error_code,
+    )
 }
 
 /// Bridge a status plan's validated fields into a [`StatusUpdate`] for `binding`.

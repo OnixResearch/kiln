@@ -18,7 +18,9 @@ pub mod job_runtime;
 pub mod outbox_store;
 pub mod profile;
 pub mod replay_store;
+pub mod server_runtime;
 pub mod service_runtime;
+pub mod status_runtime;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -195,29 +197,12 @@ pub fn resolve_secret(
             "SecretSpec executable differs from its pinned identity",
         ));
     }
-    let mut args = vec![
-        OsString::from("get"),
-        OsString::from(&reference.secret_key),
-        OsString::from("--profile"),
-        OsString::from(&reference.profile),
-    ];
-    if let Some(provider) = &reference.provider {
-        args.extend([OsString::from("--provider"), OsString::from(provider)]);
-    }
-    args.extend([OsString::from("--reason"), OsString::from(reason)]);
     let mut output = run(RunRequest {
-        command: CommandSpec {
-            program: reference.program_path.clone(),
-            args,
-            current_dir: reference.project_root.clone(),
-            environment_mode: EnvironmentMode::Clear,
-            environment: Vec::new(),
-            input: Input::Null,
-        },
+        command: build_secret_command(reference, reason),
         limits: ExecutionLimits {
             timeout_ms: SECRET_EXEC_TIMEOUT_MS,
             stdin_max_bytes: 1,
-            stdout_max_bytes: MAX_SECRET_BYTES + 2,
+            stdout_max_bytes: MAX_SECRET_BYTES.saturating_add(2),
             stderr_max_bytes: MAX_SECRET_BYTES,
             poll_interval_ms: 20,
             teardown_timeout_ms: 2_000,
@@ -236,9 +221,44 @@ pub fn resolve_secret(
             "SecretSpec resolution could not complete",
         )
     })?;
-    output.stderr.bytes.zeroize();
-    let mut bytes = Zeroizing::new(std::mem::take(&mut output.stdout.bytes));
-    match output.disposition {
+    parse_secret_output(
+        prefix,
+        output.disposition,
+        &mut output.stdout.bytes,
+        &mut output.stderr.bytes,
+    )
+}
+
+fn build_secret_command(reference: &SecretReference, reason: &str) -> CommandSpec {
+    let mut args = vec![
+        OsString::from("get"),
+        OsString::from(&reference.secret_key),
+        OsString::from("--profile"),
+        OsString::from(&reference.profile),
+    ];
+    if let Some(provider) = &reference.provider {
+        args.extend([OsString::from("--provider"), OsString::from(provider)]);
+    }
+    args.extend([OsString::from("--reason"), OsString::from(reason)]);
+    CommandSpec {
+        program: reference.program_path.clone(),
+        args,
+        current_dir: reference.project_root.clone(),
+        environment_mode: EnvironmentMode::Clear,
+        environment: Vec::new(),
+        input: Input::Null,
+    }
+}
+
+fn parse_secret_output(
+    prefix: &str,
+    disposition: Disposition,
+    stdout_bytes: &mut Vec<u8>,
+    stderr_bytes: &mut Vec<u8>,
+) -> PortResult<ResolvedSecret> {
+    stderr_bytes.zeroize();
+    let mut bytes = Zeroizing::new(std::mem::take(stdout_bytes));
+    match disposition {
         Disposition::Succeeded => {
             let length = bytes.len();
             let end = if bytes.ends_with(b"\r\n") {
@@ -272,6 +292,50 @@ pub fn resolve_secret(
             ))
         }
     }
+}
+
+/// Define a forge-specific `secret` module surface (`SecretReference`,
+/// redacted `ResolvedSecret`, `admit_secret_reference`, `resolve_secret`)
+/// backed by [`crate`].
+#[macro_export]
+macro_rules! define_forge_secret {
+    (prefix: $prefix:literal $(,)?) => {
+        pub use $crate::SecretReference;
+
+        const PREFIX: &str = $prefix;
+
+        /// Owned, redacted material; deliberately neither Clone nor serializable.
+        #[derive(Debug)]
+        pub struct ResolvedSecret($crate::ResolvedSecret);
+
+        impl ResolvedSecret {
+            pub fn from_bytes(bytes: Vec<u8>) -> kiln_provider_api::PortResult<Self> {
+                $crate::ResolvedSecret::from_bytes_for(PREFIX, bytes).map(Self)
+            }
+
+            #[must_use]
+            pub fn as_bytes(&self) -> &[u8] {
+                self.0.as_bytes()
+            }
+
+            pub fn as_str(&self) -> kiln_provider_api::PortResult<&str> {
+                self.0.as_str_for(PREFIX)
+            }
+        }
+
+        pub fn admit_secret_reference(
+            reference: &SecretReference,
+        ) -> kiln_provider_api::PortResult<()> {
+            $crate::admit_secret_reference(PREFIX, reference)
+        }
+
+        pub fn resolve_secret(
+            reference: &SecretReference,
+            reason: &str,
+        ) -> kiln_provider_api::PortResult<ResolvedSecret> {
+            $crate::resolve_secret(PREFIX, reference, reason).map(ResolvedSecret)
+        }
+    };
 }
 
 /// Constant-time equality comparison for fixed-length MAC/signature digests.
@@ -666,5 +730,101 @@ mod tests {
         assert!(!s1.constant_time_eq(b"much-longer-secret-value"));
         assert_eq!(format!("{s1:?}"), "ResolvedSecret([REDACTED])");
         assert_eq!(format!("{s1:?}"), format!("{s2:?}"));
+    }
+
+    #[test]
+    fn secret_command_clears_environment_and_output_parser_zeroizes_and_redacts() {
+        let root = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+        let exe = std::env::current_exe().unwrap_or_else(|_| unreachable!());
+        let exe_bytes = std::fs::read(&exe).unwrap_or_else(|_| unreachable!());
+        let reference = SecretReference {
+            program_path: exe,
+            program_blake3: blake3::hash(&exe_bytes).to_hex().to_string(),
+            project_root: root.path().to_path_buf(),
+            profile: "ci".to_owned(),
+            provider: Some("fixture".to_owned()),
+            secret_key: "FORGE_TOKEN".to_owned(),
+        };
+        assert!(admit_secret_reference("forge", &reference).is_ok());
+
+        let cmd = build_secret_command(&reference, "fixture access");
+        assert_eq!(cmd.environment_mode, EnvironmentMode::Clear);
+        assert!(cmd.environment.is_empty());
+        assert_eq!(cmd.current_dir, root.path());
+        assert_eq!(
+            cmd.args,
+            vec![
+                OsString::from("get"),
+                OsString::from("FORGE_TOKEN"),
+                OsString::from("--profile"),
+                OsString::from("ci"),
+                OsString::from("--provider"),
+                OsString::from("fixture"),
+                OsString::from("--reason"),
+                OsString::from("fixture access"),
+            ]
+        );
+
+        let mut stdout = b"fixture-token\r\n".to_vec();
+        let mut stderr = b"private-stderr".to_vec();
+        let resolved =
+            parse_secret_output("forge", Disposition::Succeeded, &mut stdout, &mut stderr)
+                .unwrap_or_else(|_| unreachable!());
+        assert_eq!(resolved.as_bytes(), b"fixture-token");
+        assert!(stderr.iter().all(|&b| b == 0));
+
+        let mut fail_stdout = Vec::new();
+        let mut fail_stderr = b"private-value".to_vec();
+        let err = parse_secret_output(
+            "forge",
+            Disposition::ExitFailed,
+            &mut fail_stdout,
+            &mut fail_stderr,
+        )
+        .err()
+        .unwrap_or_else(|| unreachable!());
+        assert!(!format!("{err:?}").contains("private-value"));
+        assert!(matches!(err, PortFailure::Domain(_)));
+
+        let mut empty_out = Vec::new();
+        let mut empty_err = Vec::new();
+        assert!(matches!(
+            parse_secret_output(
+                "forge",
+                Disposition::TimedOut,
+                &mut empty_out,
+                &mut empty_err
+            ),
+            Err(PortFailure::TimedOut(_))
+        ));
+
+        let mut bad_token = b"bad token\n".to_vec();
+        assert!(
+            parse_secret_output(
+                "forge",
+                Disposition::Succeeded,
+                &mut bad_token,
+                &mut empty_err
+            )
+            .is_err()
+        );
+
+        let mut oversized = vec![b'x'; MAX_SECRET_BYTES + 1];
+        assert!(
+            parse_secret_output(
+                "forge",
+                Disposition::Succeeded,
+                &mut oversized,
+                &mut empty_err
+            )
+            .is_err()
+        );
+
+        let mut drifted = reference;
+        drifted.program_blake3 = "0".repeat(64);
+        assert!(matches!(
+            resolve_secret("forge", &drifted, "fixture"),
+            Err(PortFailure::Domain(_))
+        ));
     }
 }

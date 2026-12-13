@@ -5,13 +5,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use bounded_exec::{
-    CommandSpec, Disposition, EnvironmentMode, ExecutionLimits, Input, OutcomePolicy, RunRequest,
-    TerminationScope, run,
-};
-
 use kiln_ci_core::forge_projection::StatusContext;
 use kiln_ci_core::parity_cutover::ShadowIsolationPolicy;
+use kiln_forge_shell::status_runtime::{
+    BoundedDnsSpec, MAX_DNS_ADDRESSES, MAX_DNS_BYTES, OwnerRule, admit_status_binding,
+    admit_status_identities, admits_commit_status_url, hash_status_request_identity,
+    resolve_via_bounded_helper, status_description, status_state_str,
+};
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
 use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
@@ -34,8 +34,6 @@ pub const DNS_CHILD_FAILURE_EXIT: i32 = 1;
 /// Helper exit status when the reserved entry is malformed.
 pub const DNS_CHILD_USAGE_EXIT: i32 = 2;
 const DNS_DESTINATION: &str = "api.github.com:443";
-const MAX_DNS_ADDRESSES: usize = 64;
-const MAX_DNS_BYTES: usize = 4096;
 
 /// Set once this process has dispatched the reserved entry, proving that its
 /// executable can serve the helper when re-run.
@@ -149,64 +147,16 @@ impl BoundedGithubResolver {
     }
 
     pub(crate) fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
-        use std::io::{Error, ErrorKind};
-        if netloc != DNS_DESTINATION {
-            return Err(Error::new(
-                ErrorKind::PermissionDenied,
-                "Status DNS destination was not admitted",
-            ));
-        }
-        let output = run(RunRequest {
-            command: CommandSpec {
-                program: self.program.clone(),
-                args: self.args.clone(),
-                current_dir: PathBuf::from("/"),
-                environment_mode: EnvironmentMode::Clear,
-                environment: Vec::new(),
-                input: Input::Null,
-            },
-            limits: ExecutionLimits {
+        resolve_via_bounded_helper(
+            &BoundedDnsSpec {
+                program: &self.program,
+                args: &self.args,
+                expected_destination: DNS_DESTINATION,
+                expected_port: 443,
                 timeout_ms: self.timeout_ms,
-                stdin_max_bytes: 1,
-                stdout_max_bytes: MAX_DNS_BYTES,
-                stderr_max_bytes: 1024,
-                poll_interval_ms: 10,
-                teardown_timeout_ms: 2000,
             },
-            termination_scope: TerminationScope::ProcessGroup,
-            outcome_policy: OutcomePolicy::new(vec![0], true, true)
-                .map_err(|_| Error::other("Status DNS policy was invalid"))?,
-        })
-        .map_err(|_| Error::other("Status DNS helper could not complete"))?;
-        if output.disposition == Disposition::TimedOut {
-            return Err(Error::new(
-                ErrorKind::TimedOut,
-                "Status DNS helper exceeded its deadline",
-            ));
-        }
-        if output.disposition != Disposition::Succeeded {
-            return Err(Error::other(
-                "Status DNS helper failed or exceeded its output bound",
-            ));
-        }
-        let text = std::str::from_utf8(&output.stdout.bytes)
-            .map_err(|_| Error::other("Status DNS helper returned invalid addresses"))?;
-        let mut addresses = Vec::new();
-        for (index, line) in text.lines().enumerate() {
-            let address: SocketAddr = line
-                .parse()
-                .map_err(|_| Error::other("Status DNS helper returned invalid addresses"))?;
-            if address.port() != 443 || index >= MAX_DNS_ADDRESSES {
-                return Err(Error::other("Status DNS helper returned invalid addresses"));
-            }
-            if !addresses.contains(&address) {
-                addresses.push(address);
-            }
-        }
-        if addresses.is_empty() {
-            return Err(Error::other("Status DNS helper returned no addresses"));
-        }
-        Ok(addresses)
+            netloc,
+        )
     }
 }
 
@@ -242,13 +192,7 @@ pub struct StatusPlan {
 
 impl StatusPlan {
     pub fn description(&self) -> String {
-        let state = match self.state {
-            StatusState::Pending => "pending",
-            StatusState::Success => "success",
-            StatusState::Failure => "failure",
-            StatusState::Error => "error",
-        };
-        format!("Kiln run {} state {state}", self.run_identity.as_str())
+        status_description(self.state, &self.run_identity)
     }
     #[cfg(test)]
     fn commit_url(&self) -> String {
@@ -258,15 +202,13 @@ impl StatusPlan {
         )
     }
     fn admits_commit_url(&self, url: &str) -> bool {
-        let Some(path) = url.strip_prefix("https://api.github.com/repos/") else {
-            return false;
-        };
-        let mut components = path.split('/');
-        matches!((components.next(), components.next(), components.next(), components.next(), components.next()),
-            (Some(owner), Some(repository), Some("statuses"), Some(revision), None)
-                if owner.eq_ignore_ascii_case(&self.owner)
-                    && repository.eq_ignore_ascii_case(&self.repository)
-                    && revision == self.revision)
+        admits_commit_status_url(
+            "https://api.github.com/repos/",
+            &self.owner,
+            &self.repository,
+            &self.revision,
+            url,
+        )
     }
 }
 
@@ -360,55 +302,18 @@ pub fn admit_plan_for_config(config: &StatusConfig, plan: &StatusPlan) -> PortRe
 }
 
 fn admit_binding(owner: &str, repository: &str, context: &str) -> PortResult<()> {
-    let owner_valid = !owner.is_empty()
-        && owner.len() <= 39
-        && !owner.starts_with('-')
-        && !owner.ends_with('-')
-        && owner
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    let repo_valid = !repository.is_empty()
-        && repository.len() <= 100
-        && !matches!(repository, "." | "..")
-        && repository
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
-    if !owner_valid
-        || !repo_valid
-        || context.is_empty()
-        || context.len() > 100
-        || context.trim() != context
-        || context
-            .bytes()
-            .any(|b| !b.is_ascii() || b.is_ascii_control())
-    {
-        return Err(domain(
-            "github_status_config",
-            "status",
-            "GitHub status binding is invalid",
-        ));
-    }
-    Ok(())
+    admit_status_binding(
+        "github",
+        "GitHub",
+        OwnerRule::GitHub,
+        owner,
+        repository,
+        context,
+    )
 }
 
 fn admit_identities(revision: &str, run_identity: &ContentId) -> PortResult<()> {
-    if revision.len() != 40
-        || !revision
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        || run_identity.as_str().len() != 64
-        || !run_identity
-            .as_str()
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(domain(
-            "github_status_identity",
-            "status",
-            "Status requires exact canonical commit and run identities",
-        ));
-    }
-    Ok(())
+    admit_status_identities("github", revision, run_identity)
 }
 
 pub fn plan_status(
@@ -437,14 +342,7 @@ fn admit_plan(plan: &StatusPlan) -> PortResult<()> {
 /// Length-delimited fields and a versioned domain bind all semantics independently of JSON formatting.
 pub fn request_identity(plan: &StatusPlan) -> PortResult<ContentId> {
     admit_plan(plan)?;
-    let mut hash = blake3::Hasher::new();
-    let state = match plan.state {
-        StatusState::Pending => "pending",
-        StatusState::Success => "success",
-        StatusState::Failure => "failure",
-        StatusState::Error => "error",
-    };
-    for field in [
+    hash_status_request_identity(&[
         "kiln.github.status.v1",
         API,
         API_VERSION,
@@ -453,12 +351,8 @@ pub fn request_identity(plan: &StatusPlan) -> PortResult<ContentId> {
         &plan.revision,
         &plan.context,
         plan.run_identity.as_str(),
-        state,
-    ] {
-        hash.update(&(field.len() as u64).to_be_bytes());
-        hash.update(field.as_bytes());
-    }
-    ContentId::from_blake3_hex(hash.finalize().to_hex().to_string()).map_err(PortFailure::Domain)
+        status_state_str(plan.state),
+    ])
 }
 
 /// Credentials never appear in Debug, serialization or ambient fallback.

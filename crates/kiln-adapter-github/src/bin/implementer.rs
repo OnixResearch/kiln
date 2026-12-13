@@ -178,8 +178,7 @@ fn current_attempt_projection<'a>(
         AttemptPhase, acceptance_digest, admit_candidate_handoff, admit_candidate_verification,
         branch_for,
     };
-    let diagnostic =
-        |error: kiln_types::Diagnostic| format!("{}: {}", error.code, error.message);
+    let diagnostic = |error: kiln_types::Diagnostic| format!("{}: {}", error.code, error.message);
     let attempt = ledgers
         .attempts
         .get(identity)
@@ -311,9 +310,13 @@ fn prepare_needs(flags: &BTreeMap<String, String>) -> Result<(), ()> {
             .map_err(|error| format!("{}: {}", error.code, error.message))?;
         needs.work_version = identity.as_str().into();
         needs.policy_ref = policy.as_str().into();
-        let attachment =
-            kiln_ci_core::inventory::WorkNeedsAttachment::new(identity, work.revision, policy, needs)
-                .map_err(str::to_string)?;
+        let attachment = kiln_ci_core::inventory::WorkNeedsAttachment::new(
+            identity,
+            work.revision,
+            policy,
+            needs,
+        )
+        .map_err(str::to_string)?;
         let identity = attachment.identity().map_err(str::to_string)?;
         let bytes = serde_json::to_vec_pretty(&attachment).map_err(|error| error.to_string())?;
         let mut file = std::fs::OpenOptions::new()
@@ -1159,11 +1162,11 @@ fn publish_single_pr(
         Ok(None) => return fail("publication candidate handoff is not retained"),
         Err(error) => return fail(&error),
     };
-    let handoff_identity =
-        match kiln_impl_core::admit_candidate_handoff(&work, &attempt, &handoff) {
-            Ok(identity) => identity,
-            Err(_) => return fail("publication candidate handoff is invalid"),
-        };
+    let handoff_identity = match kiln_impl_core::admit_candidate_handoff(&work, &attempt, &handoff)
+    {
+        Ok(identity) => identity,
+        Err(_) => return fail("publication candidate handoff is invalid"),
+    };
     if handoff_identity != plan.handoff
         || handoff.candidate != plan.candidate
         || handoff.tree != plan.tree
@@ -1360,11 +1363,11 @@ fn publish_with_stack(
         Ok(None) => return fail("stack publication candidate handoff is not retained"),
         Err(error) => return fail(&error),
     };
-    let handoff_identity =
-        match kiln_impl_core::admit_candidate_handoff(&work, &attempt, &handoff) {
-            Ok(identity) => identity,
-            Err(_) => return fail("stack publication candidate handoff is invalid"),
-        };
+    let handoff_identity = match kiln_impl_core::admit_candidate_handoff(&work, &attempt, &handoff)
+    {
+        Ok(identity) => identity,
+        Err(_) => return fail("stack publication candidate handoff is invalid"),
+    };
     let Some(top_layer) = plan.layers.last() else {
         return fail("stack plan requires at least two layers");
     };
@@ -2073,8 +2076,7 @@ fn plan_feedback(flags: &BTreeMap<String, String>) -> Result<(), ()> {
 // r[impl kiln.implementation.plan_review.comparison]
 fn plan_review_receipt(flags: &BTreeMap<String, String>) -> Result<(), ()> {
     let result = (|| -> Result<_, String> {
-        let cases: kiln_impl_core::PlanCases =
-            read_json(&required_path(flags, "--cases")?)?;
+        let cases: kiln_impl_core::PlanCases = read_json(&required_path(flags, "--cases")?)?;
         let receipt = kiln_impl_core::plan_review_receipt(&cases)
             .map_err(|error| format!("{}: {}", error.code, error.message))?;
         serde_json::to_string(&receipt)
@@ -2725,12 +2727,7 @@ fn required_positive_u64(flags: &BTreeMap<String, String>, key: &str) -> Result<
         .ok_or_else(|| format!("{key} must be positive"))
 }
 
-fn wall_clock_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
-}
+use kiln_forge_shell::service_runtime::wall_clock_ms;
 
 fn bounded_interval(flags: &BTreeMap<String, String>, key: &str) -> Result<usize, String> {
     let value = required_positive(flags, key)?;
@@ -3015,8 +3012,7 @@ mod tests {
             wrong_type,
             "policy.json does not match its schema: a value has the wrong type, expected u16 at line 1 column 34"
         );
-        let variant =
-            diagnosis::<kiln_impl_core::TerminalPolicy>(&format!("\"{secret}\""));
+        let variant = diagnosis::<kiln_impl_core::TerminalPolicy>(&format!("\"{secret}\""));
         assert!(!variant.contains(secret), "{variant}");
         assert!(variant.contains("a value names an unknown variant, expected"));
     }
