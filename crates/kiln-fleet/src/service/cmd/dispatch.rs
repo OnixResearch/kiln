@@ -54,6 +54,8 @@ fn route_command(command: &str, rest: &[String]) -> Result<i32, super::args::Usa
         "placement-plan" => super::decode::local_plan::run_placement_plan_local(rest),
         "speculative-plan" => super::decode::rollout_plan::run_speculative_plan(rest),
         "canary-plan" => super::decode::rollout_plan::run_canary_plan(rest),
+        "report-watchdog-probe" => super::decode::rollout_plan::run_report_watchdog_probe(rest),
+        "watchdog-probes" => super::decode::rollout_plan::run_watchdog_probes(rest),
         "drift" | "budgets" | "reconcile-plan" | "events" | "pause" | "resume"
         | "report-status" | "forget-machine" => {
             super::actions::handle_queries_and_machines(command, rest)

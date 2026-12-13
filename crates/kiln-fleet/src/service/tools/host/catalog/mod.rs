@@ -35,10 +35,22 @@ fn attach_annotations(entries: &mut [serde_json::Value]) {
             .map(str::to_owned)
             && let Some(obj) = entry.as_object_mut()
         {
-            obj.insert(
-                "annotations".to_owned(),
-                crate::service::tools::addon::annotations_for(&name),
-            );
+            let annotations = match name.as_str() {
+                "kiln_watchdog_probe" => serde_json::json!({
+                    "readOnlyHint": false,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false,
+                }),
+                "kiln_watchdog_probes" => serde_json::json!({
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false,
+                }),
+                _ => crate::service::tools::addon::annotations_for(&name),
+            };
+            obj.insert("annotations".to_owned(), annotations);
         }
     }
 }

@@ -1404,3 +1404,177 @@ fn aspen2_canary_cutover_probe_json_conforms_to_live_canary_plan_api()
     );
     Ok(())
 }
+
+#[test]
+fn cli_report_watchdog_probe_and_watchdog_probes_roundtrip_over_loopback_http()
+-> Result<(), Box<dyn std::error::Error>> {
+    const ASPEN2_GEN_DIGEST: &str =
+        "/nix/store/vnc1qqfyinw4ibp1gdrgl3034chdwvbd-onixos-system-aspen2";
+    const PRE_CUTOVER_ASPEN2_PROBE_JSON: &str = r#"{
+  "host": "aspen2",
+  "systemd_units_active": false,
+  "failed_units": [],
+  "creds_agent_healthy": false,
+  "vault_unsealed": false,
+  "tailscale_reachable": true,
+  "generation_digest": "/nix/store/vnc1qqfyinw4ibp1gdrgl3034chdwvbd-onixos-system-aspen2",
+  "probe_age_secs": 0,
+  "max_probe_age_secs": 60
+}"#;
+
+    // 1. `--input -` and `--stdin` both parse verbatim `canary-cutover-aspen2.nu --probe-only --json`.
+    let mut stdin_dash = std::io::Cursor::new(PRE_CUTOVER_ASPEN2_PROBE_JSON.as_bytes());
+    let req_dash = super::super::decode::rollout_plan::parse_report_watchdog_probe_with_reader(
+        &[
+            "--input".to_owned(),
+            "-".to_owned(),
+            "--server".to_owned(),
+            "http://127.0.0.1:9".to_owned(),
+        ],
+        &mut stdin_dash,
+    )
+    .map_err(|usage| usage.0)?
+    .map_err(|err| err.to_string())?;
+    assert_eq!(req_dash.method, "POST");
+    assert_eq!(req_dash.path, "/v1/fleet/watchdog-probe");
+    assert_eq!(
+        req_dash
+            .body
+            .as_ref()
+            .and_then(|v| v.get("host"))
+            .and_then(serde_json::Value::as_str),
+        Some("aspen2")
+    );
+
+    let mut stdin_flag = std::io::Cursor::new(PRE_CUTOVER_ASPEN2_PROBE_JSON.as_bytes());
+    let req_stdin = super::super::decode::rollout_plan::parse_report_watchdog_probe_with_reader(
+        &["--stdin".to_owned()],
+        &mut stdin_flag,
+    )
+    .map_err(|usage| usage.0)?
+    .map_err(|err| err.to_string())?;
+    assert_eq!(req_stdin.path, "/v1/fleet/watchdog-probe");
+
+    // 2. Mutual exclusion and missing input fail with Usage errors.
+    let mut empty_stdin = std::io::Cursor::new(b"" as &[u8]);
+    assert!(
+        super::super::decode::rollout_plan::parse_report_watchdog_probe_with_reader(
+            &[],
+            &mut empty_stdin,
+        )
+        .is_err()
+    );
+    assert!(
+        super::super::decode::rollout_plan::parse_report_watchdog_probe_with_reader(
+            &["--input".to_owned(), "-".to_owned(), "--stdin".to_owned(),],
+            &mut empty_stdin,
+        )
+        .is_err()
+    );
+
+    // 3. Unknown fields fail closed in CLI parser before hitting HTTP.
+    let bad_json = r#"{
+  "host": "aspen2",
+  "systemd_units_active": true,
+  "creds_agent_healthy": true,
+  "vault_unsealed": true,
+  "tailscale_reachable": true,
+  "probe_age_secs": 0,
+  "unexpected_extra": 123
+}"#;
+    let mut bad_stdin = std::io::Cursor::new(bad_json.as_bytes());
+    let bad_outcome = super::super::decode::rollout_plan::parse_report_watchdog_probe_with_reader(
+        &["--input".to_owned(), "-".to_owned()],
+        &mut bad_stdin,
+    )
+    .map_err(|usage| usage.0)?;
+    assert!(
+        bad_outcome.is_err(),
+        "unknown field must be refused fail-closed"
+    );
+
+    // 4. End-to-end loopback HTTP round-trip via `main_with`:
+    //    - `kiln-fleet report-watchdog-probe --input <FILE> --server <URL>` (raw pre-cutover probe)
+    //    - `kiln-fleet report-watchdog-probe --input <FILE> --server <URL>` (healthy post-cutover envelope)
+    //    - `kiln-fleet watchdog-probes --server <URL>`
+    let fleet = spawn_live_rollout_loopback_fleet()?;
+    let tmp = tempfile::tempdir()?;
+    let pre_file = tmp.path().join("aspen2-pre.json");
+    std::fs::write(&pre_file, PRE_CUTOVER_ASPEN2_PROBE_JSON)?;
+    let pre_exit = super::super::main_with(&[
+        "report-watchdog-probe".to_owned(),
+        "--input".to_owned(),
+        pre_file.display().to_string(),
+        "--server".to_owned(),
+        fleet.url.clone(),
+    ]);
+    assert_eq!(pre_exit, super::super::EXIT_OK);
+
+    let client = crate::client::ApiClient::new(&fleet.url)?;
+    let (list_status_1, list_body_1) = client.request("GET", "/v1/fleet/watchdog-probes", None)?;
+    assert_eq!(list_status_1, 200);
+    assert_eq!(list_body_1.get("count"), Some(&serde_json::json!(1)));
+    assert_eq!(
+        list_body_1.pointer("/probes/0/evaluation/action"),
+        Some(&serde_json::json!("auto_rollback"))
+    );
+
+    let healthy_envelope_file = tmp.path().join("aspen2-healthy-envelope.json");
+    std::fs::write(
+        &healthy_envelope_file,
+        serde_json::to_vec(&serde_json::json!({
+            "probe": {
+                "host": "aspen2",
+                "systemd_units_active": true,
+                "failed_units": [],
+                "creds_agent_healthy": true,
+                "vault_unsealed": true,
+                "tailscale_reachable": true,
+                "generation_digest": ASPEN2_GEN_DIGEST,
+                "probe_age_secs": 0,
+                "max_probe_age_secs": 60
+            },
+            "policy": {
+                "max_probe_age_secs": 60,
+                "expected_generation_digest": ASPEN2_GEN_DIGEST,
+                "max_degraded_retries": 0
+            }
+        }))?,
+    )?;
+    let post_exit = super::super::main_with(&[
+        "report-watchdog-probe".to_owned(),
+        "--input".to_owned(),
+        healthy_envelope_file.display().to_string(),
+        "--server".to_owned(),
+        fleet.url.clone(),
+    ]);
+    assert_eq!(post_exit, super::super::EXIT_OK);
+
+    let list_exit = super::super::main_with(&[
+        "watchdog-probes".to_owned(),
+        "--server".to_owned(),
+        fleet.url.clone(),
+    ]);
+    assert_eq!(list_exit, super::super::EXIT_OK);
+
+    let (list_status_2, list_body_2) = client.request("GET", "/v1/fleet/watchdog-probes", None)?;
+    assert_eq!(list_status_2, 200);
+    assert_eq!(list_body_2.get("count"), Some(&serde_json::json!(1)));
+    assert_eq!(
+        list_body_2.pointer("/probes/0/evaluation/action"),
+        Some(&serde_json::json!("advance_next_wave"))
+    );
+
+    // 5. CLI rejects bad file containing unknown fields with EXIT_REFUSED.
+    let bad_file = tmp.path().join("aspen2-bad.json");
+    std::fs::write(&bad_file, bad_json)?;
+    let bad_exit = super::super::main_with(&[
+        "report-watchdog-probe".to_owned(),
+        "--input".to_owned(),
+        bad_file.display().to_string(),
+        "--server".to_owned(),
+        fleet.url,
+    ]);
+    assert_eq!(bad_exit, super::super::EXIT_REFUSED);
+    Ok(())
+}

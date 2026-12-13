@@ -6,6 +6,8 @@ pub(super) fn entries() -> Vec<serde_json::Value> {
     vec![
         speculative_plan_entry(untrusted),
         canary_plan_entry(untrusted),
+        watchdog_probe_entry(untrusted),
+        watchdog_probes_entry(untrusted),
     ]
 }
 
@@ -235,5 +237,89 @@ fn canary_plan_entry(untrusted: &str) -> serde_json::Value {
             "required": ["plan"],
             "additionalProperties": false
         }
+    })
+}
+
+fn watchdog_probe_object_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "host": { "type": "string" },
+            "systemd_units_active": { "type": "boolean" },
+            "failed_units": {
+                "type": "array",
+                "items": { "type": "string" }
+            },
+            "creds_agent_healthy": { "type": "boolean" },
+            "vault_unsealed": { "type": "boolean" },
+            "tailscale_reachable": { "type": "boolean" },
+            "generation_digest": { "type": ["string", "null"] },
+            "expected_generation_digest": { "type": ["string", "null"] },
+            "probe_age_secs": { "type": "integer", "minimum": 0 },
+            "max_probe_age_secs": { "type": ["integer", "null"], "minimum": 1 },
+            "retry_attempt": { "type": "integer", "minimum": 0 }
+        },
+        "required": [
+            "host",
+            "systemd_units_active",
+            "creds_agent_healthy",
+            "vault_unsealed",
+            "tailscale_reachable",
+            "probe_age_secs"
+        ],
+        "additionalProperties": false
+    })
+}
+
+fn watchdog_policy_object_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "max_probe_age_secs": { "type": "integer", "minimum": 1 },
+            "expected_generation_digest": { "type": ["string", "null"] },
+            "max_degraded_retries": { "type": "integer", "minimum": 0 }
+        },
+        "additionalProperties": false
+    })
+}
+
+fn watchdog_probe_entry(untrusted: &str) -> serde_json::Value {
+    serde_json::json!({
+        "name": "kiln_watchdog_probe",
+        "description": format!(
+            "Ingest and immediately evaluate a live onix-watchdog health probe via evaluate_watchdog_health_gate, storing the bounded latest probe in Kiln's service inbox for automatic drain on the next autonomous Dispatcher::tick (POST /v1/fleet/watchdog-probe). Accepts either a raw WatchdogHealthProbe object or an envelope {{ probe, policy }}. {untrusted}"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "probe": watchdog_probe_object_schema(),
+                "policy": watchdog_policy_object_schema(),
+                "host": { "type": "string" },
+                "systemd_units_active": { "type": "boolean" },
+                "failed_units": {
+                    "type": "array",
+                    "items": { "type": "string" }
+                },
+                "creds_agent_healthy": { "type": "boolean" },
+                "vault_unsealed": { "type": "boolean" },
+                "tailscale_reachable": { "type": "boolean" },
+                "generation_digest": { "type": ["string", "null"] },
+                "expected_generation_digest": { "type": ["string", "null"] },
+                "probe_age_secs": { "type": "integer", "minimum": 0 },
+                "max_probe_age_secs": { "type": ["integer", "null"], "minimum": 1 },
+                "retry_attempt": { "type": "integer", "minimum": 0 }
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn watchdog_probes_entry(untrusted: &str) -> serde_json::Value {
+    serde_json::json!({
+        "name": "kiln_watchdog_probes",
+        "description": format!(
+            "Inspect the latest bounded onix-watchdog health probes and gate evaluations ingested into Kiln's fleet service (GET /v1/fleet/watchdog-probes). {untrusted}"
+        ),
+        "inputSchema": super::empty_schema()
     })
 }

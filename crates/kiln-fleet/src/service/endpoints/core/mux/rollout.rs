@@ -1,12 +1,10 @@
-//! Fleet rollout planning HTTP endpoints:
-//! `POST /v1/fleet/speculative-plan` and `POST /v1/fleet/canary-plan`.
+//! Fleet rollout planning and live `onix-watchdog` probe ingestion endpoints:
+//! `POST /v1/fleet/speculative-plan`, `POST /v1/fleet/canary-plan`,
+//! `POST /v1/fleet/watchdog-probe`, and `GET /v1/fleet/watchdog-probes`.
 //!
-//! Both routes are read-only deterministic planners that reuse the pure
-//! evaluators in [`crate::service::cmd::decode::rollout_plan`], pass through
-//! standard `/v1/*` peer/token authentication and `ReadFleet` RBAC preflight,
-//! and optionally hydrate live fleet state (machine status, pauses/drains,
-//! taints, slot capacity, Iroh endpoints, and active claim fences) when
-//! `use_live_fleet: true`.
+//! All routes pass through standard `/v1/*` peer/token authentication and RBAC
+//! preflight (`ReadFleet` for planners and `GET /v1/fleet/watchdog-probes`;
+//! peer-write / `AdminControl` token tier for `POST /v1/fleet/watchdog-probe`).
 
 const DEFAULT_LIVE_BUILDER_MAX_SLOTS: u32 = 4;
 
@@ -33,10 +31,77 @@ struct LiveMachineHealth {
 }
 
 impl crate::gateway::core::Service {
-    /// Dispatch `POST /v1/fleet/{speculative-plan,canary-plan}` ahead of
-    /// `dispatch_v1` (whose match arms map 1:1 to `FLEET_RPC_REGISTRY`).
+    /// Immediately evaluate and store an `onix-watchdog` health probe in the
+    /// bounded per-host inbox and pending dispatcher drain queue.
+    #[must_use]
+    pub fn record_watchdog_probe(
+        &self,
+        probe: kiln_fleet_core::canary_rollout::WatchdogHealthProbe,
+        policy: Option<kiln_fleet_core::canary_rollout::WatchdogGatePolicy>,
+        now_ms: u64,
+    ) -> kiln_fleet_core::canary_rollout::WatchdogGateEvaluation {
+        match self.watchdog_probes.lock() {
+            Ok(mut inbox) => inbox.record(probe, policy, now_ms),
+            Err(poisoned) => poisoned.into_inner().record(probe, policy, now_ms),
+        }
+    }
+
+    /// Drain all newly ingested `onix-watchdog` health probes queued since the
+    /// last drain, leaving the latest per-host snapshot intact for inspection.
+    #[must_use]
+    pub fn drain_watchdog_probes(
+        &self,
+    ) -> Vec<kiln_fleet_core::canary_rollout::WatchdogHealthProbe> {
+        self.drain_ingested_watchdog_probes()
+            .into_iter()
+            .map(|entry| entry.probe)
+            .collect()
+    }
+
+    /// Drain newly ingested `onix-watchdog` probe entries (preserving any
+    /// per-probe policy envelope) for `Dispatcher::autonomous_rollout_step`.
+    #[must_use]
+    pub(crate) fn drain_ingested_watchdog_probes(
+        &self,
+    ) -> Vec<crate::gateway::core::IngestedWatchdogProbe> {
+        match self.watchdog_probes.lock() {
+            Ok(mut inbox) => inbox.drain_entries(),
+            Err(poisoned) => poisoned.into_inner().drain_entries(),
+        }
+    }
+
+    /// Snapshot the latest stored `(probe, ingested_at_ms, evaluation)` per
+    /// host, bounded at [`crate::gateway::core::MAX_INGESTED_WATCHDOG_PROBES`].
+    #[must_use]
+    pub fn latest_watchdog_probes(
+        &self,
+    ) -> Vec<(
+        kiln_fleet_core::canary_rollout::WatchdogHealthProbe,
+        u64,
+        kiln_fleet_core::canary_rollout::WatchdogGateEvaluation,
+    )> {
+        self.latest_watchdog_probe_entries()
+            .into_iter()
+            .map(|entry| (entry.probe, entry.ingested_at_ms, entry.evaluation))
+            .collect()
+    }
+
+    #[must_use]
+    pub(crate) fn latest_watchdog_probe_entries(
+        &self,
+    ) -> Vec<crate::gateway::core::IngestedWatchdogProbe> {
+        match self.watchdog_probes.lock() {
+            Ok(inbox) => inbox.latest_entries(),
+            Err(poisoned) => poisoned.into_inner().latest_entries(),
+        }
+    }
+
+    /// Dispatch `POST /v1/fleet/{speculative-plan,canary-plan,watchdog-probe}`
+    /// and `GET /v1/fleet/watchdog-probes` ahead of `dispatch_v1` (whose match
+    /// arms map 1:1 to `FLEET_RPC_REGISTRY`).
     ///
-    /// Returns `None` for any path that is not a fleet rollout planning route.
+    /// Returns `None` for any path that is not a fleet rollout or watchdog
+    /// probe route.
     pub(super) fn dispatch_rollout_plan(
         &self,
         method: &str,
@@ -44,29 +109,108 @@ impl crate::gateway::core::Service {
         c: &super::DispatchCtx<'_>,
     ) -> Option<crate::http::Response> {
         let segments: Vec<&str> = rest.trim_end_matches('/').split('/').collect();
-        let ["fleet", route @ ("speculative-plan" | "canary-plan")] = segments.as_slice() else {
-            return None;
-        };
-        if method != "POST" {
-            return Some(crate::http::Response::error(
-                405,
-                "fleet_method",
-                "method not allowed on this route",
-            ));
+        match segments.as_slice() {
+            ["fleet", route @ ("speculative-plan" | "canary-plan")] => {
+                if method != "POST" {
+                    return Some(crate::http::Response::error(
+                        405,
+                        "fleet_method",
+                        "method not allowed on this route",
+                    ));
+                }
+                if c.request.query.is_some() {
+                    return Some(crate::http::Response::error(
+                        400,
+                        "fleet_query",
+                        format!("POST /v1/fleet/{route} does not accept query parameters"),
+                    ));
+                }
+                let body = &c.request.body;
+                let response = match *route {
+                    "speculative-plan" => self.handle_speculative_plan_http(body, c.now_ms),
+                    _ => self.handle_canary_plan_http(body, c.now_ms),
+                };
+                Some(response)
+            }
+            ["fleet", "watchdog-probe"] => {
+                if method != "POST" {
+                    return Some(crate::http::Response::error(
+                        405,
+                        "fleet_method",
+                        "method not allowed on this route",
+                    ));
+                }
+                if c.request.query.is_some() {
+                    return Some(crate::http::Response::error(
+                        400,
+                        "fleet_query",
+                        "POST /v1/fleet/watchdog-probe does not accept query parameters",
+                    ));
+                }
+                Some(self.handle_watchdog_probe_http(&c.request.body, c.now_ms))
+            }
+            ["fleet", "watchdog-probes"] => {
+                if method != "GET" {
+                    return Some(crate::http::Response::error(
+                        405,
+                        "fleet_method",
+                        "method not allowed on this route",
+                    ));
+                }
+                if c.request.query.is_some() {
+                    return Some(crate::http::Response::error(
+                        400,
+                        "fleet_query",
+                        "GET /v1/fleet/watchdog-probes does not accept query parameters",
+                    ));
+                }
+                Some(self.handle_watchdog_probes_http(c.now_ms))
+            }
+            _ => None,
         }
-        if c.request.query.is_some() {
-            return Some(crate::http::Response::error(
-                400,
-                "fleet_query",
-                format!("POST /v1/fleet/{route} does not accept query parameters"),
-            ));
-        }
-        let body = &c.request.body;
-        let response = match *route {
-            "speculative-plan" => self.handle_speculative_plan_http(body, c.now_ms),
-            _ => self.handle_canary_plan_http(body, c.now_ms),
+    }
+
+    fn handle_watchdog_probe_http(&self, body: &[u8], now_ms: u64) -> crate::http::Response {
+        let input = match crate::service::cmd::decode::rollout_plan::parse_watchdog_probe_body(body)
+        {
+            Ok(parsed) => parsed,
+            Err(error) => return crate::http::Response::new(error.status, error.body),
         };
-        Some(response)
+        let host = input.probe.host.clone();
+        let evaluation = self.record_watchdog_probe(input.probe, input.policy, now_ms);
+        crate::log::info(
+            "api.watchdog_probe_ingested",
+            serde_json::json!({
+                "host": host,
+                "ingested_at_ms": now_ms,
+                "outcome": evaluation.outcome,
+                "action": evaluation.action,
+            }),
+        );
+        crate::http::Response::new(
+            200,
+            serde_json::json!({
+                "schema": crate::service::cmd::decode::rollout_plan::HTTP_WATCHDOG_PROBE_SCHEMA,
+                "stored": true,
+                "host": evaluation.host,
+                "ingested_at_ms": now_ms,
+                "evaluation": evaluation,
+            }),
+        )
+    }
+
+    fn handle_watchdog_probes_http(&self, now_ms: u64) -> crate::http::Response {
+        let entries = self.latest_watchdog_probe_entries();
+        crate::http::Response::new(
+            200,
+            serde_json::json!({
+                "schema": crate::service::cmd::decode::rollout_plan::HTTP_WATCHDOG_PROBES_SCHEMA,
+                "observed_ms": now_ms,
+                "max_hosts": crate::gateway::core::MAX_INGESTED_WATCHDOG_PROBES,
+                "count": entries.len(),
+                "probes": entries,
+            }),
+        )
     }
 
     fn handle_speculative_plan_http(&self, body: &[u8], now_ms: u64) -> crate::http::Response {

@@ -201,6 +201,46 @@ pub(super) fn build_canary_plan(
     Ok(super::json_post("/v1/fleet/canary-plan".to_owned(), body))
 }
 
+pub(super) fn build_watchdog_probe(
+    arguments: &serde_json::Value,
+) -> Result<super::PreparedRequest, String> {
+    if !arguments.is_object() {
+        return Err("kiln_watchdog_probe requires a JSON object".to_owned());
+    }
+    let serialized = serde_json::to_string(arguments)
+        .map_err(|error| format!("kiln_watchdog_probe failed to encode arguments: {error}"))?;
+    if let Err(error) =
+        crate::service::cmd::decode::rollout_plan::parse_watchdog_probe_str(&serialized)
+    {
+        let detail = error
+            .body
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("invalid watchdog probe payload");
+        return Err(format!("kiln_watchdog_probe: {detail}"));
+    }
+    Ok(super::json_post(
+        "/v1/fleet/watchdog-probe".to_owned(),
+        arguments.clone(),
+    ))
+}
+
+pub(super) fn build_watchdog_probes(
+    arguments: &serde_json::Value,
+) -> Result<super::PreparedRequest, String> {
+    if !arguments.is_null() {
+        let Some(obj) = arguments.as_object() else {
+            return Err("kiln_watchdog_probes requires a JSON object".to_owned());
+        };
+        if let Some(unknown) = obj.keys().next() {
+            return Err(format!(
+                "kiln_watchdog_probes does not accept unknown parameter `{unknown}`"
+            ));
+        }
+    }
+    Ok(super::json_get("/v1/fleet/watchdog-probes".to_owned()))
+}
+
 fn build_remediate_body(
     operation: &str,
     arguments: &serde_json::Value,

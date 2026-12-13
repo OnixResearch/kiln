@@ -56,6 +56,8 @@ pub const USAGE: &str = "usage:
   kiln-fleet placement-plan --local --input PATH
   kiln-fleet speculative-plan (--local --input PATH | --live (--rev REV [--arch ARCHES] [--repo OWNER/REPO] [--change-id ID] | --input PATH) [--server URL])
   kiln-fleet canary-plan (--local | --live [--server URL]) --input PATH
+  kiln-fleet report-watchdog-probe (--input PATH|- | --stdin) [--server URL]
+  kiln-fleet watchdog-probes [--server URL]
   kiln-fleet status [--format json|waybar|tmux] [--server URL]
   kiln-fleet watch [--interval SECONDS] [--iterations N] [--server URL]
   kiln-fleet events [--since RV] [--wait-ms MS] [--server URL]

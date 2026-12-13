@@ -30,6 +30,8 @@ impl McpServer {
         "kiln_fence",
         "kiln_speculative_plan",
         "kiln_canary_plan",
+        "kiln_watchdog_probe",
+        "kiln_watchdog_probes",
     ];
 
     #[must_use]

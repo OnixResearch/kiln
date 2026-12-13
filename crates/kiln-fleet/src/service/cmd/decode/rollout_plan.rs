@@ -9,6 +9,8 @@ const LOCAL_SPECULATIVE_SCHEMA: &str = "kiln.fleet-speculative-local.v1";
 const LOCAL_CANARY_SCHEMA: &str = "kiln.fleet-canary-local.v1";
 pub(crate) const HTTP_SPECULATIVE_SCHEMA: &str = "kiln.fleet-speculative.v1";
 pub(crate) const HTTP_CANARY_SCHEMA: &str = "kiln.fleet-canary.v1";
+pub(crate) const HTTP_WATCHDOG_PROBE_SCHEMA: &str = "kiln.fleet-watchdog-probe.v1";
+pub(crate) const HTTP_WATCHDOG_PROBES_SCHEMA: &str = "kiln.fleet-watchdog-probes.v1";
 const DEFAULT_SPECULATIVE_CAS_PUBLISH_TARGET: &str = "iroh-cas://fleet-cache";
 const DEFAULT_LIVE_SPECULATIVE_REPO: &str = "onixcomputer/onix-core";
 const DEFAULT_LIVE_HOST_PRIORITY: u32 = 100;
@@ -831,4 +833,207 @@ pub(in crate::service::cmd) fn run_canary_plan(
                 .into(),
         )),
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WatchdogProbeEnvelope {
+    probe: kiln_fleet_core::canary_rollout::WatchdogHealthProbe,
+    #[serde(default)]
+    policy: Option<kiln_fleet_core::canary_rollout::WatchdogGatePolicy>,
+}
+
+/// Strict parsed payload for `POST /v1/fleet/watchdog-probe`.
+pub(crate) struct WatchdogProbeIngestInput {
+    pub(crate) probe: kiln_fleet_core::canary_rollout::WatchdogHealthProbe,
+    pub(crate) policy: Option<kiln_fleet_core::canary_rollout::WatchdogGatePolicy>,
+}
+
+pub(crate) fn parse_watchdog_probe_body(
+    body: &[u8],
+) -> Result<WatchdogProbeIngestInput, RolloutPlanEvalError> {
+    let raw_json = std::str::from_utf8(body).map_err(|error| RolloutPlanEvalError {
+        status: 400,
+        body: serde_json::json!({
+            "code": "fleet_watchdog_probe_input",
+            "error": format!("watchdog probe request body is not UTF-8: {error}"),
+        }),
+    })?;
+    parse_watchdog_probe_str(raw_json)
+}
+
+pub(crate) fn parse_watchdog_probe_str(
+    raw_json: &str,
+) -> Result<WatchdogProbeIngestInput, RolloutPlanEvalError> {
+    let peek: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|error| RolloutPlanEvalError {
+            status: 400,
+            body: serde_json::json!({
+                "code": "fleet_watchdog_probe_input",
+                "error": format!("invalid watchdog probe JSON: {error}"),
+            }),
+        })?;
+    let Some(obj) = peek.as_object() else {
+        return Err(RolloutPlanEvalError {
+            status: 400,
+            body: serde_json::json!({
+                "code": "fleet_watchdog_probe_input",
+                "error": "watchdog probe payload must be a JSON object",
+            }),
+        });
+    };
+    let input = if obj.contains_key("probe") {
+        let envelope: WatchdogProbeEnvelope =
+            serde_json::from_str(raw_json).map_err(|error| RolloutPlanEvalError {
+                status: 400,
+                body: serde_json::json!({
+                    "code": "fleet_watchdog_probe_input",
+                    "error": format!("invalid watchdog probe envelope JSON: {error}"),
+                }),
+            })?;
+        WatchdogProbeIngestInput {
+            probe: envelope.probe,
+            policy: envelope.policy,
+        }
+    } else {
+        let probe: kiln_fleet_core::canary_rollout::WatchdogHealthProbe =
+            serde_json::from_str(raw_json).map_err(|error| RolloutPlanEvalError {
+                status: 400,
+                body: serde_json::json!({
+                    "code": "fleet_watchdog_probe_input",
+                    "error": format!("invalid watchdog probe JSON: {error}"),
+                }),
+            })?;
+        WatchdogProbeIngestInput {
+            probe,
+            policy: None,
+        }
+    };
+    let host = input.probe.host.as_str();
+    if host.is_empty()
+        || host.len() > kiln_fleet_core::canary_rollout::MAX_ROLLOUT_TOKEN_BYTES
+        || !host.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return Err(RolloutPlanEvalError {
+            status: 400,
+            body: serde_json::json!({
+                "code": "fleet_watchdog_probe_input",
+                "error": "watchdog probe `host` must be a non-empty bounded ASCII token",
+            }),
+        });
+    }
+    Ok(input)
+}
+
+fn read_bounded_probe_bytes(
+    reader: &mut dyn std::io::Read,
+    source_label: &str,
+) -> Result<Vec<u8>, serde_json::Value> {
+    let limit = u64::try_from(crate::http::MAX_BODY_BYTES).unwrap_or(u64::MAX);
+    let mut raw = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(reader, limit.saturating_add(1)),
+        &mut raw,
+    )
+    .map_err(|error| {
+        serde_json::json!({
+            "code": "fleet_watchdog_probe_io",
+            "error": format!("failed to read {source_label}: {error}"),
+        })
+    })?;
+    if raw.len() > crate::http::MAX_BODY_BYTES {
+        return Err(serde_json::json!({
+            "code": "fleet_watchdog_probe_io",
+            "error": format!("{source_label} exceeds {} bytes", crate::http::MAX_BODY_BYTES),
+        }));
+    }
+    Ok(raw)
+}
+
+pub(in crate::service::cmd) fn parse_report_watchdog_probe_with_reader(
+    arguments: &[String],
+    stdin: &mut dyn std::io::Read,
+) -> Result<Result<super::super::args::ParsedRequest, serde_json::Value>, super::super::args::Usage>
+{
+    let stdin_count = arguments
+        .iter()
+        .filter(|arg| arg.as_str() == "--stdin")
+        .count();
+    if stdin_count > 1 {
+        return Err(super::super::args::Usage("--stdin is repeated".into()));
+    }
+    let has_stdin_flag = stdin_count == 1;
+    let filtered: Vec<String> = arguments
+        .iter()
+        .filter(|arg| arg.as_str() != "--stdin")
+        .cloned()
+        .collect();
+    let parsed = super::super::args::flags(&filtered, &[], &["--input", "--server"])?;
+    let input_flag = parsed.get("--input").map(String::as_str);
+    if has_stdin_flag && input_flag.is_some() {
+        return Err(super::super::args::Usage(
+            "report-watchdog-probe accepts either --input <PATH|-> or --stdin, not both".into(),
+        ));
+    }
+    if !has_stdin_flag && input_flag.is_none() {
+        return Err(super::super::args::Usage(
+            "report-watchdog-probe requires --input <PATH|-> or --stdin".into(),
+        ));
+    }
+    let raw = match input_flag {
+        Some(path) if path != "-" => {
+            let mut file = match std::fs::File::open(path) {
+                Ok(file) => file,
+                Err(error) => {
+                    return Ok(Err(serde_json::json!({
+                        "code": "fleet_watchdog_probe_io",
+                        "error": format!("failed to open {path}: {error}"),
+                    })));
+                }
+            };
+            match read_bounded_probe_bytes(&mut file, path) {
+                Ok(bytes) => bytes,
+                Err(error) => return Ok(Err(error)),
+            }
+        }
+        _ => match read_bounded_probe_bytes(stdin, "stdin") {
+            Ok(bytes) => bytes,
+            Err(error) => return Ok(Err(error)),
+        },
+    };
+    if let Err(error) = parse_watchdog_probe_body(&raw) {
+        return Ok(Err(error.body));
+    }
+    let body: serde_json::Value = match serde_json::from_slice(&raw) {
+        Ok(value) => value,
+        Err(error) => {
+            return Ok(Err(serde_json::json!({
+                "code": "fleet_watchdog_probe_input",
+                "error": format!("invalid watchdog probe JSON: {error}"),
+            })));
+        }
+    };
+    Ok(Ok(super::super::args::ParsedRequest {
+        server: parsed.get("--server").cloned(),
+        method: "POST",
+        path: "/v1/fleet/watchdog-probe".to_owned(),
+        body: Some(body),
+    }))
+}
+
+pub(in crate::service::cmd) fn run_report_watchdog_probe(
+    arguments: &[String],
+) -> Result<i32, super::super::args::Usage> {
+    let mut stdin = std::io::stdin().lock();
+    match parse_report_watchdog_probe_with_reader(arguments, &mut stdin)? {
+        Ok(request) => super::super::transport::execute_parsed(request),
+        Err(error) => Ok(super::super::transport::refused(&error)),
+    }
+}
+
+pub(in crate::service::cmd) fn run_watchdog_probes(
+    arguments: &[String],
+) -> Result<i32, super::super::args::Usage> {
+    let parsed = super::super::args::flags(arguments, &[], &["--server"])?;
+    super::super::transport::call(&parsed, "GET", "/v1/fleet/watchdog-probes".to_owned(), None)
 }

@@ -103,6 +103,9 @@ impl crate::gateway::core::Service {
             slurm,
             slurm_provisioner,
             raft_noop_sweeps_total: std::sync::atomic::AtomicU64::new(0),
+            watchdog_probes: std::sync::Mutex::new(
+                crate::gateway::core::WatchdogProbeInbox::empty(),
+            ),
         })
     }
 

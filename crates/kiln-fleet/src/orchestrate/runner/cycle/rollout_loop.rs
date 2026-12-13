@@ -263,14 +263,15 @@ pub(super) fn run_autonomous_rollout_step(
     if !state.enabled {
         return;
     }
-    let input = if let Some(queued) = state.pending_input.take() {
-        queued
+    let drained_probes = service.drain_ingested_watchdog_probes();
+    let base_input = if let Some(queued) = state.pending_input.take() {
+        Some(queued)
     } else if let Some(checkout) = state.watched_checkout.clone() {
         match super::vcs_watch::observe_checkout_head_rev(&checkout) {
-            Ok(rev) => RolloutTickInput {
+            Ok(rev) => Some(RolloutTickInput {
                 target_rev: Some(rev),
                 ..RolloutTickInput::default()
-            },
+            }),
             Err(error) => {
                 state.vcs_watch_errors_total = state.vcs_watch_errors_total.saturating_add(1);
                 crate::log::warn(
@@ -281,21 +282,28 @@ pub(super) fn run_autonomous_rollout_step(
                         "error": error.to_string(),
                     }),
                 );
-                return;
+                None
             }
         }
     } else if is_autonomous_reconcile {
-        let Some(detected_rev) = detect_latest_target_rev(store) else {
-            return;
-        };
-        RolloutTickInput {
+        detect_latest_target_rev(store).map(|detected_rev| RolloutTickInput {
             target_rev: Some(detected_rev),
             ..RolloutTickInput::default()
-        }
+        })
     } else {
-        return;
+        None
     };
-    if let Err(error) = run_autonomous_rollout_reconcile(service, state, &input, now_ms) {
+    if base_input.is_none() && drained_probes.is_empty() {
+        return;
+    }
+    let input = base_input.unwrap_or_default();
+    if let Err(error) = run_autonomous_rollout_reconcile_with_drained(
+        service,
+        state,
+        &input,
+        &drained_probes,
+        now_ms,
+    ) {
         crate::log::warn(
             "dispatch.autonomous_rollout_failed",
             serde_json::json!({ "observed_ms": now_ms, "error": error }),
@@ -460,6 +468,16 @@ fn run_autonomous_rollout_reconcile(
     input: &RolloutTickInput,
     now_ms: u64,
 ) -> Result<RolloutTickReport, String> {
+    run_autonomous_rollout_reconcile_with_drained(service, state, input, &[], now_ms)
+}
+
+fn run_autonomous_rollout_reconcile_with_drained(
+    service: &crate::api::Service,
+    state: &mut AutonomousRolloutState,
+    input: &RolloutTickInput,
+    drained_probes: &[crate::gateway::core::IngestedWatchdogProbe],
+    now_ms: u64,
+) -> Result<RolloutTickReport, String> {
     let principal = coordinator_principal(&service.config.machine);
     let mut report = RolloutTickReport {
         observed_ms: now_ms,
@@ -504,11 +522,34 @@ fn run_autonomous_rollout_reconcile(
         }
     }
 
-    // 2. Fail-closed `onix-watchdog` health-gate evaluation on reported probes.
-    let policy = input.watchdog_policy.clone().unwrap_or_default();
+    // 2. Fail-closed `onix-watchdog` health-gate evaluation on live-ingested
+    //    probes drained from `Service` plus any explicitly queued probes.
+    let fallback_policy = input.watchdog_policy.clone().unwrap_or_default();
+    for ingested in drained_probes {
+        let effective_policy = ingested.policy.as_ref().unwrap_or(&fallback_policy);
+        let evaluation = kiln_fleet_core::canary_rollout::evaluate_watchdog_health_gate(
+            &ingested.probe,
+            effective_policy,
+        );
+        crate::log::info(
+            "dispatch.autonomous_watchdog_probe_evaluated",
+            serde_json::json!({
+                "observed_ms": now_ms,
+                "ingested_at_ms": ingested.ingested_at_ms,
+                "host": evaluation.host,
+                "outcome": evaluation.outcome,
+                "action": evaluation.action,
+            }),
+        );
+        report
+            .watchdog_actions
+            .push((evaluation.host.clone(), evaluation.action));
+        state.record_watchdog_evaluation(evaluation.clone());
+        report.watchdog_evaluations.push(evaluation);
+    }
     for probe in &input.watchdog_probes {
         let evaluation =
-            kiln_fleet_core::canary_rollout::evaluate_watchdog_health_gate(probe, &policy);
+            kiln_fleet_core::canary_rollout::evaluate_watchdog_health_gate(probe, &fallback_policy);
         report
             .watchdog_actions
             .push((evaluation.host.clone(), evaluation.action));
@@ -518,11 +559,19 @@ fn run_autonomous_rollout_reconcile(
 
     // 3. Optional live-gated canary promotion evaluation reusing Wave 30 live host hydration.
     if let Some(canary_plan) = &input.canary_plan {
+        let mut combined_probes: Vec<kiln_fleet_core::canary_rollout::WatchdogHealthProbe> =
+            Vec::with_capacity(
+                drained_probes
+                    .len()
+                    .saturating_add(input.watchdog_probes.len()),
+            );
+        combined_probes.extend(drained_probes.iter().map(|entry| entry.probe.clone()));
+        combined_probes.extend(input.watchdog_probes.iter().cloned());
         let mut payload = serde_json::json!({
             "use_live_fleet": true,
             "plan": canary_plan,
             "events": input.canary_events,
-            "watchdog_probes": input.watchdog_probes,
+            "watchdog_probes": combined_probes,
         });
         if let Some(policy_override) = &input.watchdog_policy
             && let Some(map) = payload.as_object_mut()
@@ -1468,6 +1517,253 @@ mod tests {
         let _ = fleet.dispatcher.tick(now_ms + 6_000)?;
         assert_eq!(fleet.dispatcher.last_speculative_rev(), Some(commit3));
         assert_eq!(fleet.dispatcher.rollout_state().speculative_plans_total, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn live_watchdog_probe_http_ingestion_drains_into_dispatcher_tick_for_rollback_advance_and_hold()
+    -> TestResult {
+        const ASPEN2_GEN_DIGEST: &str =
+            "/nix/store/vnc1qqfyinw4ibp1gdrgl3034chdwvbd-onixos-system-aspen2";
+        // Verbatim JSON emitted by `canary-cutover-aspen2.nu --probe-only --json`
+        // against pre-cutover `aspen2`.
+        const PRE_CUTOVER_ASPEN2_PROBE_JSON: &str = r#"{
+  "host": "aspen2",
+  "systemd_units_active": false,
+  "failed_units": [],
+  "creds_agent_healthy": false,
+  "vault_unsealed": false,
+  "tailscale_reachable": true,
+  "generation_digest": "/nix/store/vnc1qqfyinw4ibp1gdrgl3034chdwvbd-onixos-system-aspen2",
+  "probe_age_secs": 0,
+  "max_probe_age_secs": 60
+}"#;
+
+        let mut fleet = spawn_multi_arch_dispatcher()?;
+        let now_ms = 1_770_000_000_000;
+        let principal = super::coordinator_principal(&fleet.service.config.machine);
+
+        // 1. POST verbatim pre-cutover probe to POST /v1/fleet/watchdog-probe.
+        let pre_req = crate::http::Request::new(
+            "POST".to_owned(),
+            "/v1/fleet/watchdog-probe".to_owned(),
+            None,
+            PRE_CUTOVER_ASPEN2_PROBE_JSON.as_bytes().to_vec(),
+        );
+        let pre_resp = fleet
+            .service
+            .route_with_principal(&principal, &pre_req, now_ms);
+        assert_eq!(
+            pre_resp.status, 200,
+            "pre-cutover probe POST failed: {}",
+            pre_resp.body
+        );
+        assert_eq!(pre_resp.body.get("stored"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            pre_resp.body.get("host"),
+            Some(&serde_json::json!("aspen2"))
+        );
+        assert_eq!(
+            pre_resp.body.pointer("/evaluation/action"),
+            Some(&serde_json::json!("auto_rollback"))
+        );
+        assert_eq!(
+            pre_resp.body.pointer("/evaluation/outcome"),
+            Some(&serde_json::json!("failed"))
+        );
+
+        // GET /v1/fleet/watchdog-probes reflects the stored probe immediately.
+        let get_req = crate::http::Request::new(
+            "GET".to_owned(),
+            "/v1/fleet/watchdog-probes".to_owned(),
+            None,
+            Vec::new(),
+        );
+        let get_resp = fleet
+            .service
+            .route_with_principal(&principal, &get_req, now_ms + 10);
+        assert_eq!(get_resp.status, 200);
+        assert_eq!(get_resp.body.get("count"), Some(&serde_json::json!(1)));
+        assert_eq!(
+            get_resp.body.pointer("/probes/0/probe/host"),
+            Some(&serde_json::json!("aspen2"))
+        );
+        assert_eq!(
+            get_resp.body.pointer("/probes/0/evaluation/action"),
+            Some(&serde_json::json!("auto_rollback"))
+        );
+        assert_eq!(fleet.service.latest_watchdog_probes().len(), 1);
+
+        // While autonomous rollout is disabled, Dispatcher::tick does NOT drain probes.
+        assert!(!fleet.dispatcher.rollout_state().enabled);
+        let _ = fleet.dispatcher.tick(now_ms + 500)?;
+        assert_eq!(
+            fleet
+                .dispatcher
+                .rollout_state()
+                .watchdog_probes_evaluated_total,
+            0
+        );
+
+        // Enabling autonomous rollout causes the very next Dispatcher::tick to
+        // drain the ingested probe and record AutoRollback in AutonomousRolloutState!
+        fleet.dispatcher.set_autonomous_rollout_enabled(true);
+        let _ = fleet.dispatcher.tick(now_ms + 1_000)?;
+        let state_after_pre = fleet.dispatcher.rollout_state();
+        assert_eq!(state_after_pre.watchdog_probes_evaluated_total, 1);
+        assert_eq!(state_after_pre.watchdog_rollbacks_total, 1);
+        assert_eq!(state_after_pre.watchdog_advances_total, 0);
+        assert_eq!(state_after_pre.recent_watchdog_evaluations.len(), 1);
+        assert_eq!(
+            state_after_pre
+                .recent_watchdog_evaluations
+                .back()
+                .map(|eval| (&eval.host, eval.action)),
+            Some((
+                &"aspen2".to_owned(),
+                kiln_fleet_core::canary_rollout::WatchdogRolloutAction::AutoRollback
+            ))
+        );
+
+        // Subsequent tick without new probes is a clean no-op (no double drain).
+        let _ = fleet.dispatcher.tick(now_ms + 2_000)?;
+        assert_eq!(
+            fleet
+                .dispatcher
+                .rollout_state()
+                .watchdog_probes_evaluated_total,
+            1
+        );
+
+        // 2. POST healthy post-cutover aspen2 probe -> triggers AdvanceNextWave on next tick!
+        let healthy_body = serde_json::json!({
+            "host": "aspen2",
+            "systemd_units_active": true,
+            "failed_units": [],
+            "creds_agent_healthy": true,
+            "vault_unsealed": true,
+            "tailscale_reachable": true,
+            "generation_digest": ASPEN2_GEN_DIGEST,
+            "expected_generation_digest": ASPEN2_GEN_DIGEST,
+            "probe_age_secs": 0,
+            "max_probe_age_secs": 60
+        });
+        let post_resp = route_operator_post(
+            &fleet.service,
+            "/v1/fleet/watchdog-probe",
+            &healthy_body,
+            now_ms + 3_000,
+        )?;
+        assert_eq!(post_resp.get("stored"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            post_resp.pointer("/evaluation/action"),
+            Some(&serde_json::json!("advance_next_wave"))
+        );
+        let _ = fleet.dispatcher.tick(now_ms + 4_000)?;
+        let state_after_healthy = fleet.dispatcher.rollout_state();
+        assert_eq!(state_after_healthy.watchdog_probes_evaluated_total, 2);
+        assert_eq!(state_after_healthy.watchdog_rollbacks_total, 1);
+        assert_eq!(state_after_healthy.watchdog_advances_total, 1);
+        assert_eq!(
+            state_after_healthy
+                .recent_watchdog_evaluations
+                .back()
+                .map(|eval| (&eval.host, eval.action)),
+            Some((
+                &"aspen2".to_owned(),
+                kiln_fleet_core::canary_rollout::WatchdogRolloutAction::AdvanceNextWave
+            ))
+        );
+
+        // 3. POST envelope `{ "probe": ..., "policy": ... }` with transient degraded state -> HoldAndRetry.
+        let hold_envelope = serde_json::json!({
+            "probe": {
+                "host": "aspen1",
+                "systemd_units_active": false,
+                "failed_units": ["onix-creds-agent.service"],
+                "creds_agent_healthy": false,
+                "vault_unsealed": true,
+                "tailscale_reachable": true,
+                "generation_digest": "sha256:gen53",
+                "probe_age_secs": 4,
+                "retry_attempt": 0
+            },
+            "policy": {
+                "max_probe_age_secs": 60,
+                "expected_generation_digest": "sha256:gen53",
+                "max_degraded_retries": 2
+            }
+        });
+        let hold_resp = route_operator_post(
+            &fleet.service,
+            "/v1/fleet/watchdog-probe",
+            &hold_envelope,
+            now_ms + 5_000,
+        )?;
+        assert_eq!(
+            hold_resp.pointer("/evaluation/action"),
+            Some(&serde_json::json!({
+                "hold_and_retry": {
+                    "next_attempt": 1,
+                    "remaining_retries": 1
+                }
+            }))
+        );
+        let _ = fleet.dispatcher.tick(now_ms + 6_000)?;
+        let state_after_hold = fleet.dispatcher.rollout_state();
+        assert_eq!(state_after_hold.watchdog_probes_evaluated_total, 3);
+        assert_eq!(state_after_hold.watchdog_holds_total, 1);
+        assert_eq!(
+            state_after_hold
+                .recent_watchdog_evaluations
+                .back()
+                .map(|eval| (&eval.host, eval.action)),
+            Some((
+                &"aspen1".to_owned(),
+                kiln_fleet_core::canary_rollout::WatchdogRolloutAction::HoldAndRetry {
+                    next_attempt: 1,
+                    remaining_retries: 1,
+                }
+            ))
+        );
+
+        // 4. Bounded WatchdogProbeInbox enforces MAX_INGESTED_WATCHDOG_PROBES by evicting oldest hosts.
+        let cap = crate::gateway::core::MAX_INGESTED_WATCHDOG_PROBES;
+        for idx in 0..(cap + 5) {
+            let probe = kiln_fleet_core::canary_rollout::WatchdogHealthProbe {
+                host: format!("bounded-host-{idx:03}"),
+                systemd_units_active: true,
+                failed_units: Vec::new(),
+                creds_agent_healthy: true,
+                vault_unsealed: true,
+                tailscale_reachable: true,
+                generation_digest: None,
+                expected_generation_digest: None,
+                probe_age_secs: 1,
+                max_probe_age_secs: None,
+                retry_attempt: 0,
+            };
+            let _ = fleet
+                .service
+                .record_watchdog_probe(probe, None, now_ms + 10_000 + idx as u64);
+        }
+        let latest = fleet.service.latest_watchdog_probes();
+        assert_eq!(latest.len(), cap);
+        assert!(
+            !latest
+                .iter()
+                .any(|(probe, _, _)| probe.host == "bounded-host-000"),
+            "oldest host must be evicted once cap is exceeded"
+        );
+        assert!(
+            latest
+                .iter()
+                .any(|(probe, _, _)| probe.host == format!("bounded-host-{:03}", cap + 4)),
+            "newest host must be retained"
+        );
+        let drained = fleet.service.drain_watchdog_probes();
+        assert_eq!(drained.len(), cap);
+        assert!(fleet.service.drain_watchdog_probes().is_empty());
         Ok(())
     }
 }

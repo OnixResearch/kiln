@@ -185,6 +185,12 @@ fn required_post_token_action(trimmed: &str) -> kiln_fleet_core::tokens::ApiToke
     {
         return kiln_fleet_core::tokens::ApiTokenAction::TriggerBuild;
     }
+    // Live `onix-watchdog` probe ingestion (`POST /v1/fleet/watchdog-probe`)
+    // follows the same peer-write + AdminControl token tier as
+    // `POST /v1/machines/{name}/status` (`report-status`).
+    if trimmed == "/v1/fleet/watchdog-probe" {
+        return kiln_fleet_core::tokens::ApiTokenAction::AdminControl;
+    }
     kiln_fleet_core::tokens::ApiTokenAction::AdminControl
 }
 

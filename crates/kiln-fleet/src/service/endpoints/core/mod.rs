@@ -30,6 +30,9 @@ pub(in crate::gateway) const MAX_WINDOW_ANSI_BYTES: usize = 64 * 1_024;
 pub(in crate::gateway) const MAX_WORK_META_ENTRIES: usize = 4_096;
 /// Maximum byte length of a `POST /v1/presence` view label.
 pub(in crate::gateway) const MAX_PRESENCE_VIEW_BYTES: usize = 64;
+/// Maximum number of distinct hosts retained in [`WatchdogProbeInbox`], and
+/// maximum undrained pending probes buffered between dispatcher ticks.
+pub const MAX_INGESTED_WATCHDOG_PROBES: usize = 64;
 
 /// Boxed HTTP error response wrapper to keep `Result` error variants small.
 #[derive(Clone, Debug, PartialEq)]
@@ -220,6 +223,87 @@ pub(in crate::gateway) struct MachineObservation {
     pub(in crate::gateway) pressure: Option<kiln_adapter_herdr::HostPressure>,
 }
 
+/// One ingested `onix-watchdog` health probe together with its ingestion
+/// timestamp and immediate fail-closed gate evaluation.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub(crate) struct IngestedWatchdogProbe {
+    pub(crate) probe: kiln_fleet_core::canary_rollout::WatchdogHealthProbe,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) policy: Option<kiln_fleet_core::canary_rollout::WatchdogGatePolicy>,
+    pub(crate) ingested_at_ms: u64,
+    pub(crate) evaluation: kiln_fleet_core::canary_rollout::WatchdogGateEvaluation,
+}
+
+/// Bounded in-memory inbox storing the latest `onix-watchdog` health probe per
+/// host (up to [`MAX_INGESTED_WATCHDOG_PROBES`], evicting the oldest host on
+/// overflow) plus a bounded pending queue drained by the autonomous rollout
+/// dispatcher loop.
+#[derive(Debug, Default)]
+pub(in crate::gateway) struct WatchdogProbeInbox {
+    next_seq: u64,
+    latest: std::collections::BTreeMap<String, (u64, IngestedWatchdogProbe)>,
+    pending: std::collections::VecDeque<IngestedWatchdogProbe>,
+}
+
+impl WatchdogProbeInbox {
+    pub(in crate::gateway) const fn empty() -> Self {
+        Self {
+            next_seq: 0,
+            latest: std::collections::BTreeMap::new(),
+            pending: std::collections::VecDeque::new(),
+        }
+    }
+
+    pub(in crate::gateway) fn record(
+        &mut self,
+        probe: kiln_fleet_core::canary_rollout::WatchdogHealthProbe,
+        policy: Option<kiln_fleet_core::canary_rollout::WatchdogGatePolicy>,
+        now_ms: u64,
+    ) -> kiln_fleet_core::canary_rollout::WatchdogGateEvaluation {
+        let effective_policy = policy.as_ref().cloned().unwrap_or_default();
+        let evaluation = kiln_fleet_core::canary_rollout::evaluate_watchdog_health_gate(
+            &probe,
+            &effective_policy,
+        );
+        let host = probe.host.clone();
+        let entry = IngestedWatchdogProbe {
+            probe,
+            policy,
+            ingested_at_ms: now_ms,
+            evaluation: evaluation.clone(),
+        };
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        if !self.latest.contains_key(&host)
+            && self.latest.len() >= MAX_INGESTED_WATCHDOG_PROBES
+            && let Some(oldest_host) = self
+                .latest
+                .iter()
+                .min_by_key(|(_, (entry_seq, record))| (record.ingested_at_ms, *entry_seq))
+                .map(|(key, _)| key.clone())
+        {
+            let _ = self.latest.remove(&oldest_host);
+        }
+        let _ = self.latest.insert(host, (seq, entry.clone()));
+        while self.pending.len() >= MAX_INGESTED_WATCHDOG_PROBES {
+            let _ = self.pending.pop_front();
+        }
+        self.pending.push_back(entry);
+        evaluation
+    }
+
+    pub(in crate::gateway) fn drain_entries(&mut self) -> Vec<IngestedWatchdogProbe> {
+        self.pending.drain(..).collect()
+    }
+
+    pub(in crate::gateway) fn latest_entries(&self) -> Vec<IngestedWatchdogProbe> {
+        self.latest
+            .values()
+            .map(|(_, entry)| entry.clone())
+            .collect()
+    }
+}
+
 /// Shared service state for the API and the dispatch thread.
 #[derive(Debug)]
 pub struct Service {
@@ -273,4 +357,5 @@ pub struct Service {
     pub(in crate::gateway) slurm_provisioner:
         std::sync::Arc<crate::autoscaler::SlurmComputeProvisioner>,
     pub(in crate::gateway) raft_noop_sweeps_total: std::sync::atomic::AtomicU64,
+    pub(in crate::gateway) watchdog_probes: std::sync::Mutex<WatchdogProbeInbox>,
 }

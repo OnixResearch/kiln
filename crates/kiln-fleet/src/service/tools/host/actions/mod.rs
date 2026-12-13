@@ -89,6 +89,8 @@ pub(super) fn resolve_request(
         "kiln_scale_apply" => self::compute::build_scale_apply(arguments),
         "kiln_speculative_plan" => self::compute::build_speculative_plan(arguments),
         "kiln_canary_plan" => self::compute::build_canary_plan(arguments),
+        "kiln_watchdog_probe" => self::compute::build_watchdog_probe(arguments),
+        "kiln_watchdog_probes" => self::compute::build_watchdog_probes(arguments),
         _ => resolve_addon(name, arguments, tracker),
     }
 }
