@@ -5,6 +5,7 @@
 //! observation is evidence for a separate landing authority, not permission.
 
 use std::io::Read;
+#[cfg(test)]
 use std::time::Duration;
 
 use kiln_impl_core::{
@@ -12,21 +13,37 @@ use kiln_impl_core::{
     StackIntegration, StackLayerIntegration, StackPlan, StackPublication, admit_stack_integration,
     admit_stack_publication,
 };
-use kiln_types::{ContentId, Diagnostic, ExternalRef};
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
+use kiln_types::{ContentId, Diagnostic, ExternalRef};
 use serde::{Deserialize, Serialize};
 
+use crate::http_client::{GithubHttpClient, HttpClientSpec};
 use crate::secret::ResolvedSecret;
-use crate::status::BoundedGithubResolver;
 use crate::{domain, infrastructure};
 
-const API: &str = "https://api.github.com";
 const API_VERSION: &str = "2022-11-28";
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CHECKS: usize = 100;
 const MAX_CHECKS_REQUIRED: usize = 32;
 const MAX_NAME_BYTES: usize = 256;
 pub const LANDING_PLAN_SCHEMA: &str = "kiln.github-landing-plan.v1";
+
+const HTTP_CLIENT_SPEC: HttpClientSpec = HttpClientSpec {
+    timeout_code: "github_landing_timeout",
+    timeout_field: "landing.timeout_ms",
+    timeout_message: "landing timeout must be positive",
+    max_timeout_ms: None,
+    validate_token_header_bytes: false,
+    token_code: "",
+};
+
+#[cfg(any(test, feature = "protocol-fixtures"))]
+const FIXTURE_ENDPOINT_SPEC: crate::http_client::FixtureEndpointSpec =
+    crate::http_client::FixtureEndpointSpec {
+        code: "github_landing_endpoint",
+        field: "landing.endpoint",
+        missing_port_message: "fixture endpoint must declare a port",
+    };
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -290,16 +307,14 @@ fn commit(value: &str) -> bool {
 
 /// Read-only GitHub landing observer.
 pub struct GithubLandingClient {
-    token: ResolvedSecret,
-    endpoint: String,
-    agent: ureq::Agent,
+    http: GithubHttpClient,
 }
 
 impl std::fmt::Debug for GithubLandingClient {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("GithubLandingClient")
-            .field("endpoint", &self.endpoint)
+            .field("endpoint", &self.http.endpoint)
             .finish_non_exhaustive()
     }
 }
@@ -318,72 +333,28 @@ impl GithubLandingClient {
             })?;
             return Self::new_fixture(token, timeout_ms, &endpoint);
         }
-        Self::build(token, timeout_ms, API.to_string(), true)
+        Ok(Self {
+            http: GithubHttpClient::new(token, timeout_ms, &HTTP_CLIENT_SPEC)?,
+        })
     }
 
     #[cfg(any(test, feature = "protocol-fixtures"))]
     fn new_fixture(token: ResolvedSecret, timeout_ms: u64, endpoint: &str) -> PortResult<Self> {
-        let authority = endpoint.strip_prefix("http://").ok_or_else(|| {
-            domain(
-                "github_landing_endpoint",
-                "landing.endpoint",
-                "fixture endpoint must be a loopback HTTP origin",
-            )
-        })?;
-        let (host, port) = authority.rsplit_once(':').ok_or_else(|| {
-            domain(
-                "github_landing_endpoint",
-                "landing.endpoint",
-                "fixture endpoint must declare a port",
-            )
-        })?;
-        if !matches!(host, "127.0.0.1" | "[::1]")
-            || port.parse::<u16>().ok().is_none_or(|port| port == 0)
-        {
-            return Err(domain(
-                "github_landing_endpoint",
-                "landing.endpoint",
-                "fixture endpoint must be a loopback HTTP origin",
-            ));
-        }
-        Self::build(token, timeout_ms, endpoint.to_string(), false)
-    }
-
-    fn build(
-        token: ResolvedSecret,
-        timeout_ms: u64,
-        endpoint: String,
-        https: bool,
-    ) -> PortResult<Self> {
-        if timeout_ms == 0 {
-            return Err(domain(
-                "github_landing_timeout",
-                "landing.timeout_ms",
-                "landing timeout must be positive",
-            ));
-        }
-        let timeout = Duration::from_millis(timeout_ms);
-        let mut builder = ureq::AgentBuilder::new()
-            .https_only(https)
-            .redirects(0)
-            .try_proxy_from_env(false)
-            .max_idle_connections(0)
-            .timeout(timeout)
-            .timeout_connect(timeout);
-        if https {
-            let resolver = BoundedGithubResolver::current_executable(timeout_ms)?;
-            builder = builder.resolver(move |netloc: &str| resolver.resolve(netloc));
-        }
         Ok(Self {
-            token,
-            endpoint,
-            agent: builder.build(),
+            http: GithubHttpClient::new_fixture(
+                token,
+                timeout_ms,
+                endpoint,
+                &HTTP_CLIENT_SPEC,
+                &FIXTURE_ENDPOINT_SPEC,
+            )?,
         })
     }
 
     fn get(&self, url: &str) -> PortResult<ureq::Response> {
-        let token = self.token.as_str()?;
+        let token = self.http.token.as_str()?;
         match self
+            .http
             .agent
             .get(url)
             .set("Authorization", &format!("Bearer {token}"))
@@ -426,11 +397,11 @@ impl GithubLandingClient {
         admit_plan(plan)?;
         let pull: RawPull = self.get_json(&format!(
             "{}/repos/{}/{}/pulls/{}",
-            self.endpoint, plan.owner, plan.repository, plan.pull_number
+            self.http.endpoint, plan.owner, plan.repository, plan.pull_number
         ))?;
         let checks: RawChecks = self.get_json_without_next(&format!(
             "{}/repos/{}/{}/commits/{}/check-runs?per_page={MAX_CHECKS}",
-            self.endpoint, plan.owner, plan.repository, plan.head_sha
+            self.http.endpoint, plan.owner, plan.repository, plan.head_sha
         ))?;
         if checks.total_count != checks.check_runs.len() || checks.total_count > MAX_CHECKS {
             return Err(PortFailure::Unknown(InfrastructureFailure {
@@ -440,7 +411,7 @@ impl GithubLandingClient {
         }
         let reviews: Vec<RawReview> = self.get_json_without_next(&format!(
             "{}/repos/{}/{}/pulls/{}/reviews?per_page={MAX_CHECKS}",
-            self.endpoint, plan.owner, plan.repository, plan.pull_number
+            self.http.endpoint, plan.owner, plan.repository, plan.pull_number
         ))?;
         if reviews.len() > MAX_CHECKS {
             return Err(domain(
@@ -460,7 +431,7 @@ impl GithubLandingClient {
         }
         let base: RawRef = self.get_json(&format!(
             "{}/repos/{}/{}/git/ref/heads/{}",
-            self.endpoint,
+            self.http.endpoint,
             plan.owner,
             plan.repository,
             encode(&plan.base_ref)
@@ -528,7 +499,7 @@ impl GithubLandingClient {
         let (owner, repository) = landing_repository(plan)?;
         let pull: RawPull = self.get_json(&format!(
             "{}/repos/{owner}/{repository}/pulls/{}",
-            self.endpoint, plan.pull_number
+            self.http.endpoint, plan.pull_number
         ))?;
         if !pull.merged {
             if pull.state != "open" {
@@ -564,11 +535,11 @@ impl GithubLandingClient {
         // mapping has exact frozen base/head parents and the reviewed tree.
         let merge: RawCommit = self.get_json(&format!(
             "{}/repos/{owner}/{repository}/git/commits/{merge_commit}",
-            self.endpoint
+            self.http.endpoint
         ))?;
         let candidate: RawCommit = self.get_json(&format!(
             "{}/repos/{owner}/{repository}/git/commits/{}",
-            self.endpoint, plan.head_sha
+            self.http.endpoint, plan.head_sha
         ))?;
         admit_merge_mapping(plan, merge_commit, &merge, &candidate)?;
         let observation = self.read_observation(plan)?;
@@ -577,7 +548,7 @@ impl GithubLandingClient {
         if base_head != merge_commit {
             let compare: RawCompare = self.get_json(&format!(
                 "{}/repos/{owner}/{repository}/compare/{merge_commit}...{}",
-                self.endpoint, base_head
+                self.http.endpoint, base_head
             ))?;
             if !matches!(compare.status.as_str(), "ahead" | "identical")
                 || compare.merge_base_commit.sha != merge_commit
@@ -658,7 +629,7 @@ impl GithubLandingClient {
             }
             let pull: RawPull = self.get_json(&format!(
                 "{}/repos/{owner}/{repository}/pulls/{number}",
-                self.endpoint
+                self.http.endpoint
             ))?;
             if !pull.merged {
                 if pull.state != "open" {
@@ -699,11 +670,11 @@ impl GithubLandingClient {
             }
             let merge: RawCommit = self.get_json(&format!(
                 "{}/repos/{owner}/{repository}/git/commits/{merge_commit}",
-                self.endpoint
+                self.http.endpoint
             ))?;
             let candidate: RawCommit = self.get_json(&format!(
                 "{}/repos/{owner}/{repository}/git/commits/{head}",
-                self.endpoint
+                self.http.endpoint
             ))?;
             if !exact_merge(merge_commit, &merge, &first_parent, head, &candidate) {
                 return Err(domain(
@@ -730,7 +701,7 @@ impl GithubLandingClient {
         }
         let trunk: RawRef = self.get_json(&format!(
             "{}/repos/{owner}/{repository}/git/ref/heads/{}",
-            self.endpoint,
+            self.http.endpoint,
             encode(&plan.trunk_branch)
         ))?;
         let trunk_head = trunk.object.sha;
@@ -744,7 +715,7 @@ impl GithubLandingClient {
         if trunk_head != first_parent {
             let compare: RawCompare = self.get_json(&format!(
                 "{}/repos/{owner}/{repository}/compare/{first_parent}...{trunk_head}",
-                self.endpoint
+                self.http.endpoint
             ))?;
             if !matches!(compare.status.as_str(), "ahead" | "identical")
                 || compare.merge_base_commit.sha != first_parent

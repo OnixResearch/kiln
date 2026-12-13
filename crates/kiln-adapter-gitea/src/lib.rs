@@ -1,5 +1,6 @@
 pub mod events;
 pub mod export;
+mod http_util;
 pub mod job;
 pub mod merge_train;
 pub mod merge_train_driver;

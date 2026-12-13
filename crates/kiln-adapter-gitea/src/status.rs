@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+#[cfg(test)]
 use std::io::Read;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
@@ -9,8 +10,8 @@ use bounded_exec::{
     TerminationScope, run,
 };
 
-use kiln_types::ContentId;
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
+use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -532,111 +533,48 @@ impl GiteaStatusClient {
         mutation: bool,
         expected: u16,
     ) -> PortResult<ureq::Response> {
-        let response = match result {
-            Ok(response) | Err(ureq::Error::Status(_, response)) => response,
-            Err(ureq::Error::Transport(error)) => {
-                let timed_out = error_chain_timeout(&error);
-                return Err(if mutation {
-                    unknown(
-                        if timed_out {
-                            "gitea_status_timeout_unknown"
-                        } else {
-                            "gitea_status_transport_unknown"
-                        },
-                        "Status write outcome is unknown; read-only reconciliation is required",
-                    )
-                } else if timed_out {
-                    PortFailure::TimedOut(failure(
-                        "gitea_status_timeout",
-                        "Gitea status lookup exceeded its deadline",
-                    ))
-                } else {
-                    infrastructure(
-                        "gitea_status_transport",
-                        "Gitea status lookup transport failed",
-                    )
-                });
-            }
-        };
-        let code = response.status();
-        if code == expected {
-            return Ok(response);
-        }
-        if code == 429
-            || (code == 403
-                && (response.header("X-RateLimit-Remaining") == Some("0")
-                    || response.header("Retry-After").is_some()))
-        {
-            return Err(PortFailure::Retryable(failure(
-                "gitea_status_rate_limit",
-                "Gitea status request was rate limited",
-            )));
-        }
-        if matches!(code, 401 | 403 | 404) {
-            return Err(domain(
-                "gitea_status_denied",
-                "status",
-                "Gitea denied the status request",
-            ));
-        }
-        if mutation && (code >= 500 || code == 408 || (200..300).contains(&code)) {
-            return Err(unknown(
-                "gitea_status_response_unknown",
-                "Status write may have been accepted; read-only reconciliation is required",
-            ));
-        }
-        if code == 408 {
-            return Err(PortFailure::TimedOut(failure(
-                "gitea_status_timeout",
-                "Gitea status lookup exceeded its deadline",
-            )));
-        }
-        if code >= 500 {
-            return Err(PortFailure::Retryable(failure(
-                "gitea_status_server",
-                "Gitea status provider failed",
-            )));
-        }
-        Err(domain(
-            "gitea_status_rejected",
-            "status",
-            "Gitea rejected the status request or attempted a redirect",
-        ))
+        crate::http_util::classify_response(result, mutation, expected, &STATUS_HTTP_DIAGNOSTICS)
     }
 
     fn body(&self, response: ureq::Response, mutation: bool) -> PortResult<Vec<u8>> {
-        let mut bytes = Vec::new();
-        response
-            .into_reader()
-            .take(self.config.maximum_response_bytes as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| {
-                if mutation {
-                    unknown(
-                        "gitea_status_body_unknown",
-                        "Status write response was lost; reconciliation is required",
-                    )
-                } else if error.kind() == std::io::ErrorKind::TimedOut {
-                    PortFailure::TimedOut(failure(
-                        "gitea_status_timeout",
-                        "Gitea status lookup exceeded its deadline",
-                    ))
-                } else {
-                    unknown(
-                        "gitea_status_lookup_unknown",
-                        "Gitea status lookup response was incomplete",
-                    )
-                }
-            })?;
-        if bytes.len() > self.config.maximum_response_bytes {
-            return Err(unknown(
-                "gitea_status_body_bound",
-                "Gitea status response exceeded its admitted bound",
-            ));
-        }
-        Ok(bytes)
+        crate::http_util::read_bounded_body(
+            response,
+            self.config.maximum_response_bytes,
+            mutation,
+            &STATUS_HTTP_DIAGNOSTICS,
+        )
     }
 }
+
+const STATUS_HTTP_DIAGNOSTICS: crate::http_util::HttpClientDiagnostics =
+    crate::http_util::HttpClientDiagnostics {
+        field: "status",
+        timeout_unknown_code: "gitea_status_timeout_unknown",
+        transport_unknown_code: "gitea_status_transport_unknown",
+        write_unknown_message: "Status write outcome is unknown; read-only reconciliation is required",
+        timeout_code: "gitea_status_timeout",
+        timeout_message: "Gitea status lookup exceeded its deadline",
+        transport_code: "gitea_status_transport",
+        transport_message: "Gitea status lookup transport failed",
+        rate_limit_code: "gitea_status_rate_limit",
+        rate_limit_message: "Gitea status request was rate limited",
+        denied_code: "gitea_status_denied",
+        denied_message: "Gitea denied the status request",
+        conflict_error: None,
+        response_unknown_code: "gitea_status_response_unknown",
+        response_unknown_message: "Status write may have been accepted; read-only reconciliation is required",
+        server_code: "gitea_status_server",
+        server_message: "Gitea status provider failed",
+        rejected_code: "gitea_status_rejected",
+        rejected_message: "Gitea rejected the status request or attempted a redirect",
+        body_unknown_code: "gitea_status_body_unknown",
+        body_unknown_message: "Status write response was lost; reconciliation is required",
+        body_read_unknown_code: "gitea_status_lookup_unknown",
+        body_read_unknown_message: "Gitea status lookup response was incomplete",
+        body_bound_code: "gitea_status_body_bound",
+        body_bound_message: "Gitea status response exceeded its admitted bound",
+        body_would_block_is_timeout: false,
+    };
 
 fn failure(code: &str, message: &str) -> InfrastructureFailure {
     InfrastructureFailure {

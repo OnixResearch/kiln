@@ -1,35 +1,21 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use kiln_codec::encode_and_identify;
-use kiln_ci_core::domain::{Outcome, State};
+use kiln_ci_core::domain::State;
+use kiln_ci_core::forge_adapter::ForgeObservation;
+pub use kiln_ci_core::forge_adapter::{
+    MAXIMUM_EVENT_IDENTITY_BYTES, MAXIMUM_OBSERVATION_EXPORT_BYTES as MAXIMUM_EXPORT_BYTES,
+};
 use kiln_ci_core::operations::{JournalRecord, replay};
-use kiln_types::{CONTRACT_VERSION_V1, ContentId, ExternalRef, RunId};
-use kiln_ci_core::workflow::WorkflowSourceContext;
+use kiln_codec::encode_and_identify;
 use kiln_provider_api::PortResult;
-use serde::Serialize;
+use kiln_types::{CONTRACT_VERSION_V1, ContentId, ExternalRef};
 
 use crate::profile::AdmittedGithubConfig;
 use crate::replay::load_read_only;
-use crate::service::RunPhase;
 use crate::{domain, infrastructure};
 
 pub const OBSERVATION_SCHEMA: &str = "kiln.github-observation.v1";
-pub const MAXIMUM_EXPORT_BYTES: usize = 16 * 1024 * 1024;
-pub const MAXIMUM_EVENT_IDENTITY_BYTES: usize = 4 * 1024 * 1024;
-
-#[derive(Serialize)]
-struct Observation<'a> {
-    schema: &'static str,
-    identity: &'a ContentId,
-    run_identity: &'a ContentId,
-    profile_identity: &'a ContentId,
-    run_id: &'a RunId,
-    phase: RunPhase,
-    outcome: Outcome,
-    declared_source: &'a Option<WorkflowSourceContext>,
-    records: Vec<JournalRecord>,
-}
 
 // r[impl kiln.dashboard.repositories.github_export]
 // The profile is admitted, but its secret references are never resolved here.
@@ -77,7 +63,7 @@ pub fn encode_observation(
             "GitHub canonical journal replay differs from its validated durable state",
         ));
     }
-    let document = Observation {
+    let document = ForgeObservation {
         schema: OBSERVATION_SCHEMA,
         identity: &record.run_identity,
         run_identity: &record.run_identity,

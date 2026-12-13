@@ -7,6 +7,7 @@
 //! redaction.
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
 use std::io::Read;
 use std::time::Duration;
 
@@ -18,7 +19,7 @@ use zeroize::Zeroizing;
 
 use crate::events::{MAX_LABEL_NAME_BYTES, MAX_PULL_REQUEST_LABELS, valid_label_name};
 use crate::secret::ResolvedSecret;
-use crate::status::{BoundedGiteaResolver, error_chain_timeout};
+use crate::status::BoundedGiteaResolver;
 use crate::url::{HttpsOrigin, admit_https_origin};
 use crate::{domain, infrastructure};
 
@@ -1081,121 +1082,56 @@ impl GiteaMergeTrainClient {
         mutation: bool,
         expected: u16,
     ) -> PortResult<ureq::Response> {
-        let response = match result {
-            Ok(response) | Err(ureq::Error::Status(_, response)) => response,
-            Err(ureq::Error::Transport(error)) => {
-                let timed_out = error_chain_timeout(&error);
-                return Err(if mutation {
-                    unknown(
-                        if timed_out {
-                            "gitea_merge_train_timeout_unknown"
-                        } else {
-                            "gitea_merge_train_transport_unknown"
-                        },
-                        "Gitea merge train write outcome is unknown; reconciliation is required",
-                    )
-                } else if timed_out {
-                    PortFailure::TimedOut(failure(
-                        "gitea_merge_train_timeout",
-                        "Gitea merge train read exceeded its deadline",
-                    ))
-                } else {
-                    infrastructure(
-                        "gitea_merge_train_transport",
-                        "Gitea merge train read transport failed",
-                    )
-                });
-            }
-        };
-        let code = response.status();
-        if code == expected {
-            return Ok(response);
-        }
-        if code == 429
-            || (code == 403
-                && (response.header("X-RateLimit-Remaining") == Some("0")
-                    || response.header("Retry-After").is_some()))
-        {
-            return Err(PortFailure::Retryable(failure(
-                "gitea_merge_train_rate_limit",
-                "Gitea merge train request was rate limited",
-            )));
-        }
-        if matches!(code, 401 | 403 | 404) {
-            return Err(domain(
-                "gitea_merge_train_denied",
-                "merge_train",
-                "Gitea denied the merge train request or resource was not found",
-            ));
-        }
-        if matches!(code, 405 | 409 | 422) {
-            return Err(domain(
-                "gitea_merge_train_conflict",
-                "merge_train",
-                "Gitea rejected the merge train operation due to PR state or conflict",
-            ));
-        }
-        if mutation && (code >= 500 || code == 408 || (200..300).contains(&code)) {
-            return Err(unknown(
-                "gitea_merge_train_response_unknown",
-                "Gitea merge train write may have been accepted; reconciliation is required",
-            ));
-        }
-        if code == 408 {
-            return Err(PortFailure::TimedOut(failure(
-                "gitea_merge_train_timeout",
-                "Gitea merge train read exceeded its deadline",
-            )));
-        }
-        if code >= 500 {
-            return Err(PortFailure::Retryable(failure(
-                "gitea_merge_train_server",
-                "Gitea merge train provider returned a server error",
-            )));
-        }
-        Err(domain(
-            "gitea_merge_train_rejected",
-            "merge_train",
-            "Gitea rejected the merge train request or attempted a redirect",
-        ))
+        crate::http_util::classify_response(
+            result,
+            mutation,
+            expected,
+            &MERGE_TRAIN_HTTP_DIAGNOSTICS,
+        )
     }
 
     fn body(&self, response: ureq::Response, mutation: bool) -> PortResult<Vec<u8>> {
-        let mut bytes = Vec::new();
-        response
-            .into_reader()
-            .take(self.config.maximum_response_bytes as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| {
-                if mutation {
-                    unknown(
-                        "gitea_merge_train_body_unknown",
-                        "Gitea merge train write response was lost; reconciliation is required",
-                    )
-                } else if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                ) {
-                    PortFailure::TimedOut(failure(
-                        "gitea_merge_train_timeout",
-                        "Gitea merge train read exceeded its deadline",
-                    ))
-                } else {
-                    unknown(
-                        "gitea_merge_train_read_unknown",
-                        "Gitea merge train response was incomplete",
-                    )
-                }
-            })?;
-        if bytes.len() > self.config.maximum_response_bytes {
-            return Err(unknown(
-                "gitea_merge_train_body_bound",
-                "Gitea merge train response exceeded its admitted byte bound",
-            ));
-        }
-        Ok(bytes)
+        crate::http_util::read_bounded_body(
+            response,
+            self.config.maximum_response_bytes,
+            mutation,
+            &MERGE_TRAIN_HTTP_DIAGNOSTICS,
+        )
     }
 }
+
+const MERGE_TRAIN_HTTP_DIAGNOSTICS: crate::http_util::HttpClientDiagnostics =
+    crate::http_util::HttpClientDiagnostics {
+        field: "merge_train",
+        timeout_unknown_code: "gitea_merge_train_timeout_unknown",
+        transport_unknown_code: "gitea_merge_train_transport_unknown",
+        write_unknown_message: "Gitea merge train write outcome is unknown; reconciliation is required",
+        timeout_code: "gitea_merge_train_timeout",
+        timeout_message: "Gitea merge train read exceeded its deadline",
+        transport_code: "gitea_merge_train_transport",
+        transport_message: "Gitea merge train read transport failed",
+        rate_limit_code: "gitea_merge_train_rate_limit",
+        rate_limit_message: "Gitea merge train request was rate limited",
+        denied_code: "gitea_merge_train_denied",
+        denied_message: "Gitea denied the merge train request or resource was not found",
+        conflict_error: Some((
+            "gitea_merge_train_conflict",
+            "Gitea rejected the merge train operation due to PR state or conflict",
+        )),
+        response_unknown_code: "gitea_merge_train_response_unknown",
+        response_unknown_message: "Gitea merge train write may have been accepted; reconciliation is required",
+        server_code: "gitea_merge_train_server",
+        server_message: "Gitea merge train provider returned a server error",
+        rejected_code: "gitea_merge_train_rejected",
+        rejected_message: "Gitea rejected the merge train request or attempted a redirect",
+        body_unknown_code: "gitea_merge_train_body_unknown",
+        body_unknown_message: "Gitea merge train write response was lost; reconciliation is required",
+        body_read_unknown_code: "gitea_merge_train_read_unknown",
+        body_read_unknown_message: "Gitea merge train response was incomplete",
+        body_bound_code: "gitea_merge_train_body_bound",
+        body_bound_message: "Gitea merge train response exceeded its admitted byte bound",
+        body_would_block_is_timeout: true,
+    };
 
 fn admit_repo_coords(owner: &str, repo: &str) -> PortResult<()> {
     let owner_valid = !owner.is_empty()

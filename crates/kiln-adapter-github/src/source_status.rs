@@ -5,19 +5,36 @@
 //! externally closed state; leave an open source for operator reconciliation.
 
 use std::io::Read;
+#[cfg(test)]
 use std::time::Duration;
 
 use kiln_impl_core::SourceStatusPlan;
 use kiln_provider_api::PortResult;
 use serde::Deserialize;
 
+use crate::http_client::{GithubHttpClient, HttpClientSpec};
 use crate::secret::ResolvedSecret;
-use crate::status::BoundedGithubResolver;
 use crate::{domain, infrastructure};
 
-const API: &str = "https://api.github.com";
 const API_VERSION: &str = "2022-11-28";
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
+
+const HTTP_CLIENT_SPEC: HttpClientSpec = HttpClientSpec {
+    timeout_code: "github_source_timeout",
+    timeout_field: "source.timeout_ms",
+    timeout_message: "source timeout must be positive",
+    max_timeout_ms: None,
+    validate_token_header_bytes: false,
+    token_code: "",
+};
+
+#[cfg(test)]
+const FIXTURE_ENDPOINT_SPEC: crate::http_client::FixtureEndpointSpec =
+    crate::http_client::FixtureEndpointSpec {
+        code: "github_source_endpoint",
+        field: "source.endpoint",
+        missing_port_message: "fixture endpoint must declare a port",
+    };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GithubSourceObservation {
@@ -26,82 +43,35 @@ pub struct GithubSourceObservation {
 }
 
 pub struct GithubSourceStatusClient {
-    token: ResolvedSecret,
-    endpoint: String,
-    agent: ureq::Agent,
+    http: GithubHttpClient,
 }
 
 impl std::fmt::Debug for GithubSourceStatusClient {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("GithubSourceStatusClient")
-            .field("endpoint", &self.endpoint)
+            .field("endpoint", &self.http.endpoint)
             .finish_non_exhaustive()
     }
 }
 
 impl GithubSourceStatusClient {
     pub fn new(token: ResolvedSecret, timeout_ms: u64) -> PortResult<Self> {
-        Self::build(token, timeout_ms, API.to_string(), true)
+        Ok(Self {
+            http: GithubHttpClient::new(token, timeout_ms, &HTTP_CLIENT_SPEC)?,
+        })
     }
 
     #[cfg(test)]
     fn new_fixture(token: ResolvedSecret, timeout_ms: u64, endpoint: &str) -> PortResult<Self> {
-        let authority = endpoint.strip_prefix("http://").ok_or_else(|| {
-            domain(
-                "github_source_endpoint",
-                "source.endpoint",
-                "fixture endpoint must be a loopback HTTP origin",
-            )
-        })?;
-        let (host, port) = authority.rsplit_once(':').ok_or_else(|| {
-            domain(
-                "github_source_endpoint",
-                "source.endpoint",
-                "fixture endpoint must declare a port",
-            )
-        })?;
-        if !matches!(host, "127.0.0.1" | "[::1]")
-            || port.parse::<u16>().ok().is_none_or(|port| port == 0)
-        {
-            return Err(domain(
-                "github_source_endpoint",
-                "source.endpoint",
-                "fixture endpoint must be a loopback HTTP origin",
-            ));
-        }
-        Self::build(token, timeout_ms, endpoint.to_string(), false)
-    }
-
-    fn build(
-        token: ResolvedSecret,
-        timeout_ms: u64,
-        endpoint: String,
-        https: bool,
-    ) -> PortResult<Self> {
-        if timeout_ms == 0 {
-            return Err(domain(
-                "github_source_timeout",
-                "source.timeout_ms",
-                "source timeout must be positive",
-            ));
-        }
-        let timeout = Duration::from_millis(timeout_ms);
-        let mut builder = ureq::AgentBuilder::new()
-            .https_only(https)
-            .redirects(0)
-            .try_proxy_from_env(false)
-            .max_idle_connections(0)
-            .timeout(timeout)
-            .timeout_connect(timeout);
-        if https {
-            let resolver = BoundedGithubResolver::current_executable(timeout_ms)?;
-            builder = builder.resolver(move |netloc: &str| resolver.resolve(netloc));
-        }
         Ok(Self {
-            token,
-            endpoint,
-            agent: builder.build(),
+            http: GithubHttpClient::new_fixture(
+                token,
+                timeout_ms,
+                endpoint,
+                &HTTP_CLIENT_SPEC,
+                &FIXTURE_ENDPOINT_SPEC,
+            )?,
         })
     }
 
@@ -111,7 +81,7 @@ impl GithubSourceStatusClient {
         let (owner, repository, number) = issue_parts(plan)?;
         let issue: RawIssue = self.get(&format!(
             "{}/repos/{owner}/{repository}/issues/{number}",
-            self.endpoint
+            self.http.endpoint
         ))?;
         reject_pull_request(&issue)?;
         if !matches!(issue.state.as_str(), "open" | "closed") {
@@ -130,7 +100,7 @@ impl GithubSourceStatusClient {
         let (owner, repository, number) = issue_parts(plan)?;
         let issue: RawIssue = self.get(&format!(
             "{}/repos/{owner}/{repository}/issues/{number}",
-            self.endpoint
+            self.http.endpoint
         ))?;
         reject_pull_request(&issue)?;
         let revision = issue
@@ -176,8 +146,9 @@ impl GithubSourceStatusClient {
     }
 
     fn get<T: serde::de::DeserializeOwned>(&self, url: &str) -> PortResult<T> {
-        let token = self.token.as_str()?;
+        let token = self.http.token.as_str()?;
         match self
+            .http
             .agent
             .get(url)
             .set("Authorization", &format!("Bearer {token}"))
@@ -324,12 +295,8 @@ mod tests {
                 .unwrap_or_else(|_| unreachable!()),
             source: kiln_impl_core::SourceRef {
                 kind: kiln_impl_core::WorkSourceKind::GitHubIssue,
-                source: kiln_types::ExternalRef::new(
-                    "github",
-                    "issue",
-                    "octocat/hello-world#7",
-                )
-                .unwrap_or_else(|_| unreachable!()),
+                source: kiln_types::ExternalRef::new("github", "issue", "octocat/hello-world#7")
+                    .unwrap_or_else(|_| unreachable!()),
                 native_id: "octocat/hello-world#7".to_string(),
                 version: ContentId::from_blake3_hex("4".repeat(64))
                     .unwrap_or_else(|_| unreachable!()),

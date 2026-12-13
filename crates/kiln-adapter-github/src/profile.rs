@@ -2,10 +2,10 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use kiln_adapter_lattice::{LatticeAdapterLimits, LatticeProfile, lower_request};
-use kiln_codec::encode_and_identify;
-use kiln_types::{Alias, ContentId, ExternalRef, PolicyId, ProviderProfileId};
 use kiln_ci_core::workflow::{WorkflowBounds, WorkflowControls, WorkflowEffectClass};
+use kiln_codec::encode_and_identify;
 use kiln_provider_api::PortResult;
+use kiln_types::{Alias, ContentId, ExternalRef, PolicyId, ProviderProfileId};
 use lattice_workflow_transport::{
     PeerPolicy, REQUIRED_NON_CLAIMS as TRANSPORT_NON_CLAIMS, TRANSPORT_PROFILE_SCHEMA,
     TransportLimits, TransportProfile, validate_transport_profile,
@@ -33,12 +33,7 @@ pub const REQUIRED_NON_CLAIMS: [&str; 6] = [
     "local checks do not prove deployment or release eligibility",
 ];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AdapterLimits {
-    pub maximum_request_bytes: usize,
-    pub maximum_response_bytes: usize,
-}
+pub use kiln_ci_core::forge_adapter::{AdapterLimits, ConfigEdge};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -66,13 +61,6 @@ pub struct ConfigNode {
     pub effect_class: ConfigEffectClass,
     pub adapter_kind: String,
     pub operation_identity: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ConfigEdge {
-    pub source: String,
-    pub target: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

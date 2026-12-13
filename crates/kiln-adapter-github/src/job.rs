@@ -17,14 +17,18 @@ use bounded_exec::{
 use git2::{Cred, FetchOptions, Oid, RemoteCallbacks, Repository};
 use kiln_adapter_git::{GitSourceProfile, LocalGitAdapter, resolve_and_acquire};
 use kiln_ci_core::source::GitSnapshotLimits;
-use kiln_types::{ContentId, ProviderProfileId};
 use kiln_provider_api::PortResult;
+use kiln_types::{ContentId, ProviderProfileId};
 use serde::{Deserialize, Serialize};
 
 use crate::secret::{ResolvedSecret, SecretReference, admit_secret_reference, resolve_secret};
 use crate::{domain, infrastructure};
 
-pub const JOB_SCHEMA_VERSION: u32 = 1;
+use kiln_ci_core::forge_adapter::deserialize_snapshot_limits;
+pub use kiln_ci_core::forge_adapter::{
+    JOB_SCHEMA_VERSION, JobOutcome, JobTermination, SourceContext,
+};
+
 pub const MAXIMUM_PROFILE_BYTES: usize = 1_048_576;
 const SOURCE_RESULT_BYTES: usize = 4096;
 const POLL_INTERVAL_MS: u64 = 10;
@@ -50,66 +54,6 @@ pub struct JobProfile {
     pub command_timeout_ms: u64,
     pub maximum_output_bytes: usize,
     pub teardown_grace_ms: u64,
-}
-
-fn deserialize_snapshot_limits<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<GitSnapshotLimits, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Limits {
-        max_entries: usize,
-        max_path_bytes: usize,
-        max_file_bytes: usize,
-        max_total_bytes: usize,
-    }
-    let limits = Limits::deserialize(deserializer)?;
-    Ok(GitSnapshotLimits {
-        max_entries: limits.max_entries,
-        max_path_bytes: limits.max_path_bytes,
-        max_file_bytes: limits.max_file_bytes,
-        max_total_bytes: limits.max_total_bytes,
-    })
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SourceContext {
-    pub repository: String,
-    pub revision: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub enum JobTermination {
-    Exited {
-        code: Option<i32>,
-        signal: Option<i32>,
-    },
-    TimedOut,
-    Cancelled,
-    OutputLimitExceeded,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct JobOutcome {
-    pub revision: String,
-    pub canonical_tree: ContentId,
-    pub termination: JobTermination,
-}
-
-impl JobOutcome {
-    #[must_use]
-    pub fn successful(&self) -> bool {
-        matches!(
-            self.termination,
-            JobTermination::Exited {
-                code: Some(0),
-                signal: None
-            }
-        )
-    }
 }
 
 fn valid_component(value: &str) -> bool {

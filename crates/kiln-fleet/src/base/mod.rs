@@ -1,3 +1,4 @@
+pub(crate) mod atomic_file;
 pub(crate) mod auth;
 pub(crate) mod ledger;
 pub(crate) mod proc;

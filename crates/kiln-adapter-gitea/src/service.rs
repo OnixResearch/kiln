@@ -2,22 +2,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use kiln_codec::encode_and_identify;
 use kiln_ci_core::domain::{Command, CommandEnvelope, Event, Outcome, State, decide, evolve};
 use kiln_ci_core::forge_projection::{
     CandidateBinding, DeliveryRecord, DeliveryResult, EnqueueOutcome, Lane, LaneAdvance,
     OutboxLimits, OutboxPhase, ProjectedRevisionKind, RepositoryKey, RevisionSha, StatusOutbox,
     StatusOutboxKey, StatusVersion,
 };
-use kiln_types::{
-    Alias, AttemptId, CONTRACT_VERSION_V1, CandidateId, CommandId, ContentId, EffectId,
-    ExternalRef, Limits, PipelineRevisionId, PolicyId, ProviderProfileId, RunId,
-};
 use kiln_ci_core::workflow::{
     WorkflowEdge, WorkflowEffectPlan, WorkflowNode, WorkflowObservation, WorkflowSourceContext,
     WorkflowState, admit_workflow_observation, validate_workflow_plan,
 };
+use kiln_codec::encode_and_identify;
 use kiln_provider_api::{PortFailure, PortResult, WorkflowPort};
+use kiln_types::{
+    Alias, AttemptId, CONTRACT_VERSION_V1, CandidateId, CommandId, ContentId, EffectId,
+    ExternalRef, Limits, PipelineRevisionId, PolicyId, ProviderProfileId, RunId,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::domain;
@@ -29,43 +29,10 @@ use crate::profile::{AdmittedGiteaConfig, GiteaConfig, MAXIMUM_PROFILE_BYTES, Wo
 use crate::replay::SqliteStore;
 use crate::status::{Publication, StatusPlan, StatusPort, StatusState, plan_status};
 
+pub use kiln_ci_core::forge_adapter::{PublicationPhase, RunPhase};
+
 pub const RUN_SCHEMA: &str = "kiln.gitea-run.v1";
 const MAXIMUM_CI_EVENTS: usize = 3;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RunPhase {
-    Queued,
-    DispatchReserved,
-    Active,
-    Unknown,
-    Unresolved,
-    Terminal,
-}
-
-impl RunPhase {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Queued => "queued",
-            Self::DispatchReserved => "dispatch_reserved",
-            Self::Active => "active",
-            Self::Unknown => "unknown",
-            Self::Unresolved => "unresolved",
-            Self::Terminal => "terminal",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PublicationPhase {
-    Ready,
-    Reserved,
-    Published,
-    Failed,
-    Unknown,
-    Superseded,
-}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

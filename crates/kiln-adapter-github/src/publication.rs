@@ -6,7 +6,6 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use git2::{Cred, CredentialType, Oid, Repository};
 use kiln_adapter_git::native_publication::{
@@ -17,12 +16,12 @@ use kiln_impl_core::{
     MAX_STACK_LAYERS, MIN_STACK_LAYERS, PublicationPlan, STACK_PUBLICATION_SCHEMA, STACK_SCHEMA,
     StackPlan, StackPublication, admit_stack_publication, layer_publication_plans, stack_identity,
 };
-use kiln_types::{ContentId, ExternalRef};
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
+use kiln_types::{ContentId, ExternalRef};
 use serde::Deserialize;
 
+use crate::http_client::{GITHUB_API_ORIGIN as API, GithubHttpClient, HttpClientSpec};
 use crate::secret::ResolvedSecret;
-use crate::status::BoundedGithubResolver;
 use crate::{domain, infrastructure};
 /// Operator-owned source and remote authority for candidate publication.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
@@ -56,9 +55,25 @@ impl PublicationSourceProfile {
     }
 }
 
-const API: &str = "https://api.github.com";
 const API_VERSION: &str = "2022-11-28";
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+const HTTP_CLIENT_SPEC: HttpClientSpec = HttpClientSpec {
+    timeout_code: "github_publication_timeout",
+    timeout_field: "publication.timeout_ms",
+    timeout_message: "publication timeout must be positive",
+    max_timeout_ms: None,
+    validate_token_header_bytes: false,
+    token_code: "",
+};
+
+#[cfg(any(test, feature = "protocol-fixtures"))]
+const FIXTURE_ENDPOINT_SPEC: crate::http_client::FixtureEndpointSpec =
+    crate::http_client::FixtureEndpointSpec {
+        code: "github_publication_endpoint",
+        field: "publication.endpoint",
+        missing_port_message: "fixture endpoint must declare a port",
+    };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PublicationOutcome {
@@ -70,16 +85,14 @@ pub struct PublicationOutcome {
 }
 
 pub struct GithubPublicationClient {
-    token: ResolvedSecret,
-    endpoint: String,
-    agent: ureq::Agent,
+    http: GithubHttpClient,
 }
 
 impl std::fmt::Debug for GithubPublicationClient {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("GithubPublicationClient")
-            .field("endpoint", &self.endpoint)
+            .field("endpoint", &self.http.endpoint)
             .finish_non_exhaustive()
     }
 }
@@ -98,66 +111,21 @@ impl GithubPublicationClient {
             })?;
             return Self::new_fixture(token, timeout_ms, &endpoint);
         }
-        Self::build(token, timeout_ms, API.to_string(), true)
+        Ok(Self {
+            http: GithubHttpClient::new(token, timeout_ms, &HTTP_CLIENT_SPEC)?,
+        })
     }
 
     #[cfg(any(test, feature = "protocol-fixtures"))]
     fn new_fixture(token: ResolvedSecret, timeout_ms: u64, endpoint: &str) -> PortResult<Self> {
-        let authority = endpoint.strip_prefix("http://").ok_or_else(|| {
-            domain(
-                "github_publication_endpoint",
-                "publication.endpoint",
-                "fixture endpoint must be a loopback HTTP origin",
-            )
-        })?;
-        let (host, port) = authority.rsplit_once(':').ok_or_else(|| {
-            domain(
-                "github_publication_endpoint",
-                "publication.endpoint",
-                "fixture endpoint must declare a port",
-            )
-        })?;
-        if !matches!(host, "127.0.0.1" | "[::1]")
-            || port.parse::<u16>().ok().is_none_or(|port| port == 0)
-        {
-            return Err(domain(
-                "github_publication_endpoint",
-                "publication.endpoint",
-                "fixture endpoint must be a loopback HTTP origin",
-            ));
-        }
-        Self::build(token, timeout_ms, endpoint.to_string(), false)
-    }
-
-    fn build(
-        token: ResolvedSecret,
-        timeout_ms: u64,
-        endpoint: String,
-        https: bool,
-    ) -> PortResult<Self> {
-        if timeout_ms == 0 {
-            return Err(domain(
-                "github_publication_timeout",
-                "publication.timeout_ms",
-                "publication timeout must be positive",
-            ));
-        }
-        let timeout = Duration::from_millis(timeout_ms);
-        let mut builder = ureq::AgentBuilder::new()
-            .https_only(https)
-            .redirects(0)
-            .try_proxy_from_env(false)
-            .max_idle_connections(0)
-            .timeout(timeout)
-            .timeout_connect(timeout);
-        if https {
-            let resolver = BoundedGithubResolver::current_executable(timeout_ms)?;
-            builder = builder.resolver(move |netloc: &str| resolver.resolve(netloc));
-        }
         Ok(Self {
-            token,
-            endpoint,
-            agent: builder.build(),
+            http: GithubHttpClient::new_fixture(
+                token,
+                timeout_ms,
+                endpoint,
+                &HTTP_CLIENT_SPEC,
+                &FIXTURE_ENDPOINT_SPEC,
+            )?,
         })
     }
 
@@ -170,7 +138,7 @@ impl GithubPublicationClient {
         push: bool,
     ) -> PortResult<Option<ExternalRef>> {
         validate_plan(plan)?;
-        validate_source_profile(plan, source, &self.endpoint)?;
+        validate_source_profile(plan, source, &self.http.endpoint)?;
         let path = candidate_repository_path(plan, source)?;
         let repository = Repository::open_bare(&path)
             .or_else(|_| Repository::open(&path))
@@ -198,6 +166,7 @@ impl GithubPublicationClient {
                 ));
             }
             let token = self
+                .http
                 .token
                 .as_str()
                 .map_err(|_| git2::Error::from_str("GitHub token is unavailable"))?;
@@ -301,7 +270,7 @@ impl GithubPublicationClient {
         };
         let list = format!(
             "{}/repos/{owner}/{repository}/pulls?state=all&head={}:{}{base}&per_page=100",
-            self.endpoint,
+            self.http.endpoint,
             encode(owner),
             encode(&plan.branch),
         );
@@ -340,7 +309,7 @@ impl GithubPublicationClient {
         })
         .to_string();
         match self.post(
-            &format!("{}/repos/{owner}/{repository}/pulls", self.endpoint),
+            &format!("{}/repos/{owner}/{repository}/pulls", self.http.endpoint),
             &body,
         ) {
             Ok(response) => {
@@ -371,7 +340,7 @@ impl GithubPublicationClient {
         let (owner, name) = repository_parts(repository)?;
         match self.get(&format!(
             "{}/repos/{owner}/{name}/stacks?per_page=1",
-            self.endpoint
+            self.http.endpoint
         )) {
             Ok(response) => self.decode::<Vec<RawStack>>(response).map(|_| true),
             Err(HttpError::Status(404)) => Ok(false),
@@ -398,7 +367,7 @@ impl GithubPublicationClient {
                 "repository has no stacked pull requests; publish one pull request instead",
             ));
         }
-        check_stack_layers(&layers, source, &self.endpoint)?;
+        check_stack_layers(&layers, source, &self.http.endpoint)?;
         let mut existing = Vec::with_capacity(layers.len());
         for layer in &layers {
             let pull = self.find_pull_request(layer, false)?;
@@ -451,7 +420,7 @@ impl GithubPublicationClient {
                 "repository has no stacked pull requests; publish one pull request instead",
             ));
         }
-        check_stack_layers(&layers, source, &self.endpoint)?;
+        check_stack_layers(&layers, source, &self.http.endpoint)?;
         let mut pulls = Vec::with_capacity(layers.len());
         for layer in &layers {
             let Some(pull) = self.find_pull_request(layer, false)? else {
@@ -486,7 +455,7 @@ impl GithubPublicationClient {
         let numbers: Vec<u64> = pulls.iter().map(|pull| pull.number).collect();
         let body = serde_json::json!({ "pull_requests": numbers }).to_string();
         let created = match self.post(
-            &format!("{}/repos/{owner}/{repository}/stacks", self.endpoint),
+            &format!("{}/repos/{owner}/{repository}/stacks", self.http.endpoint),
             &body,
         ) {
             Ok(response) => self.decode::<RawStack>(response).ok(),
@@ -519,7 +488,7 @@ impl GithubPublicationClient {
         let response = self
             .get(&format!(
                 "{}/repos/{owner}/{repository}/stacks?pull_request={bottom}&per_page=100",
-                self.endpoint
+                self.http.endpoint
             ))
             .map_err(HttpError::into_failure)?;
         if has_next_link(response.header("link"))? {
@@ -540,8 +509,9 @@ impl GithubPublicationClient {
     }
 
     fn get(&self, url: &str) -> Result<ureq::Response, HttpError> {
-        let token = self.token.as_str().map_err(HttpError::Other)?;
-        self.agent
+        let token = self.http.token.as_str().map_err(HttpError::Other)?;
+        self.http
+            .agent
             .get(url)
             .set("Authorization", &format!("Bearer {token}"))
             .set("Accept", "application/vnd.github+json")
@@ -552,8 +522,9 @@ impl GithubPublicationClient {
     }
 
     fn post(&self, url: &str, body: &str) -> Result<ureq::Response, HttpError> {
-        let token = self.token.as_str().map_err(HttpError::Other)?;
-        self.agent
+        let token = self.http.token.as_str().map_err(HttpError::Other)?;
+        self.http
+            .agent
             .post(url)
             .set("Authorization", &format!("Bearer {token}"))
             .set("Accept", "application/vnd.github+json")

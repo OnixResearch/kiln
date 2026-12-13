@@ -17,6 +17,7 @@ pub mod discovery;
 pub mod domain;
 pub mod failure_triage;
 pub mod fair_admission;
+pub mod forge_adapter;
 pub mod forge_projection;
 pub mod gating;
 pub mod interchange;

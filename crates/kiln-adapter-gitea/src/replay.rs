@@ -1,8 +1,16 @@
 use std::path::Path;
 use std::time::Duration;
 
-use kiln_types::ContentId;
+use kiln_ci_core::forge_adapter::{
+    REPLAY_DATABASE_VERSION as DATABASE_VERSION,
+    REPLAY_WAL_AUTOCHECKPOINT_PAGES as WAL_AUTOCHECKPOINT_PAGES, ReplayCodecError,
+    decode_bounded_json, encode_bounded_json, sqlite_bounded_count, validate_replay_store_limits,
+};
+pub use kiln_ci_core::forge_adapter::{
+    ReplayReservation as Reservation, ReplayStoreLimits as StoreLimits,
+};
 use kiln_provider_api::PortResult;
+use kiln_types::ContentId;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::events::VerifiedEvent;
@@ -10,22 +18,7 @@ use crate::profile::DATABASE_BUSY_TIMEOUT_MS;
 use crate::service::RunRecord;
 use crate::{domain, infrastructure};
 
-const DATABASE_VERSION: i64 = 1;
 const DATABASE_SCHEMA: &str = "kiln.gitea-replay.v1";
-const WAL_AUTOCHECKPOINT_PAGES: i64 = 100;
-
-#[derive(Clone, Copy, Debug)]
-pub struct StoreLimits {
-    pub maximum_runs: usize,
-    pub maximum_deliveries: usize,
-    pub maximum_record_bytes: usize,
-}
-
-#[derive(Debug)]
-pub struct Reservation {
-    pub run_identity: ContentId,
-    pub inserted: bool,
-}
 
 #[derive(Debug)]
 pub struct SqliteStore {
@@ -38,24 +31,15 @@ impl SqliteStore {
     // r[impl kiln.gitea.replay]
     // r[impl kiln.gitea.shell]
     pub fn open(path: &Path, profile_identity: ContentId, limits: StoreLimits) -> PortResult<Self> {
-        if !path.is_absolute()
-            || limits.maximum_runs == 0
-            || limits.maximum_deliveries < limits.maximum_runs
-            || limits.maximum_record_bytes == 0
-        {
-            return Err(domain(
-                "gitea_store_profile",
-                "gitea.store",
-                "Gitea storage requires an absolute path and positive bounded retention",
-            ));
-        }
-        for value in [
-            limits.maximum_runs,
-            limits.maximum_deliveries,
-            limits.maximum_record_bytes,
-        ] {
-            sqlite_count(value)?;
-        }
+        validate_replay_store_limits(
+            path.is_absolute(),
+            limits,
+            "gitea_store_profile",
+            "gitea_store_bound",
+            "gitea.store",
+            "Gitea storage requires an absolute path and positive bounded retention",
+            "Gitea storage bound exceeds SQLite count semantics",
+        )?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|_| storage_error("gitea_store_parent"))?;
         }
@@ -388,15 +372,14 @@ fn stored_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, Vec<u8>)> {
 }
 
 fn encode(record: &RunRecord, maximum: usize) -> PortResult<Vec<u8>> {
-    let bytes = serde_json::to_vec(record).map_err(|_| storage_error("gitea_run_encoding"))?;
-    if bytes.len() > maximum {
-        return Err(domain(
+    encode_bounded_json(record, maximum).map_err(|error| match error {
+        ReplayCodecError::CodecFailed => storage_error("gitea_run_encoding"),
+        ReplayCodecError::ExceedsBound => domain(
             "gitea_run_bound",
             "gitea.run",
             "Gitea run exceeds its durable byte bound",
-        ));
-    }
-    Ok(bytes)
+        ),
+    })
 }
 
 fn decode(
@@ -405,15 +388,15 @@ fn decode(
     profile: &ContentId,
     maximum: usize,
 ) -> PortResult<RunRecord> {
-    if bytes.len() > maximum {
-        return Err(domain(
-            "gitea_run_bound",
-            "gitea.run",
-            "Gitea stored run exceeds its durable byte bound",
-        ));
-    }
     let mut record: RunRecord =
-        serde_json::from_slice(bytes).map_err(|_| storage_error("gitea_run_decoding"))?;
+        decode_bounded_json(bytes, maximum).map_err(|error| match error {
+            ReplayCodecError::CodecFailed => storage_error("gitea_run_decoding"),
+            ReplayCodecError::ExceedsBound => domain(
+                "gitea_run_bound",
+                "gitea.run",
+                "Gitea stored run exceeds its durable byte bound",
+            ),
+        })?;
     record.version = u64::try_from(version).map_err(|_| storage_error("gitea_run_revision"))?;
     if &record.profile_identity != profile {
         return Err(domain(
@@ -427,13 +410,13 @@ fn decode(
 }
 
 fn sqlite_count(value: usize) -> PortResult<i64> {
-    i64::try_from(value).map_err(|_| {
-        domain(
-            "gitea_store_bound",
-            "gitea.store",
-            "Gitea storage bound exceeds SQLite count semantics",
-        )
-    })
+    sqlite_bounded_count(
+        value,
+        "gitea_store_bound",
+        "gitea.store",
+        "Gitea storage bound exceeds SQLite count semantics",
+    )
+    .map_err(Into::into)
 }
 fn storage_error(code: &str) -> kiln_provider_api::PortFailure {
     infrastructure(code, "Gitea durable storage operation failed")

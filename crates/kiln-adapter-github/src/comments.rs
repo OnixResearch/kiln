@@ -2,26 +2,41 @@
 //! polling, and idempotent issue/PR comment status replies (`#99`).
 
 use std::io::Read;
-use std::time::Duration;
 
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::http_client::{GithubHttpClient, HttpClientSpec};
 use crate::implementation::timestamp_millis;
 use crate::poll_http::next_page;
 use crate::runbook_routing::{PullRequestHead, PullRequestHeadRepo, PullRequestOriginCheck};
 use crate::secret::ResolvedSecret;
-use crate::status::BoundedGithubResolver;
 use crate::{domain, infrastructure};
 
-const API: &str = "https://api.github.com";
 const API_VERSION: &str = "2022-11-28";
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PAGES: u32 = 20;
 const MAX_ACTOR_BYTES: usize = 128;
 const MAX_COMMENT_BODY_BYTES: usize = 262_144;
 const MAX_TIMEOUT_MS: u64 = 120_000;
+
+const HTTP_CLIENT_SPEC: HttpClientSpec = HttpClientSpec {
+    timeout_code: "github_comment_timeout",
+    timeout_field: "comments.timeout_ms",
+    timeout_message: "GitHub comment client timeout must be positive and bounded",
+    max_timeout_ms: Some(MAX_TIMEOUT_MS),
+    validate_token_header_bytes: true,
+    token_code: "github_comment_token",
+};
+
+#[cfg(any(test, feature = "protocol-fixtures"))]
+const FIXTURE_ENDPOINT_SPEC: crate::http_client::FixtureEndpointSpec =
+    crate::http_client::FixtureEndpointSpec {
+        code: "github_comment_endpoint",
+        field: "comments.endpoint",
+        missing_port_message: "fixture endpoint must declare a loopback port",
+    };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IssueCommentPollRecord {
@@ -101,16 +116,14 @@ pub trait GithubCommentPort: PullRequestOriginCheck {
 }
 
 pub struct GithubCommentClient {
-    token: ResolvedSecret,
-    endpoint: String,
-    agent: ureq::Agent,
+    http: GithubHttpClient,
 }
 
 impl std::fmt::Debug for GithubCommentClient {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("GithubCommentClient")
-            .field("endpoint", &self.endpoint)
+            .field("endpoint", &self.http.endpoint)
             .field("token", &"[REDACTED]")
             .finish_non_exhaustive()
     }
@@ -118,81 +131,30 @@ impl std::fmt::Debug for GithubCommentClient {
 
 impl GithubCommentClient {
     pub fn new(token: ResolvedSecret, timeout_ms: u64) -> PortResult<Self> {
-        Self::build(token, timeout_ms, API.to_string(), true)
+        Ok(Self {
+            http: GithubHttpClient::new(token, timeout_ms, &HTTP_CLIENT_SPEC)?,
+        })
     }
 
     #[cfg(any(test, feature = "protocol-fixtures"))]
     pub fn new_fixture(token: ResolvedSecret, timeout_ms: u64, endpoint: &str) -> PortResult<Self> {
-        let authority = endpoint.strip_prefix("http://").ok_or_else(|| {
-            domain(
-                "github_comment_endpoint",
-                "comments.endpoint",
-                "fixture endpoint must be a loopback HTTP origin",
-            )
-        })?;
-        let (host, port) = authority.rsplit_once(':').ok_or_else(|| {
-            domain(
-                "github_comment_endpoint",
-                "comments.endpoint",
-                "fixture endpoint must declare a loopback port",
-            )
-        })?;
-        if !matches!(host, "127.0.0.1" | "[::1]")
-            || port.parse::<u16>().ok().is_none_or(|port| port == 0)
-        {
-            return Err(domain(
-                "github_comment_endpoint",
-                "comments.endpoint",
-                "fixture endpoint must be a loopback HTTP origin",
-            ));
-        }
-        Self::build(token, timeout_ms, endpoint.to_string(), false)
-    }
-
-    fn build(
-        token: ResolvedSecret,
-        timeout_ms: u64,
-        endpoint: String,
-        https: bool,
-    ) -> PortResult<Self> {
-        if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS {
-            return Err(domain(
-                "github_comment_timeout",
-                "comments.timeout_ms",
-                "GitHub comment client timeout must be positive and bounded",
-            ));
-        }
-        if !token.as_bytes().iter().all(|b| (b'!'..=b'~').contains(b)) {
-            return Err(domain(
-                "github_comment_token",
-                "secret",
-                "GitHub token is not valid header material",
-            ));
-        }
-        let timeout = Duration::from_millis(timeout_ms);
-        let mut builder = ureq::AgentBuilder::new()
-            .https_only(https)
-            .redirects(0)
-            .try_proxy_from_env(false)
-            .max_idle_connections(0)
-            .timeout(timeout)
-            .timeout_connect(timeout);
-        if https {
-            let resolver = BoundedGithubResolver::current_executable(timeout_ms)?;
-            builder = builder.resolver(move |netloc: &str| resolver.resolve(netloc));
-        }
         Ok(Self {
-            token,
-            endpoint,
-            agent: builder.build(),
+            http: GithubHttpClient::new_fixture(
+                token,
+                timeout_ms,
+                endpoint,
+                &HTTP_CLIENT_SPEC,
+                &FIXTURE_ENDPOINT_SPEC,
+            )?,
         })
     }
 
     fn request(&self, method: &str, path: &str) -> PortResult<ureq::Request> {
-        let authorization = Zeroizing::new(format!("Bearer {}", self.token.as_str()?));
+        let authorization = Zeroizing::new(format!("Bearer {}", self.http.token.as_str()?));
         Ok(self
+            .http
             .agent
-            .request(method, &format!("{}{path}", self.endpoint))
+            .request(method, &format!("{}{path}", self.http.endpoint))
             .set("Authorization", &authorization)
             .set("Accept", "application/vnd.github+json")
             .set("X-GitHub-Api-Version", API_VERSION)
