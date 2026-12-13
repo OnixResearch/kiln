@@ -7,6 +7,7 @@ pub(in crate::service::cmd) const MIN_FOLLOW_INTERVAL_MS: u64 = 50;
 pub(in crate::service::cmd) const MAX_FOLLOW_INTERVAL_MS: u64 = 60_000;
 pub(in crate::service::cmd) const MIN_FOLLOW_MAX_POLLS: u64 = 1;
 pub(in crate::service::cmd) const MAX_FOLLOW_MAX_POLLS: u64 = 10_000;
+pub(in crate::service::cmd) const MAX_FOLLOW_HOST_BYTES: usize = 128;
 
 /// Parsed configuration for `kiln-fleet rollout-status --follow`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,6 +16,16 @@ pub(in crate::service::cmd) struct RolloutFollowConfig {
     pub(in crate::service::cmd) initial_since_seq: Option<u64>,
     pub(in crate::service::cmd) interval_ms: u64,
     pub(in crate::service::cmd) max_polls: Option<u64>,
+    pub(in crate::service::cmd) host: Option<String>,
+    pub(in crate::service::cmd) until_settled: bool,
+}
+
+/// Pure canary health-gate settlement state for a single target host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::service::cmd) enum HostSettlementState {
+    Pending,
+    SettledHealthy,
+    SettledFailed(String),
 }
 
 /// Pure outcome of processing one rollout-status poll response.
@@ -23,6 +34,134 @@ pub(in crate::service::cmd) struct RolloutPollOutcome {
     pub(in crate::service::cmd) next_cursor_seq: u64,
     pub(in crate::service::cmd) emit_line: Option<serde_json::Value>,
     pub(in crate::service::cmd) gap_warning: Option<String>,
+    pub(in crate::service::cmd) settlement: Option<HostSettlementState>,
+    pub(in crate::service::cmd) failure_summary: Option<String>,
+}
+
+fn probe_entry_host(entry: &serde_json::Value) -> Option<&str> {
+    entry
+        .pointer("/probe/host")
+        .or_else(|| entry.pointer("/evaluation/host"))
+        .or_else(|| entry.get("host"))
+        .and_then(serde_json::Value::as_str)
+}
+
+fn latest_probe_for_host<'a>(
+    snapshot: &'a serde_json::Value,
+    target_host: &str,
+) -> Option<&'a serde_json::Value> {
+    snapshot
+        .pointer("/watchdog_inbox/probes")
+        .and_then(serde_json::Value::as_array)?
+        .iter()
+        .rfind(|entry| probe_entry_host(entry) == Some(target_host))
+}
+
+fn classify_probe_evaluation(entry: &serde_json::Value) -> HostSettlementState {
+    let Some(eval) = entry.get("evaluation") else {
+        return HostSettlementState::Pending;
+    };
+    let outcome = eval.get("outcome").and_then(serde_json::Value::as_str);
+    let action_str = eval.get("action").and_then(serde_json::Value::as_str);
+    let is_hold_and_retry = eval
+        .get("action")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|obj| obj.contains_key("hold_and_retry"));
+
+    if let Some(action) = action_str
+        && matches!(action, "auto_rollback" | "rollback_required")
+    {
+        return HostSettlementState::SettledFailed(action.to_owned());
+    }
+    if let Some(out) = outcome {
+        if matches!(out, "failed" | "unhealthy" | "stale") {
+            return HostSettlementState::SettledFailed(out.to_owned());
+        }
+        if out == "healthy" && action_str == Some("advance_next_wave") {
+            return HostSettlementState::SettledHealthy;
+        }
+        if out == "degraded" && (is_hold_and_retry || action_str.is_none()) {
+            return HostSettlementState::Pending;
+        }
+    }
+    HostSettlementState::Pending
+}
+
+fn classify_host_transition(item: &serde_json::Value) -> Option<HostSettlementState> {
+    let kind = item.get("kind").and_then(serde_json::Value::as_str)?;
+    match kind {
+        "watchdog_canary_advanced" => Some(HostSettlementState::SettledHealthy),
+        "watchdog_canary_rolled_back" => Some(HostSettlementState::SettledFailed(kind.to_owned())),
+        _ => None,
+    }
+}
+
+/// Pure fail-closed canary settlement evaluator for one `target_host`.
+///
+/// Inspects both `snapshot.watchdog_inbox.probes` (matching `probe.host`) and
+/// `new_host_transitions` (already scoped to `target_host`). Any rollback or
+/// failed/unhealthy/stale verdict always fails closed to `SettledFailed`; a
+/// `degraded` (`hold_and_retry`) probe keeps the host `Pending` until it either
+/// recovers (`healthy` + `advance_next_wave`) or exhausts retries (`failed` +
+/// `auto_rollback`).
+#[must_use]
+pub(in crate::service::cmd) fn evaluate_host_settlement(
+    target_host: &str,
+    new_host_transitions: &[serde_json::Value],
+    snapshot: &serde_json::Value,
+) -> HostSettlementState {
+    let probe_verdict = latest_probe_for_host(snapshot, target_host).map(classify_probe_evaluation);
+    let transition_verdict = new_host_transitions
+        .iter()
+        .rev()
+        .filter(|item| {
+            item.get("host")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|host| host == target_host)
+        })
+        .find_map(classify_host_transition);
+
+    match (probe_verdict, transition_verdict) {
+        (Some(HostSettlementState::SettledFailed(reason)), _)
+        | (_, Some(HostSettlementState::SettledFailed(reason))) => {
+            HostSettlementState::SettledFailed(reason)
+        }
+        (Some(HostSettlementState::SettledHealthy), _) => HostSettlementState::SettledHealthy,
+        (Some(HostSettlementState::Pending), _) => HostSettlementState::Pending,
+        (None, Some(HostSettlementState::SettledHealthy)) => HostSettlementState::SettledHealthy,
+        (None, Some(HostSettlementState::Pending) | None) => HostSettlementState::Pending,
+    }
+}
+
+fn format_settlement_failure_summary(
+    target_host: &str,
+    reason: &str,
+    snapshot: &serde_json::Value,
+    new_host_transitions: &[serde_json::Value],
+) -> String {
+    let detail = latest_probe_for_host(snapshot, target_host)
+        .and_then(|entry| entry.pointer("/evaluation/summary"))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            new_host_transitions
+                .iter()
+                .rev()
+                .find(|item| {
+                    item.get("kind").and_then(serde_json::Value::as_str)
+                        == Some("watchdog_canary_rolled_back")
+                })
+                .and_then(|item| item.get("detail"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .map(|text| text.replace(['\r', '\n'], " "))
+        .filter(|text| !text.trim().is_empty());
+
+    match detail {
+        Some(detail) => {
+            format!("rollout status for host '{target_host}' settled failed ({reason}): {detail}")
+        }
+        None => format!("rollout status for host '{target_host}' settled failed ({reason})"),
+    }
 }
 
 /// Compute the next monotonic `since_seq` cursor from the current cursor and
@@ -48,15 +187,19 @@ pub(in crate::service::cmd) fn advance_cursor(
 ///
 /// Poll 1 always emits a line so operators immediately observe live fleet
 /// state and the active cursor. Subsequent polls emit a line only when new
-/// transitions arrive or `cursor_gap_detected` is `true`, preventing idle
-/// duplicate spam while surfacing eviction gaps immediately.
+/// (host-filtered, when `--host` is set) transitions arrive,
+/// `cursor_gap_detected` is `true`, or `--until-settled` reaches a terminal
+/// settlement state. Cursor advancement always tracks the unfiltered ring so
+/// events for other hosts are never re-fetched.
 #[must_use]
 pub(in crate::service::cmd) fn evaluate_rollout_poll(
     poll: u64,
     requested_since_seq: Option<u64>,
+    host: Option<&str>,
+    until_settled: bool,
     snapshot: serde_json::Value,
 ) -> RolloutPollOutcome {
-    let new_transitions = snapshot
+    let all_transitions = snapshot
         .pointer("/loop_state/recent_transitions")
         .and_then(serde_json::Value::as_array)
         .cloned()
@@ -70,11 +213,11 @@ pub(in crate::service::cmd) fn evaluate_rollout_poll(
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
 
-    let max_observed_seq = new_transitions
+    let max_observed_seq = all_transitions
         .iter()
         .filter_map(|item| item.get("seq").and_then(serde_json::Value::as_u64))
         .max();
-    let earliest_retained_seq = new_transitions
+    let earliest_retained_seq = all_transitions
         .iter()
         .filter_map(|item| item.get("seq").and_then(serde_json::Value::as_u64))
         .min();
@@ -85,6 +228,43 @@ pub(in crate::service::cmd) fn evaluate_rollout_poll(
         transitions_total,
         cursor_gap_detected,
     );
+
+    let new_transitions: Vec<serde_json::Value> = match host {
+        Some(target_host) => all_transitions
+            .into_iter()
+            .filter(|item| {
+                item.get("host").and_then(serde_json::Value::as_str) == Some(target_host)
+            })
+            .collect(),
+        None => all_transitions,
+    };
+
+    let settlement =
+        host.map(|target_host| evaluate_host_settlement(target_host, &new_transitions, &snapshot));
+
+    let settled_label: Option<String> = if until_settled {
+        match settlement.as_ref() {
+            Some(HostSettlementState::SettledHealthy) => Some("healthy".to_owned()),
+            Some(HostSettlementState::SettledFailed(reason)) => Some(reason.clone()),
+            Some(HostSettlementState::Pending) | None => None,
+        }
+    } else {
+        None
+    };
+
+    let failure_summary = if until_settled
+        && let (Some(target_host), Some(HostSettlementState::SettledFailed(reason))) =
+            (host, settlement.as_ref())
+    {
+        Some(format_settlement_failure_summary(
+            target_host,
+            reason,
+            &snapshot,
+            &new_transitions,
+        ))
+    } else {
+        None
+    };
 
     let gap_warning = cursor_gap_detected.then(|| {
         let requested_label = requested_since_seq
@@ -101,9 +281,10 @@ pub(in crate::service::cmd) fn evaluate_rollout_poll(
         )
     });
 
-    let should_emit = poll == 1 || !new_transitions.is_empty() || cursor_gap_detected;
+    let should_emit =
+        poll == 1 || !new_transitions.is_empty() || cursor_gap_detected || settled_label.is_some();
     let emit_line = should_emit.then(|| {
-        serde_json::json!({
+        let mut record = serde_json::json!({
             "schema": ROLLOUT_STATUS_STREAM_SCHEMA,
             "poll": poll,
             "requested_since_seq": requested_since_seq,
@@ -112,13 +293,24 @@ pub(in crate::service::cmd) fn evaluate_rollout_poll(
             "new_transitions_count": new_transitions.len(),
             "new_transitions": new_transitions,
             "snapshot": snapshot,
-        })
+        });
+        if let Some(obj) = record.as_object_mut() {
+            if let Some(target_host) = host {
+                obj.insert("host".to_owned(), serde_json::json!(target_host));
+            }
+            if let Some(label) = settled_label {
+                obj.insert("settled".to_owned(), serde_json::json!(label));
+            }
+        }
+        record
     });
 
     RolloutPollOutcome {
         next_cursor_seq,
         emit_line,
         gap_warning,
+        settlement,
+        failure_summary,
     }
 }
 
@@ -135,6 +327,18 @@ where
     F: FnMut(Option<u64>) -> Result<(u16, serde_json::Value), String>,
     S: FnMut(std::time::Duration),
 {
+    if config.until_settled && config.host.is_none() {
+        let _ = writeln!(
+            stderr,
+            "{}",
+            serde_json::json!({
+                "error": "--until-settled requires --host <HOST>",
+            })
+        );
+        let _ = stderr.flush();
+        return super::super::EXIT_REFUSED;
+    }
+
     let mut cursor = config.initial_since_seq;
     let mut poll = 0_u64;
     let interval = std::time::Duration::from_millis(config.interval_ms);
@@ -163,7 +367,13 @@ where
             }
         };
 
-        let outcome = evaluate_rollout_poll(poll, requested_since_seq, snapshot);
+        let outcome = evaluate_rollout_poll(
+            poll,
+            requested_since_seq,
+            config.host.as_deref(),
+            config.until_settled,
+            snapshot,
+        );
         cursor = Some(outcome.next_cursor_seq);
 
         if let Some(warning) = outcome.gap_warning {
@@ -190,9 +400,45 @@ where
             }
         }
 
+        if config.until_settled {
+            match outcome.settlement {
+                Some(HostSettlementState::SettledHealthy) => {
+                    return super::super::EXIT_OK;
+                }
+                Some(HostSettlementState::SettledFailed(reason)) => {
+                    let summary = outcome.failure_summary.unwrap_or_else(|| {
+                        let target = config.host.as_deref().unwrap_or("unknown");
+                        format!("rollout status for host '{target}' settled failed ({reason})")
+                    });
+                    let _ = writeln!(stderr, "{summary}");
+                    let _ = stderr.flush();
+                    return super::super::EXIT_REFUSED;
+                }
+                Some(HostSettlementState::Pending) | None => {}
+            }
+        }
+
         if let Some(max_polls) = config.max_polls
             && poll >= max_polls
         {
+            if config.until_settled {
+                let target = config.host.as_deref().unwrap_or("unknown");
+                let _ = writeln!(
+                    stderr,
+                    "{}",
+                    serde_json::json!({
+                        "error": format!(
+                            "rollout status for host '{target}' did not settle within {max_polls} polls"
+                        ),
+                        "host": target,
+                        "polls": poll,
+                        "max_polls": max_polls,
+                        "cursor_seq": outcome.next_cursor_seq,
+                    })
+                );
+                let _ = stderr.flush();
+                return super::super::EXIT_REFUSED;
+            }
             return super::super::EXIT_OK;
         }
         sleep(interval);

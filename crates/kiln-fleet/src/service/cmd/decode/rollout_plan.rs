@@ -1074,11 +1074,32 @@ fn parse_bounded_u64_flag(
     Ok(value)
 }
 
+fn parse_rollout_host_flag(
+    parsed: &super::super::args::Flags,
+    name: &str,
+) -> Result<String, super::super::args::Usage> {
+    let raw = super::super::args::required(parsed, name)?;
+    let max_len = super::super::live::rollout_follow::MAX_FOLLOW_HOST_BYTES;
+    if raw.is_empty()
+        || raw.len() > max_len
+        || raw.starts_with('-')
+        || !raw
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b'/')
+    {
+        return Err(super::super::args::Usage(format!(
+            "{name} must be a non-empty hostname (<= {max_len} bytes) without whitespace, control characters, '/', or leading '-'"
+        )));
+    }
+    Ok(raw)
+}
+
 pub(in crate::service::cmd) fn parse_rollout_status_command(
     arguments: &[String],
 ) -> Result<RolloutStatusCommand, super::super::args::Usage> {
     let mut parsed = super::super::args::Flags::new();
     let mut follow = false;
+    let mut until_settled = false;
     let mut iterator = arguments.iter();
     while let Some(name) = iterator.next() {
         match name.as_str() {
@@ -1088,7 +1109,15 @@ pub(in crate::service::cmd) fn parse_rollout_status_command(
                 }
                 follow = true;
             }
-            "--since-seq" | "--interval-ms" | "--max-polls" | "--server" => {
+            "--until-settled" => {
+                if until_settled {
+                    return Err(super::super::args::Usage(
+                        "--until-settled is repeated".into(),
+                    ));
+                }
+                until_settled = true;
+            }
+            "--since-seq" | "--interval-ms" | "--max-polls" | "--host" | "--server" => {
                 super::super::args::insert_unique_flag(&mut parsed, name.as_str(), &mut iterator)?;
             }
             other => {
@@ -1114,6 +1143,14 @@ pub(in crate::service::cmd) fn parse_rollout_status_command(
         if parsed.contains_key("--max-polls") {
             return Err(super::super::args::Usage(
                 "--max-polls requires --follow".into(),
+            ));
+        }
+        if parsed.contains_key("--host") {
+            return Err(super::super::args::Usage("--host requires --follow".into()));
+        }
+        if until_settled {
+            return Err(super::super::args::Usage(
+                "--until-settled requires --follow and --host <HOST>".into(),
             ));
         }
         let path = match since_seq {
@@ -1150,6 +1187,16 @@ pub(in crate::service::cmd) fn parse_rollout_status_command(
     } else {
         None
     };
+    let host = if parsed.contains_key("--host") {
+        Some(parse_rollout_host_flag(&parsed, "--host")?)
+    } else {
+        None
+    };
+    if until_settled && host.is_none() {
+        return Err(super::super::args::Usage(
+            "--until-settled requires --host <HOST>".into(),
+        ));
+    }
 
     Ok(RolloutStatusCommand::Follow(
         super::super::live::rollout_follow::RolloutFollowConfig {
@@ -1157,6 +1204,8 @@ pub(in crate::service::cmd) fn parse_rollout_status_command(
             initial_since_seq: since_seq,
             interval_ms,
             max_polls,
+            host,
+            until_settled,
         },
     ))
 }
