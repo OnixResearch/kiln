@@ -20,6 +20,7 @@ pub use core::catalog::{
 pub use core::diag::store_error;
 pub use core::{
     API_VERSION, AuthorizedPaneStream, HANDOFF_COMMIT_HEX, MAX_LISTED_ATTEMPTS,
-    MAX_LISTED_DECISIONS, MAX_LISTED_WORK, MAX_WATCH_WAIT_MS, MS_PER_MINUTE, RolloutLoopSnapshot,
-    Service,
+    MAX_LISTED_DECISIONS, MAX_LISTED_WORK, MAX_WATCH_WAIT_MS, MS_PER_MINUTE,
+    ROLLOUT_TRANSITION_RING_CAPACITY, RolloutLoopSnapshot, RolloutTransitionEvent,
+    RolloutTransitionKind, Service,
 };

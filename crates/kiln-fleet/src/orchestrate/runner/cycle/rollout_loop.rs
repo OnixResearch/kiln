@@ -36,7 +36,10 @@ const DEFAULT_SPECULATIVE_WORK_BUDGET_ATTEMPTS: u32 = 1;
 /// Defaults fail-closed to [`SpeculativeAdmissionMode::DryRunPlanOnly`] so
 /// autonomous speculative build planning produces deterministic ticket plans
 /// with zero Fleet work-queue mutations unless explicitly opted in.
-pub use crate::gateway::core::RolloutLoopSnapshot;
+pub use crate::gateway::core::{
+    ROLLOUT_TRANSITION_RING_CAPACITY, RolloutLoopSnapshot, RolloutTransitionEvent,
+    RolloutTransitionKind,
+};
 pub use kiln_fleet_core::live_policy::SpeculativeAdmissionMode;
 
 /// Deterministic, per-`(repo, commit_sha, arch)` Fleet work-admission ticket
@@ -193,6 +196,8 @@ impl SpeculativeWorkAdmissionBridge {
             .work_tickets_planned_total
             .saturating_add(u64::try_from(candidates.len()).unwrap_or(u64::MAX));
         let mut results = Vec::with_capacity(candidates.len());
+        let mut dry_run_planned_arches: Vec<&'static str> = Vec::new();
+        let mut admitted_arches: Vec<&'static str> = Vec::new();
         for mut ticket in candidates {
             if state.has_dedup_ticket_key(&ticket.ticket_key) {
                 ticket.admitted = false;
@@ -208,6 +213,7 @@ impl SpeculativeWorkAdmissionBridge {
                     ticket.dry_run = true;
                     ticket.admitted = false;
                     ticket.dedup_skipped = false;
+                    dry_run_planned_arches.push(ticket.arch.as_str());
                     state.insert_dedup_ticket_key(ticket.ticket_key.clone());
                     state.record_work_ticket(ticket.clone());
                     results.push(ticket);
@@ -220,6 +226,7 @@ impl SpeculativeWorkAdmissionBridge {
                             ticket.admitted = true;
                             ticket.dedup_skipped = false;
                             ticket.work_id = work_id;
+                            admitted_arches.push(ticket.arch.as_str());
                             state.work_tickets_admitted_total =
                                 state.work_tickets_admitted_total.saturating_add(1);
                             state.insert_dedup_ticket_key(ticket.ticket_key.clone());
@@ -255,6 +262,36 @@ impl SpeculativeWorkAdmissionBridge {
                     results.push(ticket);
                 }
             }
+        }
+        if !dry_run_planned_arches.is_empty() {
+            let detail = format!(
+                "Planned {} dry-run speculative ticket(s) for {} ({})",
+                dry_run_planned_arches.len(),
+                plan.repo,
+                dry_run_planned_arches.join(", ")
+            );
+            state.record_transition(
+                now_ms,
+                RolloutTransitionKind::SpeculativeTicketsPlanned,
+                None,
+                Some(&plan.commit_sha),
+                &detail,
+            );
+        }
+        if !admitted_arches.is_empty() {
+            let detail = format!(
+                "Admitted {} speculative build work item(s) for {} ({})",
+                admitted_arches.len(),
+                plan.repo,
+                admitted_arches.join(", ")
+            );
+            state.record_transition(
+                now_ms,
+                RolloutTransitionKind::SpeculativeWorkAdmitted,
+                None,
+                Some(&plan.commit_sha),
+                &detail,
+            );
         }
         results
     }
@@ -473,6 +510,12 @@ pub struct AutonomousRolloutState {
     /// Bounded FIFO history of recent [`SpeculativeWorkTicket`] entries
     /// (capped at [`MAX_ADMITTED_SPECULATIVE_TICKETS`]).
     recent_work_tickets: std::collections::VecDeque<SpeculativeWorkTicket>,
+    /// Total autonomous rollout state transitions recorded across the lifetime
+    /// of this rollout loop (monotonically increasing; never resets on eviction).
+    pub transitions_total: u64,
+    /// Bounded chronological FIFO audit ring of recent rollout transitions
+    /// (capped at [`ROLLOUT_TRANSITION_RING_CAPACITY`]).
+    recent_transitions: std::collections::VecDeque<RolloutTransitionEvent>,
 }
 
 impl AutonomousRolloutState {
@@ -493,8 +536,11 @@ impl AutonomousRolloutState {
     pub(super) fn sync_from_live_policy(
         &mut self,
         policy: &kiln_fleet_core::live_policy::LivePolicyState,
-    ) {
+        now_ms: u64,
+    ) -> bool {
         if policy.generation != self.synced_live_policy_generation {
+            let prev_enabled = self.enabled;
+            let prev_mode = self.admission_mode;
             self.enabled = policy.autonomous_rollout_enabled;
             self.admission_mode = policy.speculative_admission_mode;
             self.watched_checkout = policy
@@ -502,7 +548,24 @@ impl AutonomousRolloutState {
                 .as_deref()
                 .map(std::path::PathBuf::from);
             self.synced_live_policy_generation = policy.generation;
+            if self.enabled != prev_enabled || self.admission_mode != prev_mode {
+                let detail = format!(
+                    "Live policy gen {} synced: autonomous_rollout_enabled={}, speculative_admission_mode={}",
+                    policy.generation,
+                    self.enabled,
+                    self.admission_mode.as_str()
+                );
+                self.record_transition(
+                    now_ms,
+                    RolloutTransitionKind::PolicyModeSynced,
+                    None,
+                    None,
+                    &detail,
+                );
+                return true;
+            }
         }
+        false
     }
 
     /// Inspect the bounded FIFO history of recent speculative work tickets
@@ -510,6 +573,13 @@ impl AutonomousRolloutState {
     #[must_use]
     pub const fn recent_work_tickets(&self) -> &std::collections::VecDeque<SpeculativeWorkTicket> {
         &self.recent_work_tickets
+    }
+
+    /// Inspect the bounded chronological FIFO audit ring of recent rollout
+    /// transitions (strictly capped at [`ROLLOUT_TRANSITION_RING_CAPACITY`]).
+    #[must_use]
+    pub const fn recent_transitions(&self) -> &std::collections::VecDeque<RolloutTransitionEvent> {
+        &self.recent_transitions
     }
 
     /// True if `ticket_key` (`"<repo>:<commit_sha>:<arch>"`) is currently present
@@ -542,20 +612,81 @@ impl AutonomousRolloutState {
             watchdog_advances_total: self.watchdog_advances_total,
             watchdog_rollbacks_total: self.watchdog_rollbacks_total,
             last_watchdog_outcome: self.last_watchdog_outcome.clone(),
+            transitions_total: self.transitions_total,
+            transition_ring_capacity: ROLLOUT_TRANSITION_RING_CAPACITY,
+            recent_transitions: self.recent_transitions.iter().cloned().collect(),
         }
     }
 
-    fn record_observed_head(&mut self, rev: &str) {
-        let trimmed = rev.trim();
-        if !trimmed.is_empty() {
-            self.last_observed_head = Some(
+    pub(crate) fn record_transition(
+        &mut self,
+        observed_ms: u64,
+        kind: RolloutTransitionKind,
+        host: Option<&str>,
+        vcs_head: Option<&str>,
+        detail: &str,
+    ) {
+        let seq = self.transitions_total.saturating_add(1);
+        self.transitions_total = seq;
+        let bounded_host = host
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| {
                 truncate_utf8_bytes(
-                    trimmed,
-                    crate::gateway::core::MAX_ROLLOUT_OBSERVED_HEAD_BYTES,
+                    value,
+                    crate::gateway::core::MAX_ROLLOUT_TRANSITION_HOST_BYTES,
                 )
-                .to_owned(),
-            );
+                .to_owned()
+            });
+        let bounded_head = vcs_head
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| {
+                truncate_utf8_bytes(value, crate::gateway::core::MAX_ROLLOUT_OBSERVED_HEAD_BYTES)
+                    .to_owned()
+            });
+        let bounded_detail = truncate_utf8_bytes(
+            detail.trim(),
+            crate::gateway::core::MAX_ROLLOUT_TRANSITION_DETAIL_BYTES,
+        )
+        .to_owned();
+        while self.recent_transitions.len() >= ROLLOUT_TRANSITION_RING_CAPACITY {
+            let _ = self.recent_transitions.pop_front();
         }
+        self.recent_transitions.push_back(RolloutTransitionEvent {
+            seq,
+            observed_ms,
+            kind,
+            host: bounded_host,
+            vcs_head: bounded_head,
+            detail: bounded_detail,
+        });
+    }
+
+    fn record_observed_head(&mut self, rev: &str, now_ms: u64) {
+        let trimmed = rev.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let bounded = truncate_utf8_bytes(
+            trimmed,
+            crate::gateway::core::MAX_ROLLOUT_OBSERVED_HEAD_BYTES,
+        );
+        if self.last_observed_head.as_deref() == Some(bounded) {
+            return;
+        }
+        let previous = self.last_observed_head.replace(bounded.to_owned());
+        let detail = match previous {
+            Some(prev) => format!("VCS head advanced from {prev} to {bounded}"),
+            None => format!("Observed initial VCS head {bounded}"),
+        };
+        self.record_transition(
+            now_ms,
+            RolloutTransitionKind::VcsHeadObserved,
+            None,
+            Some(bounded),
+            &detail,
+        );
     }
 
     fn insert_dedup_ticket_key(&mut self, ticket_key: String) {
@@ -581,6 +712,7 @@ impl AutonomousRolloutState {
     fn record_watchdog_evaluation(
         &mut self,
         evaluation: kiln_fleet_core::canary_rollout::WatchdogGateEvaluation,
+        now_ms: u64,
     ) {
         self.watchdog_probes_evaluated_total =
             self.watchdog_probes_evaluated_total.saturating_add(1);
@@ -593,12 +725,51 @@ impl AutonomousRolloutState {
         match evaluation.action {
             kiln_fleet_core::canary_rollout::WatchdogRolloutAction::AdvanceNextWave => {
                 self.watchdog_advances_total = self.watchdog_advances_total.saturating_add(1);
+                let detail = if evaluation.summary.trim().is_empty() {
+                    format!(
+                        "Watchdog probe healthy for {}; advancing canary wave",
+                        evaluation.host
+                    )
+                } else {
+                    format!(
+                        "Watchdog advance ({}): {}",
+                        evaluation.host, evaluation.summary
+                    )
+                };
+                self.record_transition(
+                    now_ms,
+                    RolloutTransitionKind::WatchdogCanaryAdvanced,
+                    Some(&evaluation.host),
+                    None,
+                    &detail,
+                );
             }
             kiln_fleet_core::canary_rollout::WatchdogRolloutAction::HoldAndRetry { .. } => {
                 self.watchdog_holds_total = self.watchdog_holds_total.saturating_add(1);
             }
             kiln_fleet_core::canary_rollout::WatchdogRolloutAction::AutoRollback => {
                 self.watchdog_rollbacks_total = self.watchdog_rollbacks_total.saturating_add(1);
+                let reasons = if evaluation.reasons.is_empty() {
+                    evaluation.summary.clone()
+                } else {
+                    evaluation
+                        .reasons
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                };
+                let detail = format!(
+                    "Watchdog auto-rollback for {}: {}",
+                    evaluation.host, reasons
+                );
+                self.record_transition(
+                    now_ms,
+                    RolloutTransitionKind::WatchdogCanaryRolledBack,
+                    Some(&evaluation.host),
+                    None,
+                    &detail,
+                );
             }
         }
         while self.recent_watchdog_evaluations.len() >= MAX_RETAINED_ROLLOUT_EVALUATIONS {
@@ -709,7 +880,7 @@ impl super::Dispatcher {
                 return Err(error.to_string());
             }
         };
-        self.rollout_state.record_observed_head(&rev);
+        self.rollout_state.record_observed_head(&rev, now_ms);
         let input = RolloutTickInput {
             target_rev: Some(rev),
             ..RolloutTickInput::default()
@@ -762,7 +933,7 @@ pub(super) fn run_autonomous_rollout_step(
     } else if let Some(checkout) = state.watched_checkout.clone() {
         match super::vcs_watch::observe_checkout_head_rev(&checkout) {
             Ok(rev) => {
-                state.record_observed_head(&rev);
+                state.record_observed_head(&rev, now_ms);
                 Some(RolloutTickInput {
                     target_rev: Some(rev),
                     ..RolloutTickInput::default()
@@ -1011,7 +1182,7 @@ fn run_autonomous_rollout_reconcile_inner(
         .map(str::trim)
         .filter(|rev| !rev.is_empty())
     {
-        state.record_observed_head(rev);
+        state.record_observed_head(rev, now_ms);
         let bridge = SpeculativeWorkAdmissionBridge::new(state.admission_mode);
         let effective_repo = input
             .repo
@@ -1081,7 +1252,7 @@ fn run_autonomous_rollout_reconcile_inner(
         report
             .watchdog_actions
             .push((evaluation.host.clone(), evaluation.action));
-        state.record_watchdog_evaluation(evaluation.clone());
+        state.record_watchdog_evaluation(evaluation.clone(), now_ms);
         report.watchdog_evaluations.push(evaluation);
     }
     for probe in &input.watchdog_probes {
@@ -1090,7 +1261,7 @@ fn run_autonomous_rollout_reconcile_inner(
         report
             .watchdog_actions
             .push((evaluation.host.clone(), evaluation.action));
-        state.record_watchdog_evaluation(evaluation.clone());
+        state.record_watchdog_evaluation(evaluation.clone(), now_ms);
         report.watchdog_evaluations.push(evaluation);
     }
 
@@ -1134,7 +1305,8 @@ fn run_autonomous_rollout_reconcile_inner(
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_ADMITTED_SPECULATIVE_TICKETS, MAX_RETAINED_ROLLOUT_EVALUATIONS, RolloutTickInput,
+        AutonomousRolloutState, MAX_ADMITTED_SPECULATIVE_TICKETS, MAX_RETAINED_ROLLOUT_EVALUATIONS,
+        ROLLOUT_TRANSITION_RING_CAPACITY, RolloutTickInput, RolloutTransitionKind,
         SpeculativeAdmissionMode, SpeculativeWorkAdmissionBridge, SpeculativeWorkTicket,
     };
     use crate::orchestrate::runner::cycle::Dispatcher;
@@ -3021,6 +3193,12 @@ mod tests {
         assert_eq!(initial.watchdog_advances_total, 0);
         assert_eq!(initial.watchdog_rollbacks_total, 0);
         assert_eq!(initial.last_watchdog_outcome, None);
+        assert_eq!(initial.transitions_total, 0);
+        assert_eq!(
+            initial.transition_ring_capacity,
+            ROLLOUT_TRANSITION_RING_CAPACITY
+        );
+        assert!(initial.recent_transitions.is_empty());
 
         report_healthy_host(&fleet.service, "aspen1", commit1, 1, now_ms)?;
         report_healthy_host(&fleet.service, "aspen2", commit1, 1, now_ms)?;
@@ -3113,6 +3291,205 @@ mod tests {
         assert_eq!(snap3.watchdog_rollbacks_total, 1);
         assert_eq!(snap3.watchdog_advances_total, 1);
         assert_eq!(snap3.last_watchdog_outcome.as_deref(), Some("healthy"));
+        let kinds: Vec<RolloutTransitionKind> = snap3
+            .recent_transitions
+            .iter()
+            .map(|event| event.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                RolloutTransitionKind::PolicyModeSynced,
+                RolloutTransitionKind::VcsHeadObserved,
+                RolloutTransitionKind::SpeculativeWorkAdmitted,
+                RolloutTransitionKind::VcsHeadObserved,
+                RolloutTransitionKind::SpeculativeWorkAdmitted,
+                RolloutTransitionKind::WatchdogCanaryRolledBack,
+                RolloutTransitionKind::WatchdogCanaryAdvanced,
+            ]
+        );
+        assert_eq!(snap3.transitions_total, 7);
+        Ok(())
+    }
+
+    #[test]
+    fn transition_audit_ring_evicts_fifo_at_64_and_suppresses_idle_and_dedup_spam() -> TestResult {
+        // 1. FIFO eviction at 64 entries with monotonic 1-based seq (never resets on eviction)
+        //    plus UTF-8 byte-length bounds on host/vcs_head/detail.
+        let mut state = AutonomousRolloutState::default();
+        let long_host = "h".repeat(200);
+        let long_head = "a".repeat(200);
+        let long_detail = "d".repeat(400);
+        for idx in 1..=80_u64 {
+            let host = if idx == 80 {
+                Some(long_host.as_str())
+            } else {
+                Some("aspen2")
+            };
+            let head = if idx == 80 {
+                Some(long_head.as_str())
+            } else {
+                None
+            };
+            let detail = if idx == 80 {
+                long_detail.as_str()
+            } else {
+                "watchdog canary advance"
+            };
+            state.record_transition(
+                1_780_000_000_000 + idx,
+                RolloutTransitionKind::WatchdogCanaryAdvanced,
+                host,
+                head,
+                detail,
+            );
+        }
+        let evicted_snap = state.snapshot();
+        assert_eq!(evicted_snap.transitions_total, 80);
+        assert_eq!(
+            evicted_snap.transition_ring_capacity,
+            ROLLOUT_TRANSITION_RING_CAPACITY
+        );
+        assert_eq!(evicted_snap.recent_transitions.len(), 64);
+        assert_eq!(
+            evicted_snap.recent_transitions.first().map(|e| e.seq),
+            Some(17)
+        );
+        assert_eq!(
+            evicted_snap.recent_transitions.last().map(|e| e.seq),
+            Some(80)
+        );
+        for (offset, event) in evicted_snap.recent_transitions.iter().enumerate() {
+            assert_eq!(event.seq, 17 + u64::try_from(offset)?);
+        }
+        let last_event = evicted_snap
+            .recent_transitions
+            .last()
+            .ok_or("missing last transition")?;
+        assert_eq!(
+            last_event.host.as_deref().map(str::len),
+            Some(crate::gateway::core::MAX_ROLLOUT_TRANSITION_HOST_BYTES)
+        );
+        assert_eq!(
+            last_event.vcs_head.as_deref().map(str::len),
+            Some(crate::gateway::core::MAX_ROLLOUT_OBSERVED_HEAD_BYTES)
+        );
+        assert_eq!(
+            last_event.detail.len(),
+            crate::gateway::core::MAX_ROLLOUT_TRANSITION_DETAIL_BYTES
+        );
+        let first_json = serde_json::to_value(
+            evicted_snap
+                .recent_transitions
+                .first()
+                .ok_or("missing first transition")?,
+        )?;
+        assert!(
+            first_json.get("vcs_head").is_none(),
+            "None vcs_head must be omitted via skip_serializing_if: {first_json}"
+        );
+        assert_eq!(
+            first_json.get("kind"),
+            Some(&serde_json::json!("watchdog_canary_advanced"))
+        );
+
+        // 2. Real Dispatcher loop: dry-run planning emits PolicyModeSynced -> VcsHeadObserved
+        //    -> SpeculativeTicketsPlanned, and 50 subsequent idle/deduped ticks emit ZERO spam!
+        let mut fleet = spawn_multi_arch_dispatcher()?;
+        let now_ms = 1_781_000_000_000_u64;
+        let commit1 = "4242424242424242424242424242424242424242";
+        report_healthy_host(&fleet.service, "aspen1", commit1, 1, now_ms)?;
+        report_healthy_host(&fleet.service, "aspen2", commit1, 1, now_ms)?;
+        report_healthy_host(&fleet.service, "britton-mac-pro", commit1, 1, now_ms)?;
+
+        let checkout_dir = tempfile::tempdir()?;
+        let git_dir = checkout_dir.path().join(".git");
+        std::fs::create_dir_all(git_dir.join("refs/heads"))?;
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n")?;
+        std::fs::write(git_dir.join("refs/heads/main"), format!("{commit1}\n"))?;
+
+        let _ = route_operator_post(
+            &fleet.service,
+            "/v1/config/reload",
+            &serde_json::json!({
+                "autonomous_rollout_enabled": true,
+                "autonomous_rollout_checkout": checkout_dir.path().display().to_string()
+            }),
+            now_ms + 100,
+        )?;
+        let _ = fleet.dispatcher.tick(now_ms + 1_000)?;
+
+        let snap_after_first = fleet.service.rollout_loop_snapshot();
+        assert_eq!(snap_after_first.transitions_total, 3);
+        let first_kinds: Vec<RolloutTransitionKind> = snap_after_first
+            .recent_transitions
+            .iter()
+            .map(|e| e.kind)
+            .collect();
+        assert_eq!(
+            first_kinds,
+            vec![
+                RolloutTransitionKind::PolicyModeSynced,
+                RolloutTransitionKind::VcsHeadObserved,
+                RolloutTransitionKind::SpeculativeTicketsPlanned,
+            ]
+        );
+        assert_eq!(
+            snap_after_first
+                .recent_transitions
+                .get(1)
+                .and_then(|e| e.vcs_head.as_deref()),
+            Some(commit1)
+        );
+        assert_eq!(
+            snap_after_first
+                .recent_transitions
+                .get(2)
+                .and_then(|e| e.vcs_head.as_deref()),
+            Some(commit1)
+        );
+
+        // 50 repeated ticks with the same VCS head and no new probes emit ZERO transitions!
+        for step in 1..=50_u64 {
+            let _ = fleet.dispatcher.tick(now_ms + 1_000 + step * 1_000)?;
+        }
+        let snap_after_dedup = fleet.service.rollout_loop_snapshot();
+        assert_eq!(snap_after_dedup.ticks_total, 51);
+        assert_eq!(snap_after_dedup.transitions_total, 3);
+        assert_eq!(snap_after_dedup.recent_transitions.len(), 3);
+
+        // Reloading an unrelated policy field (autonomous_reconcile) does NOT emit PolicyModeSynced.
+        let _ = route_operator_post(
+            &fleet.service,
+            "/v1/config/reload",
+            &serde_json::json!({
+                "autonomous_reconcile": false
+            }),
+            now_ms + 60_000,
+        )?;
+        let _ = fleet.dispatcher.tick(now_ms + 61_000)?;
+        assert_eq!(fleet.service.rollout_loop_snapshot().transitions_total, 3);
+
+        // Disabling autonomous rollout emits PolicyModeSynced and publishes immediately.
+        let _ = route_operator_post(
+            &fleet.service,
+            "/v1/config/reload",
+            &serde_json::json!({
+                "autonomous_rollout_enabled": false
+            }),
+            now_ms + 62_000,
+        )?;
+        let _ = fleet.dispatcher.tick(now_ms + 63_000)?;
+        for step in 1..=20_u64 {
+            let _ = fleet.dispatcher.tick(now_ms + 63_000 + step * 1_000)?;
+        }
+        let snap_disabled = fleet.service.rollout_loop_snapshot();
+        assert_eq!(snap_disabled.transitions_total, 4);
+        assert_eq!(snap_disabled.recent_transitions.len(), 4);
+        assert_eq!(
+            snap_disabled.recent_transitions.last().map(|e| e.kind),
+            Some(RolloutTransitionKind::PolicyModeSynced)
+        );
         Ok(())
     }
 }

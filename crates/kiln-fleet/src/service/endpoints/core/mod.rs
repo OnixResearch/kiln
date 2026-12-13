@@ -308,8 +308,52 @@ impl WatchdogProbeInbox {
 /// work-ticket deduplication ring reported in [`RolloutLoopSnapshot`].
 pub const ROLLOUT_DEDUP_RING_CAPACITY: usize = 128;
 
-/// Maximum byte length of `last_observed_head` stored in [`RolloutLoopSnapshot`].
+/// Maximum byte length of `last_observed_head` stored in [`RolloutLoopSnapshot`]
+/// and `vcs_head` stored in [`RolloutTransitionEvent`].
 pub const MAX_ROLLOUT_OBSERVED_HEAD_BYTES: usize = 128;
+
+/// Bounded capacity of the chronological rollout transition audit ring stored in
+/// `AutonomousRolloutState` and projected in [`RolloutLoopSnapshot`].
+pub const ROLLOUT_TRANSITION_RING_CAPACITY: usize = 64;
+
+/// Maximum byte length of `host` stored in [`RolloutTransitionEvent`].
+pub const MAX_ROLLOUT_TRANSITION_HOST_BYTES: usize = 128;
+
+/// Maximum byte length of `detail` stored in [`RolloutTransitionEvent`].
+pub const MAX_ROLLOUT_TRANSITION_DETAIL_BYTES: usize = 256;
+
+/// Strongly typed autonomous rollout state-transition categories recorded in the
+/// bounded rollout transition audit ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RolloutTransitionKind {
+    VcsHeadObserved,
+    SpeculativeTicketsPlanned,
+    SpeculativeWorkAdmitted,
+    WatchdogCanaryAdvanced,
+    WatchdogCanaryRolledBack,
+    PolicyModeSynced,
+}
+
+/// One bounded, chronologically ordered autonomous rollout transition audit event.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RolloutTransitionEvent {
+    /// Monotonically increasing 1-based sequence counter across the lifetime of
+    /// the rollout loop (never wraps or resets on ring eviction).
+    pub seq: u64,
+    /// Observation timestamp in Unix milliseconds.
+    pub observed_ms: u64,
+    /// Transition category.
+    pub kind: RolloutTransitionKind,
+    /// Target fleet host, when applicable (bounded to `<= 128` UTF-8 bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Target VCS head revision, when applicable (bounded to `<= 128` UTF-8 bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vcs_head: Option<String>,
+    /// Concise human/machine summary (bounded to `<= 256` UTF-8 bytes).
+    pub detail: String,
+}
 
 /// Bounded live telemetry snapshot published by
 /// [`crate::orchestrate::runner::cycle::Dispatcher`] into [`Service`] after each
@@ -328,6 +372,10 @@ pub struct RolloutLoopSnapshot {
     pub watchdog_advances_total: u64,
     pub watchdog_rollbacks_total: u64,
     pub last_watchdog_outcome: Option<String>,
+    pub transitions_total: u64,
+    pub transition_ring_capacity: usize,
+    #[serde(default)]
+    pub recent_transitions: Vec<RolloutTransitionEvent>,
 }
 
 impl Default for RolloutLoopSnapshot {
@@ -345,6 +393,9 @@ impl Default for RolloutLoopSnapshot {
             watchdog_advances_total: 0,
             watchdog_rollbacks_total: 0,
             last_watchdog_outcome: None,
+            transitions_total: 0,
+            transition_ring_capacity: ROLLOUT_TRANSITION_RING_CAPACITY,
+            recent_transitions: Vec::new(),
         }
     }
 }

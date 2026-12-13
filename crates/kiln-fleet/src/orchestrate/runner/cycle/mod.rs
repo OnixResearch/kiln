@@ -418,7 +418,14 @@ impl Dispatcher {
         if live_policy.autonomous_reconcile {
             self.autonomous_reconcile_step(now_ms, &effective_foreign);
         }
-        self.rollout_state.sync_from_live_policy(&live_policy);
+        if self
+            .rollout_state
+            .sync_from_live_policy(&live_policy, now_ms)
+            && !self.rollout_state.enabled
+        {
+            self.service
+                .update_rollout_loop_snapshot(self.rollout_state.snapshot());
+        }
         self.autonomous_rollout_step(now_ms, live_policy.autonomous_reconcile);
         self.merge_train_driver_step(now_ms);
         let Some(herdr) = self.herdr.clone() else {

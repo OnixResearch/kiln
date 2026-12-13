@@ -773,7 +773,14 @@ fn spawn_reconcile_lane(mut cfg: ReconcileLaneConfig) -> Option<std::thread::Joi
                         &cfg.deploy_working_dir,
                         live_policy.autonomous_reconcile,
                     );
-                    cfg.rollout_state.sync_from_live_policy(&live_policy);
+                    if cfg
+                        .rollout_state
+                        .sync_from_live_policy(&live_policy, now_ms)
+                        && !cfg.rollout_state.enabled
+                    {
+                        cfg.service
+                            .update_rollout_loop_snapshot(cfg.rollout_state.snapshot());
+                    }
                     if live_policy.autonomous_reconcile || cfg.rollout_state.enabled {
                         match cfg.coordination_gate.validate_mutation_fence(
                             &lease,

@@ -2451,6 +2451,18 @@ fn unified_rollout_status_http_mcp_client_and_rbac_end_to_end() -> TestResult {
         Some(&serde_json::json!(null))
     );
     assert_eq!(
+        init_body.pointer("/loop_state/transitions_total"),
+        Some(&serde_json::json!(0))
+    );
+    assert_eq!(
+        init_body.pointer("/loop_state/transition_ring_capacity"),
+        Some(&serde_json::json!(64))
+    );
+    assert_eq!(
+        init_body.pointer("/loop_state/recent_transitions"),
+        Some(&serde_json::json!([]))
+    );
+    assert_eq!(
         init_body.pointer("/watchdog_inbox/count"),
         Some(&serde_json::json!(0))
     );
@@ -2763,5 +2775,240 @@ fn unified_rollout_status_http_mcp_client_and_rbac_end_to_end() -> TestResult {
         mcp_body.pointer("/fleet_summary/active_work_count"),
         Some(&serde_json::json!(2))
     );
+    Ok(())
+}
+
+#[test]
+fn rollout_transition_audit_ring_http_mcp_and_client_end_to_end() -> TestResult {
+    const UNHEALTHY_ASPEN2_PROBE_JSON: &str = r#"{
+  "host": "aspen2",
+  "systemd_units_active": false,
+  "failed_units": ["onix-creds-agent.service"],
+  "creds_agent_healthy": false,
+  "vault_unsealed": false,
+  "tailscale_reachable": true,
+  "generation_digest": "/nix/store/vnc1qqfyinw4ibp1gdrgl3034chdwvbd-onixos-system-aspen2",
+  "probe_age_secs": 0,
+  "max_probe_age_secs": 60
+}"#;
+    const HEALTHY_ASPEN2_PROBE_JSON: &str = r#"{
+  "host": "aspen2",
+  "systemd_units_active": true,
+  "failed_units": [],
+  "creds_agent_healthy": true,
+  "vault_unsealed": true,
+  "tailscale_reachable": true,
+  "generation_digest": "/nix/store/vnc1qqfyinw4ibp1gdrgl3034chdwvbd-onixos-system-aspen2",
+  "probe_age_secs": 0,
+  "max_probe_age_secs": 60
+}"#;
+
+    let base_ms = crate::log::now_ms();
+    let fleet = spawn_e2e_loopback_fleet()?;
+    let client = crate::client::ApiClient::new(&fleet.url)?;
+    let mut mcp = super::super::McpServer::new(client.clone(), Some("antigravity".to_owned()));
+
+    // Start Dispatcher BEFORE policy hot-reload so `sync_from_live_policy` observes the
+    // real live transition from generation 0 -> generation 1 (`PolicyModeSynced`).
+    let mut dispatcher = crate::dispatch::Dispatcher::new(std::sync::Arc::clone(&fleet.service))?;
+    dispatcher.set_pressure_sampling_enabled(false);
+
+    let commit1 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    report_healthy_machine_status(&client, "aspen1", commit1, 1)?;
+    report_healthy_machine_status(&client, "aspen2", commit1, 1)?;
+    report_healthy_machine_status(&client, "britton-mac-pro", commit1, 1)?;
+
+    let checkout_dir = tempfile::tempdir()?;
+    let git_dir = checkout_dir.path().join(".git");
+    std::fs::create_dir_all(git_dir.join("refs/heads"))?;
+    std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n")?;
+    std::fs::write(git_dir.join("refs/heads/main"), format!("{commit1}\n"))?;
+    let checkout_str = checkout_dir.path().display().to_string();
+
+    // Hot-reload policy to enable autonomous rollout + real speculative work admission.
+    let (reload_status, reload_body) = client.request(
+        "POST",
+        "/v1/config/reload",
+        Some(&serde_json::json!({
+            "autonomous_rollout_enabled": true,
+            "autonomous_rollout_checkout": checkout_str,
+            "speculative_admission_mode": "admit_to_fleet_work"
+        })),
+    )?;
+    assert_eq!(reload_status, 200, "config reload failed: {reload_body}");
+
+    // Tick 1: policy_mode_synced (seq 1) -> vcs_head_observed (seq 2) -> speculative_work_admitted (seq 3).
+    let tick1_ms = base_ms + 1_000;
+    let _ = dispatcher.tick(tick1_ms)?;
+
+    // Idle/deduped ticks on the same commit must emit ZERO extra transitions.
+    for offset in 1..=5_u64 {
+        let _ = dispatcher.tick(tick1_ms + offset * 100)?;
+    }
+
+    // Ingest unhealthy watchdog probe on aspen2 and tick -> watchdog_canary_rolled_back (seq 4).
+    let unhealthy_probe: serde_json::Value = serde_json::from_str(UNHEALTHY_ASPEN2_PROBE_JSON)?;
+    let (probe1_status, _) =
+        client.request("POST", "/v1/fleet/watchdog-probe", Some(&unhealthy_probe))?;
+    assert_eq!(probe1_status, 200);
+    let tick2_ms = base_ms + 2_000;
+    let _ = dispatcher.tick(tick2_ms)?;
+
+    // Ingest healthy watchdog probe on aspen2 and tick -> watchdog_canary_advanced (seq 5).
+    let healthy_probe: serde_json::Value = serde_json::from_str(HEALTHY_ASPEN2_PROBE_JSON)?;
+    let (probe2_status, _) =
+        client.request("POST", "/v1/fleet/watchdog-probe", Some(&healthy_probe))?;
+    assert_eq!(probe2_status, 200);
+    let tick3_ms = base_ms + 3_000;
+    let _ = dispatcher.tick(tick3_ms)?;
+
+    // Verify exact transition audit ring via HTTP `ApiClient::rollout_status` AND MCP `kiln_rollout_status`.
+    let (http_status, http_body) = client.rollout_status()?;
+    assert_eq!(
+        http_status, 200,
+        "GET /v1/fleet/rollout/status failed: {http_body}"
+    );
+
+    let mcp_call = mcp_rpc(
+        &mut mcp,
+        10,
+        "tools/call",
+        serde_json::json!({
+            "name": "kiln_rollout_status",
+            "arguments": {}
+        }),
+    )?;
+    assert_eq!(
+        mcp_call.pointer("/result/isError"),
+        Some(&serde_json::json!(false)),
+        "MCP kiln_rollout_status failed: {mcp_call}"
+    );
+    let mcp_body = mcp_call
+        .pointer("/result/structuredContent/response")
+        .ok_or("MCP kiln_rollout_status missing structuredContent.response")?;
+
+    for (label, body) in [("HTTP", &http_body), ("MCP", mcp_body)] {
+        assert_eq!(
+            body.get("schema"),
+            Some(&serde_json::json!("kiln.fleet-rollout-status.v1")),
+            "{label}: unexpected schema"
+        );
+        assert_eq!(
+            body.pointer("/loop_state/transitions_total"),
+            Some(&serde_json::json!(5)),
+            "{label}: unexpected transitions_total in {body}"
+        );
+        assert_eq!(
+            body.pointer("/loop_state/transition_ring_capacity"),
+            Some(&serde_json::json!(64)),
+            "{label}: unexpected transition_ring_capacity"
+        );
+        let transitions = body
+            .pointer("/loop_state/recent_transitions")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("missing loop_state.recent_transitions array")?;
+        assert_eq!(
+            transitions.len(),
+            5,
+            "{label}: expected 5 transitions, got {transitions:?}"
+        );
+
+        struct ExpectedTransition<'a> {
+            seq: u64,
+            observed_ms: u64,
+            kind: &'a str,
+            host: Option<&'a str>,
+            vcs_head: Option<&'a str>,
+        }
+
+        let expected = [
+            ExpectedTransition {
+                seq: 1,
+                observed_ms: tick1_ms,
+                kind: "policy_mode_synced",
+                host: None,
+                vcs_head: None,
+            },
+            ExpectedTransition {
+                seq: 2,
+                observed_ms: tick1_ms,
+                kind: "vcs_head_observed",
+                host: None,
+                vcs_head: Some(commit1),
+            },
+            ExpectedTransition {
+                seq: 3,
+                observed_ms: tick1_ms,
+                kind: "speculative_work_admitted",
+                host: None,
+                vcs_head: Some(commit1),
+            },
+            ExpectedTransition {
+                seq: 4,
+                observed_ms: tick2_ms,
+                kind: "watchdog_canary_rolled_back",
+                host: Some("aspen2"),
+                vcs_head: None,
+            },
+            ExpectedTransition {
+                seq: 5,
+                observed_ms: tick3_ms,
+                kind: "watchdog_canary_advanced",
+                host: Some("aspen2"),
+                vcs_head: None,
+            },
+        ];
+
+        for (idx, exp) in expected.iter().enumerate() {
+            let entry = transitions
+                .get(idx)
+                .ok_or_else(|| format!("{label}: missing transition at index {idx}"))?;
+            assert_eq!(
+                entry.get("seq").and_then(serde_json::Value::as_u64),
+                Some(exp.seq),
+                "{label}: seq mismatch at idx {idx}: {entry}"
+            );
+            assert_eq!(
+                entry.get("observed_ms").and_then(serde_json::Value::as_u64),
+                Some(exp.observed_ms),
+                "{label}: observed_ms mismatch at idx {idx}: {entry}"
+            );
+            assert_eq!(
+                entry.get("kind").and_then(serde_json::Value::as_str),
+                Some(exp.kind),
+                "{label}: kind mismatch at idx {idx}: {entry}"
+            );
+            assert_eq!(
+                entry.get("host").and_then(serde_json::Value::as_str),
+                exp.host,
+                "{label}: host mismatch at idx {idx}: {entry}"
+            );
+            if exp.host.is_none() {
+                assert!(
+                    entry.get("host").is_none(),
+                    "{label}: expected omitted host at idx {idx}: {entry}"
+                );
+            }
+            assert_eq!(
+                entry.get("vcs_head").and_then(serde_json::Value::as_str),
+                exp.vcs_head,
+                "{label}: vcs_head mismatch at idx {idx}: {entry}"
+            );
+            if exp.vcs_head.is_none() {
+                assert!(
+                    entry.get("vcs_head").is_none(),
+                    "{label}: expected omitted vcs_head at idx {idx}: {entry}"
+                );
+            }
+            let detail = entry
+                .get("detail")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| format!("{label}: missing detail at idx {idx}"))?;
+            assert!(
+                !detail.is_empty() && detail.len() <= 256,
+                "{label}: detail out of bounds at idx {idx}: {detail:?}"
+            );
+        }
+    }
     Ok(())
 }
