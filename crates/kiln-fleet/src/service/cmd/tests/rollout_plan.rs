@@ -788,6 +788,7 @@ fn local_canary_plan_evaluates_watchdog_probes_and_refuses_use_live_fleet_offlin
 
 struct LoopbackLiveFleet {
     _dir: tempfile::TempDir,
+    service: std::sync::Arc<crate::api::Service>,
     url: String,
 }
 
@@ -841,6 +842,7 @@ fn spawn_live_rollout_loopback_fleet() -> Result<LoopbackLiveFleet, Box<dyn std:
     let _threads = crate::server::spawn(listeners, &service)?;
     Ok(LoopbackLiveFleet {
         _dir: dir,
+        service,
         url: format!("http://{address}"),
     })
 }
@@ -1716,6 +1718,599 @@ fn cli_rollout_status_decodes_and_roundtrips_over_loopback_http()
     assert_eq!(
         since_body.pointer("/loop_state/recent_transitions"),
         Some(&serde_json::json!([]))
+    );
+    Ok(())
+}
+
+#[test]
+fn rollout_status_follow_flag_validation_and_bounds() {
+    use super::super::decode::rollout_plan::{RolloutStatusCommand, parse_rollout_status_command};
+    use super::super::live::rollout_follow::RolloutFollowConfig;
+
+    // Valid --follow configurations (defaults, lower/upper bounds, flag ordering).
+    assert_eq!(
+        parse_rollout_status_command(&super::args(&["--follow"])),
+        Ok(RolloutStatusCommand::Follow(RolloutFollowConfig {
+            server: None,
+            initial_since_seq: None,
+            interval_ms: 1_000,
+            max_polls: None,
+        }))
+    );
+    assert_eq!(
+        parse_rollout_status_command(&super::args(&[
+            "--follow",
+            "--interval-ms",
+            "50",
+            "--max-polls",
+            "1",
+        ])),
+        Ok(RolloutStatusCommand::Follow(RolloutFollowConfig {
+            server: None,
+            initial_since_seq: None,
+            interval_ms: 50,
+            max_polls: Some(1),
+        }))
+    );
+    assert_eq!(
+        parse_rollout_status_command(&super::args(&[
+            "--interval-ms",
+            "60000",
+            "--max-polls",
+            "10000",
+            "--since-seq",
+            "42",
+            "--server",
+            "http://127.0.0.1:8095",
+            "--follow",
+        ])),
+        Ok(RolloutStatusCommand::Follow(RolloutFollowConfig {
+            server: Some("http://127.0.0.1:8095".to_owned()),
+            initial_since_seq: Some(42),
+            interval_ms: 60_000,
+            max_polls: Some(10_000),
+        }))
+    );
+
+    // Single-shot mode without --follow stays unchanged.
+    assert_eq!(
+        parse_rollout_status_command(&super::args(&["--since-seq", "7"])),
+        Ok(RolloutStatusCommand::Once(
+            super::super::args::ParsedRequest {
+                server: None,
+                method: "GET",
+                path: "/v1/fleet/rollout/status?since_seq=7".to_owned(),
+                body: None,
+            }
+        ))
+    );
+
+    // Fail-closed rejections: missing --follow, out-of-range bounds, non-digits, duplicates, unknown flags.
+    for bad in [
+        &["--interval-ms", "100"][..],
+        &["--max-polls", "5"][..],
+        &["--since-seq", "5", "--interval-ms", "100"][..],
+        &["--since-seq", "5", "--max-polls", "2"][..],
+        &["--follow", "--follow"][..],
+        &["--follow", "--interval-ms", "0"][..],
+        &["--follow", "--interval-ms", "49"][..],
+        &["--follow", "--interval-ms", "60001"][..],
+        &["--follow", "--interval-ms", "-50"][..],
+        &["--follow", "--interval-ms", "+50"][..],
+        &["--follow", "--interval-ms", "abc"][..],
+        &["--follow", "--interval-ms", ""][..],
+        &["--follow", "--interval-ms"][..],
+        &["--follow", "--interval-ms", "50", "--interval-ms", "100"][..],
+        &["--follow", "--max-polls", "0"][..],
+        &["--follow", "--max-polls", "10001"][..],
+        &["--follow", "--max-polls", "-1"][..],
+        &["--follow", "--max-polls", "+1"][..],
+        &["--follow", "--max-polls", "abc"][..],
+        &["--follow", "--max-polls", ""][..],
+        &["--follow", "--max-polls"][..],
+        &["--follow", "--max-polls", "1", "--max-polls", "2"][..],
+        &["--follow", "--since-seq", "-1"][..],
+        &["--follow", "--since-seq", "+5"][..],
+        &["--follow", "--since-seq", "abc"][..],
+        &["--interval-ms", "--follow", "100"][..],
+        &["--follow", "--unknown", "1"][..],
+    ] {
+        assert!(
+            parse_rollout_status_command(&super::args(bad)).is_err(),
+            "expected usage error for {bad:?}"
+        );
+    }
+
+    // Top-level CLI returns EXIT_USAGE fail-closed for invalid follow flags.
+    for cli_bad in [
+        &["rollout-status", "--interval-ms", "100"][..],
+        &["rollout-status", "--max-polls", "3"][..],
+        &["rollout-status", "--follow", "--interval-ms", "49"][..],
+        &["rollout-status", "--follow", "--interval-ms", "60001"][..],
+        &["rollout-status", "--follow", "--max-polls", "0"][..],
+        &["rollout-status", "--follow", "--max-polls", "10001"][..],
+    ] {
+        assert_eq!(
+            super::super::main_with(&super::args(cli_bad)),
+            super::super::EXIT_USAGE,
+            "expected EXIT_USAGE for {cli_bad:?}"
+        );
+    }
+}
+
+#[test]
+fn rollout_status_follow_cursor_advancement_idle_suppression_gap_and_errors()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::super::live::rollout_follow::{
+        ROLLOUT_STATUS_STREAM_SCHEMA, RolloutFollowConfig, advance_cursor, run_follow_loop,
+    };
+
+    // 1. Pure monotonic cursor advancement rules.
+    assert_eq!(advance_cursor(None, None, 0, false), 0);
+    assert_eq!(advance_cursor(None, Some(5), 5, false), 5);
+    assert_eq!(advance_cursor(Some(5), Some(7), 7, false), 7);
+    assert_eq!(advance_cursor(Some(5), None, 5, false), 5);
+    assert_eq!(advance_cursor(Some(99), None, 5, false), 99);
+    assert_eq!(advance_cursor(Some(5), Some(80), 80, true), 80);
+    assert_eq!(advance_cursor(Some(5), None, 80, true), 80);
+
+    // 2. Deterministic multi-poll stream: initial empty poll, idle suppression,
+    //    incremental events, eviction gap warning + resync, and clean recovery.
+    let make_snapshot = |total: u64,
+                         since_seq: Option<u64>,
+                         gap: Option<bool>,
+                         seqs: &[u64]|
+     -> serde_json::Value {
+        let transitions: Vec<serde_json::Value> = seqs
+            .iter()
+            .map(|seq| {
+                serde_json::json!({
+                    "seq": seq,
+                    "observed_ms": 1_000 + seq,
+                    "kind": "watchdog_canary_advanced",
+                    "detail": format!("event-{seq}"),
+                })
+            })
+            .collect();
+        let mut loop_state = serde_json::json!({
+            "transitions_total": total,
+            "transition_ring_capacity": 64,
+            "recent_transitions": transitions,
+        });
+        if let Some(obj) = loop_state.as_object_mut() {
+            if let Some(cursor) = since_seq {
+                obj.insert("filtered_since_seq".to_owned(), serde_json::json!(cursor));
+            }
+            if let Some(g) = gap {
+                obj.insert("cursor_gap_detected".to_owned(), serde_json::json!(g));
+            }
+        }
+        serde_json::json!({
+            "schema": "kiln.fleet-rollout-status.v1",
+            "loop_state": loop_state,
+        })
+    };
+
+    let responses = std::collections::VecDeque::from(vec![
+        Ok((200, make_snapshot(0, None, None, &[]))),
+        Ok((200, make_snapshot(0, Some(0), Some(false), &[]))),
+        Ok((200, make_snapshot(2, Some(0), Some(false), &[1, 2]))),
+        Ok((200, make_snapshot(18, Some(2), Some(true), &[17, 18]))),
+        Ok((200, make_snapshot(18, Some(18), Some(false), &[]))),
+    ]);
+    let mut responses = responses;
+    let mut requested_cursors = Vec::new();
+    let mut sleeps = Vec::new();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+
+    let cfg = RolloutFollowConfig {
+        server: None,
+        initial_since_seq: None,
+        interval_ms: 75,
+        max_polls: Some(5),
+    };
+    let exit_code = run_follow_loop(
+        &cfg,
+        |since_seq| {
+            requested_cursors.push(since_seq);
+            responses
+                .pop_front()
+                .unwrap_or_else(|| Err("unexpected extra poll".to_owned()))
+        },
+        |duration| sleeps.push(duration),
+        &mut stdout,
+        &mut stderr,
+    );
+    assert_eq!(exit_code, super::super::EXIT_OK);
+    assert_eq!(
+        requested_cursors,
+        vec![None, Some(0), Some(0), Some(2), Some(18)]
+    );
+    assert_eq!(sleeps.len(), 4);
+    assert!(
+        sleeps
+            .iter()
+            .all(|d| *d == std::time::Duration::from_millis(75))
+    );
+
+    let stdout_str = String::from_utf8(stdout)?;
+    let lines: Vec<serde_json::Value> = stdout_str
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<_>, _>>()?;
+    // Polls 2 and 5 are idle and suppressed -> only polls 1, 3, and 4 emit NDJSON lines.
+    assert_eq!(lines.len(), 3, "expected 3 emitted NDJSON lines: {lines:?}");
+
+    let line0 = lines.first().ok_or("missing line 0")?;
+    assert_eq!(
+        line0.get("schema"),
+        Some(&serde_json::json!(ROLLOUT_STATUS_STREAM_SCHEMA))
+    );
+    assert_eq!(line0.get("poll"), Some(&serde_json::json!(1)));
+    assert_eq!(
+        line0.get("requested_since_seq"),
+        Some(&serde_json::json!(null))
+    );
+    assert_eq!(line0.get("cursor_seq"), Some(&serde_json::json!(0)));
+    assert_eq!(
+        line0.get("cursor_gap_detected"),
+        Some(&serde_json::json!(false))
+    );
+    assert_eq!(
+        line0.get("new_transitions_count"),
+        Some(&serde_json::json!(0))
+    );
+
+    let line1 = lines.get(1).ok_or("missing line 1")?;
+    assert_eq!(line1.get("poll"), Some(&serde_json::json!(3)));
+    assert_eq!(
+        line1.get("requested_since_seq"),
+        Some(&serde_json::json!(0))
+    );
+    assert_eq!(line1.get("cursor_seq"), Some(&serde_json::json!(2)));
+    assert_eq!(
+        line1.get("new_transitions_count"),
+        Some(&serde_json::json!(2))
+    );
+
+    let line2 = lines.get(2).ok_or("missing line 2")?;
+    assert_eq!(line2.get("poll"), Some(&serde_json::json!(4)));
+    assert_eq!(
+        line2.get("requested_since_seq"),
+        Some(&serde_json::json!(2))
+    );
+    assert_eq!(line2.get("cursor_seq"), Some(&serde_json::json!(18)));
+    assert_eq!(
+        line2.get("cursor_gap_detected"),
+        Some(&serde_json::json!(true))
+    );
+
+    let stderr_str = String::from_utf8(stderr)?;
+    let stderr_lines: Vec<&str> = stderr_str.lines().collect();
+    assert_eq!(
+        stderr_lines.len(),
+        1,
+        "expected exactly one gap warning on stderr: {stderr_lines:?}"
+    );
+    let warning = stderr_lines.first().copied().unwrap_or("");
+    assert!(warning.contains("warning: rollout transition cursor gap detected"));
+    assert!(warning.contains("requested since_seq=2"));
+    assert!(warning.contains("earliest retained seq=17"));
+    assert!(warning.contains("resynced cursor_seq=18"));
+
+    // 3. Non-200 HTTP response fails closed immediately without sleeping.
+    let mut err_stdout = Vec::new();
+    let mut err_stderr = Vec::new();
+    let mut err_sleeps = 0_u64;
+    let status_exit = run_follow_loop(
+        &cfg,
+        |_| Ok((503, serde_json::json!({ "error": "service unavailable" }))),
+        |_| err_sleeps += 1,
+        &mut err_stdout,
+        &mut err_stderr,
+    );
+    assert_eq!(status_exit, super::super::EXIT_REFUSED);
+    assert_eq!(err_sleeps, 0);
+    assert!(err_stdout.is_empty());
+    let err_json: serde_json::Value = serde_json::from_slice(&err_stderr)?;
+    assert_eq!(err_json.get("status"), Some(&serde_json::json!(503)));
+
+    // 4. Transport error fails closed immediately without sleeping.
+    let mut transport_stdout = Vec::new();
+    let mut transport_stderr = Vec::new();
+    let mut transport_sleeps = 0_u64;
+    let transport_exit = run_follow_loop(
+        &cfg,
+        |_| Err("connection refused".to_owned()),
+        |_| transport_sleeps += 1,
+        &mut transport_stdout,
+        &mut transport_stderr,
+    );
+    assert_eq!(transport_exit, super::super::EXIT_REFUSED);
+    assert_eq!(transport_sleeps, 0);
+    assert!(transport_stdout.is_empty());
+    let transport_json: serde_json::Value = serde_json::from_slice(&transport_stderr)?;
+    assert_eq!(
+        transport_json.get("error"),
+        Some(&serde_json::json!("connection refused"))
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_rollout_status_follow_streams_incremental_updates_and_resyncs_after_ring_eviction()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::super::live::rollout_follow::{
+        ROLLOUT_STATUS_STREAM_SCHEMA, RolloutFollowConfig, run_follow_loop,
+    };
+
+    const UNHEALTHY_PROBE_JSON: &str = r#"{
+      "host": "aspen2",
+      "systemd_units_active": false,
+      "failed_units": ["onix-creds-agent.service"],
+      "creds_agent_healthy": false,
+      "vault_unsealed": false,
+      "tailscale_reachable": true,
+      "generation_digest": "/nix/store/vnc1qqfyinw4ibp1gdrgl3034chdwvbd-onixos-system-aspen2",
+      "probe_age_secs": 0,
+      "max_probe_age_secs": 60
+    }"#;
+    const HEALTHY_PROBE_JSON: &str = r#"{
+      "host": "aspen2",
+      "systemd_units_active": true,
+      "failed_units": [],
+      "creds_agent_healthy": true,
+      "vault_unsealed": true,
+      "tailscale_reachable": true,
+      "generation_digest": "/nix/store/vnc1qqfyinw4ibp1gdrgl3034chdwvbd-onixos-system-aspen2",
+      "probe_age_secs": 0,
+      "max_probe_age_secs": 60
+    }"#;
+
+    let base_ms = crate::log::now_ms();
+    let fleet = spawn_live_rollout_loopback_fleet()?;
+    let client = crate::client::ApiClient::new(&fleet.url)?;
+    let mut dispatcher = crate::dispatch::Dispatcher::new(std::sync::Arc::clone(&fleet.service))?;
+    dispatcher.set_pressure_sampling_enabled(false);
+
+    let commit1 = "dddddddddddddddddddddddddddddddddddddddd";
+    report_live_host_status(&client, "aspen1", commit1, 1)?;
+    report_live_host_status(&client, "aspen2", commit1, 1)?;
+    report_live_host_status(&client, "britton-mac-pro", commit1, 1)?;
+
+    let checkout_dir = tempfile::tempdir()?;
+    let git_dir = checkout_dir.path().join(".git");
+    std::fs::create_dir_all(git_dir.join("refs/heads"))?;
+    std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n")?;
+    std::fs::write(git_dir.join("refs/heads/main"), format!("{commit1}\n"))?;
+    let checkout_str = checkout_dir.path().display().to_string();
+
+    let (reload_status, reload_body) = client.request(
+        "POST",
+        "/v1/config/reload",
+        Some(&serde_json::json!({
+            "autonomous_rollout_enabled": true,
+            "autonomous_rollout_checkout": checkout_str,
+            "speculative_admission_mode": "admit_to_fleet_work"
+        })),
+    )?;
+    assert_eq!(reload_status, 200, "config reload failed: {reload_body}");
+
+    // Seed initial transitions: seq 1..=3.
+    let _ = dispatcher.tick(base_ms + 1_000)?;
+
+    let unhealthy_probe: serde_json::Value = serde_json::from_str(UNHEALTHY_PROBE_JSON)?;
+    let healthy_probe: serde_json::Value = serde_json::from_str(HEALTHY_PROBE_JSON)?;
+
+    let follow_cfg = RolloutFollowConfig {
+        server: Some(fleet.url.clone()),
+        initial_since_seq: None,
+        interval_ms: 50,
+        max_polls: Some(6),
+    };
+
+    let mut requested_cursors = Vec::new();
+    let mut sleep_step = 0_u64;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut driver_error: Option<String> = None;
+
+    let exit_code = run_follow_loop(
+        &follow_cfg,
+        |since_seq| {
+            requested_cursors.push(since_seq);
+            client.rollout_status_since(since_seq)
+        },
+        |_interval| {
+            sleep_step += 1;
+            let step_result: Result<(), String> = match sleep_step {
+                // Between poll 1 & poll 2: trigger 2 live transitions (seq 4, 5).
+                1 => (|| {
+                    let (st1, _) = client.request(
+                        "POST",
+                        "/v1/fleet/watchdog-probe",
+                        Some(&unhealthy_probe),
+                    )?;
+                    if st1 != 200 {
+                        return Err(format!("probe 1 failed with HTTP {st1}"));
+                    }
+                    dispatcher
+                        .tick(base_ms + 2_000)
+                        .map_err(|e| e.to_string())?;
+                    let (st2, _) =
+                        client.request("POST", "/v1/fleet/watchdog-probe", Some(&healthy_probe))?;
+                    if st2 != 200 {
+                        return Err(format!("probe 2 failed with HTTP {st2}"));
+                    }
+                    dispatcher
+                        .tick(base_ms + 3_000)
+                        .map_err(|e| e.to_string())?;
+                    Ok(())
+                })(),
+                // Between poll 2 & poll 3: idle (no new transitions).
+                2 => Ok(()),
+                // Between poll 3 & poll 4: drive 75 transitions -> total 80, evicting seq 1..=16.
+                3 => (|| {
+                    for idx in 0..75_u64 {
+                        let (st, _) = client.request(
+                            "POST",
+                            "/v1/fleet/watchdog-probe",
+                            Some(&healthy_probe),
+                        )?;
+                        if st != 200 {
+                            return Err(format!("eviction probe {idx} failed with HTTP {st}"));
+                        }
+                        dispatcher
+                            .tick(base_ms + 10_000 + idx * 100)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Ok(())
+                })(),
+                // Between poll 4 & poll 5: idle after gap resync (must stay silent & not repeat warning).
+                4 => Ok(()),
+                // Between poll 5 & poll 6: drive 1 new transition (seq 81) after resync.
+                5 => (|| {
+                    let (st, _) =
+                        client.request("POST", "/v1/fleet/watchdog-probe", Some(&healthy_probe))?;
+                    if st != 200 {
+                        return Err(format!("post-resync probe failed with HTTP {st}"));
+                    }
+                    dispatcher
+                        .tick(base_ms + 30_000)
+                        .map_err(|e| e.to_string())?;
+                    Ok(())
+                })(),
+                _ => Ok(()),
+            };
+            if let Err(err) = step_result {
+                driver_error = Some(err);
+            }
+        },
+        &mut stdout,
+        &mut stderr,
+    );
+    assert!(driver_error.is_none(), "driver error: {driver_error:?}");
+    assert_eq!(exit_code, super::super::EXIT_OK);
+    assert_eq!(
+        requested_cursors,
+        vec![None, Some(3), Some(5), Some(5), Some(80), Some(80)]
+    );
+
+    let extract_new_seqs = |line: &serde_json::Value| -> Vec<u64> {
+        line.get("new_transitions")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.get("seq").and_then(serde_json::Value::as_u64))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let stdout_str = String::from_utf8(stdout)?;
+    let emitted: Vec<serde_json::Value> = stdout_str
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<_>, _>>()?;
+    // Polls 3 and 5 were idle and produced zero stdout lines.
+    assert_eq!(
+        emitted.len(),
+        4,
+        "expected 4 emitted NDJSON lines (polls 1, 2, 4, 6), got {}",
+        emitted.len()
+    );
+
+    // Poll 1: initial snapshot + seq 1..=3.
+    let p1 = emitted.first().ok_or("missing poll 1 line")?;
+    assert_eq!(
+        p1.get("schema"),
+        Some(&serde_json::json!(ROLLOUT_STATUS_STREAM_SCHEMA))
+    );
+    assert_eq!(p1.get("poll"), Some(&serde_json::json!(1)));
+    assert_eq!(p1.get("cursor_seq"), Some(&serde_json::json!(3)));
+    assert_eq!(
+        p1.get("cursor_gap_detected"),
+        Some(&serde_json::json!(false))
+    );
+    assert_eq!(extract_new_seqs(p1), vec![1, 2, 3]);
+
+    // Poll 2: incremental seq 4..=5.
+    let p2 = emitted.get(1).ok_or("missing poll 2 line")?;
+    assert_eq!(p2.get("poll"), Some(&serde_json::json!(2)));
+    assert_eq!(p2.get("requested_since_seq"), Some(&serde_json::json!(3)));
+    assert_eq!(p2.get("cursor_seq"), Some(&serde_json::json!(5)));
+    assert_eq!(
+        p2.get("cursor_gap_detected"),
+        Some(&serde_json::json!(false))
+    );
+    assert_eq!(extract_new_seqs(p2), vec![4, 5]);
+
+    // Poll 4: ring eviction -> cursor_gap_detected: true, retained 17..=80, cursor resyncs to 80.
+    let p4 = emitted.get(2).ok_or("missing poll 4 line")?;
+    assert_eq!(p4.get("poll"), Some(&serde_json::json!(4)));
+    assert_eq!(p4.get("requested_since_seq"), Some(&serde_json::json!(5)));
+    assert_eq!(p4.get("cursor_seq"), Some(&serde_json::json!(80)));
+    assert_eq!(
+        p4.get("cursor_gap_detected"),
+        Some(&serde_json::json!(true))
+    );
+    assert_eq!(extract_new_seqs(p4), (17..=80_u64).collect::<Vec<_>>());
+
+    // Poll 6: clean incremental delivery after resync -> seq 81 with cursor_gap_detected: false.
+    let p6 = emitted.get(3).ok_or("missing poll 6 line")?;
+    assert_eq!(p6.get("poll"), Some(&serde_json::json!(6)));
+    assert_eq!(p6.get("requested_since_seq"), Some(&serde_json::json!(80)));
+    assert_eq!(p6.get("cursor_seq"), Some(&serde_json::json!(81)));
+    assert_eq!(
+        p6.get("cursor_gap_detected"),
+        Some(&serde_json::json!(false))
+    );
+    assert_eq!(extract_new_seqs(p6), vec![81]);
+
+    // Stderr contains exactly ONE gap warning (not repeated on poll 5 or poll 6).
+    let stderr_str = String::from_utf8(stderr)?;
+    let stderr_lines: Vec<&str> = stderr_str.lines().collect();
+    assert_eq!(
+        stderr_lines.len(),
+        1,
+        "expected exactly one cursor gap warning on stderr: {stderr_lines:?}"
+    );
+    let warning = stderr_lines.first().copied().unwrap_or("");
+    assert!(warning.contains("warning: rollout transition cursor gap detected"));
+    assert!(warning.contains("requested since_seq=5"));
+    assert!(warning.contains("earliest retained seq=17"));
+    assert!(warning.contains("resynced cursor_seq=80"));
+
+    // End-to-end CLI dispatch `kiln-fleet rollout-status --follow --interval-ms 50 --max-polls 4`.
+    assert_eq!(
+        super::super::main_with(&super::args(&[
+            "rollout-status",
+            "--follow",
+            "--interval-ms",
+            "50",
+            "--max-polls",
+            "4",
+            "--server",
+            &fleet.url,
+        ])),
+        super::super::EXIT_OK
+    );
+
+    // Unreachable server fails closed immediately with EXIT_REFUSED.
+    assert_eq!(
+        super::super::main_with(&super::args(&[
+            "rollout-status",
+            "--follow",
+            "--interval-ms",
+            "50",
+            "--max-polls",
+            "2",
+            "--server",
+            "http://127.0.0.1:9",
+        ])),
+        super::super::EXIT_REFUSED
     );
     Ok(())
 }

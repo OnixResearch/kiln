@@ -1039,35 +1039,145 @@ pub(in crate::service::cmd) fn run_watchdog_probes(
     super::super::transport::call(&parsed, "GET", "/v1/fleet/watchdog-probes".to_owned(), None)
 }
 
+#[derive(Debug, PartialEq)]
+pub(in crate::service::cmd) enum RolloutStatusCommand {
+    Once(super::super::args::ParsedRequest),
+    Follow(super::super::live::rollout_follow::RolloutFollowConfig),
+}
+
+fn parse_strict_u64_flag(
+    parsed: &super::super::args::Flags,
+    name: &str,
+) -> Result<u64, super::super::args::Usage> {
+    let raw = super::super::args::required(parsed, name)?;
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(super::super::args::Usage(format!(
+            "{name} must be a non-negative integer"
+        )));
+    }
+    raw.parse::<u64>()
+        .map_err(|_| super::super::args::Usage(format!("{name} must be a non-negative integer")))
+}
+
+fn parse_bounded_u64_flag(
+    parsed: &super::super::args::Flags,
+    name: &str,
+    min: u64,
+    max: u64,
+) -> Result<u64, super::super::args::Usage> {
+    let value = parse_strict_u64_flag(parsed, name)?;
+    if !(min..=max).contains(&value) {
+        return Err(super::super::args::Usage(format!(
+            "{name} must be between {min} and {max}"
+        )));
+    }
+    Ok(value)
+}
+
+pub(in crate::service::cmd) fn parse_rollout_status_command(
+    arguments: &[String],
+) -> Result<RolloutStatusCommand, super::super::args::Usage> {
+    let mut parsed = super::super::args::Flags::new();
+    let mut follow = false;
+    let mut iterator = arguments.iter();
+    while let Some(name) = iterator.next() {
+        match name.as_str() {
+            "--follow" => {
+                if follow {
+                    return Err(super::super::args::Usage("--follow is repeated".into()));
+                }
+                follow = true;
+            }
+            "--since-seq" | "--interval-ms" | "--max-polls" | "--server" => {
+                super::super::args::insert_unique_flag(&mut parsed, name.as_str(), &mut iterator)?;
+            }
+            other => {
+                return Err(super::super::args::Usage(format!(
+                    "unknown argument {other}"
+                )));
+            }
+        }
+    }
+
+    let since_seq = if parsed.contains_key("--since-seq") {
+        Some(parse_strict_u64_flag(&parsed, "--since-seq")?)
+    } else {
+        None
+    };
+
+    if !follow {
+        if parsed.contains_key("--interval-ms") {
+            return Err(super::super::args::Usage(
+                "--interval-ms requires --follow".into(),
+            ));
+        }
+        if parsed.contains_key("--max-polls") {
+            return Err(super::super::args::Usage(
+                "--max-polls requires --follow".into(),
+            ));
+        }
+        let path = match since_seq {
+            Some(seq) => format!("/v1/fleet/rollout/status?since_seq={seq}"),
+            None => "/v1/fleet/rollout/status".to_owned(),
+        };
+        return Ok(RolloutStatusCommand::Once(
+            super::super::args::ParsedRequest {
+                server: parsed.get("--server").cloned(),
+                method: "GET",
+                path,
+                body: None,
+            },
+        ));
+    }
+
+    let interval_ms = if parsed.contains_key("--interval-ms") {
+        parse_bounded_u64_flag(
+            &parsed,
+            "--interval-ms",
+            super::super::live::rollout_follow::MIN_FOLLOW_INTERVAL_MS,
+            super::super::live::rollout_follow::MAX_FOLLOW_INTERVAL_MS,
+        )?
+    } else {
+        super::super::live::rollout_follow::DEFAULT_FOLLOW_INTERVAL_MS
+    };
+    let max_polls = if parsed.contains_key("--max-polls") {
+        Some(parse_bounded_u64_flag(
+            &parsed,
+            "--max-polls",
+            super::super::live::rollout_follow::MIN_FOLLOW_MAX_POLLS,
+            super::super::live::rollout_follow::MAX_FOLLOW_MAX_POLLS,
+        )?)
+    } else {
+        None
+    };
+
+    Ok(RolloutStatusCommand::Follow(
+        super::super::live::rollout_follow::RolloutFollowConfig {
+            server: parsed.get("--server").cloned(),
+            initial_since_seq: since_seq,
+            interval_ms,
+            max_polls,
+        },
+    ))
+}
+
+#[cfg(test)]
 pub(in crate::service::cmd) fn parse_rollout_status(
     arguments: &[String],
 ) -> Result<super::super::args::ParsedRequest, super::super::args::Usage> {
-    let parsed = super::super::args::flags(arguments, &[], &["--since-seq", "--server"])?;
-    let path = if parsed.contains_key("--since-seq") {
-        let raw = super::super::args::required(&parsed, "--since-seq")?;
-        if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err(super::super::args::Usage(
-                "--since-seq must be a non-negative integer".into(),
-            ));
-        }
-        let since_seq = raw.parse::<u64>().map_err(|_| {
-            super::super::args::Usage("--since-seq must be a non-negative integer".into())
-        })?;
-        format!("/v1/fleet/rollout/status?since_seq={since_seq}")
-    } else {
-        "/v1/fleet/rollout/status".to_owned()
-    };
-    Ok(super::super::args::ParsedRequest {
-        server: parsed.get("--server").cloned(),
-        method: "GET",
-        path,
-        body: None,
-    })
+    match parse_rollout_status_command(arguments)? {
+        RolloutStatusCommand::Once(request) => Ok(request),
+        RolloutStatusCommand::Follow(_) => Err(super::super::args::Usage(
+            "--follow is not supported in single-shot mode".into(),
+        )),
+    }
 }
 
 pub(in crate::service::cmd) fn run_rollout_status(
     arguments: &[String],
 ) -> Result<i32, super::super::args::Usage> {
-    let request = parse_rollout_status(arguments)?;
-    super::super::transport::execute_parsed(request)
+    match parse_rollout_status_command(arguments)? {
+        RolloutStatusCommand::Once(request) => super::super::transport::execute_parsed(request),
+        RolloutStatusCommand::Follow(config) => super::super::live::rollout_follow::run(&config),
+    }
 }

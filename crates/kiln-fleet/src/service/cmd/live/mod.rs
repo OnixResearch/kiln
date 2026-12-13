@@ -1,6 +1,7 @@
 //! Live status reporting and dashboard rendering.
 
 pub(super) mod monitor;
+pub(super) mod rollout_follow;
 
 fn array_len(value: &serde_json::Value, pointer: &str) -> usize {
     value
