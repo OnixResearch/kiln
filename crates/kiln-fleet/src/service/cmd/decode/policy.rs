@@ -15,6 +15,13 @@ pub(in crate::service::cmd) fn parse_config_reload(
     let autonomous_reconcile =
         super::super::args::strict_bool_flag(&scanned.flags, "--autonomous-reconcile")?;
     let auto_remediate = super::super::args::strict_bool_flag(&scanned.flags, "--auto-remediate")?;
+    let autonomous_rollout_enabled =
+        super::super::args::strict_bool_flag(&scanned.flags, "--autonomous-rollout")?;
+    let autonomous_rollout_checkout = scanned
+        .flags
+        .get("--autonomous-rollout-checkout")
+        .map(|raw| validate_rollout_checkout_arg(raw))
+        .transpose()?;
     let tick_ms = if scanned.flags.contains_key("--tick-ms") {
         let value = super::super::args::number(&scanned.flags, "--tick-ms")?;
         if !(kiln_fleet_core::live_policy::MIN_TICK_MS..=kiln_fleet_core::live_policy::MAX_TICK_MS)
@@ -31,7 +38,14 @@ pub(in crate::service::cmd) fn parse_config_reload(
         None
     };
     let server = scanned.flags.get("--server").cloned();
-    let body = build_reload_body(scanned, autonomous_reconcile, auto_remediate, tick_ms);
+    let body = build_reload_body(
+        scanned,
+        autonomous_reconcile,
+        auto_remediate,
+        autonomous_rollout_enabled,
+        autonomous_rollout_checkout,
+        tick_ms,
+    );
     Ok(super::super::args::ParsedRequest {
         server,
         method: "POST",
@@ -44,6 +58,8 @@ fn scan_reload_args(arguments: &[String]) -> Result<ScannedReload, super::super:
     const VALUE_FLAGS: &[&str] = &[
         "--autonomous-reconcile",
         "--auto-remediate",
+        "--autonomous-rollout",
+        "--autonomous-rollout-checkout",
         "--tick-ms",
         "--server",
     ];
@@ -113,6 +129,23 @@ fn validate_audience_arg(value: &str) -> Result<String, super::super::args::Usag
     Ok(value.to_owned())
 }
 
+fn validate_rollout_checkout_arg(value: &str) -> Result<String, super::super::args::Usage> {
+    let path = std::path::Path::new(value);
+    let has_parent = path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir));
+    if !path.is_absolute()
+        || has_parent
+        || !kiln_fleet_core::live_policy::is_valid_rollout_checkout_path(value)
+    {
+        return Err(super::super::args::Usage(
+            "--autonomous-rollout-checkout must be a bounded absolute path without `..` or NUL/control chars"
+                .into(),
+        ));
+    }
+    Ok(value.to_owned())
+}
+
 fn parse_slot_entry(
     raw: &str,
     seen_machines: &mut std::collections::BTreeSet<String>,
@@ -151,6 +184,8 @@ fn build_reload_body(
     scanned: ScannedReload,
     autonomous_reconcile: Option<bool>,
     auto_remediate: Option<bool>,
+    autonomous_rollout_enabled: Option<bool>,
+    autonomous_rollout_checkout: Option<String>,
     tick_ms: Option<u64>,
 ) -> serde_json::Value {
     let mut body = serde_json::json!({});
@@ -169,6 +204,18 @@ fn build_reload_body(
         }
         if let Some(is_enabled) = auto_remediate {
             object.insert("auto_remediate".into(), serde_json::json!(is_enabled));
+        }
+        if let Some(is_enabled) = autonomous_rollout_enabled {
+            object.insert(
+                "autonomous_rollout_enabled".into(),
+                serde_json::json!(is_enabled),
+            );
+        }
+        if let Some(checkout) = autonomous_rollout_checkout {
+            object.insert(
+                "autonomous_rollout_checkout".into(),
+                serde_json::json!(checkout),
+            );
         }
         if let Some(value) = tick_ms {
             object.insert("tick_ms".into(), serde_json::json!(value));

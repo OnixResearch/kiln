@@ -1314,3 +1314,122 @@ fn http_canary_plan_live_fleet_blocks_fenced_and_offline_hosts_fail_closed() -> 
     );
     Ok(())
 }
+
+#[test]
+fn http_and_mcp_config_reload_wire_autonomous_rollout_and_reject_invalid_checkout() -> TestResult {
+    let fleet = spawn_loopback_fleet()?;
+    let initial = fleet.service.live_policy_snapshot();
+    assert!(!initial.autonomous_rollout_enabled);
+    assert_eq!(initial.autonomous_rollout_checkout, None);
+    assert_eq!(initial.generation, 0);
+
+    let client = crate::client::ApiClient::new(&fleet.url)?;
+
+    // 1. Direct HTTP POST /v1/config/reload rejects relative, traversal, and NUL paths fail-closed (HTTP 400).
+    for bad_checkout in ["", "relative/path", "/tmp/../etc", "/tmp/bad\0path"] {
+        let (status, body) = client.request(
+            "POST",
+            "/v1/config/reload",
+            Some(&serde_json::json!({
+                "autonomous_rollout_enabled": true,
+                "autonomous_rollout_checkout": bad_checkout
+            })),
+        )?;
+        assert_eq!(
+            status, 400,
+            "expected HTTP 400 for invalid checkout {bad_checkout:?}, got {status}: {body}"
+        );
+        let unchanged = fleet.service.live_policy_snapshot();
+        assert_eq!(unchanged.generation, 0);
+        assert!(!unchanged.autonomous_rollout_enabled);
+        assert_eq!(unchanged.autonomous_rollout_checkout, None);
+    }
+
+    // 2. MCP tools/list exposes both autonomous_rollout fields on kiln_config_reload.
+    let mut server = super::super::McpServer::new(client, Some("antigravity".to_owned()));
+    let listed = mcp_rpc(&mut server, 1, "tools/list", serde_json::json!({}))?;
+    let reload_entry = listed
+        .pointer("/result/tools")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|tools| {
+            tools.iter().find(|t| {
+                t.get("name").and_then(serde_json::Value::as_str) == Some("kiln_config_reload")
+            })
+        })
+        .ok_or("missing kiln_config_reload in MCP tools/list")?;
+    assert!(
+        reload_entry
+            .pointer("/inputSchema/properties/autonomous_rollout_enabled")
+            .is_some(),
+        "kiln_config_reload schema missing autonomous_rollout_enabled"
+    );
+    assert!(
+        reload_entry
+            .pointer("/inputSchema/properties/autonomous_rollout_checkout")
+            .is_some(),
+        "kiln_config_reload schema missing autonomous_rollout_checkout"
+    );
+
+    // 3. MCP kiln_config_reload enables rollout with a valid absolute checkout path.
+    let enable_call = mcp_rpc(
+        &mut server,
+        2,
+        "tools/call",
+        serde_json::json!({
+            "name": "kiln_config_reload",
+            "arguments": {
+                "autonomous_rollout_enabled": true,
+                "autonomous_rollout_checkout": "/var/lib/kiln/onix-core"
+            }
+        }),
+    )?;
+    assert_eq!(
+        enable_call.pointer("/result/isError"),
+        Some(&serde_json::json!(false)),
+        "kiln_config_reload enable failed: {enable_call}"
+    );
+    assert_eq!(
+        enable_call.pointer("/result/structuredContent/status"),
+        Some(&serde_json::json!(200))
+    );
+    assert_eq!(
+        enable_call.pointer("/result/structuredContent/response/policy/autonomous_rollout_enabled"),
+        Some(&serde_json::json!(true))
+    );
+    assert_eq!(
+        enable_call
+            .pointer("/result/structuredContent/response/policy/autonomous_rollout_checkout"),
+        Some(&serde_json::json!("/var/lib/kiln/onix-core"))
+    );
+    let after_enable = fleet.service.live_policy_snapshot();
+    assert_eq!(after_enable.generation, 1);
+    assert!(after_enable.autonomous_rollout_enabled);
+    assert_eq!(
+        after_enable.autonomous_rollout_checkout.as_deref(),
+        Some("/var/lib/kiln/onix-core")
+    );
+
+    // 4. MCP kiln_config_reload can disable rollout and clear checkout back to null.
+    let disable_call = mcp_rpc(
+        &mut server,
+        3,
+        "tools/call",
+        serde_json::json!({
+            "name": "kiln_config_reload",
+            "arguments": {
+                "autonomous_rollout_enabled": false,
+                "autonomous_rollout_checkout": null
+            }
+        }),
+    )?;
+    assert_eq!(
+        disable_call.pointer("/result/isError"),
+        Some(&serde_json::json!(false)),
+        "kiln_config_reload disable failed: {disable_call}"
+    );
+    let after_disable = fleet.service.live_policy_snapshot();
+    assert_eq!(after_disable.generation, 2);
+    assert!(!after_disable.autonomous_rollout_enabled);
+    assert_eq!(after_disable.autonomous_rollout_checkout, None);
+    Ok(())
+}

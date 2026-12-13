@@ -79,9 +79,38 @@ pub struct AutonomousRolloutState {
         std::collections::VecDeque<kiln_fleet_core::canary_rollout::WatchdogGateEvaluation>,
     /// Optional queued tick input consumed on the next enabled `Dispatcher::tick`.
     pub pending_input: Option<RolloutTickInput>,
+    /// Last live-policy generation synced into `enabled` and `watched_checkout`.
+    pub synced_live_policy_generation: u64,
 }
 
 impl AutonomousRolloutState {
+    #[must_use]
+    pub(super) fn from_live_policy(policy: &kiln_fleet_core::live_policy::LivePolicyState) -> Self {
+        Self {
+            enabled: policy.autonomous_rollout_enabled,
+            watched_checkout: policy
+                .autonomous_rollout_checkout
+                .as_deref()
+                .map(std::path::PathBuf::from),
+            synced_live_policy_generation: policy.generation,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn sync_from_live_policy(
+        &mut self,
+        policy: &kiln_fleet_core::live_policy::LivePolicyState,
+    ) {
+        if policy.generation != self.synced_live_policy_generation {
+            self.enabled = policy.autonomous_rollout_enabled;
+            self.watched_checkout = policy
+                .autonomous_rollout_checkout
+                .as_deref()
+                .map(std::path::PathBuf::from);
+            self.synced_live_policy_generation = policy.generation;
+        }
+    }
+
     fn record_watchdog_evaluation(
         &mut self,
         evaluation: kiln_fleet_core::canary_rollout::WatchdogGateEvaluation,
@@ -214,50 +243,63 @@ impl super::Dispatcher {
     ///
     /// No-op unless [`AutonomousRolloutState::enabled`] is `true`.
     pub(super) fn autonomous_rollout_step(&mut self, now_ms: u64, is_autonomous_reconcile: bool) {
-        if !self.rollout_state.enabled {
-            return;
-        }
-        let input = if let Some(queued) = self.rollout_state.pending_input.take() {
-            queued
-        } else if let Some(checkout) = self.rollout_state.watched_checkout.clone() {
-            match super::vcs_watch::observe_checkout_head_rev(&checkout) {
-                Ok(rev) => RolloutTickInput {
-                    target_rev: Some(rev),
-                    ..RolloutTickInput::default()
-                },
-                Err(error) => {
-                    self.rollout_state.vcs_watch_errors_total =
-                        self.rollout_state.vcs_watch_errors_total.saturating_add(1);
-                    crate::log::warn(
-                        "dispatch.autonomous_rollout_vcs_watch_failed",
-                        serde_json::json!({
-                            "observed_ms": now_ms,
-                            "checkout": checkout.display().to_string(),
-                            "error": error.to_string(),
-                        }),
-                    );
-                    return;
-                }
-            }
-        } else if is_autonomous_reconcile {
-            let Some(detected_rev) = detect_latest_target_rev(&mut self.store) else {
-                return;
-            };
-            RolloutTickInput {
-                target_rev: Some(detected_rev),
+        run_autonomous_rollout_step(
+            &self.service,
+            &mut self.rollout_state,
+            &mut self.store,
+            now_ms,
+            is_autonomous_reconcile,
+        );
+    }
+}
+
+pub(super) fn run_autonomous_rollout_step(
+    service: &crate::api::Service,
+    state: &mut AutonomousRolloutState,
+    store: &mut kiln_implementer::Implementer,
+    now_ms: u64,
+    is_autonomous_reconcile: bool,
+) {
+    if !state.enabled {
+        return;
+    }
+    let input = if let Some(queued) = state.pending_input.take() {
+        queued
+    } else if let Some(checkout) = state.watched_checkout.clone() {
+        match super::vcs_watch::observe_checkout_head_rev(&checkout) {
+            Ok(rev) => RolloutTickInput {
+                target_rev: Some(rev),
                 ..RolloutTickInput::default()
+            },
+            Err(error) => {
+                state.vcs_watch_errors_total = state.vcs_watch_errors_total.saturating_add(1);
+                crate::log::warn(
+                    "dispatch.autonomous_rollout_vcs_watch_failed",
+                    serde_json::json!({
+                        "observed_ms": now_ms,
+                        "checkout": checkout.display().to_string(),
+                        "error": error.to_string(),
+                    }),
+                );
+                return;
             }
-        } else {
+        }
+    } else if is_autonomous_reconcile {
+        let Some(detected_rev) = detect_latest_target_rev(store) else {
             return;
         };
-        if let Err(error) =
-            run_autonomous_rollout_reconcile(&self.service, &mut self.rollout_state, &input, now_ms)
-        {
-            crate::log::warn(
-                "dispatch.autonomous_rollout_failed",
-                serde_json::json!({ "observed_ms": now_ms, "error": error }),
-            );
+        RolloutTickInput {
+            target_rev: Some(detected_rev),
+            ..RolloutTickInput::default()
         }
+    } else {
+        return;
+    };
+    if let Err(error) = run_autonomous_rollout_reconcile(service, state, &input, now_ms) {
+        crate::log::warn(
+            "dispatch.autonomous_rollout_failed",
+            serde_json::json!({ "observed_ms": now_ms, "error": error }),
+        );
     }
 }
 
@@ -1284,6 +1326,148 @@ mod tests {
         assert!(fleet.dispatcher.last_speculative_rev().is_none());
         assert_eq!(fleet.dispatcher.rollout_state().speculative_plans_total, 0);
         assert_eq!(fleet.dispatcher.rollout_state().vcs_watch_errors_total, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn config_reload_dynamically_enables_updates_and_disables_vcs_watched_dispatcher_tick()
+    -> TestResult {
+        let mut fleet = spawn_multi_arch_dispatcher()?;
+        let now_ms = 1_770_000_000_000;
+        report_healthy_host(&fleet.service, "britton-desktop", "base-rev", 10, now_ms)?;
+        report_healthy_host(&fleet.service, "aspen1", "base-rev", 52, now_ms)?;
+        report_healthy_host(&fleet.service, "aspen2", "base-rev", 41, now_ms)?;
+        report_healthy_host(&fleet.service, "britton-mac-pro", "base-rev", 18, now_ms)?;
+
+        // 1. Defaults are false / None with zero surprise side effects on tick().
+        let initial = fleet.service.live_policy_snapshot();
+        assert!(!initial.autonomous_rollout_enabled);
+        assert_eq!(initial.autonomous_rollout_checkout, None);
+        assert!(!fleet.dispatcher.rollout_state().enabled);
+        assert_eq!(fleet.dispatcher.watched_checkout(), None);
+
+        let repo_dir = tempfile::tempdir()?;
+        let git_dir = repo_dir.path().join(".git");
+        std::fs::create_dir_all(git_dir.join("refs/heads"))?;
+        let commit1 = "cccccccccccccccccccccccccccccccccccccccc";
+        let commit2 = "dddddddddddddddddddddddddddddddddddddddd";
+        let commit3 = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n")?;
+        std::fs::write(git_dir.join("refs/heads/main"), format!("{commit1}\n"))?;
+
+        // 2. Invalid checkout paths on POST /v1/config/reload fail closed with HTTP 400.
+        let principal = super::coordinator_principal(&fleet.service.config.machine);
+        for bad_checkout in ["relative/path", "/tmp/../etc", "/tmp/bad\0path", ""] {
+            let req = crate::http::Request::new(
+                "POST".to_owned(),
+                "/v1/config/reload".to_owned(),
+                None,
+                serde_json::to_vec(&serde_json::json!({
+                    "autonomous_rollout_enabled": true,
+                    "autonomous_rollout_checkout": bad_checkout
+                }))?,
+            );
+            let resp = fleet
+                .service
+                .route_with_principal(&principal, &req, now_ms + 100);
+            assert_eq!(
+                resp.status, 400,
+                "expected HTTP 400 for invalid checkout {bad_checkout:?}, got {}: {}",
+                resp.status, resp.body
+            );
+            assert_eq!(fleet.service.live_policy_snapshot().generation, 0);
+        }
+
+        // 3. Valid POST /v1/config/reload enables VCS-watched rollout; next tick detects commit1!
+        let reload_on = route_operator_post(
+            &fleet.service,
+            "/v1/config/reload",
+            &serde_json::json!({
+                "autonomous_rollout_enabled": true,
+                "autonomous_rollout_checkout": repo_dir.path().to_string_lossy()
+            }),
+            now_ms + 500,
+        )?;
+        assert_eq!(
+            reload_on.pointer("/policy/autonomous_rollout_enabled"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            reload_on.pointer("/policy/autonomous_rollout_checkout"),
+            Some(&serde_json::json!(repo_dir.path().to_string_lossy()))
+        );
+        let snap1 = fleet.service.live_policy_snapshot();
+        assert_eq!(snap1.generation, 1);
+        assert!(snap1.autonomous_rollout_enabled);
+        assert_eq!(
+            snap1.autonomous_rollout_checkout.as_deref(),
+            Some(repo_dir.path().to_string_lossy().as_ref())
+        );
+
+        let _ = fleet.dispatcher.tick(now_ms + 1_000)?;
+        assert!(fleet.dispatcher.rollout_state().enabled);
+        assert_eq!(fleet.dispatcher.watched_checkout(), Some(repo_dir.path()));
+        assert_eq!(fleet.dispatcher.last_speculative_rev(), Some(commit1));
+        assert_eq!(fleet.dispatcher.rollout_state().speculative_plans_total, 1);
+
+        // Duplicate tick on commit1 deduplicates cleanly.
+        let _ = fleet.dispatcher.tick(now_ms + 2_000)?;
+        assert_eq!(fleet.dispatcher.rollout_state().speculative_plans_total, 1);
+        assert_eq!(
+            fleet
+                .dispatcher
+                .rollout_state()
+                .speculative_dedup_skips_total,
+            1
+        );
+
+        // 4. Reload disables rollout dynamically -> advancing HEAD to commit2 does NOT plan.
+        let _ = route_operator_post(
+            &fleet.service,
+            "/v1/config/reload",
+            &serde_json::json!({ "autonomous_rollout_enabled": false }),
+            now_ms + 2_500,
+        )?;
+        std::fs::write(git_dir.join("refs/heads/main"), format!("{commit2}\n"))?;
+        let _ = fleet.dispatcher.tick(now_ms + 3_000)?;
+        assert!(!fleet.dispatcher.rollout_state().enabled);
+        assert_eq!(fleet.dispatcher.last_speculative_rev(), Some(commit1));
+        assert_eq!(fleet.dispatcher.rollout_state().speculative_plans_total, 1);
+
+        // 5. Re-enabling preserves checkout and picks up commit2 on the very next tick.
+        let _ = route_operator_post(
+            &fleet.service,
+            "/v1/config/reload",
+            &serde_json::json!({ "autonomous_rollout_enabled": true }),
+            now_ms + 3_500,
+        )?;
+        let _ = fleet.dispatcher.tick(now_ms + 4_000)?;
+        assert!(fleet.dispatcher.rollout_state().enabled);
+        assert_eq!(fleet.dispatcher.watched_checkout(), Some(repo_dir.path()));
+        assert_eq!(fleet.dispatcher.last_speculative_rev(), Some(commit2));
+        assert_eq!(fleet.dispatcher.rollout_state().speculative_plans_total, 2);
+
+        // 6. Clearing checkout to null keeps enabled=true for queued intents only.
+        let _ = route_operator_post(
+            &fleet.service,
+            "/v1/config/reload",
+            &serde_json::json!({ "autonomous_rollout_checkout": null }),
+            now_ms + 4_500,
+        )?;
+        std::fs::write(git_dir.join("refs/heads/main"), format!("{commit3}\n"))?;
+        let _ = fleet.dispatcher.tick(now_ms + 5_000)?;
+        assert!(fleet.dispatcher.rollout_state().enabled);
+        assert_eq!(fleet.dispatcher.watched_checkout(), None);
+        assert_eq!(fleet.dispatcher.last_speculative_rev(), Some(commit2));
+        assert_eq!(fleet.dispatcher.rollout_state().speculative_plans_total, 2);
+
+        fleet.dispatcher.queue_rollout_tick_input(RolloutTickInput {
+            target_rev: Some(commit3.to_owned()),
+            ..RolloutTickInput::default()
+        });
+        let _ = fleet.dispatcher.tick(now_ms + 6_000)?;
+        assert_eq!(fleet.dispatcher.last_speculative_rev(), Some(commit3));
+        assert_eq!(fleet.dispatcher.rollout_state().speculative_plans_total, 3);
         Ok(())
     }
 }

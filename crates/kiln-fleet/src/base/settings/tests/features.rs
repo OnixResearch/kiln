@@ -197,6 +197,8 @@ fn live_sdlc_control_fields_are_optional_and_validated() -> Result<(), String> {
     let base = super::parse(&super::document())?;
     assert!(!base.autonomous_reconcile);
     assert!(!base.auto_remediate);
+    assert!(!base.autonomous_rollout_enabled);
+    assert_eq!(base.autonomous_rollout_checkout, None);
     assert_eq!(base.wal_mode, None);
     assert_eq!(base.autoscale_state_dir, None);
     assert!(base.cloud_hypervisor_endpoints.is_empty());
@@ -209,6 +211,16 @@ fn live_sdlc_control_fields_are_optional_and_validated() -> Result<(), String> {
         serde_json::json!(true),
     );
     super::set(&mut positive, "/auto_remediate", serde_json::json!(true));
+    super::set(
+        &mut positive,
+        "/autonomous_rollout_enabled",
+        serde_json::json!(true),
+    );
+    super::set(
+        &mut positive,
+        "/autonomous_rollout_checkout",
+        serde_json::json!("/var/lib/kiln/onix-core"),
+    );
     super::set(&mut positive, "/wal_mode", serde_json::json!(true));
     super::set(
         &mut positive,
@@ -228,12 +240,27 @@ fn live_sdlc_control_fields_are_optional_and_validated() -> Result<(), String> {
     let parsed = super::parse(&positive)?;
     assert!(parsed.autonomous_reconcile);
     assert!(parsed.auto_remediate);
+    assert!(parsed.autonomous_rollout_enabled);
+    assert_eq!(
+        parsed.autonomous_rollout_checkout,
+        Some(std::path::PathBuf::from("/var/lib/kiln/onix-core"))
+    );
     assert_eq!(parsed.wal_mode, Some(true));
     assert_eq!(
         parsed.autoscale_state_dir,
         Some(std::path::PathBuf::from("/var/lib/kiln/autoscale"))
     );
     assert_eq!(parsed.cloud_hypervisor_endpoints.len(), 1);
+
+    let mut enabled_without_checkout = super::document();
+    super::set(
+        &mut enabled_without_checkout,
+        "/autonomous_rollout_enabled",
+        serde_json::json!(true),
+    );
+    let parsed_without_checkout = super::parse(&enabled_without_checkout)?;
+    assert!(parsed_without_checkout.autonomous_rollout_enabled);
+    assert_eq!(parsed_without_checkout.autonomous_rollout_checkout, None);
 
     let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
     let cfg_path = dir.path().join("fleet.json");
@@ -246,6 +273,22 @@ fn live_sdlc_control_fields_are_optional_and_validated() -> Result<(), String> {
 }
 
 fn verify_invalid_sdlc_controls() {
+    for bad_checkout in [
+        "",
+        "relative/path",
+        "/tmp/../etc",
+        "/tmp/bad\0path",
+        "/tmp/bad\npath",
+    ] {
+        assert!(
+            super::is_refused(|value| super::set(
+                value,
+                "/autonomous_rollout_checkout",
+                serde_json::json!(bad_checkout)
+            )),
+            "expected invalid autonomous_rollout_checkout refusal for {bad_checkout:?}"
+        );
+    }
     assert!(super::is_refused(|value| super::set(
         value,
         "/autoscale_state_dir",

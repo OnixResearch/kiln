@@ -211,6 +211,18 @@ pub struct FleetConfig {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub auto_remediate: bool,
+    /// Opt-in autonomous speculative-build and watchdog-probe rollout loop during dispatch ticks.
+    #[serde(
+        default = "crate::runtime::default_false",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub autonomous_rollout_enabled: bool,
+    /// Optional local VCS checkout watched read-only when autonomous rollout is enabled.
+    #[serde(
+        default = "crate::runtime::default_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub autonomous_rollout_checkout: Option<std::path::PathBuf>,
     /// Explicit SQLite WAL mode override.
     #[serde(
         default = "crate::runtime::default_none",

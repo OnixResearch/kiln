@@ -10,6 +10,8 @@ impl crate::gateway::core::Service {
                 machine_slot_overrides: std::collections::BTreeMap::new(),
                 autonomous_reconcile: false,
                 auto_remediate: false,
+                autonomous_rollout_enabled: false,
+                autonomous_rollout_checkout: None,
                 tick_ms: None,
                 workload_identity_audiences: None,
                 updated_ms: 0,
@@ -63,6 +65,8 @@ impl crate::gateway::core::Service {
             machine_slots: Vec::new(),
             autonomous_reconcile: None,
             auto_remediate: None,
+            autonomous_rollout_enabled: None,
+            autonomous_rollout_checkout: None,
             tick_ms: None,
             workload_identity_audiences: None,
             reload_from_disk: true,
@@ -192,6 +196,19 @@ impl crate::gateway::core::Service {
             auto_remediate: inline_patch
                 .auto_remediate
                 .or(Some(disk_config.auto_remediate)),
+            autonomous_rollout_enabled: inline_patch
+                .autonomous_rollout_enabled
+                .or(Some(disk_config.autonomous_rollout_enabled)),
+            autonomous_rollout_checkout: inline_patch.autonomous_rollout_checkout.clone().or_else(
+                || {
+                    Some(
+                        disk_config
+                            .autonomous_rollout_checkout
+                            .as_ref()
+                            .map(|path| path.to_string_lossy().into_owned()),
+                    )
+                },
+            ),
             tick_ms: inline_patch.tick_ms.or(Some(disk_config.policy.tick_ms)),
             workload_identity_audiences: inline_patch
                 .workload_identity_audiences
@@ -284,7 +301,10 @@ impl crate::gateway::core::Service {
         let outcome = match implementer.fleet_watch_since(*last_rv) {
             Ok(outcome) => outcome,
             Err(error) => {
-                crate::log::warn("watch.publish_failed", serde_json::json!({ "error": error }));
+                crate::log::warn(
+                    "watch.publish_failed",
+                    serde_json::json!({ "error": error }),
+                );
                 return;
             }
         };

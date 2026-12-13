@@ -75,6 +75,8 @@ fn config_reload_entry() -> serde_json::Value {
                 },
                 "autonomous_reconcile": { "type": "boolean" },
                 "auto_remediate": { "type": "boolean" },
+                "autonomous_rollout_enabled": { "type": "boolean" },
+                "autonomous_rollout_checkout": { "type": ["string", "null"] },
                 "tick_ms": { "type": "integer", "minimum": 1000 },
                 "workload_identity_audiences": {
                     "type": "array",

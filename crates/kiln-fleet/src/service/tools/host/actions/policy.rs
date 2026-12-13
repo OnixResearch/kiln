@@ -37,6 +37,19 @@ fn build_reload_body(arguments: &serde_json::Value) -> Result<serde_json::Value,
             .ok_or("kiln_config_reload auto_remediate must be a boolean")?;
         object.insert("auto_remediate".into(), serde_json::json!(should_remediate));
     }
+    if let Some(raw_rollout) = arguments.get("autonomous_rollout_enabled") {
+        let is_rollout_enabled = raw_rollout
+            .as_bool()
+            .ok_or("kiln_config_reload autonomous_rollout_enabled must be a boolean")?;
+        object.insert(
+            "autonomous_rollout_enabled".into(),
+            serde_json::json!(is_rollout_enabled),
+        );
+    }
+    if let Some(raw_checkout) = arguments.get("autonomous_rollout_checkout") {
+        let checkout = parse_rollout_checkout(raw_checkout)?;
+        object.insert("autonomous_rollout_checkout".into(), checkout);
+    }
     if let Some(raw_tick) = arguments.get("tick_ms") {
         let tick_ms = parse_tick_ms(raw_tick)?;
         object.insert("tick_ms".into(), serde_json::json!(tick_ms));
@@ -135,4 +148,27 @@ fn parse_audiences(raw_audiences: &serde_json::Value) -> Result<Vec<serde_json::
         );
     }
     Ok(audiences.clone())
+}
+
+fn parse_rollout_checkout(raw_checkout: &serde_json::Value) -> Result<serde_json::Value, String> {
+    if raw_checkout.is_null() {
+        return Ok(serde_json::Value::Null);
+    }
+    let raw = raw_checkout
+        .as_str()
+        .ok_or("kiln_config_reload autonomous_rollout_checkout must be a string or null")?;
+    let path = std::path::Path::new(raw);
+    let has_parent = path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir));
+    if !path.is_absolute()
+        || has_parent
+        || !kiln_fleet_core::live_policy::is_valid_rollout_checkout_path(raw)
+    {
+        return Err(
+            "kiln_config_reload autonomous_rollout_checkout must be a bounded absolute path without `..` or NUL/control chars"
+                .to_owned(),
+        );
+    }
+    Ok(serde_json::json!(raw))
 }

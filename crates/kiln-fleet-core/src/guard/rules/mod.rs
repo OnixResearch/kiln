@@ -31,6 +31,35 @@ pub const MAX_MACHINE_LABEL_BYTES: usize = 128;
 /// Maximum UTF-8 byte length accepted for a single workload identity audience.
 pub const MAX_WORKLOAD_AUDIENCE_BYTES: usize = 256;
 
+/// Maximum UTF-8 byte length accepted for a watched VCS rollout checkout path.
+pub const MAX_ROLLOUT_CHECKOUT_PATH_BYTES: usize = 4_096;
+
+/// Validate a watched autonomous rollout VCS checkout path fail-closed.
+///
+/// Requires a bounded, non-empty absolute path starting with `/`, with no NUL
+/// bytes, ASCII control characters, backslashes, or `..` parent-directory
+/// path components.
+#[must_use]
+pub fn is_valid_rollout_checkout_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= MAX_ROLLOUT_CHECKOUT_PATH_BYTES
+        && path.starts_with('/')
+        && !path
+            .bytes()
+            .any(|byte| byte == 0 || byte.is_ascii_control())
+        && !path.contains('\\')
+        && !path.split('/').any(|segment| segment == "..")
+}
+
+fn deserialize_optional_checkout<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<alloc::string::String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
 /// One machine slot capacity override submitted in a [`LivePolicyPatch`].
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LiveMachineSlotOverride {
@@ -45,6 +74,13 @@ pub struct LivePolicyPatch {
     pub machine_slots: alloc::vec::Vec<LiveMachineSlotOverride>,
     pub autonomous_reconcile: Option<bool>,
     pub auto_remediate: Option<bool>,
+    pub autonomous_rollout_enabled: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_checkout"
+    )]
+    pub autonomous_rollout_checkout: Option<Option<alloc::string::String>>,
     pub tick_ms: Option<u64>,
     pub workload_identity_audiences: Option<alloc::vec::Vec<alloc::string::String>>,
     pub reload_from_disk: bool,
@@ -58,6 +94,8 @@ pub struct LivePolicyState {
     pub machine_slot_overrides: alloc::collections::BTreeMap<alloc::string::String, u32>,
     pub autonomous_reconcile: bool,
     pub auto_remediate: bool,
+    pub autonomous_rollout_enabled: bool,
+    pub autonomous_rollout_checkout: Option<alloc::string::String>,
     pub tick_ms: Option<u64>,
     pub workload_identity_audiences: Option<alloc::vec::Vec<alloc::string::String>>,
     pub updated_ms: u64,
@@ -117,6 +155,16 @@ pub fn validate_live_policy_patch(patch: &LivePolicyPatch) -> Result<(), crate::
 
     if let Some(audiences) = &patch.workload_identity_audiences {
         validate_audiences(audiences)?;
+    }
+
+    if let Some(Some(checkout)) = &patch.autonomous_rollout_checkout
+        && !is_valid_rollout_checkout_path(checkout)
+    {
+        return Err(crate::support::refusal(
+            "live_policy_invalid_patch",
+            "autonomous_rollout_checkout",
+            "autonomous_rollout_checkout must be a bounded absolute path without `..` or NUL/control chars",
+        ));
     }
 
     Ok(())
@@ -183,6 +231,13 @@ pub fn apply_live_policy_patch(
             .autonomous_reconcile
             .unwrap_or(current.autonomous_reconcile),
         auto_remediate: patch.auto_remediate.unwrap_or(current.auto_remediate),
+        autonomous_rollout_enabled: patch
+            .autonomous_rollout_enabled
+            .unwrap_or(current.autonomous_rollout_enabled),
+        autonomous_rollout_checkout: match &patch.autonomous_rollout_checkout {
+            Some(next_checkout) => next_checkout.clone(),
+            None => current.autonomous_rollout_checkout.clone(),
+        },
         tick_ms: patch.tick_ms.or(current.tick_ms),
         workload_identity_audiences: patch
             .workload_identity_audiences

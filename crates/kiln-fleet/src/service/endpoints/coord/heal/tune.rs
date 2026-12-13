@@ -1,5 +1,14 @@
 //! Live policy reload and compute pool autoscaling endpoints.
 
+fn deserialize_optional_checkout<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LivePolicyPatchBody {
@@ -12,6 +21,16 @@ struct LivePolicyPatchBody {
     is_autonomous_reconcile: Option<bool>,
     #[serde(default = "crate::runtime::default_none", rename = "auto_remediate")]
     is_auto_remediate: Option<bool>,
+    #[serde(
+        default = "crate::runtime::default_none",
+        rename = "autonomous_rollout_enabled"
+    )]
+    is_autonomous_rollout_enabled: Option<bool>,
+    #[serde(
+        default = "crate::runtime::default_none",
+        deserialize_with = "deserialize_optional_checkout"
+    )]
+    autonomous_rollout_checkout: Option<Option<String>>,
     #[serde(default = "crate::runtime::default_none")]
     tick_ms: Option<u64>,
     #[serde(default = "crate::runtime::default_none")]
@@ -49,10 +68,34 @@ const fn empty_live_policy_patch(
         machine_slots: Vec::new(),
         autonomous_reconcile: None,
         auto_remediate: None,
+        autonomous_rollout_enabled: None,
+        autonomous_rollout_checkout: None,
         tick_ms: None,
         workload_identity_audiences: None,
         reload_from_disk: should_reload_from_disk,
     }
+}
+
+fn validate_checkout_path_for_http(
+    checkout: &Option<Option<String>>,
+) -> Result<(), crate::gateway::core::ReplyErr> {
+    if let Some(Some(raw)) = checkout {
+        let path = std::path::Path::new(raw);
+        let has_parent = path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir));
+        if !path.is_absolute()
+            || has_parent
+            || !kiln_fleet_core::live_policy::is_valid_rollout_checkout_path(raw)
+        {
+            return Err(crate::gateway::core::err_reply(
+                400,
+                "live_policy_invalid_patch",
+                "autonomous_rollout_checkout must be a bounded absolute path without `..` or NUL/control chars",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn parse_live_policy_patch(
@@ -74,10 +117,13 @@ fn parse_live_policy_patch(
             format!("request body is invalid: {error}"),
         )
     })?;
+    validate_checkout_path_for_http(&parsed.autonomous_rollout_checkout)?;
     Ok(kiln_fleet_core::live_policy::LivePolicyPatch {
         machine_slots: parsed.machine_slots,
         autonomous_reconcile: parsed.is_autonomous_reconcile,
         auto_remediate: parsed.is_auto_remediate,
+        autonomous_rollout_enabled: parsed.is_autonomous_rollout_enabled,
+        autonomous_rollout_checkout: parsed.autonomous_rollout_checkout,
         tick_ms: parsed.tick_ms,
         workload_identity_audiences: parsed.workload_identity_audiences,
         reload_from_disk: parsed.should_reload_from_disk,
@@ -147,6 +193,8 @@ impl crate::gateway::core::Service {
                 "reload_from_disk": false,
                 "autonomous_reconcile": updated.autonomous_reconcile,
                 "auto_remediate": updated.auto_remediate,
+                "autonomous_rollout_enabled": updated.autonomous_rollout_enabled,
+                "autonomous_rollout_checkout": updated.autonomous_rollout_checkout,
                 "slot_override_count": updated.machine_slot_overrides.len(),
             }),
         );
@@ -175,6 +223,8 @@ impl crate::gateway::core::Service {
                 "reload_from_disk": patch.reload_from_disk,
                 "autonomous_reconcile": updated.autonomous_reconcile,
                 "auto_remediate": updated.auto_remediate,
+                "autonomous_rollout_enabled": updated.autonomous_rollout_enabled,
+                "autonomous_rollout_checkout": updated.autonomous_rollout_checkout,
                 "slot_override_count": updated.machine_slot_overrides.len(),
             }),
         );

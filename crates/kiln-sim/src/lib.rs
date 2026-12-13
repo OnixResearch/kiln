@@ -536,6 +536,7 @@ mod tests {
                                 tick_ms,
                                 workload_identity_audiences: audiences,
                                 reload_from_disk: rng.chance(1, 4),
+                                ..LivePolicyPatch::default()
                             },
                             true,
                         )

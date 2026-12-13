@@ -165,3 +165,48 @@ fn rejects_generation_overflow() {
         Err(ref d) if d.code == "live_policy_generation_overflow"
     ));
 }
+
+#[test]
+fn rejects_invalid_autonomous_rollout_checkout_paths() {
+    let oversized = alloc::format!("/{}", "a".repeat(super::MAX_ROLLOUT_CHECKOUT_PATH_BYTES));
+    for bad in [
+        "",
+        "relative/path",
+        "./checkout",
+        "../etc/passwd",
+        "/tmp/../etc",
+        "/tmp/..",
+        "/tmp/bad\0path",
+        "/tmp/bad\npath",
+        "/tmp\\..\\etc",
+        oversized.as_str(),
+    ] {
+        let patch = super::LivePolicyPatch {
+            autonomous_rollout_checkout: Some(Some(alloc::string::String::from(bad))),
+            ..super::LivePolicyPatch::default()
+        };
+        assert!(
+            matches!(
+                super::validate_live_policy_patch(&patch),
+                Err(ref d) if d.code == "live_policy_invalid_patch"
+                    && d.field == "autonomous_rollout_checkout"
+            ),
+            "expected invalid rollout checkout rejection for {bad:?}"
+        );
+    }
+
+    for good in [
+        "/tmp/onix-core",
+        "/home/brittonr/git/onix-core",
+        "/var/lib/kiln/dir..with..dots",
+    ] {
+        let patch = super::LivePolicyPatch {
+            autonomous_rollout_checkout: Some(Some(alloc::string::String::from(good))),
+            ..super::LivePolicyPatch::default()
+        };
+        assert!(
+            super::validate_live_policy_patch(&patch).is_ok(),
+            "expected valid rollout checkout acceptance for {good:?}"
+        );
+    }
+}

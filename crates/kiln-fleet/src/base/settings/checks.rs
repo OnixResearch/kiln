@@ -100,6 +100,17 @@ impl super::FleetConfig {
         if let Some(dir) = &self.autoscale_state_dir {
             super::rules::absolute(dir, "autoscale_state_dir")?;
         }
+        if let Some(checkout) = &self.autonomous_rollout_checkout {
+            super::rules::absolute(checkout, "autonomous_rollout_checkout")?;
+            if checkout.to_str().is_none_or(|raw| {
+                !kiln_fleet_core::live_policy::is_valid_rollout_checkout_path(raw)
+            }) {
+                return Err(
+                    "autonomous_rollout_checkout must be a bounded UTF-8 absolute path without `..` or NUL/control chars"
+                        .to_owned(),
+                );
+            }
+        }
         if self.cloud_hypervisor_endpoints.len() > crate::guest_move::MAX_CH_ENDPOINTS {
             return Err(format!(
                 "cloud_hypervisor_endpoints must name at most {} entries",

@@ -107,6 +107,26 @@ fn rejects_invalid_config_and_scale_args_before_http_call() {
         ("kiln_config_reload", serde_json::json!({ "tick_ms": 10 })),
         (
             "kiln_config_reload",
+            serde_json::json!({ "autonomous_rollout_enabled": "yes" }),
+        ),
+        (
+            "kiln_config_reload",
+            serde_json::json!({ "autonomous_rollout_checkout": "relative/path" }),
+        ),
+        (
+            "kiln_config_reload",
+            serde_json::json!({ "autonomous_rollout_checkout": "/tmp/../etc" }),
+        ),
+        (
+            "kiln_config_reload",
+            serde_json::json!({ "autonomous_rollout_checkout": "/tmp/bad\0path" }),
+        ),
+        (
+            "kiln_config_reload",
+            serde_json::json!({ "autonomous_rollout_checkout": 42 }),
+        ),
+        (
+            "kiln_config_reload",
             serde_json::json!({
                 "machine_slots": [
                     { "machine": "aspen1", "max_slots": 999 }

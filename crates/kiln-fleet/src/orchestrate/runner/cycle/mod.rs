@@ -101,7 +101,9 @@ impl Dispatcher {
         let deploy_binary = reconcile_driver::resolve_deploy_binary();
         let deploy_working_dir = reconcile_driver::resolve_deploy_working_dir(&service);
         let reconcile_dry_run = reconcile_driver::default_reconcile_dry_run();
-        let is_autonomous = service.live_policy_snapshot().autonomous_reconcile;
+        let initial_policy = service.live_policy_snapshot();
+        let is_autonomous = initial_policy.autonomous_reconcile;
+        let rollout_state = rollout_loop::AutonomousRolloutState::from_live_policy(&initial_policy);
         let (reconciler, reconcile_driver_mode) = reconcile_driver::build_reconcile_executor(
             &config.machine,
             &deploy_binary,
@@ -150,7 +152,7 @@ impl Dispatcher {
             coordination_gate,
             molten_driver: None,
             fast_lane_interval_override_ms: None,
-            rollout_state: rollout_loop::AutonomousRolloutState::default(),
+            rollout_state,
         })
     }
 
@@ -416,6 +418,7 @@ impl Dispatcher {
         if live_policy.autonomous_reconcile {
             self.autonomous_reconcile_step(now_ms, &effective_foreign);
         }
+        self.rollout_state.sync_from_live_policy(&live_policy);
         self.autonomous_rollout_step(now_ms, live_policy.autonomous_reconcile);
         self.merge_train_driver_step(now_ms);
         let Some(herdr) = self.herdr.clone() else {

@@ -439,6 +439,7 @@ struct ReconcileLaneConfig {
     reconcile_driver_overridden: bool,
     deploy_binary: std::path::PathBuf,
     deploy_working_dir: std::path::PathBuf,
+    rollout_state: super::rollout_loop::AutonomousRolloutState,
 }
 
 struct MaintenanceLaneConfig {
@@ -485,6 +486,7 @@ impl super::Dispatcher {
         let placeholder_reconciler =
             crate::reconcile_exec::ReconcileExecutor::new_dry_run(&self.service.config.machine);
         let moved_reconciler = std::mem::replace(&mut self.reconciler, placeholder_reconciler);
+        let moved_rollout_state = std::mem::take(&mut self.rollout_state);
         if let Some(handle) = spawn_reconcile_lane(ReconcileLaneConfig {
             service: Arc::clone(&self.service),
             shutdown: shutdown.clone(),
@@ -496,6 +498,7 @@ impl super::Dispatcher {
             reconcile_driver_overridden: self.reconcile_driver_overridden,
             deploy_binary: self.deploy_binary.clone(),
             deploy_working_dir: self.deploy_working_dir.clone(),
+            rollout_state: moved_rollout_state,
         }) {
             handles.push((DispatcherLane::AutonomousReconcile.as_str(), handle));
         }
@@ -770,7 +773,8 @@ fn spawn_reconcile_lane(mut cfg: ReconcileLaneConfig) -> Option<std::thread::Joi
                         &cfg.deploy_working_dir,
                         live_policy.autonomous_reconcile,
                     );
-                    if live_policy.autonomous_reconcile {
+                    cfg.rollout_state.sync_from_live_policy(&live_policy);
+                    if live_policy.autonomous_reconcile || cfg.rollout_state.enabled {
                         match cfg.coordination_gate.validate_mutation_fence(
                             &lease,
                             DispatcherLane::AutonomousReconcile,
@@ -782,15 +786,26 @@ fn spawn_reconcile_lane(mut cfg: ReconcileLaneConfig) -> Option<std::thread::Joi
                                     &mut store,
                                     DispatcherLane::AutonomousReconcile,
                                 ) {
-                                    let effective_foreign =
-                                        cfg.foreign_state.effective_claims(now_ms);
-                                    super::converge::run_autonomous_reconcile_step(
-                                        &cfg.service,
-                                        conn,
-                                        &mut cfg.reconciler,
-                                        now_ms,
-                                        &effective_foreign,
-                                    );
+                                    if live_policy.autonomous_reconcile {
+                                        let effective_foreign =
+                                            cfg.foreign_state.effective_claims(now_ms);
+                                        super::converge::run_autonomous_reconcile_step(
+                                            &cfg.service,
+                                            conn,
+                                            &mut cfg.reconciler,
+                                            now_ms,
+                                            &effective_foreign,
+                                        );
+                                    }
+                                    if cfg.rollout_state.enabled {
+                                        super::rollout_loop::run_autonomous_rollout_step(
+                                            &cfg.service,
+                                            &mut cfg.rollout_state,
+                                            conn,
+                                            now_ms,
+                                            live_policy.autonomous_reconcile,
+                                        );
+                                    }
                                 }
                             }
                             Err(error) => {
@@ -913,11 +928,7 @@ fn spawn_maintenance_lane(mut cfg: MaintenanceLaneConfig) -> Option<std::thread:
                             );
                         }
                         Err(error) => {
-                            log_fence_rejected(
-                                DispatcherLane::SwarmAndMergeTrain,
-                                &lease,
-                                &error,
-                            );
+                            log_fence_rejected(DispatcherLane::SwarmAndMergeTrain, &lease, &error);
                         }
                     }
                 }
@@ -1040,7 +1051,11 @@ mod tests {
             "aspen3",
             Arc::new(move |_lane, _now| flag.load(Ordering::Acquire).then_some(42)),
         );
-        assert!(gated.acquire_lease(DispatcherLane::FastControl, 1_000).is_none());
+        assert!(
+            gated
+                .acquire_lease(DispatcherLane::FastControl, 1_000)
+                .is_none()
+        );
         is_leader.store(true, Ordering::Release);
         let granted = gated.acquire_lease(DispatcherLane::FastControl, 1_000);
         assert_eq!(

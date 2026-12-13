@@ -165,6 +165,11 @@ pub(super) fn initial_live_policy(
         machine_slot_overrides: std::collections::BTreeMap::new(),
         autonomous_reconcile: config.autonomous_reconcile,
         auto_remediate: config.auto_remediate,
+        autonomous_rollout_enabled: config.autonomous_rollout_enabled,
+        autonomous_rollout_checkout: config
+            .autonomous_rollout_checkout
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned()),
         tick_ms: Some(config.policy.tick_ms),
         workload_identity_audiences: initial_audiences,
         updated_ms: 0,
