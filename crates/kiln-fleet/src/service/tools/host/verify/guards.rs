@@ -127,6 +127,22 @@ fn rejects_invalid_config_and_scale_args_before_http_call() {
         ),
         (
             "kiln_config_reload",
+            serde_json::json!({ "speculative_admission_mode": "" }),
+        ),
+        (
+            "kiln_config_reload",
+            serde_json::json!({ "speculative_admission_mode": "live" }),
+        ),
+        (
+            "kiln_config_reload",
+            serde_json::json!({ "speculative_admission_mode": "AdmitToFleetWork" }),
+        ),
+        (
+            "kiln_config_reload",
+            serde_json::json!({ "speculative_admission_mode": true }),
+        ),
+        (
+            "kiln_config_reload",
             serde_json::json!({
                 "machine_slots": [
                     { "machine": "aspen1", "max_slots": 999 }

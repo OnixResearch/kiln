@@ -223,6 +223,13 @@ pub struct FleetConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub autonomous_rollout_checkout: Option<std::path::PathBuf>,
+    /// Execution mode for speculative build work admission during autonomous rollout ticks.
+    /// Defaults fail-closed to `dry_run_plan_only`.
+    #[serde(
+        default,
+        skip_serializing_if = "kiln_fleet_core::live_policy::SpeculativeAdmissionMode::is_dry_run_default"
+    )]
+    pub speculative_admission_mode: kiln_fleet_core::live_policy::SpeculativeAdmissionMode,
     /// Explicit SQLite WAL mode override.
     #[serde(
         default = "crate::runtime::default_none",

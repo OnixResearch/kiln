@@ -30,23 +30,13 @@ const DEFAULT_SPECULATIVE_WORK_PRIORITY: u8 =
 /// Bounded attempt budget (`1..=10`) for admitted speculative build tickets.
 const DEFAULT_SPECULATIVE_WORK_BUDGET_ATTEMPTS: u32 = 1;
 
-/// Execution mode for [`SpeculativeWorkAdmissionBridge`].
+/// Execution mode for [`SpeculativeWorkAdmissionBridge`], re-exported from
+/// `#![no_std]` [`kiln_fleet_core::live_policy::SpeculativeAdmissionMode`].
 ///
-/// Defaults to [`Self::DryRunPlanOnly`] so autonomous speculative build
-/// planning produces deterministic ticket plans with zero external work-queue
-/// mutations unless explicitly opted in.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SpeculativeAdmissionMode {
-    /// Generate and record deterministic [`SpeculativeWorkTicket`] entries
-    /// without mutating `Service`'s Fleet work queue.
-    #[default]
-    DryRunPlanOnly,
-    /// Submit each non-duplicate ticket through `Service`'s internal
-    /// `POST /v1/work/admit` work-admission path, recording any admission
-    /// refusal fail-closed without panicking or losing dedup safety.
-    AdmitToFleetWork,
-}
+/// Defaults fail-closed to [`SpeculativeAdmissionMode::DryRunPlanOnly`] so
+/// autonomous speculative build planning produces deterministic ticket plans
+/// with zero Fleet work-queue mutations unless explicitly opted in.
+pub use kiln_fleet_core::live_policy::SpeculativeAdmissionMode;
 
 /// Deterministic, per-`(repo, commit_sha, arch)` Fleet work-admission ticket
 /// derived from a multi-arch [`kiln_fleet_core::speculative_build::SpeculativeBuildPlan`].
@@ -457,7 +447,7 @@ pub struct AutonomousRolloutState {
         std::collections::VecDeque<kiln_fleet_core::canary_rollout::WatchdogGateEvaluation>,
     /// Optional queued tick input consumed on the next enabled `Dispatcher::tick`.
     pub pending_input: Option<RolloutTickInput>,
-    /// Last live-policy generation synced into `enabled` and `watched_checkout`.
+    /// Last live-policy generation synced into `enabled`, `admission_mode`, and `watched_checkout`.
     pub synced_live_policy_generation: u64,
     /// Bounded FIFO order of deduplicated `"<repo>:<commit_sha>:<arch>"` keys
     /// (capped at [`MAX_ADMITTED_SPECULATIVE_TICKETS`]).
@@ -474,6 +464,7 @@ impl AutonomousRolloutState {
     pub(super) fn from_live_policy(policy: &kiln_fleet_core::live_policy::LivePolicyState) -> Self {
         Self {
             enabled: policy.autonomous_rollout_enabled,
+            admission_mode: policy.speculative_admission_mode,
             watched_checkout: policy
                 .autonomous_rollout_checkout
                 .as_deref()
@@ -489,6 +480,7 @@ impl AutonomousRolloutState {
     ) {
         if policy.generation != self.synced_live_policy_generation {
             self.enabled = policy.autonomous_rollout_enabled;
+            self.admission_mode = policy.speculative_admission_mode;
             self.watched_checkout = policy
                 .autonomous_rollout_checkout
                 .as_deref()
@@ -2793,6 +2785,128 @@ mod tests {
         );
         let work_final = route_operator_get(&fleet.service, "/v1/work", now_ms + 6_100)?;
         assert_eq!(work_final.get("work_total"), Some(&serde_json::json!(2)));
+        Ok(())
+    }
+
+    #[test]
+    fn config_reload_dynamically_switches_speculative_admission_mode_without_restart() -> TestResult
+    {
+        let mut fleet = spawn_multi_arch_dispatcher()?;
+        let now_ms = 1_770_000_000_000;
+        report_healthy_host(&fleet.service, "britton-desktop", "base-rev", 10, now_ms)?;
+        report_healthy_host(&fleet.service, "aspen1", "base-rev", 52, now_ms)?;
+        report_healthy_host(&fleet.service, "aspen2", "base-rev", 41, now_ms)?;
+        report_healthy_host(&fleet.service, "britton-mac-pro", "base-rev", 18, now_ms)?;
+
+        let repo_dir = tempfile::tempdir()?;
+        let git_dir = repo_dir.path().join(".git");
+        std::fs::create_dir_all(git_dir.join("refs/heads"))?;
+        let commit1 = "1010101010101010101010101010101010101010";
+        let commit2 = "2020202020202020202020202020202020202020";
+        let commit3 = "3030303030303030303030303030303030303030";
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n")?;
+        std::fs::write(git_dir.join("refs/heads/main"), format!("{commit1}\n"))?;
+
+        // 1. Default admission mode is DryRunPlanOnly.
+        assert_eq!(
+            fleet
+                .service
+                .live_policy_snapshot()
+                .speculative_admission_mode,
+            SpeculativeAdmissionMode::DryRunPlanOnly
+        );
+        assert_eq!(
+            fleet.dispatcher.speculative_admission_mode(),
+            SpeculativeAdmissionMode::DryRunPlanOnly
+        );
+
+        // 2. Enable rollout without changing speculative_admission_mode -> plans dry-run only.
+        let _ = route_operator_post(
+            &fleet.service,
+            "/v1/config/reload",
+            &serde_json::json!({
+                "autonomous_rollout_enabled": true,
+                "autonomous_rollout_checkout": repo_dir.path().to_string_lossy()
+            }),
+            now_ms + 500,
+        )?;
+        let _ = fleet.dispatcher.tick(now_ms + 1_000)?;
+        assert_eq!(
+            fleet.dispatcher.speculative_admission_mode(),
+            SpeculativeAdmissionMode::DryRunPlanOnly
+        );
+        assert_eq!(fleet.dispatcher.last_speculative_rev(), Some(commit1));
+        assert_eq!(fleet.dispatcher.rollout_state().speculative_plans_total, 1);
+        assert_eq!(
+            fleet.dispatcher.rollout_state().work_tickets_admitted_total,
+            0
+        );
+        let work_after_dry = route_operator_get(&fleet.service, "/v1/work", now_ms + 1_100)?;
+        assert_eq!(
+            work_after_dry.get("work_total"),
+            Some(&serde_json::json!(0))
+        );
+
+        // 3. Hot-reload speculative_admission_mode to admit_to_fleet_work without restart.
+        let reload_admit = route_operator_post(
+            &fleet.service,
+            "/v1/config/reload",
+            &serde_json::json!({
+                "speculative_admission_mode": "admit_to_fleet_work"
+            }),
+            now_ms + 1_500,
+        )?;
+        assert_eq!(
+            reload_admit.pointer("/policy/speculative_admission_mode"),
+            Some(&serde_json::json!("admit_to_fleet_work"))
+        );
+        std::fs::write(git_dir.join("refs/heads/main"), format!("{commit2}\n"))?;
+        let _ = fleet.dispatcher.tick(now_ms + 2_000)?;
+        assert_eq!(
+            fleet.dispatcher.speculative_admission_mode(),
+            SpeculativeAdmissionMode::AdmitToFleetWork
+        );
+        assert_eq!(fleet.dispatcher.last_speculative_rev(), Some(commit2));
+        assert_eq!(
+            fleet.dispatcher.rollout_state().work_tickets_admitted_total,
+            2
+        );
+        let work_after_admit = route_operator_get(&fleet.service, "/v1/work", now_ms + 2_100)?;
+        assert_eq!(
+            work_after_admit.get("work_total"),
+            Some(&serde_json::json!(2))
+        );
+
+        // 4. Hot-reload back to dry_run_plan_only -> next commit plans without mutating work queue.
+        let reload_dry = route_operator_post(
+            &fleet.service,
+            "/v1/config/reload",
+            &serde_json::json!({
+                "speculative_admission_mode": "dry_run_plan_only"
+            }),
+            now_ms + 2_500,
+        )?;
+        assert_eq!(
+            reload_dry.pointer("/policy/speculative_admission_mode"),
+            Some(&serde_json::json!("dry_run_plan_only"))
+        );
+        std::fs::write(git_dir.join("refs/heads/main"), format!("{commit3}\n"))?;
+        let _ = fleet.dispatcher.tick(now_ms + 3_000)?;
+        assert_eq!(
+            fleet.dispatcher.speculative_admission_mode(),
+            SpeculativeAdmissionMode::DryRunPlanOnly
+        );
+        assert_eq!(fleet.dispatcher.last_speculative_rev(), Some(commit3));
+        assert_eq!(
+            fleet.dispatcher.rollout_state().work_tickets_admitted_total,
+            2
+        );
+        let work_after_back_to_dry =
+            route_operator_get(&fleet.service, "/v1/work", now_ms + 3_100)?;
+        assert_eq!(
+            work_after_back_to_dry.get("work_total"),
+            Some(&serde_json::json!(2))
+        );
         Ok(())
     }
 }

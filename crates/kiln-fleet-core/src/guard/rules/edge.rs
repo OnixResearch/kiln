@@ -210,3 +210,43 @@ fn rejects_invalid_autonomous_rollout_checkout_paths() {
         );
     }
 }
+
+#[test]
+fn speculative_admission_mode_parses_strictly_and_rejects_unknown_tokens() {
+    assert_eq!(
+        super::SpeculativeAdmissionMode::parse_strict("dry_run_plan_only"),
+        Some(super::SpeculativeAdmissionMode::DryRunPlanOnly)
+    );
+    assert_eq!(
+        super::SpeculativeAdmissionMode::parse_strict("admit_to_fleet_work"),
+        Some(super::SpeculativeAdmissionMode::AdmitToFleetWork)
+    );
+    assert_eq!(
+        super::SpeculativeAdmissionMode::DryRunPlanOnly.as_str(),
+        "dry_run_plan_only"
+    );
+    assert_eq!(
+        super::SpeculativeAdmissionMode::AdmitToFleetWork.as_str(),
+        "admit_to_fleet_work"
+    );
+    for bad in [
+        "",
+        "dry-run-plan-only",
+        "DryRunPlanOnly",
+        "AdmitToFleetWork",
+        "live",
+        "admit",
+        " dry_run_plan_only",
+    ] {
+        assert_eq!(
+            super::SpeculativeAdmissionMode::parse_strict(bad),
+            None,
+            "expected strict parse refusal for {bad:?}"
+        );
+        let raw_json = alloc::format!(r#"{{"speculative_admission_mode":"{bad}"}}"#);
+        assert!(
+            serde_json::from_str::<super::LivePolicyPatch>(&raw_json).is_err(),
+            "expected serde deserialization refusal for {bad:?}"
+        );
+    }
+}

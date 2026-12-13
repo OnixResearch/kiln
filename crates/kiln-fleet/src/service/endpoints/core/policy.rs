@@ -12,6 +12,8 @@ impl crate::gateway::core::Service {
                 auto_remediate: false,
                 autonomous_rollout_enabled: false,
                 autonomous_rollout_checkout: None,
+                speculative_admission_mode:
+                    kiln_fleet_core::live_policy::SpeculativeAdmissionMode::DryRunPlanOnly,
                 tick_ms: None,
                 workload_identity_audiences: None,
                 updated_ms: 0,
@@ -67,6 +69,7 @@ impl crate::gateway::core::Service {
             auto_remediate: None,
             autonomous_rollout_enabled: None,
             autonomous_rollout_checkout: None,
+            speculative_admission_mode: None,
             tick_ms: None,
             workload_identity_audiences: None,
             reload_from_disk: true,
@@ -209,6 +212,9 @@ impl crate::gateway::core::Service {
                     )
                 },
             ),
+            speculative_admission_mode: inline_patch
+                .speculative_admission_mode
+                .or(Some(disk_config.speculative_admission_mode)),
             tick_ms: inline_patch.tick_ms.or(Some(disk_config.policy.tick_ms)),
             workload_identity_audiences: inline_patch
                 .workload_identity_audiences

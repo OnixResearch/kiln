@@ -50,6 +50,13 @@ fn build_reload_body(arguments: &serde_json::Value) -> Result<serde_json::Value,
         let checkout = parse_rollout_checkout(raw_checkout)?;
         object.insert("autonomous_rollout_checkout".into(), checkout);
     }
+    if let Some(raw_mode) = arguments.get("speculative_admission_mode") {
+        let mode = parse_speculative_admission_mode(raw_mode)?;
+        object.insert(
+            "speculative_admission_mode".into(),
+            serde_json::json!(mode.as_str()),
+        );
+    }
     if let Some(raw_tick) = arguments.get("tick_ms") {
         let tick_ms = parse_tick_ms(raw_tick)?;
         object.insert("tick_ms".into(), serde_json::json!(tick_ms));
@@ -171,4 +178,16 @@ fn parse_rollout_checkout(raw_checkout: &serde_json::Value) -> Result<serde_json
         );
     }
     Ok(serde_json::json!(raw))
+}
+
+fn parse_speculative_admission_mode(
+    raw_mode: &serde_json::Value,
+) -> Result<kiln_fleet_core::live_policy::SpeculativeAdmissionMode, String> {
+    let raw = raw_mode
+        .as_str()
+        .ok_or("kiln_config_reload speculative_admission_mode must be a string")?;
+    kiln_fleet_core::live_policy::SpeculativeAdmissionMode::parse_strict(raw).ok_or_else(|| {
+        "kiln_config_reload speculative_admission_mode must be `dry_run_plan_only` or `admit_to_fleet_work`"
+            .to_owned()
+    })
 }

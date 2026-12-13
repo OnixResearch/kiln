@@ -29,6 +29,7 @@ pub(super) fn spawn_sighup_reloader(service: std::sync::Arc<crate::api::Service>
                             "auto_remediate": state.auto_remediate,
                             "autonomous_rollout_enabled": state.autonomous_rollout_enabled,
                             "autonomous_rollout_checkout": state.autonomous_rollout_checkout,
+                            "speculative_admission_mode": state.speculative_admission_mode,
                         }),
                     ),
                     Err(error) => crate::log::warn(

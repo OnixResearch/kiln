@@ -22,6 +22,11 @@ pub(in crate::service::cmd) fn parse_config_reload(
         .get("--autonomous-rollout-checkout")
         .map(|raw| validate_rollout_checkout_arg(raw))
         .transpose()?;
+    let speculative_admission_mode = scanned
+        .flags
+        .get("--speculative-admission-mode")
+        .map(|raw| parse_speculative_admission_mode_arg(raw))
+        .transpose()?;
     let tick_ms = if scanned.flags.contains_key("--tick-ms") {
         let value = super::super::args::number(&scanned.flags, "--tick-ms")?;
         if !(kiln_fleet_core::live_policy::MIN_TICK_MS..=kiln_fleet_core::live_policy::MAX_TICK_MS)
@@ -44,6 +49,7 @@ pub(in crate::service::cmd) fn parse_config_reload(
         auto_remediate,
         autonomous_rollout_enabled,
         autonomous_rollout_checkout,
+        speculative_admission_mode,
         tick_ms,
     );
     Ok(super::super::args::ParsedRequest {
@@ -60,6 +66,7 @@ fn scan_reload_args(arguments: &[String]) -> Result<ScannedReload, super::super:
         "--auto-remediate",
         "--autonomous-rollout",
         "--autonomous-rollout-checkout",
+        "--speculative-admission-mode",
         "--tick-ms",
         "--server",
     ];
@@ -146,6 +153,17 @@ fn validate_rollout_checkout_arg(value: &str) -> Result<String, super::super::ar
     Ok(value.to_owned())
 }
 
+fn parse_speculative_admission_mode_arg(
+    value: &str,
+) -> Result<kiln_fleet_core::live_policy::SpeculativeAdmissionMode, super::super::args::Usage> {
+    kiln_fleet_core::live_policy::SpeculativeAdmissionMode::parse_strict(value).ok_or_else(|| {
+        super::super::args::Usage(
+            "--speculative-admission-mode must be `dry_run_plan_only` or `admit_to_fleet_work`"
+                .into(),
+        )
+    })
+}
+
 fn parse_slot_entry(
     raw: &str,
     seen_machines: &mut std::collections::BTreeSet<String>,
@@ -186,6 +204,7 @@ fn build_reload_body(
     auto_remediate: Option<bool>,
     autonomous_rollout_enabled: Option<bool>,
     autonomous_rollout_checkout: Option<String>,
+    speculative_admission_mode: Option<kiln_fleet_core::live_policy::SpeculativeAdmissionMode>,
     tick_ms: Option<u64>,
 ) -> serde_json::Value {
     let mut body = serde_json::json!({});
@@ -215,6 +234,12 @@ fn build_reload_body(
             object.insert(
                 "autonomous_rollout_checkout".into(),
                 serde_json::json!(checkout),
+            );
+        }
+        if let Some(mode) = speculative_admission_mode {
+            object.insert(
+                "speculative_admission_mode".into(),
+                serde_json::json!(mode.as_str()),
             );
         }
         if let Some(value) = tick_ms {

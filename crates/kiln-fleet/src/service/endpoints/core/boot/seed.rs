@@ -170,6 +170,7 @@ pub(super) fn initial_live_policy(
             .autonomous_rollout_checkout
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned()),
+        speculative_admission_mode: config.speculative_admission_mode,
         tick_ms: Some(config.policy.tick_ms),
         workload_identity_audiences: initial_audiences,
         updated_ms: 0,

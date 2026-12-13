@@ -199,6 +199,10 @@ fn live_sdlc_control_fields_are_optional_and_validated() -> Result<(), String> {
     assert!(!base.auto_remediate);
     assert!(!base.autonomous_rollout_enabled);
     assert_eq!(base.autonomous_rollout_checkout, None);
+    assert_eq!(
+        base.speculative_admission_mode,
+        kiln_fleet_core::live_policy::SpeculativeAdmissionMode::DryRunPlanOnly
+    );
     assert_eq!(base.wal_mode, None);
     assert_eq!(base.autoscale_state_dir, None);
     assert!(base.cloud_hypervisor_endpoints.is_empty());
@@ -220,6 +224,11 @@ fn live_sdlc_control_fields_are_optional_and_validated() -> Result<(), String> {
         &mut positive,
         "/autonomous_rollout_checkout",
         serde_json::json!("/var/lib/kiln/onix-core"),
+    );
+    super::set(
+        &mut positive,
+        "/speculative_admission_mode",
+        serde_json::json!("admit_to_fleet_work"),
     );
     super::set(&mut positive, "/wal_mode", serde_json::json!(true));
     super::set(
@@ -245,6 +254,10 @@ fn live_sdlc_control_fields_are_optional_and_validated() -> Result<(), String> {
         parsed.autonomous_rollout_checkout,
         Some(std::path::PathBuf::from("/var/lib/kiln/onix-core"))
     );
+    assert_eq!(
+        parsed.speculative_admission_mode,
+        kiln_fleet_core::live_policy::SpeculativeAdmissionMode::AdmitToFleetWork
+    );
     assert_eq!(parsed.wal_mode, Some(true));
     assert_eq!(
         parsed.autoscale_state_dir,
@@ -268,6 +281,10 @@ fn live_sdlc_control_fields_are_optional_and_validated() -> Result<(), String> {
     std::fs::write(&cfg_path, encoded).map_err(|error| error.to_string())?;
     let loaded = super::super::FleetConfig::load(&cfg_path)?;
     assert_eq!(loaded.source_path, Some(cfg_path));
+    assert_eq!(
+        loaded.speculative_admission_mode,
+        kiln_fleet_core::live_policy::SpeculativeAdmissionMode::AdmitToFleetWork
+    );
     verify_invalid_sdlc_controls();
     Ok(())
 }
@@ -287,6 +304,22 @@ fn verify_invalid_sdlc_controls() {
                 serde_json::json!(bad_checkout)
             )),
             "expected invalid autonomous_rollout_checkout refusal for {bad_checkout:?}"
+        );
+    }
+    for bad_mode in [
+        serde_json::json!(""),
+        serde_json::json!("live"),
+        serde_json::json!("AdmitToFleetWork"),
+        serde_json::json!(true),
+        serde_json::json!(42),
+    ] {
+        assert!(
+            super::is_refused(|value| super::set(
+                value,
+                "/speculative_admission_mode",
+                bad_mode.clone()
+            )),
+            "expected invalid speculative_admission_mode refusal for {bad_mode:?}"
         );
     }
     assert!(super::is_refused(|value| super::set(

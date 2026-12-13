@@ -60,6 +60,51 @@ where
     serde::Deserialize::deserialize(deserializer).map(Some)
 }
 
+/// Execution mode for speculative build work admission during autonomous rollout ticks.
+///
+/// Defaults fail-closed to [`Self::DryRunPlanOnly`] so speculative build planning
+/// produces deterministic ticket plans with zero Fleet work-queue mutations unless
+/// explicitly opted in via [`Self::AdmitToFleetWork`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeculativeAdmissionMode {
+    /// Generate and record deterministic speculative work tickets without
+    /// mutating `Service`'s Fleet work queue.
+    #[default]
+    DryRunPlanOnly,
+    /// Submit each non-duplicate ticket through `Service`'s internal
+    /// `POST /v1/work/admit` work-admission path, recording any admission
+    /// refusal fail-closed without panicking or losing dedup safety.
+    AdmitToFleetWork,
+}
+
+impl SpeculativeAdmissionMode {
+    /// Canonical `snake_case` wire representation used across config, HTTP, CLI, and MCP.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DryRunPlanOnly => "dry_run_plan_only",
+            Self::AdmitToFleetWork => "admit_to_fleet_work",
+        }
+    }
+
+    /// Strictly parse a canonical `snake_case` admission mode token fail-closed.
+    #[must_use]
+    pub fn parse_strict(value: &str) -> Option<Self> {
+        match value {
+            "dry_run_plan_only" => Some(Self::DryRunPlanOnly),
+            "admit_to_fleet_work" => Some(Self::AdmitToFleetWork),
+            _ => None,
+        }
+    }
+
+    /// True when this mode equals the fail-closed [`Self::DryRunPlanOnly`] default.
+    #[must_use]
+    pub const fn is_dry_run_default(&self) -> bool {
+        matches!(self, Self::DryRunPlanOnly)
+    }
+}
+
 /// One machine slot capacity override submitted in a [`LivePolicyPatch`].
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LiveMachineSlotOverride {
@@ -81,6 +126,8 @@ pub struct LivePolicyPatch {
         deserialize_with = "deserialize_optional_checkout"
     )]
     pub autonomous_rollout_checkout: Option<Option<alloc::string::String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculative_admission_mode: Option<SpeculativeAdmissionMode>,
     pub tick_ms: Option<u64>,
     pub workload_identity_audiences: Option<alloc::vec::Vec<alloc::string::String>>,
     pub reload_from_disk: bool,
@@ -96,6 +143,7 @@ pub struct LivePolicyState {
     pub auto_remediate: bool,
     pub autonomous_rollout_enabled: bool,
     pub autonomous_rollout_checkout: Option<alloc::string::String>,
+    pub speculative_admission_mode: SpeculativeAdmissionMode,
     pub tick_ms: Option<u64>,
     pub workload_identity_audiences: Option<alloc::vec::Vec<alloc::string::String>>,
     pub updated_ms: u64,
@@ -238,6 +286,9 @@ pub fn apply_live_policy_patch(
             Some(next_checkout) => next_checkout.clone(),
             None => current.autonomous_rollout_checkout.clone(),
         },
+        speculative_admission_mode: patch
+            .speculative_admission_mode
+            .unwrap_or(current.speculative_admission_mode),
         tick_ms: patch.tick_ms.or(current.tick_ms),
         workload_identity_audiences: patch
             .workload_identity_audiences

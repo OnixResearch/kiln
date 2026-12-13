@@ -77,6 +77,10 @@ fn config_reload_entry() -> serde_json::Value {
                 "auto_remediate": { "type": "boolean" },
                 "autonomous_rollout_enabled": { "type": "boolean" },
                 "autonomous_rollout_checkout": { "type": ["string", "null"] },
+                "speculative_admission_mode": {
+                    "type": "string",
+                    "enum": ["dry_run_plan_only", "admit_to_fleet_work"],
+                },
                 "tick_ms": { "type": "integer", "minimum": 1000 },
                 "workload_identity_audiences": {
                     "type": "array",

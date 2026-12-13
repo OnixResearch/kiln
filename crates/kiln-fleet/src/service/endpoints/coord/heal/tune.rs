@@ -32,6 +32,8 @@ struct LivePolicyPatchBody {
     )]
     autonomous_rollout_checkout: Option<Option<String>>,
     #[serde(default = "crate::runtime::default_none")]
+    speculative_admission_mode: Option<kiln_fleet_core::live_policy::SpeculativeAdmissionMode>,
+    #[serde(default = "crate::runtime::default_none")]
     tick_ms: Option<u64>,
     #[serde(default = "crate::runtime::default_none")]
     workload_identity_audiences: Option<Vec<String>>,
@@ -70,6 +72,7 @@ const fn empty_live_policy_patch(
         auto_remediate: None,
         autonomous_rollout_enabled: None,
         autonomous_rollout_checkout: None,
+        speculative_admission_mode: None,
         tick_ms: None,
         workload_identity_audiences: None,
         reload_from_disk: should_reload_from_disk,
@@ -124,6 +127,7 @@ fn parse_live_policy_patch(
         auto_remediate: parsed.is_auto_remediate,
         autonomous_rollout_enabled: parsed.is_autonomous_rollout_enabled,
         autonomous_rollout_checkout: parsed.autonomous_rollout_checkout,
+        speculative_admission_mode: parsed.speculative_admission_mode,
         tick_ms: parsed.tick_ms,
         workload_identity_audiences: parsed.workload_identity_audiences,
         reload_from_disk: parsed.should_reload_from_disk,
@@ -195,6 +199,7 @@ impl crate::gateway::core::Service {
                 "auto_remediate": updated.auto_remediate,
                 "autonomous_rollout_enabled": updated.autonomous_rollout_enabled,
                 "autonomous_rollout_checkout": updated.autonomous_rollout_checkout,
+                "speculative_admission_mode": updated.speculative_admission_mode,
                 "slot_override_count": updated.machine_slot_overrides.len(),
             }),
         );
@@ -225,6 +230,7 @@ impl crate::gateway::core::Service {
                 "auto_remediate": updated.auto_remediate,
                 "autonomous_rollout_enabled": updated.autonomous_rollout_enabled,
                 "autonomous_rollout_checkout": updated.autonomous_rollout_checkout,
+                "speculative_admission_mode": updated.speculative_admission_mode,
                 "slot_override_count": updated.machine_slot_overrides.len(),
             }),
         );
