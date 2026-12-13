@@ -1202,3 +1202,205 @@ fn live_cli_speculative_and_canary_plan_roundtrip_against_loopback_server()
     );
     Ok(())
 }
+
+#[test]
+fn aspen2_canary_cutover_probe_json_conforms_to_live_canary_plan_api()
+-> Result<(), Box<dyn std::error::Error>> {
+    const ASPEN2_GEN_DIGEST: &str =
+        "/nix/store/vnc1qqfyinw4ibp1gdrgl3034chdwvbd-onixos-system-aspen2";
+    // Verbatim JSON emitted by `onixos/tools/canary-cutover-aspen2.nu --probe-only --json`
+    // against pre-cutover `aspen2`.
+    const PRE_CUTOVER_ASPEN2_PROBE_JSON: &str = r#"{
+  "host": "aspen2",
+  "systemd_units_active": false,
+  "failed_units": [],
+  "creds_agent_healthy": false,
+  "vault_unsealed": false,
+  "tailscale_reachable": true,
+  "generation_digest": "/nix/store/vnc1qqfyinw4ibp1gdrgl3034chdwvbd-onixos-system-aspen2",
+  "probe_age_secs": 0,
+  "max_probe_age_secs": 60
+}"#;
+
+    // Strict `#[serde(deny_unknown_fields)]` struct conformance check.
+    let parsed_probe: kiln_fleet_core::canary_rollout::WatchdogHealthProbe =
+        serde_json::from_str(PRE_CUTOVER_ASPEN2_PROBE_JSON)?;
+    assert_eq!(parsed_probe.host, "aspen2");
+    assert_eq!(
+        parsed_probe.generation_digest.as_deref(),
+        Some(ASPEN2_GEN_DIGEST)
+    );
+
+    let fleet = spawn_live_rollout_loopback_fleet()?;
+    let client = crate::client::ApiClient::new(&fleet.url)?;
+    report_live_host_status(&client, "britton-desktop", "base-rev", 10)?;
+    report_live_host_status(&client, "aspen1", "base-rev", 52)?;
+    report_live_host_status(&client, "aspen2", "base-rev", 41)?;
+    report_live_host_status(&client, "britton-mac-pro", "base-rev", 18)?;
+
+    let pre_probe_value: serde_json::Value = serde_json::from_str(PRE_CUTOVER_ASPEN2_PROBE_JSON)?;
+    let pre_cutover_req = serde_json::json!({
+        "use_live_fleet": true,
+        "plan": three_wave_canary_plan(900),
+        "events": [
+            { "start": { "event_fence": 900 } },
+            { "fence_acquired": { "event_fence": 900 } },
+            {
+                "host_deploy_succeeded": {
+                    "event_fence": 900,
+                    "wave_idx": 0,
+                    "host": "aspen2"
+                }
+            }
+        ],
+        "watchdog_probes": [pre_probe_value],
+        "watchdog_policy": {
+            "max_probe_age_secs": 60,
+            "expected_generation_digest": ASPEN2_GEN_DIGEST
+        }
+    });
+
+    // 1. Pre-cutover aspen2 probe deserializes cleanly and triggers fail-closed AutoRollback
+    //    citing VaultSealed, CredsAgentUnhealthy, and SystemdUnitsInactive.
+    let (pre_status, pre_body) =
+        client.request("POST", "/v1/fleet/canary-plan", Some(&pre_cutover_req))?;
+    assert_eq!(
+        pre_status, 200,
+        "pre-cutover canary-plan failed: {pre_body}"
+    );
+    assert_eq!(
+        pre_body.pointer("/watchdog_evaluations/0/host"),
+        Some(&serde_json::json!("aspen2"))
+    );
+    assert_eq!(
+        pre_body.pointer("/watchdog_evaluations/0/outcome"),
+        Some(&serde_json::json!("failed"))
+    );
+    assert_eq!(
+        pre_body.pointer("/watchdog_evaluations/0/action"),
+        Some(&serde_json::json!("auto_rollback"))
+    );
+    let reasons = pre_body
+        .pointer("/watchdog_evaluations/0/reasons")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("missing watchdog_evaluations[0].reasons")?;
+    assert!(
+        reasons.contains(&serde_json::json!("vault_sealed")),
+        "expected VaultSealed in reasons: {reasons:?}"
+    );
+    assert!(
+        reasons.contains(&serde_json::json!("creds_agent_unhealthy")),
+        "expected CredsAgentUnhealthy in reasons: {reasons:?}"
+    );
+    assert!(
+        reasons.contains(&serde_json::json!("systemd_units_inactive")),
+        "expected SystemdUnitsInactive in reasons: {reasons:?}"
+    );
+    assert_eq!(
+        pre_body.pointer("/state/aborted_and_rolled_back/failed_wave"),
+        Some(&serde_json::json!(0))
+    );
+    assert_eq!(
+        pre_body.pointer("/state/aborted_and_rolled_back/failed_host"),
+        Some(&serde_json::json!("aspen2"))
+    );
+    assert_eq!(
+        pre_body.get("rollback_hosts"),
+        Some(&serde_json::json!(["aspen2"]))
+    );
+    assert_eq!(
+        pre_body.get("halted_subsequent_waves"),
+        Some(&serde_json::json!([
+            "wave1-aspen1",
+            "wave2-britton-mac-pro"
+        ]))
+    );
+
+    // 2. Post-cutover healthy aspen2 probe JSON with matching expected_generation_digest
+    //    produces AdvanceNextWave and advances Wave 0.
+    let post_cutover_probe = serde_json::json!({
+        "host": "aspen2",
+        "systemd_units_active": true,
+        "failed_units": [],
+        "creds_agent_healthy": true,
+        "vault_unsealed": true,
+        "tailscale_reachable": true,
+        "generation_digest": ASPEN2_GEN_DIGEST,
+        "expected_generation_digest": ASPEN2_GEN_DIGEST,
+        "probe_age_secs": 0,
+        "max_probe_age_secs": 60
+    });
+    let post_cutover_req = serde_json::json!({
+        "use_live_fleet": true,
+        "plan": three_wave_canary_plan(901),
+        "events": [
+            { "start": { "event_fence": 901 } },
+            { "fence_acquired": { "event_fence": 901 } },
+            {
+                "host_deploy_succeeded": {
+                    "event_fence": 901,
+                    "wave_idx": 0,
+                    "host": "aspen2"
+                }
+            }
+        ],
+        "watchdog_probes": [post_cutover_probe],
+        "watchdog_policy": {
+            "max_probe_age_secs": 60,
+            "expected_generation_digest": ASPEN2_GEN_DIGEST
+        }
+    });
+    let (post_status, post_body) =
+        client.request("POST", "/v1/fleet/canary-plan", Some(&post_cutover_req))?;
+    assert_eq!(
+        post_status, 200,
+        "post-cutover canary-plan failed: {post_body}"
+    );
+    assert_eq!(
+        post_body.pointer("/watchdog_evaluations/0/host"),
+        Some(&serde_json::json!("aspen2"))
+    );
+    assert_eq!(
+        post_body.pointer("/watchdog_evaluations/0/outcome"),
+        Some(&serde_json::json!("healthy"))
+    );
+    assert_eq!(
+        post_body.pointer("/watchdog_evaluations/0/action"),
+        Some(&serde_json::json!("advance_next_wave"))
+    );
+    assert_eq!(
+        post_body.get("completed_waves"),
+        Some(&serde_json::json!([0]))
+    );
+    assert_eq!(
+        post_body.get("rollback_hosts"),
+        Some(&serde_json::json!([]))
+    );
+
+    // 3. Any extra/unknown field in the probe JSON fails closed with HTTP 400.
+    let mut extra_field_probe: serde_json::Value =
+        serde_json::from_str(PRE_CUTOVER_ASPEN2_PROBE_JSON)?;
+    if let Some(obj) = extra_field_probe.as_object_mut() {
+        obj.insert("unexpected_extra_field".to_owned(), serde_json::json!(true));
+    }
+    let bad_probe_req = serde_json::json!({
+        "use_live_fleet": true,
+        "plan": three_wave_canary_plan(902),
+        "events": [
+            { "start": { "event_fence": 902 } },
+            { "fence_acquired": { "event_fence": 902 } }
+        ],
+        "watchdog_probes": [extra_field_probe]
+    });
+    let (bad_status, bad_body) =
+        client.request("POST", "/v1/fleet/canary-plan", Some(&bad_probe_req))?;
+    assert_eq!(
+        bad_status, 400,
+        "unknown field in watchdog probe must fail closed with HTTP 400, got: {bad_body}"
+    );
+    assert_eq!(
+        bad_body.get("code").and_then(serde_json::Value::as_str),
+        Some("fleet_canary_input")
+    );
+    Ok(())
+}

@@ -55,12 +55,17 @@ pub struct AutonomousRolloutState {
     /// Config gate: disabled by default so default `Dispatcher::tick` loops have
     /// zero unexpected side effects.
     pub enabled: bool,
+    /// Optional local VCS checkout watched read-only on each enabled
+    /// [`super::Dispatcher::tick`] for commit head advances.
+    pub watched_checkout: Option<std::path::PathBuf>,
     /// Last commit revision already planned speculatively (idempotent per-rev dedup).
     pub last_speculative_rev: Option<String>,
     /// Total speculative build plans produced across ticks.
     pub speculative_plans_total: u64,
     /// Total duplicate-revision ticks skipped as clean no-ops.
     pub speculative_dedup_skips_total: u64,
+    /// Total fail-closed VCS head observation errors encountered without dispatching.
+    pub vcs_watch_errors_total: u64,
     /// Total `onix-watchdog` probes evaluated across ticks.
     pub watchdog_probes_evaluated_total: u64,
     /// Total `AdvanceNextWave` actions emitted by watchdog evaluation.
@@ -131,6 +136,18 @@ impl super::Dispatcher {
         self.rollout_state.enabled = is_enabled;
     }
 
+    /// Configure an optional local VCS checkout directory watched read-only on
+    /// each enabled [`Self::tick`] for new commit revisions.
+    pub fn set_watched_checkout(&mut self, checkout: Option<std::path::PathBuf>) {
+        self.rollout_state.watched_checkout = checkout;
+    }
+
+    /// Currently configured read-only watched VCS checkout path, if any.
+    #[must_use]
+    pub fn watched_checkout(&self) -> Option<&std::path::Path> {
+        self.rollout_state.watched_checkout.as_deref()
+    }
+
     /// Queue one [`RolloutTickInput`] to be consumed on the next enabled
     /// [`Self::tick`].
     pub fn queue_rollout_tick_input(&mut self, input: RolloutTickInput) {
@@ -147,6 +164,35 @@ impl super::Dispatcher {
     #[must_use]
     pub fn last_speculative_rev(&self) -> Option<&str> {
         self.rollout_state.last_speculative_rev.as_deref()
+    }
+
+    /// Observe `checkout`'s current VCS head revision read-only (Git symbolic
+    /// ref, Git worktree `gitdir:` pointer, detached `HEAD`, colocated `jj`/Git,
+    /// or pure `jj` op head) and feed the validated revision into one bounded
+    /// autonomous speculative-build reconciliation pass.
+    ///
+    /// # Errors
+    /// Fails closed without advancing [`AutonomousRolloutState::last_speculative_rev`]
+    /// if VCS observation fails (traversal ref, oversized file, symlink, invalid
+    /// revision) or live speculative planning rejects the request.
+    pub fn observe_and_tick_checkout(
+        &mut self,
+        checkout: &std::path::Path,
+        now_ms: u64,
+    ) -> Result<RolloutTickReport, String> {
+        let rev = match super::vcs_watch::observe_checkout_head_rev(checkout) {
+            Ok(rev) => rev,
+            Err(error) => {
+                self.rollout_state.vcs_watch_errors_total =
+                    self.rollout_state.vcs_watch_errors_total.saturating_add(1);
+                return Err(error.to_string());
+            }
+        };
+        let input = RolloutTickInput {
+            target_rev: Some(rev),
+            ..RolloutTickInput::default()
+        };
+        run_autonomous_rollout_reconcile(&self.service, &mut self.rollout_state, &input, now_ms)
     }
 
     /// Execute one bounded autonomous speculative-build & watchdog-probe
@@ -173,6 +219,26 @@ impl super::Dispatcher {
         }
         let input = if let Some(queued) = self.rollout_state.pending_input.take() {
             queued
+        } else if let Some(checkout) = self.rollout_state.watched_checkout.clone() {
+            match super::vcs_watch::observe_checkout_head_rev(&checkout) {
+                Ok(rev) => RolloutTickInput {
+                    target_rev: Some(rev),
+                    ..RolloutTickInput::default()
+                },
+                Err(error) => {
+                    self.rollout_state.vcs_watch_errors_total =
+                        self.rollout_state.vcs_watch_errors_total.saturating_add(1);
+                    crate::log::warn(
+                        "dispatch.autonomous_rollout_vcs_watch_failed",
+                        serde_json::json!({
+                            "observed_ms": now_ms,
+                            "checkout": checkout.display().to_string(),
+                            "error": error.to_string(),
+                        }),
+                    );
+                    return;
+                }
+            }
         } else if is_autonomous_reconcile {
             let Some(detected_rev) = detect_latest_target_rev(&mut self.store) else {
                 return;
@@ -1028,6 +1094,196 @@ mod tests {
                 .speculative_dedup_skips_total,
             1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn watched_checkout_symbolic_ref_advance_plans_once_per_commit_and_dedups_ticks() -> TestResult
+    {
+        let mut fleet = spawn_multi_arch_dispatcher()?;
+        let now_ms = 1_770_000_000_000;
+        report_healthy_host(&fleet.service, "britton-desktop", "base-rev", 10, now_ms)?;
+        report_healthy_host(&fleet.service, "aspen1", "base-rev", 52, now_ms)?;
+        report_healthy_host(&fleet.service, "aspen2", "base-rev", 41, now_ms)?;
+        report_healthy_host(&fleet.service, "britton-mac-pro", "base-rev", 18, now_ms)?;
+
+        let repo_dir = tempfile::tempdir()?;
+        let git_dir = repo_dir.path().join(".git");
+        std::fs::create_dir_all(git_dir.join("refs/heads"))?;
+        let commit1 = "1111111111111111111111111111111111111111";
+        let commit2 = "2222222222222222222222222222222222222222";
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n")?;
+        std::fs::write(git_dir.join("refs/heads/main"), format!("{commit1}\n"))?;
+
+        fleet
+            .dispatcher
+            .set_watched_checkout(Some(repo_dir.path().to_path_buf()));
+        assert_eq!(fleet.dispatcher.watched_checkout(), Some(repo_dir.path()));
+
+        // Disabled autonomous rollout remains a clean no-op even when watched_checkout is set.
+        let _ = fleet.dispatcher.tick(now_ms)?;
+        assert_eq!(fleet.dispatcher.rollout_state().speculative_plans_total, 0);
+        assert!(fleet.dispatcher.last_speculative_rev().is_none());
+
+        // Tick 1 (enabled): detects commit1 via symbolic ref and plans speculative builds.
+        fleet.dispatcher.set_autonomous_rollout_enabled(true);
+        let _ = fleet.dispatcher.tick(now_ms + 1_000)?;
+        assert_eq!(fleet.dispatcher.last_speculative_rev(), Some(commit1));
+        assert_eq!(fleet.dispatcher.rollout_state().speculative_plans_total, 1);
+        assert_eq!(
+            fleet
+                .dispatcher
+                .rollout_state()
+                .speculative_dedup_skips_total,
+            0
+        );
+
+        // Tick 2 on same commit1: clean no-op dedup skip.
+        let _ = fleet.dispatcher.tick(now_ms + 2_000)?;
+        assert_eq!(fleet.dispatcher.last_speculative_rev(), Some(commit1));
+        assert_eq!(fleet.dispatcher.rollout_state().speculative_plans_total, 1);
+        assert_eq!(
+            fleet
+                .dispatcher
+                .rollout_state()
+                .speculative_dedup_skips_total,
+            1
+        );
+
+        // Advance refs/heads/main to commit2 -> Tick 3 produces a fresh multi-arch plan!
+        std::fs::write(git_dir.join("refs/heads/main"), format!("{commit2}\n"))?;
+        let report3 = fleet
+            .dispatcher
+            .observe_and_tick_checkout(repo_dir.path(), now_ms + 3_000)?;
+        assert!(!report3.speculative_skipped_duplicate);
+        assert_eq!(report3.target_rev.as_deref(), Some(commit2));
+        let plan = report3
+            .speculative_plan
+            .as_ref()
+            .ok_or("expected speculative plan for commit2")?;
+        assert_eq!(plan.commit_sha, commit2);
+        assert!(
+            plan.jobs.iter().any(|job| job.target_arch
+                == kiln_fleet_core::speculative_build::TargetArch::X86_64Linux)
+        );
+        assert!(plan.jobs.iter().any(|job| job.target_arch
+            == kiln_fleet_core::speculative_build::TargetArch::Aarch64Linux
+            && job.assigned_builder == "britton-mac-pro"));
+        assert_eq!(fleet.dispatcher.last_speculative_rev(), Some(commit2));
+        assert_eq!(fleet.dispatcher.rollout_state().speculative_plans_total, 2);
+        assert_eq!(fleet.dispatcher.rollout_state().vcs_watch_errors_total, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn watched_checkout_supports_worktree_gitdir_pointer_and_detached_head() -> TestResult {
+        let mut fleet = spawn_multi_arch_dispatcher()?;
+        let now_ms = 1_770_000_000_000;
+        report_healthy_host(&fleet.service, "aspen2", "base-rev", 41, now_ms)?;
+        report_healthy_host(&fleet.service, "britton-mac-pro", "base-rev", 18, now_ms)?;
+
+        let root = tempfile::tempdir()?;
+        let common_git = root.path().join("canonical/.git");
+        let wt_git = common_git.join("worktrees/wave32-wt");
+        let checkout = root.path().join("wt-checkout");
+        std::fs::create_dir_all(common_git.join("refs/heads/wave32"))?;
+        std::fs::create_dir_all(&wt_git)?;
+        std::fs::create_dir_all(&checkout)?;
+
+        let wt_commit1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let detached_commit2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        std::fs::write(
+            checkout.join(".git"),
+            format!("gitdir: {}\n", wt_git.display()),
+        )?;
+        std::fs::write(wt_git.join("commondir"), "../..\n")?;
+        std::fs::write(wt_git.join("HEAD"), "ref: refs/heads/wave32/feature\n")?;
+        std::fs::write(
+            common_git.join("refs/heads/wave32/feature"),
+            format!("{wt_commit1}\n"),
+        )?;
+
+        fleet.dispatcher.set_autonomous_rollout_enabled(true);
+        fleet
+            .dispatcher
+            .set_watched_checkout(Some(checkout.clone()));
+
+        let _ = fleet.dispatcher.tick(now_ms)?;
+        assert_eq!(fleet.dispatcher.last_speculative_rev(), Some(wt_commit1));
+        assert_eq!(fleet.dispatcher.rollout_state().speculative_plans_total, 1);
+
+        // Switch worktree HEAD to detached commit SHA -> new plan triggers once.
+        std::fs::write(wt_git.join("HEAD"), format!("{detached_commit2}\n"))?;
+        let report_detached = fleet
+            .dispatcher
+            .observe_and_tick_checkout(&checkout, now_ms + 1_000)?;
+        assert!(!report_detached.speculative_skipped_duplicate);
+        assert_eq!(
+            report_detached
+                .speculative_plan
+                .as_ref()
+                .map(|plan| plan.commit_sha.as_str()),
+            Some(detached_commit2)
+        );
+        assert_eq!(
+            fleet.dispatcher.last_speculative_rev(),
+            Some(detached_commit2)
+        );
+        assert_eq!(fleet.dispatcher.rollout_state().speculative_plans_total, 2);
+
+        // Duplicate tick on detached HEAD skips cleanly.
+        let report_dup = fleet
+            .dispatcher
+            .observe_and_tick_checkout(&checkout, now_ms + 2_000)?;
+        assert!(report_dup.speculative_skipped_duplicate);
+        assert!(report_dup.speculative_plan.is_none());
+        assert_eq!(fleet.dispatcher.rollout_state().speculative_plans_total, 2);
+        assert_eq!(
+            fleet
+                .dispatcher
+                .rollout_state()
+                .speculative_dedup_skips_total,
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn watched_checkout_fails_closed_on_traversal_ref_and_oversized_head() -> TestResult {
+        let mut fleet = spawn_multi_arch_dispatcher()?;
+        let now_ms = 1_770_000_000_000;
+        report_healthy_host(&fleet.service, "aspen2", "base-rev", 41, now_ms)?;
+        report_healthy_host(&fleet.service, "britton-mac-pro", "base-rev", 18, now_ms)?;
+
+        let repo_dir = tempfile::tempdir()?;
+        let git_dir = repo_dir.path().join(".git");
+        std::fs::create_dir_all(&git_dir)?;
+
+        // 1. Path traversal in HEAD (`ref: ../../etc/passwd`) fails closed without panicking or dispatching.
+        std::fs::write(git_dir.join("HEAD"), "ref: ../../etc/passwd\n")?;
+        let traversal_res = fleet
+            .dispatcher
+            .observe_and_tick_checkout(repo_dir.path(), now_ms);
+        assert!(
+            traversal_res.is_err(),
+            "traversal symbolic ref must fail closed"
+        );
+        assert!(fleet.dispatcher.last_speculative_rev().is_none());
+        assert_eq!(fleet.dispatcher.rollout_state().speculative_plans_total, 0);
+        assert_eq!(fleet.dispatcher.rollout_state().vcs_watch_errors_total, 1);
+
+        // 2. Oversized HEAD file also fails closed cleanly inside Dispatcher::tick().
+        let oversized = "f"
+            .repeat(crate::orchestrate::runner::cycle::vcs_watch::MAX_VCS_CONTROL_FILE_BYTES + 64);
+        std::fs::write(git_dir.join("HEAD"), oversized)?;
+        fleet.dispatcher.set_autonomous_rollout_enabled(true);
+        fleet
+            .dispatcher
+            .set_watched_checkout(Some(repo_dir.path().to_path_buf()));
+        let _ = fleet.dispatcher.tick(now_ms + 1_000)?;
+        assert!(fleet.dispatcher.last_speculative_rev().is_none());
+        assert_eq!(fleet.dispatcher.rollout_state().speculative_plans_total, 0);
+        assert_eq!(fleet.dispatcher.rollout_state().vcs_watch_errors_total, 2);
         Ok(())
     }
 }

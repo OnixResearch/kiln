@@ -10,6 +10,7 @@ pub(crate) mod rollout_loop;
 pub(crate) mod sessions;
 pub(crate) mod swarm;
 pub(crate) mod sweep;
+pub(crate) mod vcs_watch;
 
 pub use self::reconcile_driver::ReconcileDriverMode;
 
