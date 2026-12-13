@@ -10,14 +10,17 @@ publish = false
 blake3.workspace = true
 bounded-exec.workspace = true
 hmac = "0.12.1"
-kiln-types.workspace = true
+kiln-ci-core.workspace = true
+kiln-codec.workspace = true
 kiln-provider-api.workspace = true
+kiln-types.workspace = true
+rusqlite.workspace = true
+same-file = "1.0.6"
 serde = { workspace = true, features = ["std"] }
+serde_json.workspace = true
 sha2 = "0.10.9"
-zeroize.workspace = true
-
-[dev-dependencies]
 tempfile = "3.27.0"
+zeroize.workspace = true
 
 [lints]
 workspace = true

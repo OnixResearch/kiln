@@ -13,6 +13,11 @@
     )
 )]
 
+pub mod export_store;
+pub mod outbox_store;
+pub mod profile;
+pub mod replay_store;
+
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -99,11 +104,11 @@ impl ResolvedSecret {
     }
 }
 
-fn domain_err(code: &str, field: &str, message: &str) -> PortFailure {
+pub(crate) fn domain_err(code: &str, field: &str, message: &str) -> PortFailure {
     PortFailure::Domain(Diagnostic::new(code, field, message))
 }
 
-fn infra_err(code: &str, message: &str) -> PortFailure {
+pub(crate) fn infra_err(code: &str, message: &str) -> PortFailure {
     PortFailure::Infrastructure(InfrastructureFailure {
         code: code.to_owned(),
         message: message.to_owned(),
@@ -257,11 +262,13 @@ pub fn resolve_secret(
             code: format!("{prefix}_secret_timeout"),
             message: "SecretSpec resolution exceeded its deadline".into(),
         })),
-        Disposition::ExitFailed | Disposition::Cancelled | Disposition::OutputLimitExceeded(_) => Err(domain_err(
-            &format!("{prefix}_secret_unresolved"),
-            "secret",
-            "SecretSpec resolution failed or exceeded its output bound",
-        )),
+        Disposition::ExitFailed | Disposition::Cancelled | Disposition::OutputLimitExceeded(_) => {
+            Err(domain_err(
+                &format!("{prefix}_secret_unresolved"),
+                "secret",
+                "SecretSpec resolution failed or exceeded its output bound",
+            ))
+        }
     }
 }
 
