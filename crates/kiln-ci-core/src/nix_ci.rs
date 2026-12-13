@@ -166,19 +166,8 @@ fn non_empty_trimmed_text(value: &str) -> bool {
     !value.is_empty() && value == value.trim() && !value.chars().any(char::is_control)
 }
 
-fn valid_repo_part(part: &str) -> bool {
-    !part.is_empty()
-        && part != "."
-        && part != ".."
-        && part
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-}
-
 fn valid_repository(repository: &str) -> bool {
-    repository.split_once('/').is_some_and(|(owner, repo)| {
-        valid_repo_part(owner) && valid_repo_part(repo) && !repo.contains('/')
-    })
+    kiln_types::is_valid_repository_slug(repository, usize::MAX)
 }
 
 fn valid_relative_dir(path: &str) -> bool {

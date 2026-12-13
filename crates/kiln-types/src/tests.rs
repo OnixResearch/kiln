@@ -155,3 +155,48 @@ fn encode_framed_parts_is_injective_and_rejects_empty_domain() -> crate::CoreRes
     );
     Ok(())
 }
+
+#[test]
+fn identifier_validators_enforce_charset_bounds_and_traversal_rules() {
+    assert!(crate::is_valid_safe_id("kiln_run-01.v2", 128));
+    assert!(crate::is_valid_safe_id(".", 128));
+    assert!(crate::is_valid_safe_id("..", 128));
+    assert!(crate::is_valid_safe_id("abcd", 4));
+    assert!(!crate::is_valid_safe_id("abcde", 4));
+    assert!(!crate::is_valid_safe_id("", 128));
+    assert!(!crate::is_valid_safe_id("has space", 128));
+    assert!(!crate::is_valid_safe_id("a/b", 128));
+    assert!(!crate::is_valid_safe_id("non-ascii-é", 128));
+    assert!(!crate::is_valid_safe_id("bad\0id", 128));
+
+    assert!(crate::is_valid_slug_id("x86_64-linux", 128));
+    assert!(crate::is_valid_slug_id("abcd", 4));
+    assert!(!crate::is_valid_slug_id("abcde", 4));
+    assert!(!crate::is_valid_slug_id("", 128));
+    assert!(!crate::is_valid_slug_id("has.dot", 128));
+    assert!(!crate::is_valid_slug_id("has/slash", 128));
+
+    assert!(crate::is_valid_segment("kiln.rs", 100));
+    assert!(crate::is_valid_segment("a..b", 100));
+    assert!(crate::is_valid_segment("abcd", 4));
+    assert!(!crate::is_valid_segment("abcde", 4));
+    assert!(!crate::is_valid_segment("", 100));
+    assert!(!crate::is_valid_segment(".", 100));
+    assert!(!crate::is_valid_segment("..", 100));
+    assert!(!crate::is_valid_segment("a/b", 100));
+
+    assert!(crate::is_valid_ascii_identifier_with_extra(
+        "user@host.local:22",
+        usize::MAX,
+        b".-_@:"
+    ));
+    assert!(!crate::is_valid_ascii_identifier_with_extra(
+        "user@host/bad",
+        usize::MAX,
+        b".-_@:"
+    ));
+    assert!(!crate::is_valid_ascii_identifier_with_extra("", 16, b".-_"));
+    assert!(!crate::is_valid_ascii_identifier_with_extra(
+        "abc", 2, b".-_"
+    ));
+}

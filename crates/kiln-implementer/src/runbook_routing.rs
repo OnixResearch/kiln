@@ -792,11 +792,7 @@ fn valid_hex64(value: &str) -> bool {
 }
 
 fn valid_request_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    kiln_types::is_valid_safe_id(value, 128)
 }
 
 fn valid_bounded_token(value: &str, max_bytes: usize) -> bool {

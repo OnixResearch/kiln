@@ -296,10 +296,7 @@ pub fn build_observation(
 }
 
 pub(crate) fn selector_is_supported(selector: &str) -> bool {
-    !selector.is_empty()
-        && selector
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    kiln_types::is_valid_safe_id(selector, usize::MAX)
 }
 
 fn domain(code: &str, field: &str, message: &str) -> PortFailure {

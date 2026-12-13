@@ -169,10 +169,7 @@ fn admit_view(
 }
 
 pub(super) fn identifier(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 128
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    kiln_types::is_valid_slug_id(s, 128)
 }
 
 fn logical_member(s: &str) -> bool {

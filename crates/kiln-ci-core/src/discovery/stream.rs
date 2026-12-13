@@ -1320,12 +1320,7 @@ pub(crate) fn is_valid_output_name(name: &str) -> bool {
 }
 
 pub(crate) fn is_valid_system_token(system: &str) -> bool {
-    !system.is_empty()
-        && system.len() <= MAX_SYSTEM_BYTES
-        && system
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-        && system.contains('-')
+    kiln_types::is_valid_slug_id(system, MAX_SYSTEM_BYTES) && system.contains('-')
 }
 
 pub(crate) fn is_valid_sha256_hex(value: &str) -> bool {

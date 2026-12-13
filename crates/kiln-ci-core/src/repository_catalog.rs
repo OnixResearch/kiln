@@ -1135,13 +1135,7 @@ fn parse_owner_repo(raw_path: &str) -> CoreResult<(&str, &str)> {
 }
 
 fn is_valid_slug_segment(segment: &str) -> bool {
-    !segment.is_empty()
-        && segment.len() <= MAX_SLUG_BYTES
-        && segment != "."
-        && segment != ".."
-        && segment
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    kiln_types::is_valid_segment(segment, MAX_SLUG_BYTES)
 }
 
 fn strip_prefix_ignore_ascii_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {

@@ -1151,11 +1151,7 @@ fn validate_scoped_resource(resource: &str) -> Result<(), CapabilityAuthError> {
 }
 
 fn valid_scope_segment(segment: &str) -> bool {
-    !segment.is_empty()
-        && segment.len() <= MAX_IDENT_BYTES
-        && segment
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    kiln_types::is_valid_safe_id(segment, MAX_IDENT_BYTES)
 }
 
 fn parse_worker_run_lookup_project(query: &str) -> Option<&str> {

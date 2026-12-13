@@ -392,11 +392,7 @@ fn validate_bounds(config: &WebDispatchConfig, token: &ResolvedSecret) -> PortRe
 }
 
 fn valid_error_code(code: &str) -> bool {
-    !code.is_empty()
-        && code.len() <= 128
-        && code
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    kiln_types::is_valid_slug_id(code, 128)
 }
 
 #[cfg(test)]

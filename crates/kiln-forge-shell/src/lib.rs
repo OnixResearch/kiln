@@ -113,12 +113,7 @@ fn infra_err(code: &str, message: &str) -> PortFailure {
 /// Validate a [`SecretReference`] before executing any process.
 pub fn admit_secret_reference(prefix: &str, reference: &SecretReference) -> PortResult<()> {
     let name = |value: &str| {
-        !value.is_empty()
-            && value.len() <= MAX_SECRET_NAME_BYTES
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
-            && !value.starts_with('-')
+        !value.starts_with('-') && kiln_types::is_valid_safe_id(value, MAX_SECRET_NAME_BYTES)
     };
     let path = |value: &std::path::Path| {
         value.is_absolute()
@@ -418,12 +413,7 @@ pub mod webhook {
     /// Validate a forge repository name (1..=100 bytes, not `.` or `..`).
     #[must_use]
     pub fn valid_repository_name(value: &str) -> bool {
-        !value.is_empty()
-            && value.len() <= 100
-            && !matches!(value, "." | "..")
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        kiln_types::is_valid_segment(value, 100)
     }
 
     /// Validate a 40-character lowercase SHA-1 hex string.
@@ -491,11 +481,7 @@ pub mod webhook {
     /// Validate a bounded forge webhook delivery identifier (covers UUIDs and BLAKE3 hex digests).
     #[must_use]
     pub fn valid_delivery_id(value: &str) -> bool {
-        !value.is_empty()
-            && value.len() <= MAX_DELIVERY_ID_BYTES
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        kiln_types::is_valid_safe_id(value, MAX_DELIVERY_ID_BYTES)
     }
 
     /// Validate a bounded HTTPS forge status/webhook endpoint URL.

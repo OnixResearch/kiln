@@ -198,11 +198,7 @@ impl Browser {
 }
 
 fn receipt_name(name: &str) -> bool {
-    name.len() <= MAX_NAME_BYTES
-        && name.ends_with(".json")
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    name.ends_with(".json") && kiln_types::is_valid_safe_id(name, MAX_NAME_BYTES)
 }
 
 fn blake3(bytes: &[u8]) -> String {

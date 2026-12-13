@@ -239,9 +239,5 @@ pub fn fanout_view(run: &kiln_impl_core::FanOutRun) -> FanoutView {
 }
 
 pub(crate) fn valid_fanout_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    kiln_types::is_valid_safe_id(id, 128)
 }

@@ -185,13 +185,39 @@ pub fn validate_bounded_ascii_token(
     Ok(())
 }
 
-fn is_valid_repo_segment(segment: &str) -> bool {
-    !segment.is_empty()
-        && segment != "."
-        && segment != ".."
-        && segment
+/// Return `true` when `value` is non-empty, within `max_bytes`, and every byte is
+/// ASCII alphanumeric or present in `extra_bytes`.
+#[must_use]
+pub fn is_valid_ascii_identifier_with_extra(
+    value: &str,
+    max_bytes: impl ByteBound,
+    extra_bytes: &[u8],
+) -> bool {
+    !value.is_empty()
+        && max_bytes.within_len(value.len())
+        && value
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+            .all(|byte| byte.is_ascii_alphanumeric() || extra_bytes.contains(&byte))
+}
+
+/// Return `true` when `value` is non-empty, within `max_bytes`, and composed solely
+/// of ASCII alphanumerics plus `-`, `_`, and `.`.
+#[must_use]
+pub fn is_valid_safe_id(value: &str, max_bytes: impl ByteBound) -> bool {
+    is_valid_ascii_identifier_with_extra(value, max_bytes, b"-_.")
+}
+
+/// Return `true` when `value` is non-empty, within `max_bytes`, and composed solely
+/// of ASCII alphanumerics plus `-` and `_` (no `.`).
+#[must_use]
+pub fn is_valid_slug_id(value: &str, max_bytes: impl ByteBound) -> bool {
+    is_valid_ascii_identifier_with_extra(value, max_bytes, b"-_")
+}
+
+/// Return `true` when `value` satisfies [`is_valid_safe_id`] and is neither `.` nor `..`.
+#[must_use]
+pub fn is_valid_segment(value: &str, max_bytes: impl ByteBound) -> bool {
+    value != "." && value != ".." && is_valid_safe_id(value, max_bytes)
 }
 
 /// Return `true` when `value` is a bounded `owner/repo` slug free of path traversal.
@@ -200,7 +226,9 @@ pub fn is_valid_repository_slug(value: &str, max_bytes: impl ByteBound) -> bool 
     !value.is_empty()
         && max_bytes.within_len(value.len())
         && value.split_once('/').is_some_and(|(owner, repo)| {
-            is_valid_repo_segment(owner) && is_valid_repo_segment(repo) && !repo.contains('/')
+            is_valid_segment(owner, usize::MAX)
+                && is_valid_segment(repo, usize::MAX)
+                && !repo.contains('/')
         })
 }
 

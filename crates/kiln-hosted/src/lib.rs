@@ -45,11 +45,7 @@ pub fn require(actor: &Actor, roles: &[&str]) -> Result<(), String> {
 }
 
 pub fn identifier(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    kiln_types::is_valid_safe_id(value, 128)
 }
 
 /// Compiled pipeline jobs are named `name[index]`, including the single

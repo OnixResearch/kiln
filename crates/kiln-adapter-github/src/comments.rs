@@ -735,11 +735,7 @@ fn parse_issue_number_from_url(url: &str, owner: &str, repository: &str) -> Port
 }
 
 fn identifier(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    kiln_types::is_valid_safe_id(value, 128)
 }
 
 fn unknown(code: &str, message: &str) -> PortFailure {

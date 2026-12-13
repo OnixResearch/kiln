@@ -281,13 +281,7 @@ impl From<RepositoryKey> for String {
 }
 
 fn valid_segment(segment: &str) -> bool {
-    !segment.is_empty()
-        && segment.len() <= MAX_REPOSITORY_SEGMENT_BYTES
-        && segment != "."
-        && segment != ".."
-        && segment
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    kiln_types::is_valid_segment(segment, MAX_REPOSITORY_SEGMENT_BYTES)
 }
 
 /// Admitted forge status context (commit status context or check-run name).

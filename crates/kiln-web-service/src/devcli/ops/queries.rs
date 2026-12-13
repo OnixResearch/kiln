@@ -1,10 +1,7 @@
 //! List and rollup query-string builders with cursor and filter validation.
 
 fn valid_cursor_token(cursor: &str) -> bool {
-    (1..=4096).contains(&cursor.len())
-        && cursor
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    kiln_types::is_valid_slug_id(cursor, 4096)
 }
 
 fn append_pagination(

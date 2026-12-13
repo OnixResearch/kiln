@@ -73,13 +73,7 @@ fn parse_badge_target_with_prefix(
 }
 
 fn valid_segment(segment: &str) -> bool {
-    !segment.is_empty()
-        && segment.len() <= MAX_SEGMENT_BYTES
-        && segment != "."
-        && !segment.contains("..")
-        && segment
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    !segment.contains("..") && kiln_types::is_valid_segment(segment, MAX_SEGMENT_BYTES)
 }
 
 fn parse_branch_query(raw: &str) -> Option<String> {

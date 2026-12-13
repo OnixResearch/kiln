@@ -403,19 +403,12 @@ pub(crate) fn parse_host_args(
 }
 
 fn is_safe_host_token(token: &str) -> bool {
-    !token.is_empty()
-        && !token.starts_with('-')
-        && token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'@' | b':'))
+    !token.starts_with('-')
+        && kiln_types::is_valid_ascii_identifier_with_extra(token, usize::MAX, b".-_@:")
 }
 
 fn is_safe_user_token(token: &str) -> bool {
-    !token.is_empty()
-        && !token.starts_with('-')
-        && token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    !token.starts_with('-') && kiln_types::is_valid_safe_id(token, usize::MAX)
 }
 
 /// Normalize a Kiln base URL or `/v1/claims` URL to always point to `/v1/claims`.

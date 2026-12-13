@@ -27,11 +27,7 @@ impl IdParamKind {
 /// Validate a finalizer, API token, or approval path identifier.
 #[must_use]
 pub fn is_finalizer_or_token_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_FINALIZER_OR_TOKEN_ID_BYTES
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    kiln_types::is_valid_slug_id(value, MAX_FINALIZER_OR_TOKEN_ID_BYTES)
 }
 
 /// Typed path-segment validator selected for a `{param}` segment.

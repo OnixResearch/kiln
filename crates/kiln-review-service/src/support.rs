@@ -111,11 +111,7 @@ pub fn absolute(path: &Path) -> bool {
 }
 
 pub fn identifier(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    kiln_types::is_valid_safe_id(value, 128)
 }
 
 /// Lexically canonical repository path text shared by every project on one

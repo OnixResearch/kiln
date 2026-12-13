@@ -549,13 +549,7 @@ fn pull_request_link_from_publication(
 }
 
 fn valid_github_segment(segment: &str) -> bool {
-    !segment.is_empty()
-        && segment.len() <= 100
-        && segment != "."
-        && segment != ".."
-        && segment
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    kiln_types::is_valid_segment(segment, 100)
 }
 
 #[must_use]
