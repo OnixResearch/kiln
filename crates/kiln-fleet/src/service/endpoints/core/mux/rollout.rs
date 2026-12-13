@@ -96,6 +96,78 @@ impl crate::gateway::core::Service {
         }
     }
 
+    /// Publish a fresh bounded autonomous rollout telemetry snapshot from
+    /// `Dispatcher` into `Service` without holding locks across I/O.
+    pub fn update_rollout_loop_snapshot(
+        &self,
+        snapshot: crate::gateway::core::RolloutLoopSnapshot,
+    ) {
+        match self.rollout_loop_snapshot.write() {
+            Ok(mut guard) => *guard = snapshot,
+            Err(poisoned) => *poisoned.into_inner() = snapshot,
+        }
+    }
+
+    /// Snapshot the latest autonomous rollout loop telemetry published by
+    /// `Dispatcher`.
+    #[must_use]
+    pub fn rollout_loop_snapshot(&self) -> crate::gateway::core::RolloutLoopSnapshot {
+        match self.rollout_loop_snapshot.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Unified autonomous rollout and canary observability endpoint
+    /// (`GET /v1/fleet/rollout/status`).
+    pub(super) fn rollout_status(&self, now_ms: u64) -> crate::gateway::core::Handled {
+        let policy = self.live_policy_snapshot();
+        let loop_state = self.rollout_loop_snapshot();
+        let probes = self.latest_watchdog_probe_entries();
+        let (active_work_count, host_count) = {
+            let mut pool = self.open("GET /v1/fleet/rollout/status")?;
+            let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
+            let ledger = implementer
+                .work()
+                .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
+            let fleet_state = implementer
+                .fleet_state()
+                .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
+            let mut roster: std::collections::BTreeSet<String> = self
+                .config
+                .machines()
+                .iter()
+                .map(|machine| (*machine).to_owned())
+                .collect();
+            roster.extend(fleet_state.machine_statuses.keys().cloned());
+            roster.extend(fleet_state.machine_specs.keys().cloned());
+            (ledger.current().count(), roster.len())
+        };
+        Ok(crate::http::Response::new(
+            200,
+            serde_json::json!({
+                "schema": crate::service::cmd::decode::rollout_plan::HTTP_ROLLOUT_STATUS_SCHEMA,
+                "observed_ms": now_ms,
+                "policy": {
+                    "generation": policy.generation,
+                    "autonomous_rollout_enabled": policy.autonomous_rollout_enabled,
+                    "autonomous_rollout_checkout": policy.autonomous_rollout_checkout,
+                    "speculative_admission_mode": policy.speculative_admission_mode,
+                },
+                "loop_state": loop_state,
+                "watchdog_inbox": {
+                    "count": probes.len(),
+                    "max_hosts": crate::gateway::core::MAX_INGESTED_WATCHDOG_PROBES,
+                    "probes": probes,
+                },
+                "fleet_summary": {
+                    "active_work_count": active_work_count,
+                    "host_count": host_count,
+                },
+            }),
+        ))
+    }
+
     /// Dispatch `POST /v1/fleet/{speculative-plan,canary-plan,watchdog-probe}`
     /// and `GET /v1/fleet/watchdog-probes` ahead of `dispatch_v1` (whose match
     /// arms map 1:1 to `FLEET_RPC_REGISTRY`).

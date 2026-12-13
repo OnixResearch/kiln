@@ -255,6 +255,15 @@ impl ApiClient {
         }
     }
 
+    /// Query the unified autonomous rollout and canary status surface
+    /// (`GET /v1/fleet/rollout/status`).
+    ///
+    /// # Errors
+    /// Returns a diagnostic for connection failures or malformed JSON responses.
+    pub fn rollout_status(&self) -> Result<(u16, serde_json::Value), String> {
+        self.request("GET", "/v1/fleet/rollout/status", None)
+    }
+
     /// Send one request and return the HTTP status and raw UTF-8 body text.
     ///
     /// # Errors

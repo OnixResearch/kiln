@@ -64,6 +64,7 @@ fn has_root_or_ops_path(segments: &[&str]) -> bool {
             | ["slurm", "cairn-dag", "launch"]
             | ["hc", "connections"]
             | ["hc", "connections", "register" | "remove"]
+            | ["fleet", "rollout", "status"]
     )
 }
 

@@ -8,6 +8,7 @@ pub(super) fn entries() -> Vec<serde_json::Value> {
         canary_plan_entry(untrusted),
         watchdog_probe_entry(untrusted),
         watchdog_probes_entry(untrusted),
+        rollout_status_entry(untrusted),
     ]
 }
 
@@ -319,6 +320,16 @@ fn watchdog_probes_entry(untrusted: &str) -> serde_json::Value {
         "name": "kiln_watchdog_probes",
         "description": format!(
             "Inspect the latest bounded onix-watchdog health probes and gate evaluations ingested into Kiln's fleet service (GET /v1/fleet/watchdog-probes). {untrusted}"
+        ),
+        "inputSchema": super::empty_schema()
+    })
+}
+
+fn rollout_status_entry(untrusted: &str) -> serde_json::Value {
+    serde_json::json!({
+        "name": "kiln_rollout_status",
+        "description": format!(
+            "Inspect the unified autonomous rollout and canary observability surface (live policy, rollout loop telemetry snapshot, bounded watchdog probe inbox, and fleet summary) via GET /v1/fleet/rollout/status. {untrusted}"
         ),
         "inputSchema": super::empty_schema()
     })

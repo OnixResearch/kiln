@@ -91,6 +91,7 @@ pub(super) fn resolve_request(
         "kiln_canary_plan" => self::compute::build_canary_plan(arguments),
         "kiln_watchdog_probe" => self::compute::build_watchdog_probe(arguments),
         "kiln_watchdog_probes" => self::compute::build_watchdog_probes(arguments),
+        "kiln_rollout_status" => self::compute::build_rollout_status(arguments),
         _ => resolve_addon(name, arguments, tracker),
     }
 }

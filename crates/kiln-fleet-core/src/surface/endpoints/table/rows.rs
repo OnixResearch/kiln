@@ -124,4 +124,5 @@ pub const FLEET_RPC_SPECS: [crate::rpc_registry::FleetRpcSpec;
     super::super::codes::FleetRpcId::HcConnectionsRegister.spec(),
     super::super::codes::FleetRpcId::HcConnectionsRemove.spec(),
     super::super::codes::FleetRpcId::MachinesForget.spec(),
+    super::super::codes::FleetRpcId::RolloutStatus.spec(),
 ];

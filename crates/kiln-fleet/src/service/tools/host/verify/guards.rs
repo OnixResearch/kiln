@@ -161,5 +161,10 @@ fn rejects_invalid_config_and_scale_args_before_http_call() {
         ("kiln_scale_plan", scale_args("unknown_provider", 1, 4, 500)),
         ("kiln_scale_apply", scale_args("micro_vm_pool", 5, 2, 500)),
         ("kiln_scale_apply", scale_args("micro_vm_pool", 1, 4, 1_500)),
+        ("kiln_rollout_status", serde_json::json!(42)),
+        (
+            "kiln_rollout_status",
+            serde_json::json!({ "unexpected": true }),
+        ),
     ]);
 }

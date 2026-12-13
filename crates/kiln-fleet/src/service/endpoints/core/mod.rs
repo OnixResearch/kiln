@@ -304,6 +304,51 @@ impl WatchdogProbeInbox {
     }
 }
 
+/// Default bounded capacity of the per-`(repo, commit_sha, arch)` speculative
+/// work-ticket deduplication ring reported in [`RolloutLoopSnapshot`].
+pub const ROLLOUT_DEDUP_RING_CAPACITY: usize = 128;
+
+/// Maximum byte length of `last_observed_head` stored in [`RolloutLoopSnapshot`].
+pub const MAX_ROLLOUT_OBSERVED_HEAD_BYTES: usize = 128;
+
+/// Bounded live telemetry snapshot published by
+/// [`crate::orchestrate::runner::cycle::Dispatcher`] into [`Service`] after each
+/// autonomous rollout tick or reconciliation step.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RolloutLoopSnapshot {
+    pub ticks_total: u64,
+    pub last_tick_ms: Option<u64>,
+    pub last_observed_head: Option<String>,
+    pub speculative_tickets_planned_total: u64,
+    pub speculative_tickets_admitted_total: u64,
+    pub speculative_tickets_deduped_total: u64,
+    pub dedup_ring_len: usize,
+    pub dedup_ring_capacity: usize,
+    pub watchdog_probes_drained_total: u64,
+    pub watchdog_advances_total: u64,
+    pub watchdog_rollbacks_total: u64,
+    pub last_watchdog_outcome: Option<String>,
+}
+
+impl Default for RolloutLoopSnapshot {
+    fn default() -> Self {
+        Self {
+            ticks_total: 0,
+            last_tick_ms: None,
+            last_observed_head: None,
+            speculative_tickets_planned_total: 0,
+            speculative_tickets_admitted_total: 0,
+            speculative_tickets_deduped_total: 0,
+            dedup_ring_len: 0,
+            dedup_ring_capacity: ROLLOUT_DEDUP_RING_CAPACITY,
+            watchdog_probes_drained_total: 0,
+            watchdog_advances_total: 0,
+            watchdog_rollbacks_total: 0,
+            last_watchdog_outcome: None,
+        }
+    }
+}
+
 /// Shared service state for the API and the dispatch thread.
 #[derive(Debug)]
 pub struct Service {
@@ -358,4 +403,5 @@ pub struct Service {
         std::sync::Arc<crate::autoscaler::SlurmComputeProvisioner>,
     pub(in crate::gateway) raft_noop_sweeps_total: std::sync::atomic::AtomicU64,
     pub(in crate::gateway) watchdog_probes: std::sync::Mutex<WatchdogProbeInbox>,
+    pub(in crate::gateway) rollout_loop_snapshot: std::sync::RwLock<RolloutLoopSnapshot>,
 }

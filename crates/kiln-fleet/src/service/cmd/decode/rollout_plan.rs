@@ -11,6 +11,7 @@ pub(crate) const HTTP_SPECULATIVE_SCHEMA: &str = "kiln.fleet-speculative.v1";
 pub(crate) const HTTP_CANARY_SCHEMA: &str = "kiln.fleet-canary.v1";
 pub(crate) const HTTP_WATCHDOG_PROBE_SCHEMA: &str = "kiln.fleet-watchdog-probe.v1";
 pub(crate) const HTTP_WATCHDOG_PROBES_SCHEMA: &str = "kiln.fleet-watchdog-probes.v1";
+pub(crate) const HTTP_ROLLOUT_STATUS_SCHEMA: &str = "kiln.fleet-rollout-status.v1";
 const DEFAULT_SPECULATIVE_CAS_PUBLISH_TARGET: &str = "iroh-cas://fleet-cache";
 const DEFAULT_LIVE_SPECULATIVE_REPO: &str = "onixcomputer/onix-core";
 const DEFAULT_LIVE_HOST_PRIORITY: u32 = 100;
@@ -1036,4 +1037,23 @@ pub(in crate::service::cmd) fn run_watchdog_probes(
 ) -> Result<i32, super::super::args::Usage> {
     let parsed = super::super::args::flags(arguments, &[], &["--server"])?;
     super::super::transport::call(&parsed, "GET", "/v1/fleet/watchdog-probes".to_owned(), None)
+}
+
+pub(in crate::service::cmd) fn parse_rollout_status(
+    arguments: &[String],
+) -> Result<super::super::args::ParsedRequest, super::super::args::Usage> {
+    let parsed = super::super::args::flags(arguments, &[], &["--server"])?;
+    Ok(super::super::args::ParsedRequest {
+        server: parsed.get("--server").cloned(),
+        method: "GET",
+        path: "/v1/fleet/rollout/status".to_owned(),
+        body: None,
+    })
+}
+
+pub(in crate::service::cmd) fn run_rollout_status(
+    arguments: &[String],
+) -> Result<i32, super::super::args::Usage> {
+    let request = parse_rollout_status(arguments)?;
+    super::super::transport::execute_parsed(request)
 }

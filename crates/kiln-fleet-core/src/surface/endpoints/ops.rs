@@ -72,7 +72,7 @@ impl super::codes::FleetRpcId {
             Self::PresenceList | Self::PresenceHeartbeat | Self::FairnessStatus => none,
             Self::SlurmStatus | Self::SlurmSubmit | Self::SlurmCairnDagLaunch => none,
             Self::HcConnectionsList | Self::HcConnectionsRegister => none,
-            Self::HcConnectionsRemove | Self::MachinesForget => none,
+            Self::HcConnectionsRemove | Self::MachinesForget | Self::RolloutStatus => none,
         }
     }
 
@@ -136,7 +136,8 @@ impl super::codes::FleetRpcId {
             Self::PresenceHeartbeat | Self::FairnessStatus | Self::SlurmStatus => none,
             Self::SlurmSubmit | Self::SlurmJobGet | Self::SlurmJobCancel => none,
             Self::SlurmCairnDagLaunch | Self::HcConnectionsList => none,
-            Self::HcConnectionsRegister | Self::HcConnectionsRemove | Self::MachinesForget => none,
+            Self::HcConnectionsRegister | Self::HcConnectionsRemove => none,
+            Self::MachinesForget | Self::RolloutStatus => none,
         }
     }
 

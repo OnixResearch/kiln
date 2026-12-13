@@ -1578,3 +1578,72 @@ fn cli_report_watchdog_probe_and_watchdog_probes_roundtrip_over_loopback_http()
     assert_eq!(bad_exit, super::super::EXIT_REFUSED);
     Ok(())
 }
+
+#[test]
+fn cli_rollout_status_decodes_and_roundtrips_over_loopback_http()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. Decode valid forms with and without --server.
+    let no_server =
+        super::super::decode::rollout_plan::parse_rollout_status(&[]).map_err(|usage| usage.0)?;
+    assert_eq!(no_server.method, "GET");
+    assert_eq!(no_server.path, "/v1/fleet/rollout/status");
+    assert!(no_server.server.is_none());
+    assert!(no_server.body.is_none());
+
+    let with_server = super::super::decode::rollout_plan::parse_rollout_status(&[
+        "--server".to_owned(),
+        "http://127.0.0.1:8095".to_owned(),
+    ])
+    .map_err(|usage| usage.0)?;
+    assert_eq!(with_server.method, "GET");
+    assert_eq!(with_server.path, "/v1/fleet/rollout/status");
+    assert_eq!(with_server.server.as_deref(), Some("http://127.0.0.1:8095"));
+
+    // 2. Reject unknown flags fail-closed.
+    assert!(
+        super::super::decode::rollout_plan::parse_rollout_status(&[
+            "--bogus".to_owned(),
+            "1".to_owned()
+        ])
+        .is_err()
+    );
+    assert_eq!(
+        super::super::main_with(&["rollout-status".to_owned(), "--bogus".to_owned()]),
+        super::super::EXIT_USAGE
+    );
+
+    // 3. End-to-end loopback HTTP roundtrip via `kiln-fleet rollout-status --server <URL>`
+    //    and `ApiClient::rollout_status()`.
+    let fleet = spawn_live_rollout_loopback_fleet()?;
+    let exit_code = super::super::main_with(&[
+        "rollout-status".to_owned(),
+        "--server".to_owned(),
+        fleet.url.clone(),
+    ]);
+    assert_eq!(exit_code, super::super::EXIT_OK);
+
+    let client = crate::client::ApiClient::new(&fleet.url)?;
+    let (status, body) = client.rollout_status()?;
+    assert_eq!(status, 200);
+    assert_eq!(
+        body.get("schema"),
+        Some(&serde_json::json!("kiln.fleet-rollout-status.v1"))
+    );
+    assert_eq!(
+        body.pointer("/policy/speculative_admission_mode"),
+        Some(&serde_json::json!("dry_run_plan_only"))
+    );
+    assert_eq!(
+        body.pointer("/loop_state/ticks_total"),
+        Some(&serde_json::json!(0))
+    );
+    assert_eq!(
+        body.pointer("/loop_state/dedup_ring_capacity"),
+        Some(&serde_json::json!(128))
+    );
+    assert_eq!(
+        body.pointer("/watchdog_inbox/count"),
+        Some(&serde_json::json!(0))
+    );
+    Ok(())
+}

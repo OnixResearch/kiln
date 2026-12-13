@@ -106,6 +106,9 @@ impl crate::gateway::core::Service {
             watchdog_probes: std::sync::Mutex::new(
                 crate::gateway::core::WatchdogProbeInbox::empty(),
             ),
+            rollout_loop_snapshot: std::sync::RwLock::new(
+                crate::gateway::core::RolloutLoopSnapshot::default(),
+            ),
         })
     }
 

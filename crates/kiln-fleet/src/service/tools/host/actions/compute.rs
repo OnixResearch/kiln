@@ -241,6 +241,22 @@ pub(super) fn build_watchdog_probes(
     Ok(super::json_get("/v1/fleet/watchdog-probes".to_owned()))
 }
 
+pub(super) fn build_rollout_status(
+    arguments: &serde_json::Value,
+) -> Result<super::PreparedRequest, String> {
+    if !arguments.is_null() {
+        let Some(obj) = arguments.as_object() else {
+            return Err("kiln_rollout_status requires a JSON object".to_owned());
+        };
+        if let Some(unknown) = obj.keys().next() {
+            return Err(format!(
+                "kiln_rollout_status does not accept unknown parameter `{unknown}`"
+            ));
+        }
+    }
+    Ok(super::json_get("/v1/fleet/rollout/status".to_owned()))
+}
+
 fn build_remediate_body(
     operation: &str,
     arguments: &serde_json::Value,

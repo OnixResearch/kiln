@@ -4,7 +4,7 @@ fn registry_validates_cleanly() {
         super::super::check::validate_rpc_registry(super::super::model::FLEET_RPC_REGISTRY),
         Ok(())
     );
-    assert_eq!(super::super::model::FLEET_RPC_REGISTRY.len(), 122);
+    assert_eq!(super::super::model::FLEET_RPC_REGISTRY.len(), 123);
     assert_eq!(
         super::super::model::FLEET_RPC_REGISTRY.len(),
         crate::routes::FleetRpcId::COUNT
@@ -25,6 +25,7 @@ fn lookup_rpc_matches_core_and_work_routes() {
         (get, "/v1/snapshot", "fleet.snapshot"),
         (get, "/v1/machines/drift", "fleet.machines.drift"),
         (get, "/v1/reconcile/plan", "fleet.reconcile.plan"),
+        (get, "/v1/fleet/rollout/status", "fleet.rollout.status"),
         (post, "/v1/machines/aspen3/pause", "fleet.machines.pause"),
         (post, "/v1/machines/aspen3/forget", "fleet.machines.forget"),
         (

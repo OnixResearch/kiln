@@ -297,3 +297,17 @@ pub(super) const MACHINES_FORGET: crate::rpc_registry::FleetRpcSpec =
         web_proxy: crate::rpc_registry::WebProxyPolicy::Parameterized,
         authority_route: "POST /v1/machines/{name}/forget",
     };
+
+pub(super) const ROLLOUT_STATUS_TAG: u8 =
+    super::super::super::codes::FleetRpcId::RolloutStatus as u8;
+pub(super) const ROLLOUT_STATUS: crate::rpc_registry::FleetRpcSpec =
+    crate::rpc_registry::FleetRpcSpec {
+        id: "fleet.rollout.status",
+        method: crate::rpc_registry::HttpMethod::Get,
+        path: "/v1/fleet/rollout/status",
+        access: crate::rpc_registry::AccessTier::PublicRead,
+        cli_command: Some("rollout-status"),
+        mcp_tool: Some("kiln_rollout_status"),
+        web_proxy: crate::rpc_registry::WebProxyPolicy::ExactPath,
+        authority_route: "GET /v1/fleet/rollout/status",
+    };

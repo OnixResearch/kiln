@@ -288,6 +288,7 @@ impl crate::gateway::core::Service {
             ("POST", ["slurm", "cairn-dag", "launch"]) => self.d_slurm_cairn_dag_launch(c),
             ("GET", ["hc", "connections"]) => self.list_hc_connections(c.principal, c.request),
             ("POST", ["hc", "connections", "register" | "remove"]) => self.d_hc_post(&segments, c),
+            ("GET", ["fleet", "rollout", "status"]) => self.rollout_status(t),
             _ if known::has_v1_route_path(&segments) => Err(crate::gateway::core::err_reply(
                 405,
                 "fleet_method",

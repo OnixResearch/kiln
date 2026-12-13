@@ -36,6 +36,7 @@ const DEFAULT_SPECULATIVE_WORK_BUDGET_ATTEMPTS: u32 = 1;
 /// Defaults fail-closed to [`SpeculativeAdmissionMode::DryRunPlanOnly`] so
 /// autonomous speculative build planning produces deterministic ticket plans
 /// with zero Fleet work-queue mutations unless explicitly opted in.
+pub use crate::gateway::core::RolloutLoopSnapshot;
 pub use kiln_fleet_core::live_policy::SpeculativeAdmissionMode;
 
 /// Deterministic, per-`(repo, commit_sha, arch)` Fleet work-admission ticket
@@ -188,6 +189,9 @@ impl SpeculativeWorkAdmissionBridge {
         now_ms: u64,
     ) -> Vec<SpeculativeWorkTicket> {
         let candidates = self.plan_tickets(plan);
+        state.work_tickets_planned_total = state
+            .work_tickets_planned_total
+            .saturating_add(u64::try_from(candidates.len()).unwrap_or(u64::MAX));
         let mut results = Vec::with_capacity(candidates.len());
         for mut ticket in candidates {
             if state.has_dedup_ticket_key(&ticket.ticket_key) {
@@ -422,10 +426,18 @@ pub struct AutonomousRolloutState {
     pub watched_checkout: Option<std::path::PathBuf>,
     /// Last commit revision already planned speculatively (idempotent per-rev dedup).
     pub last_speculative_rev: Option<String>,
+    /// Total enabled autonomous rollout ticks or reconciliation steps executed.
+    pub ticks_total: u64,
+    /// Timestamp (ms) of the most recent autonomous rollout tick, if any.
+    pub last_tick_ms: Option<u64>,
+    /// Most recent bounded VCS head revision observed by the rollout loop.
+    pub last_observed_head: Option<String>,
     /// Total speculative build plans produced across ticks.
     pub speculative_plans_total: u64,
     /// Total duplicate-revision ticks skipped as clean no-ops.
     pub speculative_dedup_skips_total: u64,
+    /// Total speculative work tickets planned across speculative build plans.
+    pub work_tickets_planned_total: u64,
     /// Total speculative work tickets durably admitted into `Service`'s Fleet work queue.
     pub work_tickets_admitted_total: u64,
     /// Total speculative work tickets skipped due to per-`(repo, commit_sha, arch)` deduplication.
@@ -434,6 +446,8 @@ pub struct AutonomousRolloutState {
     pub work_tickets_admission_errors_total: u64,
     /// Total fail-closed VCS head observation errors encountered without dispatching.
     pub vcs_watch_errors_total: u64,
+    /// Total live-ingested `onix-watchdog` probes drained from `Service`'s inbox.
+    pub watchdog_probes_drained_total: u64,
     /// Total `onix-watchdog` probes evaluated across ticks.
     pub watchdog_probes_evaluated_total: u64,
     /// Total `AdvanceNextWave` actions emitted by watchdog evaluation.
@@ -442,6 +456,8 @@ pub struct AutonomousRolloutState {
     pub watchdog_holds_total: u64,
     /// Total `AutoRollback` actions emitted by watchdog evaluation.
     pub watchdog_rollbacks_total: u64,
+    /// Most recent `WatchdogHealthOutcome` (`"healthy" | "degraded" | "failed"`), if any.
+    pub last_watchdog_outcome: Option<String>,
     /// Bounded FIFO history of recent watchdog evaluations.
     pub recent_watchdog_evaluations:
         std::collections::VecDeque<kiln_fleet_core::canary_rollout::WatchdogGateEvaluation>,
@@ -509,6 +525,39 @@ impl AutonomousRolloutState {
         self.admitted_ticket_dedup_order.len()
     }
 
+    /// Build a bounded [`RolloutLoopSnapshot`] for lock-free publication into
+    /// [`crate::api::Service`].
+    #[must_use]
+    pub fn snapshot(&self) -> RolloutLoopSnapshot {
+        RolloutLoopSnapshot {
+            ticks_total: self.ticks_total,
+            last_tick_ms: self.last_tick_ms,
+            last_observed_head: self.last_observed_head.clone(),
+            speculative_tickets_planned_total: self.work_tickets_planned_total,
+            speculative_tickets_admitted_total: self.work_tickets_admitted_total,
+            speculative_tickets_deduped_total: self.work_tickets_dedup_skipped_total,
+            dedup_ring_len: self.dedup_ring_len(),
+            dedup_ring_capacity: MAX_ADMITTED_SPECULATIVE_TICKETS,
+            watchdog_probes_drained_total: self.watchdog_probes_drained_total,
+            watchdog_advances_total: self.watchdog_advances_total,
+            watchdog_rollbacks_total: self.watchdog_rollbacks_total,
+            last_watchdog_outcome: self.last_watchdog_outcome.clone(),
+        }
+    }
+
+    fn record_observed_head(&mut self, rev: &str) {
+        let trimmed = rev.trim();
+        if !trimmed.is_empty() {
+            self.last_observed_head = Some(
+                truncate_utf8_bytes(
+                    trimmed,
+                    crate::gateway::core::MAX_ROLLOUT_OBSERVED_HEAD_BYTES,
+                )
+                .to_owned(),
+            );
+        }
+    }
+
     fn insert_dedup_ticket_key(&mut self, ticket_key: String) {
         if self.admitted_ticket_dedup_set.contains(&ticket_key) {
             return;
@@ -535,6 +584,12 @@ impl AutonomousRolloutState {
     ) {
         self.watchdog_probes_evaluated_total =
             self.watchdog_probes_evaluated_total.saturating_add(1);
+        let outcome_label = match evaluation.outcome {
+            kiln_fleet_core::canary_rollout::WatchdogHealthOutcome::Healthy => "healthy",
+            kiln_fleet_core::canary_rollout::WatchdogHealthOutcome::Degraded => "degraded",
+            kiln_fleet_core::canary_rollout::WatchdogHealthOutcome::Failed => "failed",
+        };
+        self.last_watchdog_outcome = Some(outcome_label.to_owned());
         match evaluation.action {
             kiln_fleet_core::canary_rollout::WatchdogRolloutAction::AdvanceNextWave => {
                 self.watchdog_advances_total = self.watchdog_advances_total.saturating_add(1);
@@ -645,11 +700,16 @@ impl super::Dispatcher {
         let rev = match super::vcs_watch::observe_checkout_head_rev(checkout) {
             Ok(rev) => rev,
             Err(error) => {
+                self.rollout_state.ticks_total = self.rollout_state.ticks_total.saturating_add(1);
+                self.rollout_state.last_tick_ms = Some(now_ms);
                 self.rollout_state.vcs_watch_errors_total =
                     self.rollout_state.vcs_watch_errors_total.saturating_add(1);
+                self.service
+                    .update_rollout_loop_snapshot(self.rollout_state.snapshot());
                 return Err(error.to_string());
             }
         };
+        self.rollout_state.record_observed_head(&rev);
         let input = RolloutTickInput {
             target_rev: Some(rev),
             ..RolloutTickInput::default()
@@ -701,10 +761,13 @@ pub(super) fn run_autonomous_rollout_step(
         Some(queued)
     } else if let Some(checkout) = state.watched_checkout.clone() {
         match super::vcs_watch::observe_checkout_head_rev(&checkout) {
-            Ok(rev) => Some(RolloutTickInput {
-                target_rev: Some(rev),
-                ..RolloutTickInput::default()
-            }),
+            Ok(rev) => {
+                state.record_observed_head(&rev);
+                Some(RolloutTickInput {
+                    target_rev: Some(rev),
+                    ..RolloutTickInput::default()
+                })
+            }
             Err(error) => {
                 state.vcs_watch_errors_total = state.vcs_watch_errors_total.saturating_add(1);
                 crate::log::warn(
@@ -727,6 +790,9 @@ pub(super) fn run_autonomous_rollout_step(
         None
     };
     if base_input.is_none() && drained_probes.is_empty() {
+        state.ticks_total = state.ticks_total.saturating_add(1);
+        state.last_tick_ms = Some(now_ms);
+        service.update_rollout_loop_snapshot(state.snapshot());
         return;
     }
     let input = base_input.unwrap_or_default();
@@ -911,6 +977,26 @@ fn run_autonomous_rollout_reconcile_with_drained(
     drained_probes: &[crate::gateway::core::IngestedWatchdogProbe],
     now_ms: u64,
 ) -> Result<RolloutTickReport, String> {
+    state.ticks_total = state.ticks_total.saturating_add(1);
+    state.last_tick_ms = Some(now_ms);
+    if !drained_probes.is_empty() {
+        state.watchdog_probes_drained_total = state
+            .watchdog_probes_drained_total
+            .saturating_add(u64::try_from(drained_probes.len()).unwrap_or(u64::MAX));
+    }
+    let result =
+        run_autonomous_rollout_reconcile_inner(service, state, input, drained_probes, now_ms);
+    service.update_rollout_loop_snapshot(state.snapshot());
+    result
+}
+
+fn run_autonomous_rollout_reconcile_inner(
+    service: &crate::api::Service,
+    state: &mut AutonomousRolloutState,
+    input: &RolloutTickInput,
+    drained_probes: &[crate::gateway::core::IngestedWatchdogProbe],
+    now_ms: u64,
+) -> Result<RolloutTickReport, String> {
     let principal = coordinator_principal(&service.config.machine);
     let mut report = RolloutTickReport {
         observed_ms: now_ms,
@@ -925,6 +1011,7 @@ fn run_autonomous_rollout_reconcile_with_drained(
         .map(str::trim)
         .filter(|rev| !rev.is_empty())
     {
+        state.record_observed_head(rev);
         let bridge = SpeculativeWorkAdmissionBridge::new(state.admission_mode);
         let effective_repo = input
             .repo
@@ -2907,6 +2994,125 @@ mod tests {
             work_after_back_to_dry.get("work_total"),
             Some(&serde_json::json!(2))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rollout_loop_publishes_live_snapshot_to_service_across_ticks() -> TestResult {
+        let mut fleet = spawn_multi_arch_dispatcher()?;
+        let now_ms = 1_780_000_000_000_u64;
+        let commit1 = "1234567890abcdef1234567890abcdef12345678";
+        let commit2 = "abcdef1234567890abcdef1234567890abcdef12";
+
+        // Before any ticks, Service holds a clean zeroed snapshot with capacity 128.
+        let initial = fleet.service.rollout_loop_snapshot();
+        assert_eq!(initial.ticks_total, 0);
+        assert_eq!(initial.last_tick_ms, None);
+        assert_eq!(initial.last_observed_head, None);
+        assert_eq!(initial.speculative_tickets_planned_total, 0);
+        assert_eq!(initial.speculative_tickets_admitted_total, 0);
+        assert_eq!(initial.speculative_tickets_deduped_total, 0);
+        assert_eq!(initial.dedup_ring_len, 0);
+        assert_eq!(
+            initial.dedup_ring_capacity,
+            MAX_ADMITTED_SPECULATIVE_TICKETS
+        );
+        assert_eq!(initial.watchdog_probes_drained_total, 0);
+        assert_eq!(initial.watchdog_advances_total, 0);
+        assert_eq!(initial.watchdog_rollbacks_total, 0);
+        assert_eq!(initial.last_watchdog_outcome, None);
+
+        report_healthy_host(&fleet.service, "aspen1", commit1, 1, now_ms)?;
+        report_healthy_host(&fleet.service, "aspen2", commit1, 1, now_ms)?;
+        report_healthy_host(&fleet.service, "britton-mac-pro", commit1, 1, now_ms)?;
+
+        let checkout_dir = tempfile::tempdir()?;
+        let git_dir = checkout_dir.path().join(".git");
+        std::fs::create_dir_all(git_dir.join("refs/heads"))?;
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n")?;
+        std::fs::write(git_dir.join("refs/heads/main"), format!("{commit1}\n"))?;
+
+        let _ = route_operator_post(
+            &fleet.service,
+            "/v1/config/reload",
+            &serde_json::json!({
+                "autonomous_rollout_enabled": true,
+                "autonomous_rollout_checkout": checkout_dir.path().display().to_string(),
+                "speculative_admission_mode": "admit_to_fleet_work"
+            }),
+            now_ms + 100,
+        )?;
+
+        // Tick 1: observes commit1, plans & admits 2 tickets.
+        let _ = fleet.dispatcher.tick(now_ms + 1_000)?;
+        let snap1 = fleet.service.rollout_loop_snapshot();
+        assert_eq!(snap1.ticks_total, 1);
+        assert_eq!(snap1.last_tick_ms, Some(now_ms + 1_000));
+        assert_eq!(snap1.last_observed_head.as_deref(), Some(commit1));
+        assert_eq!(snap1.speculative_tickets_planned_total, 2);
+        assert_eq!(snap1.speculative_tickets_admitted_total, 2);
+        assert_eq!(snap1.speculative_tickets_deduped_total, 0);
+        assert_eq!(snap1.dedup_ring_len, 2);
+        assert_eq!(snap1.dedup_ring_capacity, 128);
+
+        // Ingest unhealthy watchdog probe + advance checkout to commit2, then tick.
+        let _ = fleet.service.record_watchdog_probe(
+            kiln_fleet_core::canary_rollout::WatchdogHealthProbe {
+                host: "aspen2".to_owned(),
+                systemd_units_active: false,
+                failed_units: vec!["onix-creds-agent.service".to_owned()],
+                creds_agent_healthy: false,
+                vault_unsealed: false,
+                tailscale_reachable: true,
+                generation_digest: Some("sha256:bad".to_owned()),
+                expected_generation_digest: Some("sha256:good".to_owned()),
+                probe_age_secs: 5,
+                max_probe_age_secs: Some(60),
+                retry_attempt: 0,
+            },
+            None,
+            now_ms + 1_500,
+        );
+        std::fs::write(git_dir.join("refs/heads/main"), format!("{commit2}\n"))?;
+        let _ = fleet.dispatcher.tick(now_ms + 2_000)?;
+        let snap2 = fleet.service.rollout_loop_snapshot();
+        assert_eq!(snap2.ticks_total, 2);
+        assert_eq!(snap2.last_tick_ms, Some(now_ms + 2_000));
+        assert_eq!(snap2.last_observed_head.as_deref(), Some(commit2));
+        assert_eq!(snap2.speculative_tickets_planned_total, 4);
+        assert_eq!(snap2.speculative_tickets_admitted_total, 4);
+        assert_eq!(snap2.dedup_ring_len, 4);
+        assert_eq!(snap2.watchdog_probes_drained_total, 1);
+        assert_eq!(snap2.watchdog_rollbacks_total, 1);
+        assert_eq!(snap2.watchdog_advances_total, 0);
+        assert_eq!(snap2.last_watchdog_outcome.as_deref(), Some("failed"));
+
+        // Ingest healthy watchdog probe, keep commit2 (dedup 2 tickets), then tick.
+        let _ = fleet.service.record_watchdog_probe(
+            kiln_fleet_core::canary_rollout::WatchdogHealthProbe {
+                host: "aspen2".to_owned(),
+                systemd_units_active: true,
+                failed_units: Vec::new(),
+                creds_agent_healthy: true,
+                vault_unsealed: true,
+                tailscale_reachable: true,
+                generation_digest: Some("sha256:good".to_owned()),
+                expected_generation_digest: Some("sha256:good".to_owned()),
+                probe_age_secs: 2,
+                max_probe_age_secs: Some(60),
+                retry_attempt: 0,
+            },
+            None,
+            now_ms + 2_500,
+        );
+        let _ = fleet.dispatcher.tick(now_ms + 3_000)?;
+        let snap3 = fleet.service.rollout_loop_snapshot();
+        assert_eq!(snap3.ticks_total, 3);
+        assert_eq!(snap3.speculative_tickets_deduped_total, 2);
+        assert_eq!(snap3.watchdog_probes_drained_total, 2);
+        assert_eq!(snap3.watchdog_rollbacks_total, 1);
+        assert_eq!(snap3.watchdog_advances_total, 1);
+        assert_eq!(snap3.last_watchdog_outcome.as_deref(), Some("healthy"));
         Ok(())
     }
 }
