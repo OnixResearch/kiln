@@ -60,17 +60,11 @@ pub fn valid_relative_path(path: &str) -> bool {
 }
 
 pub fn is_hex64(value: &str) -> bool {
-    value.len() == HEX64_BYTES
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    kiln_types::is_lowercase_hex_len(value, HEX64_BYTES)
 }
 
 pub fn is_hex40(value: &str) -> bool {
-    value.len() == HEX40_BYTES
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    kiln_types::is_lowercase_hex_len(value, HEX40_BYTES)
 }
 
 pub(super) fn valid_display_text(value: &str) -> bool {

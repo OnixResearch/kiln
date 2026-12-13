@@ -56,11 +56,7 @@ fn check_binding_and_identity(
     if provenance.binding != expected
         || run.id != format!("web-verification-{}", run_identity.as_str())
         || run.plan.idempotency_key != run_identity
-        || provenance.subject_hash.len() != 64
-        || !provenance
-            .subject_hash
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit())
+        || !kiln_types::is_ascii_hex_len(&provenance.subject_hash, 64)
     {
         return Err("canonical verification durable provenance was substituted".into());
     }

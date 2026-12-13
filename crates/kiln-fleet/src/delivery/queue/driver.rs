@@ -1839,7 +1839,7 @@ fn entry_to_train_candidate(
 }
 
 pub(super) fn content_id_from_ref(raw: &str) -> Result<kiln_types::ContentId, String> {
-    if raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if kiln_types::is_ascii_hex_len(raw, 64) {
         return kiln_types::ContentId::from_blake3_hex(raw.to_ascii_lowercase())
             .map_err(|error| error.message);
     }

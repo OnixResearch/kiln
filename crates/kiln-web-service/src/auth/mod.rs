@@ -441,5 +441,5 @@ fn non_worker_route_denial(path: &str) -> (u16, &'static str) {
 }
 
 fn token(candidate: &str) -> bool {
-    candidate.len() == 64 && candidate.bytes().all(|byte| byte.is_ascii_hexdigit())
+    kiln_types::is_ascii_hex_len(candidate, 64)
 }

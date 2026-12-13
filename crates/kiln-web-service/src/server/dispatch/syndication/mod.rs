@@ -68,7 +68,7 @@ fn feed_target(target: &str) -> Option<(&str, Option<&str>)> {
 }
 
 fn is_feed_token(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    kiln_types::is_ascii_hex_len(value, 64)
 }
 
 // r[impl kiln.web.feeds.subscriptions.scenario.viewer]

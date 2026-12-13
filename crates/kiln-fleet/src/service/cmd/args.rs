@@ -124,10 +124,7 @@ pub(super) fn insert_number(
 }
 
 pub(super) fn is_hex_identity(value: &str) -> bool {
-    value.len() == HEX_IDENTITY_LEN
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    kiln_types::is_lowercase_hex_len(value, HEX_IDENTITY_LEN)
 }
 
 pub(super) fn identity(flags: &Flags, name: &str) -> Result<String, Usage> {

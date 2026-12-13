@@ -31,20 +31,11 @@ pub struct WorkerAdmission {
 }
 
 fn is_component_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_COMPONENT_LEN
-        && value != "."
-        && value != ".."
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    kiln_types::is_valid_segment(value, MAX_COMPONENT_LEN)
 }
 
 fn is_hex_digest(value: &str) -> bool {
-    value.len() == HEX_DIGEST_LEN
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    kiln_types::is_lowercase_hex_len(value, HEX_DIGEST_LEN)
 }
 
 impl WorkerStatusProfile {

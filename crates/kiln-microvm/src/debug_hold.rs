@@ -223,10 +223,7 @@ pub fn capability_digest(capability: &str) -> String {
 
 /// A capability is the hex of exactly `CAPABILITY_BYTES` random bytes.
 pub fn capability_well_formed(capability: &str) -> bool {
-    capability.len() == CAPABILITY_BYTES * 2
-        && capability
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    kiln_types::is_lowercase_hex_len(capability, CAPABILITY_BYTES * 2)
 }
 
 /// Expiry of a capability issued at `now_ms` for a hold expiring at `hold_expires_ms`.

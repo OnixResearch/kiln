@@ -144,11 +144,7 @@ pub fn normalize_cairn_agent_kind(raw: Option<&str>) -> Option<&'static str> {
 }
 
 pub(in crate::surface::attest) fn valid_partition_syntax(partition: &str) -> bool {
-    !partition.is_empty()
-        && partition.len() <= super::MAX_SLURM_PARTITION_BYTES
-        && partition
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    kiln_types::is_valid_safe_id(partition, super::MAX_SLURM_PARTITION_BYTES)
 }
 
 pub(in crate::surface::attest) fn validate_attempt_state_active(

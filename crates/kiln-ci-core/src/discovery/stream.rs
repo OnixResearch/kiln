@@ -1324,8 +1324,5 @@ pub(crate) fn is_valid_system_token(system: &str) -> bool {
 }
 
 pub(crate) fn is_valid_sha256_hex(value: &str) -> bool {
-    value.len() == SHA256_HEX_BYTES
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    kiln_types::is_lowercase_hex_len(value, SHA256_HEX_BYTES)
 }

@@ -43,8 +43,5 @@ pub const BOOT_ARGS: &str = "console=ttyS0 reboot=k panic=-1 pci=off quiet rdini
 
 /// Lowercase hex for BLAKE3 identities and entropy seeds.
 pub fn is_identity(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    kiln_types::is_hex64(value)
 }

@@ -1,10 +1,7 @@
 const COMMIT_HEX_LEN: usize = 40;
 
 pub(super) fn is_commit_hex(value: &str) -> bool {
-    value.len() == COMMIT_HEX_LEN
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    kiln_types::is_lowercase_hex_len(value, COMMIT_HEX_LEN)
 }
 
 fn acquire_local_commit(

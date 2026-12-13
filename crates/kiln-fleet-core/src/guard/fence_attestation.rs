@@ -301,7 +301,7 @@ fn update_framed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
 }
 
 fn is_valid_hex_digest(value: &str) -> bool {
-    value.len() == FENCE_HEX_DIGEST_LEN && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    kiln_types::is_ascii_hex_len(value, FENCE_HEX_DIGEST_LEN)
 }
 
 fn is_valid_target(value: &str) -> bool {

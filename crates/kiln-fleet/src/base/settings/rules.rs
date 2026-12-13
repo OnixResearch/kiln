@@ -155,46 +155,29 @@ pub fn machine_label(value: &str) -> bool {
 }
 
 pub(super) fn node_name(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= super::MAX_NODE_NAME_BYTES
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte))
+    kiln_types::is_valid_safe_id(value, super::MAX_NODE_NAME_BYTES)
 }
 
 pub(super) fn repository_name(value: &str) -> bool {
     let Some((owner, name)) = value.split_once('/') else {
         return false;
     };
-    let part = |part: &str| {
-        !part.is_empty()
-            && part
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-    };
+    let part = |part: &str| kiln_types::is_valid_safe_id(part, usize::MAX);
     value.len() <= super::MAX_REPOSITORY_BYTES && part(owner) && part(name)
 }
 
 pub(super) fn group_name(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= super::MAX_GROUP_BYTES
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte))
-        && !value.starts_with('.')
+    !value.starts_with('.')
         && !value.ends_with('.')
+        && kiln_types::is_valid_safe_id(value, super::MAX_GROUP_BYTES)
 }
 
 pub(super) fn slurm_identifier(value: &str, max_bytes: usize) -> bool {
-    !value.is_empty()
-        && value.len() <= max_bytes
-        && value
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_alphanumeric())
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    value
+        .bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && kiln_types::is_valid_safe_id(value, max_bytes)
 }
 
 pub(super) fn slurm_gres_prefix(value: &str) -> bool {
@@ -238,12 +221,7 @@ pub(super) fn valid_env_key(key: &str) -> bool {
 }
 
 pub(super) fn valid_merge_train_hook_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= super::MAX_MERGE_TRAIN_HOOK_ID_BYTES
-        && !matches!(id, "." | "..")
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    kiln_types::is_valid_segment(id, super::MAX_MERGE_TRAIN_HOOK_ID_BYTES)
 }
 
 fn tailnet_v4(v4: std::net::Ipv4Addr) -> bool {

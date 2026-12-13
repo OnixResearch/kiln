@@ -200,3 +200,49 @@ fn identifier_validators_enforce_charset_bounds_and_traversal_rules() {
         "abc", 2, b".-_"
     ));
 }
+
+#[test]
+fn hex_validators_enforce_case_and_length_bounds() {
+    let lower_64 = "0123456789abcdef".repeat(4);
+    let upper_64 = "0123456789ABCDEF".repeat(4);
+    let lower_40 = "0123456789abcdef0123456789abcdef01234567";
+    let upper_40 = "0123456789ABCDEF0123456789ABCDEF01234567";
+
+    assert!(crate::is_hex64(&lower_64));
+    assert!(!crate::is_hex64(&upper_64));
+    assert!(!crate::is_hex64(lower_40));
+    assert!(!crate::is_hex64(&alloc::format!("{}g", "a".repeat(63))));
+
+    assert!(crate::is_hex40(lower_40));
+    assert!(!crate::is_hex40(upper_40));
+    assert!(!crate::is_hex40(&lower_64));
+    assert!(!crate::is_hex40(&alloc::format!("{}g", "a".repeat(39))));
+
+    assert!(crate::is_lowercase_hex_len("deadbeef", 8));
+    assert!(!crate::is_lowercase_hex_len("DeadBeef", 8));
+    assert!(!crate::is_lowercase_hex_len("deadbeef", 7));
+    assert!(!crate::is_lowercase_hex_len("deadbee ", 8));
+    assert!(crate::is_lowercase_hex_len("", 0));
+
+    assert!(crate::is_lowercase_hex_in_range("abcd", 4, 8));
+    assert!(crate::is_lowercase_hex_in_range("abcdef01", 4, 8));
+    assert!(!crate::is_lowercase_hex_in_range("abc", 4, 8));
+    assert!(!crate::is_lowercase_hex_in_range("abcdef012", 4, 8));
+    assert!(!crate::is_lowercase_hex_in_range("ABCD", 4, 8));
+    assert!(!crate::is_lowercase_hex_in_range("abcd", 8, 4));
+    assert!(!crate::is_lowercase_hex_in_range("abcé", 4, 8));
+
+    assert!(crate::is_ascii_hex_len(&lower_64, 64));
+    assert!(crate::is_ascii_hex_len(&upper_64, 64));
+    assert!(crate::is_ascii_hex_len("DeAdBeEf", 8));
+    assert!(!crate::is_ascii_hex_len("DeAdBeEg", 8));
+    assert!(!crate::is_ascii_hex_len("DeAdBeE", 8));
+    assert!(crate::is_ascii_hex_len("", 0));
+
+    assert!(crate::is_ascii_hex_in_range("AbCd", 4, 8));
+    assert!(crate::is_ascii_hex_in_range("01234567", 4, 8));
+    assert!(!crate::is_ascii_hex_in_range("AbC", 4, 8));
+    assert!(!crate::is_ascii_hex_in_range("012345678", 4, 8));
+    assert!(!crate::is_ascii_hex_in_range("0123g567", 4, 8));
+    assert!(!crate::is_ascii_hex_in_range("AbCd", 8, 4));
+}

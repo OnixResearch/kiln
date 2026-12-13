@@ -258,10 +258,7 @@ fn safe_absolute_path(value: &str) -> bool {
 }
 
 fn nar_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    kiln_types::is_hex64(value)
 }
 
 fn validate_build_constraints(constraints: &BuildConstraints) -> CoreResult<()> {

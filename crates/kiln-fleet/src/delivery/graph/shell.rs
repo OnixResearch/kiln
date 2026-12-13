@@ -175,12 +175,11 @@ pub const fn cairn_stage_str(stage: crate::cairn_lifecycle::CairnStage) -> &'sta
 #[must_use]
 pub fn parse_git_head_commit(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.len() < super::consts::MIN_GIT_COMMIT_HEX_BYTES
-        || trimmed.len() > super::consts::MAX_GIT_COMMIT_HEX_BYTES
-    {
-        return None;
-    }
-    if !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !kiln_types::is_ascii_hex_in_range(
+        trimmed,
+        super::consts::MIN_GIT_COMMIT_HEX_BYTES,
+        super::consts::MAX_GIT_COMMIT_HEX_BYTES,
+    ) {
         return None;
     }
     Some(trimmed.to_ascii_lowercase())

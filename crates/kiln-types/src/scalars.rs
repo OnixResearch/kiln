@@ -262,10 +262,53 @@ pub fn validate_repository_slug(
     Ok(())
 }
 
+/// Return `true` when `value` has byte length within `min_len..=max_len` and
+/// consists solely of lowercase ASCII hexadecimal characters (`0`..=`9`, `a`..=`f`).
+#[must_use]
+pub fn is_lowercase_hex_in_range(value: &str, min_len: usize, max_len: usize) -> bool {
+    (min_len..=max_len).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Return `true` when `value` has exact byte length `len` and consists solely
+/// of lowercase ASCII hexadecimal characters (`0`..=`9`, `a`..=`f`).
+#[must_use]
+pub fn is_lowercase_hex_len(value: &str, len: usize) -> bool {
+    is_lowercase_hex_in_range(value, len, len)
+}
+
+/// Return `true` when `value` has byte length within `min_len..=max_len` and
+/// consists solely of ASCII hexadecimal characters (`0`..=`9`, `a`..=`f`, `A`..=`F`).
+#[must_use]
+pub fn is_ascii_hex_in_range(value: &str, min_len: usize, max_len: usize) -> bool {
+    (min_len..=max_len).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Return `true` when `value` has exact byte length `len` and consists solely
+/// of ASCII hexadecimal characters (`0`..=`9`, `a`..=`f`, `A`..=`F`).
+#[must_use]
+pub fn is_ascii_hex_len(value: &str, len: usize) -> bool {
+    is_ascii_hex_in_range(value, len, len)
+}
+
+/// Return `true` when `value` is a 64-character lowercase hexadecimal digest string.
+#[must_use]
+pub fn is_hex64(value: &str) -> bool {
+    is_lowercase_hex_len(value, crate::BLAKE3_HEX_BYTES)
+}
+
+/// Return `true` when `value` is a 40-character lowercase hexadecimal Git OID string.
+#[must_use]
+pub fn is_hex40(value: &str) -> bool {
+    is_lowercase_hex_len(value, 40)
+}
+
 /// Return `true` when `value` is a 64-character hexadecimal BLAKE3 digest string.
 #[must_use]
 pub fn is_valid_blake3_hex(value: &str) -> bool {
-    value.len() == crate::BLAKE3_HEX_BYTES && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    is_ascii_hex_len(value, crate::BLAKE3_HEX_BYTES)
 }
 
 /// Return `true` when `value` is a 64-character lowercase hexadecimal BLAKE3 digest string.

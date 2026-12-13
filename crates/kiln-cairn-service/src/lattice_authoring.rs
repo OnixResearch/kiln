@@ -222,10 +222,7 @@ fn member_path(value: &str) -> bool {
 }
 
 fn digest(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    kiln_types::is_hex64(value)
 }
 
 fn member_query(query: &str) -> Option<(&str, usize)> {

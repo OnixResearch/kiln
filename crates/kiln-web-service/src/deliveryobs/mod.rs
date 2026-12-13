@@ -38,18 +38,11 @@ enum Health {
 }
 
 fn label(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._-:/".contains(&byte))
+    kiln_types::is_valid_ascii_identifier_with_extra(value, 128, b"._-:/")
 }
 
 fn revision(value: &str) -> bool {
-    matches!(value.len(), 40 | 64)
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    kiln_types::is_hex40(value) || kiln_types::is_hex64(value)
 }
 
 /// Pure projection of raw export bytes into the versioned delivery-environments JSON view.

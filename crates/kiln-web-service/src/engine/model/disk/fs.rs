@@ -233,10 +233,7 @@ pub(crate) fn read_retained(
 }
 
 pub(crate) fn hex_identity(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    kiln_types::is_hex64(value)
 }
 
 #[cfg(test)]

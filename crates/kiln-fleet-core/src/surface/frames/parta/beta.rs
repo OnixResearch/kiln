@@ -79,14 +79,9 @@ impl RepoSlug {
 }
 
 fn is_valid_repo_segment(segment: &str) -> bool {
-    !segment.is_empty()
-        && segment != "."
-        && segment != ".."
-        && !segment.starts_with('.')
+    !segment.starts_with('.')
         && !segment.ends_with('.')
-        && segment
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        && kiln_types::is_valid_safe_id(segment, usize::MAX)
 }
 
 impl AsRef<str> for RepoSlug {

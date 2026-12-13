@@ -180,9 +180,7 @@ fn logical_member(s: &str) -> bool {
 }
 
 fn digest(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    kiln_types::is_hex64(s)
 }
 
 fn valid_digest(v: &serde_json::Value) -> bool {

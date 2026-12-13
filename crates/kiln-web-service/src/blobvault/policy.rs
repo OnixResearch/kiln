@@ -6,10 +6,7 @@ const MAX_PROJECTS: usize = 256;
 const MAX_POLICY_LIST_ITEMS: usize = 256;
 
 pub fn hex(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    kiln_types::is_hex64(value)
 }
 
 fn text(value: &str) -> bool {

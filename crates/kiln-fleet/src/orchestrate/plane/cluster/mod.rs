@@ -480,13 +480,7 @@ impl ClusterSettings {
     /// # Errors
     /// Returns the first violated configuration rule.
     pub fn validate(&self) -> Result<(), RaftClusterError> {
-        let is_valid_id = |id: &str| {
-            !id.is_empty()
-                && id.len() <= 128
-                && id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-        };
+        let is_valid_id = |id: &str| kiln_types::is_valid_safe_id(id, 128);
         if !is_valid_id(&self.node_id) {
             return Err(RaftClusterError::InvalidConfig(format!(
                 "node id {:?} must be 1-128 ASCII letters, digits, '-', '_' or '.'",

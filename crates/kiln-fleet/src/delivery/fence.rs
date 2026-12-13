@@ -509,7 +509,7 @@ pub fn build_fenced_sandbox_from_claim(
 }
 
 fn validate_claim_id(claim_id: &str) -> Result<(), BranchfsFenceBuildError> {
-    if claim_id.len() == CLAIM_ID_HEX_LEN && claim_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if kiln_types::is_ascii_hex_len(claim_id, CLAIM_ID_HEX_LEN) {
         Ok(())
     } else {
         Err(BranchfsFenceBuildError::InvalidClaimIdentity {

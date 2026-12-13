@@ -21,23 +21,17 @@ fn hex64_identity(value: &str) -> Option<kiln_types::ContentId> {
 }
 
 fn provider_token(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= super::MAX_PROVIDER_TOKEN_BYTES
-        && value != "."
-        && value != ".."
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    kiln_types::is_valid_segment(value, super::MAX_PROVIDER_TOKEN_BYTES)
 }
 
 fn safe_execution_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= super::MAX_EXECUTION_ID_BYTES
-        && !value.starts_with('.')
+    !value.starts_with('.')
         && !value.contains("..")
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.:@-".contains(&b))
+        && kiln_types::is_valid_ascii_identifier_with_extra(
+            value,
+            super::MAX_EXECUTION_ID_BYTES,
+            b"_.:@-",
+        )
 }
 
 pub(super) fn safe_label(value: &str, max_len: usize) -> bool {

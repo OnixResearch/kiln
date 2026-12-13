@@ -92,11 +92,8 @@ fn resolve_dry_run_resources(
         .partition
         .clone()
         .unwrap_or_else(|| super::super::consts::DEFAULT_DRY_RUN_PARTITION.to_owned());
-    let is_partition_valid = !partition.is_empty()
-        && partition.len() <= crate::config::MAX_SLURM_PARTITION_BYTES
-        && partition
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    let is_partition_valid =
+        kiln_types::is_valid_safe_id(&partition, crate::config::MAX_SLURM_PARTITION_BYTES);
     if !is_partition_valid {
         return Err(super::super::fault::CairnDagError::InvalidInput {
             code: "slurm_partition_denied",

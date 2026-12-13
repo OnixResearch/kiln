@@ -18,13 +18,7 @@ pub(crate) struct PreparedSource {
 }
 
 pub(crate) fn component(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value != "."
-        && value != ".."
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    kiln_types::is_valid_segment(value, 128)
 }
 
 pub(crate) fn relative_file(path: &std::path::Path) -> bool {
@@ -38,10 +32,7 @@ pub(crate) fn relative_file(path: &std::path::Path) -> bool {
 }
 
 pub(crate) fn hex(value: &str, bytes: usize) -> bool {
-    value.len() == bytes * 2
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    kiln_types::is_lowercase_hex_len(value, bytes * 2)
 }
 
 pub(crate) fn project_directory(

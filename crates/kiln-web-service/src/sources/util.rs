@@ -65,10 +65,7 @@ pub(super) fn parse_bounded_usize(
 }
 
 pub(super) fn is_revision(value: &str) -> bool {
-    value.len() == 40
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    kiln_types::is_hex40(value)
 }
 
 pub(super) fn components(path: &str) -> Result<Vec<&str>, ()> {

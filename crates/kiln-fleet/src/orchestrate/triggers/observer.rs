@@ -143,10 +143,9 @@ fn parse_ls_remote(output: &str, ref_name: &str) -> Result<Option<String>, Strin
         if name != ref_name {
             continue;
         }
-        let is_hex = revision
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-        if !is_hex || !matches!(revision.len(), SHA1_HEX_BYTES | SHA256_HEX_BYTES) {
+        if !(kiln_types::is_lowercase_hex_len(revision, SHA1_HEX_BYTES)
+            || kiln_types::is_lowercase_hex_len(revision, SHA256_HEX_BYTES))
+        {
             return Err("git ls-remote returned a malformed revision".to_owned());
         }
         return Ok(Some(revision.to_owned()));

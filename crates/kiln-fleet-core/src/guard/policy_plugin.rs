@@ -140,10 +140,7 @@ impl PolicyAdmissionVerdict {
 /// Return `true` iff `value` is exactly 64 lowercase ASCII hexadecimal characters.
 #[must_use]
 pub fn is_valid_lowercase_hex_digest(value: &str) -> bool {
-    value.len() == POLICY_HEX_DIGEST_LEN
-        && value
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    kiln_types::is_lowercase_hex_len(value, POLICY_HEX_DIGEST_LEN)
 }
 
 /// Detect the first raw secret marker present in `value`, if any.

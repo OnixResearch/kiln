@@ -87,10 +87,9 @@ pub fn classify(policy: UntrustedPullRequests, facts: PullRequestTrustFacts<'_>)
 }
 
 pub fn valid_commit(value: &str) -> bool {
-    COMMIT_HEX_LENGTHS.contains(&value.len())
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    COMMIT_HEX_LENGTHS
+        .iter()
+        .any(|&len| kiln_types::is_lowercase_hex_len(value, len))
 }
 
 /// Authority the shell established for the approving principal. Only an

@@ -99,9 +99,7 @@ pub(super) fn materialize_observation(
 
     if !profile.work_root.is_absolute()
         || !backing.is_absolute()
-        || revision.is_empty()
-        || revision.len() > 64
-        || !revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || !kiln_types::is_ascii_hex_in_range(revision, 1, 64)
     {
         return Err("native source observation requires an exact bounded Git revision".into());
     }

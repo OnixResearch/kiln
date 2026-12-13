@@ -128,10 +128,7 @@ pub(crate) fn native_hash(value: &str) -> bool {
 }
 
 pub(crate) fn sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    kiln_types::is_hex64(value)
 }
 
 pub(crate) fn validate_main(binding: &MainBinding) -> PortResult<()> {

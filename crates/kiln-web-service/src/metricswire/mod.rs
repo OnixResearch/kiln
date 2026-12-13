@@ -48,11 +48,7 @@ pub fn validate_step(step: &StepTelemetry) -> Result<(), String> {
     }
     // Wall clocks may move backwards. Only monotonic elapsed time is used for duration.
     for fact in &step.cache {
-        if fact.key.len() != 64
-            || !fact
-                .key
-                .bytes()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        if !kiln_types::is_hex64(&fact.key)
             || !matches!(
                 fact.outcome.as_str(),
                 "miss" | "hit" | "corrupt_miss" | "disabled_inventory_bound" | "published"

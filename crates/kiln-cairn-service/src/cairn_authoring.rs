@@ -82,10 +82,7 @@ const STALE: Refusal = Refusal(409, "cairn_authoring_stale_revision");
 const INVALID: Refusal = Refusal(400, "cairn_authoring_request_invalid");
 
 fn hex(value: &str) -> bool {
-    value.len() == blake3::OUT_LEN * 2
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    kiln_types::is_lowercase_hex_len(value, blake3::OUT_LEN * 2)
 }
 
 fn name(value: &str) -> bool {

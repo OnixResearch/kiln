@@ -487,11 +487,7 @@ impl RedactedGrantExplanation {
 /// of `[a-zA-Z0-9_-.:]` with no `..`, whitespace, slashes, `=`, or token delimiters.
 #[must_use]
 pub fn is_redacted_token(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_REDACTED_DENIAL_BYTES
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte))
+    kiln_types::is_valid_ascii_identifier_with_extra(value, MAX_REDACTED_DENIAL_BYTES, b"-_.:")
         && !value.contains("..")
 }
 

@@ -202,8 +202,7 @@ impl crate::engine::Engine {
         else {
             return crate::engine::api::error(404, "artifact_missing");
         };
-        if artifact.id.len() != 64
-            || !artifact.id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        if !kiln_types::is_ascii_hex_len(&artifact.id, 64)
             || artifact.bytes > self.profile.bounds.max_artifact_bytes
             || !safe_name(&artifact.name)
         {

@@ -72,10 +72,7 @@ pub(super) fn signer(profile: &Profile) -> std::result::Result<SigningKey, Strin
 }
 
 pub(super) fn is_oid(value: &str) -> bool {
-    value.len() == 40
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    kiln_types::is_hex40(value)
 }
 
 #[derive(Deserialize, Serialize)]

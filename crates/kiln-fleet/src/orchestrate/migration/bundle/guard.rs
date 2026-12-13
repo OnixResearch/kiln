@@ -1,11 +1,7 @@
 //! Path containment, symlink refusal, and move-identity validation.
 
 pub(in crate::orchestrate::migration) fn validate_move_id(move_id: &str) -> Result<(), String> {
-    if move_id.len() != 64
-        || !move_id
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    {
+    if !kiln_types::is_hex64(move_id) {
         return Err(format!(
             "guest_move_invalid_id: move id '{move_id}' must be a 64-character lowercase hex digest"
         ));

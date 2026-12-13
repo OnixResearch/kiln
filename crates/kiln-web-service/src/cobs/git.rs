@@ -27,10 +27,7 @@ const fn manifest_version() -> usize {
 }
 
 pub(super) fn is_oid(value: &str) -> bool {
-    value.len() == 40
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    kiln_types::is_hex40(value)
 }
 
 pub(super) fn open(policy: &super::RepositoryPolicy) -> Result<git2::Repository, ()> {

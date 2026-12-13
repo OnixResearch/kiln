@@ -217,10 +217,7 @@ pub fn has_forward_hop_header(request: &crate::http::Request) -> bool {
 }
 
 fn is_valid_lowercase_hex(text: &str, expected_len: usize) -> bool {
-    text.len() == expected_len
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    kiln_types::is_lowercase_hex_len(text, expected_len)
 }
 
 fn parse_lowercase_hex_mac(hex: &str) -> Option<blake3::Hash> {

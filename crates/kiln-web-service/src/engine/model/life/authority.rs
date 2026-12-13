@@ -356,7 +356,7 @@ impl StoredIdentity {
                 .map(Self::Current)
                 .map_err(|_| "retained automation identity invalid".to_owned());
         }
-        if raw.len() == LEGACY_IDENTITY_HEX_BYTES && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if kiln_types::is_ascii_hex_len(raw, LEGACY_IDENTITY_HEX_BYTES) {
             return Ok(Self::Legacy(raw.to_owned()));
         }
         Err("retained automation identity invalid".into())

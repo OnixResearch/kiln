@@ -137,8 +137,8 @@ pub fn validate_descriptor(descriptor: &PreviewDescriptor, now: u64) -> CoreResu
         ]
         .into_iter()
         .all(text)
-        || !matches!(b.revision.len(), 40 | 64)
-        || !b.revision.bytes().all(|b| b.is_ascii_hexdigit())
+        || !(kiln_types::is_ascii_hex_len(&b.revision, 40)
+            || kiln_types::is_ascii_hex_len(&b.revision, 64))
     {
         return Err(reject(
             "preview_binding",

@@ -417,10 +417,7 @@ pub fn content_id_or_domain_hash(domain: &str, raw: &str, fallback: &ContentId) 
 }
 
 fn is_canonical_hex64(value: &str) -> bool {
-    value.len() == CANONICAL_HEX64_LEN
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    kiln_types::is_lowercase_hex_len(value, CANONICAL_HEX64_LEN)
 }
 
 fn short_digest(hex: &str) -> &str {

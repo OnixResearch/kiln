@@ -212,7 +212,7 @@ impl crate::engine::Engine {
             let key = rest.strip_suffix(".rss")?;
             (key, true)
         };
-        if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        if !kiln_types::is_ascii_hex_len(key, 64) {
             return None;
         }
         let origin = &self.profile.origin;

@@ -79,11 +79,7 @@ fn valid_dns_label_token(value: &str, max_bytes: usize) -> bool {
 }
 
 fn valid_image_token(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_HCLOUD_IMAGE_BYTES
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    kiln_types::is_valid_safe_id(value, MAX_HCLOUD_IMAGE_BYTES)
 }
 
 pub(super) fn validate_hcloud_config(config: &HetznerCloudConfig) -> Result<(), String> {

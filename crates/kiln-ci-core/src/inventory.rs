@@ -642,11 +642,7 @@ pub struct InventoryProjection {
 }
 
 pub fn public_token(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_PUBLIC_TEXT
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.:@+".contains(&b))
+    kiln_types::is_valid_ascii_identifier_with_extra(value, MAX_PUBLIC_TEXT, b"-_.:@+")
         && !value.contains("..")
 }
 fn token(value: &str) -> Result<(), &'static str> {
