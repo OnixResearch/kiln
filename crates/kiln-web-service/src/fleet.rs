@@ -129,8 +129,12 @@ fn validate_rpc_query(
         kiln_fleet_core::routes::QueryKind::CairnDetail => {
             queryextra::validated_cairn_detail_query(raw)?
         }
-        kiln_fleet_core::routes::QueryKind::Version
-        | kiln_fleet_core::routes::QueryKind::None => return None,
+        kiln_fleet_core::routes::QueryKind::RolloutStatus => {
+            queryextra::validated_rollout_status_query(raw)?
+        }
+        kiln_fleet_core::routes::QueryKind::Version | kiln_fleet_core::routes::QueryKind::None => {
+            return None;
+        }
     };
     Some(format!("?{validated}"))
 }

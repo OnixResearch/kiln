@@ -82,6 +82,14 @@ fn multi_user_work_watch_and_claims_query_kinds() {
         &["repo", "repository"]
     );
     assert_eq!(
+        super::super::codes::FleetRpcId::RolloutStatus.query_kind(),
+        super::super::forms::QueryKind::RolloutStatus
+    );
+    assert_eq!(
+        super::super::forms::QueryKind::RolloutStatus.allowed_keys(),
+        &["since_seq"]
+    );
+    assert_eq!(
         super::super::codes::FleetRpcId::ClaimsTouched.id_param_kind(),
         super::super::forms::IdParamKind::HexIdentity
     );

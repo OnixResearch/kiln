@@ -3012,3 +3012,365 @@ fn rollout_transition_audit_ring_http_mcp_and_client_end_to_end() -> TestResult 
     }
     Ok(())
 }
+
+#[test]
+fn rollout_status_since_seq_cursor_streaming_gap_detection_and_fail_closed_http_mcp_e2e()
+-> TestResult {
+    const UNHEALTHY_ASPEN2_PROBE_JSON: &str = r#"{
+  "host": "aspen2",
+  "systemd_units_active": false,
+  "failed_units": ["onix-creds-agent.service"],
+  "creds_agent_healthy": false,
+  "vault_unsealed": false,
+  "tailscale_reachable": true,
+  "generation_digest": "/nix/store/vnc1qqfyinw4ibp1gdrgl3034chdwvbd-onixos-system-aspen2",
+  "probe_age_secs": 0,
+  "max_probe_age_secs": 60
+}"#;
+    const HEALTHY_ASPEN2_PROBE_JSON: &str = r#"{
+  "host": "aspen2",
+  "systemd_units_active": true,
+  "failed_units": [],
+  "creds_agent_healthy": true,
+  "vault_unsealed": true,
+  "tailscale_reachable": true,
+  "generation_digest": "/nix/store/vnc1qqfyinw4ibp1gdrgl3034chdwvbd-onixos-system-aspen2",
+  "probe_age_secs": 0,
+  "max_probe_age_secs": 60
+}"#;
+
+    let base_ms = crate::log::now_ms();
+    let fleet = spawn_e2e_loopback_fleet()?;
+    let client = crate::client::ApiClient::new(&fleet.url)?;
+    let mut mcp = super::super::McpServer::new(client.clone(), Some("antigravity".to_owned()));
+
+    // 1. MCP tools/list exposes optional integer `since_seq` cursor on `kiln_rollout_status`.
+    let listed = mcp_rpc(&mut mcp, 1, "tools/list", serde_json::json!({}))?;
+    let status_tool = listed
+        .pointer("/result/tools")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|tools| {
+            tools.iter().find(|t| {
+                t.get("name").and_then(serde_json::Value::as_str) == Some("kiln_rollout_status")
+            })
+        })
+        .ok_or("missing kiln_rollout_status in MCP tools/list")?;
+    assert_eq!(
+        status_tool.pointer("/inputSchema/properties/since_seq/type"),
+        Some(&serde_json::json!("integer"))
+    );
+    assert_eq!(
+        status_tool.pointer("/inputSchema/properties/since_seq/minimum"),
+        Some(&serde_json::json!(0))
+    );
+    assert_eq!(
+        status_tool.pointer("/inputSchema/additionalProperties"),
+        Some(&serde_json::json!(false))
+    );
+
+    // 2. Drive 5 real transitions (seq 1..=5) through Dispatcher::tick + HTTP.
+    let mut dispatcher = crate::dispatch::Dispatcher::new(std::sync::Arc::clone(&fleet.service))?;
+    dispatcher.set_pressure_sampling_enabled(false);
+
+    let commit1 = "cccccccccccccccccccccccccccccccccccccccc";
+    report_healthy_machine_status(&client, "aspen1", commit1, 1)?;
+    report_healthy_machine_status(&client, "aspen2", commit1, 1)?;
+    report_healthy_machine_status(&client, "britton-mac-pro", commit1, 1)?;
+
+    let checkout_dir = tempfile::tempdir()?;
+    let git_dir = checkout_dir.path().join(".git");
+    std::fs::create_dir_all(git_dir.join("refs/heads"))?;
+    std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n")?;
+    std::fs::write(git_dir.join("refs/heads/main"), format!("{commit1}\n"))?;
+    let checkout_str = checkout_dir.path().display().to_string();
+
+    let (reload_status, reload_body) = client.request(
+        "POST",
+        "/v1/config/reload",
+        Some(&serde_json::json!({
+            "autonomous_rollout_enabled": true,
+            "autonomous_rollout_checkout": checkout_str,
+            "speculative_admission_mode": "admit_to_fleet_work"
+        })),
+    )?;
+    assert_eq!(reload_status, 200, "config reload failed: {reload_body}");
+
+    // Tick 1 -> seq 1 (policy_mode_synced), seq 2 (vcs_head_observed), seq 3 (speculative_work_admitted).
+    let _ = dispatcher.tick(base_ms + 1_000)?;
+
+    // Tick 2 -> seq 4 (watchdog_canary_rolled_back).
+    let unhealthy_probe: serde_json::Value = serde_json::from_str(UNHEALTHY_ASPEN2_PROBE_JSON)?;
+    let (probe1_status, _) =
+        client.request("POST", "/v1/fleet/watchdog-probe", Some(&unhealthy_probe))?;
+    assert_eq!(probe1_status, 200);
+    let _ = dispatcher.tick(base_ms + 2_000)?;
+
+    // Tick 3 -> seq 5 (watchdog_canary_advanced).
+    let healthy_probe: serde_json::Value = serde_json::from_str(HEALTHY_ASPEN2_PROBE_JSON)?;
+    let (probe2_status, _) =
+        client.request("POST", "/v1/fleet/watchdog-probe", Some(&healthy_probe))?;
+    assert_eq!(probe2_status, 200);
+    let _ = dispatcher.tick(base_ms + 3_000)?;
+
+    let extract_seqs = |body: &serde_json::Value| -> Vec<u64> {
+        body.pointer("/loop_state/recent_transitions")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.get("seq").and_then(serde_json::Value::as_u64))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    // 3. Omitting `since_seq` returns all 5 events and omits cursor metadata (100% backwards-compatible).
+    let (unfiltered_status, unfiltered_body) = client.rollout_status()?;
+    assert_eq!(unfiltered_status, 200);
+    assert_eq!(extract_seqs(&unfiltered_body), vec![1, 2, 3, 4, 5]);
+    assert!(
+        unfiltered_body
+            .pointer("/loop_state/filtered_since_seq")
+            .is_none()
+    );
+    assert!(
+        unfiltered_body
+            .pointer("/loop_state/cursor_gap_detected")
+            .is_none()
+    );
+
+    let mcp_unfiltered = mcp_rpc(
+        &mut mcp,
+        2,
+        "tools/call",
+        serde_json::json!({
+            "name": "kiln_rollout_status",
+            "arguments": {}
+        }),
+    )?;
+    assert_eq!(
+        mcp_unfiltered.pointer("/result/isError"),
+        Some(&serde_json::json!(false))
+    );
+    let mcp_unfiltered_body = mcp_unfiltered
+        .pointer("/result/structuredContent/response")
+        .ok_or("missing MCP unfiltered response")?;
+    assert_eq!(extract_seqs(mcp_unfiltered_body), vec![1, 2, 3, 4, 5]);
+    assert!(
+        mcp_unfiltered_body
+            .pointer("/loop_state/filtered_since_seq")
+            .is_none()
+    );
+    assert!(
+        mcp_unfiltered_body
+            .pointer("/loop_state/cursor_gap_detected")
+            .is_none()
+    );
+
+    // 4. `since_seq=0` returns all 5 retained events with filtered_since_seq=0, cursor_gap_detected=false.
+    let (since0_status, since0_body) = client.rollout_status_since(Some(0))?;
+    assert_eq!(since0_status, 200);
+    assert_eq!(extract_seqs(&since0_body), vec![1, 2, 3, 4, 5]);
+    assert_eq!(
+        since0_body.pointer("/loop_state/filtered_since_seq"),
+        Some(&serde_json::json!(0))
+    );
+    assert_eq!(
+        since0_body.pointer("/loop_state/cursor_gap_detected"),
+        Some(&serde_json::json!(false))
+    );
+
+    // 5. `since_seq=2` returns ONLY seq 3, 4, 5 with filtered_since_seq=2, cursor_gap_detected=false
+    //    on BOTH HTTP `ApiClient::rollout_status_since` AND MCP `kiln_rollout_status`.
+    let (since2_status, since2_body) = client.rollout_status_since(Some(2))?;
+    assert_eq!(since2_status, 200);
+    let mcp_since2 = mcp_rpc(
+        &mut mcp,
+        3,
+        "tools/call",
+        serde_json::json!({
+            "name": "kiln_rollout_status",
+            "arguments": { "since_seq": 2 }
+        }),
+    )?;
+    assert_eq!(
+        mcp_since2.pointer("/result/isError"),
+        Some(&serde_json::json!(false))
+    );
+    let mcp_since2_body = mcp_since2
+        .pointer("/result/structuredContent/response")
+        .ok_or("missing MCP since_seq=2 response")?;
+
+    for (label, body) in [("HTTP", &since2_body), ("MCP", mcp_since2_body)] {
+        assert_eq!(
+            body.pointer("/loop_state/transitions_total"),
+            Some(&serde_json::json!(5)),
+            "{label}: transitions_total mismatch"
+        );
+        assert_eq!(
+            body.pointer("/loop_state/transition_ring_capacity"),
+            Some(&serde_json::json!(64)),
+            "{label}: transition_ring_capacity mismatch"
+        );
+        assert_eq!(
+            body.pointer("/loop_state/filtered_since_seq"),
+            Some(&serde_json::json!(2)),
+            "{label}: filtered_since_seq mismatch"
+        );
+        assert_eq!(
+            body.pointer("/loop_state/cursor_gap_detected"),
+            Some(&serde_json::json!(false)),
+            "{label}: cursor_gap_detected mismatch"
+        );
+        assert_eq!(
+            extract_seqs(body),
+            vec![3, 4, 5],
+            "{label}: expected only seqs 3, 4, 5 in chronological order"
+        );
+    }
+
+    // 6. `since_seq=5` returns [] with cursor_gap_detected=false on BOTH HTTP and MCP.
+    let (since5_status, since5_body) = client.rollout_status_since(Some(5))?;
+    assert_eq!(since5_status, 200);
+    let mcp_since5 = mcp_rpc(
+        &mut mcp,
+        4,
+        "tools/call",
+        serde_json::json!({
+            "name": "kiln_rollout_status",
+            "arguments": { "since_seq": 5 }
+        }),
+    )?;
+    assert_eq!(
+        mcp_since5.pointer("/result/isError"),
+        Some(&serde_json::json!(false))
+    );
+    let mcp_since5_body = mcp_since5
+        .pointer("/result/structuredContent/response")
+        .ok_or("missing MCP since_seq=5 response")?;
+
+    for (label, body) in [("HTTP", &since5_body), ("MCP", mcp_since5_body)] {
+        assert_eq!(
+            body.pointer("/loop_state/transitions_total"),
+            Some(&serde_json::json!(5)),
+            "{label}: transitions_total mismatch"
+        );
+        assert_eq!(
+            body.pointer("/loop_state/filtered_since_seq"),
+            Some(&serde_json::json!(5)),
+            "{label}: filtered_since_seq mismatch"
+        );
+        assert_eq!(
+            body.pointer("/loop_state/cursor_gap_detected"),
+            Some(&serde_json::json!(false)),
+            "{label}: cursor_gap_detected mismatch"
+        );
+        assert_eq!(
+            body.pointer("/loop_state/recent_transitions"),
+            Some(&serde_json::json!([])),
+            "{label}: expected empty recent_transitions"
+        );
+    }
+
+    // 7. Drive 75 more real transitions (total = 80, evicting seq 1..=16, retaining seq 17..=80).
+    for step in 0..75_u64 {
+        let (st, _) = client.request("POST", "/v1/fleet/watchdog-probe", Some(&healthy_probe))?;
+        assert_eq!(st, 200);
+        let _ = dispatcher.tick(base_ms + 10_000 + step * 100)?;
+    }
+
+    // `since_seq=5` after eviction -> cursor_gap_detected == Some(true), returns retained 17..=80!
+    let expected_retained: Vec<u64> = (17..=80_u64).collect();
+    let (gap_status, gap_body) = client.rollout_status_since(Some(5))?;
+    assert_eq!(gap_status, 200);
+    let mcp_gap = mcp_rpc(
+        &mut mcp,
+        5,
+        "tools/call",
+        serde_json::json!({
+            "name": "kiln_rollout_status",
+            "arguments": { "since_seq": 5 }
+        }),
+    )?;
+    assert_eq!(
+        mcp_gap.pointer("/result/isError"),
+        Some(&serde_json::json!(false))
+    );
+    let mcp_gap_body = mcp_gap
+        .pointer("/result/structuredContent/response")
+        .ok_or("missing MCP gap response")?;
+
+    for (label, body) in [("HTTP", &gap_body), ("MCP", mcp_gap_body)] {
+        assert_eq!(
+            body.pointer("/loop_state/transitions_total"),
+            Some(&serde_json::json!(80)),
+            "{label}: transitions_total mismatch after 80 transitions"
+        );
+        assert_eq!(
+            body.pointer("/loop_state/transition_ring_capacity"),
+            Some(&serde_json::json!(64)),
+            "{label}: transition_ring_capacity mismatch"
+        );
+        assert_eq!(
+            body.pointer("/loop_state/filtered_since_seq"),
+            Some(&serde_json::json!(5)),
+            "{label}: filtered_since_seq mismatch"
+        );
+        assert_eq!(
+            body.pointer("/loop_state/cursor_gap_detected"),
+            Some(&serde_json::json!(true)),
+            "{label}: expected cursor_gap_detected=true after evicting seq 1..=16"
+        );
+        assert_eq!(
+            extract_seqs(body),
+            expected_retained,
+            "{label}: expected retained seq 17..=80"
+        );
+    }
+
+    // Contiguous cursor `since_seq=16` (oldest retained is 17) -> cursor_gap_detected == false!
+    let (contig_status, contig_body) = client.rollout_status_since(Some(16))?;
+    assert_eq!(contig_status, 200);
+    assert_eq!(
+        contig_body.pointer("/loop_state/cursor_gap_detected"),
+        Some(&serde_json::json!(false))
+    );
+    assert_eq!(extract_seqs(&contig_body), expected_retained);
+
+    // Tail cursor `since_seq=78` -> cursor_gap_detected == false, returns only [79, 80].
+    let (tail_status, tail_body) = client.rollout_status_since(Some(78))?;
+    assert_eq!(tail_status, 200);
+    assert_eq!(
+        tail_body.pointer("/loop_state/cursor_gap_detected"),
+        Some(&serde_json::json!(false))
+    );
+    assert_eq!(extract_seqs(&tail_body), vec![79, 80]);
+
+    // 8. Invalid query strings fail closed with HTTP 400 `fleet_query`.
+    for bad_query in [
+        "since_seq=notanumber",
+        "since_seq=-1",
+        "since_seq=+5",
+        "since_seq=",
+        "since_seq=1&since_seq=2",
+        "since_seq=1&extra=2",
+        "unknown=1",
+        "",
+    ] {
+        let (status, body) = client.request(
+            "GET",
+            &format!("/v1/fleet/rollout/status?{bad_query}"),
+            None,
+        )?;
+        assert_eq!(
+            status, 400,
+            "expected HTTP 400 for query `?{bad_query}`, got {status}: {body}"
+        );
+        assert_eq!(
+            body.get("code"),
+            Some(&serde_json::json!("fleet_query")),
+            "expected fleet_query error code for `?{bad_query}`: {body}"
+        );
+    }
+    Ok(())
+}

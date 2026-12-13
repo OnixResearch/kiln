@@ -94,6 +94,15 @@ pub(super) fn validated_graph_query(raw: &str) -> Option<String> {
     Some(format!("up_to_seq={parsed}"))
 }
 
+pub(super) fn validated_rollout_status_query(raw: &str) -> Option<String> {
+    let (key, value) = raw.split_once('=')?;
+    if key != "since_seq" || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let parsed = value.parse::<u64>().ok()?;
+    Some(format!("since_seq={parsed}"))
+}
+
 pub(super) fn validated_board_query(raw: &str) -> Option<String> {
     if raw.is_empty() {
         return None;

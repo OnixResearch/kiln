@@ -166,5 +166,25 @@ fn rejects_invalid_config_and_scale_args_before_http_call() {
             "kiln_rollout_status",
             serde_json::json!({ "unexpected": true }),
         ),
+        (
+            "kiln_rollout_status",
+            serde_json::json!({ "since_seq": -1 }),
+        ),
+        (
+            "kiln_rollout_status",
+            serde_json::json!({ "since_seq": "5" }),
+        ),
+        (
+            "kiln_rollout_status",
+            serde_json::json!({ "since_seq": 1.5 }),
+        ),
+        (
+            "kiln_rollout_status",
+            serde_json::json!({ "since_seq": true }),
+        ),
+        (
+            "kiln_rollout_status",
+            serde_json::json!({ "since_seq": null }),
+        ),
     ]);
 }

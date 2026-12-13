@@ -1599,21 +1599,67 @@ fn cli_rollout_status_decodes_and_roundtrips_over_loopback_http()
     assert_eq!(with_server.path, "/v1/fleet/rollout/status");
     assert_eq!(with_server.server.as_deref(), Some("http://127.0.0.1:8095"));
 
-    // 2. Reject unknown flags fail-closed.
-    assert!(
-        super::super::decode::rollout_plan::parse_rollout_status(&[
-            "--bogus".to_owned(),
-            "1".to_owned()
-        ])
-        .is_err()
+    let with_since_seq = super::super::decode::rollout_plan::parse_rollout_status(&[
+        "--since-seq".to_owned(),
+        "5".to_owned(),
+    ])
+    .map_err(|usage| usage.0)?;
+    assert_eq!(with_since_seq.method, "GET");
+    assert_eq!(with_since_seq.path, "/v1/fleet/rollout/status?since_seq=5");
+    assert!(with_since_seq.server.is_none());
+    assert!(with_since_seq.body.is_none());
+
+    let with_since_seq_and_server = super::super::decode::rollout_plan::parse_rollout_status(&[
+        "--since-seq".to_owned(),
+        "0".to_owned(),
+        "--server".to_owned(),
+        "http://127.0.0.1:8095".to_owned(),
+    ])
+    .map_err(|usage| usage.0)?;
+    assert_eq!(
+        with_since_seq_and_server.path,
+        "/v1/fleet/rollout/status?since_seq=0"
     );
+    assert_eq!(
+        with_since_seq_and_server.server.as_deref(),
+        Some("http://127.0.0.1:8095")
+    );
+
+    // 2. Reject unknown flags and invalid --since-seq values fail-closed.
+    for bad_args in [
+        vec!["--bogus".to_owned(), "1".to_owned()],
+        vec!["--since-seq".to_owned(), "abc".to_owned()],
+        vec!["--since-seq".to_owned(), "-1".to_owned()],
+        vec!["--since-seq".to_owned(), "+5".to_owned()],
+        vec!["--since-seq".to_owned(), String::new()],
+        vec!["--since-seq".to_owned()],
+        vec![
+            "--since-seq".to_owned(),
+            "1".to_owned(),
+            "--since-seq".to_owned(),
+            "2".to_owned(),
+        ],
+    ] {
+        assert!(
+            super::super::decode::rollout_plan::parse_rollout_status(&bad_args).is_err(),
+            "expected parse_rollout_status to reject {bad_args:?}"
+        );
+    }
     assert_eq!(
         super::super::main_with(&["rollout-status".to_owned(), "--bogus".to_owned()]),
         super::super::EXIT_USAGE
     );
+    assert_eq!(
+        super::super::main_with(&[
+            "rollout-status".to_owned(),
+            "--since-seq".to_owned(),
+            "abc".to_owned(),
+        ]),
+        super::super::EXIT_USAGE
+    );
 
-    // 3. End-to-end loopback HTTP roundtrip via `kiln-fleet rollout-status --server <URL>`
-    //    and `ApiClient::rollout_status()`.
+    // 3. End-to-end loopback HTTP roundtrip via `kiln-fleet rollout-status [--since-seq N] --server <URL>`
+    //    and `ApiClient::rollout_status()` / `ApiClient::rollout_status_since(...)`.
     let fleet = spawn_live_rollout_loopback_fleet()?;
     let exit_code = super::super::main_with(&[
         "rollout-status".to_owned(),
@@ -1621,6 +1667,15 @@ fn cli_rollout_status_decodes_and_roundtrips_over_loopback_http()
         fleet.url.clone(),
     ]);
     assert_eq!(exit_code, super::super::EXIT_OK);
+
+    let since_exit_code = super::super::main_with(&[
+        "rollout-status".to_owned(),
+        "--since-seq".to_owned(),
+        "0".to_owned(),
+        "--server".to_owned(),
+        fleet.url.clone(),
+    ]);
+    assert_eq!(since_exit_code, super::super::EXIT_OK);
 
     let client = crate::client::ApiClient::new(&fleet.url)?;
     let (status, body) = client.rollout_status()?;
@@ -1641,9 +1696,26 @@ fn cli_rollout_status_decodes_and_roundtrips_over_loopback_http()
         body.pointer("/loop_state/dedup_ring_capacity"),
         Some(&serde_json::json!(128))
     );
+    assert!(body.pointer("/loop_state/filtered_since_seq").is_none());
+    assert!(body.pointer("/loop_state/cursor_gap_detected").is_none());
     assert_eq!(
         body.pointer("/watchdog_inbox/count"),
         Some(&serde_json::json!(0))
+    );
+
+    let (since_status, since_body) = client.rollout_status_since(Some(5))?;
+    assert_eq!(since_status, 200);
+    assert_eq!(
+        since_body.pointer("/loop_state/filtered_since_seq"),
+        Some(&serde_json::json!(5))
+    );
+    assert_eq!(
+        since_body.pointer("/loop_state/cursor_gap_detected"),
+        Some(&serde_json::json!(false))
+    );
+    assert_eq!(
+        since_body.pointer("/loop_state/recent_transitions"),
+        Some(&serde_json::json!([]))
     );
     Ok(())
 }

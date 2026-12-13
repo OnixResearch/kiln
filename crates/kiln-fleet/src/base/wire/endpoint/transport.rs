@@ -261,7 +261,24 @@ impl ApiClient {
     /// # Errors
     /// Returns a diagnostic for connection failures or malformed JSON responses.
     pub fn rollout_status(&self) -> Result<(u16, serde_json::Value), String> {
-        self.request("GET", "/v1/fleet/rollout/status", None)
+        self.rollout_status_since(None)
+    }
+
+    /// Query the unified autonomous rollout and canary status surface with an
+    /// optional incremental transition cursor
+    /// (`GET /v1/fleet/rollout/status[?since_seq=N]`).
+    ///
+    /// # Errors
+    /// Returns a diagnostic for connection failures or malformed JSON responses.
+    pub fn rollout_status_since(
+        &self,
+        since_seq: Option<u64>,
+    ) -> Result<(u16, serde_json::Value), String> {
+        let path = match since_seq {
+            Some(seq) => format!("/v1/fleet/rollout/status?since_seq={seq}"),
+            None => "/v1/fleet/rollout/status".to_owned(),
+        };
+        self.request("GET", &path, None)
     }
 
     /// Send one request and return the HTTP status and raw UTF-8 body text.

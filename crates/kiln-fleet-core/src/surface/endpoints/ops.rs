@@ -100,6 +100,7 @@ impl super::codes::FleetRpcId {
             Self::SwarmsGraph => super::forms::QueryKind::SwarmGraph,
             Self::CairnChanges => super::forms::QueryKind::CairnChanges,
             Self::CairnDetail => super::forms::QueryKind::CairnDetail,
+            Self::RolloutStatus => super::forms::QueryKind::RolloutStatus,
             Self::Health | Self::Snapshot | Self::MachinesList | Self::MachinesDrift => none,
             Self::MachinesSpec | Self::MachinesStatus | Self::MachinesPause => none,
             Self::MachinesResume | Self::MachinesTaints | Self::DisruptionBudgetsList => none,
@@ -137,7 +138,7 @@ impl super::codes::FleetRpcId {
             Self::SlurmSubmit | Self::SlurmJobGet | Self::SlurmJobCancel => none,
             Self::SlurmCairnDagLaunch | Self::HcConnectionsList => none,
             Self::HcConnectionsRegister | Self::HcConnectionsRemove => none,
-            Self::MachinesForget | Self::RolloutStatus => none,
+            Self::MachinesForget => none,
         }
     }
 

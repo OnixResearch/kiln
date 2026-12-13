@@ -244,17 +244,32 @@ pub(super) fn build_watchdog_probes(
 pub(super) fn build_rollout_status(
     arguments: &serde_json::Value,
 ) -> Result<super::PreparedRequest, String> {
+    let mut since_seq: Option<u64> = None;
     if !arguments.is_null() {
         let Some(obj) = arguments.as_object() else {
             return Err("kiln_rollout_status requires a JSON object".to_owned());
         };
-        if let Some(unknown) = obj.keys().next() {
-            return Err(format!(
-                "kiln_rollout_status does not accept unknown parameter `{unknown}`"
-            ));
+        for (key, value) in obj {
+            match key.as_str() {
+                "since_seq" => {
+                    let parsed = value.as_u64().ok_or_else(|| {
+                        "kiln_rollout_status since_seq must be a non-negative integer".to_owned()
+                    })?;
+                    since_seq = Some(parsed);
+                }
+                unknown => {
+                    return Err(format!(
+                        "kiln_rollout_status does not accept unknown parameter `{unknown}`"
+                    ));
+                }
+            }
         }
     }
-    Ok(super::json_get("/v1/fleet/rollout/status".to_owned()))
+    let path = match since_seq {
+        Some(seq) => format!("/v1/fleet/rollout/status?since_seq={seq}"),
+        None => "/v1/fleet/rollout/status".to_owned(),
+    };
+    Ok(super::json_get(path))
 }
 
 fn build_remediate_body(

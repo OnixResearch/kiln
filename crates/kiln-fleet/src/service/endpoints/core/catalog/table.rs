@@ -295,6 +295,14 @@ const CLAIMS_UNITS_QUERY_BOUNDS: &[QueryParamSpec] = &[
     },
 ];
 
+const ROLLOUT_STATUS_QUERY_BOUNDS: &[QueryParamSpec] = &[QueryParamSpec {
+    key: "since_seq",
+    bound: QueryParamBound::UnsignedRange {
+        min: 0,
+        max: u64::MAX,
+    },
+}];
+
 /// Declarative query parameter bounds for one registered Fleet RPC identifier.
 #[must_use]
 pub fn rpc_query_bounds(rpc_id: &str) -> &'static [QueryParamSpec] {
@@ -319,6 +327,7 @@ pub fn rpc_query_bounds(rpc_id: &str) -> &'static [QueryParamSpec] {
         kiln_fleet_core::routes::QueryKind::SwarmGraph => SWARM_GRAPH_QUERY_BOUNDS,
         kiln_fleet_core::routes::QueryKind::CairnChanges => CAIRN_CHANGES_QUERY_BOUNDS,
         kiln_fleet_core::routes::QueryKind::CairnDetail => CAIRN_DETAIL_QUERY_BOUNDS,
+        kiln_fleet_core::routes::QueryKind::RolloutStatus => ROLLOUT_STATUS_QUERY_BOUNDS,
         kiln_fleet_core::routes::QueryKind::None => &[],
     }
 }

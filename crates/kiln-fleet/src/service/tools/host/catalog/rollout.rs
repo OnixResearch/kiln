@@ -329,8 +329,18 @@ fn rollout_status_entry(untrusted: &str) -> serde_json::Value {
     serde_json::json!({
         "name": "kiln_rollout_status",
         "description": format!(
-            "Inspect the unified autonomous rollout and canary observability surface (live policy, rollout loop telemetry snapshot, bounded watchdog probe inbox, and fleet summary) via GET /v1/fleet/rollout/status. {untrusted}"
+            "Inspect the unified autonomous rollout and canary observability surface (live policy, rollout loop telemetry snapshot, bounded watchdog probe inbox, and fleet summary) via GET /v1/fleet/rollout/status, with an optional incremental since_seq transition cursor. {untrusted}"
         ),
-        "inputSchema": super::empty_schema()
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "since_seq": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional monotonic transition sequence cursor; when supplied, returns only transitions with seq > since_seq along with filtered_since_seq and cursor_gap_detected metadata."
+                }
+            },
+            "additionalProperties": false
+        }
     })
 }

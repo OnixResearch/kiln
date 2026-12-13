@@ -119,10 +119,15 @@ impl crate::gateway::core::Service {
     }
 
     /// Unified autonomous rollout and canary observability endpoint
-    /// (`GET /v1/fleet/rollout/status`).
-    pub(super) fn rollout_status(&self, now_ms: u64) -> crate::gateway::core::Handled {
+    /// (`GET /v1/fleet/rollout/status[?since_seq=N]`).
+    pub(super) fn rollout_status(
+        &self,
+        query: Option<&str>,
+        now_ms: u64,
+    ) -> crate::gateway::core::Handled {
+        let since_seq = parse_rollout_status_since_seq(query)?;
         let policy = self.live_policy_snapshot();
-        let loop_state = self.rollout_loop_snapshot();
+        let loop_state = self.rollout_loop_snapshot().with_since_seq(since_seq);
         let probes = self.latest_watchdog_probe_entries();
         let (active_work_count, host_count) = {
             let mut pool = self.open("GET /v1/fleet/rollout/status")?;
@@ -921,4 +926,37 @@ fn project_claim_fence(claim: &LiveClaimFence) -> serde_json::Value {
         "holder_tool": claim.holder_tool,
         "expires_ms": claim.expires_ms,
     })
+}
+
+fn parse_rollout_status_since_seq(
+    query: Option<&str>,
+) -> Result<Option<u64>, crate::gateway::core::ReplyErr> {
+    let Some(raw) = query else {
+        return Ok(None);
+    };
+    let (key, value) = raw.split_once('=').ok_or_else(|| {
+        crate::gateway::core::err_reply(400, "fleet_query", "malformed query parameter")
+    })?;
+    if key != "since_seq" || value.contains('&') {
+        return Err(crate::gateway::core::err_reply(
+            400,
+            "fleet_query",
+            "only optional since_seq=<u64> is accepted on rollout status route",
+        ));
+    }
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(crate::gateway::core::err_reply(
+            400,
+            "fleet_query",
+            "since_seq must be a non-negative integer",
+        ));
+    }
+    let parsed = value.parse::<u64>().map_err(|_| {
+        crate::gateway::core::err_reply(
+            400,
+            "fleet_query",
+            "since_seq must be a non-negative integer",
+        )
+    })?;
+    Ok(Some(parsed))
 }

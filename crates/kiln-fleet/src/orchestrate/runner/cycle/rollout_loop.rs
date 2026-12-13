@@ -615,6 +615,8 @@ impl AutonomousRolloutState {
             transitions_total: self.transitions_total,
             transition_ring_capacity: ROLLOUT_TRANSITION_RING_CAPACITY,
             recent_transitions: self.recent_transitions.iter().cloned().collect(),
+            filtered_since_seq: None,
+            cursor_gap_detected: None,
         }
     }
 
@@ -3490,6 +3492,90 @@ mod tests {
             snap_disabled.recent_transitions.last().map(|e| e.kind),
             Some(RolloutTransitionKind::PolicyModeSynced)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rollout_loop_snapshot_with_since_seq_filters_and_detects_eviction_gaps() -> TestResult {
+        // Empty ring: None omits metadata, Some(0) reports no gap.
+        let empty = super::RolloutLoopSnapshot::default();
+        let empty_unfiltered = empty.clone().with_since_seq(None);
+        assert_eq!(empty_unfiltered.filtered_since_seq, None);
+        assert_eq!(empty_unfiltered.cursor_gap_detected, None);
+        let empty_json = serde_json::to_value(&empty_unfiltered)?;
+        assert!(empty_json.get("filtered_since_seq").is_none());
+        assert!(empty_json.get("cursor_gap_detected").is_none());
+
+        let empty_zero = empty.with_since_seq(Some(0));
+        assert_eq!(empty_zero.filtered_since_seq, Some(0));
+        assert_eq!(empty_zero.cursor_gap_detected, Some(false));
+        assert!(empty_zero.recent_transitions.is_empty());
+
+        // Populate 5 transitions (seq 1..=5, no evictions).
+        let mut state = AutonomousRolloutState::default();
+        for idx in 1..=5_u64 {
+            state.record_transition(
+                1_000 + idx,
+                RolloutTransitionKind::VcsHeadObserved,
+                None,
+                Some(&format!("rev-{idx}")),
+                &format!("transition {idx}"),
+            );
+        }
+        let snap5 = state.snapshot();
+        let since2 = snap5.clone().with_since_seq(Some(2));
+        assert_eq!(since2.transitions_total, 5);
+        assert_eq!(since2.transition_ring_capacity, 64);
+        assert_eq!(since2.filtered_since_seq, Some(2));
+        assert_eq!(since2.cursor_gap_detected, Some(false));
+        let seqs_since2: Vec<u64> = since2.recent_transitions.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs_since2, vec![3, 4, 5]);
+
+        let since5 = snap5.clone().with_since_seq(Some(5));
+        assert_eq!(since5.filtered_since_seq, Some(5));
+        assert_eq!(since5.cursor_gap_detected, Some(false));
+        assert!(since5.recent_transitions.is_empty());
+
+        let since_max = snap5.with_since_seq(Some(u64::MAX));
+        assert_eq!(since_max.filtered_since_seq, Some(u64::MAX));
+        assert_eq!(since_max.cursor_gap_detected, Some(false));
+        assert!(since_max.recent_transitions.is_empty());
+
+        // Populate 75 more transitions -> 80 total, evicting seq 1..=16, retaining 17..=80.
+        for idx in 6..=80_u64 {
+            state.record_transition(
+                1_000 + idx,
+                RolloutTransitionKind::WatchdogCanaryAdvanced,
+                Some("aspen2"),
+                None,
+                &format!("transition {idx}"),
+            );
+        }
+        let snap80 = state.snapshot();
+        assert_eq!(snap80.transitions_total, 80);
+        assert_eq!(snap80.recent_transitions.len(), 64);
+
+        // Cursor 5 < oldest (17) - 1 -> gap detected, returns retained 17..=80.
+        let gapped = snap80.clone().with_since_seq(Some(5));
+        assert_eq!(gapped.filtered_since_seq, Some(5));
+        assert_eq!(gapped.cursor_gap_detected, Some(true));
+        let gapped_seqs: Vec<u64> = gapped.recent_transitions.iter().map(|e| e.seq).collect();
+        assert_eq!(gapped_seqs, (17..=80_u64).collect::<Vec<_>>());
+
+        // Cursor 15 -> seq 16 was evicted -> gap detected.
+        let gap_edge = snap80.clone().with_since_seq(Some(15));
+        assert_eq!(gap_edge.cursor_gap_detected, Some(true));
+
+        // Cursor 16 -> contiguous with oldest retained seq 17 -> NO gap!
+        let contiguous = snap80.clone().with_since_seq(Some(16));
+        assert_eq!(contiguous.cursor_gap_detected, Some(false));
+        assert_eq!(contiguous.recent_transitions.len(), 64);
+
+        // Cursor 78 -> NO gap, returns only 79, 80.
+        let tail = snap80.with_since_seq(Some(78));
+        assert_eq!(tail.cursor_gap_detected, Some(false));
+        let tail_seqs: Vec<u64> = tail.recent_transitions.iter().map(|e| e.seq).collect();
+        assert_eq!(tail_seqs, vec![79, 80]);
         Ok(())
     }
 }

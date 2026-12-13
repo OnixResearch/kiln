@@ -100,6 +100,8 @@ pub enum QueryKind {
     CairnChanges,
     /// Optional `repository`, `change`, `archived`.
     CairnDetail,
+    /// Optional `since_seq`.
+    RolloutStatus,
 }
 
 impl QueryKind {
@@ -122,6 +124,7 @@ impl QueryKind {
             Self::SwarmGraph => &["up_to_seq"],
             Self::CairnChanges => &["repository", "include_archived"],
             Self::CairnDetail => &["repository", "change", "archived"],
+            Self::RolloutStatus => &["since_seq"],
         }
     }
 }

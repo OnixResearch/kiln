@@ -107,6 +107,12 @@ const POSITIVE_QUERY_CASES: &[(&str, &str, Option<&str>, &str)] = &[
         Some("history=500&observe=true&connection=alice-local"),
         "fleet.machines.windows.stream",
     ),
+    (
+        "GET",
+        "/v1/fleet/rollout/status",
+        Some("since_seq=5"),
+        "fleet.rollout.status",
+    ),
 ];
 
 const NEGATIVE_QUERY_CASES: &[(&str, &str, Option<&str>)] = &[
@@ -192,6 +198,9 @@ const NEGATIVE_QUERY_CASES: &[(&str, &str, Option<&str>)] = &[
         "/v1/machines/aspen3/windows/w1:p1/stream",
         Some("connection=../escape"),
     ),
+    ("GET", "/v1/fleet/rollout/status", Some("since_seq=abc")),
+    ("GET", "/v1/fleet/rollout/status", Some("since_seq=-1")),
+    ("GET", "/v1/fleet/rollout/status", Some("unknown=1")),
 ];
 
 // r[verify kiln.fleet.rpc_registry.query_bounds]

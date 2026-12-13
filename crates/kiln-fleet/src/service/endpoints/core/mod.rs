@@ -376,6 +376,38 @@ pub struct RolloutLoopSnapshot {
     pub transition_ring_capacity: usize,
     #[serde(default)]
     pub recent_transitions: Vec<RolloutTransitionEvent>,
+    /// Echoed incremental transition cursor when `since_seq` was supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filtered_since_seq: Option<u64>,
+    /// True when `since_seq` was supplied and one or more transitions between
+    /// `since_seq + 1` and the oldest retained ring entry were already evicted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_gap_detected: Option<bool>,
+}
+
+impl RolloutLoopSnapshot {
+    /// Project a bounded incremental transition view for an optional `since_seq`
+    /// cursor while preserving `transitions_total` and `transition_ring_capacity`.
+    ///
+    /// When `since_seq` is `None`, the snapshot remains 100% backwards-compatible
+    /// with `filtered_since_seq` and `cursor_gap_detected` omitted from JSON.
+    #[must_use]
+    pub fn with_since_seq(mut self, since_seq: Option<u64>) -> Self {
+        let Some(cursor) = since_seq else {
+            self.filtered_since_seq = None;
+            self.cursor_gap_detected = None;
+            return self;
+        };
+        let gap_detected = self.transitions_total > 0
+            && self
+                .recent_transitions
+                .first()
+                .is_some_and(|oldest| oldest.seq.saturating_sub(1) > cursor);
+        self.recent_transitions.retain(|event| event.seq > cursor);
+        self.filtered_since_seq = Some(cursor);
+        self.cursor_gap_detected = Some(gap_detected);
+        self
+    }
 }
 
 impl Default for RolloutLoopSnapshot {
@@ -396,6 +428,8 @@ impl Default for RolloutLoopSnapshot {
             transitions_total: 0,
             transition_ring_capacity: ROLLOUT_TRANSITION_RING_CAPACITY,
             recent_transitions: Vec::new(),
+            filtered_since_seq: None,
+            cursor_gap_detected: None,
         }
     }
 }

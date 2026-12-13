@@ -1042,11 +1042,25 @@ pub(in crate::service::cmd) fn run_watchdog_probes(
 pub(in crate::service::cmd) fn parse_rollout_status(
     arguments: &[String],
 ) -> Result<super::super::args::ParsedRequest, super::super::args::Usage> {
-    let parsed = super::super::args::flags(arguments, &[], &["--server"])?;
+    let parsed = super::super::args::flags(arguments, &[], &["--since-seq", "--server"])?;
+    let path = if parsed.contains_key("--since-seq") {
+        let raw = super::super::args::required(&parsed, "--since-seq")?;
+        if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(super::super::args::Usage(
+                "--since-seq must be a non-negative integer".into(),
+            ));
+        }
+        let since_seq = raw.parse::<u64>().map_err(|_| {
+            super::super::args::Usage("--since-seq must be a non-negative integer".into())
+        })?;
+        format!("/v1/fleet/rollout/status?since_seq={since_seq}")
+    } else {
+        "/v1/fleet/rollout/status".to_owned()
+    };
     Ok(super::super::args::ParsedRequest {
         server: parsed.get("--server").cloned(),
         method: "GET",
-        path: "/v1/fleet/rollout/status".to_owned(),
+        path,
         body: None,
     })
 }
