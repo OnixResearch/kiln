@@ -16,8 +16,377 @@
 /// Hard bound on retained recent watchdog health-gate evaluation records.
 pub const MAX_RETAINED_ROLLOUT_EVALUATIONS: usize = 64;
 
+/// Hard bound on retained recent speculative work-admission tickets and
+/// per-`(repo, commit_sha, arch)` deduplication ring keys.
+pub const MAX_ADMITTED_SPECULATIVE_TICKETS: usize = 128;
+
 /// Default repository identifier when none is explicitly provided in a tick input.
 const DEFAULT_AUTONOMOUS_ROLLOUT_REPO: &str = "onixcomputer/onix-core";
+
+/// Default Fleet work priority (`1..=255`) for admitted speculative build tickets.
+const DEFAULT_SPECULATIVE_WORK_PRIORITY: u8 =
+    kiln_fleet_core::wire_types::DEFAULT_OPERATOR_WORK_PRIORITY;
+
+/// Bounded attempt budget (`1..=10`) for admitted speculative build tickets.
+const DEFAULT_SPECULATIVE_WORK_BUDGET_ATTEMPTS: u32 = 1;
+
+/// Execution mode for [`SpeculativeWorkAdmissionBridge`].
+///
+/// Defaults to [`Self::DryRunPlanOnly`] so autonomous speculative build
+/// planning produces deterministic ticket plans with zero external work-queue
+/// mutations unless explicitly opted in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeculativeAdmissionMode {
+    /// Generate and record deterministic [`SpeculativeWorkTicket`] entries
+    /// without mutating `Service`'s Fleet work queue.
+    #[default]
+    DryRunPlanOnly,
+    /// Submit each non-duplicate ticket through `Service`'s internal
+    /// `POST /v1/work/admit` work-admission path, recording any admission
+    /// refusal fail-closed without panicking or losing dedup safety.
+    AdmitToFleetWork,
+}
+
+/// Deterministic, per-`(repo, commit_sha, arch)` Fleet work-admission ticket
+/// derived from a multi-arch [`kiln_fleet_core::speculative_build::SpeculativeBuildPlan`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SpeculativeWorkTicket {
+    /// Canonical deduplication key: `"<repo>:<commit_sha>:<arch>"`.
+    pub ticket_key: String,
+    /// Repository slug (`<owner>/<repo>`).
+    pub repo: String,
+    /// Target commit revision SHA.
+    pub commit_sha: String,
+    /// Target CPU/OS architecture (`x86_64-linux` or `aarch64-linux`).
+    pub arch: kiln_fleet_core::speculative_build::TargetArch,
+    /// Primary healthy, unfenced, unpaused builder selected for `arch`.
+    pub assigned_builder: String,
+    /// Deterministic Nix flake attribute for this arch's speculative closure.
+    pub target_attr: String,
+    /// Sorted, deduplicated Iroh/transport endpoints of scheduled builders for `arch`.
+    pub iroh_peers: Vec<String>,
+    /// Sorted, deduplicated fleet hosts covered by this arch ticket.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_hosts: Vec<String>,
+    /// True when produced in [`SpeculativeAdmissionMode::DryRunPlanOnly`].
+    pub dry_run: bool,
+    /// True when durably admitted into `Service`'s Fleet work queue.
+    pub admitted: bool,
+    /// True when skipped because `ticket_key` was already present in the
+    /// bounded deduplication ring (or already admitted in `Service`).
+    pub dedup_skipped: bool,
+    /// Fleet work item ID returned by `POST /v1/work/admit`, if submitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
+    /// Fail-closed admission error recorded when `AdmitToFleetWork` failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_error: Option<String>,
+}
+
+/// Bridges multi-arch speculative build plans into deterministic, idempotent,
+/// per-`(repo, commit_sha, arch)` Fleet work-admission tickets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpeculativeWorkAdmissionBridge {
+    mode: SpeculativeAdmissionMode,
+}
+
+impl SpeculativeWorkAdmissionBridge {
+    /// Construct a bridge using `mode`.
+    #[must_use]
+    pub const fn new(mode: SpeculativeAdmissionMode) -> Self {
+        Self { mode }
+    }
+
+    /// Active admission mode.
+    #[must_use]
+    pub const fn mode(self) -> SpeculativeAdmissionMode {
+        self.mode
+    }
+
+    /// Format the canonical deduplication key `"<repo>:<commit_sha>:<arch>"`.
+    #[must_use]
+    pub fn ticket_key(
+        repo: &str,
+        commit_sha: &str,
+        arch: kiln_fleet_core::speculative_build::TargetArch,
+    ) -> String {
+        format!("{repo}:{commit_sha}:{}", arch.as_str())
+    }
+
+    /// Pure deterministic projection from a [`kiln_fleet_core::speculative_build::SpeculativeBuildPlan`]
+    /// into one candidate [`SpeculativeWorkTicket`] per scheduled architecture.
+    ///
+    /// Architectures with zero scheduled jobs (for example when all builders
+    /// for that architecture are paused, fenced, or offline) emit no ticket.
+    #[must_use]
+    pub fn plan_tickets(
+        &self,
+        plan: &kiln_fleet_core::speculative_build::SpeculativeBuildPlan,
+    ) -> Vec<SpeculativeWorkTicket> {
+        let mut by_arch: std::collections::BTreeMap<
+            kiln_fleet_core::speculative_build::TargetArch,
+            Vec<&kiln_fleet_core::speculative_build::SpeculativeBuildJob>,
+        > = std::collections::BTreeMap::new();
+        for job in &plan.jobs {
+            by_arch.entry(job.target_arch).or_default().push(job);
+        }
+
+        let is_dry_run = self.mode == SpeculativeAdmissionMode::DryRunPlanOnly;
+        let mut tickets = Vec::with_capacity(by_arch.len());
+        for (arch, mut jobs) in by_arch {
+            jobs.sort_by(|a, b| {
+                std::cmp::Reverse(a.priority)
+                    .cmp(&std::cmp::Reverse(b.priority))
+                    .then_with(|| a.target_host.cmp(&b.target_host))
+                    .then_with(|| a.assigned_builder.cmp(&b.assigned_builder))
+            });
+            let Some(first) = jobs.first().copied() else {
+                continue;
+            };
+            let assigned_builder = first.assigned_builder.clone();
+            let target_hosts: Vec<String> = jobs
+                .iter()
+                .map(|job| job.target_host.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let primary_host = if target_hosts.iter().any(|host| host == &assigned_builder) {
+                assigned_builder.as_str()
+            } else {
+                first.target_host.as_str()
+            };
+            let target_attr =
+                format!(".#nixosConfigurations.{primary_host}.config.system.build.toplevel");
+            let iroh_peers: Vec<String> = jobs
+                .iter()
+                .map(|job| job.builder_iroh_endpoint_id.trim())
+                .filter(|peer| !peer.is_empty())
+                .map(str::to_owned)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            tickets.push(SpeculativeWorkTicket {
+                ticket_key: Self::ticket_key(&plan.repo, &plan.commit_sha, arch),
+                repo: plan.repo.clone(),
+                commit_sha: plan.commit_sha.clone(),
+                arch,
+                assigned_builder,
+                target_attr,
+                iroh_peers,
+                target_hosts,
+                dry_run: is_dry_run,
+                admitted: false,
+                dedup_skipped: false,
+                work_id: None,
+                admission_error: None,
+            });
+        }
+        tickets
+    }
+
+    /// Process a freshly computed multi-arch speculative plan against `state`'s
+    /// bounded deduplication ring and (when opted into
+    /// [`SpeculativeAdmissionMode::AdmitToFleetWork`]) `service`'s internal
+    /// work-admission path.
+    pub fn process_plan(
+        &self,
+        service: &crate::api::Service,
+        principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
+        state: &mut AutonomousRolloutState,
+        plan: &kiln_fleet_core::speculative_build::SpeculativeBuildPlan,
+        now_ms: u64,
+    ) -> Vec<SpeculativeWorkTicket> {
+        let candidates = self.plan_tickets(plan);
+        let mut results = Vec::with_capacity(candidates.len());
+        for mut ticket in candidates {
+            if state.has_dedup_ticket_key(&ticket.ticket_key) {
+                ticket.admitted = false;
+                ticket.dedup_skipped = true;
+                state.work_tickets_dedup_skipped_total =
+                    state.work_tickets_dedup_skipped_total.saturating_add(1);
+                results.push(ticket);
+                continue;
+            }
+
+            match self.mode {
+                SpeculativeAdmissionMode::DryRunPlanOnly => {
+                    ticket.dry_run = true;
+                    ticket.admitted = false;
+                    ticket.dedup_skipped = false;
+                    state.insert_dedup_ticket_key(ticket.ticket_key.clone());
+                    state.record_work_ticket(ticket.clone());
+                    results.push(ticket);
+                }
+                SpeculativeAdmissionMode::AdmitToFleetWork => {
+                    ticket.dry_run = false;
+                    match submit_speculative_ticket_to_service(service, principal, &ticket, now_ms)
+                    {
+                        Ok(ServiceWorkAdmission::Admitted { work_id }) => {
+                            ticket.admitted = true;
+                            ticket.dedup_skipped = false;
+                            ticket.work_id = work_id;
+                            state.work_tickets_admitted_total =
+                                state.work_tickets_admitted_total.saturating_add(1);
+                            state.insert_dedup_ticket_key(ticket.ticket_key.clone());
+                            state.record_work_ticket(ticket.clone());
+                        }
+                        Ok(ServiceWorkAdmission::Duplicate { work_id }) => {
+                            ticket.admitted = false;
+                            ticket.dedup_skipped = true;
+                            ticket.work_id = work_id;
+                            state.work_tickets_dedup_skipped_total =
+                                state.work_tickets_dedup_skipped_total.saturating_add(1);
+                            state.insert_dedup_ticket_key(ticket.ticket_key.clone());
+                        }
+                        Err(error) => {
+                            ticket.admitted = false;
+                            ticket.dedup_skipped = false;
+                            ticket.admission_error = Some(error.clone());
+                            state.work_tickets_admission_errors_total =
+                                state.work_tickets_admission_errors_total.saturating_add(1);
+                            state.record_work_ticket(ticket.clone());
+                            crate::log::warn(
+                                "dispatch.speculative_work_admission_failed",
+                                serde_json::json!({
+                                    "observed_ms": now_ms,
+                                    "ticket_key": ticket.ticket_key,
+                                    "arch": ticket.arch,
+                                    "assigned_builder": ticket.assigned_builder,
+                                    "error": error,
+                                }),
+                            );
+                        }
+                    }
+                    results.push(ticket);
+                }
+            }
+        }
+        results
+    }
+
+    /// Record deterministic dedup-skipped tickets when an immediate repeat tick
+    /// short-circuits on [`AutonomousRolloutState::last_speculative_rev`].
+    pub fn record_duplicate_rev_tickets(
+        &self,
+        state: &mut AutonomousRolloutState,
+        repo: &str,
+        commit_sha: &str,
+        target_arches: &[kiln_fleet_core::speculative_build::TargetArch],
+    ) -> Vec<SpeculativeWorkTicket> {
+        let is_dry_run = self.mode == SpeculativeAdmissionMode::DryRunPlanOnly;
+        let matching: Vec<SpeculativeWorkTicket> = state
+            .recent_work_tickets
+            .iter()
+            .filter(|ticket| {
+                ticket.repo == repo
+                    && ticket.commit_sha == commit_sha
+                    && ticket.admission_error.is_none()
+                    && state.has_dedup_ticket_key(&ticket.ticket_key)
+                    && (target_arches.is_empty() || target_arches.contains(&ticket.arch))
+            })
+            .cloned()
+            .collect();
+
+        let mut skipped = Vec::with_capacity(matching.len());
+        let mut seen_keys = std::collections::BTreeSet::new();
+        for mut ticket in matching {
+            if !seen_keys.insert(ticket.ticket_key.clone()) {
+                continue;
+            }
+            ticket.dry_run = is_dry_run;
+            ticket.admitted = false;
+            ticket.dedup_skipped = true;
+            ticket.admission_error = None;
+            state.work_tickets_dedup_skipped_total =
+                state.work_tickets_dedup_skipped_total.saturating_add(1);
+            skipped.push(ticket);
+        }
+        skipped
+    }
+}
+
+enum ServiceWorkAdmission {
+    Admitted { work_id: Option<String> },
+    Duplicate { work_id: Option<String> },
+}
+
+fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value.get(..end).unwrap_or("")
+}
+
+fn submit_speculative_ticket_to_service(
+    service: &crate::api::Service,
+    principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
+    ticket: &SpeculativeWorkTicket,
+    now_ms: u64,
+) -> Result<ServiceWorkAdmission, String> {
+    let raw_title = format!("Speculative build {}", ticket.ticket_key);
+    let title = truncate_utf8_bytes(&raw_title, kiln_impl_core::MAX_TITLE_BYTES).to_owned();
+    let peers = if ticket.iroh_peers.is_empty() {
+        "none".to_owned()
+    } else {
+        ticket.iroh_peers.join(",")
+    };
+    let raw_outcome = format!(
+        "Speculatively build {} at commit {} for {} on builder {} (iroh_peers: {}) [ticket: {}].",
+        ticket.target_attr,
+        ticket.commit_sha,
+        ticket.arch.as_str(),
+        ticket.assigned_builder,
+        peers,
+        ticket.ticket_key
+    );
+    let requested_outcome =
+        truncate_utf8_bytes(&raw_outcome, kiln_impl_core::MAX_OUTCOME_BYTES).to_owned();
+
+    let payload = serde_json::json!({
+        "repository": ticket.repo,
+        "title": title,
+        "requested_outcome": requested_outcome,
+        "priority": DEFAULT_SPECULATIVE_WORK_PRIORITY,
+        "permitted_paths": Vec::<String>::new(),
+        "interactive": false,
+        "budget_attempts": DEFAULT_SPECULATIVE_WORK_BUDGET_ATTEMPTS,
+    });
+    let body = serde_json::to_vec(&payload)
+        .map_err(|error| format!("failed to serialize /v1/work/admit payload: {error}"))?;
+    let request =
+        crate::http::Request::new("POST".to_owned(), "/v1/work/admit".to_owned(), None, body);
+    let response = service.route_with_principal(principal, &request, now_ms);
+    if !(200..300).contains(&response.status) {
+        return Err(format!(
+            "/v1/work/admit rejected with HTTP {}: {}",
+            response.status, response.body
+        ));
+    }
+    let work_id = response
+        .body
+        .get("work_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    match response
+        .body
+        .get("outcome")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("admitted") => Ok(ServiceWorkAdmission::Admitted { work_id }),
+        Some("duplicate" | "superseded" | "stale") => {
+            Ok(ServiceWorkAdmission::Duplicate { work_id })
+        }
+        other => Err(format!(
+            "/v1/work/admit returned unexpected outcome {other:?}: {}",
+            response.body
+        )),
+    }
+}
 
 /// Input supplied to one autonomous speculative-build & watchdog-probe tick.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -55,6 +424,9 @@ pub struct AutonomousRolloutState {
     /// Config gate: disabled by default so default `Dispatcher::tick` loops have
     /// zero unexpected side effects.
     pub enabled: bool,
+    /// Work admission policy for [`SpeculativeWorkAdmissionBridge`]
+    /// (`DryRunPlanOnly` by default; zero external work-queue mutations).
+    pub admission_mode: SpeculativeAdmissionMode,
     /// Optional local VCS checkout watched read-only on each enabled
     /// [`super::Dispatcher::tick`] for commit head advances.
     pub watched_checkout: Option<std::path::PathBuf>,
@@ -64,6 +436,12 @@ pub struct AutonomousRolloutState {
     pub speculative_plans_total: u64,
     /// Total duplicate-revision ticks skipped as clean no-ops.
     pub speculative_dedup_skips_total: u64,
+    /// Total speculative work tickets durably admitted into `Service`'s Fleet work queue.
+    pub work_tickets_admitted_total: u64,
+    /// Total speculative work tickets skipped due to per-`(repo, commit_sha, arch)` deduplication.
+    pub work_tickets_dedup_skipped_total: u64,
+    /// Total fail-closed speculative work admission errors recorded without panicking.
+    pub work_tickets_admission_errors_total: u64,
     /// Total fail-closed VCS head observation errors encountered without dispatching.
     pub vcs_watch_errors_total: u64,
     /// Total `onix-watchdog` probes evaluated across ticks.
@@ -81,6 +459,14 @@ pub struct AutonomousRolloutState {
     pub pending_input: Option<RolloutTickInput>,
     /// Last live-policy generation synced into `enabled` and `watched_checkout`.
     pub synced_live_policy_generation: u64,
+    /// Bounded FIFO order of deduplicated `"<repo>:<commit_sha>:<arch>"` keys
+    /// (capped at [`MAX_ADMITTED_SPECULATIVE_TICKETS`]).
+    admitted_ticket_dedup_order: std::collections::VecDeque<String>,
+    /// Membership index mirroring `admitted_ticket_dedup_order` for deterministic O(log N) lookup.
+    admitted_ticket_dedup_set: std::collections::BTreeSet<String>,
+    /// Bounded FIFO history of recent [`SpeculativeWorkTicket`] entries
+    /// (capped at [`MAX_ADMITTED_SPECULATIVE_TICKETS`]).
+    recent_work_tickets: std::collections::VecDeque<SpeculativeWorkTicket>,
 }
 
 impl AutonomousRolloutState {
@@ -109,6 +495,46 @@ impl AutonomousRolloutState {
                 .map(std::path::PathBuf::from);
             self.synced_live_policy_generation = policy.generation;
         }
+    }
+
+    /// Inspect the bounded FIFO history of recent speculative work tickets
+    /// (strictly capped at [`MAX_ADMITTED_SPECULATIVE_TICKETS`]).
+    #[must_use]
+    pub const fn recent_work_tickets(&self) -> &std::collections::VecDeque<SpeculativeWorkTicket> {
+        &self.recent_work_tickets
+    }
+
+    /// True if `ticket_key` (`"<repo>:<commit_sha>:<arch>"`) is currently present
+    /// in the bounded deduplication ring.
+    #[must_use]
+    pub fn has_dedup_ticket_key(&self, ticket_key: &str) -> bool {
+        self.admitted_ticket_dedup_set.contains(ticket_key)
+    }
+
+    /// Current occupancy of the bounded per-`(repo, commit_sha, arch)` deduplication ring.
+    #[must_use]
+    pub fn dedup_ring_len(&self) -> usize {
+        self.admitted_ticket_dedup_order.len()
+    }
+
+    fn insert_dedup_ticket_key(&mut self, ticket_key: String) {
+        if self.admitted_ticket_dedup_set.contains(&ticket_key) {
+            return;
+        }
+        while self.admitted_ticket_dedup_order.len() >= MAX_ADMITTED_SPECULATIVE_TICKETS {
+            if let Some(evicted) = self.admitted_ticket_dedup_order.pop_front() {
+                let _ = self.admitted_ticket_dedup_set.remove(&evicted);
+            }
+        }
+        let _ = self.admitted_ticket_dedup_set.insert(ticket_key.clone());
+        self.admitted_ticket_dedup_order.push_back(ticket_key);
+    }
+
+    fn record_work_ticket(&mut self, ticket: SpeculativeWorkTicket) {
+        while self.recent_work_tickets.len() >= MAX_ADMITTED_SPECULATIVE_TICKETS {
+            let _ = self.recent_work_tickets.pop_front();
+        }
+        self.recent_work_tickets.push_back(ticket);
     }
 
     fn record_watchdog_evaluation(
@@ -147,6 +573,9 @@ pub struct RolloutTickReport {
     pub speculative_plan: Option<kiln_fleet_core::speculative_build::SpeculativeBuildPlan>,
     /// Live hydrated builder summary returned by Wave 30's fleet hydration.
     pub speculative_live_fleet: Option<serde_json::Value>,
+    /// Deterministic per-`(repo, commit_sha, arch)` speculative work-admission tickets
+    /// emitted or deduplicated during this tick.
+    pub speculative_work_tickets: Vec<SpeculativeWorkTicket>,
     /// Watchdog health-gate evaluations for every probe in `input.watchdog_probes`.
     pub watchdog_evaluations: Vec<kiln_fleet_core::canary_rollout::WatchdogGateEvaluation>,
     /// Deterministic `(host, action)` pairs derived from `watchdog_evaluations`.
@@ -163,6 +592,18 @@ impl super::Dispatcher {
     /// during [`Self::tick`]. Disabled by default for backwards compatibility.
     pub fn set_autonomous_rollout_enabled(&mut self, is_enabled: bool) {
         self.rollout_state.enabled = is_enabled;
+    }
+
+    /// Configure [`SpeculativeWorkAdmissionBridge`]'s admission mode
+    /// (`DryRunPlanOnly` default vs explicit opt-in `AdmitToFleetWork`).
+    pub fn set_speculative_admission_mode(&mut self, mode: SpeculativeAdmissionMode) {
+        self.rollout_state.admission_mode = mode;
+    }
+
+    /// Currently configured [`SpeculativeAdmissionMode`].
+    #[must_use]
+    pub const fn speculative_admission_mode(&self) -> SpeculativeAdmissionMode {
+        self.rollout_state.admission_mode
     }
 
     /// Configure an optional local VCS checkout directory watched read-only on
@@ -484,18 +925,31 @@ fn run_autonomous_rollout_reconcile_with_drained(
         ..RolloutTickReport::default()
     };
 
-    // 1. Idempotent per-revision speculative build planning over live hydrated builders.
+    // 1. Idempotent per-revision speculative build planning over live hydrated builders,
+    //    bridged into per-(repo, commit_sha, arch) deduplicated Fleet work tickets.
     if let Some(rev) = input
         .target_rev
         .as_deref()
         .map(str::trim)
         .filter(|rev| !rev.is_empty())
     {
+        let bridge = SpeculativeWorkAdmissionBridge::new(state.admission_mode);
+        let effective_repo = input
+            .repo
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(DEFAULT_AUTONOMOUS_ROLLOUT_REPO);
         report.target_rev = Some(rev.to_owned());
         if state.last_speculative_rev.as_deref() == Some(rev) {
             report.speculative_skipped_duplicate = true;
             state.speculative_dedup_skips_total =
                 state.speculative_dedup_skips_total.saturating_add(1);
+            report.speculative_work_tickets = bridge.record_duplicate_rev_tickets(
+                state,
+                effective_repo,
+                rev,
+                &input.target_arches,
+            );
         } else {
             let payload = build_live_speculative_payload(rev, input);
             let body = route_live_json_post(
@@ -508,6 +962,7 @@ fn run_autonomous_rollout_reconcile_with_drained(
             let (plan, live_fleet) = decode_speculative_plan_response(&body)?;
             state.last_speculative_rev = Some(rev.to_owned());
             state.speculative_plans_total = state.speculative_plans_total.saturating_add(1);
+            let work_tickets = bridge.process_plan(service, &principal, state, &plan, now_ms);
             crate::log::info(
                 "dispatch.autonomous_speculative_plan",
                 serde_json::json!({
@@ -515,10 +970,13 @@ fn run_autonomous_rollout_reconcile_with_drained(
                     "commit_sha": plan.commit_sha,
                     "job_count": plan.jobs.len(),
                     "skipped_count": plan.skipped.len(),
+                    "work_ticket_count": work_tickets.len(),
+                    "admission_mode": bridge.mode(),
                 }),
             );
             report.speculative_plan = Some(plan);
             report.speculative_live_fleet = live_fleet;
+            report.speculative_work_tickets = work_tickets;
         }
     }
 
@@ -596,7 +1054,10 @@ fn run_autonomous_rollout_reconcile_with_drained(
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_RETAINED_ROLLOUT_EVALUATIONS, RolloutTickInput};
+    use super::{
+        MAX_ADMITTED_SPECULATIVE_TICKETS, MAX_RETAINED_ROLLOUT_EVALUATIONS, RolloutTickInput,
+        SpeculativeAdmissionMode, SpeculativeWorkAdmissionBridge, SpeculativeWorkTicket,
+    };
     use crate::orchestrate::runner::cycle::Dispatcher;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -1764,6 +2225,574 @@ mod tests {
         let drained = fleet.service.drain_watchdog_probes();
         assert_eq!(drained.len(), cap);
         assert!(fleet.service.drain_watchdog_probes().is_empty());
+        Ok(())
+    }
+
+    fn route_operator_get(
+        service: &crate::api::Service,
+        path: &str,
+        now_ms: u64,
+    ) -> TestResult<serde_json::Value> {
+        let principal = super::coordinator_principal(&service.config.machine);
+        let req = crate::http::Request::new("GET".to_owned(), path.to_owned(), None, Vec::new());
+        let resp = service.route_with_principal(&principal, &req, now_ms);
+        if !(200..300).contains(&resp.status) {
+            return Err(format!("GET {path} failed ({}): {}", resp.status, resp.body).into());
+        }
+        Ok(resp.body)
+    }
+
+    #[test]
+    fn speculative_work_bridge_emits_deterministic_multi_arch_tickets_and_dedups_repeat_ticks()
+    -> TestResult {
+        let mut fleet = spawn_multi_arch_dispatcher()?;
+        let now_ms = 1_770_000_000_000;
+        report_healthy_host(&fleet.service, "britton-desktop", "base-rev", 10, now_ms)?;
+        report_healthy_host(&fleet.service, "aspen1", "base-rev", 52, now_ms)?;
+        report_healthy_host(&fleet.service, "aspen2", "base-rev", 41, now_ms)?;
+        report_healthy_host(&fleet.service, "britton-mac-pro", "base-rev", 18, now_ms)?;
+
+        // Default mode must be DryRunPlanOnly.
+        assert_eq!(
+            fleet.dispatcher.speculative_admission_mode(),
+            SpeculativeAdmissionMode::DryRunPlanOnly
+        );
+
+        let rev = "rev-wave35-multi-arch-001";
+        let input = RolloutTickInput {
+            target_rev: Some(rev.to_owned()),
+            ..RolloutTickInput::default()
+        };
+
+        // Tick 1: emits distinct deterministic tickets for x86_64-linux and aarch64-linux.
+        let report1 = fleet
+            .dispatcher
+            .autonomous_rollout_reconcile(&input, now_ms)?;
+        assert!(!report1.speculative_skipped_duplicate);
+        assert_eq!(report1.speculative_work_tickets.len(), 2);
+
+        let x86_ticket = report1
+            .speculative_work_tickets
+            .first()
+            .ok_or("expected x86_64-linux ticket")?;
+        let arm_ticket = report1
+            .speculative_work_tickets
+            .get(1)
+            .ok_or("expected aarch64-linux ticket")?;
+
+        assert_eq!(
+            x86_ticket.ticket_key,
+            format!("onixcomputer/onix-core:{rev}:x86_64-linux")
+        );
+        assert_eq!(x86_ticket.commit_sha, rev);
+        assert_eq!(
+            x86_ticket.arch,
+            kiln_fleet_core::speculative_build::TargetArch::X86_64Linux
+        );
+        assert!(!x86_ticket.assigned_builder.is_empty());
+        assert!(x86_ticket.target_attr.starts_with(".#nixosConfigurations."));
+        assert!(!x86_ticket.iroh_peers.is_empty());
+        assert!(x86_ticket.dry_run);
+        assert!(!x86_ticket.admitted);
+        assert!(!x86_ticket.dedup_skipped);
+        assert!(x86_ticket.work_id.is_none());
+        assert!(x86_ticket.admission_error.is_none());
+
+        assert_eq!(
+            arm_ticket.ticket_key,
+            format!("onixcomputer/onix-core:{rev}:aarch64-linux")
+        );
+        assert_eq!(arm_ticket.commit_sha, rev);
+        assert_eq!(
+            arm_ticket.arch,
+            kiln_fleet_core::speculative_build::TargetArch::Aarch64Linux
+        );
+        assert_eq!(arm_ticket.assigned_builder, "britton-mac-pro");
+        assert_eq!(
+            arm_ticket.target_attr,
+            ".#nixosConfigurations.britton-mac-pro.config.system.build.toplevel"
+        );
+        assert_eq!(
+            arm_ticket.iroh_peers,
+            vec!["3333333333333333333333333333333333333333333333333333333333333333".to_owned()]
+        );
+        assert!(arm_ticket.dry_run);
+        assert!(!arm_ticket.admitted);
+        assert!(!arm_ticket.dedup_skipped);
+
+        // JSON serialization round-trip preserves SpeculativeWorkTicket losslessly.
+        let encoded = serde_json::to_string(arm_ticket)?;
+        let decoded: SpeculativeWorkTicket = serde_json::from_str(&encoded)?;
+        assert_eq!(&decoded, arm_ticket);
+
+        let state1 = fleet.dispatcher.rollout_state();
+        assert_eq!(state1.recent_work_tickets().len(), 2);
+        assert_eq!(state1.dedup_ring_len(), 2);
+        assert_eq!(state1.work_tickets_admitted_total, 0);
+        assert_eq!(state1.work_tickets_dedup_skipped_total, 0);
+
+        // DryRunPlanOnly must NEVER mutate Service work queue.
+        let work_after_dry = route_operator_get(&fleet.service, "/v1/work", now_ms + 100)?;
+        assert_eq!(
+            work_after_dry.get("work_total"),
+            Some(&serde_json::json!(0))
+        );
+
+        // Tick 2 on the SAME commit deduplicates cleanly (`dedup_skipped` increments, 0 admissions).
+        let report2 = fleet
+            .dispatcher
+            .autonomous_rollout_reconcile(&input, now_ms + 5_000)?;
+        assert!(report2.speculative_skipped_duplicate);
+        assert_eq!(report2.speculative_work_tickets.len(), 2);
+        for ticket in &report2.speculative_work_tickets {
+            assert!(ticket.dry_run);
+            assert!(!ticket.admitted);
+            assert!(ticket.dedup_skipped);
+        }
+        let state2 = fleet.dispatcher.rollout_state();
+        assert_eq!(state2.work_tickets_admitted_total, 0);
+        assert_eq!(state2.work_tickets_dedup_skipped_total, 2);
+        assert_eq!(state2.recent_work_tickets().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn watched_checkout_advance_generates_fresh_tickets_while_preserving_commit1_in_dedup_ring()
+    -> TestResult {
+        let mut fleet = spawn_multi_arch_dispatcher()?;
+        let now_ms = 1_770_000_000_000;
+        report_healthy_host(&fleet.service, "britton-desktop", "base-rev", 10, now_ms)?;
+        report_healthy_host(&fleet.service, "aspen1", "base-rev", 52, now_ms)?;
+        report_healthy_host(&fleet.service, "aspen2", "base-rev", 41, now_ms)?;
+        report_healthy_host(&fleet.service, "britton-mac-pro", "base-rev", 18, now_ms)?;
+
+        let repo_dir = tempfile::tempdir()?;
+        let git_dir = repo_dir.path().join(".git");
+        std::fs::create_dir_all(git_dir.join("refs/heads"))?;
+        let commit1 = "1111111111111111111111111111111111111111";
+        let commit2 = "2222222222222222222222222222222222222222";
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n")?;
+        std::fs::write(git_dir.join("refs/heads/main"), format!("{commit1}\n"))?;
+
+        fleet.dispatcher.set_autonomous_rollout_enabled(true);
+        fleet
+            .dispatcher
+            .set_watched_checkout(Some(repo_dir.path().to_path_buf()));
+
+        // Tick 1: observes commit1 -> records 2 tickets in dedup ring and history.
+        let _ = fleet.dispatcher.tick(now_ms + 1_000)?;
+        let c1_x86 = SpeculativeWorkAdmissionBridge::ticket_key(
+            "onixcomputer/onix-core",
+            commit1,
+            kiln_fleet_core::speculative_build::TargetArch::X86_64Linux,
+        );
+        let c1_arm = SpeculativeWorkAdmissionBridge::ticket_key(
+            "onixcomputer/onix-core",
+            commit1,
+            kiln_fleet_core::speculative_build::TargetArch::Aarch64Linux,
+        );
+        assert!(
+            fleet
+                .dispatcher
+                .rollout_state()
+                .has_dedup_ticket_key(&c1_x86)
+        );
+        assert!(
+            fleet
+                .dispatcher
+                .rollout_state()
+                .has_dedup_ticket_key(&c1_arm)
+        );
+        assert_eq!(
+            fleet.dispatcher.rollout_state().recent_work_tickets().len(),
+            2
+        );
+
+        // Tick 2 on same commit1: dedup_skipped increments by 2.
+        let _ = fleet.dispatcher.tick(now_ms + 2_000)?;
+        assert_eq!(
+            fleet
+                .dispatcher
+                .rollout_state()
+                .work_tickets_dedup_skipped_total,
+            2
+        );
+
+        // Advance checkout to commit2 -> generates fresh tickets while preserving commit1 in ring!
+        std::fs::write(git_dir.join("refs/heads/main"), format!("{commit2}\n"))?;
+        let report2 = fleet
+            .dispatcher
+            .observe_and_tick_checkout(repo_dir.path(), now_ms + 3_000)?;
+        assert_eq!(report2.speculative_work_tickets.len(), 2);
+        assert!(
+            report2
+                .speculative_work_tickets
+                .iter()
+                .all(|ticket| ticket.commit_sha == commit2 && !ticket.dedup_skipped)
+        );
+        let c2_x86 = SpeculativeWorkAdmissionBridge::ticket_key(
+            "onixcomputer/onix-core",
+            commit2,
+            kiln_fleet_core::speculative_build::TargetArch::X86_64Linux,
+        );
+        let c2_arm = SpeculativeWorkAdmissionBridge::ticket_key(
+            "onixcomputer/onix-core",
+            commit2,
+            kiln_fleet_core::speculative_build::TargetArch::Aarch64Linux,
+        );
+        let state_after_c2 = fleet.dispatcher.rollout_state();
+        assert_eq!(state_after_c2.dedup_ring_len(), 4);
+        assert_eq!(state_after_c2.recent_work_tickets().len(), 4);
+        assert!(state_after_c2.has_dedup_ticket_key(&c1_x86));
+        assert!(state_after_c2.has_dedup_ticket_key(&c1_arm));
+        assert!(state_after_c2.has_dedup_ticket_key(&c2_x86));
+        assert!(state_after_c2.has_dedup_ticket_key(&c2_arm));
+
+        // Re-observing commit1 after commit2 MUST still deduplicate via the bounded ring!
+        std::fs::write(git_dir.join("refs/heads/main"), format!("{commit1}\n"))?;
+        let report_reobserved = fleet
+            .dispatcher
+            .observe_and_tick_checkout(repo_dir.path(), now_ms + 4_000)?;
+        assert!(!report_reobserved.speculative_skipped_duplicate);
+        assert_eq!(report_reobserved.speculative_work_tickets.len(), 2);
+        for ticket in &report_reobserved.speculative_work_tickets {
+            assert_eq!(ticket.commit_sha, commit1);
+            assert!(ticket.dedup_skipped);
+            assert!(!ticket.admitted);
+        }
+        assert_eq!(
+            fleet
+                .dispatcher
+                .rollout_state()
+                .work_tickets_dedup_skipped_total,
+            4
+        );
+        assert_eq!(
+            fleet.dispatcher.rollout_state().recent_work_tickets().len(),
+            4
+        );
+
+        // Verify bounded dedup ring & history strictly enforce MAX_ADMITTED_SPECULATIVE_TICKETS.
+        for idx in 0..(MAX_ADMITTED_SPECULATIVE_TICKETS / 2 + 10) {
+            let rev = format!("rev-bound-{idx:04}");
+            let _ = fleet.dispatcher.autonomous_rollout_reconcile(
+                &RolloutTickInput {
+                    target_rev: Some(rev),
+                    ..RolloutTickInput::default()
+                },
+                now_ms + 10_000 + idx as u64,
+            )?;
+        }
+        let bounded_state = fleet.dispatcher.rollout_state();
+        assert_eq!(
+            bounded_state.dedup_ring_len(),
+            MAX_ADMITTED_SPECULATIVE_TICKETS
+        );
+        assert_eq!(
+            bounded_state.recent_work_tickets().len(),
+            MAX_ADMITTED_SPECULATIVE_TICKETS
+        );
+        assert!(
+            !bounded_state.has_dedup_ticket_key(&c1_x86),
+            "oldest keys must evict FIFO once ring reaches MAX_ADMITTED_SPECULATIVE_TICKETS"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn paused_fenced_and_offline_builders_never_receive_speculative_work_tickets() -> TestResult {
+        let mut fleet = spawn_multi_arch_dispatcher()?;
+        let now_ms = 1_770_000_000_000;
+        // Report aspen1, aspen2, britton-desktop, britton-mac-pro healthy first.
+        report_healthy_host(&fleet.service, "britton-desktop", "base-rev", 10, now_ms)?;
+        report_healthy_host(&fleet.service, "aspen1", "base-rev", 52, now_ms)?;
+        report_healthy_host(&fleet.service, "aspen2", "base-rev", 41, now_ms)?;
+        report_healthy_host(&fleet.service, "britton-mac-pro", "base-rev", 18, now_ms)?;
+
+        // Pause aspen1 and fence britton-desktop via active Kiln claim.
+        let _ = route_operator_post(
+            &fleet.service,
+            "/v1/machines/aspen1/pause",
+            &serde_json::json!({ "reason": "maintenance window" }),
+            now_ms,
+        )?;
+        let _ = route_operator_post(
+            &fleet.service,
+            "/v1/claims",
+            &serde_json::json!({
+                "scope": "britton-desktop system",
+                "purpose": "manual deploy hold",
+                "tool": "onix-deploy",
+                "session": "deploy-fence-wave35",
+                "lease_minutes": 15
+            }),
+            now_ms,
+        )?;
+
+        let report1 = fleet.dispatcher.autonomous_rollout_reconcile(
+            &RolloutTickInput {
+                target_rev: Some("rev-wave35-partial-degraded".to_owned()),
+                ..RolloutTickInput::default()
+            },
+            now_ms + 1_000,
+        )?;
+        assert_eq!(report1.speculative_work_tickets.len(), 2);
+        let x86_ticket = report1
+            .speculative_work_tickets
+            .iter()
+            .find(|t| t.arch == kiln_fleet_core::speculative_build::TargetArch::X86_64Linux)
+            .ok_or("expected x86_64-linux ticket on healthy aspen2")?;
+        assert_eq!(x86_ticket.assigned_builder, "aspen2");
+        assert_eq!(
+            x86_ticket.iroh_peers,
+            vec!["2222222222222222222222222222222222222222222222222222222222222222".to_owned()]
+        );
+        for ticket in &report1.speculative_work_tickets {
+            assert_ne!(ticket.assigned_builder, "aspen1");
+            assert_ne!(ticket.assigned_builder, "britton-desktop");
+        }
+
+        // Now pause aspen2 as well -> ZERO healthy unpaused unfenced x86_64 builders remain!
+        let _ = route_operator_post(
+            &fleet.service,
+            "/v1/machines/aspen2/pause",
+            &serde_json::json!({ "reason": "canary hold" }),
+            now_ms + 2_000,
+        )?;
+        let report2 = fleet.dispatcher.autonomous_rollout_reconcile(
+            &RolloutTickInput {
+                target_rev: Some("rev-wave35-no-x86-builders".to_owned()),
+                ..RolloutTickInput::default()
+            },
+            now_ms + 3_000,
+        )?;
+        // Only aarch64-linux (britton-mac-pro) may receive a ticket!
+        assert_eq!(report2.speculative_work_tickets.len(), 1);
+        let only_ticket = report2
+            .speculative_work_tickets
+            .first()
+            .ok_or("expected aarch64-linux ticket")?;
+        assert_eq!(
+            only_ticket.arch,
+            kiln_fleet_core::speculative_build::TargetArch::Aarch64Linux
+        );
+        assert_eq!(only_ticket.assigned_builder, "britton-mac-pro");
+
+        // Fresh fleet where x86_64 hosts are offline (never reported healthy) and only
+        // britton-mac-pro is online: offline builders never receive work tickets.
+        let mut offline_fleet = spawn_multi_arch_dispatcher()?;
+        report_healthy_host(
+            &offline_fleet.service,
+            "britton-mac-pro",
+            "base-rev",
+            18,
+            now_ms,
+        )?;
+        let offline_report = offline_fleet.dispatcher.autonomous_rollout_reconcile(
+            &RolloutTickInput {
+                target_rev: Some("rev-wave35-offline-x86".to_owned()),
+                ..RolloutTickInput::default()
+            },
+            now_ms + 4_000,
+        )?;
+        assert_eq!(offline_report.speculative_work_tickets.len(), 1);
+        assert_eq!(
+            offline_report
+                .speculative_work_tickets
+                .first()
+                .map(|t| (t.arch, t.assigned_builder.as_str())),
+            Some((
+                kiln_fleet_core::speculative_build::TargetArch::Aarch64Linux,
+                "britton-mac-pro"
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dry_run_default_never_mutates_service_work_queue_while_admit_mode_is_idempotent_and_fail_closed()
+    -> TestResult {
+        let mut fleet = spawn_multi_arch_dispatcher()?;
+        let now_ms = 1_770_000_000_000;
+        report_healthy_host(&fleet.service, "britton-desktop", "base-rev", 10, now_ms)?;
+        report_healthy_host(&fleet.service, "aspen1", "base-rev", 52, now_ms)?;
+        report_healthy_host(&fleet.service, "aspen2", "base-rev", 41, now_ms)?;
+        report_healthy_host(&fleet.service, "britton-mac-pro", "base-rev", 18, now_ms)?;
+
+        // 1. DryRunPlanOnly default: generates tickets with ZERO mutations to Service work queue.
+        let dry_report = fleet.dispatcher.autonomous_rollout_reconcile(
+            &RolloutTickInput {
+                target_rev: Some("rev-wave35-dry-only".to_owned()),
+                ..RolloutTickInput::default()
+            },
+            now_ms + 1_000,
+        )?;
+        assert_eq!(dry_report.speculative_work_tickets.len(), 2);
+        assert!(
+            dry_report
+                .speculative_work_tickets
+                .iter()
+                .all(|t| t.dry_run && !t.admitted && !t.dedup_skipped)
+        );
+        let work_after_dry = route_operator_get(&fleet.service, "/v1/work", now_ms + 1_100)?;
+        assert_eq!(
+            work_after_dry.get("work_total"),
+            Some(&serde_json::json!(0))
+        );
+        assert_eq!(
+            fleet.dispatcher.rollout_state().work_tickets_admitted_total,
+            0
+        );
+
+        // 2. Explicit opt-in AdmitToFleetWork cleanly admits non-duplicate work items into Service!
+        fleet
+            .dispatcher
+            .set_speculative_admission_mode(SpeculativeAdmissionMode::AdmitToFleetWork);
+        assert_eq!(
+            fleet.dispatcher.speculative_admission_mode(),
+            SpeculativeAdmissionMode::AdmitToFleetWork
+        );
+
+        let rev_admit = "rev-wave35-admit-001";
+        let admit_report = fleet.dispatcher.autonomous_rollout_reconcile(
+            &RolloutTickInput {
+                target_rev: Some(rev_admit.to_owned()),
+                ..RolloutTickInput::default()
+            },
+            now_ms + 2_000,
+        )?;
+        assert_eq!(admit_report.speculative_work_tickets.len(), 2);
+        for ticket in &admit_report.speculative_work_tickets {
+            assert!(!ticket.dry_run);
+            assert!(ticket.admitted);
+            assert!(!ticket.dedup_skipped);
+            assert!(ticket.work_id.is_some());
+            assert!(ticket.admission_error.is_none());
+        }
+        assert_eq!(
+            fleet.dispatcher.rollout_state().work_tickets_admitted_total,
+            2
+        );
+
+        let work_after_admit = route_operator_get(&fleet.service, "/v1/work", now_ms + 2_100)?;
+        assert_eq!(
+            work_after_admit.get("work_total"),
+            Some(&serde_json::json!(2))
+        );
+
+        // 3. Immediate repeat on rev_admit deduplicates cleanly with ZERO new work items.
+        let repeat_report = fleet.dispatcher.autonomous_rollout_reconcile(
+            &RolloutTickInput {
+                target_rev: Some(rev_admit.to_owned()),
+                ..RolloutTickInput::default()
+            },
+            now_ms + 3_000,
+        )?;
+        assert_eq!(repeat_report.speculative_work_tickets.len(), 2);
+        assert!(
+            repeat_report
+                .speculative_work_tickets
+                .iter()
+                .all(|t| !t.dry_run && !t.admitted && t.dedup_skipped)
+        );
+        assert_eq!(
+            fleet.dispatcher.rollout_state().work_tickets_admitted_total,
+            2
+        );
+        assert_eq!(
+            fleet
+                .dispatcher
+                .rollout_state()
+                .work_tickets_dedup_skipped_total,
+            2
+        );
+        let work_after_repeat = route_operator_get(&fleet.service, "/v1/work", now_ms + 3_100)?;
+        assert_eq!(
+            work_after_repeat.get("work_total"),
+            Some(&serde_json::json!(2))
+        );
+
+        // 4. Fresh Dispatcher sharing the same Service (simulating restart with empty in-memory ring)
+        //    converges idempotently via Service's durable SQLite duplicate detection!
+        let mut restarted_dispatcher = Dispatcher::new(std::sync::Arc::clone(&fleet.service))?;
+        restarted_dispatcher.set_pressure_sampling_enabled(false);
+        restarted_dispatcher
+            .set_speculative_admission_mode(SpeculativeAdmissionMode::AdmitToFleetWork);
+        let restart_report = restarted_dispatcher.autonomous_rollout_reconcile(
+            &RolloutTickInput {
+                target_rev: Some(rev_admit.to_owned()),
+                ..RolloutTickInput::default()
+            },
+            now_ms + 4_000,
+        )?;
+        assert_eq!(restart_report.speculative_work_tickets.len(), 2);
+        assert!(
+            restart_report
+                .speculative_work_tickets
+                .iter()
+                .all(|t| !t.dry_run && !t.admitted && t.dedup_skipped && t.work_id.is_some())
+        );
+        assert_eq!(
+            restarted_dispatcher
+                .rollout_state()
+                .work_tickets_admitted_total,
+            0
+        );
+        assert_eq!(
+            restarted_dispatcher
+                .rollout_state()
+                .work_tickets_dedup_skipped_total,
+            2
+        );
+        let work_after_restart = route_operator_get(&fleet.service, "/v1/work", now_ms + 4_100)?;
+        assert_eq!(
+            work_after_restart.get("work_total"),
+            Some(&serde_json::json!(2))
+        );
+
+        // 5. Unenrolled repository fails closed without panicking or losing prior dedup ring safety!
+        let err_report = fleet.dispatcher.autonomous_rollout_reconcile(
+            &RolloutTickInput {
+                repo: Some("unenrolled/external-repo".to_owned()),
+                target_rev: Some("rev-wave35-unenrolled".to_owned()),
+                ..RolloutTickInput::default()
+            },
+            now_ms + 5_000,
+        )?;
+        assert_eq!(err_report.speculative_work_tickets.len(), 2);
+        for ticket in &err_report.speculative_work_tickets {
+            assert!(!ticket.dry_run);
+            assert!(!ticket.admitted);
+            assert!(!ticket.dedup_skipped);
+            assert!(
+                ticket.admission_error.is_some(),
+                "expected fail-closed admission_error for unenrolled repo"
+            );
+        }
+        assert_eq!(
+            fleet
+                .dispatcher
+                .rollout_state()
+                .work_tickets_admission_errors_total,
+            2
+        );
+        // Prior rev_admit keys MUST remain protected in the dedup ring!
+        let recheck_admit = fleet.dispatcher.autonomous_rollout_reconcile(
+            &RolloutTickInput {
+                target_rev: Some(rev_admit.to_owned()),
+                ..RolloutTickInput::default()
+            },
+            now_ms + 6_000,
+        )?;
+        assert_eq!(recheck_admit.speculative_work_tickets.len(), 2);
+        assert!(
+            recheck_admit
+                .speculative_work_tickets
+                .iter()
+                .all(|t| !t.admitted && t.dedup_skipped)
+        );
+        let work_final = route_operator_get(&fleet.service, "/v1/work", now_ms + 6_100)?;
+        assert_eq!(work_final.get("work_total"), Some(&serde_json::json!(2)));
         Ok(())
     }
 }
