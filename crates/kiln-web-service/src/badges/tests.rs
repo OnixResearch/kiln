@@ -208,12 +208,7 @@ fn request<'a>(
     }
 }
 
-fn cache_control(resp: &crate::engine::ApiResponse) -> Option<&str> {
-    resp.headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("cache-control"))
-        .map(|(_, value)| value.as_str())
-}
+use crate::engine::api::cache_control_header as cache_control;
 
 #[test]
 fn parses_canonical_badge_targets_only_under_the_api_prefix() {

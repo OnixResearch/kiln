@@ -76,11 +76,7 @@ pub(crate) struct RemediationAttemptRow<'a> {
     pub(crate) prompt_summary: &'a str,
 }
 
-pub(crate) fn is_bounded_ascii_token(value: &str, max_bytes: usize) -> bool {
-    !value.is_empty()
-        && value.len() <= max_bytes
-        && value.bytes().all(|byte| byte.is_ascii_graphic())
-}
+pub(crate) use kiln_types::bounded_ascii_token as is_bounded_ascii_token;
 
 pub(crate) fn validate_remediation_prompt_summary(prompt_summary: &str) -> Result<(), String> {
     if prompt_summary.len() > MAX_REMEDIATION_PROMPT_BYTES {

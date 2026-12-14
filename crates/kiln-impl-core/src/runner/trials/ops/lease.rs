@@ -208,7 +208,7 @@ pub(super) fn derive_identity(
     crate::types::ContentId::from_blake3_hex(blake3::hash(&bytes).to_hex().to_string())
 }
 
-pub(super) fn push(
+pub(in crate::runner::trials) fn push(
     bytes: &mut impl core::iter::Extend<u8>,
     value: &str,
 ) -> crate::types::CoreResult<()> {

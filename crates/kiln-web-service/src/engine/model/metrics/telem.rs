@@ -123,16 +123,14 @@ impl crate::engine::Engine {
     }
 
     pub(crate) fn run_telemetry(&self, id: &str) -> Result<crate::engine::ApiResponse, String> {
-        let run = self.state.runs.get(id).ok_or("run missing")?;
-        crate::engine::api::json_response(
-            200,
+        self.run_json(id, |run| {
             serde_json::json!({
                 "run_id": id,
                 "steps": run.step_telemetry,
                 "timing_origin": "worker_monotonic_elapsed",
                 "resources_origin": "observed_child_usage",
                 "maximum_records": crate::telemetry::MAX_STEP_RECORDS
-            }),
-        )
+            })
+        })
     }
 }

@@ -39,7 +39,10 @@ fn options(extra: &[&'static str]) -> Options {
 }
 
 fn borrowed(options: &Options) -> BTreeMap<&str, Vec<String>> {
-    options.iter().map(|(key, value)| (*key, value.clone())).collect()
+    options
+        .iter()
+        .map(|(key, value)| (*key, value.clone()))
+        .collect()
 }
 
 fn request() -> ShadowStatusRequest {
@@ -150,7 +153,9 @@ impl MatrixSource for Fixture {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(path.to_owned());
-        let after = path.split_once("&after=").map(|(_, cursor)| cursor.to_owned());
+        let after = path
+            .split_once("&after=")
+            .map(|(_, cursor)| cursor.to_owned());
         self.pages
             .iter()
             .find(|(cursor, _)| *cursor == after)
@@ -210,7 +215,12 @@ struct Run {
     config: Option<StatusConfig>,
 }
 
-fn run(fixture: &Fixture, options: &Options, policy: &ShadowIsolationPolicy, recorder: Recorder) -> Run {
+fn run(
+    fixture: &Fixture,
+    options: &Options,
+    policy: &ShadowIsolationPolicy,
+    recorder: Recorder,
+) -> Run {
     run_with_env(fixture, options, policy, recorder, &env())
 }
 
@@ -281,12 +291,20 @@ fn matrix_outcomes_map_to_shadow_success_failure_pending_and_error() {
         "4 of 4 succeeded, 0 failed, 0 pending, 0 errored, 0 skipped"
     );
 
-    let failure =
-        payload_of(single_page(true, false, &[Succeeded, Succeeded, Succeeded, Failed])).unwrap_or_default();
+    let failure = payload_of(single_page(
+        true,
+        false,
+        &[Succeeded, Succeeded, Succeeded, Failed],
+    ))
+    .unwrap_or_default();
     assert_eq!(field(&failure, "/state"), "failure");
 
-    let pending =
-        payload_of(single_page(false, true, &[Succeeded, Succeeded, Running, Queued])).unwrap_or_default();
+    let pending = payload_of(single_page(
+        false,
+        true,
+        &[Succeeded, Succeeded, Running, Queued],
+    ))
+    .unwrap_or_default();
     assert_eq!(field(&pending, "/state"), "pending");
 
     let error = payload_of(single_page(true, true, &[])).unwrap_or_default();
@@ -323,15 +341,27 @@ fn matrix_pages_are_read_to_completion_and_stay_consistent() {
     let first = page("run-7", true, true, &all, 0..2, Some(cursor));
     let second = page("run-7", true, true, &all, 2..4, None);
     let fixture = Fixture {
-        pages: vec![(None, Ok(first.clone())), (Some(cursor.to_owned()), Ok(second))],
+        pages: vec![
+            (None, Ok(first.clone())),
+            (Some(cursor.to_owned()), Ok(second)),
+        ],
         requests: Mutex::new(Vec::new()),
     };
-    let snapshot = read_matrix(&fixture, &request()).unwrap_or_else(|error| unreachable!("{error}"));
+    let snapshot =
+        read_matrix(&fixture, &request()).unwrap_or_else(|error| unreachable!("{error}"));
     assert_eq!(snapshot.rows, all);
     let requests = fixture.requests();
     assert_eq!(requests.len(), 2);
-    assert!(requests.first().is_some_and(|url| url.contains("&limit=500")));
-    assert!(requests.get(1).is_some_and(|url| url.ends_with(&format!("&after={cursor}"))));
+    assert!(
+        requests
+            .first()
+            .is_some_and(|url| url.contains("&limit=500"))
+    );
+    assert!(
+        requests
+            .get(1)
+            .is_some_and(|url| url.ends_with(&format!("&after={cursor}")))
+    );
 
     // A different run on a later page is refused.
     let switched = Fixture {
@@ -344,7 +374,12 @@ fn matrix_pages_are_read_to_completion_and_stay_consistent() {
         ],
         requests: Mutex::new(Vec::new()),
     };
-    assert!(read_matrix(&switched, &request()).err().unwrap_or_default().contains("changed"));
+    assert!(
+        read_matrix(&switched, &request())
+            .err()
+            .unwrap_or_default()
+            .contains("changed")
+    );
 
     // A flipped terminal flag is refused.
     let flipped = Fixture {
@@ -364,7 +399,12 @@ fn matrix_pages_are_read_to_completion_and_stay_consistent() {
         pages: vec![(None, Ok(page("run-7", true, true, &all, 0..2, None)))],
         requests: Mutex::new(Vec::new()),
     };
-    assert!(read_matrix(&short, &request()).err().unwrap_or_default().contains("incomplete"));
+    assert!(
+        read_matrix(&short, &request())
+            .err()
+            .unwrap_or_default()
+            .contains("incomplete")
+    );
 }
 
 #[test]
@@ -373,11 +413,19 @@ fn plan_fails_closed_on_mismatched_or_malformed_matrices() {
     let mut cases: Vec<(&str, serde_json::Value)> = Vec::new();
     for (name, key, value) in [
         ("revision", "revision", serde_json::json!(OTHER_SHA)),
-        ("repository", "repository", serde_json::json!("onixresearch/other")),
+        (
+            "repository",
+            "repository",
+            serde_json::json!("onixresearch/other"),
+        ),
         ("project", "project", serde_json::json!("other")),
         ("schema", "schema", serde_json::json!("kiln.ci-matrix.v0")),
         ("run id", "run_id", serde_json::json!("run/../7")),
-        ("rows", "rows", serde_json::json!([{"attribute": "x", "status": "green"}])),
+        (
+            "rows",
+            "rows",
+            serde_json::json!([{"attribute": "x", "status": "green"}]),
+        ),
         ("total", "total_rows", serde_json::json!("many")),
         ("cursor", "next_cursor", serde_json::json!(7)),
     ] {
@@ -431,7 +479,9 @@ fn dry_run_is_the_default_and_never_connects_to_github() {
         let outcome = run(&fixture, &explicit, &policy(), Recorder::default());
         assert_eq!(outcome.connected, 0);
         assert!(outcome.recorder.statuses().is_empty());
-        let outcome = outcome.result.unwrap_or_else(|error| unreachable!("{error}"));
+        let outcome = outcome
+            .result
+            .unwrap_or_else(|error| unreachable!("{error}"));
         assert_eq!(field(&outcome.output, "/published"), false);
         assert_eq!(field(&outcome.output, "/schema"), OUTPUT_SCHEMA);
         assert_eq!(field(&outcome.output, "/mode"), "dry-run");
@@ -443,7 +493,11 @@ fn dry_run_is_the_default_and_never_connects_to_github() {
 
 #[test]
 fn execute_publishes_exactly_one_isolated_shadow_status_through_the_sink() {
-    let fixture = Fixture::one(single_page(true, false, &[Succeeded, Succeeded, Succeeded, Failed]));
+    let fixture = Fixture::one(single_page(
+        true,
+        false,
+        &[Succeeded, Succeeded, Succeeded, Failed],
+    ));
     let outcome = run(
         &fixture,
         &options(&["--execute"]),
@@ -460,14 +514,25 @@ fn execute_publishes_exactly_one_isolated_shadow_status_through_the_sink() {
         unreachable!("exactly one status is written");
     };
     // Repository casing is preserved for the GitHub endpoint.
-    assert_eq!((plan.owner.as_str(), plan.repository.as_str()), ("OnixResearch", "Kiln"));
+    assert_eq!(
+        (plan.owner.as_str(), plan.repository.as_str()),
+        ("OnixResearch", "Kiln")
+    );
     assert_eq!(plan.context, "kiln/ci-shadow");
     assert_eq!(plan.revision, SHA);
-    assert_eq!(plan.state, kiln_adapter_github::status::StatusState::Failure);
-    let outcome = outcome.result.unwrap_or_else(|error| unreachable!("{error}"));
+    assert_eq!(
+        plan.state,
+        kiln_adapter_github::status::StatusState::Failure
+    );
+    let outcome = outcome
+        .result
+        .unwrap_or_else(|error| unreachable!("{error}"));
     assert_eq!(field(&outcome.output, "/published"), true);
     assert_eq!(field(&outcome.output, "/mode"), "execute");
-    assert_eq!(field(&outcome.output, "/payload/description"), plan.description());
+    assert_eq!(
+        field(&outcome.output, "/payload/description"),
+        plan.description()
+    );
     assert!(!outcome.output.to_string().contains(TOKEN));
 }
 
@@ -508,27 +573,56 @@ fn github_failure_is_an_error_that_never_leaks_the_token() {
 
 #[test]
 fn missing_matrix_or_mismatch_fails_closed_before_any_connection() {
-    let missing = Fixture::failing("developer service rejected request (HTTP 404, matrix_not_found)");
-    let outcome = run(&missing, &options(&["--execute"]), &policy(), Recorder::default());
-    assert!(outcome.result.err().unwrap_or_default().contains("CI matrix unavailable"));
+    let missing =
+        Fixture::failing("developer service rejected request (HTTP 404, matrix_not_found)");
+    let outcome = run(
+        &missing,
+        &options(&["--execute"]),
+        &policy(),
+        Recorder::default(),
+    );
+    assert!(
+        outcome
+            .result
+            .err()
+            .unwrap_or_default()
+            .contains("CI matrix unavailable")
+    );
     assert_eq!(outcome.connected, 0);
 
     let mut stale = single_page(true, true, &[Succeeded; 4]);
     if let Some(map) = stale.as_object_mut() {
         map.insert("revision".to_owned(), serde_json::json!(OTHER_SHA));
     }
-    let outcome = run(&Fixture::one(stale), &options(&["--execute"]), &policy(), Recorder::default());
-    assert!(outcome.result.err().unwrap_or_default().contains("revision mismatch"));
+    let outcome = run(
+        &Fixture::one(stale),
+        &options(&["--execute"]),
+        &policy(),
+        Recorder::default(),
+    );
+    assert!(
+        outcome
+            .result
+            .err()
+            .unwrap_or_default()
+            .contains("revision mismatch")
+    );
     assert_eq!(outcome.connected, 0);
 }
 
 #[test]
 fn execute_requires_a_credential_and_excludes_dry_run() {
     let fixture = Fixture::one(single_page(true, true, &[Succeeded; 4]));
-    let both = run(&fixture, &options(&["--execute", "--dry-run"]), &policy(), Recorder::default());
+    let both = run(
+        &fixture,
+        &options(&["--execute", "--dry-run"]),
+        &policy(),
+        Recorder::default(),
+    );
     assert!(both.result.is_err());
     assert_eq!(both.connected, 0);
-    let no_token = crate::host::ProcessEnv::from_map(BTreeMap::new(), std::path::PathBuf::from("/"));
+    let no_token =
+        crate::host::ProcessEnv::from_map(BTreeMap::new(), std::path::PathBuf::from("/"));
     let outcome = run_with_env(
         &fixture,
         &options(&["--execute"]),
@@ -536,7 +630,13 @@ fn execute_requires_a_credential_and_excludes_dry_run() {
         Recorder::default(),
         &no_token,
     );
-    assert!(outcome.result.err().unwrap_or_default().contains("GITHUB_TOKEN"));
+    assert!(
+        outcome
+            .result
+            .err()
+            .unwrap_or_default()
+            .contains("GITHUB_TOKEN")
+    );
     assert_eq!(outcome.connected, 0);
 }
 

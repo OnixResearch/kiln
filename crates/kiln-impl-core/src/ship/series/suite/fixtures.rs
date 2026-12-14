@@ -24,15 +24,10 @@ pub(super) fn tree(character: char) -> crate::types::ExternalRef {
 pub(super) use crate::test_support::content_id as content;
 
 pub(super) fn github(kind: &str, number: u64) -> crate::types::ExternalRef {
-    crate::types::ExternalRef::new("github", kind, &alloc::format!("onix/kiln#{number}"))
-        .unwrap_or_else(|_| unreachable!())
+    crate::test_support::ext_ref("github", kind, &alloc::format!("onix/kiln#{number}"))
 }
 
-pub(super) fn code(
-    result: crate::types::CoreResult<crate::types::ContentId>,
-) -> Option<alloc::string::String> {
-    result.err().map(|diagnostic| diagnostic.code)
-}
+pub(super) use crate::test_support::err_code as code;
 
 fn work() -> crate::ImplementationWork {
     crate::test_support::sample_work("Stacked work", "onix/kiln#89", "crates", Some(commit(BASE)))

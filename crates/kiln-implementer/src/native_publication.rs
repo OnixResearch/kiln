@@ -164,7 +164,7 @@ impl Implementer {
         let plan_key = format!("{PLAN_PREFIX}{}", identity.as_str());
         let (existing, _) = load::<Option<(NativeGitPlan, ContentId)>>(&transaction, &plan_key)?;
         if let Some((retained, retained_identity)) = existing {
-            if !same_native_git_request(plan, &retained)
+            if !plan.same_route(&retained)
                 || retained.work_identity != work.identity().map_err(show)?
                 || retained.work_revision != work.revision
                 || retained.attempt != *identity
@@ -732,26 +732,6 @@ impl Implementer {
         transaction.commit().map_err(text)?;
         Ok(value)
     }
-}
-
-fn same_native_git_request(request: &NativeGitPlan, retained: &NativeGitPlan) -> bool {
-    request.schema == retained.schema
-        && request.work_identity == retained.work_identity
-        && request.work_revision == retained.work_revision
-        && request.attempt == retained.attempt
-        && request.fence == retained.fence
-        && request.handoff == retained.handoff
-        && request.verification == retained.verification
-        && request.policy == retained.policy
-        && request.repository == retained.repository
-        && request.remote_identity == retained.remote_identity
-        && request.provider_profile == retained.provider_profile
-        && request.branch_expected_old == retained.branch_expected_old
-        && request.branch_ref == retained.branch_ref
-        && request.target_ref == retained.target_ref
-        && request.expected_old_target == retained.expected_old_target
-        && request.candidate == retained.candidate
-        && request.tree == retained.tree
 }
 
 fn current_review_identities(

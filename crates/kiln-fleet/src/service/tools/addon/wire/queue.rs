@@ -4,13 +4,11 @@ pub(super) fn handle(
     name: &str,
     arguments: &serde_json::Value,
 ) -> Result<Option<super::super::DispatchRoute>, String> {
-    if let Some(route) = work_mutations(name, arguments)? {
-        return Ok(Some(route));
-    }
-    if let Some(route) = attempts(name, arguments)? {
-        return Ok(Some(route));
-    }
-    decisions_and_dispatch(name, arguments)
+    super::dispatch_first(
+        name,
+        arguments,
+        &[work_mutations, attempts, decisions_and_dispatch],
+    )
 }
 
 fn work_mutations(

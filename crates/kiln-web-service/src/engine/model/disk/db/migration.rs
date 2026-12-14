@@ -8,8 +8,7 @@ pub(super) fn prepare_writable_paths(
     profile: &crate::profile::ServiceProfile,
 ) -> Result<(super::super::fs::StateLock, std::path::PathBuf), String> {
     super::super::fs::private_directory(&profile.state_directory)?;
-    let lock =
-        super::super::fs::StateLock::acquire(&profile.state_directory.join("service.lock"))?;
+    let lock = super::super::fs::StateLock::acquire(&profile.state_directory.join("service.lock"))?;
     super::super::fs::private_directory(&profile.state_directory.join("artifacts"))?;
     super::super::fs::private_directory(&profile.state_directory.join("logs"))?;
     let path = profile.state_directory.join("service.sqlite");

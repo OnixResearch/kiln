@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+use kiln_provider_api::{InfrastructureFailure, PortFailure};
 use kiln_review_core::projection::authority::{PathScope, SourceViewOperation};
 use kiln_review_core::projection::manifest_store::{
     AdmittedBrokerRead, BackendEvictOutcome, BackendWriteOutcome, BrokerDenial,
@@ -21,7 +22,6 @@ use kiln_review_core::projection::{
     verify_manifest,
 };
 use kiln_types::{ContentId, Diagnostic, EffectId, ExternalRef};
-use kiln_provider_api::{InfrastructureFailure, PortFailure};
 use serde::{Deserialize, Serialize};
 
 use crate::content::{AspenContentAdapter, AspenContentPort, InMemoryAspenContent, MappedContent};
@@ -58,20 +58,35 @@ pub struct ConditionalPutRequest {
 /// Outcome of a conditional put on the optional S3 tier.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ConditionalPutOutcome {
-    Committed { etag: String },
-    PreconditionFailed { observed_etag: Option<String> },
+    Committed {
+        etag: String,
+    },
+    PreconditionFailed {
+        observed_etag: Option<String>,
+    },
     /// Remote outcome could not be observed (e.g. connection reset after send).
-    Unknown { reason: String },
-    Failed { failure: PortFailure },
+    Unknown {
+        reason: String,
+    },
+    Failed {
+        failure: PortFailure,
+    },
 }
 
 /// Outcome of a bounded read from the optional S3 tier.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ConditionalReadOutcome {
-    Found { bytes: Vec<u8>, etag: Option<String> },
+    Found {
+        bytes: Vec<u8>,
+        etag: Option<String>,
+    },
     NotFound,
-    Unknown { reason: String },
-    Failed { failure: PortFailure },
+    Unknown {
+        reason: String,
+    },
+    Failed {
+        failure: PortFailure,
+    },
 }
 
 /// Request to conditionally evict one object from the optional S3 tier.
@@ -642,10 +657,12 @@ impl<P: AspenContentPort, S: ConditionalObjectStorePort> ProjectedManifestStore<
         manifest_identity: &ContentId,
         tier: StorageTier,
     ) -> Option<&TierRecordState> {
-        self.records.get(manifest_identity).map(|record| match tier {
-            StorageTier::MoltenPrimary => &record.molten_state,
-            StorageTier::S3Secondary => &record.s3_state,
-        })
+        self.records
+            .get(manifest_identity)
+            .map(|record| match tier {
+                StorageTier::MoltenPrimary => &record.molten_state,
+                StorageTier::S3Secondary => &record.s3_state,
+            })
     }
 
     /// Persist a resolved projected source manifest and its complete required
@@ -678,7 +695,11 @@ impl<P: AspenContentPort, S: ConditionalObjectStorePort> ProjectedManifestStore<
         };
         verify_manifest(manifest, expected).map_err(|mut diagnostics| {
             ManifestStoreFailure::Domain(diagnostics.drain(..).next().unwrap_or_else(|| {
-                Diagnostic::new("invalid_manifest", "manifest", "manifest failed verification")
+                Diagnostic::new(
+                    "invalid_manifest",
+                    "manifest",
+                    "manifest failed verification",
+                )
             }))
         })?;
 
@@ -717,7 +738,7 @@ impl<P: AspenContentPort, S: ConditionalObjectStorePort> ProjectedManifestStore<
             )?;
             let digest = ContentId::from_blake3_hex(mapped.mapping.kiln.digest.clone())?;
             let s3_key = if replicate_to_s3 {
-                let key = self.private_blob_key(&digest);
+                let key = self.private_object_key("blobs", &digest, "bin");
                 s3_blob_uploads.push((digest.clone(), key.clone(), bytes.clone()));
                 Some(key)
             } else {
@@ -860,7 +881,8 @@ impl<P: AspenContentPort, S: ConditionalObjectStorePort> ProjectedManifestStore<
                 s3_state.presence = TierPresence::Unknown;
                 unknown_diag = Some(diag);
             } else {
-                let manifest_key = self.private_manifest_payload_key(&envelope.payload_digest);
+                let manifest_key =
+                    self.private_object_key("manifests", &envelope.payload_digest, "json");
                 let manifest_put = self.s3_put_object(
                     &manifest_key,
                     &envelope.payload_digest,
@@ -871,7 +893,7 @@ impl<P: AspenContentPort, S: ConditionalObjectStorePort> ProjectedManifestStore<
                     s3_state.presence = TierPresence::Unknown;
                     unknown_diag = Some(diag);
                 } else {
-                    let root_key = self.private_manifest_root_key(&manifest.identity);
+                    let root_key = self.private_object_key("roots", &manifest.identity, "json");
                     let root_digest = ContentId::from_blake3_hex(
                         blake3::hash(&envelope_bytes).to_hex().to_string(),
                     )?;
@@ -974,15 +996,16 @@ impl<P: AspenContentPort, S: ConditionalObjectStorePort> ProjectedManifestStore<
                 "projected manifest is not registered in store",
             ))
         })?;
-        let tier = plan_read_tier(&record.placement(self.s3_enabled())).map_err(|diag| {
-            match diag.code.as_str() {
-                "manifest_evicted_no_secondary" => {
-                    ManifestStoreFailure::EvictedWithoutSecondary(diag)
+        let tier =
+            plan_read_tier(&record.placement(self.s3_enabled())).map_err(|diag| {
+                match diag.code.as_str() {
+                    "manifest_evicted_no_secondary" => {
+                        ManifestStoreFailure::EvictedWithoutSecondary(diag)
+                    }
+                    "manifest_tier_unknown" => ManifestStoreFailure::UnknownOutcome(diag),
+                    _ => ManifestStoreFailure::NotFound(diag),
                 }
-                "manifest_tier_unknown" => ManifestStoreFailure::UnknownOutcome(diag),
-                _ => ManifestStoreFailure::NotFound(diag),
-            }
-        })?;
+            })?;
 
         match tier {
             ReadTierPlan::MoltenPrimary => {
@@ -1023,8 +1046,8 @@ impl<P: AspenContentPort, S: ConditionalObjectStorePort> ProjectedManifestStore<
                         "reloaded envelope record_identity differs from committed record",
                     )));
                 }
-                let manifest: ResolvedProjectionManifest =
-                    serde_json::from_slice(&manifest_bytes).map_err(|_| {
+                let manifest: ResolvedProjectionManifest = serde_json::from_slice(&manifest_bytes)
+                    .map_err(|_| {
                         ManifestStoreFailure::IntegrityMismatch(Diagnostic::new(
                             "manifest_decode_failed",
                             "manifest",
@@ -1078,8 +1101,8 @@ impl<P: AspenContentPort, S: ConditionalObjectStorePort> ProjectedManifestStore<
                     )));
                 }
                 let manifest_bytes = read_s3_exact(s3, manifest_key, maximum_bytes)?;
-                let manifest: ResolvedProjectionManifest =
-                    serde_json::from_slice(&manifest_bytes).map_err(|_| {
+                let manifest: ResolvedProjectionManifest = serde_json::from_slice(&manifest_bytes)
+                    .map_err(|_| {
                         ManifestStoreFailure::IntegrityMismatch(Diagnostic::new(
                             "manifest_decode_failed",
                             "manifest",
@@ -1194,30 +1217,12 @@ impl<P: AspenContentPort, S: ConditionalObjectStorePort> ProjectedManifestStore<
         current
     }
 
-    fn private_manifest_root_key(&self, manifest_identity: &ContentId) -> String {
+    fn private_object_key(&self, folder: &str, id: &ContentId, ext: &str) -> String {
         let prefix = self.s3_config.key_prefix.trim_matches('/');
         if prefix.is_empty() {
-            format!("roots/{}.json", manifest_identity.as_str())
+            format!("{folder}/{}.{ext}", id.as_str())
         } else {
-            format!("{prefix}/roots/{}.json", manifest_identity.as_str())
-        }
-    }
-
-    fn private_manifest_payload_key(&self, payload_digest: &ContentId) -> String {
-        let prefix = self.s3_config.key_prefix.trim_matches('/');
-        if prefix.is_empty() {
-            format!("manifests/{}.json", payload_digest.as_str())
-        } else {
-            format!("{prefix}/manifests/{}.json", payload_digest.as_str())
-        }
-    }
-
-    fn private_blob_key(&self, digest: &ContentId) -> String {
-        let prefix = self.s3_config.key_prefix.trim_matches('/');
-        if prefix.is_empty() {
-            format!("blobs/{}.bin", digest.as_str())
-        } else {
-            format!("{prefix}/blobs/{}.bin", digest.as_str())
+            format!("{prefix}/{folder}/{}.{ext}", id.as_str())
         }
     }
 
@@ -1226,12 +1231,9 @@ impl<P: AspenContentPort, S: ConditionalObjectStorePort> ProjectedManifestStore<
         uploads: &[(ContentId, String, Vec<u8>)],
     ) -> Result<Option<Diagnostic>, ManifestStoreFailure> {
         for (digest, key, bytes) in uploads {
-            if let Some(diag) = self.s3_put_object(
-                key,
-                digest,
-                ConditionalPutPrecondition::IfNoneMatch,
-                bytes,
-            )? {
+            if let Some(diag) =
+                self.s3_put_object(key, digest, ConditionalPutPrecondition::IfNoneMatch, bytes)?
+            {
                 return Ok(Some(diag));
             }
         }
@@ -1264,7 +1266,10 @@ impl<P: AspenContentPort, S: ConditionalObjectStorePort> ProjectedManifestStore<
             ConditionalPutOutcome::PreconditionFailed { .. } => {
                 // Content-addressed immutable blob/manifest already exists; verify exact bytes.
                 match read_s3_exact(s3, object_key, bytes.len().max(1)) {
-                    Ok(existing) if blake3::hash(&existing).to_hex().as_str() == expected_blake3.as_str() => {
+                    Ok(existing)
+                        if blake3::hash(&existing).to_hex().as_str()
+                            == expected_blake3.as_str() =>
+                    {
                         Ok(None)
                     }
                     Ok(_) => Err(ManifestStoreFailure::IntegrityMismatch(Diagnostic::new(
@@ -1516,8 +1521,7 @@ impl<P: AspenContentPort, S: ConditionalObjectStorePort> ProjectedManifestBroker
     }
 
     pub fn bump_authority_generation(&mut self) {
-        self.revocations.current_generation =
-            self.revocations.current_generation.saturating_add(1);
+        self.revocations.current_generation = self.revocations.current_generation.saturating_add(1);
     }
 
     /// Issue a capability-restricted download ticket for an existing manifest
@@ -1553,11 +1557,9 @@ impl<P: AspenContentPort, S: ConditionalObjectStorePort> ProjectedManifestBroker
         } = &target
         {
             // Verify destination actually binds to `object_digest` inside this manifest.
-            let loaded = self.store.load_manifest(
-                manifest_identity,
-                None,
-                MAX_MANIFEST_ENVELOPE_BYTES,
-            )?;
+            let loaded =
+                self.store
+                    .load_manifest(manifest_identity, None, MAX_MANIFEST_ENVELOPE_BYTES)?;
             let matched = loaded.manifest.entries.iter().find(|entry| {
                 entry.destination == *destination
                     && matches!(&entry.origin, EntryOrigin::Native { .. })
@@ -1612,15 +1614,9 @@ impl<P: AspenContentPort, S: ConditionalObjectStorePort> ProjectedManifestBroker
             .map_err(ManifestStoreFailure::BrokerDenied)?;
 
         match admitted.target() {
-            BrokerTargetKind::Blob { .. } => {
-                self.download_admitted_blob(&admitted)
-            }
-            BrokerTargetKind::ManifestView => {
-                self.download_admitted_manifest_view(&admitted)
-            }
-            BrokerTargetKind::FullManifest => {
-                self.download_admitted_full_manifest(&admitted)
-            }
+            BrokerTargetKind::Blob { .. } => self.download_admitted_blob(&admitted),
+            BrokerTargetKind::ManifestView => self.download_admitted_manifest_view(&admitted),
+            BrokerTargetKind::FullManifest => self.download_admitted_full_manifest(&admitted),
         }
     }
 
@@ -1685,9 +1681,9 @@ impl<P: AspenContentPort, S: ConditionalObjectStorePort> ProjectedManifestBroker
         &self,
         admitted: &AdmittedBrokerRead,
     ) -> Result<BrokeredPayload, ManifestStoreFailure> {
-        let loaded = self
-            .store
-            .load_manifest(admitted.manifest_identity(), None, admitted.max_bytes())?;
+        let loaded =
+            self.store
+                .load_manifest(admitted.manifest_identity(), None, admitted.max_bytes())?;
         let digest_by_object: BTreeMap<&ExternalRef, &ContentId> = loaded
             .envelope
             .object_closure
@@ -1727,9 +1723,9 @@ impl<P: AspenContentPort, S: ConditionalObjectStorePort> ProjectedManifestBroker
         {
             return Err(ManifestStoreFailure::BrokerDenied(BrokerDenial::OutOfScope));
         }
-        let loaded = self
-            .store
-            .load_manifest(admitted.manifest_identity(), None, admitted.max_bytes())?;
+        let loaded =
+            self.store
+                .load_manifest(admitted.manifest_identity(), None, admitted.max_bytes())?;
         Ok(BrokeredPayload::FullManifest {
             manifest: Box::new(loaded.manifest),
             served_from: loaded.served_from,
@@ -1740,7 +1736,9 @@ impl<P: AspenContentPort, S: ConditionalObjectStorePort> ProjectedManifestBroker
 fn manifest_entry_authorized(admitted: &AdmittedBrokerRead, entry: &ManifestEntry) -> bool {
     match &entry.origin {
         EntryOrigin::Native { path, .. } => {
-            admitted.ceiling().allows(SourceViewOperation::ReadContent, path)
+            admitted
+                .ceiling()
+                .allows(SourceViewOperation::ReadContent, path)
                 && admitted
                     .allowed_paths()
                     .iter()
@@ -1749,12 +1747,17 @@ fn manifest_entry_authorized(admitted: &AdmittedBrokerRead, entry: &ManifestEntr
         EntryOrigin::Generated { .. } => {
             let root = PathScope::root();
             admitted.ceiling().contains(&root)
-                && admitted.allowed_paths().iter().any(|scope| scope.contains(&root))
+                && admitted
+                    .allowed_paths()
+                    .iter()
+                    .any(|scope| scope.contains(&root))
         }
     }
 }
 
-fn map_s3_put_outcome(outcome: ConditionalPutOutcome) -> Result<BackendWriteOutcome, ManifestStoreFailure> {
+fn map_s3_put_outcome(
+    outcome: ConditionalPutOutcome,
+) -> Result<BackendWriteOutcome, ManifestStoreFailure> {
     match outcome {
         ConditionalPutOutcome::Committed { etag } => Ok(BackendWriteOutcome::Committed {
             provider_etag: Some(etag),
@@ -1779,13 +1782,9 @@ fn read_s3_exact<S: ConditionalObjectStorePort>(
             "s3.object",
             "required S3 object is missing",
         ))),
-        ConditionalReadOutcome::Unknown { reason } => {
-            Err(ManifestStoreFailure::UnknownOutcome(Diagnostic::new(
-                "s3_read_unknown",
-                "s3.read",
-                &reason,
-            )))
-        }
+        ConditionalReadOutcome::Unknown { reason } => Err(ManifestStoreFailure::UnknownOutcome(
+            Diagnostic::new("s3_read_unknown", "s3.read", &reason),
+        )),
         ConditionalReadOutcome::Failed { failure } => Err(ManifestStoreFailure::from(failure)),
     }
 }
@@ -1800,7 +1799,8 @@ fn map_content_read_failure(failure: PortFailure) -> ManifestStoreFailure {
             ))
         }
         PortFailure::Domain(ref diag)
-            if diag.code == "aspen_content_mapping_drift" || diag.code == "aspen_mapping_content_drift" =>
+            if diag.code == "aspen_content_mapping_drift"
+                || diag.code == "aspen_mapping_content_drift" =>
         {
             ManifestStoreFailure::IntegrityMismatch(diag.clone())
         }

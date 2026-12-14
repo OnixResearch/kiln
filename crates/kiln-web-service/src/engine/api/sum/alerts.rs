@@ -98,9 +98,8 @@ pub(super) fn classify_fanout_notification(
     phase: kiln_impl_core::FanoutPhase,
 ) -> FanoutClassification {
     let is_unknown = counts.unknown > 0;
-    let is_failure = counts.failure > 0
-        || counts.skipped > 0
-        || phase == kiln_impl_core::FanoutPhase::Cancelled;
+    let is_failure =
+        counts.failure > 0 || counts.skipped > 0 || phase == kiln_impl_core::FanoutPhase::Cancelled;
     let is_success = !is_failure && !is_unknown && counts.pending == 0 && counts.active == 0;
     let request_outcome = if is_unknown {
         kiln_ci_core::domain::Outcome::Unknown

@@ -7,6 +7,23 @@ pub(crate) fn content_id(character: char) -> crate::types::ContentId {
         .unwrap_or_else(|_| unreachable!())
 }
 
+pub(crate) fn ext_ref(provider: &str, kind: &str, id: &str) -> crate::types::ExternalRef {
+    crate::types::ExternalRef::new(provider, kind, id).unwrap_or_else(|_| unreachable!())
+}
+
+pub(crate) fn err_code<T>(result: crate::types::CoreResult<T>) -> Option<alloc::string::String> {
+    result.err().map(|diagnostic| diagnostic.code)
+}
+
+pub(crate) fn expect_refusal_code<T: core::fmt::Debug>(
+    result: crate::types::CoreResult<T>,
+) -> alloc::string::String {
+    match result {
+        Ok(value) => unreachable!("expected refusal, got {value:?}"),
+        Err(error) => error.code,
+    }
+}
+
 pub(crate) fn sample_work_with_base(
     title: &str,
     issue: &str,

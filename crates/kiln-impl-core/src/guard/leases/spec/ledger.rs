@@ -45,9 +45,7 @@ fn attempt_root(
     .unwrap_or_else(|| unreachable!())
 }
 
-fn error_code(result: crate::types::CoreResult<()>) -> Option<alloc::string::String> {
-    result.err().map(|diagnostic| diagnostic.code)
-}
+use crate::test_support::err_code as error_code;
 
 #[test]
 // r[verify kiln.attempt.grant_lineage.attempt] r[verify kiln.attempt.grant_lineage.attempt.scenario.bound]

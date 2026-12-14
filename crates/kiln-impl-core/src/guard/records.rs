@@ -12,9 +12,7 @@ pub const MAX_AGENT_FIELD_BYTES: usize = 64;
 /// Bound for a Rex terminal block identifier recorded on a claim.
 pub const MAX_REX_BLOCK_ID_BYTES: usize = 128;
 
-fn is_bounded_token(value: &str, maximum: usize) -> bool {
-    !value.is_empty() && value.len() <= maximum && value.bytes().all(|byte| byte.is_ascii_graphic())
-}
+use crate::types::bounded_ascii_token as is_bounded_token;
 
 use crate::refusal;
 

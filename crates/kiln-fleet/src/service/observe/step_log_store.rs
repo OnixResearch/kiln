@@ -542,50 +542,10 @@ fn persist_new_chunks(
     Ok(())
 }
 
-/// Deterministic, path-traversal-safe directory name for `(attempt_id, step_id)`.
-fn step_dir_name(key: &StepLogKey) -> String {
-    let mut hasher = blake3::Hasher::new();
-    for field in [
-        "kiln.step-log-dir.v1",
-        key.attempt_id.as_str(),
-        key.step_id.as_str(),
-    ] {
-        let len = u64::try_from(field.len()).unwrap_or(u64::MAX);
-        hasher.update(&len.to_be_bytes());
-        hasher.update(field.as_bytes());
-    }
-    let hex = hasher.finalize().to_hex();
-    let short = hex.as_str().get(..32).unwrap_or(hex.as_str());
-    format!("step-{short}")
-}
+use kiln_ci_core::ci_scheduler::step_logs::{parse_segment_index, step_dir_name};
 
 fn segment_file_name(index: u32) -> String {
     format!("seg-{index:08}.klog")
-}
-
-fn parse_segment_index(name: &str) -> Option<u32> {
-    let middle = name.strip_prefix("seg-")?.strip_suffix(".klog")?;
-    if middle.len() != 8 || !middle.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    middle.parse::<u32>().ok()
-}
-
-fn channel_to_byte(channel: LogChannel) -> u8 {
-    match channel {
-        LogChannel::Stdout => 0,
-        LogChannel::Stderr => 1,
-        LogChannel::Header => 2,
-    }
-}
-
-fn channel_from_byte(byte: u8) -> Option<LogChannel> {
-    match byte {
-        0 => Some(LogChannel::Stdout),
-        1 => Some(LogChannel::Stderr),
-        2 => Some(LogChannel::Header),
-        _ => None,
-    }
 }
 
 fn encode_chunk_frame(chunk: &RedactedChunk) -> Result<Vec<u8>, StepLogPersistenceError> {
@@ -604,7 +564,7 @@ fn encode_chunk_frame(chunk: &RedactedChunk) -> Result<Vec<u8>, StepLogPersisten
     })?;
     let mut frame = Vec::with_capacity(CHUNK_HEADER_BYTES + payload.len() + CHECKSUM_BYTES);
     frame.push(RECORD_KIND_CHUNK);
-    frame.push(channel_to_byte(chunk.channel()));
+    frame.push(chunk.channel().to_byte());
     frame.extend_from_slice(&chunk.sequence().get().to_le_bytes());
     frame.extend_from_slice(&chunk.offset().get().to_le_bytes());
     frame.extend_from_slice(&len_u32.to_le_bytes());
@@ -762,7 +722,7 @@ fn reload_step_dir(
                     let channel = header
                         .get(1)
                         .copied()
-                        .and_then(channel_from_byte)
+                        .and_then(LogChannel::from_byte)
                         .ok_or_else(|| StepLogPersistenceError::CorruptSegment {
                             file: label.clone(),
                             reason: "invalid channel byte",

@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use bounded_exec::{Completion, Input};
-use kiln_types::ContentId;
 use kiln_microvm::backend::{VmmBackend, cloud_hypervisor_restore};
 use kiln_microvm::retained::{ControlKind, OwnerToken, RetainedSession, RetainedState};
+use kiln_types::ContentId;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -195,25 +195,11 @@ pub enum Outcome {
     ReconcileRequired,
 }
 
-fn durable_database(db: &Connection) -> Result<(), String> {
-    let synchronous: u32 = db
-        .pragma_query_value(None, "synchronous", |row| row.get(0))
-        .map_err(|e| e.to_string())?;
-    let journal: String = db
-        .pragma_query_value(None, "journal_mode", |row| row.get(0))
-        .map_err(|e| e.to_string())?;
-    if synchronous < 2 || matches!(journal.as_str(), "off" | "memory") {
-        return Err(
-            "retained intents require a file-backed SQLite journal with synchronous FULL or EXTRA"
-                .into(),
-        );
-    }
-    Ok(())
-}
-
 pub fn init(db: &Connection) -> Result<(), String> {
-    durable_database(db)?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS hosted_retained_session(
+    crate::init_durable_schema(
+        db,
+        "retained intents require",
+        "CREATE TABLE IF NOT EXISTS hosted_retained_session(
         session TEXT PRIMARY KEY, host TEXT NOT NULL, slot INTEGER NOT NULL,
         occupied INTEGER NOT NULL, revision INTEGER NOT NULL, record TEXT NOT NULL, binding TEXT NOT NULL, checkpoint TEXT);
         CREATE UNIQUE INDEX IF NOT EXISTS hosted_retained_occupied_slot
@@ -223,8 +209,8 @@ pub fn init(db: &Connection) -> Result<(), String> {
         outcome TEXT, diagnostic TEXT, FOREIGN KEY(session) REFERENCES hosted_retained_session(session));
         CREATE TABLE IF NOT EXISTS hosted_retained_resource(
         resource TEXT PRIMARY KEY, session TEXT NOT NULL,
-        FOREIGN KEY(session) REFERENCES hosted_retained_session(session));")
-        .map_err(|e| e.to_string())
+        FOREIGN KEY(session) REFERENCES hosted_retained_session(session));",
+    )
 }
 
 fn owner(session: &RetainedSession) -> OwnerToken {
@@ -317,7 +303,7 @@ pub fn reopen_retired_checkpoint<A: RetainedAuthority>(
     operation: &Operation,
 ) -> Result<(), String> {
     validate_binding(operation)?;
-    durable_database(db)?;
+    crate::require_durable_database(db, "retained intents require")?;
     let Action::Restore { checkpoint } = &operation.action else {
         return Err("retired execution may only restore its retained checkpoint".into());
     };
@@ -398,7 +384,7 @@ fn execute_with_effect<A: RetainedAuthority>(
     effect: impl FnOnce(EffectMode) -> Result<EffectEvidence, String>,
 ) -> Result<Outcome, String> {
     validate_binding(operation)?;
-    durable_database(db)?;
+    crate::require_durable_database(db, "retained intents require")?;
     let request = serde_json::to_string(operation).map_err(|e| e.to_string())?;
     authority.with_reservation(operation, || {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;

@@ -292,6 +292,21 @@ pub fn worker_boot_environment(
     WorkerBootEnvironment::for_worktree(worktree_path, rustc_wrapper)
 }
 
+fn append_prompt_section(
+    base_prompt: &str,
+    section: &str,
+    overflow_message: &str,
+) -> Result<String, String> {
+    let total_len = base_prompt.len().saturating_add(section.len());
+    if total_len > kiln_fleet_core::MAX_PROMPT_BYTES {
+        return Err(overflow_message.to_owned());
+    }
+    let mut combined = String::with_capacity(total_len);
+    combined.push_str(base_prompt);
+    combined.push_str(section);
+    Ok(combined)
+}
+
 /// Append the worktree's Cargo isolation section to an attempt prompt while
 /// enforcing `kiln_fleet_core::MAX_PROMPT_BYTES`.
 ///
@@ -301,15 +316,11 @@ pub fn append_boot_environment_prompt(
     base_prompt: &str,
     boot_env: &WorkerBootEnvironment,
 ) -> Result<String, String> {
-    let section = boot_env.render_prompt_section();
-    let total_len = base_prompt.len().saturating_add(section.len());
-    if total_len > kiln_fleet_core::MAX_PROMPT_BYTES {
-        return Err("attempt prompt with boot environment exceeds maximum prompt bytes".to_owned());
-    }
-    let mut combined = String::with_capacity(total_len);
-    combined.push_str(base_prompt);
-    combined.push_str(&section);
-    Ok(combined)
+    append_prompt_section(
+        base_prompt,
+        &boot_env.render_prompt_section(),
+        "attempt prompt with boot environment exceeds maximum prompt bytes",
+    )
 }
 
 /// Inputs bound into [`branchfs_attempt_workspace_spec`].
@@ -516,18 +527,11 @@ pub fn append_branchfs_workspace_prompt(
     base_prompt: &str,
     spec: &BranchFsAttemptWorkspaceSpec,
 ) -> Result<String, String> {
-    let section = spec.render_prompt_section();
-    let total_len = base_prompt.len().saturating_add(section.len());
-    if total_len > kiln_fleet_core::MAX_PROMPT_BYTES {
-        return Err(
-            "attempt prompt with branchfs workspace instructions exceeds maximum prompt bytes"
-                .to_owned(),
-        );
-    }
-    let mut combined = String::with_capacity(total_len);
-    combined.push_str(base_prompt);
-    combined.push_str(&section);
-    Ok(combined)
+    append_prompt_section(
+        base_prompt,
+        &spec.render_prompt_section(),
+        "attempt prompt with branchfs workspace instructions exceeds maximum prompt bytes",
+    )
 }
 
 /// BLAKE3 over the attempt, fence, machine, worktree path, branch and base:

@@ -190,8 +190,8 @@ fn tree(
         return crate::engine::api::error(400, "source_path_invalid");
     };
     match policy.kind.as_str() {
-        "pijul" => super::backend::channel::tree(policy, revision, &parts),
-        _ => super::backend::browse::tree(policy, revision, &parts),
+        "pijul" => super::backend::channel::tree_filtered(policy, revision, &parts, None),
+        _ => super::backend::browse::tree_filtered(policy, revision, &parts, None),
     }
 }
 

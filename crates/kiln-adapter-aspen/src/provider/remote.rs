@@ -1,9 +1,9 @@
 use kiln_ci_core::remote::RemoteAction;
-use kiln_types::ExternalRef;
 use kiln_provider_api::{
     InfrastructureFailure, PortFailure, PortResult, RemoteExecutionPort, RemoteLifecyclePort,
     RemoteTransportObservation,
 };
+use kiln_types::ExternalRef;
 use serde::{Deserialize, Serialize};
 
 use crate::profile::AdmittedAspenRuntimeProfile;
@@ -89,7 +89,7 @@ impl<T> AspenRemoteAdapter<T> {
             ))),
             AspenRemoteOutcome::Uploaded
             | AspenRemoteOutcome::Bytes(_)
-            | AspenRemoteOutcome::Malformed => Err(domain(
+            | AspenRemoteOutcome::Malformed => Err(PortFailure::domain(
                 "aspen_remote_malformed",
                 "aspen.remote.response",
                 "Aspen remote fabric returned an outcome for a different operation class",
@@ -102,7 +102,7 @@ impl<T> AspenRemoteAdapter<T> {
         T: AspenRemoteTransportPort,
     {
         if maximum == 0 || maximum > self.profile.profile.bounds.max_content_bytes {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "aspen_remote_bound",
                 "aspen.remote.max_bytes",
                 "remote content bound must fit the admitted Aspen profile",
@@ -110,7 +110,7 @@ impl<T> AspenRemoteAdapter<T> {
         }
         match self.transport.dispatch(&self.profile, &request) {
             AspenRemoteOutcome::Bytes(bytes) if bytes.len() <= maximum => Ok(bytes),
-            AspenRemoteOutcome::Bytes(_) => Err(domain(
+            AspenRemoteOutcome::Bytes(_) => Err(PortFailure::domain(
                 "aspen_remote_bound",
                 "aspen.remote.bytes",
                 "remote content exceeds its admitted byte bound",
@@ -130,12 +130,23 @@ impl<T> AspenRemoteAdapter<T> {
             AspenRemoteOutcome::Uploaded
             | AspenRemoteOutcome::Observation(_)
             | AspenRemoteOutcome::DisconnectedAfterAcceptance { .. }
-            | AspenRemoteOutcome::Malformed => Err(domain(
+            | AspenRemoteOutcome::Malformed => Err(PortFailure::domain(
                 "aspen_remote_malformed",
                 "aspen.remote.response",
                 "Aspen remote content operation returned a malformed response",
             )),
         }
+    }
+    fn dispatch_operation(
+        &mut self,
+        operation: &ExternalRef,
+        build: fn(ExternalRef) -> AspenRemoteRequest,
+    ) -> PortResult<RemoteTransportObservation>
+    where
+        T: AspenRemoteTransportPort,
+    {
+        operation.validate().map_err(PortFailure::Domain)?;
+        self.dispatch_observation(build(operation.clone()))
     }
 }
 
@@ -161,7 +172,7 @@ impl<T: AspenRemoteTransportPort> RemoteExecutionPort for AspenRemoteAdapter<T> 
             AspenRemoteOutcome::Observation(_)
             | AspenRemoteOutcome::Bytes(_)
             | AspenRemoteOutcome::DisconnectedAfterAcceptance { .. }
-            | AspenRemoteOutcome::Malformed => Err(domain(
+            | AspenRemoteOutcome::Malformed => Err(PortFailure::domain(
                 "aspen_remote_upload",
                 "aspen.remote.upload",
                 "Aspen remote upload returned an invalid outcome",
@@ -174,20 +185,17 @@ impl<T: AspenRemoteTransportPort> RemoteExecutionPort for AspenRemoteAdapter<T> 
     }
 
     fn cancel(&mut self, operation: &ExternalRef) -> PortResult<RemoteTransportObservation> {
-        operation.validate().map_err(PortFailure::Domain)?;
-        self.dispatch_observation(AspenRemoteRequest::Cancel(operation.clone()))
+        self.dispatch_operation(operation, AspenRemoteRequest::Cancel)
     }
 }
 
 impl<T: AspenRemoteTransportPort> RemoteLifecyclePort for AspenRemoteAdapter<T> {
     fn poll(&mut self, operation: &ExternalRef) -> PortResult<RemoteTransportObservation> {
-        operation.validate().map_err(PortFailure::Domain)?;
-        self.dispatch_observation(AspenRemoteRequest::Poll(operation.clone()))
+        self.dispatch_operation(operation, AspenRemoteRequest::Poll)
     }
 
     fn wait(&mut self, operation: &ExternalRef) -> PortResult<RemoteTransportObservation> {
-        operation.validate().map_err(PortFailure::Domain)?;
-        self.dispatch_observation(AspenRemoteRequest::Wait(operation.clone()))
+        self.dispatch_operation(operation, AspenRemoteRequest::Wait)
     }
 
     fn download(&mut self, output: &ExternalRef, max_bytes: usize) -> PortResult<Vec<u8>> {
@@ -204,7 +212,7 @@ impl<T: AspenRemoteTransportPort> RemoteLifecyclePort for AspenRemoteAdapter<T> 
     fn read_log(&mut self, log: &ExternalRef, max_bytes: usize) -> PortResult<Vec<u8>> {
         log.validate().map_err(PortFailure::Domain)?;
         if max_bytes > self.profile.profile.bounds.max_log_bytes {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "aspen_remote_log_bound",
                 "aspen.remote.log",
                 "remote log request exceeds the admitted log bound",
@@ -224,7 +232,7 @@ fn action_ref(request: &AspenRemoteRequest) -> PortResult<ExternalRef> {
     match request {
         AspenRemoteRequest::Execute(action) | AspenRemoteRequest::Upload(action) => {
             let bytes = serde_json::to_vec(action).map_err(|_| {
-                domain(
+                PortFailure::domain(
                     "aspen_remote_encoding",
                     "aspen.remote.action",
                     "remote action identity encoding failed",
@@ -239,10 +247,6 @@ fn action_ref(request: &AspenRemoteRequest) -> PortResult<ExternalRef> {
         AspenRemoteRequest::Download { output, .. } => Ok(output.clone()),
         AspenRemoteRequest::ReadLog { log, .. } => Ok(log.clone()),
     }
-}
-
-fn domain(code: &str, path: &'static str, message: &str) -> PortFailure {
-    PortFailure::Domain(kiln_types::Diagnostic::new(code, path, message))
 }
 
 fn infrastructure(code: &str, message: &str) -> InfrastructureFailure {

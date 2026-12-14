@@ -21,7 +21,7 @@ pub(super) fn work() -> crate::ImplementationWork {
 }
 
 pub(super) fn reference(kind: &str, id: &str) -> crate::types::ExternalRef {
-    crate::types::ExternalRef::new("lattice", kind, id).unwrap_or_else(|_| unreachable!())
+    crate::test_support::ext_ref("lattice", kind, id)
 }
 
 /// Claim, reserve and acknowledge one attempt executing `run`.

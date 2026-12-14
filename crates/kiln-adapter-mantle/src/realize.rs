@@ -210,14 +210,14 @@ impl MantleRealizeProfile {
     /// Resolve exactly one realize binding by the plan's own identity.
     fn binding_for(&self, plan: &BuildEffectPlan) -> PortResult<&MantleRealizeBinding> {
         if plan.provider_profile != self.provider.profile_id {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "mantle_realize_request_profile",
                 "mantle.realize.provider_profile",
                 "realize plan names another provider profile",
             ));
         }
         if plan.platform.as_str() != self.platform {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "mantle_realize_request_platform",
                 "mantle.realize.platform",
                 "realize plan names another platform",
@@ -228,14 +228,14 @@ impl MantleRealizeProfile {
             .iter()
             .filter(|binding| binding.plan_identity == plan.plan_identity);
         let binding = matching.next().ok_or_else(|| {
-            domain(
+            PortFailure::domain(
                 "mantle_realize_binding_missing",
                 "mantle.realize.plan_identity",
                 "realize profile binds no input for this plan identity",
             )
         })?;
         if matching.next().is_some() {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "mantle_realize_binding_duplicate",
                 "mantle.realize.plan_identity",
                 "realize profile binds the same plan identity twice",
@@ -243,7 +243,7 @@ impl MantleRealizeProfile {
         }
         for product in &plan.required_products {
             if !binding.product_roots.contains_key(product.as_str()) {
-                return Err(domain(
+                return Err(PortFailure::domain(
                     "mantle_realize_product_unmapped",
                     "mantle.realize.product_roots",
                     "a required product has no explicit selected-root mapping",
@@ -269,7 +269,7 @@ pub fn admit_realize_profile(profile: &MantleRealizeProfile) -> PortResult<()> {
         || profile.command != PINNED_REALIZE_MANTLE_COMMAND
         || profile.platform != PINNED_REALIZE_MANTLE_PLATFORM
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_realize_profile_cohort",
             "mantle.realize.profile",
             "Mantle realize profile differs from the pinned contract cohort",
@@ -279,7 +279,7 @@ pub fn admit_realize_profile(profile: &MantleRealizeProfile) -> PortResult<()> {
         || profile.runtime.executable_identity.as_str() != PINNED_REALIZE_MANTLE_EXECUTABLE_BLAKE3
         || profile.runtime.store_prefix != *PINNED_REALIZE_STORE_PREFIX
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_realize_profile_binding",
             "mantle.realize.profile",
             "Mantle realize profile identities, capabilities, or non-claims differ from the cohort",
@@ -310,18 +310,17 @@ pub fn admit_realize_profile(profile: &MantleRealizeProfile) -> PortResult<()> {
 
 fn validate_realize_paths(profile: &MantleRealizeProfile) -> PortResult<()> {
     let runtime = &profile.runtime;
-    if !runtime.executable_path.is_absolute()
-        || !runtime.store_prefix.is_absolute()
-        || !runtime.store_path.is_absolute()
-        || !runtime.state_path.is_absolute()
-    {
-        return Err(domain(
-            "mantle_realize_profile_path",
-            "mantle.realize.profile.runtime",
-            "Mantle realize executable, store prefix, store and state paths must be absolute",
-        ));
-    }
-    Ok(())
+    crate::profile::require_absolute_paths(
+        &[
+            runtime.executable_path.as_path(),
+            runtime.store_prefix.as_path(),
+            runtime.store_path.as_path(),
+            runtime.state_path.as_path(),
+        ],
+        "mantle_realize_profile_path",
+        "mantle.realize.profile.runtime",
+        "Mantle realize executable, store prefix, store and state paths must be absolute",
+    )
 }
 
 fn validate_realize_limits(limits: MantleRealizeLimits) -> PortResult<()> {
@@ -345,7 +344,7 @@ fn validate_realize_limits(limits: MantleRealizeLimits) -> PortResult<()> {
         || limits.poll_interval_milliseconds > limits.timeout_milliseconds
         || limits.teardown_timeout_milliseconds == 0
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_realize_profile_limit",
             "mantle.realize.profile.limits",
             "Mantle realize limits are zero, inconsistent, or exceed the contract",
@@ -356,7 +355,7 @@ fn validate_realize_limits(limits: MantleRealizeLimits) -> PortResult<()> {
 
 fn validate_bindings(profile: &MantleRealizeProfile) -> PortResult<()> {
     if profile.bindings.is_empty() || profile.bindings.len() > profile.limits.max_bindings {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_realize_profile_limit",
             "mantle.realize.profile.bindings",
             "Mantle realize binding count is empty or exceeds its named bound",
@@ -373,7 +372,7 @@ fn validate_bindings(profile: &MantleRealizeProfile) -> PortResult<()> {
             &binding.remote_binding_config_path,
         ] {
             if !path.is_absolute() {
-                return Err(domain(
+                return Err(PortFailure::domain(
                     "mantle_realize_profile_path",
                     "mantle.realize.binding",
                     "Mantle realize input paths must be absolute",
@@ -395,7 +394,7 @@ fn validate_bindings(profile: &MantleRealizeProfile) -> PortResult<()> {
             identity.validate()?;
         }
         if !seen.insert(binding.plan_identity.as_str()) {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "mantle_realize_profile_binding",
                 "mantle.realize.binding.plan_identity",
                 "Mantle realize profile repeats a plan identity",
@@ -404,7 +403,7 @@ fn validate_bindings(profile: &MantleRealizeProfile) -> PortResult<()> {
         if binding.product_roots.is_empty()
             || binding.product_roots.len() > profile.limits.max_products
         {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "mantle_realize_profile_product",
                 "mantle.realize.binding.product_roots",
                 "Mantle realize product map is empty or exceeds its named bound",
@@ -415,14 +414,14 @@ fn validate_bindings(profile: &MantleRealizeProfile) -> PortResult<()> {
                 || name.len() > crate::wire::MAXIMUM_LABEL_BYTES
                 || name.chars().any(char::is_control)
             {
-                return Err(domain(
+                return Err(PortFailure::domain(
                     "mantle_realize_profile_product",
                     "mantle.realize.binding.product_roots",
                     "Mantle realize product name is empty, oversized or contains controls",
                 ));
             }
             if !safe_logical_path(path, &profile.runtime.store_prefix) {
-                return Err(domain(
+                return Err(PortFailure::domain(
                     "mantle_realize_profile_product",
                     "mantle.realize.binding.product_roots",
                     "Mantle realize product root is not under the logical store prefix",
@@ -482,7 +481,7 @@ impl<R: MantleRuntime> MantleRealizeAdapter<R> {
             if record.plan == *plan && record.observation == *observation {
                 return Ok(());
             }
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "mantle_realize_restore_conflict",
                 "mantle.realize",
                 "Restored Mantle realization conflicts with the recorded request",
@@ -508,7 +507,7 @@ impl<R: MantleRuntime> MantleRealizeAdapter<R> {
         let binding = self.profile.binding_for(plan)?;
         if let Some(record) = self.realizations.get(&plan.effect_id) {
             if record.plan != *plan {
-                return Err(domain(
+                return Err(PortFailure::domain(
                     "mantle_realize_conflict",
                     "mantle.realize",
                     "Repeated Mantle realization differs from the recorded plan",
@@ -594,7 +593,7 @@ impl<R: MantleRuntime> BuildPort for MantleRealizeAdapter<R> {
         &mut self,
         _request: &kiln_ci_core::build::BuildLogReadRequest,
     ) -> PortResult<kiln_ci_core::build::BuildLogChunk> {
-        Err(domain(
+        Err(PortFailure::domain(
             "mantle_realize_log_missing",
             "mantle.realize.log",
             "Mantle realization binds no provider log identity",
@@ -604,14 +603,14 @@ impl<R: MantleRuntime> BuildPort for MantleRealizeAdapter<R> {
     fn reconcile(&mut self, plan: &BuildEffectPlan) -> PortResult<BuildEvaluationObservation> {
         let _binding = self.profile.binding_for(plan)?;
         let record = self.realizations.get(&plan.effect_id).ok_or_else(|| {
-            domain(
+            PortFailure::domain(
                 "mantle_realize_missing",
                 "mantle.realize",
                 "Mantle realization has no recorded outcome to reconcile",
             )
         })?;
         if record.plan != *plan {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "mantle_realize_reconciliation_conflict",
                 "mantle.realize",
                 "Mantle reconciliation differs from the recorded realization plan",
@@ -697,7 +696,7 @@ fn receipt_path(profile: &MantleRealizeProfile, plan: &BuildEffectPlan) -> PortR
         || attempt.contains('\\')
         || attempt.chars().any(char::is_control)
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_realize_attempt",
             "mantle.realize.attempt",
             "Mantle realization attempt identity is not one safe path segment",
@@ -951,21 +950,21 @@ pub fn admit_realization_receipt(
     bytes: &[u8],
 ) -> PortResult<BuildEvaluationObservation> {
     if bytes.len() > profile.limits.max_receipt_bytes {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_realize_receipt_bound",
             "mantle.realize.receipt",
             "Mantle realization receipt exceeds its named byte bound",
         ));
     }
     let receipt: RealizationReceipt = serde_json::from_slice(bytes).map_err(|_| {
-        domain(
+        PortFailure::domain(
             "mantle_realize_receipt_parse",
             "mantle.realize.receipt",
             "Mantle realization receipt is not valid closed-world JSON",
         )
     })?;
     if receipt.schema != PINNED_REALIZE_MANTLE_RECEIPT_SCHEMA {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_realize_receipt_schema",
             "mantle.realize.receipt.schema",
             "Mantle realization receipt names another schema",
@@ -973,7 +972,7 @@ pub fn admit_realization_receipt(
     }
     let expected_receipt_digest = receipt_digest(&receipt)?;
     if expected_receipt_digest != receipt.receipt_blake3 {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_realize_receipt_digest",
             "mantle.realize.receipt.receipt_blake3",
             "Mantle realization receipt digest does not recompute",
@@ -981,21 +980,21 @@ pub fn admit_realization_receipt(
     }
     let receipt_identity = tagged_identity(REALIZE_RECEIPT_IDENTITY_DOMAIN, &[bytes])?;
     if receipt.plan_blake3 != binding.plan_identity.as_str() {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_realize_receipt_plan",
             "mantle.realize.receipt.plan_blake3",
             "Mantle realization receipt names another plan identity",
         ));
     }
     if receipt.import_receipt_blake3 != binding.import_receipt_identity.as_str() {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_realize_receipt_import",
             "mantle.realize.receipt.import_receipt_blake3",
             "Mantle realization receipt names another import receipt",
         ));
     }
     if receipt.source_bundle_manifest_blake3 != binding.source_bundle_manifest_identity.as_str() {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_realize_receipt_source_bundle",
             "mantle.realize.receipt.source_bundle_manifest_blake3",
             "Mantle realization receipt names another source bundle manifest",
@@ -1004,7 +1003,7 @@ pub fn admit_realization_receipt(
     if receipt.cache_closure_policy_blake3.as_deref()
         != Some(binding.cache_closure_policy_identity.as_str())
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_realize_receipt_policy",
             "mantle.realize.receipt.cache_closure_policy_blake3",
             "Mantle realization receipt names another cache-closure policy",
@@ -1012,7 +1011,7 @@ pub fn admit_realization_receipt(
     }
     if receipt.failure.is_some() {
         if receipt.status == "complete" || receipt.strongest_state == "realized" {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "mantle_realize_receipt_status",
                 "mantle.realize.receipt.status",
                 "Mantle realization receipt cannot report both complete/realized and a failure envelope",
@@ -1027,7 +1026,7 @@ pub fn admit_realization_receipt(
         );
     }
     if receipt.status != "complete" || receipt.strongest_state != "realized" {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_realize_receipt_status",
             "mantle.realize.receipt.status",
             "Mantle realization receipt is not complete and realized",
@@ -1036,21 +1035,21 @@ pub fn admit_realization_receipt(
     if receipt.selected_root_paths.len() != profile.limits.max_roots
         || receipt.selected_root_node_ids.len() != profile.limits.max_roots
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_realize_receipt_root_count",
             "mantle.realize.receipt.selected_root_paths",
             "Mantle realization receipt does not select exactly one root",
         ));
     }
     let Some(root) = receipt.selected_root_paths.first() else {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_realize_receipt_root_count",
             "mantle.realize.receipt.selected_root_paths",
             "Mantle realization receipt does not select exactly one root",
         ));
     };
     if !safe_logical_path(Path::new(root), &profile.runtime.store_prefix) {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_realize_receipt_root_prefix",
             "mantle.realize.receipt.selected_root_paths",
             "Mantle realization root is not under the logical store prefix",
@@ -1058,14 +1057,14 @@ pub fn admit_realization_receipt(
     }
     for product in &plan.required_products {
         let Some(mapped) = binding.product_roots.get(product.as_str()) else {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "mantle_realize_receipt_product",
                 "mantle.realize.receipt.products",
                 "a required product has no explicit selected-root mapping",
             ));
         };
         if mapped != Path::new(root) {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "mantle_realize_receipt_product",
                 "mantle.realize.receipt.products",
                 "a required product maps to another selected root",
@@ -1161,7 +1160,7 @@ fn shell_outcome(
     outcome: BuildEvaluationOutcome,
 ) -> PortResult<BuildEvaluationObservation> {
     if outcome == BuildEvaluationOutcome::Success {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_realize_shell_success",
             "mantle.realize.shell",
             "Mantle realization success requires one admitted receipt",
@@ -1195,14 +1194,7 @@ fn shell_outcome(
 }
 
 const fn outcome_name(outcome: BuildEvaluationOutcome) -> &'static str {
-    match outcome {
-        BuildEvaluationOutcome::Success => "success",
-        BuildEvaluationOutcome::Failed => "failed",
-        BuildEvaluationOutcome::Cancelled => "cancelled",
-        BuildEvaluationOutcome::TimedOut => "timed_out",
-        BuildEvaluationOutcome::ProviderError => "provider_error",
-        BuildEvaluationOutcome::Unknown => "unknown",
-    }
+    outcome.as_str()
 }
 
 /// Recompute the producer's receipt digest over the supplied receipt bytes.
@@ -1211,7 +1203,7 @@ const fn outcome_name(outcome: BuildEvaluationOutcome) -> &'static str {
 /// receipt; completion already checks it on every admitted receipt.
 pub fn realization_receipt_digest(bytes: &[u8]) -> PortResult<String> {
     let receipt: RealizationReceipt = serde_json::from_slice(bytes).map_err(|_| {
-        domain(
+        PortFailure::domain(
             "mantle_realize_receipt_parse",
             "mantle.realize.receipt",
             "Mantle realization receipt is not valid closed-world JSON",
@@ -1255,10 +1247,6 @@ fn safe_logical_path(path: &Path, prefix: &Path) -> bool {
     text.split('/')
         .skip(1)
         .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
-}
-
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
 }
 
 #[cfg(test)]

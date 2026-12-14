@@ -1,11 +1,14 @@
 //! Shared deterministic fixture helpers for `kiln-sim` library and benchmark binaries.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::Path;
 
 use kiln_ci_core::provider::CapabilityProfile;
+use kiln_ci_core::workflow::{WorkflowLogChunk, WorkflowLogReadRequest, WorkflowLogReference};
 use kiln_fleet_core::claims::FleetAgent;
-use kiln_provider_api::{InfrastructureFailure, PortFailure, WorkflowPort};
+use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult, WorkflowPort};
+use kiln_types::ExternalRef;
 use kiln_web_service::engine::Engine;
 use kiln_web_service::profile::ServiceProfile;
 
@@ -198,4 +201,76 @@ pub fn open_single_project_engine(
     let mut ports: BTreeMap<String, Box<dyn WorkflowPort + Send>> = BTreeMap::new();
     ports.insert(project.id.clone(), make_port(capability));
     Engine::open_with_ports(profile.clone(), ports)
+}
+
+/// Construct an [`ExternalRef`] mapping validation errors to an infrastructure [`PortFailure`].
+///
+/// # Errors
+/// Returns [`PortFailure::Infrastructure`] with `err_code` when the reference is invalid.
+pub fn port_external_ref(
+    provider: &str,
+    kind: &str,
+    id: &str,
+    err_code: &str,
+) -> PortResult<ExternalRef> {
+    ExternalRef::new(provider, kind, id)
+        .map_err(|error| port_infra_failure(err_code, format!("{error:?}")))
+}
+
+/// Build an empty retained [`WorkflowLogChunk`] for deterministic fixture ports.
+///
+/// # Errors
+/// Returns [`PortFailure::Infrastructure`] if constructing the diagnostic external reference fails.
+pub fn empty_log_chunk(
+    request: &WorkflowLogReadRequest,
+    provider: &str,
+    kind: &str,
+    id: &str,
+    err_code: &str,
+) -> PortResult<WorkflowLogChunk> {
+    Ok(WorkflowLogChunk {
+        reference: WorkflowLogReference {
+            node_id: request.node_id.clone(),
+            stream: request.stream,
+            reference: port_external_ref(provider, kind, id, err_code)?,
+            cursor: request.cursor,
+            bytes: 0,
+            truncated: false,
+            gap_before: false,
+            retained: true,
+        },
+        bytes: Vec::new(),
+    })
+}
+
+/// View of a simulation invariant violation for uniform [`fmt::Display`] formatting.
+pub(crate) struct InvariantViolationView<'a> {
+    pub(crate) label: &'a str,
+    pub(crate) invariant: &'a dyn fmt::Display,
+    pub(crate) step: usize,
+    pub(crate) seed: u64,
+    pub(crate) now_ms: u64,
+    pub(crate) replay_token: &'a str,
+    pub(crate) detail: &'a str,
+}
+
+/// Format a simulation invariant violation with replay coordinates.
+///
+/// # Errors
+/// Propagates formatting errors from `f`.
+pub(crate) fn fmt_invariant_violation(
+    f: &mut fmt::Formatter<'_>,
+    view: &InvariantViolationView<'_>,
+) -> fmt::Result {
+    write!(
+        f,
+        "{} {} violated at step {} (seed={:#x}, now_ms={}, {}): {}",
+        view.label,
+        view.invariant,
+        view.step,
+        view.seed,
+        view.now_ms,
+        view.replay_token,
+        view.detail
+    )
 }

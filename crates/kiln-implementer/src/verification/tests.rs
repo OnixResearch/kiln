@@ -9,8 +9,7 @@ use kiln_types::ExternalRef;
 pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 fn identity(byte: char) -> TestResult<ContentId> {
-    Ok(ContentId::from_blake3_hex(byte.to_string().repeat(64))
-        .map_err(|error| format!("{error:?}"))?)
+    Ok(crate::ledger_access::repeat_content_id(byte)?)
 }
 fn reference(kind: &str, value: &str) -> TestResult<ExternalRef> {
     Ok(ExternalRef::new("git", kind, value).map_err(|error| format!("{error:?}"))?)

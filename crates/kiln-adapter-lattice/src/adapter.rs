@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use kiln_types::{Diagnostic, EffectId};
 use kiln_ci_core::workflow::{
     WorkflowControlAction, WorkflowControlRequest, WorkflowEffectPlan, WorkflowLogChunk,
     WorkflowLogReadRequest, WorkflowObservation,
@@ -9,6 +8,7 @@ use kiln_provider_api::{
     InfrastructureFailure, PortFailure, PortResult, WorkflowExchangeOperation,
     WorkflowExchangePort, WorkflowExchangeRequest, WorkflowExchangeResponse, WorkflowPort,
 };
+use kiln_types::EffectId;
 use lattice_workflow_contract::{
     CONTROL_SCHEMA, ControlAction, ControlRequest, ExecutionObservation, Identity, LOG_READ_SCHEMA,
     Label, LogReadRequest, WorkflowAccepted, WorkflowRequest, observation_identity,
@@ -77,7 +77,7 @@ impl<T: WorkflowExchangePort> LatticeAdapter<T> {
             )
         })?;
         if body.len() > self.profile.limits.max_request_bytes {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "lattice_request_bound",
                 "lattice.request",
                 "Lattice request exceeds the selected profile bound",
@@ -109,7 +109,7 @@ impl<T: WorkflowExchangePort> LatticeAdapter<T> {
 
     fn record(&self, effect_id: &EffectId) -> PortResult<ExecutionRecord> {
         self.executions.get(effect_id).cloned().ok_or_else(|| {
-            domain(
+            PortFailure::domain(
                 "lattice_execution_missing",
                 "lattice.execution",
                 "Lattice execution has not been accepted for this effect",
@@ -176,14 +176,14 @@ impl<T: WorkflowExchangePort> LatticeAdapter<T> {
         mapped: &WorkflowObservation,
     ) -> PortResult<()> {
         let record = self.executions.get_mut(effect_id).ok_or_else(|| {
-            domain(
+            PortFailure::domain(
                 "lattice_execution_missing",
                 "lattice.execution",
                 "Lattice execution disappeared before observation update",
             )
         })?;
         if observation.sequence < record.last_sequence {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "lattice_observation_stale",
                 "lattice.observation.sequence",
                 "Lattice observation is older than the active execution state",
@@ -195,7 +195,7 @@ impl<T: WorkflowExchangePort> LatticeAdapter<T> {
                 .as_ref()
                 .is_some_and(|identity| identity != &observation.identity)
         {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "lattice_observation_conflict",
                 "lattice.observation.sequence",
                 "Lattice returned conflicting observations for one sequence",
@@ -218,7 +218,7 @@ impl<T: WorkflowExchangePort> WorkflowPort for LatticeAdapter<T> {
         let request = lower_request(&self.profile, plan)?;
         if let Some(record) = self.executions.get(&plan.effect_id) {
             if record.plan != *plan || record.request.identity != request.identity {
-                return Err(domain(
+                return Err(PortFailure::domain(
                     "lattice_dispatch_conflict",
                     "lattice.request",
                     "repeated dispatch differs from the accepted request",
@@ -247,7 +247,7 @@ impl<T: WorkflowExchangePort> WorkflowPort for LatticeAdapter<T> {
         let request = lower_request(&self.profile, plan)?;
         if let Some(record) = self.executions.get(&plan.effect_id) {
             if record.plan != *plan || record.request.identity != request.identity {
-                return Err(domain(
+                return Err(PortFailure::domain(
                     "lattice_recovery_conflict",
                     "lattice.request",
                     "dispatch recovery differs from the accepted request",
@@ -269,7 +269,7 @@ impl<T: WorkflowExchangePort> WorkflowPort for LatticeAdapter<T> {
         if request.execution.native_id.as_str() != record.accepted.execution_identity.as_str()
             || request.expected_sequence != record.last_sequence
         {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "lattice_control_stale",
                 "lattice.control",
                 "Lattice control does not name the current accepted execution and sequence",
@@ -293,7 +293,7 @@ impl<T: WorkflowExchangePort> WorkflowPort for LatticeAdapter<T> {
             ),
         };
         if !is_requested {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "lattice_control_not_requested",
                 "lattice.control",
                 "workflow plan did not request this Lattice control capability",
@@ -340,7 +340,7 @@ impl<T: WorkflowExchangePort> WorkflowPort for LatticeAdapter<T> {
             || request.max_bytes == 0
             || request.max_bytes > record.plan.bounds.max_log_read_bytes
         {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "lattice_log_request",
                 "lattice.log",
                 "Lattice log request is stale or exceeds its named bound",
@@ -352,7 +352,7 @@ impl<T: WorkflowExchangePort> WorkflowPort for LatticeAdapter<T> {
             workflow_identity: record.accepted.workflow_identity.clone(),
             execution_identity: record.accepted.execution_identity.clone(),
             node_id: Label::new(request.node_id.as_str().to_string()).map_err(|_| {
-                domain(
+                PortFailure::domain(
                     "lattice_log_node",
                     "lattice.log.node",
                     "Kiln log node does not fit the Lattice contract",
@@ -361,7 +361,7 @@ impl<T: WorkflowExchangePort> WorkflowPort for LatticeAdapter<T> {
             stream: lattice_stream(request.stream),
             cursor: request.cursor,
             maximum_bytes: u64::try_from(request.max_bytes).map_err(|_| {
-                domain(
+                PortFailure::domain(
                     "lattice_log_bound",
                     "lattice.log.bytes",
                     "Kiln log byte bound does not fit the Lattice contract",
@@ -413,15 +413,11 @@ impl<T: WorkflowExchangePort> WorkflowPort for LatticeAdapter<T> {
 }
 
 fn contract_error(error: lattice_workflow_contract::ContractError) -> PortFailure {
-    domain(
+    PortFailure::domain(
         "lattice_contract",
         error.path,
         "Lattice value failed contract admission",
     )
-}
-
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
 }
 
 fn infrastructure(code: &str, message: &str) -> PortFailure {

@@ -7,7 +7,7 @@ use kiln_ci_core::build::{
     validate_build_effect_plan,
 };
 use kiln_provider_api::{PortFailure, PortResult};
-use kiln_types::{Alias, ContentId, Diagnostic};
+use kiln_types::{Alias, ContentId};
 use serde::Deserialize;
 
 use crate::profile::MantleProfile;
@@ -173,7 +173,7 @@ pub(crate) fn lower_request(
         || plan.policy_identity != profile.runtime.policy_identity
         || plan.platform.as_str() != profile.platform
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_request_profile",
             "mantle.request",
             "Mantle build plan differs from the admitted provider, plan, policy, or platform",
@@ -215,7 +215,7 @@ pub(crate) fn normalize_native_report(
     bytes: &[u8],
 ) -> PortResult<NormalizedBuild> {
     let report: NativeBuildReport = serde_json::from_slice(bytes).map_err(|_| {
-        domain(
+        PortFailure::domain(
             "mantle_native_report_parse",
             "mantle.report",
             "Mantle native report is not valid bounded JSON",
@@ -264,7 +264,7 @@ pub(crate) fn normalize_native_report(
         let mut outcome_outputs = BTreeSet::new();
         for output in &outcome.outputs {
             total_outputs = total_outputs.checked_add(1).ok_or_else(|| {
-                domain(
+                PortFailure::domain(
                     "mantle_report_bound",
                     "mantle.report.outcomes.outputs",
                     "Mantle native report output count is not representable",
@@ -276,7 +276,7 @@ pub(crate) fn normalize_native_report(
                 "Mantle native output is missing its name",
             )?;
             if !outcome_outputs.insert(output.name.as_str()) {
-                return Err(domain(
+                return Err(PortFailure::domain(
                     "mantle_product_duplicate",
                     "mantle.report.outcomes.outputs",
                     "Mantle native outcome contains a duplicate output",
@@ -342,7 +342,7 @@ pub(crate) fn normalize_native_report(
                 continue;
             }
             if products.contains_key(&output.name) {
-                return Err(domain(
+                return Err(PortFailure::domain(
                     "mantle_product_duplicate",
                     "mantle.report.outcomes.outputs",
                     "Mantle native report contains a duplicate required product",
@@ -399,14 +399,14 @@ pub(crate) fn normalize_native_report(
     }
     validate_counts(&report)?;
     if !report.fod_mismatches.is_empty() && report.failed.is_empty() {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_native_report_outcome",
             "mantle.report.fod_mismatches",
             "Mantle native report has a FOD mismatch without a failure envelope",
         ));
     }
     if products.len() > profile.limits.max_products || logs.len() > profile.limits.max_logs {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_report_bound",
             "mantle.report",
             "Mantle native report exceeds a selected collection bound",
@@ -578,7 +578,7 @@ pub(crate) fn normalize_native_report(
         u64::from(report.hermeticity_mode == "impure"),
     )?);
     if metrics.len() > profile.limits.max_metrics {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_report_bound",
             "mantle.report.metrics",
             "Mantle native report exceeds the selected metric bound",
@@ -617,7 +617,7 @@ pub(crate) fn normalize_native_report(
 // r[impl kiln.mantle.native_report.surface]
 fn validate_report_surface(report: &NativeBuildReport) -> PortResult<()> {
     if report.schema != NATIVE_REPORT_SCHEMA {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_native_report_schema",
             "mantle.report.schema",
             "Mantle native report schema differs from the pinned contract",
@@ -635,14 +635,14 @@ fn validate_report_surface(report: &NativeBuildReport) -> PortResult<()> {
         || report.scheduler_policy.aged_after_epochs
             > report.scheduler_policy.protected_after_epochs
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_native_report_policy",
             "mantle.report.scheduler_policy",
             "Mantle native report scheduler policy is malformed",
         ));
     }
     if !HERMETICITY_MODES.contains(&report.hermeticity_mode.as_str()) {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_native_report_hermeticity",
             "mantle.report.hermeticity_mode",
             "Mantle native report names an unsupported hermeticity mode",
@@ -651,7 +651,7 @@ fn validate_report_surface(report: &NativeBuildReport) -> PortResult<()> {
     if let Some(digest) = &report.overlay_plan_blake3
         && !is_blake3_hex(digest)
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_native_report_digest",
             "mantle.report.overlay_plan_blake3",
             "Mantle native report overlay digest is not canonical BLAKE3",
@@ -667,7 +667,7 @@ fn validate_report_binding(profile: &MantleProfile, report: &NativeBuildReport) 
         || Path::new(&report.output_dir) != profile.runtime.store_path.as_path()
         || Path::new(&report.state_dir) != profile.runtime.state_path.as_path()
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_native_report_binding",
             "mantle.report",
             "Mantle native report plan or store roots differ from the profile",
@@ -679,14 +679,14 @@ fn validate_report_binding(profile: &MantleProfile, report: &NativeBuildReport) 
 // r[impl kiln.mantle.native_report.counts]
 fn validate_counts(report: &NativeBuildReport) -> PortResult<()> {
     let succeeded_total = u32::try_from(report.outcomes.len()).map_err(|_| {
-        domain(
+        PortFailure::domain(
             "mantle_report_bound",
             "mantle.report.counts.succeeded_total",
             "Mantle native outcome count is not representable",
         )
     })?;
     let failed_total = u32::try_from(report.failed.len()).map_err(|_| {
-        domain(
+        PortFailure::domain(
             "mantle_report_bound",
             "mantle.report.counts.failed_total",
             "Mantle native failure count is not representable",
@@ -700,14 +700,14 @@ fn validate_counts(report: &NativeBuildReport) -> PortResult<()> {
             .count(),
     )
     .map_err(|_| {
-        domain(
+        PortFailure::domain(
             "mantle_report_bound",
             "mantle.report.counts.cached_total",
             "Mantle native cached count is not representable",
         )
     })?;
     let built_total = succeeded_total.checked_sub(cached_total).ok_or_else(|| {
-        domain(
+        PortFailure::domain(
             "mantle_native_report_counts",
             "mantle.report.counts",
             "Mantle native cached count exceeds the succeeded count",
@@ -718,7 +718,7 @@ fn validate_counts(report: &NativeBuildReport) -> PortResult<()> {
         || report.counts.cached_total != cached_total
         || report.counts.failed_total != failed_total
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_native_report_counts",
             "mantle.report.counts",
             "Mantle native counts disagree with the outcome and failure arrays",
@@ -747,7 +747,7 @@ fn validate_failure(failure: &NativeFailure) -> PortResult<()> {
     if !NATIVE_FAILURE_PHASES.contains(&failure.phase.as_str())
         || !NATIVE_FAILURE_CLASSES.contains(&failure.error_class.as_str())
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_native_report_failure",
             "mantle.report.failed",
             "Mantle native failure phase or class is outside the pinned vocabulary",
@@ -758,7 +758,7 @@ fn validate_failure(failure: &NativeFailure) -> PortResult<()> {
 
 fn validate_substitution(substitution: &NativeSubstitution) -> PortResult<()> {
     if !matches!(substitution.mode.as_str(), "delta" | "full") {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_native_report_substitution",
             "mantle.report.outcomes.outputs.substitution.mode",
             "Mantle native substitution mode is unsupported",
@@ -769,7 +769,7 @@ fn validate_substitution(substitution: &NativeSubstitution) -> PortResult<()> {
         .as_deref()
         .is_some_and(str::is_empty)
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_native_report_substitution",
             "mantle.report.outcomes.outputs.substitution.fallback_reason",
             "Mantle native substitution fallback reason must not be empty",
@@ -780,7 +780,11 @@ fn validate_substitution(substitution: &NativeSubstitution) -> PortResult<()> {
 
 fn require_non_empty(value: &str, field: &str, message: &str) -> PortResult<()> {
     if value.is_empty() {
-        Err(domain("mantle_native_report_field", field, message))
+        Err(PortFailure::domain(
+            "mantle_native_report_field",
+            field,
+            message,
+        ))
     } else {
         Ok(())
     }
@@ -806,7 +810,11 @@ fn require_path_under(value: &str, root: &Path, field: &str, message: &str) -> P
         || path == root
         || has_invalid_segment
     {
-        Err(domain("mantle_native_report_path", field, message))
+        Err(PortFailure::domain(
+            "mantle_native_report_path",
+            field,
+            message,
+        ))
     } else {
         Ok(())
     }
@@ -839,7 +847,7 @@ fn insert_log(
 
 fn checked_add(total: &mut u64, value: u64, field: &str) -> PortResult<()> {
     *total = total.checked_add(value).ok_or_else(|| {
-        domain(
+        PortFailure::domain(
             "mantle_native_report_metric",
             field,
             "Mantle native metric total is not representable",
@@ -854,7 +862,7 @@ fn checked_increment(total: &mut u64, value: u64, field: &str) -> PortResult<()>
 
 fn count_metric(name: &str, value: usize) -> PortResult<MetricObservation> {
     let value = u64::try_from(value).map_err(|_| {
-        domain(
+        PortFailure::domain(
             "mantle_native_report_metric",
             "mantle.report.metrics",
             "Mantle native collection count is not representable",
@@ -881,7 +889,7 @@ pub(crate) fn shell_outcome(
             BuildOutcome::Failed
         }
         BuildEvaluationOutcome::Success => {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "mantle_shell_success",
                 "mantle.shell",
                 "Mantle success requires one admitted native report",
@@ -1080,7 +1088,7 @@ fn tagged_identity(domain_tag: &str, fields: &[&[u8]]) -> PortResult<Identity> {
         "Mantle identity input length is not representable",
     )?;
     Identity::new(format!("b3:{hex}")).map_err(|_| {
-        domain(
+        PortFailure::domain(
             "mantle_identity",
             "mantle.identity",
             "Mantle identity input did not produce a canonical BLAKE3 identity",
@@ -1089,13 +1097,9 @@ fn tagged_identity(domain_tag: &str, fields: &[&[u8]]) -> PortResult<Identity> {
 }
 
 fn contract_error(_error: crate::wire::ContractError) -> PortFailure {
-    domain(
+    PortFailure::domain(
         "mantle_contract",
         "mantle.contract",
         "Mantle request or observation failed contract admission",
     )
-}
-
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
 }

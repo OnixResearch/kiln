@@ -8,14 +8,6 @@ struct FileRender<'a> {
     should_highlight: bool,
 }
 
-pub(in crate::sources) fn tree(
-    policy: &super::super::model::SourcePolicy,
-    revision: &str,
-    components: &[&str],
-) -> Result<crate::engine::ApiResponse, String> {
-    tree_filtered(policy, revision, components, None)
-}
-
 pub(in crate::sources) fn tree_filtered(
     policy: &super::super::model::SourcePolicy,
     revision: &str,

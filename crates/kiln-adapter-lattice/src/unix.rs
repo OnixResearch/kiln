@@ -3,7 +3,6 @@ use std::path::Component;
 use std::path::PathBuf;
 
 use kiln_codec::identity_from_bytes;
-use kiln_types::Diagnostic;
 use kiln_provider_api::InfrastructureFailure;
 use kiln_provider_api::PortFailure;
 use kiln_provider_api::PortResult;
@@ -55,21 +54,21 @@ impl UnixWorkflowExchange {
     ) -> PortResult<Self> {
         validate_path(&socket_path)?;
         validate_transport_profile(&transport_profile).map_err(|_| {
-            domain(
+            PortFailure::domain(
                 "lattice_transport_profile",
                 "lattice.transport.profile",
                 "Lattice transport profile is not admitted",
             )
         })?;
         validate_profile(&contract_profile).map_err(|_| {
-            domain(
+            PortFailure::domain(
                 "lattice_contract_profile",
                 "lattice.transport.contract",
                 "Lattice contract profile is not admitted",
             )
         })?;
         if maximum_records == 0 {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "lattice_transport_records",
                 "lattice.transport.maximum_records",
                 "Lattice transport record bound must be positive",
@@ -178,7 +177,7 @@ impl UnixWorkflowExchange {
             .get(request_identity.as_str())
             .cloned()
             .ok_or_else(|| {
-                domain(
+                PortFailure::domain(
                     "lattice_transport_link",
                     "lattice.transport.request_identity",
                     "Lattice transport has no accepted link for this request",
@@ -201,7 +200,7 @@ impl UnixWorkflowExchange {
         let key = workflow.identity.as_str().to_string();
         if let Some(existing) = self.records.get(&key) {
             if existing.request != workflow || existing.accepted != accepted {
-                return Err(domain(
+                return Err(PortFailure::domain(
                     "lattice_transport_conflict",
                     "lattice.transport.accepted",
                     "Lattice transport returned conflicting acceptance facts",
@@ -234,7 +233,7 @@ impl WorkflowExchangePort for UnixWorkflowExchange {
         request: WorkflowExchangeRequest,
     ) -> PortResult<WorkflowExchangeResponse> {
         if identity_from_bytes(&request.body) != Ok(request.body_identity.clone()) {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "lattice_transport_body_identity",
                 "lattice.transport.body",
                 "Lattice transport body identity does not match its bytes",
@@ -244,7 +243,7 @@ impl WorkflowExchangePort for UnixWorkflowExchange {
             || request.max_response_bytes
                 > usize::try_from(self.transport_profile.limits.maximum_frame_bytes).map_err(
                     |_| {
-                        domain(
+                        PortFailure::domain(
                             "lattice_transport_response_bound",
                             "lattice.transport.max_response_bytes",
                             "Lattice transport response bound does not fit this platform",
@@ -252,7 +251,7 @@ impl WorkflowExchangePort for UnixWorkflowExchange {
                     },
                 )?
         {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "lattice_transport_response_bound",
                 "lattice.transport.max_response_bytes",
                 "Lattice transport response bound is invalid",
@@ -260,7 +259,7 @@ impl WorkflowExchangePort for UnixWorkflowExchange {
         }
         let (command, workflow) = self.exchange_command(&request)?;
         let native_request = new_request(command).map_err(|_| {
-            domain(
+            PortFailure::domain(
                 "lattice_transport_request",
                 "lattice.transport.request",
                 "Lattice transport request failed producer admission",
@@ -278,7 +277,7 @@ impl WorkflowExchangePort for UnixWorkflowExchange {
                 let (body, log_bytes) = match *success {
                     ExchangeSuccess::Accepted(accepted) => {
                         let Some(workflow) = workflow else {
-                            return Err(domain(
+                            return Err(PortFailure::domain(
                                 "lattice_transport_acceptance",
                                 "lattice.transport.response",
                                 "Lattice acceptance was returned for another operation",
@@ -308,7 +307,7 @@ fn validate_path(path: &std::path::Path) -> PortResult<()> {
         .components()
         .any(|component| matches!(component, Component::ParentDir | Component::CurDir));
     if !path.is_absolute() || path.file_name().is_none() || has_unsafe_component {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "lattice_transport_path",
             "lattice.transport.socket_path",
             "Lattice transport socket path is not an admitted absolute path",
@@ -328,7 +327,7 @@ fn validate_control_operation(
             | (WorkflowExchangeOperation::Resume, ControlAction::Resume)
     );
     if !matches {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "lattice_transport_control",
             "lattice.transport.control",
             "Lattice transport operation does not match its control action",
@@ -339,7 +338,7 @@ fn validate_control_operation(
 
 fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> PortResult<T> {
     serde_json::from_slice(bytes).map_err(|_| {
-        domain(
+        PortFailure::domain(
             "lattice_transport_decode",
             "lattice.transport.body",
             "Lattice transport body does not match the selected operation",
@@ -358,7 +357,7 @@ fn encode<T: serde::Serialize>(value: &T) -> PortResult<Vec<u8>> {
 
 fn map_client_failure(failure: ClientFailure) -> PortFailure {
     match failure {
-        ClientFailure::InvalidProfile | ClientFailure::InvalidRequest => domain(
+        ClientFailure::InvalidProfile | ClientFailure::InvalidRequest => PortFailure::domain(
             "lattice_transport_request",
             "lattice.transport",
             "Lattice transport rejected the local request before connection",
@@ -388,7 +387,7 @@ fn map_rejection(rejection: Rejection) -> PortFailure {
             "lattice_transport_handler",
             "Lattice workflow handler is unavailable",
         )),
-        RejectionCode::FrameTooLarge | RejectionCode::LogTooLarge => domain(
+        RejectionCode::FrameTooLarge | RejectionCode::LogTooLarge => PortFailure::domain(
             "lattice_transport_limit",
             "lattice.transport.response",
             "Lattice transport value exceeds the admitted bound",
@@ -398,7 +397,7 @@ fn map_rejection(rejection: Rejection) -> PortFailure {
         | RejectionCode::InvalidContract
         | RejectionCode::InvalidOperationResult
         | RejectionCode::PeerDenied
-        | RejectionCode::EncodingFailure => domain(
+        | RejectionCode::EncodingFailure => PortFailure::domain(
             "lattice_transport_rejected",
             "lattice.transport.response",
             "Lattice transport rejected the exchange",
@@ -411,8 +410,4 @@ fn infrastructure(code: &str, message: &str) -> InfrastructureFailure {
         code: code.to_string(),
         message: message.to_string(),
     }
-}
-
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
 }

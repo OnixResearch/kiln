@@ -8,7 +8,7 @@ use bounded_exec::ExecutionLimits;
 use kiln_provider_api::{
     InfrastructureFailure, PortFailure, PortResult, execute_bounded_clear_process,
 };
-use kiln_types::{ContentId, Diagnostic, ExternalRef};
+use kiln_types::{ContentId, ExternalRef};
 
 const HASH_BUFFER_BYTES: usize = 65_536;
 
@@ -82,7 +82,7 @@ impl NixEvalRuntime for BoundedNixEvalRuntime {
             infrastructure("nix_eval_file_metadata", "file metadata is unavailable")
         })?;
         if max_bytes == 0 || !metadata.is_file() || metadata.len() > max_bytes {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_eval_file_bound",
                 "nix_eval.file",
                 "file is not a bounded regular file",
@@ -99,7 +99,7 @@ impl NixEvalRuntime for BoundedNixEvalRuntime {
                 )
             })?;
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_eval_file_bound",
                 "nix_eval.file",
                 "file exceeds its named byte bound",
@@ -110,7 +110,7 @@ impl NixEvalRuntime for BoundedNixEvalRuntime {
 
     fn prepare_gc_root_directory(&mut self, path: &Path) -> PortResult<()> {
         if !path.is_absolute() || path.exists() {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_eval_gc_root_path",
                 "nix_eval.gc_roots",
                 "GC-root directory must be absolute and newly owned by this evaluation",
@@ -165,7 +165,7 @@ fn execute(
 
 fn hash_bounded_file(path: &Path, max_bytes: u64) -> PortResult<ContentId> {
     if max_bytes == 0 || !path.is_absolute() {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_eval_file_bound",
             "nix_eval.file",
             "file hashing needs an absolute path and a positive bound",
@@ -184,7 +184,7 @@ fn hash_bounded_file(path: &Path, max_bytes: u64) -> PortResult<ContentId> {
 fn open_no_follow(path: &Path) -> PortResult<File> {
     use std::os::unix::fs::OpenOptionsExt;
     if !path.is_absolute() {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_eval_file_bound",
             "nix_eval.file",
             "file path must be absolute",
@@ -204,7 +204,7 @@ fn open_no_follow(path: &Path) -> PortResult<File> {
 
 #[cfg(not(unix))]
 fn open_no_follow(_path: &Path) -> PortResult<File> {
-    Err(domain(
+    Err(PortFailure::domain(
         "nix_eval_platform_unsupported",
         "nix_eval.file",
         "no-follow file observations require Unix",
@@ -213,7 +213,7 @@ fn open_no_follow(_path: &Path) -> PortResult<File> {
 
 fn hash_file(mut file: File, max_bytes: u64) -> PortResult<ContentId> {
     if max_bytes == 0 {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_eval_file_bound",
             "nix_eval.file",
             "file hashing needs a positive bound",
@@ -223,7 +223,7 @@ fn hash_file(mut file: File, max_bytes: u64) -> PortResult<ContentId> {
         .metadata()
         .map_err(|_| infrastructure("nix_eval_file_metadata", "file metadata is unavailable"))?;
     if !metadata.is_file() || metadata.len() > max_bytes {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_eval_file_bound",
             "nix_eval.file",
             "file is not a bounded regular file",
@@ -252,7 +252,7 @@ fn hash_file(mut file: File, max_bytes: u64) -> PortResult<ContentId> {
             .checked_add(count_u64)
             .ok_or_else(|| infrastructure("nix_eval_file_count", "file byte count overflowed"))?;
         if observed_bytes > max_bytes {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_eval_file_bound",
                 "nix_eval.file",
                 "file exceeds its named byte bound",
@@ -271,7 +271,7 @@ fn hash_file(mut file: File, max_bytes: u64) -> PortResult<ContentId> {
 
 fn read_bounded_file(path: &Path, max_bytes: u64) -> PortResult<Vec<u8>> {
     if max_bytes == 0 || !path.is_absolute() {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_eval_file_bound",
             "nix_eval.file",
             "file read needs an absolute path and a positive bound",
@@ -280,7 +280,7 @@ fn read_bounded_file(path: &Path, max_bytes: u64) -> PortResult<Vec<u8>> {
     let metadata = fs::metadata(path)
         .map_err(|_| infrastructure("nix_eval_file_metadata", "file metadata is unavailable"))?;
     if !metadata.is_file() || metadata.len() > max_bytes {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_eval_file_bound",
             "nix_eval.file",
             "file is not a bounded regular file",
@@ -296,7 +296,7 @@ fn read_bounded_file(path: &Path, max_bytes: u64) -> PortResult<Vec<u8>> {
 
 fn observe_gc_roots(path: &Path, max_roots: usize) -> PortResult<Vec<ExternalRef>> {
     if max_roots == 0 || !path.is_absolute() || !path.is_dir() {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_eval_gc_root_bound",
             "nix_eval.gc_roots",
             "GC-root observation needs an absolute directory and a positive bound",
@@ -318,7 +318,7 @@ fn observe_gc_roots(path: &Path, max_roots: usize) -> PortResult<Vec<ExternalRef
         })?;
     entries.sort_by_key(fs::DirEntry::file_name);
     if entries.len() > max_roots {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_eval_gc_root_bound",
             "nix_eval.gc_roots",
             "GC-root count exceeds its named bound",
@@ -333,7 +333,7 @@ fn observe_gc_roots(path: &Path, max_roots: usize) -> PortResult<Vec<ExternalRef
             )
         })?;
         if !file_type.is_symlink() {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_eval_gc_root_type",
                 "nix_eval.gc_roots",
                 "GC-root directory contains an entry that is not a symbolic link",
@@ -346,7 +346,7 @@ fn observe_gc_roots(path: &Path, max_roots: usize) -> PortResult<Vec<ExternalRef
             )
         })?;
         let target_text = target.to_str().ok_or_else(|| {
-            domain(
+            PortFailure::domain(
                 "nix_eval_gc_root_encoding",
                 "nix_eval.gc_roots",
                 "GC-root target is not valid UTF-8",
@@ -356,7 +356,7 @@ fn observe_gc_roots(path: &Path, max_roots: usize) -> PortResult<Vec<ExternalRef
             || !target_text.starts_with("/nix/store/")
             || !target_text.ends_with(".drv")
         {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_eval_gc_root_target",
                 "nix_eval.gc_roots",
                 "GC-root target is not an absolute Nix derivation path",
@@ -386,7 +386,7 @@ fn cleanup_gc_roots(path: &Path, max_roots: usize) -> PortResult<()> {
             )
         })?;
     if entries.len() != root_count {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_eval_gc_root_changed",
             "nix_eval.gc_roots",
             "GC-root directory changed after bounded observation",
@@ -423,15 +423,11 @@ fn set_private_directory_permissions(path: &Path) -> PortResult<()> {
 
 #[cfg(not(unix))]
 fn set_private_directory_permissions(_path: &Path) -> PortResult<()> {
-    Err(domain(
+    Err(PortFailure::domain(
         "nix_eval_platform",
         "nix_eval.gc_roots",
         "the pinned Nix evaluation cohort requires Unix directory permissions",
     ))
-}
-
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
 }
 
 fn infrastructure(code: &str, message: &str) -> PortFailure {

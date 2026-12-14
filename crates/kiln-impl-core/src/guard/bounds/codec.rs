@@ -112,9 +112,7 @@ fn contains(outer: &str, inner: &str) -> bool {
     }
 }
 
-fn is_scope_field(value: &str, maximum: usize) -> bool {
-    !value.is_empty() && value.len() <= maximum && value.bytes().all(|byte| byte.is_ascii_graphic())
-}
+use crate::types::bounded_ascii_token as is_scope_field;
 
 fn repository(target: &str) -> crate::types::CoreResult<alloc::string::String> {
     let is_valid = target.split_once('/').is_some_and(|(owner, name)| {

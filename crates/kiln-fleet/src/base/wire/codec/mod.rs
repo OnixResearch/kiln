@@ -192,17 +192,21 @@ impl Response {
         self
     }
 
-    #[must_use]
-    pub const fn html(status: u16, document: String) -> Self {
+    const fn body_payload(status: u16, html: Option<String>, text: Option<String>) -> Self {
         Self::build(
             status,
             serde_json::Value::Null,
-            Some(document),
-            None,
+            html,
+            text,
             None,
             None,
             None,
         )
+    }
+
+    #[must_use]
+    pub const fn html(status: u16, document: String) -> Self {
+        Self::body_payload(status, Some(document), None)
     }
 
     #[must_use]
@@ -220,15 +224,7 @@ impl Response {
 
     #[must_use]
     pub const fn text(status: u16, body: String) -> Self {
-        Self::build(
-            status,
-            serde_json::Value::Null,
-            None,
-            Some(body),
-            None,
-            None,
-            None,
-        )
+        Self::body_payload(status, None, Some(body))
     }
 
     #[must_use]

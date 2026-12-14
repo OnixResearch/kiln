@@ -3,7 +3,7 @@ use alloc::string::ToString;
 use crate::test_support::content_id as content;
 
 fn reference(kind: &str, id: &str) -> crate::types::ExternalRef {
-    crate::types::ExternalRef::new("git", kind, id).unwrap_or_else(|_| unreachable!())
+    crate::test_support::ext_ref("git", kind, id)
 }
 
 fn work() -> crate::ImplementationWork {

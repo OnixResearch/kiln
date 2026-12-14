@@ -1,18 +1,4 @@
-fn basalt_currentness(
-    revision: &kiln_types::ExternalRef,
-) -> kiln_review_core::projection::authority::SourceCurrentness {
-    kiln_review_core::projection::authority::SourceCurrentness {
-        generation: kiln_adapter_basalt::test_support::GENERATION,
-        revocation_generation: 0,
-        snapshot: kiln_review_core::projection::authority::SnapshotObservation {
-            revision: revision.clone(),
-            ref_name: None,
-            previous: None,
-            fast_forward: false,
-        },
-        attempt: kiln_impl_core::authority::AttemptCurrentness::Current,
-    }
-}
+use super::harness::basalt_currentness;
 
 fn assert_denied_input_creates_no_store(
     fixture: &super::harness::Fixture,

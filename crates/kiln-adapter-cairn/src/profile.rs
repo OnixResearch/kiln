@@ -11,7 +11,7 @@ use kiln_ci_core::provider::{
     standard_provider_outcomes_with_denied,
 };
 use kiln_provider_api::{PortFailure, PortResult, admit_declared_provider_operations};
-use kiln_types::{CONTRACT_VERSION_V1, ContentId, Diagnostic, ExternalRef, ProviderProfileId};
+use kiln_types::{CONTRACT_VERSION_V1, ContentId, ExternalRef, ProviderProfileId};
 use serde::{Deserialize, Serialize};
 
 pub const PINNED_CAIRN_SOURCE: &str = "ssh://git@github.com/OnixResearch/cairn.git";
@@ -215,7 +215,7 @@ pub fn admit_profile(profile: &CairnProfile) -> PortResult<()> {
         || profile.exit_statuses != pinned_exit_statuses()
         || profile.rerun_policy != CairnRerunPolicy::Never
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "cairn_profile_cohort",
             "cairn.profile",
             "Cairn profile differs from the pinned contract cohort",
@@ -256,7 +256,7 @@ pub fn admit_profile(profile: &CairnProfile) -> PortResult<()> {
                 .map(|value| (*value).to_string())
                 .collect::<Vec<_>>()
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "cairn_profile_binding",
             "cairn.profile",
             "Cairn profile bindings or non-claims differ from the admitted cohort",
@@ -270,7 +270,7 @@ fn validate_paths(profile: &CairnProfile) -> PortResult<()> {
         || !profile.runtime.repository_root.is_absolute()
         || !profile.runtime.policy_path.is_absolute()
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "cairn_profile_path",
             "cairn.profile.runtime",
             "Cairn executable, repository, and policy paths must be absolute",
@@ -299,7 +299,7 @@ fn validate_limits(limits: CairnAdapterLimits) -> PortResult<()> {
         || limits.poll_interval_milliseconds > limits.timeout_milliseconds
         || limits.teardown_timeout_milliseconds == 0
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "cairn_profile_limit",
             "cairn.profile.limits",
             "Cairn profile limits are zero, inconsistent, or exceed the contract",
@@ -325,8 +325,4 @@ fn required_operations() -> BTreeSet<Operation> {
 
 fn content_id(value: &str) -> PortResult<ContentId> {
     ContentId::from_blake3_hex(value).map_err(PortFailure::Domain)
-}
-
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
 }

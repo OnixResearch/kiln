@@ -11,7 +11,9 @@ use kiln_ci_core::parity_cutover::ShadowIsolationPolicy;
 use kiln_provider_api::PortResult;
 
 use super::super::ref_watch::{RefWatchPort, parse_known_revisions, validate_watch_ref};
-use super::super::shadow_status::{MatrixSource, execute_shadow_status, parse_request, read_matrix};
+use super::super::shadow_status::{
+    MatrixSource, execute_shadow_status, parse_request, read_matrix,
+};
 use super::super::worker_daemon::{
     DaemonSummary, JobPort, LoopConfig, MAX_DISCOVERED_RUNS, MAX_RETRY_BACKOFF_MS, ReadyRun,
     ShadowDisposition, ShadowOnlyPorts, ShadowPort, TerminalRun, TerminalRunPort,
@@ -33,34 +35,14 @@ fn run(id: &str, attempt: &str) -> ReadyRun {
     }
 }
 
-fn check(name: &str, outcome: &str) -> kiln_review_core::change_review::CiCheck {
-    kiln_review_core::change_review::CiCheck {
-        name: name.to_owned(),
-        kind: "test".to_owned(),
-        outcome: outcome.to_owned(),
-        artifact_digest: None,
-    }
-}
+use crate::engine::api::test_ci_check as check;
 
 fn fact(
     run_id: &str,
     terminal: bool,
     checks: Vec<kiln_review_core::change_review::CiCheck>,
 ) -> kiln_review_core::change_review::CiFact {
-    kiln_review_core::change_review::CiFact {
-        project: "kiln".to_owned(),
-        repository: "https://github.com/OnixResearch/kiln.git".to_owned(),
-        revision: REVISION.to_owned(),
-        run_id: run_id.to_owned(),
-        ordinal: 1,
-        success: true,
-        full_run: true,
-        clean: true,
-        scope_identity: None,
-        terminal,
-        untrusted: None,
-        checks,
-    }
+    fact_for_revision(run_id, REVISION, 1, terminal, checks)
 }
 
 /// Scripted server + worker. `ready` is the newest-first active list; running a
@@ -104,7 +86,9 @@ impl JobPort for FakeJobs {
     fn ready_runs(&self) -> Result<Vec<ReadyRun>, String> {
         if self
             .discovery_failures
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
             .is_ok()
         {
             return Err("worker run discovery request failed".to_owned());
@@ -194,14 +178,23 @@ fn no_sleep_hook(_: u32) {}
 #[test]
 fn max_jobs_stops_after_n_final_runs_oldest_first_without_sleeping() {
     let jobs = FakeJobs::new(vec![run("r3", "a"), run("r2", "a"), run("r1", "a")], true);
-    let outcome = drive_with(&jobs, None, Some(2), &AtomicBool::new(false), &no_sleep_hook);
+    let outcome = drive_with(
+        &jobs,
+        None,
+        Some(2),
+        &AtomicBool::new(false),
+        &no_sleep_hook,
+    );
     assert_eq!(jobs.executed(), ["r1/a", "r2/a"]);
     assert_eq!(outcome.summary.completed, 2);
     assert_eq!(outcome.summary.failed, 0);
     assert!(!outcome.summary.was_cancelled);
     assert_eq!(outcome.sleeps, 0);
     assert_eq!(
-        locked(&jobs.ready).iter().map(|run| run.run_id.as_str()).collect::<Vec<_>>(),
+        locked(&jobs.ready)
+            .iter()
+            .map(|run| run.run_id.as_str())
+            .collect::<Vec<_>>(),
         ["r3"]
     );
 }
@@ -266,7 +259,14 @@ fn failed_executions_retry_with_exponential_backoff_then_count_as_one_failed_run
     for _ in 0..3 {
         locked(&jobs.results).push_back(Err("worker observed capacity exhausted".to_owned()));
     }
-    let outcome = drive_polled(&jobs, None, 10, Some(1), &AtomicBool::new(false), &no_sleep_hook);
+    let outcome = drive_polled(
+        &jobs,
+        None,
+        10,
+        Some(1),
+        &AtomicBool::new(false),
+        &no_sleep_hook,
+    );
     assert_eq!(jobs.executed(), ["r1/a", "r1/a", "r1/a"]);
     // Retry 1 waits `poll_ms` (10 ms), retry 2 doubles it (20 ms): executions
     // start at 0, 10 and 30 ms, with the waits sliced into `poll_ms` sleeps.
@@ -282,7 +282,14 @@ fn failed_executions_retry_with_exponential_backoff_then_count_as_one_failed_run
 fn a_backed_off_attempt_does_not_block_other_runs() {
     let jobs = FakeJobs::new(vec![run("r2", "a"), run("r1", "a")], true);
     locked(&jobs.results).push_back(Err("worker observed capacity exhausted".to_owned()));
-    let outcome = drive_polled(&jobs, None, 10, Some(2), &AtomicBool::new(false), &no_sleep_hook);
+    let outcome = drive_polled(
+        &jobs,
+        None,
+        10,
+        Some(2),
+        &AtomicBool::new(false),
+        &no_sleep_hook,
+    );
     // r1 fails at 0 ms; r2 runs immediately; r1 is retried once its 10 ms elapsed.
     assert_eq!(jobs.executed(), ["r1/a", "r2/a", "r1/a"]);
     assert_eq!(*locked(&jobs.executed_at), [0, 0, 10]);
@@ -296,7 +303,10 @@ fn retry_backoff_doubles_from_the_poll_interval_and_is_capped() {
     assert_eq!(retry_backoff_ms(10, 1), 10);
     assert_eq!(retry_backoff_ms(10, 2), 20);
     assert_eq!(retry_backoff_ms(10, 3), 40);
-    assert_eq!(retry_backoff_ms(MAX_RETRY_BACKOFF_MS, 3), MAX_RETRY_BACKOFF_MS);
+    assert_eq!(
+        retry_backoff_ms(MAX_RETRY_BACKOFF_MS, 3),
+        MAX_RETRY_BACKOFF_MS
+    );
     assert_eq!(retry_backoff_ms(u64::MAX, 64), MAX_RETRY_BACKOFF_MS);
 }
 
@@ -317,7 +327,13 @@ fn a_job_interrupted_by_shutdown_is_cancelled_not_a_failed_run() {
 fn exit_130_without_a_shutdown_request_is_an_ordinary_failed_run() {
     let jobs = FakeJobs::new(vec![run("r1", "a")], false);
     locked(&jobs.results).push_back(Ok(130));
-    let outcome = drive_with(&jobs, None, Some(1), &AtomicBool::new(false), &no_sleep_hook);
+    let outcome = drive_with(
+        &jobs,
+        None,
+        Some(1),
+        &AtomicBool::new(false),
+        &no_sleep_hook,
+    );
     assert_eq!(outcome.summary.completed, 1);
     assert_eq!(outcome.summary.failed, 1);
     assert!(!outcome.summary.was_cancelled);
@@ -327,7 +343,13 @@ fn exit_130_without_a_shutdown_request_is_an_ordinary_failed_run() {
 fn a_transient_execution_failure_is_retried_and_then_succeeds() {
     let jobs = FakeJobs::new(vec![run("r1", "a")], true);
     locked(&jobs.results).push_back(Err("worker observed capacity exhausted".to_owned()));
-    let outcome = drive_with(&jobs, None, Some(1), &AtomicBool::new(false), &no_sleep_hook);
+    let outcome = drive_with(
+        &jobs,
+        None,
+        Some(1),
+        &AtomicBool::new(false),
+        &no_sleep_hook,
+    );
     assert_eq!(jobs.executed(), ["r1/a", "r1/a"]);
     assert_eq!(outcome.summary.completed, 1);
     assert_eq!(outcome.summary.failed, 0);
@@ -337,7 +359,13 @@ fn a_transient_execution_failure_is_retried_and_then_succeeds() {
 fn a_nonzero_exit_is_a_final_failed_run_and_never_retried() {
     let jobs = FakeJobs::new(vec![run("r1", "a")], false);
     locked(&jobs.results).push_back(Ok(1));
-    let outcome = drive_with(&jobs, None, Some(1), &AtomicBool::new(false), &no_sleep_hook);
+    let outcome = drive_with(
+        &jobs,
+        None,
+        Some(1),
+        &AtomicBool::new(false),
+        &no_sleep_hook,
+    );
     assert_eq!(jobs.executed(), ["r1/a"]);
     assert_eq!(outcome.summary.completed, 1);
     assert_eq!(outcome.summary.failed, 1);
@@ -347,7 +375,13 @@ fn a_nonzero_exit_is_a_final_failed_run_and_never_retried() {
 fn a_discovery_failure_is_logged_and_the_loop_keeps_polling() {
     let jobs = FakeJobs::new(vec![run("r1", "a")], true);
     jobs.discovery_failures.store(2, Ordering::SeqCst);
-    let outcome = drive_with(&jobs, None, Some(1), &AtomicBool::new(false), &no_sleep_hook);
+    let outcome = drive_with(
+        &jobs,
+        None,
+        Some(1),
+        &AtomicBool::new(false),
+        &no_sleep_hook,
+    );
     assert_eq!(jobs.executed(), ["r1/a"]);
     assert_eq!(outcome.sleeps, 2);
     assert_eq!(
@@ -422,7 +456,10 @@ impl ShadowPort for LocalShadow {
         }
         options.insert("--execute", vec!["true".to_owned()]);
         let env = crate::host::ProcessEnv::from_map(
-            BTreeMap::from([("GITHUB_TOKEN".to_owned(), "ghp_testtoken0123456789".to_owned())]),
+            BTreeMap::from([(
+                "GITHUB_TOKEN".to_owned(),
+                "ghp_testtoken0123456789".to_owned(),
+            )]),
             std::path::PathBuf::from("/"),
         );
         let port = self.recorder.clone();
@@ -448,12 +485,22 @@ fn terminal_runs_populate_the_matrix_and_publish_the_isolated_shadow_status() {
         recorder: Recorder::default(),
     };
     // Before the job runs there is no canonical fact, so the matrix is absent.
-    assert!(shadow.matrix.fetch_matrix(&format!(
-        "{}?repo=onixresearch/kiln&revision={REVISION}",
-        crate::ciproj::MATRIX_ROUTE
-    ))
-    .is_err());
-    let outcome = drive_with(&jobs, Some(&shadow), Some(1), &AtomicBool::new(false), &no_sleep_hook);
+    assert!(
+        shadow
+            .matrix
+            .fetch_matrix(&format!(
+                "{}?repo=onixresearch/kiln&revision={REVISION}",
+                crate::ciproj::MATRIX_ROUTE
+            ))
+            .is_err()
+    );
+    let outcome = drive_with(
+        &jobs,
+        Some(&shadow),
+        Some(1),
+        &AtomicBool::new(false),
+        &no_sleep_hook,
+    );
     assert_eq!(outcome.summary.completed, 1);
     assert_eq!(outcome.summary.shadow_published, 1);
     let statuses = locked(&shadow.recorder.statuses).clone();
@@ -568,8 +615,13 @@ const IDENTITY: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 
 #[test]
 fn options_admit_defaults_bounds_and_the_shadow_group() {
-    let minimal = parse_options(&args(&["--profile", "/etc/worker.json", "--identity", IDENTITY]))
-        .unwrap_or_else(|error| unreachable!("{error}"));
+    let minimal = parse_options(&args(&[
+        "--profile",
+        "/etc/worker.json",
+        "--identity",
+        IDENTITY,
+    ]))
+    .unwrap_or_else(|error| unreachable!("{error}"));
     assert_eq!(minimal.poll_ms, 2_000);
     assert_eq!(minimal.max_jobs, None);
     assert!(minimal.shadow.is_none());
@@ -596,7 +648,9 @@ fn options_admit_defaults_bounds_and_the_shadow_group() {
     assert_eq!(full.poll_ms, 50);
     assert_eq!(full.max_jobs, Some(3));
     assert_eq!(
-        full.shadow.as_ref().map(|shadow| shadow.repository.as_str()),
+        full.shadow
+            .as_ref()
+            .map(|shadow| shadow.repository.as_str()),
         Some("OnixResearch/kiln")
     );
 }
@@ -622,7 +676,12 @@ fn options_fail_closed_on_malformed_or_inconsistent_arguments() {
         // Shadow flags only make sense together.
         &["--publish-shadow-repo", "OnixResearch/kiln"],
         &["--token-file", "/run/github.token"],
-        &["--developer-profile", "/etc/developer.json", "--developer-identity", IDENTITY],
+        &[
+            "--developer-profile",
+            "/etc/developer.json",
+            "--developer-identity",
+            IDENTITY,
+        ],
         &[
             "--publish-shadow-repo",
             "not-a-repository",
@@ -651,10 +710,7 @@ fn discovery_keeps_only_dispatched_rows_with_exact_revisions() {
         ],
         "next_cursor": null
     });
-    assert_eq!(
-        parse_ready_runs(&rows),
-        Ok(vec![run("run-3", "att-3")])
-    );
+    assert_eq!(parse_ready_runs(&rows), Ok(vec![run("run-3", "att-3")]));
     assert!(parse_ready_runs(&serde_json::json!({"rows": []})).is_err());
     assert!(parse_ready_runs(&serde_json::json!({"runs": "none"})).is_err());
 }
@@ -760,7 +816,9 @@ impl TerminalRunPort for FakeTerminalRuns {
         self.polls.fetch_add(1, Ordering::SeqCst);
         if self
             .failures
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
             .is_ok()
         {
             return Err("developer HTTPS request failed".to_owned());
@@ -789,8 +847,8 @@ fn shadow_only_cli_admission_accepts_full_shadow_flags_and_rejects_invalid_combi
         "--developer-identity",
         IDENTITY,
     ];
-    let without_flag = parse_options(&args(&base_shadow))
-        .unwrap_or_else(|error| unreachable!("{error}"));
+    let without_flag =
+        parse_options(&args(&base_shadow)).unwrap_or_else(|error| unreachable!("{error}"));
     assert!(!without_flag.shadow_only);
 
     let mut with_flag = args(&base_shadow);
@@ -798,7 +856,10 @@ fn shadow_only_cli_admission_accepts_full_shadow_flags_and_rejects_invalid_combi
     let parsed = parse_options(&with_flag).unwrap_or_else(|error| unreachable!("{error}"));
     assert!(parsed.shadow_only);
     assert_eq!(
-        parsed.shadow.as_ref().map(|shadow| shadow.repository.as_str()),
+        parsed
+            .shadow
+            .as_ref()
+            .map(|shadow| shadow.repository.as_str()),
         Some("OnixResearch/kiln")
     );
 
@@ -888,7 +949,10 @@ fn shadow_only_cli_admission_accepts_full_shadow_flags_and_rejects_invalid_combi
             "true",
         ],
     ] {
-        assert!(parse_options(&args(bad)).is_err(), "{bad:?} must be refused");
+        assert!(
+            parse_options(&args(bad)).is_err(),
+            "{bad:?} must be refused"
+        );
     }
 }
 
@@ -926,12 +990,7 @@ fn parse_terminal_runs_keeps_only_valid_terminal_rows_and_bounds_envelope() {
 #[test]
 fn shadow_only_ignores_long_active_run_across_many_polls_and_publishes_once_when_terminal() {
     let discovery = FakeTerminalRuns::new(vec![run_row(
-        "run-long",
-        "att-1",
-        REVISION,
-        10,
-        "active",
-        "Pending",
+        "run-long", "att-1", REVISION, 10, "active", "Pending",
     )]);
     let facts = Arc::new(Mutex::new(Vec::new()));
     let shadow = LocalShadow {
@@ -957,12 +1016,7 @@ fn shadow_only_ignores_long_active_run_across_many_polls_and_publishes_once_when
             // Stay active for 60 polls (well past MAX_SHADOW_POLLS = 30), then turn terminal.
             if n == 60 {
                 *locked(&discovery.rows) = vec![run_row(
-                    "run-long",
-                    "att-1",
-                    REVISION,
-                    10,
-                    "terminal",
-                    "Success",
+                    "run-long", "att-1", REVISION, 10, "terminal", "Success",
                 )];
                 *locked(&facts) = vec![fact_for_revision(
                     "run-long",
@@ -1008,8 +1062,20 @@ fn shadow_only_startup_catchup_publishes_only_newest_terminal_then_subsequent_co
     // startup catch-up must still publish ONLY the newest one (r3).
     let facts = Arc::new(Mutex::new(vec![
         fact_for_revision("r1", REVISION, 1, true, vec![check("checks.build", "pass")]),
-        fact_for_revision("r2", REVISION_2, 2, true, vec![check("checks.build", "pass")]),
-        fact_for_revision("r3", REVISION_3, 3, true, vec![check("checks.build", "pass")]),
+        fact_for_revision(
+            "r2",
+            REVISION_2,
+            2,
+            true,
+            vec![check("checks.build", "pass")],
+        ),
+        fact_for_revision(
+            "r3",
+            REVISION_3,
+            3,
+            true,
+            vec![check("checks.build", "pass")],
+        ),
     ]));
     let shadow = LocalShadow {
         matrix: FactMatrix {
@@ -1060,7 +1126,8 @@ fn shadow_only_startup_catchup_publishes_only_newest_terminal_then_subsequent_co
     assert!(rendered_first.contains(REVISION_3), "{rendered_first}");
     assert!(rendered_second.contains(REVISION_4), "{rendered_second}");
     assert!(
-        !log.iter().any(|line| line.contains("run r1") || line.contains("run r2")),
+        !log.iter()
+            .any(|line| line.contains("run r1") || line.contains("run r2")),
         "historical runs must not be published: {log:?}"
     );
 }
@@ -1093,12 +1160,7 @@ impl ShadowPort for FlakyShadow {
 fn shadow_only_retries_transient_failure_with_backoff_and_caps_permanent_failure() {
     // Part 1: transient failure recovers after backoff and publishes via real LocalShadow.
     let discovery = FakeTerminalRuns::new(vec![run_row(
-        "r1",
-        "att-1",
-        REVISION,
-        1,
-        "terminal",
-        "Success",
+        "r1", "att-1", REVISION, 1, "terminal", "Success",
     )]);
     let facts = Arc::new(Mutex::new(vec![fact_for_revision(
         "r1",
@@ -1145,12 +1207,7 @@ fn shadow_only_retries_transient_failure_with_backoff_and_caps_permanent_failure
     // Part 2: permanently failing run is retried MAX_JOB_ATTEMPTS (3) times at [0, 10, 30]
     // then marked seen and never retried on subsequent polls.
     let discovery2 = FakeTerminalRuns::new(vec![run_row(
-        "r2",
-        "att-2",
-        REVISION_2,
-        2,
-        "terminal",
-        "Success",
+        "r2", "att-2", REVISION_2, 2, "terminal", "Success",
     )]);
     let clock2 = Arc::new(AtomicU64::new(0));
     let permanent = FlakyShadow {
@@ -1195,12 +1252,7 @@ fn shadow_only_retries_transient_failure_with_backoff_and_caps_permanent_failure
 #[test]
 fn shadow_only_graceful_cancellation_stops_cleanly_before_start_and_during_publish() {
     let discovery = FakeTerminalRuns::new(vec![run_row(
-        "r1",
-        "att-1",
-        REVISION,
-        1,
-        "terminal",
-        "Success",
+        "r1", "att-1", REVISION, 1, "terminal", "Success",
     )]);
     let clock = Arc::new(AtomicU64::new(0));
     let shadow = FlakyShadow {

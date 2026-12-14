@@ -401,6 +401,48 @@ pub fn update_len_prefixed_be(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     update_framed_len(hasher, len.to_be_bytes(), bytes);
 }
 
+fn update_opt_str_with(
+    hasher: &mut blake3::Hasher,
+    value: Option<&str>,
+    put_bytes: fn(&mut blake3::Hasher, &[u8]),
+) {
+    match value {
+        Some(text) => {
+            hasher.update(&[1]);
+            put_bytes(hasher, text.as_bytes());
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
+}
+
+/// Feed an optional little-endian `u64`-length-prefixed UTF-8 string into a BLAKE3 hasher.
+pub fn update_opt_str_le(hasher: &mut blake3::Hasher, value: Option<&str>) {
+    update_opt_str_with(hasher, value, update_len_prefixed_le);
+}
+
+/// Feed an optional big-endian `u64`-length-prefixed UTF-8 string into a BLAKE3 hasher.
+pub fn update_opt_str_be(hasher: &mut blake3::Hasher, value: Option<&str>) {
+    update_opt_str_with(hasher, value, update_len_prefixed_be);
+}
+
+/// Quote a string safely for POSIX `sh` using single-quote escaping.
+#[must_use]
+pub fn posix_single_quote(value: &str) -> alloc::string::String {
+    let mut quoted = alloc::string::String::with_capacity(value.len().saturating_add(2));
+    quoted.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
 /// BLAKE3 over a versioned, length-framed canonical field sequence. No serialized
 /// copy is allocated; collection lengths distinguish nested/empty collections.
 pub fn descriptor_identity(d: &PreviewDescriptor) -> CoreResult<ContentId> {

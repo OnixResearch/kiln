@@ -281,15 +281,17 @@ impl InvariantViolation {
 
 impl fmt::Display for InvariantViolation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
+        crate::fixture::fmt_invariant_violation(
             f,
-            "invariant {} violated at step {} (seed={:#x}, now_ms={}, {}): {}",
-            self.invariant,
-            self.step,
-            self.seed,
-            self.now_ms,
-            self.replay_token(),
-            self.detail
+            &crate::fixture::InvariantViolationView {
+                label: "invariant",
+                invariant: &self.invariant,
+                step: self.step,
+                seed: self.seed,
+                now_ms: self.now_ms,
+                replay_token: &self.replay_token(),
+                detail: &self.detail,
+            },
         )
     }
 }

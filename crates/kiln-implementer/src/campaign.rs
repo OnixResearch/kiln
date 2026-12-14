@@ -1161,18 +1161,15 @@ fn load_tx_optional(
     tx: &rusqlite::Transaction<'_>,
     campaign_id: &str,
 ) -> Result<Option<(CampaignState, u64)>, String> {
-    let row: Option<(i64, Vec<u8>)> = tx
-        .query_row(
-            "SELECT version,bytes FROM implementation_campaign WHERE campaign_id=?1",
-            params![campaign_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(text)?;
-    let Some((version, bytes)) = row else {
+    let Some((version, bytes)) = crate::ledger_access::query_versioned_blob(
+        tx,
+        "SELECT version,bytes FROM implementation_campaign WHERE campaign_id=?1",
+        campaign_id,
+        None,
+    )?
+    else {
         return Ok(None);
     };
-    let version = u64::try_from(version).map_err(text)?;
     let state: CampaignState = decode(&bytes)?;
     if state.contract.campaign_id != campaign_id {
         return Err("campaign key and payload identity differ".into());

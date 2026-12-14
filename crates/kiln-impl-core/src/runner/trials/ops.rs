@@ -15,12 +15,7 @@ pub(super) fn attempt_identity(
     lease::derive_identity(canonical_key, ordinal, fence)
 }
 
-pub(super) fn push(
-    bytes: &mut impl core::iter::Extend<u8>,
-    value: &str,
-) -> crate::types::CoreResult<()> {
-    lease::push(bytes, value)
-}
+pub(super) use lease::push;
 
 pub(super) fn bounded_cause(cause: &str) -> crate::types::CoreResult<alloc::string::String> {
     lease::bounded_cause(cause)

@@ -46,7 +46,6 @@ pub const HOST_LOCAL_EXECUTION: &str = "host-local";
 /// Lattice's `blake3:` identities (definitions, qualification references and
 /// session pins) and their lowercase hex digest; a revision is the bare digest.
 const IDENTITY_PREFIX: &str = "blake3:";
-const DIGEST_HEX: usize = 64;
 /// Lattice bounds a declared name set (`MAX_CAPABILITY_NAMES`).
 const MAX_CAPABILITY_NAMES: usize = 32;
 /// Lattice bounds one definition, task family or tool name (`MAX_NAME_BYTES`).
@@ -616,17 +615,11 @@ fn is_name(value: &str) -> bool {
         && public_token(value)
 }
 
-/// A bare revision: 64 lowercase hex characters.
-fn is_revision(value: &str) -> bool {
-    value.len() == DIGEST_HEX
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 /// A definition identity, qualification reference or pin identity.
 fn is_identity(value: &str) -> bool {
-    value.strip_prefix(IDENTITY_PREFIX).is_some_and(is_revision)
+    value
+        .strip_prefix(IDENTITY_PREFIX)
+        .is_some_and(kiln_types::is_hex64)
 }
 
 fn ascending<T: Ord>(values: &[T]) -> bool {
@@ -662,12 +655,14 @@ fn validate_revisions(slots: &RevisionSlotsDto) -> Result<RevisionManagement, &'
     let desired_valid = slots
         .desired
         .recorded()
-        .is_none_or(|desired| is_revision(&desired.revision));
+        .is_none_or(|desired| kiln_types::is_hex64(&desired.revision));
     let prepared_valid = slots.prepared.recorded().is_none_or(|prepared| {
         !prepared.is_empty()
             && prepared.len() <= MAX_REVISIONS
             && ascending(prepared)
-            && prepared.iter().all(|revision| is_revision(revision))
+            && prepared
+                .iter()
+                .all(|revision| kiln_types::is_hex64(revision))
     });
     let qualified_valid = slots.qualified.recorded().is_none_or(|qualified| {
         let keys: Vec<_> = qualified
@@ -678,13 +673,13 @@ fn validate_revisions(slots: &RevisionSlotsDto) -> Result<RevisionManagement, &'
             && qualified.len() <= MAX_QUALIFICATION_SCOPES
             && ascending(&keys)
             && qualified.iter().all(|q| {
-                is_revision(&q.revision)
+                kiln_types::is_hex64(&q.revision)
                     && is_name(&q.task_family)
                     && is_identity(&q.qualification_ref)
             })
     });
     let selected_valid = slots.selection().is_none_or(|selected| {
-        is_revision(&selected.revision) && is_identity(&selected.qualification_ref)
+        kiln_types::is_hex64(&selected.revision) && is_identity(&selected.qualification_ref)
     });
     if !(desired_valid && prepared_valid && qualified_valid && selected_valid) {
         return Err("lattice_revision_invalid");
@@ -902,7 +897,7 @@ fn validate_pin(
     let Some(pin) = instance.pinned.recorded() else {
         return Ok(());
     };
-    if !is_revision(&pin.revision)
+    if !kiln_types::is_hex64(&pin.revision)
         || !is_identity(&pin.qualification_ref)
         || !is_identity(&pin.pin_identity)
     {

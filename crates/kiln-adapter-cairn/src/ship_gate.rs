@@ -69,15 +69,15 @@ pub fn evaluate_cairn_ship_gate(input: &CairnShipGateInput) -> CairnShipVerdict 
         return CairnShipVerdict::StaleCandidateRevision;
     }
 
-    if !is_valid_blake3_hex(&input.spec_receipt_blake3) {
+    if !kiln_types::is_hex64(&input.spec_receipt_blake3) {
         return CairnShipVerdict::InvalidSpecDigest;
     }
 
-    if !is_valid_blake3_hex(&input.bundle_binary_blake3) {
+    if !kiln_types::is_hex64(&input.bundle_binary_blake3) {
         return CairnShipVerdict::InvalidBundleDigest;
     }
 
-    if !is_valid_blake3_hex(&input.chaos_kvm_proof_blake3) {
+    if !kiln_types::is_hex64(&input.chaos_kvm_proof_blake3) {
         return CairnShipVerdict::MissingOrInvalidChaosProof;
     }
 
@@ -85,29 +85,19 @@ pub fn evaluate_cairn_ship_gate(input: &CairnShipGateInput) -> CairnShipVerdict 
     CairnShipVerdict::Admitted { gate_digest }
 }
 
-fn is_valid_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LEN
-        && value
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn update_length_prefixed(hasher: &mut blake3::Hasher, field: &str) {
-    let bytes = field.as_bytes();
-    let len = bytes.len() as u64;
-    hasher.update(&len.to_le_bytes());
-    hasher.update(bytes);
-}
-
 fn compute_gate_digest(input: &CairnShipGateInput) -> String {
     let mut hasher = blake3::Hasher::new();
-    update_length_prefixed(&mut hasher, CAIRN_SHIP_GATE_DOMAIN);
-    update_length_prefixed(&mut hasher, &input.change_id);
-    update_length_prefixed(&mut hasher, &input.spec_receipt_blake3);
-    update_length_prefixed(&mut hasher, &input.bundle_binary_blake3);
-    update_length_prefixed(&mut hasher, &input.chaos_kvm_proof_blake3);
-    update_length_prefixed(&mut hasher, &input.candidate_revision);
-    update_length_prefixed(&mut hasher, &input.verified_revision);
+    for field in [
+        CAIRN_SHIP_GATE_DOMAIN,
+        &input.change_id,
+        &input.spec_receipt_blake3,
+        &input.bundle_binary_blake3,
+        &input.chaos_kvm_proof_blake3,
+        &input.candidate_revision,
+        &input.verified_revision,
+    ] {
+        kiln_ci_core::preview::update_len_prefixed_le(&mut hasher, field.as_bytes());
+    }
     hasher.update(&[u8::from(input.cairn_gates_passed)]);
     hasher.finalize().to_hex().to_string()
 }
@@ -144,7 +134,7 @@ mod tests {
         match first {
             CairnShipVerdict::Admitted { gate_digest } => {
                 assert_eq!(gate_digest.len(), BLAKE3_HEX_LEN);
-                assert!(is_valid_blake3_hex(&gate_digest));
+                assert!(kiln_types::is_hex64(&gate_digest));
             }
             other => {
                 assert!(other.is_admitted(), "expected Admitted, got {other:?}");

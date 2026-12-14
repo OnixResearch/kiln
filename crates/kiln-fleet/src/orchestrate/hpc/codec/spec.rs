@@ -138,19 +138,7 @@ pub(in super::super) fn build_batch_script(command: &[String]) -> String {
     format!("#!/bin/sh\nset -eu\nexec {}\n", quoted.join(" "))
 }
 
-fn posix_quote(arg: &str) -> String {
-    let mut out = String::with_capacity(arg.len().saturating_add(2));
-    out.push('\'');
-    for ch in arg.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
-}
+use kiln_ci_core::preview::posix_single_quote as posix_quote;
 
 pub(in super::super) fn parse_sbatch_parsable_job_id(stdout: &str) -> Option<String> {
     let first_line = stdout.lines().find(|line| !line.trim().is_empty())?.trim();

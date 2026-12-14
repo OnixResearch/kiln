@@ -44,15 +44,6 @@ fn decode_upload(body: &[u8], max: usize) -> Result<(Upload, Vec<u8>), &'static 
     Ok((upload, bytes))
 }
 
-fn is_active_artifact_binding(run: &crate::engine::model::RunRecord, upload: &Upload) -> bool {
-    run.is_active_execution_node(
-        &upload.attempt_id,
-        &upload.source_revision,
-        &upload.execution,
-        &upload.node_id,
-    )
-}
-
 impl crate::engine::Engine {
     // r[impl kiln.storage.web_lock_free_io]
     pub(crate) fn plan_upload_artifact_refresh(
@@ -82,7 +73,12 @@ impl crate::engine::Engine {
         };
         self.refresh_or_commit_pre_refresh(id)?;
         let run = self.state.runs.get(id).ok_or("run missing")?;
-        if !is_active_artifact_binding(run, &upload) {
+        if !run.is_active_execution_node(
+            &upload.attempt_id,
+            &upload.source_revision,
+            &upload.execution,
+            &upload.node_id,
+        ) {
             return crate::engine::api::error(409, "artifact_stale_identity");
         }
         if let Some(prior) = run

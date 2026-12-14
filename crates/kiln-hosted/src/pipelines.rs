@@ -182,12 +182,7 @@ fn bounded_text(value: &str, max: usize, path: &str) -> Result<(), String> {
     Ok(())
 }
 fn name(value: &str, path: &str) -> Result<(), String> {
-    if value.is_empty()
-        || value.len() > 64
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
+    if !kiln_types::is_valid_ascii_identifier_with_extra(value, 64, b"_-") {
         return Err(fail(
             path,
             "expected 1..64 ASCII letters, digits, '_' or '-'",

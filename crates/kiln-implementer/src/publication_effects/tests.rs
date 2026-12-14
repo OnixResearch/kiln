@@ -16,11 +16,7 @@ fn enrollment() -> Enrollment {
     }
 }
 fn open(path: &Path) -> Implementer {
-    let mut implementer =
-        Implementer::open_with_local_operator(path, enrollment(), "test-operator")
-            .unwrap_or_else(|error| unreachable!("{error}"));
-    implementer.set_clock_ms(1);
-    implementer
+    crate::ledger_access::open_test_implementer(path, enrollment(), 1)
 }
 
 // Synthetic retained core facts, not an execution/provider qualification.

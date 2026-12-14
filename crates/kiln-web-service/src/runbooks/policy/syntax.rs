@@ -80,29 +80,25 @@ pub(super) fn valid_enum_token(token: &str) -> bool {
     kiln_types::is_valid_lowercase_token(token, MAX_ID_BYTES, true, b"._-")
 }
 
-pub(super) fn valid_principal(principal: &str) -> bool {
-    !principal.is_empty()
-        && principal.len() <= MAX_PRINCIPAL_BYTES
-        && !principal
+fn valid_nonwhitespace_excluding(value: &str, max_bytes: usize, forbidden: &[u8]) -> bool {
+    !value.is_empty()
+        && value.len() <= max_bytes
+        && !value
             .bytes()
-            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'*')
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || forbidden.contains(&b))
+}
+
+pub(super) fn valid_principal(principal: &str) -> bool {
+    valid_nonwhitespace_excluding(principal, MAX_PRINCIPAL_BYTES, b"*")
 }
 
 pub(super) fn valid_repository_name(repo: &str) -> bool {
-    !repo.is_empty()
-        && repo.len() <= MAX_REPOSITORY_BYTES
-        && !repo
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'*' || b == b'@')
+    valid_nonwhitespace_excluding(repo, MAX_REPOSITORY_BYTES, b"*@")
 }
 
 pub(super) fn valid_reference(reference: &str) -> bool {
-    !reference.is_empty()
-        && reference.len() <= MAX_REFERENCE_BYTES
-        && !reference.starts_with('-')
-        && !reference
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    !reference.starts_with('-')
+        && valid_nonwhitespace_excluding(reference, MAX_REFERENCE_BYTES, b"")
 }
 
 pub(super) fn is_dag(

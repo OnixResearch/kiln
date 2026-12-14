@@ -8,7 +8,7 @@ use alloc::string::ToString;
 /// path separators (`/`, `\`), whitespace, control characters, invalid leading
 /// punctuation, and lengths exceeding [`HcConnectionId::MAX_BYTES`] (`64`).
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct HcConnectionId(alloc::string::String);
+pub struct HcConnectionId(pub(super) alloc::string::String);
 
 impl HcConnectionId {
     /// Maximum byte length of an `hc` connection identifier.
@@ -32,61 +32,15 @@ impl HcConnectionId {
         super::parse_slug_id(raw, &Self::SPEC).map(Self)
     }
 
-    /// Construct a validated [`HcConnectionId`].
-    ///
-    /// # Errors
-    /// Returns a diagnostic when `raw` violates `hc` connection identifier constraints.
-    pub fn new(raw: impl AsRef<str>) -> Result<Self, alloc::string::String> {
-        Self::parse(raw.as_ref())
-    }
-
     /// Construct the reserved shared `"all"` fleet connection identifier.
     #[must_use]
     pub fn all() -> Self {
         Self(super::alpha::HC_CONNECTION_ALL_ID.to_string())
     }
 
-    /// Validated lowercase connection identifier string slice.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// Consume this identifier and return the owned lowercase `String`.
-    #[must_use]
-    pub fn into_inner(self) -> alloc::string::String {
-        self.0
-    }
-
     /// Return `true` when this identifier is the reserved shared `"all"` connection.
     #[must_use]
     pub fn is_all(&self) -> bool {
         self.0 == super::alpha::HC_CONNECTION_ALL_ID
-    }
-}
-
-impl AsRef<str> for HcConnectionId {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl core::fmt::Display for HcConnectionId {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl core::str::FromStr for HcConnectionId {
-    type Err = alloc::string::String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse(s)
-    }
-}
-
-impl serde::Serialize for HcConnectionId {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.0)
     }
 }

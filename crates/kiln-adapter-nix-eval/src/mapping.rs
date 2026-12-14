@@ -7,7 +7,6 @@ use kiln_ci_core::discovery::{
     GcRootObservation, classify_discovery_terminal, compute_discovery_observation_identity,
     map_task_proposals, validate_discovery_plan,
 };
-use kiln_types::Diagnostic;
 use kiln_provider_api::{PortFailure, PortResult};
 use serde::{Deserialize, Serialize};
 
@@ -43,7 +42,7 @@ pub struct CohortManifest {
 pub fn admit_cohort_manifest(profile: &NixEvalProfile, bytes: &[u8]) -> PortResult<CohortManifest> {
     admit_profile(profile)?;
     let manifest: CohortManifest = serde_json::from_slice(bytes).map_err(|_| {
-        domain(
+        PortFailure::domain(
             "nix_eval_manifest_schema",
             "nix_eval.cohort_manifest",
             "cohort manifest differs from its admitted JSON schema",
@@ -59,7 +58,7 @@ pub fn admit_cohort_manifest(profile: &NixEvalProfile, bytes: &[u8]) -> PortResu
         || manifest.platform != profile.platform
         || manifest.executable != profile.runtime.executable_path.to_string_lossy()
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_eval_manifest_cohort",
             "nix_eval.cohort_manifest",
             "cohort manifest does not bind the selected executable and evaluator versions",
@@ -71,7 +70,7 @@ pub fn admit_cohort_manifest(profile: &NixEvalProfile, bytes: &[u8]) -> PortResu
         None
     };
     if manifest.onix != expected_onix {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_eval_manifest_cohort",
             "nix_eval.cohort_manifest",
             "manifest Onix provenance differs from the admitted source cohort",
@@ -86,7 +85,7 @@ pub fn admit_plan(profile: &NixEvalProfile, plan: &DiscoveryEffectPlan) -> PortR
     if profile.evaluator_cohort.is_none()
         && (plan.evaluator_cohort.is_some() || plan.provider_profile.as_str() == ONIX_PROFILE)
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_eval_unsupported_evaluator",
             "nix_eval.plan.evaluator_cohort",
             "stock Nix does not support an Onix evaluator requirement; select the explicit Onix profile",
@@ -94,7 +93,7 @@ pub fn admit_plan(profile: &NixEvalProfile, plan: &DiscoveryEffectPlan) -> PortR
     }
     if profile.evaluator_cohort.is_some() {
         let cohort = plan.evaluator_cohort.as_ref().ok_or_else(|| {
-            domain(
+            PortFailure::domain(
                 "onix_cohort_missing",
                 "nix_eval.plan.evaluator_cohort",
                 "explicit Onix evaluator facts are required",
@@ -102,7 +101,7 @@ pub fn admit_plan(profile: &NixEvalProfile, plan: &DiscoveryEffectPlan) -> PortR
         })?;
         admit_onix_cohort(cohort)?;
         let binding = profile.onix_source_binding.as_ref().ok_or_else(|| {
-            domain(
+            PortFailure::domain(
                 "onix_source_binding",
                 "nix_eval.profile.onix_source_binding",
                 "explicit Onix source binding is required",
@@ -128,7 +127,7 @@ pub fn admit_plan(profile: &NixEvalProfile, plan: &DiscoveryEffectPlan) -> PortR
         || plan.bounds.max_dependencies_per_job > profile.limits.max_dependencies_per_job
         || plan.bounds.max_tasks > profile.limits.max_tasks
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_eval_plan_profile",
             "nix_eval.plan",
             "discovery plan differs from the selected profile or exceeds its limits",
@@ -140,7 +139,7 @@ pub fn admit_plan(profile: &NixEvalProfile, plan: &DiscoveryEffectPlan) -> PortR
         || plan.source.native_id.as_str().contains('#')
         || !selector_is_supported(plan.root_selector.as_str())
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_eval_source",
             "nix_eval.plan.source",
             "source must be an immutable Nix store path with a supported root selector",
@@ -236,7 +235,7 @@ pub fn replace_gc_root_observation(
         .len()
         .checked_add(observation.job_errors.len())
         .ok_or_else(|| {
-            domain(
+            PortFailure::domain(
                 "nix_eval_record_overflow",
                 "nix_eval.observation",
                 "discovery observation record count overflowed",
@@ -297,8 +296,4 @@ pub fn build_observation(
 
 pub(crate) fn selector_is_supported(selector: &str) -> bool {
     kiln_types::is_valid_safe_id(selector, usize::MAX)
-}
-
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
 }

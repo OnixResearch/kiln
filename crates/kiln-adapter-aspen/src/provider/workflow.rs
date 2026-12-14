@@ -1,8 +1,8 @@
-use kiln_types::{ContentId, ExternalRef};
 use kiln_provider_api::{
     InfrastructureFailure, PortFailure, PortResult, WorkflowExchangeOperation,
     WorkflowExchangePort, WorkflowExchangeRequest, WorkflowExchangeResponse,
 };
+use kiln_types::{ContentId, ExternalRef};
 use serde::{Deserialize, Serialize};
 
 use crate::profile::AdmittedAspenRuntimeProfile;
@@ -63,7 +63,7 @@ impl<T: AspenWorkflowTransportPort> WorkflowExchangePort for AspenWorkflowExchan
             || request.max_response_bytes > self.profile.profile.bounds.max_content_bytes
             || request.body.len() > self.profile.profile.bounds.max_callback_input_bytes
         {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "aspen_workflow_bound",
                 "aspen.workflow",
                 "workflow exchange exceeds its admitted request or response bound",
@@ -73,7 +73,7 @@ impl<T: AspenWorkflowTransportPort> WorkflowExchangePort for AspenWorkflowExchan
             ContentId::from_blake3_hex(blake3::hash(&request.body).to_hex().to_string())
                 .map_err(PortFailure::Domain)?;
         if observed_identity != request.body_identity {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "aspen_workflow_identity",
                 "aspen.workflow.body_identity",
                 "workflow exchange body identity does not match exact bytes",
@@ -86,7 +86,7 @@ impl<T: AspenWorkflowTransportPort> WorkflowExchangePort for AspenWorkflowExchan
             self.profile.profile.generation,
         ))
         .map_err(|_| {
-            domain(
+            PortFailure::domain(
                 "aspen_workflow_encoding",
                 "aspen.workflow",
                 "workflow exchange operation identity encoding failed",
@@ -112,7 +112,7 @@ impl<T: AspenWorkflowTransportPort> WorkflowExchangePort for AspenWorkflowExchan
                 if response.body.len() > envelope.max_response_bytes
                     || response.log_bytes.len() > self.profile.profile.bounds.max_log_bytes
                 {
-                    return Err(domain(
+                    return Err(PortFailure::domain(
                         "aspen_workflow_response_bound",
                         "aspen.workflow.response",
                         "workflow response exceeds its admitted body or log bound",
@@ -140,17 +140,13 @@ impl<T: AspenWorkflowTransportPort> WorkflowExchangePort for AspenWorkflowExchan
                 "aspen_workflow_unavailable",
                 "selected Aspen transport port is unavailable and no fallback is allowed",
             ))),
-            AspenWorkflowOutcome::Malformed => Err(domain(
+            AspenWorkflowOutcome::Malformed => Err(PortFailure::domain(
                 "aspen_workflow_malformed",
                 "aspen.workflow.response",
                 "Aspen workflow transport returned a malformed response",
             )),
         }
     }
-}
-
-fn domain(code: &str, path: &'static str, message: &str) -> PortFailure {
-    PortFailure::Domain(kiln_types::Diagnostic::new(code, path, message))
 }
 
 fn infrastructure(code: &str, message: &str) -> InfrastructureFailure {

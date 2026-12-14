@@ -68,19 +68,6 @@ impl Store {
         Self::open_bound(profile, true)
     }
 
-    pub(crate) fn open_existing(
-        profile: &crate::profile::ServiceProfile,
-    ) -> Result<
-        (
-            Self,
-            crate::engine::model::DurableState,
-            super::fs::StateLock,
-        ),
-        String,
-    > {
-        Self::open_bound(profile, false)
-    }
-
     pub(crate) fn open_read_only(
         profile: &crate::profile::ServiceProfile,
     ) -> Result<(Self, crate::engine::model::DurableState), String> {
@@ -121,7 +108,7 @@ impl Store {
 
     // r[impl kiln.web.lifecycle]
     // r[impl kiln.storage.web_relational_tables]
-    fn open_bound(
+    pub(crate) fn open_bound(
         profile: &crate::profile::ServiceProfile,
         is_initialize: bool,
     ) -> Result<
@@ -378,17 +365,6 @@ impl Store {
             .is_some_and(|since| since.elapsed() >= LOG_BATCH_FLUSH_INTERVAL)
     }
 
-    /// Commit queued log chunks and queued state deltas together under WAL
-    /// `synchronous = NORMAL`: blob durability first, then `run_logs`, then the
-    /// state delta, so no committed row ever references an unsynced blob.
-    pub(crate) fn save_group_commit(
-        &mut self,
-        state: &crate::engine::model::DurableState,
-        bounds: &crate::profile::ServiceBounds,
-    ) -> Result<(), String> {
-        self.save_with(state, bounds, false)
-    }
-
     #[cfg(test)]
     pub(crate) const fn log_batch_commits(&self) -> u64 {
         self.log_batch_commits
@@ -455,7 +431,7 @@ impl Store {
         Ok(())
     }
 
-    fn save_with(
+    pub(crate) fn save_with(
         &mut self,
         state: &crate::engine::model::DurableState,
         bounds: &crate::profile::ServiceBounds,

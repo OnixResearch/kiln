@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 /// Maximum number of host attestations evaluated in one reproducibility proof.
 pub const MAX_REPRODUCIBILITY_ATTESTATIONS: usize = 64;
 
-const CANONICAL_HEX64_LEN: usize = 64;
 const PROVENANCE_CHAIN_DOMAIN: &str = "kiln.mantle.reproducibility-chain.v1";
 const REPRODUCIBILITY_PROOF_DOMAIN: &str = "kiln.mantle.reproducibility-proof.v1";
 
@@ -208,7 +207,7 @@ fn evaluate_verdict(
                 )),
             );
         }
-        if !is_canonical_hex64(&att.output_blake3) {
+        if !kiln_types::is_hex64(&att.output_blake3) {
             return (
                 ReproducibilityVerdict::InvalidDigest,
                 None,
@@ -219,7 +218,7 @@ fn evaluate_verdict(
                 )),
             );
         }
-        if !is_canonical_hex64(&att.nar_sha256) {
+        if !kiln_types::is_hex64(&att.nar_sha256) {
             return (
                 ReproducibilityVerdict::InvalidDigest,
                 None,
@@ -317,24 +316,7 @@ fn evaluate_verdict(
     )
 }
 
-fn is_canonical_hex64(value: &str) -> bool {
-    value.len() == CANONICAL_HEX64_LEN
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-pub(crate) fn update_opt_str(hasher: &mut blake3::Hasher, value: Option<&str>) {
-    match value {
-        Some(text) => {
-            hasher.update(&[1]);
-            kiln_ci_core::preview::update_len_prefixed_le(hasher, text.as_bytes());
-        }
-        None => {
-            hasher.update(&[0]);
-        }
-    }
-}
+pub(crate) use kiln_ci_core::preview::update_opt_str_le as update_opt_str;
 
 fn compute_chain_digest(
     candidate_identity: &ContentId,
@@ -972,7 +954,7 @@ pub fn to_host_build_attestations(
             }
         }));
     }
-    if !is_canonical_hex64(nar_sha256) {
+    if !kiln_types::is_hex64(nar_sha256) {
         return Err(MantleQuorumFailure::InvalidDigest {
             field: "nar_sha256".to_owned(),
             detail: "expected 64 lowercase hex characters".to_owned(),
@@ -1419,7 +1401,7 @@ fn validate_mantle_host_arch(value: &str, field: &'static str) -> Result<(), Man
 }
 
 fn validate_mantle_blake3_hex(value: &str, field: &'static str) -> Result<(), MantleQuorumFailure> {
-    if !is_canonical_hex64(value) {
+    if !kiln_types::is_hex64(value) {
         return Err(MantleQuorumFailure::InvalidDigest {
             field: field.to_owned(),
             detail: format!("expected 64 lowercase hex chars, got len {}", value.len()),

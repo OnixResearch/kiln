@@ -8,14 +8,14 @@ const MERGE_TRAIN_BUSY_TIMEOUT_MS: u64 = 5_000;
 
 /// Error returned by [`MergeTrainStore`] mutations.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum MergeTrainStoreError {
-    /// Domain validation or state-machine refusal from `kiln-review-core`.
-    Domain(kiln_review_core::merge_train::MergeTrainError),
+pub enum QueueStoreError<E> {
+    /// Domain validation or state-machine refusal.
+    Domain(E),
     /// SQLite I/O, locking, encoding, or corruption failure.
     Storage(String),
 }
 
-impl std::fmt::Display for MergeTrainStoreError {
+impl<E: std::fmt::Display> std::fmt::Display for QueueStoreError<E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Domain(err) => write!(f, "{err}"),
@@ -23,24 +23,11 @@ impl std::fmt::Display for MergeTrainStoreError {
         }
     }
 }
+
+pub type MergeTrainStoreError = QueueStoreError<kiln_review_core::merge_train::MergeTrainError>;
 
 /// Error returned by [`MergeTrainStore`] speculative train mutations.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum SpeculativeStoreError {
-    /// Domain validation or transition refusal from `kiln_ci_core::speculative_train`.
-    Domain(kiln_ci_core::speculative_train::TrainError),
-    /// SQLite I/O, locking, encoding, or corruption failure.
-    Storage(String),
-}
-
-impl std::fmt::Display for SpeculativeStoreError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Domain(err) => write!(f, "{err}"),
-            Self::Storage(msg) => f.write_str(msg),
-        }
-    }
-}
+pub type SpeculativeStoreError = QueueStoreError<kiln_ci_core::speculative_train::TrainError>;
 
 /// Durable SQLite-backed persistence shell for the merge train state machine.
 pub struct MergeTrainStore {
@@ -329,7 +316,9 @@ impl MergeTrainStore {
             })?;
         let current = super::codec::load_speculative_state_from_conn(&tx)
             .map_err(SpeculativeStoreError::Storage)?;
-        let (next, effects) = current.apply(event).map_err(SpeculativeStoreError::Domain)?;
+        let (next, effects) = current
+            .apply(event)
+            .map_err(SpeculativeStoreError::Domain)?;
         super::codec::persist_speculative_state_tx(&tx, &next, updated_ms)?;
         tx.commit().map_err(|error| {
             SpeculativeStoreError::Storage(format!(

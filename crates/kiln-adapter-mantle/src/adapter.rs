@@ -10,7 +10,7 @@ use kiln_ci_core::build::{
 };
 use kiln_nix_store::nar::NarBounds;
 use kiln_provider_api::{BuildPort, PortFailure, PortResult};
-use kiln_types::{ContentId, Diagnostic, EffectId};
+use kiln_types::{ContentId, EffectId};
 
 use crate::mapping::{NormalizedBuild, lower_request, normalize_native_report, shell_outcome};
 use crate::profile::{MantleAdmissionMode, MantleProfile, admit_profile_with_mode};
@@ -96,7 +96,7 @@ impl<R: MantleRuntime> MantleAdapter<R> {
             {
                 return Ok(());
             }
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "mantle_restore_conflict",
                 "mantle.build",
                 "Restored Mantle build conflicts with the recorded request",
@@ -123,7 +123,7 @@ impl<R: MantleRuntime> MantleAdapter<R> {
         let request = lower_request(&self.profile, plan)?;
         if let Some(record) = self.builds.get(&plan.effect_id) {
             if record.plan != *plan || record.request != request {
-                return Err(domain(
+                return Err(PortFailure::domain(
                     "mantle_build_conflict",
                     "mantle.build",
                     "Repeated Mantle build differs from the recorded request",
@@ -152,7 +152,7 @@ impl<R: MantleRuntime> MantleAdapter<R> {
             )
         })?;
         if encoded_request.len() > self.profile.limits.max_request_bytes {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "mantle_request_bound",
                 "mantle.request",
                 "Mantle request exceeds the selected profile bound",
@@ -217,21 +217,21 @@ impl<R: MantleRuntime> BuildPort for MantleAdapter<R> {
 
     fn read_log(&mut self, request: &BuildLogReadRequest) -> PortResult<BuildLogChunk> {
         if request.max_bytes == 0 || request.max_bytes > self.profile.limits.max_log_bytes {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "mantle_log_bound",
                 "mantle.log.max_bytes",
                 "Mantle log request exceeds the profile byte bound",
             ));
         }
         let record = self.builds.get(&request.effect_id).ok_or_else(|| {
-            domain(
+            PortFailure::domain(
                 "mantle_build_missing",
                 "mantle.build",
                 "Mantle log request names an unknown build",
             )
         })?;
         let path = record.logs.get(&request.log_identity).ok_or_else(|| {
-            domain(
+            PortFailure::domain(
                 "mantle_log_missing",
                 "mantle.log.identity",
                 "Mantle log identity is not bound to this build",
@@ -346,7 +346,7 @@ fn verify_runtime<R: MantleRuntime>(profile: &MantleProfile, runtime: &R) -> Por
         profile.limits.max_executable_bytes,
     )?;
     if executable != profile.runtime.executable_identity {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_executable_identity",
             "mantle.executable",
             "Mantle executable identity differs from the admitted profile",
@@ -354,7 +354,7 @@ fn verify_runtime<R: MantleRuntime>(profile: &MantleProfile, runtime: &R) -> Por
     }
     let plan = runtime.file_identity(&profile.runtime.plan_path, profile.limits.max_plan_bytes)?;
     if plan != profile.runtime.plan_identity {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_plan_identity",
             "mantle.plan",
             "Mantle plan identity differs from the admitted profile",
@@ -365,7 +365,7 @@ fn verify_runtime<R: MantleRuntime>(profile: &MantleProfile, runtime: &R) -> Por
         profile.limits.max_store_identity_bytes,
     )?;
     if store_identity != profile.runtime.store_identity {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_store_identity",
             "mantle.store",
             "Mantle native store identity differs from the admitted profile",
@@ -411,8 +411,4 @@ fn invocation(profile: &MantleProfile) -> ProcessInvocation {
             teardown_timeout_ms: profile.limits.teardown_timeout_milliseconds,
         },
     }
-}
-
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
 }

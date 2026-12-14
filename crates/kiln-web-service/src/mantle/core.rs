@@ -914,14 +914,7 @@ pub const fn is_doctor_cache_fresh(
 
 #[must_use]
 pub const fn outcome_label(outcome: BuildEvaluationOutcome) -> &'static str {
-    match outcome {
-        BuildEvaluationOutcome::Success => "success",
-        BuildEvaluationOutcome::Failed => "failed",
-        BuildEvaluationOutcome::Cancelled => "cancelled",
-        BuildEvaluationOutcome::TimedOut => "timed_out",
-        BuildEvaluationOutcome::ProviderError => "provider_error",
-        BuildEvaluationOutcome::Unknown => "unknown",
-    }
+    outcome.as_str()
 }
 
 #[must_use]

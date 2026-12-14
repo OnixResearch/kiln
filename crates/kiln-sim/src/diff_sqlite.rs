@@ -22,8 +22,7 @@ use kiln_ci_core::domain::{
 use kiln_ci_core::provider::CapabilityProfile;
 use kiln_ci_core::workflow::{
     WorkflowControlRequest, WorkflowEffectPlan, WorkflowLogChunk, WorkflowLogReadRequest,
-    WorkflowLogReference, WorkflowNode, WorkflowNodeObservation, WorkflowNodeState,
-    WorkflowObservation, WorkflowState,
+    WorkflowNode, WorkflowNodeObservation, WorkflowNodeState, WorkflowObservation, WorkflowState,
 };
 use kiln_fleet_core::admission::{
     AdmissionContext, AdmissionMutationKind, AdmissionRequest, admit_mutation,
@@ -64,8 +63,8 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
 use crate::fixture::{
-    EngineFixtureSpec, init_engine_fixture as init_shared_engine_fixture,
-    open_single_project_engine, pick_sim_agent, port_infra_failure,
+    EngineFixtureSpec, empty_log_chunk, init_engine_fixture as init_shared_engine_fixture,
+    open_single_project_engine, pick_sim_agent, port_external_ref, port_infra_failure,
 };
 use crate::rng::SimRng;
 use crate::world::{SimConfig, SimReport, SimWorld, check_invariants};
@@ -168,8 +167,7 @@ fn port_infra_err(code: &str, message: impl Into<String>) -> PortFailure {
 }
 
 fn port_ext_ref(provider: &str, kind: &str, id: &str) -> PortResult<ExternalRef> {
-    ExternalRef::new(provider, kind, id)
-        .map_err(|error| port_infra_err("fixture_ref", format!("{error:?}")))
+    port_external_ref(provider, kind, id, "fixture_ref")
 }
 
 fn build_port_observation(
@@ -348,19 +346,7 @@ impl WorkflowPort for DifferentialWorkflowPort {
     }
 
     fn read_log(&mut self, request: &WorkflowLogReadRequest) -> PortResult<WorkflowLogChunk> {
-        Ok(WorkflowLogChunk {
-            reference: WorkflowLogReference {
-                node_id: request.node_id.clone(),
-                stream: request.stream,
-                reference: port_ext_ref("lattice", "log", "diff-diag")?,
-                cursor: request.cursor,
-                bytes: 0,
-                truncated: false,
-                gap_before: false,
-                retained: true,
-            },
-            bytes: Vec::new(),
-        })
+        empty_log_chunk(request, "lattice", "log", "diff-diag", "fixture_ref")
     }
 }
 

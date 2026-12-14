@@ -10,7 +10,7 @@ use kiln_ci_core::gating::{
     LifecycleGateStage, validate_gate_effect_plan,
 };
 use kiln_provider_api::{PortFailure, PortResult};
-use kiln_types::{BoundedText, ContentId, Diagnostic};
+use kiln_types::{BoundedText, ContentId};
 
 use crate::profile::{CairnProfile, PINNED_CAIRN_REVISION};
 
@@ -34,7 +34,7 @@ pub(crate) fn lower_request(
         || plan.policy_identity != profile.runtime.policy_identity
         || !profile.supported_stages.contains(&plan.target.stage)
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "cairn_request_profile",
             "cairn.request",
             "Cairn gate plan differs from the admitted provider, policy, or stage",
@@ -43,7 +43,7 @@ pub(crate) fn lower_request(
     if plan.target.change.provider_namespace.as_str() != "cairn"
         || plan.target.change.native_kind.as_str() != "change"
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "cairn_request_target",
             "cairn.request.target",
             "Cairn gate target is not a Cairn change reference",
@@ -78,7 +78,7 @@ pub(crate) fn lower_request(
         target: ChangeGateTarget {
             change: Label::new(plan.target.change.native_id.as_str().to_string()).map_err(
                 |_| {
-                    domain(
+                    PortFailure::domain(
                         "cairn_request_change",
                         "cairn.request.target.change",
                         "Cairn change name does not fit the pinned contract",
@@ -89,7 +89,7 @@ pub(crate) fn lower_request(
         },
         tool: ToolCohort {
             source_revision: GitRevision::new(PINNED_CAIRN_REVISION.to_string()).map_err(|_| {
-                domain(
+                PortFailure::domain(
                     "cairn_request_revision",
                     "cairn.request.tool",
                     "Pinned Cairn revision does not fit the contract",
@@ -116,7 +116,7 @@ pub(crate) fn admitted_result(
 ) -> PortResult<GateEvaluationObservation> {
     validate_result(request, result).map_err(contract_error)?;
     if result.observation.findings.len() > profile.limits.max_findings {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "cairn_finding_bound",
             "cairn.result.findings",
             "Cairn result exceeds the selected finding bound",
@@ -260,7 +260,7 @@ fn text_identity(domain_tag: &str, value: &str) -> PortResult<Identity> {
         "Cairn identity input length is not representable",
     )?;
     Identity::new(format!("b3:{hex}")).map_err(|_| {
-        domain(
+        PortFailure::domain(
             "cairn_identity",
             "cairn.identity",
             "Kiln label identity does not fit the Cairn contract",
@@ -273,13 +273,9 @@ fn bounded(value: &str, max_bytes: usize, field: &'static str) -> PortResult<Bou
 }
 
 fn contract_error(_error: cairn_gate_contract::ContractError) -> PortFailure {
-    domain(
+    PortFailure::domain(
         "cairn_contract",
         "cairn.contract",
         "Cairn request or result failed contract admission",
     )
-}
-
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
 }

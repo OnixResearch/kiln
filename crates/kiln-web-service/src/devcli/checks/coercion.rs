@@ -3,11 +3,7 @@
 fn build_dispatch_options(
     pairs: &[(&'static str, &[&str])],
 ) -> Result<(String, String, serde_json::Value), String> {
-    let options: std::collections::BTreeMap<&str, Vec<String>> = pairs
-        .iter()
-        .map(|(key, values)| (*key, values.iter().map(|v| (*v).to_owned()).collect()))
-        .collect();
-    super::super::dispatch_body(&options)
+    super::super::dispatch_body(&super::option_map(pairs))
 }
 
 #[test]

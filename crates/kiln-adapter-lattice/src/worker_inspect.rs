@@ -266,22 +266,17 @@ pub struct OwnedUnknown {
     owner: String,
 }
 
-fn hash(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 fn reference(value: &str) -> bool {
-    value.strip_prefix("blake3:").is_some_and(hash)
+    value
+        .strip_prefix("blake3:")
+        .is_some_and(kiln_types::is_hex64)
 }
 
 fn admit(inventory: NativeInventory, digest: &str) -> Result<NativeInventory, String> {
     if inventory.schema != INVENTORY_SCHEMA
         || inventory.profile.schema != PROFILE_SCHEMA
         || inventory.profile.owner != "implementation_attempt"
-        || !hash(&inventory.profile.revision)
+        || !kiln_types::is_hex64(&inventory.profile.revision)
     {
         return Err("unsupported native Lattice inventory profile".into());
     }

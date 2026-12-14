@@ -20,14 +20,7 @@ pub(super) fn ok<T, E: core::fmt::Debug>(result: core::result::Result<T, E>) -> 
     }
 }
 
-pub(super) fn code<T: core::fmt::Debug>(
-    result: crate::types::CoreResult<T>,
-) -> alloc::string::String {
-    match result {
-        Ok(value) => unreachable!("expected refusal, got {value:?}"),
-        Err(error) => error.code,
-    }
-}
+pub(super) use crate::test_support::expect_refusal_code as code;
 
 pub(super) fn profile() -> crate::guard::nodes::HostOwnerProfile {
     let profile: crate::guard::nodes::HostOwnerProfile =

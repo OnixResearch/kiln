@@ -39,9 +39,9 @@ fn retained_intent_resume_matches_only_the_same_operation_scope() {
     resume.checks = id('e');
     resume.branch_operation = id('f');
     resume.integration_operation = id('0');
-    assert!(same_native_git_request(&resume, &plan));
+    assert!(resume.same_route(&plan));
     resume.remote_identity = id('0');
-    assert!(!same_native_git_request(&resume, &plan));
+    assert!(!resume.same_route(&plan));
 }
 
 use crate::admission::AdmissionCommand;

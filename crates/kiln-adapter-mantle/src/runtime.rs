@@ -11,7 +11,7 @@ use kiln_provider_api::{
     BoundedFileHashDiagnostics, InfrastructureFailure, PortFailure, PortResult,
     execute_bounded_clear_process, hash_bounded_file,
 };
-use kiln_types::{ContentId, Diagnostic};
+use kiln_types::ContentId;
 
 const MANTLE_FILE_HASH_DIAGNOSTICS: BoundedFileHashDiagnostics = BoundedFileHashDiagnostics {
     code_prefix: "mantle_file",
@@ -128,7 +128,7 @@ impl MantleRuntime for BoundedMantleRuntime {
 
     fn read_bounded_file(&self, path: &Path, max_bytes: usize) -> PortResult<Vec<u8>> {
         if !path.is_absolute() || max_bytes == 0 {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "mantle_file_bound",
                 "mantle.file",
                 "Mantle bounded file read requires an absolute path and a positive bound",
@@ -141,14 +141,14 @@ impl MantleRuntime for BoundedMantleRuntime {
             )
         })?;
         let max_bytes_u64 = u64::try_from(max_bytes).map_err(|_| {
-            domain(
+            PortFailure::domain(
                 "mantle_file_bound",
                 "mantle.file",
                 "Mantle file bound is not representable",
             )
         })?;
         if !metadata.is_file() || metadata.len() > max_bytes_u64 {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "mantle_file_bound",
                 "mantle.file",
                 "Mantle receipt file is not a bounded regular file",
@@ -161,7 +161,7 @@ impl MantleRuntime for BoundedMantleRuntime {
 
     fn prepare_directory(&self, path: &Path) -> PortResult<()> {
         if !path.is_absolute() {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "mantle_directory",
                 "mantle.directory",
                 "Mantle receipt directory must be absolute",
@@ -174,7 +174,7 @@ impl MantleRuntime for BoundedMantleRuntime {
             )
         })?;
         if !path.is_dir() {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "mantle_directory",
                 "mantle.directory",
                 "Mantle receipt directory is not a directory",
@@ -208,7 +208,7 @@ fn read_bounded_file(
     total_bound: usize,
 ) -> PortResult<(Vec<u8>, bool)> {
     if !path.is_absolute() || max_bytes == 0 || max_bytes > total_bound || offset > total_bound {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_log_bound",
             "mantle.log",
             "Mantle log request exceeds its admitted path or byte bounds",
@@ -224,21 +224,21 @@ fn read_bounded_file(
         .metadata()
         .map_err(|_| infrastructure("mantle_log_metadata", "Mantle log metadata is unavailable"))?;
     let total_bound_u64 = u64::try_from(total_bound).map_err(|_| {
-        domain(
+        PortFailure::domain(
             "mantle_log_bound",
             "mantle.log",
             "Mantle log total bound is not representable",
         )
     })?;
     if !metadata.is_file() || metadata.len() > total_bound_u64 {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_log_bound",
             "mantle.log",
             "Mantle log is not a bounded regular file",
         ));
     }
     let offset_u64 = u64::try_from(offset).map_err(|_| {
-        domain(
+        PortFailure::domain(
             "mantle_log_offset",
             "mantle.log.offset",
             "Mantle log offset is not representable",
@@ -263,10 +263,6 @@ fn read_bounded_file(
         .and_then(|value| u64::try_from(value).ok())
         .is_some_and(|value| value >= metadata.len());
     Ok((bytes, end))
-}
-
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
 }
 
 fn infrastructure(code: &str, message: &str) -> PortFailure {

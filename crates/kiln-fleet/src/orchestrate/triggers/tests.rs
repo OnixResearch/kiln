@@ -28,12 +28,7 @@ fn dbg<E: std::fmt::Debug>(error: E) -> String {
     format!("{error:?}")
 }
 
-fn at(value: &serde_json::Value, pointer: &str) -> serde_json::Value {
-    value
-        .pointer(pointer)
-        .cloned()
-        .unwrap_or(serde_json::Value::Null)
-}
+use crate::base::test_json_at as at;
 
 fn definition(value: serde_json::Value) -> Result<SchedulerDefinition, String> {
     serde_json::from_value(value).map_err(dbg)
@@ -122,11 +117,24 @@ fn code(error: &TriggerError) -> String {
     }
 }
 
+fn open_coordinator(
+    definitions: Vec<SchedulerDefinition>,
+    path: &std::path::Path,
+    capacity: Option<usize>,
+) -> Result<TriggerCoordinator, String> {
+    let state = Some(StateFile::new(path.to_path_buf()));
+    match capacity {
+        Some(cap) => TriggerCoordinator::open_with_capacity(definitions, state, cap),
+        None => TriggerCoordinator::open(definitions, state),
+    }
+    .map_err(dbg)
+}
+
 fn open_with(
     definitions: Vec<SchedulerDefinition>,
     path: &std::path::Path,
 ) -> Result<TriggerCoordinator, String> {
-    TriggerCoordinator::open(definitions, Some(StateFile::new(path.to_path_buf()))).map_err(dbg)
+    open_coordinator(definitions, path, None)
 }
 
 fn decision_for<'a>(
@@ -1086,12 +1094,7 @@ fn open_capped(
     definitions: Vec<SchedulerDefinition>,
     path: &std::path::Path,
 ) -> Result<TriggerCoordinator, String> {
-    TriggerCoordinator::open_with_capacity(
-        definitions,
-        Some(StateFile::new(path.to_path_buf())),
-        TEST_CAPACITY,
-    )
-    .map_err(dbg)
+    open_coordinator(definitions, path, Some(TEST_CAPACITY))
 }
 
 fn is_admitted(decision: &StartDecision) -> bool {

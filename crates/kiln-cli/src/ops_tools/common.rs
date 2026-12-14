@@ -511,3 +511,95 @@ mod tests {
         assert_eq!(sanitize_single_line("abcdef", 4), "abcd");
     }
 }
+
+#[cfg(test)]
+pub(super) mod test_helpers {
+    use std::env;
+    use std::fs;
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    static NEXT_TEST_TMP: AtomicUsize = AtomicUsize::new(1);
+
+    pub(crate) struct ScopedTempDir {
+        pub(crate) path: PathBuf,
+    }
+
+    impl ScopedTempDir {
+        pub(crate) fn new(suite: &str, tag: &str) -> Result<Self, String> {
+            let id = NEXT_TEST_TMP.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!("{suite}-{tag}-{}-{id}", std::process::id()));
+            fs::create_dir_all(&path).map_err(|e| format!("create temp dir: {e}"))?;
+            Ok(Self { path })
+        }
+    }
+
+    impl std::ops::Deref for ScopedTempDir {
+        type Target = std::path::Path;
+        fn deref(&self) -> &Self::Target {
+            self.path.as_path()
+        }
+    }
+
+    impl Drop for ScopedTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    pub(crate) struct MockTcpServer {
+        pub(crate) addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl MockTcpServer {
+        pub(crate) fn start(
+            poll_ms: u64,
+            mut on_conn: impl FnMut(&mut TcpStream) + Send + 'static,
+        ) -> Result<Self, String> {
+            let listener =
+                TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind mock server: {e}"))?;
+            let addr = listener
+                .local_addr()
+                .map_err(|e| format!("local_addr: {e}"))?;
+            listener
+                .set_nonblocking(true)
+                .map_err(|e| format!("nonblocking: {e}"))?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            on_conn(&mut stream);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(poll_ms));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Ok(Self {
+                addr,
+                stop,
+                handle: Some(handle),
+            })
+        }
+    }
+
+    impl Drop for MockTcpServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}

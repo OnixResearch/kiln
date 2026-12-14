@@ -14,18 +14,21 @@ fn unknown(code: &str) -> super::super::LayerState {
     }
 }
 
-fn blocked(layer: u32, code: &str) -> super::super::LayerGate {
-    super::super::LayerGate::Blocked {
-        layer,
-        code: code.to_string(),
+fn gate(layer: u32, code: &str, is_blocked: bool) -> super::super::LayerGate {
+    let code = code.to_string();
+    if is_blocked {
+        super::super::LayerGate::Blocked { layer, code }
+    } else {
+        super::super::LayerGate::Unknown { layer, code }
     }
 }
 
+fn blocked(layer: u32, code: &str) -> super::super::LayerGate {
+    gate(layer, code, true)
+}
+
 fn waiting(layer: u32, code: &str) -> super::super::LayerGate {
-    super::super::LayerGate::Unknown {
-        layer,
-        code: code.to_string(),
-    }
+    gate(layer, code, false)
 }
 
 type GateCase = (

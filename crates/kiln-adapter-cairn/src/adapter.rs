@@ -8,7 +8,7 @@ use kiln_ci_core::gating::{
     admit_gate_evaluation,
 };
 use kiln_provider_api::{GatePort, PortFailure, PortResult};
-use kiln_types::{Diagnostic, EffectId};
+use kiln_types::EffectId;
 
 use crate::machine::interpret_output;
 use crate::mapping::lower_request;
@@ -76,7 +76,7 @@ impl<R: CairnRuntime> CairnAdapter<R> {
             {
                 return Ok(());
             }
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "cairn_restore_conflict",
                 "cairn.evaluation",
                 "Restored Cairn evaluation conflicts with the recorded request",
@@ -102,7 +102,7 @@ impl<R: CairnRuntime> CairnAdapter<R> {
         let request = lower_request(&self.profile, plan)?;
         if let Some(record) = self.evaluations.get(&plan.effect_id) {
             if record.plan != *plan || record.request != request {
-                return Err(domain(
+                return Err(PortFailure::domain(
                     "cairn_evaluation_conflict",
                     "cairn.evaluation",
                     "Repeated Cairn evaluation differs from the recorded request",
@@ -131,7 +131,7 @@ impl<R: CairnRuntime> CairnAdapter<R> {
             )
         })?;
         if encoded_request.len() > self.profile.limits.max_request_bytes {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "cairn_request_bound",
                 "cairn.request",
                 "Cairn request exceeds the selected profile bound",
@@ -170,14 +170,14 @@ impl<R: CairnRuntime> GatePort for CairnAdapter<R> {
     fn reconcile(&mut self, plan: &GateEffectPlan) -> PortResult<GateEvaluationObservation> {
         let request = lower_request(&self.profile, plan)?;
         let record = self.evaluations.get(&plan.effect_id).ok_or_else(|| {
-            domain(
+            PortFailure::domain(
                 "cairn_evaluation_missing",
                 "cairn.evaluation",
                 "Cairn evaluation has no recorded outcome to reconcile",
             )
         })?;
         if record.plan != *plan || record.request != request {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "cairn_reconciliation_conflict",
                 "cairn.evaluation",
                 "Cairn reconciliation request differs from the recorded evaluation",
@@ -186,7 +186,7 @@ impl<R: CairnRuntime> GatePort for CairnAdapter<R> {
         if record.observation.outcome == GateEvaluationOutcome::Unknown
             && self.profile.rerun_policy != CairnRerunPolicy::Never
         {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "cairn_rerun_policy",
                 "cairn.evaluation",
                 "Cairn rerun policy is not supported by this contract cohort",
@@ -242,8 +242,4 @@ fn stage_name(stage: LifecycleGateStage) -> &'static str {
         LifecycleGateStage::Design => "design",
         LifecycleGateStage::Tasks => "tasks",
     }
-}
-
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
 }

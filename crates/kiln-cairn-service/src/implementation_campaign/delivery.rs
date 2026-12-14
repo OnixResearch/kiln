@@ -5,10 +5,10 @@ use kiln_impl_core::{
     AttemptPhase,
     campaign::{CampaignOperation, EffectState, MemberStage, RecoveryDisposition},
 };
-use kiln_types::ContentId;
 use kiln_implementer::{
     campaign::CampaignOwnerObservation, campaign_consumer::CanonicalCampaignLedgers,
 };
+use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -129,8 +129,7 @@ pub(super) fn validate(profile: &super::ImplementationCampaignDriveProfile) -> R
     }
     validate_secret_file(&selected.secret_file, selected.publisher.uid)?;
     if selected.publication_policy.base_branch.trim().is_empty()
-        || selected.publication_policy.base_branch.len()
-            > kiln_impl_core::MAX_BRANCH_BYTES
+        || selected.publication_policy.base_branch.len() > kiln_impl_core::MAX_BRANCH_BYTES
         || selected.publication_policy.title.trim().is_empty()
         || selected.publication_policy.title.len() > kiln_impl_core::MAX_TITLE_BYTES
         || selected.publication_policy.body.len() > kiln_impl_core::MAX_BODY_BYTES
@@ -636,15 +635,11 @@ fn ensure_publication_plan(
         .verification
         .as_ref()
         .ok_or("canonical verification is absent")?;
-    let handoff_id = kiln_impl_core::admit_candidate_handoff(work, attempt, handoff)
-        .map_err(super::show)?;
-    let verification_id = kiln_impl_core::admit_candidate_verification(
-        work,
-        attempt,
-        handoff,
-        verification,
-    )
-    .map_err(super::show)?;
+    let handoff_id =
+        kiln_impl_core::admit_candidate_handoff(work, attempt, handoff).map_err(super::show)?;
+    let verification_id =
+        kiln_impl_core::admit_candidate_verification(work, attempt, handoff, verification)
+            .map_err(super::show)?;
     let plan = if let Some(record) = &attempt.publication {
         let plan = record.plan.clone();
         if plan.base_branch != config.publication_policy.base_branch
@@ -665,10 +660,7 @@ fn ensure_publication_plan(
             .base
             .clone()
             .ok_or("verified handoff has no publication base")?;
-        let branch = kiln_impl_core::branch_for(
-            &work.identity().map_err(super::show)?,
-            attempt_id,
-        );
+        let branch = kiln_impl_core::branch_for(&work.identity().map_err(super::show)?, attempt_id);
         let plan = kiln_impl_core::PublicationPlan {
             schema: kiln_impl_core::PUBLICATION_SCHEMA.into(),
             work_identity: work.identity().map_err(super::show)?,
@@ -686,14 +678,10 @@ fn ensure_publication_plan(
             title: config.publication_policy.title.clone(),
             body: config.publication_policy.body.clone(),
         };
-        let enrollment: kiln_impl_core::Enrollment =
-            read_bounded_json(&config.enrollment)?;
+        let enrollment: kiln_impl_core::Enrollment = read_bounded_json(&config.enrollment)?;
         let mut owner =
             kiln_implementer::Implementer::open(&profile.implementation_database, enrollment)?;
-        profile.configure_authority(
-            &mut owner,
-            kiln_impl_core::grant::GrantRole::Publication,
-        )?;
+        profile.configure_authority(&mut owner, kiln_impl_core::grant::GrantRole::Publication)?;
         owner.prepare_publication(
             work,
             attempt_id,
@@ -718,8 +706,7 @@ fn ensure_publication_plan(
     let path = bound_path(profile, attempt_id, "publication");
     let bytes = serde_json::to_vec(&plan).map_err(super::text)?;
     if reconciliation {
-        let enrollment: kiln_impl_core::Enrollment =
-            read_bounded_json(&config.enrollment)?;
+        let enrollment: kiln_impl_core::Enrollment = read_bounded_json(&config.enrollment)?;
         let mut owner =
             kiln_implementer::Implementer::open(&profile.implementation_database, enrollment)?;
         if owner
@@ -836,15 +823,11 @@ fn ensure_native_request(
         .verification
         .as_ref()
         .ok_or("native-Git attempt has no canonical verification")?;
-    let handoff_id = kiln_impl_core::admit_candidate_handoff(work, attempt, handoff)
-        .map_err(super::show)?;
-    let verification_id = kiln_impl_core::admit_candidate_verification(
-        work,
-        attempt,
-        handoff,
-        verification,
-    )
-    .map_err(super::show)?;
+    let handoff_id =
+        kiln_impl_core::admit_candidate_handoff(work, attempt, handoff).map_err(super::show)?;
+    let verification_id =
+        kiln_impl_core::admit_candidate_verification(work, attempt, handoff, verification)
+            .map_err(super::show)?;
     let enrollment: kiln_impl_core::Enrollment = read_bounded_json(&config.enrollment)?;
     let mut owner =
         kiln_implementer::Implementer::open(&profile.implementation_database, enrollment)?;
@@ -856,10 +839,8 @@ fn ensure_native_request(
         .map_err(super::show)?;
     let remote_identity = kiln_adapter_git::native_publication::remote_identity(&config.remote)
         .map_err(super::text)?;
-    let branch = kiln_impl_core::branch_for(
-        &work.identity().map_err(super::show)?,
-        &attempt.identity,
-    );
+    let branch =
+        kiln_impl_core::branch_for(&work.identity().map_err(super::show)?, &attempt.identity);
     let observe = review_authority
         .ok_or("native-Git review authority observer is unconfigured in this context")?;
     let review = observe(
@@ -897,7 +878,7 @@ fn ensure_native_request(
         kiln_impl_core::native_integration_operation_id(&plan).map_err(super::show)?;
     if reconciliation {
         if let Some((retained, _)) = owner.native_git_plan(&attempt.identity)? {
-            if !same_native_plan_route(&plan, &retained) {
+            if !plan.same_route(&retained) {
                 return Err("native-Git replay policy differs from the retained operation; no new mutation is allowed".into());
             }
             let plan_identity = retained_identity(&mut owner, &attempt.identity)?;
@@ -1012,29 +993,6 @@ fn ensure_native_lifecycle_request(
         super::write_private_idempotently(&path, &bytes)?;
     }
     Ok(path)
-}
-
-fn same_native_plan_route(
-    a: &kiln_impl_core::NativeGitPlan,
-    b: &kiln_impl_core::NativeGitPlan,
-) -> bool {
-    a.schema == b.schema
-        && a.work_identity == b.work_identity
-        && a.work_revision == b.work_revision
-        && a.attempt == b.attempt
-        && a.fence == b.fence
-        && a.handoff == b.handoff
-        && a.verification == b.verification
-        && a.policy == b.policy
-        && a.repository == b.repository
-        && a.remote_identity == b.remote_identity
-        && a.provider_profile == b.provider_profile
-        && a.branch_expected_old == b.branch_expected_old
-        && a.branch_ref == b.branch_ref
-        && a.target_ref == b.target_ref
-        && a.expected_old_target == b.expected_old_target
-        && a.candidate == b.candidate
-        && a.tree == b.tree
 }
 
 fn retained_identity(
@@ -1219,15 +1177,9 @@ fn readback(
         .verification
         .as_ref()
         .ok_or("delivery readback lost canonical verification")?;
-    kiln_impl_core::admit_candidate_handoff(work_row, attempt, handoff)
+    kiln_impl_core::admit_candidate_handoff(work_row, attempt, handoff).map_err(super::show)?;
+    kiln_impl_core::admit_candidate_verification(work_row, attempt, handoff, verification)
         .map_err(super::show)?;
-    kiln_impl_core::admit_candidate_verification(
-        work_row,
-        attempt,
-        handoff,
-        verification,
-    )
-    .map_err(super::show)?;
     let (mut member, goal) = {
         let observer =
             kiln_implementer::campaign::CampaignObservation::open(&profile.campaign_database)?;
@@ -1389,8 +1341,7 @@ fn native_lifecycle_evidence(
     integration: Option<&ContentId>,
 ) -> Option<ContentId> {
     let config = profile.delivery.native_git.as_ref()?;
-    let enrollment: kiln_impl_core::Enrollment =
-        read_bounded_json(&config.enrollment).ok()?;
+    let enrollment: kiln_impl_core::Enrollment = read_bounded_json(&config.enrollment).ok()?;
     let mut owner =
         kiln_implementer::Implementer::open(&profile.implementation_database, enrollment).ok()?;
     let receipt = owner.native_cairn_lifecycle(attempt).ok()??;
@@ -1417,8 +1368,7 @@ fn github_lifecycle_evidence(
     let (binding_bytes, _, _) = lifecycle_inputs(profile, config, work, attempt, fence).ok()?;
     let binding: kiln_implementer::publication_effects::CairnLifecycleBinding =
         serde_json::from_slice(&binding_bytes).ok()?;
-    let enrollment: kiln_impl_core::Enrollment =
-        read_bounded_json(&config.enrollment).ok()?;
+    let enrollment: kiln_impl_core::Enrollment = read_bounded_json(&config.enrollment).ok()?;
     let mut owner =
         kiln_implementer::Implementer::open(&profile.implementation_database, enrollment).ok()?;
     let reservation = owner
@@ -1440,8 +1390,7 @@ pub(super) fn native_git_evidence(
     work: &ContentId,
 ) -> Option<ContentId> {
     let config = profile.delivery.native_git.as_ref()?;
-    let enrollment: kiln_impl_core::Enrollment =
-        read_bounded_json(&config.enrollment).ok()?;
+    let enrollment: kiln_impl_core::Enrollment = read_bounded_json(&config.enrollment).ok()?;
     let mut owner =
         kiln_implementer::Implementer::open(&profile.implementation_database, enrollment).ok()?;
     let current_policy = owner.admission_snapshot().ok()?.policy?.identity().ok()?;
@@ -1462,13 +1411,9 @@ pub(super) fn native_git_evidence(
     let verification = attempt_row.verification.as_ref()?;
     let handoff_id =
         kiln_impl_core::admit_candidate_handoff(work_row, attempt_row, handoff).ok()?;
-    let verification_id = kiln_impl_core::admit_candidate_verification(
-        work_row,
-        attempt_row,
-        handoff,
-        verification,
-    )
-    .ok()?;
+    let verification_id =
+        kiln_impl_core::admit_candidate_verification(work_row, attempt_row, handoff, verification)
+            .ok()?;
     if receipt.work_identity != *work
         || receipt.attempt != *attempt
         || receipt.work_revision != work_row.revision

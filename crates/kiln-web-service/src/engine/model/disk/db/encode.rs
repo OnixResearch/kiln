@@ -296,11 +296,9 @@ pub(super) fn encode_meta(
     let version = u64_to_i64(state.version, "state version")?;
     let automation_next_registration = i64::try_from(state.automation.next_registration)
         .map_err(|_| "automation next_registration overflow")?;
-    let automation_settings_json =
-        encode_json(&state.automation.settings, "automation settings")?;
+    let automation_settings_json = encode_json(&state.automation.settings, "automation settings")?;
     let automation_sources_json = encode_json(&state.automation.sources, "automation sources")?;
-    let automation_requests_json =
-        encode_json(&state.automation.requests, "automation requests")?;
+    let automation_requests_json = encode_json(&state.automation.requests, "automation requests")?;
     let automation_heads_json = encode_json(&state.automation.heads, "automation heads")?;
     let snapshots_json = encode_json(&state.snapshots, "snapshots")?;
 
@@ -338,10 +336,7 @@ pub(super) fn encode_meta(
     })
 }
 
-fn encode_run(
-    run_id: &str,
-    run: &crate::engine::model::RunRecord,
-) -> Result<EncodedRun, String> {
+fn encode_run(run_id: &str, run: &crate::engine::model::RunRecord) -> Result<EncodedRun, String> {
     let ordinal = u64_to_i64(run.ordinal, "run ordinal")?;
     let pipeline_identity = run.pipeline_identity.as_str().to_owned();
     let source_json = encode_json(&run.source, "run source")?;
@@ -533,10 +528,7 @@ fn encode_notification_row(input: NotificationInput<'_>) -> Result<EncodedNotifi
     })
 }
 
-fn encode_feed(
-    feed_id: &str,
-    sub: &crate::feeds::FeedSubscription,
-) -> Result<EncodedFeed, String> {
+fn encode_feed(feed_id: &str, sub: &crate::feeds::FeedSubscription) -> Result<EncodedFeed, String> {
     let fetched_at_ms = opt_u64_to_i64(sub.fetched_at_ms, "feed fetched_at_ms")?;
     let last_success_ms = opt_u64_to_i64(sub.last_success_ms, "feed last_success_ms")?;
     let failures = i64::from(sub.failures);

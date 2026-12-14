@@ -120,6 +120,22 @@ pub(super) fn json_get(path: String) -> Result<Option<super::DispatchRoute>, Str
     }))
 }
 
+pub(super) type RouteHandler =
+    fn(&str, &serde_json::Value) -> Result<Option<super::DispatchRoute>, String>;
+
+pub(super) fn dispatch_first(
+    name: &str,
+    arguments: &serde_json::Value,
+    handlers: &[RouteHandler],
+) -> Result<Option<super::DispatchRoute>, String> {
+    for handler in handlers {
+        if let Some(route) = handler(name, arguments)? {
+            return Ok(Some(route));
+        }
+    }
+    Ok(None)
+}
+
 pub(super) fn json_post(
     path: String,
     body: serde_json::Value,

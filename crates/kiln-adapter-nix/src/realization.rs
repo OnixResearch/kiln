@@ -12,7 +12,6 @@ use kiln_ci_core::discovery::{
     BuildProfile, CacheReadPolicy, LogicalStoreEndpoint, PublishAuthorization, RealizationKey,
     RealizationOutcome, RealizationProvenance, RealizedOutputFact,
 };
-use kiln_types::Diagnostic;
 use kiln_nix_store::cache::{CacheProjection, verify_cache_read_facts};
 use kiln_provider_api::{PortFailure, PortResult};
 use serde::{Deserialize, Serialize};
@@ -98,16 +97,17 @@ impl BinaryCacheReader for StoreFactCacheReader {
         output: &RealizedOutputFact,
     ) -> PortResult<Vec<String>> {
         if !cache_read.allows_substituter(substituter_uri) {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_realize_untrusted_substituter",
                 "nix.realize.substituter",
                 "substituted output came from a binary cache outside the build profile's read policy",
             ));
         }
-        let projection = CacheProjection::from_realized_outputs(store_dir, std::slice::from_ref(output))
-            .map_err(PortFailure::Domain)?;
+        let projection =
+            CacheProjection::from_realized_outputs(store_dir, std::slice::from_ref(output))
+                .map_err(PortFailure::Domain)?;
         let product = projection.products.first().ok_or_else(|| {
-            domain(
+            PortFailure::domain(
                 "nix_realize_projection_empty",
                 "nix.realize.output",
                 "read-only cache projection produced no product record",
@@ -127,7 +127,7 @@ impl BinaryCachePublisher for ReadOnlyCachePublisher {
         _authorization: &PublishAuthorization,
         _output: &RealizedOutputFact,
     ) -> PortResult<CacheUploadReceipt> {
-        Err(domain(
+        Err(PortFailure::domain(
             "cache_publish_denied_read_only",
             "nix.realize.cache_publish",
             "read-only cache publisher cannot sign or upload store objects",
@@ -192,13 +192,8 @@ where
         key: &RealizationKey,
         system: &str,
     ) -> PortResult<RealizationOutcome> {
-        let available = self
-            .daemon
-            .available_systems(&self.profile.logical_store)?;
-        if let Err(unavailable) = self
-            .profile
-            .check_system_capacity(key, system, &available)
-        {
+        let available = self.daemon.available_systems(&self.profile.logical_store)?;
+        if let Err(unavailable) = self.profile.check_system_capacity(key, system, &available) {
             return Ok(*unavailable);
         }
 
@@ -219,7 +214,10 @@ where
             Err(other) => return Err(other),
         };
 
-        if let Err(diagnostic) = report.output.validate(&self.profile.logical_store.store_dir) {
+        if let Err(diagnostic) = report
+            .output
+            .validate(&self.profile.logical_store.store_dir)
+        {
             return Ok(RealizationOutcome::BuildFailed {
                 key: key.clone(),
                 system: system.to_string(),
@@ -283,7 +281,7 @@ where
         outcome: &RealizationOutcome,
     ) -> PortResult<CacheUploadReceipt> {
         let RealizationOutcome::Realized { system, output, .. } = outcome else {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_realize_publish_non_realized",
                 "nix.realize.publish",
                 "only verified realized outputs may be published to a binary cache",
@@ -293,13 +291,8 @@ where
             .profile
             .authorize_cache_publication(system)
             .map_err(PortFailure::Domain)?;
-        self.cache_publisher
-            .sign_and_upload(&authorization, output)
+        self.cache_publisher.sign_and_upload(&authorization, output)
     }
-}
-
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
 }
 
 #[cfg(test)]
@@ -313,8 +306,8 @@ mod tests {
         RealizationProvenance, RealizedOutputFact, StreamDiscoveryBounds, WireAttributeRecord,
         WireCompletionMarker, WireDiscoveryEvent, reduce_sealed_gate,
     };
-    use kiln_types::{Alias, BLAKE3_HEX_BYTES, ContentId, ExternalRef, ProviderProfileId};
     use kiln_provider_api::PortResult;
+    use kiln_types::{Alias, BLAKE3_HEX_BYTES, ContentId, ExternalRef, ProviderProfileId};
     use nix_derivation::StorePath;
 
     use super::{
@@ -348,7 +341,7 @@ mod tests {
                 .get(&(key.clone(), system.to_string()))
                 .cloned()
                 .ok_or_else(|| {
-                    super::domain(
+                    super::PortFailure::domain(
                         "fake_daemon_missing",
                         "nix.daemon",
                         "no fixture realization configured for key",
@@ -375,7 +368,11 @@ mod tests {
                 cache_uri: authorization.cache_uri().to_string(),
                 store_path: output.store_path.clone(),
                 nar_sha256: output.nar_sha256.clone(),
-                signing_key_id: authorization.signing_key_ref().native_id.as_str().to_string(),
+                signing_key_id: authorization
+                    .signing_key_ref()
+                    .native_id
+                    .as_str()
+                    .to_string(),
             })
         }
     }
@@ -623,16 +620,8 @@ mod tests {
         let mut reducer = DiscoveryReducer::new(src, StreamDiscoveryBounds::DEFAULT)
             .unwrap_or_else(|_| unreachable!());
         for (sys, drv_path, out_path) in [
-            (
-                "x86_64-linux",
-                x86_drv,
-                valid_store_path(20, "x86-out"),
-            ),
-            (
-                "aarch64-linux",
-                arm_drv,
-                valid_store_path(21, "arm-out"),
-            ),
+            ("x86_64-linux", x86_drv, valid_store_path(20, "x86-out")),
+            ("aarch64-linux", arm_drv, valid_store_path(21, "arm-out")),
         ] {
             let _ = reducer
                 .push_event(WireDiscoveryEvent::Attribute(WireAttributeRecord {

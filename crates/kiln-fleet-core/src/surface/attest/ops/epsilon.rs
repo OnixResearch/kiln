@@ -74,14 +74,15 @@ pub fn prove_work_promote_fleet(
     work_id: &str,
     repository: &str,
 ) -> Result<VerifiedWorkPromoteFleet, crate::surface::attest::ActionBlock> {
-    let (repository, work_id) =
-        crate::surface::attest::primer::epsilon::prove_work_target(auth, work_id, repository)?;
-    Ok(crate::surface::attest::VerifiedAction::new(
-        WorkPromoteFleetPayload {
+    crate::surface::attest::primer::epsilon::prove_work_target_action(
+        auth,
+        work_id,
+        repository,
+        |work_id, repository| WorkPromoteFleetPayload {
             work_id,
             repository,
         },
-    ))
+    )
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -97,12 +98,13 @@ pub fn prove_work_cancel(
     work_id: &str,
     repository: &str,
 ) -> Result<VerifiedWorkCancel, crate::surface::attest::ActionBlock> {
-    let (repository, work_id) =
-        crate::surface::attest::primer::epsilon::prove_work_target(auth, work_id, repository)?;
-    Ok(crate::surface::attest::VerifiedAction::new(
-        WorkCancelPayload {
+    crate::surface::attest::primer::epsilon::prove_work_target_action(
+        auth,
+        work_id,
+        repository,
+        |work_id, repository| WorkCancelPayload {
             work_id,
             repository,
         },
-    ))
+    )
 }

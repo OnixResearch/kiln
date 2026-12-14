@@ -9,7 +9,7 @@ use kiln_impl_core::{
     SourceStatusReceipt, WorkLedger,
 };
 use kiln_types::{ContentId, ExternalRef};
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::TransactionBehavior;
 use serde::{Deserialize, Serialize};
 
 use crate::{ATTEMPT_KIND, Implementer, WORK_KIND, load, save, text};
@@ -570,21 +570,17 @@ fn load_effect(
     transaction: &rusqlite::Transaction<'_>,
     key: &str,
 ) -> Result<Option<(PublicationEffectReservation, u64)>, String> {
-    let row: Option<(i64, Vec<u8>)> = transaction
-        .query_row(
-            "SELECT version, bytes FROM implementation_state WHERE kind = ?1",
-            params![key],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(text)?;
-    row.map(|(version, bytes)| {
-        let version = u64::try_from(version)
-            .map_err(|_| "publication effect has a negative stored version".to_string())?;
-        let value = serde_json::from_slice(&bytes).map_err(text)?;
-        Ok((value, version))
-    })
-    .transpose()
+    let Some((version, bytes)) = crate::ledger_access::query_versioned_blob(
+        transaction,
+        "SELECT version, bytes FROM implementation_state WHERE kind = ?1",
+        key,
+        Some("publication effect has a negative stored version"),
+    )?
+    else {
+        return Ok(None);
+    };
+    let value = serde_json::from_slice(&bytes).map_err(text)?;
+    Ok(Some((value, version)))
 }
 
 fn diagnostic(error: kiln_types::Diagnostic) -> String {

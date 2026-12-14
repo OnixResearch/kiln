@@ -466,10 +466,9 @@ fn generate_port_instance_id() -> String {
 }
 
 fn validate_safe_token(field: &str, value: &str) -> Result<(), String> {
-    if !crate::base::is_safe_cli_token(value, MAX_SUBPROCESS_TOKEN_BYTES) {
-        return Err(format!("speculative_port_invalid_{field}: unsafe token"));
-    }
-    Ok(())
+    crate::base::require_safe_cli_token(value, MAX_SUBPROCESS_TOKEN_BYTES, || {
+        format!("speculative_port_invalid_{field}: unsafe token")
+    })
 }
 
 fn truncate_utf8_summary(bytes: &[u8]) -> String {

@@ -91,8 +91,8 @@ pub fn verify_coevolution_receipt(
     receipt: &LatticeCoevolutionReceipt,
     required_repos: &[CoevolutionRepoKind],
 ) -> CoevolutionReceiptVerdict {
-    if !is_valid_blake3_hex(&receipt.workflow_identity_blake3)
-        || !is_valid_blake3_hex(&receipt.cassette_blake3)
+    if !kiln_types::is_hex64(&receipt.workflow_identity_blake3)
+        || !kiln_types::is_hex64(&receipt.cassette_blake3)
     {
         return CoevolutionReceiptVerdict::InvalidDigest;
     }
@@ -106,7 +106,7 @@ pub fn verify_coevolution_receipt(
         if seen.contains_key(&arm.repo) {
             return CoevolutionReceiptVerdict::DuplicateRepo(arm.repo);
         }
-        if !is_valid_blake3_hex(&arm.receipt_blake3) || arm.commit_sha.trim().is_empty() {
+        if !kiln_types::is_hex64(&arm.receipt_blake3) || arm.commit_sha.trim().is_empty() {
             return CoevolutionReceiptVerdict::InvalidDigest;
         }
         if !arm.passed {
@@ -125,36 +125,26 @@ pub fn verify_coevolution_receipt(
     CoevolutionReceiptVerdict::Verified { aggregate_digest }
 }
 
-fn is_valid_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LEN
-        && value
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn update_length_prefixed(hasher: &mut blake3::Hasher, field: &str) {
-    let bytes = field.as_bytes();
-    let len = bytes.len() as u64;
-    hasher.update(&len.to_le_bytes());
-    hasher.update(bytes);
-}
-
 fn compute_aggregate_digest(
     receipt: &LatticeCoevolutionReceipt,
     canonical_arms: &BTreeMap<CoevolutionRepoKind, &CoevolutionArmProof>,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
-    update_length_prefixed(&mut hasher, COEVOLUTION_RECEIPT_DOMAIN);
-    update_length_prefixed(&mut hasher, &receipt.workflow_identity_blake3);
-    update_length_prefixed(&mut hasher, &receipt.cassette_blake3);
+    for field in [
+        COEVOLUTION_RECEIPT_DOMAIN,
+        &receipt.workflow_identity_blake3,
+        &receipt.cassette_blake3,
+    ] {
+        kiln_ci_core::preview::update_len_prefixed_le(&mut hasher, field.as_bytes());
+    }
 
     let arm_count = canonical_arms.len() as u64;
     hasher.update(&arm_count.to_le_bytes());
 
     for (repo, arm) in canonical_arms {
-        update_length_prefixed(&mut hasher, repo.as_str());
-        update_length_prefixed(&mut hasher, &arm.commit_sha);
-        update_length_prefixed(&mut hasher, &arm.receipt_blake3);
+        for field in [repo.as_str(), &arm.commit_sha, &arm.receipt_blake3] {
+            kiln_ci_core::preview::update_len_prefixed_le(&mut hasher, field.as_bytes());
+        }
         hasher.update(&[u8::from(arm.passed)]);
     }
 
@@ -212,7 +202,7 @@ mod tests {
         match verdict_a {
             CoevolutionReceiptVerdict::Verified { aggregate_digest } => {
                 assert_eq!(aggregate_digest.len(), BLAKE3_HEX_LEN);
-                assert!(is_valid_blake3_hex(&aggregate_digest));
+                assert!(kiln_types::is_hex64(&aggregate_digest));
             }
             other => {
                 assert!(other.is_verified(), "expected Verified, got {other:?}");
@@ -282,7 +272,9 @@ mod tests {
     #[test]
     fn rejects_duplicate_repo() {
         let mut receipt = valid_receipt();
-        receipt.arms.push(arm(CoevolutionRepoKind::Mantle, 'f', true));
+        receipt
+            .arms
+            .push(arm(CoevolutionRepoKind::Mantle, 'f', true));
 
         let verdict = verify_coevolution_receipt(&receipt, &[CoevolutionRepoKind::Mantle]);
         assert_eq!(

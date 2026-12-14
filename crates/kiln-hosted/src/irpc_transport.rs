@@ -199,10 +199,11 @@ impl HostedIrpcProtocol {
     /// Construct a new `irpc` protocol handler backed by `service`.
     #[must_use]
     pub fn new(service: Arc<Mutex<crate::service::Service>>) -> Self {
+        let (connections, in_flight) = crate::transport::new_protocol_guards();
         Self {
             service,
-            connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
-            in_flight: Arc::new(InFlightTracker::new()),
+            connections,
+            in_flight,
         }
     }
 }

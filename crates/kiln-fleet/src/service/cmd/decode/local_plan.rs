@@ -321,7 +321,7 @@ pub(super) fn read_local_input(
     }
 }
 
-pub(super) fn run_local_plan(
+pub(in crate::service::cmd) fn run_local_plan(
     arguments: &[String],
     command: &str,
     io_error_code: &str,
@@ -338,15 +338,4 @@ pub(super) fn run_local_plan(
         }
         Err(error) => Ok(super::super::transport::refused(&error)),
     }
-}
-
-pub(in crate::service::cmd) fn run_placement_plan_local(
-    arguments: &[String],
-) -> Result<i32, super::super::args::Usage> {
-    run_local_plan(
-        arguments,
-        "placement-plan",
-        "fleet_placement_io",
-        evaluate_placement_plan_local,
-    )
 }

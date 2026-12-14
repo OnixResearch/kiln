@@ -275,22 +275,16 @@ pub(crate) fn canonical_store_identity_bytes(
 /// Pure default limits for live host Mantle builds.
 pub(crate) const fn default_live_limits() -> MantleAdapterLimits {
     MantleAdapterLimits {
-        max_required_products: 32,
-        max_products: 64,
-        max_logs: 64,
-        max_metrics: 64,
-        max_request_bytes: 1_048_576,
         max_result_bytes: MAX_REPORT_BYTES,
         max_stderr_bytes: MAX_STDERR_BYTES,
         max_log_bytes: MAX_LOG_BYTES,
         max_executable_bytes: MAX_EXECUTABLE_BYTES,
         max_plan_bytes: MAX_PLAN_BYTES,
         max_store_identity_bytes: MAX_STORE_IDENTITY_BYTES,
-        max_in_flight: 4,
-        stdin_max_bytes: 1,
         timeout_milliseconds: BUILD_TIMEOUT_MS,
         poll_interval_milliseconds: POLL_INTERVAL_MS,
         teardown_timeout_milliseconds: TEARDOWN_TIMEOUT_MS,
+        ..MantleAdapterLimits::host_defaults()
     }
 }
 

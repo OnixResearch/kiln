@@ -198,13 +198,9 @@ impl crate::engine::Engine {
                 crate::engine::Role::Worker,
                 Some("cache"),
                 Some(operation @ ("restore" | "publish")),
-            ) => self.plan_cache_request_refresh(
-                principal.role,
-                &principal.id,
-                id,
-                operation,
-                body,
-            ),
+            ) => {
+                self.plan_cache_request_refresh(principal.role, &principal.id, id, operation, body)
+            }
             (crate::engine::Role::Operator, Some("reconcile"), None) => {
                 self.plan_reconcile_refresh(id, body)
             }
@@ -259,7 +255,8 @@ impl crate::engine::Engine {
         let outcome = view.outcome;
         let phase = view.phase.clone();
         let error_code = view.error_code.clone();
-        let is_still_unknown = outcome == kiln_ci_core::domain::Outcome::Unknown || phase == "unknown";
+        let is_still_unknown =
+            outcome == kiln_ci_core::domain::Outcome::Unknown || phase == "unknown";
         let is_reconciled = !is_still_unknown && !was_waiting && !was_engine_owned;
         let note = reconcile_note(
             is_still_unknown,

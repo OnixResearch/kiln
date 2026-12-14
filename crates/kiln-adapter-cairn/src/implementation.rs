@@ -9,8 +9,8 @@ use kiln_impl_core::{
     AcceptanceObligation, IMPLEMENTATION_WORK_SCHEMA, ImplementationWork, MAX_MINUTES_PER_ATTEMPT,
     SourceRef, TerminalPolicy, WorkBudget, WorkSourceKind,
 };
-use kiln_types::{ContentId, DEFAULT_MAX_ID_BYTES, Diagnostic, ExternalRef};
 use kiln_provider_api::{PortFailure, PortResult};
+use kiln_types::{ContentId, DEFAULT_MAX_ID_BYTES, ExternalRef};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -63,35 +63,35 @@ pub fn admit_cairn_snapshot(
 ) -> PortResult<CairnSnapshotAdmission> {
     admit_policy(policy)?;
     if bytes.is_empty() || bytes.len() > MAXIMUM_SNAPSHOT_BYTES {
-        return Err(refusal(
+        return Err(PortFailure::domain(
             "cairn_snapshot_bound",
             "snapshot",
             "Cairn snapshot is empty or exceeds its byte bound",
         ));
     }
     let value: Value = serde_json::from_slice(bytes).map_err(|_| {
-        refusal(
+        PortFailure::domain(
             "cairn_snapshot_json",
             "snapshot",
             "Cairn snapshot is not valid JSON",
         )
     })?;
     let object = value.as_object().ok_or_else(|| {
-        refusal(
+        PortFailure::domain(
             "cairn_snapshot_shape",
             "snapshot",
             "Cairn snapshot must be an object",
         )
     })?;
     if object.get("schema").and_then(Value::as_str) != Some(CAIRN_IMPLEMENTATION_SCHEMA) {
-        return Err(refusal(
+        return Err(PortFailure::domain(
             "cairn_snapshot_schema",
             "snapshot.schema",
             "Cairn snapshot schema is unsupported",
         ));
     }
     if object.get("complete").and_then(Value::as_bool) != Some(true) {
-        return Err(refusal(
+        return Err(PortFailure::domain(
             "cairn_snapshot_incomplete",
             "snapshot.complete",
             "Cairn snapshot is incomplete",
@@ -101,21 +101,21 @@ pub fn admit_cairn_snapshot(
         .get("outcome")
         .and_then(Value::as_str)
         .ok_or_else(|| {
-            refusal(
+            PortFailure::domain(
                 "cairn_snapshot_outcome",
                 "snapshot.outcome",
                 "Cairn snapshot outcome is missing",
             )
         })?;
     if outcome == "incomplete_limit" {
-        return Err(refusal(
+        return Err(PortFailure::domain(
             "cairn_snapshot_incomplete",
             "snapshot.outcome",
             "Cairn snapshot enumeration was bounded before completion",
         ));
     }
     if !matches!(outcome, "ready" | "blocked" | "empty" | "completion_only") {
-        return Err(refusal(
+        return Err(PortFailure::domain(
             "cairn_snapshot_outcome",
             "snapshot.outcome",
             "Cairn snapshot outcome is unsupported",
@@ -125,7 +125,7 @@ pub fn admit_cairn_snapshot(
         .get("changes")
         .and_then(Value::as_array)
         .ok_or_else(|| {
-            refusal(
+            PortFailure::domain(
                 "cairn_snapshot_changes",
                 "snapshot.changes",
                 "Cairn snapshot changes are missing",
@@ -135,28 +135,28 @@ pub fn admit_cairn_snapshot(
         .get("selection")
         .and_then(Value::as_array)
         .ok_or_else(|| {
-            refusal(
+            PortFailure::domain(
                 "cairn_snapshot_selection",
                 "snapshot.selection",
                 "Cairn snapshot selection is missing",
             )
         })?;
     if selection.len() > MAXIMUM_SELECTION {
-        return Err(refusal(
+        return Err(PortFailure::domain(
             "cairn_snapshot_selection",
             "snapshot.selection",
             "Cairn snapshot selection exceeds its bound",
         ));
     }
     if outcome == "ready" && selection.is_empty() {
-        return Err(refusal(
+        return Err(PortFailure::domain(
             "cairn_snapshot_selection",
             "snapshot.selection",
             "ready Cairn snapshot has no selected unit",
         ));
     }
     if outcome != "ready" && !selection.is_empty() {
-        return Err(refusal(
+        return Err(PortFailure::domain(
             "cairn_snapshot_selection",
             "snapshot.selection",
             "non-ready Cairn snapshot selected work",
@@ -351,7 +351,7 @@ fn admit_policy(policy: &CairnImplementationPolicy) -> PortResult<()> {
         || policy.budget.minutes_per_attempt == 0
         || policy.budget.minutes_per_attempt > MAX_MINUTES_PER_ATTEMPT
     {
-        return Err(refusal(
+        return Err(PortFailure::domain(
             "cairn_implementation_policy",
             "policy",
             "Cairn implementation policy is incomplete or exceeds a bound",
@@ -364,7 +364,7 @@ fn admit_policy(policy: &CairnImplementationPolicy) -> PortResult<()> {
             || obligation.statement.len() > 4_096
             || !ids.insert(&obligation.id)
         {
-            return Err(refusal(
+            return Err(PortFailure::domain(
                 "cairn_implementation_acceptance",
                 "policy.acceptance",
                 "Cairn acceptance obligations are malformed or duplicated",
@@ -377,7 +377,7 @@ fn admit_policy(policy: &CairnImplementationPolicy) -> PortResult<()> {
             || path.chars().any(char::is_control)
             || path.split('/').any(|part| matches!(part, "" | "." | ".."))
         {
-            return Err(refusal(
+            return Err(PortFailure::domain(
                 "cairn_implementation_path",
                 "policy.permitted_paths",
                 "Cairn permitted path is not repository-relative",
@@ -419,11 +419,7 @@ fn bounded_external_unit_id(native_id: &str) -> PortResult<String> {
 }
 
 fn invalid_selection(message: &str) -> PortFailure {
-    refusal("cairn_snapshot_selection", "snapshot.selection", message)
-}
-
-fn refusal(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
+    PortFailure::domain("cairn_snapshot_selection", "snapshot.selection", message)
 }
 
 #[cfg(test)]

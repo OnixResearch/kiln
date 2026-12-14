@@ -1,28 +1,19 @@
 //! Armor and behavior tests for `kiln disk-gc`.
 
 use super::*;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 const HOURS: u64 = SECS_PER_HOUR;
 
-struct TestDir {
-    path: PathBuf,
-}
+struct TestDir(crate::ops_tools::common::test_helpers::ScopedTempDir);
 
 impl TestDir {
     fn new(prefix: &str) -> Result<Self, String> {
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "kiln-disk-gc-test-{prefix}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).map_err(|e| format!("create test dir: {e}"))?;
-        Ok(Self { path })
+        crate::ops_tools::common::test_helpers::ScopedTempDir::new("kiln-disk-gc-test", prefix)
+            .map(Self)
     }
 
     fn mkdir_with_file(&self, name: &str) -> Result<PathBuf, String> {
-        let dir = self.path.join(name);
+        let dir = self.0.path.join(name);
         fs::create_dir_all(dir.join("debug")).map_err(|e| e.to_string())?;
         fs::write(dir.join("debug").join("artifact.rlib"), b"0123456789")
             .map_err(|e| e.to_string())?;
@@ -30,9 +21,10 @@ impl TestDir {
     }
 }
 
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+impl std::ops::Deref for TestDir {
+    type Target = crate::ops_tools::common::test_helpers::ScopedTempDir;
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
@@ -89,10 +81,8 @@ fn root_rejects_filesystem_root_and_low_min_age() {
         AllowedRoot::new(Path::new("/"), TMP_SAFE_PATTERNS, 24 * HOURS).err(),
         Some(GcRefusal::RootIsFilesystemRoot)
     );
-    let dir = TestDir::new("low-age").unwrap_or_else(|_| TestDir {
-        path: PathBuf::from("/tmp"),
-    });
-    let dir = dir.path.as_path();
+    let dir = TestDir::new("low-age");
+    let dir = dir.as_ref().map_or(Path::new("/tmp"), |d| d.path.as_path());
     assert_eq!(
         AllowedRoot::new(dir, TMP_SAFE_PATTERNS, 0).err(),
         Some(GcRefusal::MinAgeTooLow)

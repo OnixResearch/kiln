@@ -30,6 +30,30 @@ pub struct NativeGitPlan {
     pub integration_operation: crate::types::ContentId,
 }
 
+impl NativeGitPlan {
+    /// Return `true` when both plans target the exact same native Git route and inputs.
+    #[must_use]
+    pub fn same_route(&self, other: &Self) -> bool {
+        self.schema == other.schema
+            && self.work_identity == other.work_identity
+            && self.work_revision == other.work_revision
+            && self.attempt == other.attempt
+            && self.fence == other.fence
+            && self.handoff == other.handoff
+            && self.verification == other.verification
+            && self.policy == other.policy
+            && self.repository == other.repository
+            && self.remote_identity == other.remote_identity
+            && self.provider_profile == other.provider_profile
+            && self.branch_expected_old == other.branch_expected_old
+            && self.branch_ref == other.branch_ref
+            && self.target_ref == other.target_ref
+            && self.expected_old_target == other.expected_old_target
+            && self.candidate == other.candidate
+            && self.tree == other.tree
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NativeGitPhase {

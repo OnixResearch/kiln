@@ -349,23 +349,21 @@ fn build_speculative_response(
     response
 }
 
+fn evaluate_local_plan<I>(
+    raw_json: &str,
+    parse: impl FnOnce(&str) -> Result<I, RolloutPlanEvalError>,
+    evaluate: impl FnOnce(I) -> Result<serde_json::Value, RolloutPlanEvalError>,
+) -> Result<serde_json::Value, serde_json::Value> {
+    let input = parse(raw_json).map_err(|error| error.body)?;
+    evaluate(input).map_err(|error| error.body)
+}
+
 pub(crate) fn evaluate_speculative_plan_local(
     raw_json: &str,
 ) -> Result<serde_json::Value, serde_json::Value> {
-    let input = parse_speculative_plan_str(raw_json).map_err(|error| error.body)?;
-    evaluate_speculative_plan_parsed(&input, LOCAL_SPECULATIVE_SCHEMA, None)
-        .map_err(|error| error.body)
-}
-
-pub(in crate::service::cmd) fn run_speculative_plan_local(
-    arguments: &[String],
-) -> Result<i32, super::super::args::Usage> {
-    super::local_plan::run_local_plan(
-        arguments,
-        "speculative-plan",
-        "fleet_speculative_io",
-        evaluate_speculative_plan_local,
-    )
+    evaluate_local_plan(raw_json, parse_speculative_plan_str, |input| {
+        evaluate_speculative_plan_parsed(&input, LOCAL_SPECULATIVE_SCHEMA, None)
+    })
 }
 
 pub(crate) fn parse_canary_plan_body(body: &[u8]) -> Result<CanaryPlanInput, RolloutPlanEvalError> {
@@ -553,19 +551,9 @@ pub(crate) fn evaluate_canary_plan_parsed(
 pub(crate) fn evaluate_canary_plan_local(
     raw_json: &str,
 ) -> Result<serde_json::Value, serde_json::Value> {
-    let input = parse_canary_plan_str(raw_json).map_err(|error| error.body)?;
-    evaluate_canary_plan_parsed(input, LOCAL_CANARY_SCHEMA, None).map_err(|error| error.body)
-}
-
-pub(in crate::service::cmd) fn run_canary_plan_local(
-    arguments: &[String],
-) -> Result<i32, super::super::args::Usage> {
-    super::local_plan::run_local_plan(
-        arguments,
-        "canary-plan",
-        "fleet_canary_io",
-        evaluate_canary_plan_local,
-    )
+    evaluate_local_plan(raw_json, parse_canary_plan_str, |input| {
+        evaluate_canary_plan_parsed(input, LOCAL_CANARY_SCHEMA, None)
+    })
 }
 
 fn strip_live_flag(arguments: &[String]) -> Result<Vec<String>, super::super::args::Usage> {
@@ -819,28 +807,41 @@ fn run_local_or_live_plan(
     }
 }
 
-pub(in crate::service::cmd) fn run_speculative_plan(
+pub(in crate::service::cmd) fn run_rollout_plan(
+    is_canary: bool,
     arguments: &[String],
 ) -> Result<i32, super::super::args::Usage> {
-    run_local_or_live_plan(
-        arguments,
-        "speculative-plan",
-        "speculative-plan requires --local --input <PATH> or --live --rev <REV> [--arch <ARCHES>] [--server <URL>]",
-        run_speculative_plan_local,
-        parse_speculative_plan_live,
-    )
-}
-
-pub(in crate::service::cmd) fn run_canary_plan(
-    arguments: &[String],
-) -> Result<i32, super::super::args::Usage> {
-    run_local_or_live_plan(
-        arguments,
-        "canary-plan",
-        "canary-plan requires --local --input <PATH> or --live --input <PATH> [--server <URL>]",
-        run_canary_plan_local,
-        parse_canary_plan_live,
-    )
+    if is_canary {
+        run_local_or_live_plan(
+            arguments,
+            "canary-plan",
+            "canary-plan requires --local --input <PATH> or --live --input <PATH> [--server <URL>]",
+            |args| {
+                super::local_plan::run_local_plan(
+                    args,
+                    "canary-plan",
+                    "fleet_canary_io",
+                    evaluate_canary_plan_local,
+                )
+            },
+            parse_canary_plan_live,
+        )
+    } else {
+        run_local_or_live_plan(
+            arguments,
+            "speculative-plan",
+            "speculative-plan requires --local --input <PATH> or --live --rev <REV> [--arch <ARCHES>] [--server <URL>]",
+            |args| {
+                super::local_plan::run_local_plan(
+                    args,
+                    "speculative-plan",
+                    "fleet_speculative_io",
+                    evaluate_speculative_plan_local,
+                )
+            },
+            parse_speculative_plan_live,
+        )
+    }
 }
 
 #[derive(serde::Deserialize)]

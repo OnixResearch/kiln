@@ -40,7 +40,6 @@ const MAX_TOKEN_BYTES: usize = 256;
 /// Lattice's `blake3:` references and its `b3:` plan and cohort identities.
 const REFERENCE_PREFIX: &str = "blake3:";
 const PLAN_PREFIX: &str = "b3:";
-const DIGEST_HEX: usize = 64;
 
 #[derive(Deserialize)]
 struct SchemaProbe {
@@ -120,20 +119,16 @@ struct SlotsDto {
     pinned: Vec<PinnedDto>,
 }
 
-/// 64 lowercase hex characters.
-fn is_digest(value: &str) -> bool {
-    value.len() == DIGEST_HEX
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 fn is_reference(value: &str) -> bool {
-    value.strip_prefix(REFERENCE_PREFIX).is_some_and(is_digest)
+    value
+        .strip_prefix(REFERENCE_PREFIX)
+        .is_some_and(kiln_types::is_hex64)
 }
 
 fn is_plan_identity(value: &str) -> bool {
-    value.strip_prefix(PLAN_PREFIX).is_some_and(is_digest)
+    value
+        .strip_prefix(PLAN_PREFIX)
+        .is_some_and(kiln_types::is_hex64)
 }
 
 /// Lattice's token: 1 to 256 printable bytes. A projected token must also be
@@ -158,10 +153,10 @@ fn validate_entry(entry: &EntryDto) -> Result<(), &'static str> {
     let worker = [
         is_reference(&entry.worker.definition),
         is_token(&entry.worker.definition_name),
-        is_digest(&entry.worker.revision),
+        kiln_types::is_hex64(&entry.worker.revision),
         is_reference(&entry.worker.bundle_identity),
     ];
-    if !is_digest(&entry.revision) {
+    if !kiln_types::is_hex64(&entry.revision) {
         return Err("lattice_workflow_revision_invalid");
     }
     if !compiled.iter().all(|check| *check) {

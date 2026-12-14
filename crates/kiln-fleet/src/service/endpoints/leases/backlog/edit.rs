@@ -112,6 +112,28 @@ impl crate::gateway::core::Service {
         )
     }
 
+    fn mutate_work_direct<Req>(
+        &self,
+        route: &str,
+        principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
+        id: &str,
+        body: &[u8],
+        event: &str,
+        mutate: impl FnOnce(
+            &mut kiln_implementer::Implementer,
+            &kiln_types::ContentId,
+            Req,
+        ) -> Result<kiln_implementer::WorkMutationOutcome, String>,
+    ) -> crate::gateway::core::Handled
+    where
+        Req: serde::de::DeserializeOwned,
+    {
+        self.mutate_work_item(route, principal, id, body, event, |imp, work_id, parsed| {
+            mutate(imp, work_id, parsed)
+                .map_err(|e| crate::gateway::core::diag::mappers::work_mutation_error(&e).into())
+        })
+    }
+
     pub(in crate::gateway) fn reset_work_budget(
         &self,
         principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
@@ -119,18 +141,14 @@ impl crate::gateway::core::Service {
         body: &[u8],
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
-        self.mutate_work_item(
+        self.mutate_work_direct(
             "POST /v1/work/{id}/reset-budget",
             principal,
             id,
             body,
             "api.work_budget_reset",
-            |implementer, work_id, parsed: kiln_fleet_core::wire_types::WorkResetBudgetRequest| {
-                implementer
-                    .reset_work_budget(work_id, parsed.add_attempts.get(), now_ms)
-                    .map_err(|error| {
-                        crate::gateway::core::diag::mappers::work_mutation_error(&error).into()
-                    })
+            |imp, work_id, parsed: kiln_fleet_core::wire_types::WorkResetBudgetRequest| {
+                imp.reset_work_budget(work_id, parsed.add_attempts.get(), now_ms)
             },
         )
     }
@@ -142,18 +160,14 @@ impl crate::gateway::core::Service {
         body: &[u8],
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
-        self.mutate_work_item(
+        self.mutate_work_direct(
             "POST /v1/work/{id}/promote-fleet",
             principal,
             id,
             body,
             "api.work_promoted_fleet",
-            |implementer, work_id, parsed: kiln_fleet_core::wire_types::WorkPromoteFleetRequest| {
-                implementer
-                    .promote_work_fleet(work_id, parsed.interactive, parsed.permitted_paths, now_ms)
-                    .map_err(|error| {
-                        crate::gateway::core::diag::mappers::work_mutation_error(&error).into()
-                    })
+            |imp, work_id, parsed: kiln_fleet_core::wire_types::WorkPromoteFleetRequest| {
+                imp.promote_work_fleet(work_id, parsed.interactive, parsed.permitted_paths, now_ms)
             },
         )
     }

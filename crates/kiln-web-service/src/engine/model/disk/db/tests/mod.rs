@@ -34,15 +34,14 @@ impl ActivePort {
                     },
                 )
             })?;
-        let adapter =
-            kiln_types::ExternalRef::new("lattice", "adapter", "local").map_err(|e| {
-                kiln_provider_api::PortFailure::Infrastructure(
-                    kiln_provider_api::InfrastructureFailure {
-                        code: "ref".into(),
-                        message: format!("{e:?}"),
-                    },
-                )
-            })?;
+        let adapter = kiln_types::ExternalRef::new("lattice", "adapter", "local").map_err(|e| {
+            kiln_provider_api::PortFailure::Infrastructure(
+                kiln_provider_api::InfrastructureFailure {
+                    code: "ref".into(),
+                    message: format!("{e:?}"),
+                },
+            )
+        })?;
         let nodes = plan
             .nodes
             .iter()

@@ -184,20 +184,17 @@ fn pipeline_request(
     request: &LatticeExecutionRequest,
     attempt: &str,
 ) -> crate::execution::PipelineRequest {
-    let untrusted =
-        request
-            .binding
-            .untrusted
-            .as_ref()
-            .map(|gate| kiln_ci_core::untrusted::UntrustedProvenance {
-                reason: gate.reason,
-                source_commit: gate.source_commit.clone(),
-                approver_id: gate
-                    .approval
-                    .as_ref()
-                    .map(|a| a.actor_id.clone())
-                    .unwrap_or_default(),
-            });
+    let untrusted = request.binding.untrusted.as_ref().map(|gate| {
+        kiln_ci_core::untrusted::UntrustedProvenance {
+            reason: gate.reason,
+            source_commit: gate.source_commit.clone(),
+            approver_id: gate
+                .approval
+                .as_ref()
+                .map(|a| a.actor_id.clone())
+                .unwrap_or_default(),
+        }
+    });
     crate::execution::PipelineRequest {
         project: policy.hosted_project.clone(),
         pipeline_id: policy.pipeline_id.clone(),
@@ -325,7 +322,8 @@ impl WebCancelWatch {
             };
             while !watch_stop.load(Ordering::Acquire) {
                 let cancelled = client.execution_binding(&run_id).is_ok_and(|bound| {
-                    bound.cancel_requested || bound.outcome == kiln_ci_core::domain::Outcome::Cancelled
+                    bound.cancel_requested
+                        || bound.outcome == kiln_ci_core::domain::Outcome::Cancelled
                 });
                 if cancelled {
                     watch_cancellation.store(true, Ordering::Release);

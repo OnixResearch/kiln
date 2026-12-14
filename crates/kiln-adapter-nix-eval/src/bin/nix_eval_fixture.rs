@@ -17,12 +17,12 @@ fn main() {
         process::exit(FAILURE_STATUS);
     };
     let result = match mode.as_str() {
-        "valid" => write_stdout(VALID_RECORD.as_bytes()),
-        "job-error" => write_stdout(ERROR_RECORD.as_bytes()),
-        "malformed" => write_stdout(b"{not-json}\n"),
-        "truncated" => write_stdout(b"{\"attr\":\"partial\""),
-        "output-flood" => write_stdout(&vec![FIXTURE_BYTE; FLOOD_BYTES]),
-        "stderr-flood" => write_stderr(&vec![FIXTURE_BYTE; FLOOD_BYTES]),
+        "valid" => write_stream(io::stdout().lock(), VALID_RECORD.as_bytes()),
+        "job-error" => write_stream(io::stdout().lock(), ERROR_RECORD.as_bytes()),
+        "malformed" => write_stream(io::stdout().lock(), b"{not-json}\n"),
+        "truncated" => write_stream(io::stdout().lock(), b"{\"attr\":\"partial\""),
+        "output-flood" => write_stream(io::stdout().lock(), &vec![FIXTURE_BYTE; FLOOD_BYTES]),
+        "stderr-flood" => write_stream(io::stderr().lock(), &vec![FIXTURE_BYTE; FLOOD_BYTES]),
         "crash" => process::exit(FAILURE_STATUS),
         "signal" => terminate_by_signal(),
         "timeout" => {
@@ -31,7 +31,7 @@ fn main() {
         }
         "late-output" => {
             thread::sleep(Duration::from_millis(LATE_OUTPUT_MILLISECONDS));
-            write_stdout(VALID_RECORD.as_bytes())
+            write_stream(io::stdout().lock(), VALID_RECORD.as_bytes())
         }
         "descendant" => spawn_descendant(),
         _ => Err(io::Error::new(
@@ -44,16 +44,9 @@ fn main() {
     }
 }
 
-fn write_stdout(bytes: &[u8]) -> io::Result<()> {
-    let mut stdout = io::stdout().lock();
-    stdout.write_all(bytes)?;
-    stdout.flush()
-}
-
-fn write_stderr(bytes: &[u8]) -> io::Result<()> {
-    let mut stderr = io::stderr().lock();
-    stderr.write_all(bytes)?;
-    stderr.flush()
+fn write_stream(mut writer: impl Write, bytes: &[u8]) -> io::Result<()> {
+    writer.write_all(bytes)?;
+    writer.flush()
 }
 
 fn terminate_by_signal() -> io::Result<()> {

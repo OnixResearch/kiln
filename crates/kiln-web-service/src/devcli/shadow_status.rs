@@ -100,12 +100,7 @@ pub(in crate::devcli) struct ShadowStatusOutcome {
 }
 
 fn identifier(value: &str, what: &str) -> Result<(), String> {
-    if value.is_empty()
-        || value.len() > MAX_IDENTIFIER_BYTES
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b':'))
-    {
+    if !kiln_types::is_valid_ascii_identifier_with_extra(value, MAX_IDENTIFIER_BYTES, b"._-:") {
         return Err(format!("shadow-status {what} invalid"));
     }
     Ok(())

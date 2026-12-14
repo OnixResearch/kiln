@@ -46,11 +46,7 @@ fn enrollment() -> Enrollment {
 }
 
 fn open(path: &Path) -> Implementer {
-    let mut implementer =
-        Implementer::open_with_local_operator(path, enrollment(), "test-operator")
-            .unwrap_or_else(|error| unreachable!("{error}"));
-    implementer.set_clock_ms(10);
-    implementer
+    crate::ledger_access::open_test_implementer(path, enrollment(), 10)
 }
 
 fn ci_run(work: &ImplementationWork, revision: &str) -> CiFact {

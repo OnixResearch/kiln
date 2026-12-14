@@ -3,8 +3,7 @@
 pub(crate) fn demo() -> Result<String, String> {
     let command = kiln_ci_core::domain::CommandEnvelope {
         contract_version: kiln_types::CONTRACT_VERSION_V1,
-        command_id: kiln_types::CommandId::new("demo-start")
-            .map_err(|error| error.message)?,
+        command_id: kiln_types::CommandId::new("demo-start").map_err(|error| error.message)?,
         expected_revision: 0,
         command: kiln_ci_core::domain::Command::StartRun {
             run_id: kiln_types::RunId::new("demo-run").map_err(|error| error.message)?,
@@ -12,8 +11,7 @@ pub(crate) fn demo() -> Result<String, String> {
                 .map_err(|error| error.message)?,
             provider_profile: kiln_types::ProviderProfileId::new("standalone-build-v1")
                 .map_err(|error| error.message)?,
-            effect_id: kiln_types::EffectId::new("demo-effect")
-                .map_err(|error| error.message)?,
+            effect_id: kiln_types::EffectId::new("demo-effect").map_err(|error| error.message)?,
         },
     };
     let mut journal = kiln_standalone::MemoryJournal::recover(kiln_standalone::JournalSnapshot {

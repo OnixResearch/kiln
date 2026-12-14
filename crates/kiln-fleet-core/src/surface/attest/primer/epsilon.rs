@@ -254,6 +254,16 @@ pub(in crate::surface::attest) fn prove_work_target(
     Ok((repo, work_id))
 }
 
+pub(in crate::surface::attest) fn prove_work_target_action<P>(
+    auth: &super::CallerAuthContext<'_>,
+    work_id: &str,
+    repository: &str,
+    build: impl FnOnce(crate::wire_types::HexIdentity, crate::wire_types::RepoSlug) -> P,
+) -> Result<super::VerifiedAction<P>, super::ActionBlock> {
+    let (repository, work_id) = prove_work_target(auth, work_id, repository)?;
+    Ok(super::VerifiedAction::new(build(work_id, repository)))
+}
+
 pub(in crate::surface::attest) fn prove_active_cairn_action<P>(
     auth: &super::CallerAuthContext<'_>,
     repository: &str,

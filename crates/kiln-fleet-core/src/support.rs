@@ -98,9 +98,7 @@ pub(crate) fn bounded_line(value: &str, maximum: usize) -> bool {
 }
 
 /// Bounded token: ASCII, no whitespace or control characters.
-pub(crate) fn bounded_token(value: &str, maximum: usize) -> bool {
-    !value.is_empty() && value.len() <= maximum && value.bytes().all(|byte| byte.is_ascii_graphic())
-}
+pub(crate) use kiln_types::bounded_ascii_token as bounded_token;
 
 pub(crate) use kiln_impl_core::refusal;
 

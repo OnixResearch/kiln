@@ -2,89 +2,38 @@
 
 use super::*;
 use std::io::{Read, Write as IoWrite};
-use std::net::TcpListener;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::thread;
 
-static NEXT_TMP_ID: AtomicUsize = AtomicUsize::new(1);
+type TempDir = crate::ops_tools::common::test_helpers::ScopedTempDir;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Result<Self, String> {
-        let id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!(
-            "kiln-wtgc-{prefix}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).map_err(|e| format!("create tempdir: {e}"))?;
-        Ok(Self { path })
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn temp_dir(prefix: &str) -> Result<TempDir, String> {
+    crate::ops_tools::common::test_helpers::ScopedTempDir::new("kiln-wtgc", prefix)
 }
 
 struct MockClaimsServer {
     url: String,
-    stop: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
+    _server: crate::ops_tools::common::test_helpers::MockTcpServer,
 }
 
 impl MockClaimsServer {
     fn start(claims_json: String) -> Result<Self, String> {
-        let listener =
-            TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind mock server: {e}"))?;
-        let addr = listener
-            .local_addr()
-            .map_err(|e| format!("local_addr: {e}"))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("set_nonblocking: {e}"))?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
-        let handle = thread::spawn(move || {
-            while !stop_bg.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let mut buf = [0u8; 4096];
-                        let _ = stream.read(&mut buf);
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            claims_json.len(),
-                            claims_json
-                        );
-                        let _ = stream.write_all(resp.as_bytes());
-                        let _ = stream.flush();
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
+        let server = crate::ops_tools::common::test_helpers::MockTcpServer::start(
+            10,
+            move |stream| {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    claims_json.len(),
+                    claims_json
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            },
+        )?;
         Ok(Self {
-            url: format!("http://{addr}/v1/claims"),
-            stop,
-            handle: Some(handle),
+            url: format!("http://{}/v1/claims", server.addr),
+            _server: server,
         })
-    }
-}
-
-impl Drop for MockClaimsServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
     }
 }
 
@@ -218,7 +167,7 @@ fn stray_worktree_names_match_expected_patterns() {
 
 #[test]
 fn integration_classification_apply_fail_closed_and_new() -> Result<(), String> {
-    let td = TempDir::new("full")?;
+    let td = temp_dir("full")?;
     let tmp = &td.path;
     let (_, aspen_repo) = init_bare_and_clone(
         tmp,

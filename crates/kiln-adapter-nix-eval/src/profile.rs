@@ -7,8 +7,8 @@ use kiln_ci_core::provider::{
 };
 use kiln_provider_api::{PortFailure, PortResult, admit_declared_provider_operations};
 use kiln_types::{
-    BLAKE3_HEX_BYTES, CONTRACT_VERSION_V1, ContentId, DEFAULT_MAX_ID_BYTES, Diagnostic,
-    ExternalRef, ProviderProfileId,
+    BLAKE3_HEX_BYTES, CONTRACT_VERSION_V1, ContentId, DEFAULT_MAX_ID_BYTES, ExternalRef,
+    ProviderProfileId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -153,7 +153,7 @@ impl NixEvalProfile {
         limits: NixEvalLimits,
     ) -> PortResult<Self> {
         if profile_id.as_str() == ONIX_PROFILE {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_eval_unsupported_evaluator",
                 "nix_eval.profile",
                 "Onix requires the explicit Onix constructor",
@@ -277,7 +277,7 @@ pub fn admit_profile(profile: &NixEvalProfile) -> PortResult<()> {
         (true, Some(binding)) => admit_onix_source_binding(binding)?,
         (false, None) => {}
         _ => {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "onix_source_binding",
                 "nix_eval.profile.onix_source_binding",
                 "an explicit source binding is required only for the Onix cohort",
@@ -286,14 +286,14 @@ pub fn admit_profile(profile: &NixEvalProfile) -> PortResult<()> {
     }
     if let Some(cohort) = &profile.evaluator_cohort {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "onix_platform_unsupported",
                 "nix_eval.profile",
                 "the measured Onix evaluator cohort requires x86_64 Linux",
             ));
         }
         if profile.provider.profile_id.as_str() != ONIX_PROFILE {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_eval_unsupported_evaluator",
                 "nix_eval.profile",
                 "Onix requires its explicit provider profile",
@@ -304,14 +304,14 @@ pub fn admit_profile(profile: &NixEvalProfile) -> PortResult<()> {
             || profile.provider.namespace.native_kind.as_str() != "discovery-provider"
             || profile.provider.namespace.native_id.as_str() != ONIX_EVALUATOR_REVISION
         {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "onix_profile_mismatch",
                 "nix_eval.profile",
                 "Onix provider namespace differs from its source revision",
             ));
         }
     } else if profile.provider.profile_id.as_str() == ONIX_PROFILE {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_eval_unsupported_evaluator",
             "nix_eval.profile",
             "Onix provider profile requires exact evaluator facts",
@@ -364,7 +364,7 @@ pub fn admit_profile(profile: &NixEvalProfile) -> PortResult<()> {
         || profile.bounded_exec_revision != PINNED_BOUNDED_EXEC_REVISION
         || profile.bounded_exec_license != PINNED_BOUNDED_EXEC_LICENSE
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_eval_cohort",
             "nix_eval.profile",
             "Nix evaluation profile differs from the pinned producer cohort",
@@ -407,7 +407,7 @@ pub fn admit_profile(profile: &NixEvalProfile) -> PortResult<()> {
                 max_in_flight: profile.limits.max_in_flight,
             })
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_eval_profile_binding",
             "nix_eval.profile",
             "Nix evaluation identities, policies, or capabilities differ from the cohort",
@@ -425,14 +425,14 @@ fn validate_paths(profile: &NixEvalProfile) -> PortResult<()> {
         || !runtime.gc_root_base.is_absolute()
         || !runtime.home_base.is_absolute()
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_eval_path",
             "nix_eval.profile.runtime",
             "Nix evaluation runtime paths must be absolute",
         ));
     }
     let root_base = runtime.gc_root_base.to_str().ok_or_else(|| {
-        domain(
+        PortFailure::domain(
             "nix_eval_gc_root_identity",
             "nix_eval.profile.runtime.gc_root_base",
             "GC-root directory identity requires a UTF-8 path",
@@ -447,7 +447,7 @@ fn validate_paths(profile: &NixEvalProfile) -> PortResult<()> {
         .saturating_sub(BLAKE3_HEX_BYTES)
         .saturating_sub(separator_bytes);
     if root_base.len() > maximum_base_bytes {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_eval_gc_root_identity",
             "nix_eval.profile.runtime.gc_root_base",
             "GC-root base and its BLAKE3 directory name exceed the provider-reference bound",
@@ -484,7 +484,7 @@ fn validate_limits(limits: NixEvalLimits) -> PortResult<()> {
         || limits.poll_interval_milliseconds > limits.timeout_milliseconds
         || limits.teardown_timeout_milliseconds == 0
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_eval_limit",
             "nix_eval.profile.limits",
             "Nix evaluation limits are zero or internally inconsistent",
@@ -516,8 +516,4 @@ fn required_operations() -> BTreeSet<Operation> {
         Operation::Cancel,
         Operation::Reconcile,
     ])
-}
-
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
 }

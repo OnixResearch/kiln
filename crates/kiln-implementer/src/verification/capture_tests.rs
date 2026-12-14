@@ -221,8 +221,7 @@ fn dispatched_as(
 }
 
 fn content(byte: char) -> TestResult<ContentId> {
-    Ok(ContentId::from_blake3_hex(byte.to_string().repeat(64))
-        .map_err(|error| format!("{error:?}"))?)
+    Ok(crate::ledger_access::repeat_content_id(byte)?)
 }
 
 /// Work that permits interactive agents; no repository or frozen program is

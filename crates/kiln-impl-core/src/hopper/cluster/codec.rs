@@ -527,9 +527,7 @@ fn is_uuid_like(value: &str) -> bool {
             .all(|(idx, byte)| matches!(idx, 8 | 13 | 18 | 23) || byte.is_ascii_hexdigit())
 }
 
-fn admit_scope_token(value: &str, maximum: usize) -> bool {
-    !value.is_empty() && value.len() <= maximum && value.bytes().all(|byte| byte.is_ascii_graphic())
-}
+use crate::types::bounded_ascii_token as admit_scope_token;
 
 fn admit_field(value: &str, maximum: usize) -> bool {
     !value.is_empty()

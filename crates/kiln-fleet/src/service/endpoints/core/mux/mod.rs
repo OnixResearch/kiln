@@ -266,10 +266,10 @@ impl crate::gateway::core::Service {
                 self.guest_move_op(GuestMoveOp::Plan, m, c.request, t)
             }
             ("GET", ["placement", "split", id]) if *id != "plan" => {
-                self.placement_status(m, c.request, id, t)
+                self.placement_status_op(false, m, c.request, id, t)
             }
             ("GET", ["placement", "move", id]) if *id != "plan" => {
-                self.move_status(m, c.request, id, t)
+                self.placement_status_op(true, m, c.request, id, t)
             }
             ("GET", ["placement", "guest-move", id]) if *id != "plan" => {
                 self.guest_move_status(m, c.request, id)

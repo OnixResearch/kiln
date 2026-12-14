@@ -86,16 +86,14 @@ impl crate::engine::Engine {
     }
 
     pub(crate) fn run_reports(&self, id: &str) -> Result<crate::engine::ApiResponse, String> {
-        let run = self.state.runs.get(id).ok_or("run missing")?;
-        crate::engine::api::json_response(
-            200,
+        self.run_json(id, |run| {
             serde_json::json!({
                 "run_id": id,
                 "reports": run.reports,
                 "summary": super::check::build_summary(run),
                 "flaky_history": self.flaky_history(run),
-            }),
-        )
+            })
+        })
     }
 
     pub(crate) fn compare_runs(

@@ -28,14 +28,12 @@ fn num(v: &Value, k: &str, max: u64) -> Result<u64> {
     Ok(n)
 }
 fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
-    let s = v
-        .get(k)
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("{k} must be text"))?;
-    if !crate::identifier(s) || s.len() > 256 {
-        return Err(format!("invalid {k}"));
-    }
-    Ok(s)
+    crate::required_json_text(
+        v,
+        k,
+        || format!("{k} must be text"),
+        |s| crate::identifier(s) && s.len() <= 256,
+    )
 }
 fn currency(s: &str) -> bool {
     s.len() == 3 && s.bytes().all(|b| b.is_ascii_lowercase())

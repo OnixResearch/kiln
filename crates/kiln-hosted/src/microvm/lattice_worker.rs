@@ -13,11 +13,11 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use kiln_types::ContentId;
 use kiln_microvm::lattice_worker::{
     self, AttemptRequest, GuestManifest, GuestMessage, HostMessage, LATTICE_WORKER_PORT, Report,
 };
 use kiln_microvm::retained::{RetainedSession, RetainedState};
+use kiln_types::ContentId;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 

@@ -1,11 +1,7 @@
 //! Review-submit body and authorship declaration tests.
 
 fn build_review_options(pairs: &[(&'static str, &[&str])]) -> Result<serde_json::Value, String> {
-    let options: std::collections::BTreeMap<&str, Vec<String>> = pairs
-        .iter()
-        .map(|(key, values)| (*key, values.iter().map(|v| (*v).to_owned()).collect()))
-        .collect();
-    super::super::ops::intake::review_submit_body(&options)
+    super::super::ops::intake::review_submit_body(&super::option_map(pairs))
 }
 
 // r[verify kiln.review.jj_intake.surface]

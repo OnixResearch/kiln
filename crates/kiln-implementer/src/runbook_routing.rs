@@ -285,7 +285,7 @@ impl RunbookRoutingStore {
     ) -> Result<DeliveryReservation, DeliveryStoreError> {
         let normalized_delivery = delivery_id.to_ascii_lowercase();
         if !valid_delivery_id(&normalized_delivery)
-            || !valid_hex64(body_identity)
+            || !kiln_types::is_hex64(body_identity)
             || event.is_empty()
             || event.len() > 64
         {
@@ -794,13 +794,6 @@ fn valid_delivery_id(value: &str) -> bool {
                 byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
             }
         })
-}
-
-fn valid_hex64(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn valid_request_id(value: &str) -> bool {

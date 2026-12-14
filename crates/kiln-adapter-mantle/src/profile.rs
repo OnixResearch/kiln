@@ -8,7 +8,7 @@ use kiln_provider_api::{
     PortFailure, PortResult, ProviderBindingExpectation, admit_declared_provider_operations,
     verify_provider_binding,
 };
-use kiln_types::{CONTRACT_VERSION_V1, ContentId, Diagnostic, ExternalRef, ProviderProfileId};
+use kiln_types::{CONTRACT_VERSION_V1, ContentId, ExternalRef, ProviderProfileId};
 use serde::{Deserialize, Serialize};
 
 use crate::wire::{
@@ -51,6 +51,32 @@ pub struct MantleAdapterLimits {
     pub timeout_milliseconds: u64,
     pub poll_interval_milliseconds: u64,
     pub teardown_timeout_milliseconds: u64,
+}
+
+impl MantleAdapterLimits {
+    /// Common baseline host Mantle adapter limits; callers override task-specific
+    /// output size and timeout bounds via struct-update syntax.
+    #[must_use]
+    pub const fn host_defaults() -> Self {
+        Self {
+            max_required_products: 32,
+            max_products: 64,
+            max_logs: 64,
+            max_metrics: 64,
+            max_request_bytes: 1_048_576,
+            max_result_bytes: 2 * 1024 * 1024,
+            max_stderr_bytes: 256 * 1024,
+            max_log_bytes: 1024 * 1024,
+            max_executable_bytes: 256 * 1024 * 1024,
+            max_plan_bytes: 1024 * 1024,
+            max_store_identity_bytes: 64 * 1024,
+            max_in_flight: 4,
+            stdin_max_bytes: 1,
+            timeout_milliseconds: 120_000,
+            poll_interval_milliseconds: 10,
+            teardown_timeout_milliseconds: 2_000,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -158,7 +184,7 @@ impl MantleProfile {
     ) -> PortResult<Self> {
         let revision = revision.into();
         if revision.trim().is_empty() {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "mantle_profile_revision",
                 "mantle.profile.revision",
                 "Mantle operator-host profile requires a non-empty revision label",
@@ -217,7 +243,7 @@ pub fn admit_profile_with_mode(
         || profile.command != PINNED_MANTLE_COMMAND
         || profile.platform != PINNED_MANTLE_PLATFORM
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_profile_cohort",
             "mantle.profile",
             "Mantle profile differs from the admitted schema, command, or platform",
@@ -233,7 +259,7 @@ pub fn admit_profile_with_mode(
                 || profile.bounded_exec_revision != PINNED_BOUNDED_EXEC_REVISION
                 || profile.bounded_exec_license != PINNED_BOUNDED_EXEC_LICENSE
             {
-                return Err(domain(
+                return Err(PortFailure::domain(
                     "mantle_profile_cohort",
                     "mantle.profile",
                     "Mantle profile differs from the pinned contract cohort",
@@ -242,7 +268,7 @@ pub fn admit_profile_with_mode(
             if profile.runtime.executable_path != *PINNED_MANTLE_EXECUTABLE_PATH
                 || profile.runtime.executable_identity.as_str() != PINNED_MANTLE_EXECUTABLE_BLAKE3
             {
-                return Err(domain(
+                return Err(PortFailure::domain(
                     "mantle_profile_binding",
                     "mantle.profile",
                     "Mantle profile identities, capabilities, or non-claims differ from the cohort",
@@ -251,7 +277,7 @@ pub fn admit_profile_with_mode(
         }
         MantleAdmissionMode::OperatorHost => {
             if profile.source.trim().is_empty() || profile.revision.trim().is_empty() {
-                return Err(domain(
+                return Err(PortFailure::domain(
                     "mantle_profile_cohort",
                     "mantle.profile",
                     "Mantle operator-host profile requires non-empty source and revision",
@@ -281,26 +307,37 @@ pub fn admit_profile_with_mode(
     admit_declared_provider_operations(&profile.provider, ProviderRole::Build)
 }
 
-fn validate_paths(profile: &MantleProfile) -> PortResult<()> {
-    let runtime = &profile.runtime;
-    if !runtime.executable_path.is_absolute()
-        || !runtime.plan_path.is_absolute()
-        || !runtime.store_prefix.is_absolute()
-        || !runtime.store_path.is_absolute()
-        || !runtime.state_path.is_absolute()
-        || !runtime.store_identity_path.is_absolute()
-        || runtime
-            .bwrap_executable
-            .as_ref()
-            .is_some_and(|path| !path.is_absolute())
-    {
-        return Err(domain(
-            "mantle_profile_path",
-            "mantle.profile.runtime",
-            "Mantle executable, plan, store prefix, store, state, and bwrap paths must be absolute",
-        ));
+pub(crate) fn require_absolute_paths(
+    paths: &[&std::path::Path],
+    code: &str,
+    field: &str,
+    message: &str,
+) -> PortResult<()> {
+    if paths.iter().any(|path| !path.is_absolute()) {
+        return Err(PortFailure::domain(code, field, message));
     }
     Ok(())
+}
+
+fn validate_paths(profile: &MantleProfile) -> PortResult<()> {
+    let runtime = &profile.runtime;
+    let mut paths = vec![
+        runtime.executable_path.as_path(),
+        runtime.plan_path.as_path(),
+        runtime.store_prefix.as_path(),
+        runtime.store_path.as_path(),
+        runtime.state_path.as_path(),
+        runtime.store_identity_path.as_path(),
+    ];
+    if let Some(bwrap) = runtime.bwrap_executable.as_deref() {
+        paths.push(bwrap);
+    }
+    require_absolute_paths(
+        &paths,
+        "mantle_profile_path",
+        "mantle.profile.runtime",
+        "Mantle executable, plan, store prefix, store, state, and bwrap paths must be absolute",
+    )
 }
 
 fn validate_limits(limits: MantleAdapterLimits) -> PortResult<()> {
@@ -327,15 +364,11 @@ fn validate_limits(limits: MantleAdapterLimits) -> PortResult<()> {
         || limits.poll_interval_milliseconds > limits.timeout_milliseconds
         || limits.teardown_timeout_milliseconds == 0
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "mantle_profile_limit",
             "mantle.profile.limits",
             "Mantle limits are zero, inconsistent, or exceed the contract",
         ));
     }
     Ok(())
-}
-
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
 }

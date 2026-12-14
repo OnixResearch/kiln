@@ -97,6 +97,21 @@ pub enum BuildEvaluationOutcome {
     Unknown,
 }
 
+impl BuildEvaluationOutcome {
+    /// Canonical lowercase snake_case wire label for this evaluation outcome.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::TimedOut => "timed_out",
+            Self::ProviderError => "provider_error",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BuildCacheKind {

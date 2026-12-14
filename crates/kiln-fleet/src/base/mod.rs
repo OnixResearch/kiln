@@ -71,6 +71,43 @@ pub(crate) fn is_safe_cli_token(value: &str, max_bytes: usize) -> bool {
             .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
 }
 
+/// Validate a CLI token against [`is_safe_cli_token`], returning `error()` on rejection.
+pub(crate) fn require_safe_cli_token(
+    value: &str,
+    max_bytes: usize,
+    error: impl FnOnce() -> String,
+) -> Result<(), String> {
+    if is_safe_cli_token(value, max_bytes) {
+        Ok(())
+    } else {
+        Err(error())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_json_at(value: &serde_json::Value, pointer: &str) -> serde_json::Value {
+    value
+        .pointer(pointer)
+        .cloned()
+        .unwrap_or(serde_json::Value::Null)
+}
+
+#[cfg(test)]
+pub(crate) fn test_wait_for(
+    what: &str,
+    attempts: usize,
+    interval: std::time::Duration,
+    mut condition: impl FnMut() -> bool,
+) -> Result<(), String> {
+    for _ in 0..attempts {
+        if condition() {
+            return Ok(());
+        }
+        std::thread::sleep(interval);
+    }
+    Err(format!("timed out waiting for {what}"))
+}
+
 /// Default bounded HTTP limits for the async `kiln-fleet` listener.
 pub(crate) fn default_async_limits() -> kiln_http_shell::async_server::AsyncHttpLimits {
     kiln_http_shell::async_server::AsyncHttpLimits {

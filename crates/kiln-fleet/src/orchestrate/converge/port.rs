@@ -113,10 +113,7 @@ pub(super) fn validate_driver_host(host: &str) -> Result<(), String> {
 }
 
 pub(super) fn validate_driver_arg(field: &str, value: &str) -> Result<(), String> {
-    if !crate::base::is_safe_cli_token(value, MAX_DRIVER_ARG_BYTES) {
-        return Err(format!(
-            "reconcile_driver_arg: invalid {field} argument for deploy driver"
-        ));
-    }
-    Ok(())
+    crate::base::require_safe_cli_token(value, MAX_DRIVER_ARG_BYTES, || {
+        format!("reconcile_driver_arg: invalid {field} argument for deploy driver")
+    })
 }

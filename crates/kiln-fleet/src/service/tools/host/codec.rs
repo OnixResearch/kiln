@@ -69,12 +69,26 @@ pub(in crate::service::tools) fn valid_machine_label(value: &str) -> Result<Stri
     }
 }
 
-pub(in crate::service) fn valid_path_id(value: &str, field: &str) -> Result<String, String> {
-    if kiln_types::is_valid_segment(value, 128) {
+pub(in crate::service) fn validate_owned_id(
+    value: &str,
+    valid: bool,
+    field: &str,
+    expectation: &str,
+) -> Result<String, String> {
+    if valid {
         Ok(value.to_owned())
     } else {
-        Err(format!("{field} must be a valid path identifier"))
+        Err(format!("{field} must be {expectation}"))
     }
+}
+
+pub(in crate::service) fn valid_path_id(value: &str, field: &str) -> Result<String, String> {
+    validate_owned_id(
+        value,
+        kiln_types::is_valid_segment(value, 128),
+        field,
+        "a valid path identifier",
+    )
 }
 
 #[must_use]

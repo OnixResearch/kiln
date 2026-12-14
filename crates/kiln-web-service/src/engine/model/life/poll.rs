@@ -26,7 +26,8 @@ pub(crate) fn execute_refresh(plan: &RefreshPlan) -> Result<RefreshOutcome, Stri
     if !plan.is_known {
         match port.recover_dispatch(&plan.plan) {
             Ok(recovered) => {
-                if kiln_ci_core::workflow::admit_workflow_observation(&plan.plan, &recovered).is_err()
+                if kiln_ci_core::workflow::admit_workflow_observation(&plan.plan, &recovered)
+                    .is_err()
                     || plan
                         .previous_execution
                         .as_ref()
@@ -183,7 +184,7 @@ impl crate::engine::Engine {
         }
         if let Err(error) = self
             .store
-            .save_group_commit(&self.state, &self.profile.bounds)
+            .save_with(&self.state, &self.profile.bounds, false)
         {
             self.storage_failed = true;
             return Err(error);
@@ -258,10 +259,7 @@ impl crate::engine::Engine {
         Ok(Some(RefreshPlan {
             run_id: id.to_owned(),
             plan: record.plan.clone(),
-            previous_execution: record
-                .observation
-                .as_ref()
-                .map(|obs| obs.execution.clone()),
+            previous_execution: record.observation.as_ref().map(|obs| obs.execution.clone()),
             previous_sequence: record.observation.as_ref().map(|obs| obs.sequence),
             is_unknown: record.phase == "unknown",
             is_known: self.known.contains(id),
@@ -499,10 +497,7 @@ pub(crate) mod tests {
         }
 
         fn wait_if_armed(&self) {
-            if self
-                .armed
-                .swap(false, std::sync::atomic::Ordering::SeqCst)
-            {
+            if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 let _ = self.entered.send(());
                 if let Ok(rx) = self.release.lock() {
                     let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
@@ -545,48 +540,45 @@ pub(crate) mod tests {
             outcome: kiln_ci_core::domain::Outcome,
         ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
             self.seq = self.seq.saturating_add(1);
-            let execution =
-                kiln_types::ExternalRef::new("lattice", "execution", "exec-lockfree-1")
-                    .map_err(|_| {
-                        kiln_provider_api::PortFailure::Infrastructure(
-                            kiln_provider_api::InfrastructureFailure {
-                                code: "bad_ref".into(),
-                                message: "bad ref".into(),
-                            },
-                        )
-                    })?;
-            let workflow =
-                kiln_types::ExternalRef::new("lattice", "workflow", "wf-lockfree-1")
-                    .map_err(|_| {
-                        kiln_provider_api::PortFailure::Infrastructure(
-                            kiln_provider_api::InfrastructureFailure {
-                                code: "bad_wf".into(),
-                                message: "bad wf".into(),
-                            },
-                        )
-                    })?;
+            let execution = kiln_types::ExternalRef::new("lattice", "execution", "exec-lockfree-1")
+                .map_err(|_| {
+                    kiln_provider_api::PortFailure::Infrastructure(
+                        kiln_provider_api::InfrastructureFailure {
+                            code: "bad_ref".into(),
+                            message: "bad ref".into(),
+                        },
+                    )
+                })?;
+            let workflow = kiln_types::ExternalRef::new("lattice", "workflow", "wf-lockfree-1")
+                .map_err(|_| {
+                    kiln_provider_api::PortFailure::Infrastructure(
+                        kiln_provider_api::InfrastructureFailure {
+                            code: "bad_wf".into(),
+                            message: "bad wf".into(),
+                        },
+                    )
+                })?;
             let adapter =
-                kiln_types::ExternalRef::new("lattice", "adapter", "local").map_err(
-                    |_| {
-                        kiln_provider_api::PortFailure::Infrastructure(
-                            kiln_provider_api::InfrastructureFailure {
-                                code: "bad_adapter".into(),
-                                message: "bad adapter".into(),
-                            },
-                        )
-                    },
-                )?;
+                kiln_types::ExternalRef::new("lattice", "adapter", "local").map_err(|_| {
+                    kiln_provider_api::PortFailure::Infrastructure(
+                        kiln_provider_api::InfrastructureFailure {
+                            code: "bad_adapter".into(),
+                            message: "bad adapter".into(),
+                        },
+                    )
+                })?;
             let receipt = if state.is_terminal() {
                 Some(
-                    kiln_types::ExternalRef::new("lattice", "receipt", "rcpt-lockfree-1")
-                        .map_err(|_| {
+                    kiln_types::ExternalRef::new("lattice", "receipt", "rcpt-lockfree-1").map_err(
+                        |_| {
                             kiln_provider_api::PortFailure::Infrastructure(
                                 kiln_provider_api::InfrastructureFailure {
                                     code: "bad_receipt".into(),
                                     message: "bad receipt".into(),
                                 },
                             )
-                        })?,
+                        },
+                    )?,
                 )
             } else {
                 None
@@ -598,15 +590,16 @@ pub(crate) mod tests {
                     | kiln_ci_core::workflow::WorkflowNodeState::Cancelled
             ) {
                 Some(
-                    kiln_types::ExternalRef::new("lattice", "node_receipt", "nrcpt-1")
-                        .map_err(|_| {
+                    kiln_types::ExternalRef::new("lattice", "node_receipt", "nrcpt-1").map_err(
+                        |_| {
                             kiln_provider_api::PortFailure::Infrastructure(
                                 kiln_provider_api::InfrastructureFailure {
                                     code: "bad_node_receipt".into(),
                                     message: "bad node receipt".into(),
                                 },
                             )
-                        })?,
+                        },
+                    )?,
                 )
             } else {
                 None
@@ -879,14 +872,16 @@ pub(crate) mod tests {
         engine: &mut crate::engine::Engine,
     ) -> Result<(String, serde_json::Value), String> {
         let op = operator_principal();
-        let enroll_body =
-            serde_json::to_vec(&serde_json::json!({"request_id":"req-enroll","project_id":"fixture"}))
-                .map_err(|e| e.to_string())?;
+        let enroll_body = serde_json::to_vec(
+            &serde_json::json!({"request_id":"req-enroll","project_id":"fixture"}),
+        )
+        .map_err(|e| e.to_string())?;
         let enroll = engine.api_as("POST", "/api/projects", &enroll_body, &op)?;
         assert_eq!(enroll.status, 200);
-        let start_body =
-            serde_json::to_vec(&serde_json::json!({"request_id":"req-start","project_id":"fixture"}))
-                .map_err(|e| e.to_string())?;
+        let start_body = serde_json::to_vec(
+            &serde_json::json!({"request_id":"req-start","project_id":"fixture"}),
+        )
+        .map_err(|e| e.to_string())?;
         let started = engine.api_as("POST", "/api/runs", &start_body, &op)?;
         assert_eq!(started.status, 201);
         let view: serde_json::Value =

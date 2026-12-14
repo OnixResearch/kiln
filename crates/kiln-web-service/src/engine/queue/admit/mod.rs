@@ -47,7 +47,8 @@ pub fn extend_projects(
     validate_extension(previous, next)?;
     let previous_identity = crate::engine::identity(previous)?;
     let next_identity = crate::engine::identity(next)?;
-    let (mut store, state, _lock) = crate::engine::model::store::Store::open_existing(previous)?;
+    let (mut store, state, _lock) =
+        crate::engine::model::store::Store::open_bound(previous, false)?;
     if state.runs.values().any(|run| run.phase != "terminal") {
         return Err("project extension requires all existing executions to be terminal".into());
     }

@@ -1,5 +1,10 @@
 //! Pane listing, transcript reading, and terminal input operations for [`super::ScopedHcExec`].
 
+pub(super) enum WindowInput<'a> {
+    Text(&'a str),
+    Keys(&'a [String]),
+}
+
 impl super::ScopedHcExec {
     pub(super) fn list_panes(
         &self,
@@ -48,7 +53,7 @@ impl super::ScopedHcExec {
         Ok((machine, pane))
     }
 
-    fn read_observed_pane_inner(
+    pub(super) fn read_observed_pane_inner(
         &self,
         host: &str,
         pane_id: &str,
@@ -89,32 +94,6 @@ impl super::ScopedHcExec {
         Ok((pane, size, text))
     }
 
-    pub(super) fn read_observed_pane(
-        &self,
-        host: &str,
-        pane_id: &str,
-        lines: u32,
-    ) -> Result<(kiln_adapter_herdr::HerdrPane, String), kiln_adapter_herdr::HerdrFailure> {
-        let (pane, _, text) = self.read_observed_pane_inner(host, pane_id, lines, false)?;
-        Ok((pane, text))
-    }
-
-    pub(super) fn read_observed_pane_ansi(
-        &self,
-        host: &str,
-        pane_id: &str,
-        lines: u32,
-    ) -> Result<
-        (
-            kiln_adapter_herdr::HerdrPane,
-            Option<kiln_adapter_herdr::PaneSize>,
-            String,
-        ),
-        kiln_adapter_herdr::HerdrFailure,
-    > {
-        self.read_observed_pane_inner(host, pane_id, lines, true)
-    }
-
     fn run_window_mutation(
         &self,
         host: &str,
@@ -126,28 +105,26 @@ impl super::ScopedHcExec {
             .map(|_| ())
     }
 
-    pub(super) fn send_window_text(
+    pub(super) fn send_window_input(
         &self,
         host: &str,
         pane_id: &str,
-        text: &str,
+        input: WindowInput<'_>,
     ) -> Result<(), kiln_adapter_herdr::HerdrFailure> {
-        kiln_adapter_herdr::hc::validate_window_text(text)?;
-        self.run_window_mutation(host, pane_id, |machine, pane| {
-            kiln_adapter_herdr::hc::hc_send_args(machine, pane, text)
-        })
-    }
-
-    pub(super) fn send_window_keys(
-        &self,
-        host: &str,
-        pane_id: &str,
-        keys: &[String],
-    ) -> Result<(), kiln_adapter_herdr::HerdrFailure> {
-        kiln_adapter_herdr::hc::validate_window_keys(keys)?;
-        self.run_window_mutation(host, pane_id, |machine, pane| {
-            kiln_adapter_herdr::hc::hc_keys_args(machine, pane, keys)
-        })
+        match input {
+            WindowInput::Text(text) => {
+                kiln_adapter_herdr::hc::validate_window_text(text)?;
+                self.run_window_mutation(host, pane_id, |machine, pane| {
+                    kiln_adapter_herdr::hc::hc_send_args(machine, pane, text)
+                })
+            }
+            WindowInput::Keys(keys) => {
+                kiln_adapter_herdr::hc::validate_window_keys(keys)?;
+                self.run_window_mutation(host, pane_id, |machine, pane| {
+                    kiln_adapter_herdr::hc::hc_keys_args(machine, pane, keys)
+                })
+            }
+        }
     }
 
     pub(super) fn interrupt_window(

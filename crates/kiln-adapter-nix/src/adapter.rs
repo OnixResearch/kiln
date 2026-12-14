@@ -12,7 +12,7 @@ use kiln_ci_core::build::{
 use kiln_nix_store::derivation::{DerivationBounds, ExpectedOutput, admit};
 use kiln_nix_store::nar::{NarBounds, input_closure_identity};
 use kiln_provider_api::{BuildPort, InfrastructureFailure, PortFailure, PortResult};
-use kiln_types::{ContentId, Diagnostic, EffectId};
+use kiln_types::{ContentId, EffectId};
 
 use crate::mapping::{
     NormalizedBuild, gc_root_directory, log_identity, lower_request, normalize_realisation,
@@ -84,7 +84,7 @@ impl<R: NixBuildRuntime> NixBuildAdapter<R> {
             {
                 return Ok(());
             }
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_restore_conflict",
                 "nix.build",
                 "Restored Nix build conflicts with the recorded request",
@@ -110,7 +110,7 @@ impl<R: NixBuildRuntime> NixBuildAdapter<R> {
     // r[impl kiln.nix_build.retention]
     pub fn release_output_roots(&mut self, effect_id: &EffectId) -> PortResult<()> {
         let record = self.builds.get(effect_id).ok_or_else(|| {
-            domain(
+            PortFailure::domain(
                 "nix_build_missing",
                 "nix.build",
                 "Nix GC-root release names an unknown build",
@@ -136,10 +136,10 @@ impl<R: NixBuildRuntime> NixBuildAdapter<R> {
                 process_status: Some(_),
                 stderr,
                 ..
-            } => Err(domain(
+            } => Err(PortFailure::domain(
                 "nix_preflight_failed",
                 "nix.preflight",
-                &format!(
+                format!(
                     "Nix local-input preflight failed: {}",
                     String::from_utf8_lossy(&stderr)
                 ),
@@ -147,7 +147,7 @@ impl<R: NixBuildRuntime> NixBuildAdapter<R> {
             NixBuildProcessOutput::Exited {
                 process_status: None,
                 ..
-            } => Err(domain(
+            } => Err(PortFailure::domain(
                 "nix_preflight_signalled",
                 "nix.preflight",
                 "Nix local-input preflight ended without a process status",
@@ -164,7 +164,7 @@ impl<R: NixBuildRuntime> NixBuildAdapter<R> {
                     message: "Nix local-input preflight was cancelled".to_string(),
                 }))
             }
-            NixBuildProcessOutput::OutputLimitExceeded { .. } => Err(domain(
+            NixBuildProcessOutput::OutputLimitExceeded { .. } => Err(PortFailure::domain(
                 "nix_preflight_output",
                 "nix.preflight",
                 "Nix local-input preflight exceeded its output bound",
@@ -185,7 +185,7 @@ impl<R: NixBuildRuntime> NixBuildAdapter<R> {
         let request = lower_request(&self.profile, plan)?;
         if let Some(record) = self.builds.get(&plan.effect_id) {
             if record.plan != *plan || record.request != request {
-                return Err(domain(
+                return Err(PortFailure::domain(
                     "nix_build_conflict",
                     "nix.build",
                     "Repeated Nix build differs from the recorded request",
@@ -213,7 +213,7 @@ impl<R: NixBuildRuntime> NixBuildAdapter<R> {
             )
         })?;
         if encoded_request.len() > self.profile.limits.max_request_bytes {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_request_bound",
                 "nix.request",
                 "Nix request exceeds the selected profile bound",
@@ -294,28 +294,28 @@ impl<R: NixBuildRuntime> BuildPort for NixBuildAdapter<R> {
 
     fn read_log(&mut self, request: &BuildLogReadRequest) -> PortResult<BuildLogChunk> {
         if request.max_bytes == 0 || request.max_bytes > self.profile.limits.max_log_bytes {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_log_bound",
                 "nix.log.max_bytes",
                 "Nix log request exceeds the profile byte bound",
             ));
         }
         let record = self.builds.get(&request.effect_id).ok_or_else(|| {
-            domain(
+            PortFailure::domain(
                 "nix_build_missing",
                 "nix.build",
                 "Nix log request names an unknown build",
             )
         })?;
         let Some((identity, bytes)) = record.log.as_ref() else {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_log_unavailable",
                 "nix.log",
                 "Nix log bytes are unavailable after an observation-only restore",
             ));
         };
         if *identity != request.log_identity {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_log_identity",
                 "nix.log.identity",
                 "Nix log identity is not bound to this build",
@@ -368,7 +368,7 @@ pub(crate) fn physical_store_path(
     let relative = logical
         .strip_prefix(&profile.runtime.store_path)
         .map_err(|_| {
-            domain(
+            PortFailure::domain(
                 "nix_store_path",
                 "nix.store_path",
                 "Nix path is outside the logical store",
@@ -378,7 +378,7 @@ pub(crate) fn physical_store_path(
     if !matches!(components.next(), Some(std::path::Component::Normal(_)))
         || components.next().is_some()
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_store_path",
             "nix.store_path",
             "Nix physical-path mapping requires one direct logical store member",
@@ -691,7 +691,7 @@ fn verify_runtime<R: NixBuildRuntime>(profile: &NixBuildProfile, runtime: &R) ->
         profile.limits.max_executable_bytes,
     )?;
     if executable != profile.runtime.executable_identity {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_executable_identity",
             "nix.executable",
             "Nix executable identity differs from the admitted profile",
@@ -702,7 +702,7 @@ fn verify_runtime<R: NixBuildRuntime>(profile: &NixBuildProfile, runtime: &R) ->
         profile.limits.max_executable_bytes,
     )?;
     if nix_store != profile.runtime.nix_store_executable_identity {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_store_executable_identity",
             "nix.nix_store_executable",
             "Nix store executable identity differs from the admitted profile",
@@ -712,7 +712,7 @@ fn verify_runtime<R: NixBuildRuntime>(profile: &NixBuildProfile, runtime: &R) ->
     let derivation =
         runtime.file_identity(&physical_derivation, profile.limits.max_derivation_bytes)?;
     if derivation != profile.runtime.derivation_identity {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_derivation_identity",
             "nix.derivation",
             "Nix derivation identity differs from the admitted profile",
@@ -826,10 +826,6 @@ fn attach_rebuild_check<R: NixBuildRuntime>(
             log_identity: log_identity.clone(),
         });
     }
-}
-
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
 }
 
 fn infrastructure(code: &str, message: &str) -> PortFailure {

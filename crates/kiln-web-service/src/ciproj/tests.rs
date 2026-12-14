@@ -1,13 +1,6 @@
 use kiln_ci_core::forge_projection::{AttributeStatus, CommitState, MAX_MATRIX_PAGE_SIZE};
 
-fn check(name: &str, outcome: &str) -> kiln_review_core::change_review::CiCheck {
-    kiln_review_core::change_review::CiCheck {
-        name: name.to_owned(),
-        kind: "test".to_owned(),
-        outcome: outcome.to_owned(),
-        artifact_digest: None,
-    }
-}
+use crate::engine::api::test_ci_check as check;
 
 fn fact(
     revision: char,

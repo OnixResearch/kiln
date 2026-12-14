@@ -19,6 +19,43 @@ pub(crate) fn json_response(
     kiln_review_service::support::json_response(status, value)
 }
 
+pub(crate) fn blake3_json_hex(
+    value: &impl serde::Serialize,
+    error: &str,
+) -> Result<String, String> {
+    let bytes = serde_json::to_vec(value).map_err(|_| error.to_owned())?;
+    Ok(blake3::hash(&bytes).to_hex().to_string())
+}
+
+#[cfg(test)]
+pub(crate) fn cache_control_header(resp: &crate::engine::ApiResponse) -> Option<&str> {
+    resp.headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("cache-control"))
+        .map(|(_, value)| value.as_str())
+}
+
+#[cfg(test)]
+pub(crate) fn test_ci_check(name: &str, outcome: &str) -> kiln_review_core::change_review::CiCheck {
+    kiln_review_core::change_review::CiCheck {
+        name: name.to_owned(),
+        kind: "test".to_owned(),
+        outcome: outcome.to_owned(),
+        artifact_digest: None,
+    }
+}
+
+impl crate::engine::Engine {
+    pub(crate) fn run_json(
+        &self,
+        id: &str,
+        build: impl FnOnce(&crate::engine::model::RunRecord) -> serde_json::Value,
+    ) -> Result<crate::engine::ApiResponse, String> {
+        let run = self.state.runs.get(id).ok_or("run missing")?;
+        json_response(200, build(run))
+    }
+}
+
 pub(crate) fn query(target: &str) -> Result<(&str, std::collections::BTreeMap<&str, &str>), ()> {
     kiln_review_service::support::query(target)
 }

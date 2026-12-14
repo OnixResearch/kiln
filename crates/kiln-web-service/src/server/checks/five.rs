@@ -113,13 +113,7 @@ fn route(
     )
 }
 
-fn cache_control(response: &crate::engine::ApiResponse) -> Option<&str> {
-    response
-        .headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("cache-control"))
-        .map(|(_, value)| value.as_str())
-}
+use crate::engine::api::cache_control_header as cache_control;
 
 fn body(response: &crate::engine::ApiResponse) -> String {
     String::from_utf8_lossy(&response.body).into_owned()
@@ -242,8 +236,7 @@ fn step_logs_route_enforces_auth_serves_range_cursor_sse_and_rejects_bad_offsets
     let worker = "b".repeat(64);
 
     let key = StepLogKey {
-        attempt_id: kiln_types::AttemptId::new("attempt-live-1")
-            .unwrap_or_else(|_| unreachable!()),
+        attempt_id: kiln_types::AttemptId::new("attempt-live-1").unwrap_or_else(|_| unreachable!()),
         step_id: kiln_types::Alias::new("compile").unwrap_or_else(|_| unreachable!()),
     };
     let mut book = StepLogBook::new(StepLogBounds::default()).unwrap_or_else(|_| unreachable!());

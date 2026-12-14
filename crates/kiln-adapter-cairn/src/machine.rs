@@ -4,7 +4,6 @@ use cairn_gate_contract::{
 };
 use kiln_ci_core::gating::{GateEffectPlan, GateEvaluationObservation, GateEvaluationOutcome};
 use kiln_provider_api::{PortFailure, PortResult};
-use kiln_types::Diagnostic;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -139,7 +138,7 @@ fn interpret_exit(
         );
     }
     let receipt = envelope.result.ok_or_else(|| {
-        domain(
+        PortFailure::domain(
             "cairn.machine.result",
             "cairn.machine.result",
             "Cairn success envelope has no native gate receipt",
@@ -159,14 +158,14 @@ fn bind_native_receipt(
         || receipt.policy_hash != profile.runtime.policy_identity.as_str()
         || receipt.non_claims != profile.native_gate_non_claims
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "cairn_native_policy",
             "cairn.result.policy",
             "Cairn native receipt differs from the admitted policy cohort",
         ));
     }
     if receipt.issues.len() > profile.limits.max_findings {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "cairn_native_findings",
             "cairn.result.issues",
             "Cairn native receipt exceeds the selected finding bound",
@@ -176,7 +175,7 @@ fn bind_native_receipt(
         "PASS" => cairn_gate_contract::GateVerdict::Pass,
         "FAIL" => cairn_gate_contract::GateVerdict::Block,
         _ => {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "cairn_native_verdict",
                 "cairn.result.verdict",
                 "Cairn native verdict is unsupported",
@@ -208,7 +207,7 @@ fn bind_native_receipt(
         findings,
     };
     build_result(request, observation).map_err(|_| {
-        domain(
+        PortFailure::domain(
             "cairn_native_contract",
             "cairn.result",
             "Cairn native receipt failed exact result binding",
@@ -241,7 +240,7 @@ fn verify_native_receipt_hash(
     let canonical = canonical_json(&portable)?;
     let observed = blake3::hash(canonical.as_bytes()).to_hex().to_string();
     if observed != receipt.receipt_hash {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "cairn_native_receipt_identity",
             "cairn.result.receipt_hash",
             "Cairn native receipt identity does not match its canonical content",
@@ -319,7 +318,7 @@ fn native_identity(value: &str) -> PortResult<Identity> {
 }
 
 fn native_value_error() -> PortFailure {
-    domain(
+    PortFailure::domain(
         "cairn_native_value",
         "cairn.result",
         "Cairn native receipt contains a value outside the pinned contract",
@@ -436,8 +435,4 @@ struct NativeGateReceipt {
     workflow_profile_compatibility_fallback: bool,
     workflow_profile_source: String,
     workflow_profile_version: u64,
-}
-
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
 }

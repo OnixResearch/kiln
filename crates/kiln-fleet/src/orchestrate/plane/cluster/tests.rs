@@ -25,14 +25,8 @@ fn key() -> Result<ClusterKey, String> {
     ClusterKey::derive(SECRET).map_err(dbg)
 }
 
-fn wait_for(what: &str, mut condition: impl FnMut() -> bool) -> Result<(), String> {
-    for _ in 0..3_000 {
-        if condition() {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    Err(format!("timed out waiting for {what}"))
+fn wait_for(what: &str, condition: impl FnMut() -> bool) -> Result<(), String> {
+    crate::base::test_wait_for(what, 3_000, Duration::from_millis(10), condition)
 }
 
 /// A state machine that only acknowledges each command with its log index.

@@ -26,11 +26,7 @@ fn tail_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
-pub fn arena_frame(
-    repo_arg: &str,
-    vein_bin_opt: Option<&str>,
-    vein_dir_opt: Option<&str>,
-) -> i32 {
+pub fn arena_frame(repo_arg: &str, vein_bin_opt: Option<&str>, vein_dir_opt: Option<&str>) -> i32 {
     let kiln_dir = match fs::canonicalize(repo_arg) {
         Ok(p) => p,
         Err(err) => {
@@ -42,7 +38,9 @@ pub fn arena_frame(
     let rubric_env = match std::env::var("ARENA_RUBRIC_FILE") {
         Ok(v) if !v.is_empty() => v,
         _ => {
-            eprintln!("error: ARENA_RUBRIC_FILE must be set to an external operator-supplied rubric file");
+            eprintln!(
+                "error: ARENA_RUBRIC_FILE must be set to an external operator-supplied rubric file"
+            );
             return 2;
         }
     };
@@ -79,7 +77,8 @@ pub fn arena_frame(
 
     let judge_only = run_dir.join("judge-only");
     let trusted_tools = run_dir.join("trusted-tools");
-    if let Err(err) = fs::create_dir_all(&judge_only).and_then(|()| fs::create_dir_all(&trusted_tools))
+    if let Err(err) =
+        fs::create_dir_all(&judge_only).and_then(|()| fs::create_dir_all(&trusted_tools))
     {
         eprintln!("error: failed to create run subdirs: {err}");
         return 1;
@@ -162,9 +161,11 @@ pub fn arena_frame(
         let wt_raw = match res {
             Ok(out) if out.status.success() => {
                 let s = String::from_utf8_lossy(&out.stdout);
-                serde_json::from_str::<Value>(&s)
-                    .ok()
-                    .and_then(|v| v.get("worktree_path").and_then(Value::as_str).map(str::to_owned))
+                serde_json::from_str::<Value>(&s).ok().and_then(|v| {
+                    v.get("worktree_path")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
             }
             _ => None,
         };
@@ -332,18 +333,19 @@ fn has_standalone_score_0_to_5(line: &str) -> bool {
     let bytes = line.as_bytes();
     for (i, &b) in bytes.iter().enumerate() {
         if (b'0'..=b'5').contains(&b) {
-            let prev_digit = i > 0 && bytes.get(i.saturating_sub(1)).is_some_and(u8::is_ascii_digit);
-            let next_digit = bytes.get(i.saturating_add(1)).is_some_and(u8::is_ascii_digit);
+            let prev_digit = i > 0
+                && bytes
+                    .get(i.saturating_sub(1))
+                    .is_some_and(u8::is_ascii_digit);
+            let next_digit = bytes
+                .get(i.saturating_add(1))
+                .is_some_and(u8::is_ascii_digit);
             if !prev_digit && !next_digit {
                 return true;
             }
         }
     }
     false
-}
-
-fn is_lower_hex_64(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 pub fn arena_judge(raw_stdin: &str) -> i32 {
@@ -513,7 +515,11 @@ pub fn arena_judge(raw_stdin: &str) -> i32 {
             status = String::from("tampered");
             tamper_reason = String::from("repo_invariants_modified");
         } else {
-            let add_ok = match run_cmd_raw("git", &["status", "--porcelain=v1", "-z", "-uall"], Some(wt)) {
+            let add_ok = match run_cmd_raw(
+                "git",
+                &["status", "--porcelain=v1", "-z", "-uall"],
+                Some(wt),
+            ) {
                 Ok((0, raw_out, _)) => match parse_untracked_porcelain_z(&raw_out) {
                     Ok(untracked) if !untracked.is_empty() => Command::new("git")
                         .current_dir(wt)
@@ -531,7 +537,11 @@ pub fn arena_judge(raw_stdin: &str) -> i32 {
                 status = String::from("tampered");
                 tamper_reason = String::from("git_status_or_add_failed");
             } else {
-                match run_cmd_raw("git", &["diff", "--name-status", "-z", &base_commit, "--"], Some(wt)) {
+                match run_cmd_raw(
+                    "git",
+                    &["diff", "--name-status", "-z", &base_commit, "--"],
+                    Some(wt),
+                ) {
                     Ok((0, raw_ns, _)) => match parse_name_status_z(&raw_ns) {
                         Ok(paths) => {
                             let changed: Vec<String> = paths
@@ -544,7 +554,8 @@ pub fn arena_judge(raw_stdin: &str) -> i32 {
                                 .cloned()
                                 .collect();
                             if !forbidden.is_empty() {
-                                let flist: Vec<&str> = forbidden.iter().map(String::as_str).collect();
+                                let flist: Vec<&str> =
+                                    forbidden.iter().map(String::as_str).collect();
                                 status = String::from("tampered");
                                 tamper_reason = format!("forbidden_files:{}", flist.join(","));
                             } else {
@@ -570,9 +581,14 @@ pub fn arena_judge(raw_stdin: &str) -> i32 {
                                             &kiln_dir,
                                             wt,
                                         )
-                                        .unwrap_or((1, String::new(), String::from("spawn failed")));
+                                        .unwrap_or((
+                                            1,
+                                            String::new(),
+                                            String::from("spawn failed"),
+                                        ));
                                         let chk_combined = format!("{cout}\n{cerr}");
-                                        let _ = write_file_plain(&cargo_log_p, chk_combined.as_bytes());
+                                        let _ =
+                                            write_file_plain(&cargo_log_p, chk_combined.as_bytes());
                                         check_rc = Some(crc);
 
                                         let test_out = if crc == 0 {
@@ -622,7 +638,8 @@ pub fn arena_judge(raw_stdin: &str) -> i32 {
                                                 Ok((rirc, riout, _)) => {
                                                     repo_invariants_rc = Some(rirc);
                                                     let s = parse_cargo_test_summary(&riout);
-                                                    repo_invariants_passed = if s.any_failed_status {
+                                                    repo_invariants_passed = if s.any_failed_status
+                                                    {
                                                         0
                                                     } else {
                                                         s.total_passed
@@ -733,8 +750,8 @@ pub fn arena_judge(raw_stdin: &str) -> i32 {
                                     _ => {
                                         if is_non_symlink_nonempty_file(&abstain_p) {
                                             status = String::from("abstained");
-                                            let raw_ab = fs::read_to_string(&abstain_p)
-                                                .unwrap_or_default();
+                                            let raw_ab =
+                                                fs::read_to_string(&abstain_p).unwrap_or_default();
                                             abstain_reason =
                                                 raw_ab.trim().chars().take(400).collect();
                                         } else {
@@ -860,7 +877,10 @@ pub fn arena_judge(raw_stdin: &str) -> i32 {
         Ok(out) if out.status.success() && verdict_path.is_file() => {}
         Ok(out) => {
             return write_skip(
-                &format!("judge_invocation_failed:rc={}", out.status.code().unwrap_or(1)),
+                &format!(
+                    "judge_invocation_failed:rc={}",
+                    out.status.code().unwrap_or(1)
+                ),
                 &allocated_wts,
             );
         }
@@ -926,10 +946,16 @@ pub fn arena_judge(raw_stdin: &str) -> i32 {
     }
 
     let Some(win_entry) = manifest.get(winner) else {
-        return write_skip(&format!("judge_selected_ineligible:{winner}"), &allocated_wts);
+        return write_skip(
+            &format!("judge_selected_ineligible:{winner}"),
+            &allocated_wts,
+        );
     };
     if win_entry.get("eligible").and_then(Value::as_bool) != Some(true) {
-        return write_skip(&format!("judge_selected_ineligible:{winner}"), &allocated_wts);
+        return write_skip(
+            &format!("judge_selected_ineligible:{winner}"),
+            &allocated_wts,
+        );
     }
     let win_patch_sha = win_entry
         .get("patch_sha256")
@@ -938,7 +964,7 @@ pub fn arena_judge(raw_stdin: &str) -> i32 {
     let sha_matches: Vec<&str> = v_lines
         .iter()
         .filter_map(|ln| ln.trim().strip_prefix("WINNER_PATCH_SHA256="))
-        .filter(|s| is_lower_hex_64(s))
+        .filter(|s| kiln_types::is_hex64(s))
         .collect();
     if sha_matches.len() != 1 || sha_matches.first().copied() != Some(win_patch_sha) {
         return write_skip("judge_winner_sha256_mismatch", &allocated_wts);
@@ -947,14 +973,22 @@ pub fn arena_judge(raw_stdin: &str) -> i32 {
     // 5. Provision disposable graft worktree and pre-apply winner patch
     let graft_slug = format!("arena-{run_tag}-graft");
     let wt_cmd = tool_command(Path::new(&gc_bin))
-        .args(["new", "--json", "OnixResearch/kiln", &graft_slug, &base_commit])
+        .args([
+            "new",
+            "--json",
+            "OnixResearch/kiln",
+            &graft_slug,
+            &base_commit,
+        ])
         .output();
     let graft_raw = match wt_cmd {
         Ok(out) if out.status.success() => {
             let s = String::from_utf8_lossy(&out.stdout);
-            serde_json::from_str::<Value>(&s)
-                .ok()
-                .and_then(|v| v.get("worktree_path").and_then(Value::as_str).map(str::to_owned))
+            serde_json::from_str::<Value>(&s).ok().and_then(|v| {
+                v.get("worktree_path")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
         }
         _ => None,
     };
@@ -981,7 +1015,11 @@ pub fn arena_judge(raw_stdin: &str) -> i32 {
         .and_then(Value::as_str)
         .unwrap_or("");
     if !matches!(
-        run_cmd_capture("git", &["apply", "--check", win_patch_path], Some(&graft_wt)),
+        run_cmd_capture(
+            "git",
+            &["apply", "--check", win_patch_path],
+            Some(&graft_wt)
+        ),
         Ok((0, _, _))
     ) {
         let _ = remove_allocated_worktree(&kiln_dir, &graft_wt_str, &allocated_wts);

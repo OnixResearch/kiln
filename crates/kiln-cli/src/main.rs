@@ -94,6 +94,20 @@ const QUALIFICATION_USAGE: &str = "usage: kiln host-qualify COHORT RECEIPT ARTIF
 const EXIT_FAILURE: i32 = 1;
 const EXIT_USAGE: i32 = 2;
 
+pub(crate) fn emit_cli_outcome(
+    stdout: Option<String>,
+    stderr: Option<String>,
+    exit_code: i32,
+) -> i32 {
+    if let Some(out) = stdout {
+        println!("{out}");
+    }
+    if let Some(err) = stderr {
+        eprintln!("{err}");
+    }
+    exit_code
+}
+
 // r[impl kiln.cli.help]
 // r[impl kiln.cli.help.scenario.help]
 // r[impl kiln.cli.help.scenario.refused]

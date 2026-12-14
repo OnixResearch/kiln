@@ -1045,20 +1045,7 @@ pub(crate) fn validate_ssh_target(target: &str) -> Result<(), ValidationError> {
 }
 
 /// Quote a string safely for POSIX `sh` using single-quote escaping.
-#[must_use]
-pub(crate) fn posix_single_quote(value: &str) -> String {
-    let mut quoted = String::with_capacity(value.len().saturating_add(2));
-    quoted.push('\'');
-    for ch in value.chars() {
-        if ch == '\'' {
-            quoted.push_str("'\\''");
-        } else {
-            quoted.push(ch);
-        }
-    }
-    quoted.push('\'');
-    quoted
-}
+pub(crate) use kiln_ci_core::preview::posix_single_quote;
 
 /// Build a fail-closed POSIX `sh` script that verifies the remote binary's
 /// BLAKE3 digest, performs an atomic sibling-symlink rename, runs an optional
@@ -1231,18 +1218,7 @@ pub(crate) fn build_plan(args: &ShipArgs) -> Result<ShipPlan, ValidationError> {
 }
 
 use kiln_ci_core::preview::update_len_prefixed_le as update_len_prefixed;
-
-fn update_opt_str(hasher: &mut blake3::Hasher, value: Option<&str>) {
-    match value {
-        Some(text) => {
-            hasher.update(&[1]);
-            update_len_prefixed(hasher, text.as_bytes());
-        }
-        None => {
-            hasher.update(&[0]);
-        }
-    }
-}
+use kiln_ci_core::preview::update_opt_str_le as update_opt_str;
 
 fn update_opt_u64(hasher: &mut blake3::Hasher, value: Option<u64>) {
     match value {

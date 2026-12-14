@@ -15,7 +15,7 @@ pub(super) fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
     result.unwrap_or_else(|error| unreachable!("{error:?}"))
 }
 
-pub(super) fn content(label: &str) -> kiln_types::ContentId {
+pub(in crate::jobrunner) fn content(label: &str) -> kiln_types::ContentId {
     ok(kiln_types::ContentId::from_blake3_hex(
         blake3::hash(label.as_bytes()).to_hex().to_string(),
     ))
@@ -52,15 +52,20 @@ pub(super) fn fixture() -> Fixture {
     }
 }
 
-pub(super) fn admitted_repository() -> kiln_review_core::projection::AdmittedRepository {
+pub(in crate::jobrunner) fn admit_test_repository(
+    repository_id: &str,
+    native_namespace: &str,
+    native_id: &str,
+    local_path: &str,
+) -> kiln_review_core::projection::AdmittedRepository {
     let enrolled = [kiln_review_core::projection::RepositoryEnrollment {
-        repository_id: "kiln".into(),
+        repository_id: repository_id.into(),
         binding: kiln_review_core::projection::ProviderBinding {
             source_provider: ok(kiln_types::ProviderProfileId::new("git-source-v1")),
-            native_repository: external("github", "repository", "OnixResearch/kiln"),
+            native_repository: external(native_namespace, "repository", native_id),
         },
         locators: vec![kiln_review_core::projection::RepositoryLocator::LocalPath {
-            path: "/srv/cache/kiln".into(),
+            path: local_path.into(),
         }],
     }];
     ok(kiln_review_core::projection::admit_repositories(
@@ -69,6 +74,26 @@ pub(super) fn admitted_repository() -> kiln_review_core::projection::AdmittedRep
     ))
     .pop()
     .unwrap_or_else(|| unreachable!("one admitted repository"))
+}
+
+pub(in crate::jobrunner) fn basalt_currentness(
+    revision: &kiln_types::ExternalRef,
+) -> kiln_review_core::projection::authority::SourceCurrentness {
+    kiln_review_core::projection::authority::SourceCurrentness {
+        generation: kiln_adapter_basalt::test_support::GENERATION,
+        revocation_generation: 0,
+        snapshot: kiln_review_core::projection::authority::SnapshotObservation {
+            revision: revision.clone(),
+            ref_name: None,
+            previous: None,
+            fast_forward: false,
+        },
+        attempt: kiln_impl_core::authority::AttemptCurrentness::Current,
+    }
+}
+
+pub(super) fn admitted_repository() -> kiln_review_core::projection::AdmittedRepository {
+    admit_test_repository("kiln", "github", "OnixResearch/kiln", "/srv/cache/kiln")
 }
 
 pub(super) fn component_version(name: &str) -> kiln_review_core::projection::ComponentVersion {
@@ -284,11 +309,10 @@ pub(super) fn local_prepare(
     )
 }
 
-pub(super) fn prep_input(
-    store: &std::path::Path,
+fn with_local_prepare<T>(
     plan: &kiln_review_core::projection::materialization::MaterializationPlan,
-    repository: &git2::Repository,
-) -> Result<std::path::PathBuf, String> {
+    run: impl FnOnce(&mut crate::worker::source_auth::SourceAuthorization<'_>) -> T,
+) -> T {
     let (mut auth, profile, current) = local_prepare(plan);
     let mut ctx = crate::worker::source_auth::SourceAuthorization {
         authority: &mut auth,
@@ -296,7 +320,17 @@ pub(super) fn prep_input(
         current: &current,
         now_unix_s: 1,
     };
-    super::super::prepare_input(store, plan, repository, &mut ctx)
+    run(&mut ctx)
+}
+
+pub(super) fn prep_input(
+    store: &std::path::Path,
+    plan: &kiln_review_core::projection::materialization::MaterializationPlan,
+    repository: &git2::Repository,
+) -> Result<std::path::PathBuf, String> {
+    with_local_prepare(plan, |ctx| {
+        super::super::prepare_input(store, plan, repository, ctx)
+    })
 }
 
 pub(super) fn prep_overlay(
@@ -304,12 +338,7 @@ pub(super) fn prep_overlay(
     plan: &kiln_review_core::projection::materialization::MaterializationPlan,
     pin: &kiln_review_core::projection::materialization::WorkspacePin,
 ) -> Result<std::path::PathBuf, String> {
-    let (mut auth, profile, current) = local_prepare(plan);
-    let mut ctx = crate::worker::source_auth::SourceAuthorization {
-        authority: &mut auth,
-        profile: crate::worker::source_auth::RequestProfile::Static(&profile),
-        current: &current,
-        now_unix_s: 1,
-    };
-    super::super::prepare_overlay(store, plan, pin, &mut ctx)
+    with_local_prepare(plan, |ctx| {
+        super::super::prepare_overlay(store, plan, pin, ctx)
+    })
 }

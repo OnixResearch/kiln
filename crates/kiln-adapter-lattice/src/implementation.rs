@@ -9,7 +9,6 @@ use kiln_codec::identity_from_bytes;
 use kiln_impl_core::{
     AttemptPhase, DispatchReservation, ImplementationAttempt, ImplementationDispatchPlan,
 };
-use kiln_types::Diagnostic;
 use kiln_provider_api::{
     InfrastructureFailure, PortFailure, PortResult, WorkflowExchangeOperation,
     WorkflowExchangePort, WorkflowExchangeRequest,
@@ -34,7 +33,7 @@ pub fn admit_implementation_request(
     let attempt_identity = identity(attempt.identity.as_str())?;
     let output_identity = identity(dispatch.expected_output.as_str())?;
     let Some(base) = &attempt.base else {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "implementation_lattice_base",
             "implementation.request.base",
             "implementation dispatch requires an exact base",
@@ -63,14 +62,14 @@ pub fn admit_implementation_request(
                 && node.effect_class == EffectClass::Custom
         })
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "implementation_lattice_request",
             "implementation.request",
             "Lattice request does not bind the exact implementation attempt and route",
         ));
     }
     let Some(source) = &request.source else {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "implementation_lattice_source",
             "implementation.request.source",
             "implementation dispatch requires a source context",
@@ -79,7 +78,7 @@ pub fn admit_implementation_request(
     if source.repository.as_str() != dispatch.repository
         || source.revision.as_str() != base.native_id.as_str()
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "implementation_lattice_source",
             "implementation.request.source",
             "Lattice source does not match the repository and frozen base",
@@ -134,7 +133,7 @@ fn exchange_implementation_request<T: WorkflowExchangePort>(
     label: &str,
 ) -> PortResult<WorkflowAccepted> {
     validate_request(profile, request).map_err(|_| {
-        domain(
+        PortFailure::domain(
             "implementation_lattice_profile",
             "implementation.request.profile",
             "Lattice request is not admitted by the selected profile",
@@ -182,16 +181,12 @@ fn exchange_implementation_request<T: WorkflowExchangePort>(
 
 fn identity(value: &str) -> PortResult<Identity> {
     Identity::new(format!("b3:{value}")).map_err(|_| {
-        domain(
+        PortFailure::domain(
             "implementation_lattice_identity",
             "implementation.request.identity",
             "implementation identity is not a canonical BLAKE3 identity",
         )
     })
-}
-
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
 }
 
 fn infrastructure(code: &str, message: &str) -> PortFailure {
@@ -209,8 +204,8 @@ mod tests {
         ImplementationWork, SourceRef, TerminalPolicy, WorkBudget, WorkSourceKind,
         WorkspaceIsolation,
     };
-    use kiln_types::{ContentId, ExternalRef, ProviderProfileId};
     use kiln_provider_api::WorkflowExchangeResponse;
+    use kiln_types::{ContentId, ExternalRef, ProviderProfileId};
     use lattice_workflow_contract::{
         ACCEPTED_SCHEMA, ContractLimits, ControlCapabilities, PROFILE_SCHEMA, REQUIRED_NON_CLAIMS,
         profile_identity, validate_request,
@@ -470,8 +465,7 @@ mod tests {
                 provider_profile: ProviderProfileId::new("lattice")
                     .unwrap_or_else(|_| unreachable!()),
                 plan: content('f'),
-                effect_id: kiln_types::EffectId::new("dispatch")
-                    .unwrap_or_else(|_| unreachable!()),
+                effect_id: kiln_types::EffectId::new("dispatch").unwrap_or_else(|_| unreachable!()),
                 idempotency_key: ExternalRef::new("kiln", "implementation-dispatch", "id")
                     .unwrap_or_else(|_| unreachable!()),
                 reserved_at_ms: 0,

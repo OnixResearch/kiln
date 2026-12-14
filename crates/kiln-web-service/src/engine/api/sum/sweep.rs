@@ -82,8 +82,7 @@ impl crate::engine::Engine {
         for fanout in self.state.fanouts.values() {
             if matches!(
                 fanout.phase,
-                kiln_impl_core::FanoutPhase::Completed
-                    | kiln_impl_core::FanoutPhase::Cancelled
+                kiln_impl_core::FanoutPhase::Completed | kiln_impl_core::FanoutPhase::Cancelled
             ) {
                 subjects.push((
                     fanout.ordinal,

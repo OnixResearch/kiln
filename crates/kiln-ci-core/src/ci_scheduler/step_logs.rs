@@ -149,6 +149,53 @@ impl LogChannel {
             Self::Header => "header",
         }
     }
+
+    /// Encode this channel into its canonical 1-byte on-disk tag.
+    #[must_use]
+    pub const fn to_byte(self) -> u8 {
+        match self {
+            Self::Stdout => 0,
+            Self::Stderr => 1,
+            Self::Header => 2,
+        }
+    }
+
+    /// Decode a canonical 1-byte on-disk channel tag.
+    #[must_use]
+    pub const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Stdout),
+            1 => Some(Self::Stderr),
+            2 => Some(Self::Header),
+            _ => None,
+        }
+    }
+}
+
+/// Deterministic, path-traversal-safe directory name for `(attempt_id, step_id)`.
+#[must_use]
+pub fn step_dir_name(key: &StepLogKey) -> alloc::string::String {
+    let mut hasher = blake3::Hasher::new();
+    for field in [
+        "kiln.step-log-dir.v1",
+        key.attempt_id.as_str(),
+        key.step_id.as_str(),
+    ] {
+        crate::preview::update_len_prefixed_be(&mut hasher, field.as_bytes());
+    }
+    let hex = hasher.finalize().to_hex();
+    let short = hex.as_str().get(..32).unwrap_or(hex.as_str());
+    alloc::format!("step-{short}")
+}
+
+/// Parse an 8-digit decimal segment index from a canonical `seg-NNNNNNNN.klog` filename.
+#[must_use]
+pub fn parse_segment_index(name: &str) -> Option<u32> {
+    let middle = name.strip_prefix("seg-")?.strip_suffix(".klog")?;
+    if middle.len() != 8 || !middle.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    middle.parse::<u32>().ok()
 }
 
 /// `(attempt_id, step_id)` identity of one step's logs.

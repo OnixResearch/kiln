@@ -1,5 +1,7 @@
 //! Transactional ledger access helpers and low-level row (de)serialization.
 
+use rusqlite::OptionalExtension as _;
+
 use super::*;
 
 impl Implementer {
@@ -313,4 +315,42 @@ pub(crate) fn open_sqlite_with_schema(
         .map_err(text)?;
     connection.execute_batch(schema).map_err(text)?;
     Ok(connection)
+}
+
+pub(crate) fn query_versioned_blob(
+    tx: &rusqlite::Transaction<'_>,
+    sql: &str,
+    key: &str,
+    negative_version_error: Option<&str>,
+) -> Result<Option<(u64, Vec<u8>)>, String> {
+    let row: Option<(i64, Vec<u8>)> = tx
+        .query_row(sql, rusqlite::params![key], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+        .map_err(text)?;
+    row.map(|(version, bytes)| {
+        let version = match negative_version_error {
+            Some(msg) => u64::try_from(version).map_err(|_| msg.to_owned())?,
+            None => u64::try_from(version).map_err(text)?,
+        };
+        Ok((version, bytes))
+    })
+    .transpose()
+}
+
+#[cfg(test)]
+pub(crate) fn open_test_implementer(
+    path: &std::path::Path,
+    enrollment: kiln_impl_core::Enrollment,
+    clock_ms: u64,
+) -> Implementer {
+    let mut implementer = Implementer::open_with_local_operator(path, enrollment, "test-operator")
+        .unwrap_or_else(|error| unreachable!("{error}"));
+    implementer.set_clock_ms(clock_ms);
+    implementer
+}
+
+#[cfg(test)]
+pub(crate) fn repeat_content_id(byte: char) -> Result<kiln_types::ContentId, String> {
+    kiln_types::ContentId::from_blake3_hex(byte.to_string().repeat(64))
+        .map_err(|error| format!("{error:?}"))
 }

@@ -65,7 +65,10 @@ impl crate::engine::Engine {
             return Ok(None);
         }
         let fingerprint = crate::engine::identity(&(id, &req))?;
-        if self.request_replay(&req.request_id, &fingerprint)?.is_some() {
+        if self
+            .request_replay(&req.request_id, &fingerprint)?
+            .is_some()
+        {
             return Ok(None);
         }
         if self.state.requests.len() >= self.profile.bounds.max_requests {
@@ -77,7 +80,8 @@ impl crate::engine::Engine {
     // r[impl kiln.storage.web_lock_free_io]
     pub(crate) fn execute_control(
         pending: &crate::engine::PendingControl,
-    ) -> Result<kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation>, String> {
+    ) -> Result<kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation>, String>
+    {
         let mut port = pending
             .port
             .lock()

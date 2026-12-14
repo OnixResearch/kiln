@@ -11,12 +11,6 @@ const INVITATION_LIFETIME_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 fn storage(_: rusqlite::Error) -> String {
     "account storage failure".into()
 }
-fn peer_valid(peer: &str) -> bool {
-    peer.len() == 64
-        && peer
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-}
 fn role_valid(role: &str) -> bool {
     matches!(role, "owner" | "admin" | "member" | "viewer" | "billing")
 }
@@ -53,7 +47,7 @@ pub fn init(db: &Connection) -> Result<(), String> {
 /// Startup-only: the configured server peer owns the initial organization once.
 /// Reopening never restores a revoked membership or silently changes bootstrap authority.
 pub fn bootstrap(db: &mut Connection, peer: &str, org: &str) -> Result<(), String> {
-    if !peer_valid(peer) || !crate::identifier(org) {
+    if !kiln_types::is_hex64(peer) || !crate::identifier(org) {
         return Err("invalid bootstrap identity".into());
     }
     let tx = db
@@ -102,7 +96,7 @@ pub fn bootstrap(db: &mut Connection, peer: &str, org: &str) -> Result<(), Strin
 
 // r[impl kiln.hosted.accounts]
 pub fn authorize(db: &Connection, peer: &str, organization: &str) -> Result<Actor, String> {
-    if !peer_valid(peer) || !crate::identifier(organization) {
+    if !kiln_types::is_hex64(peer) || !crate::identifier(organization) {
         return Err("membership denied".into());
     }
     let role: Option<String> = db
@@ -190,7 +184,7 @@ pub fn accept_invitation(
 ) -> Result<Value, String> {
     let input: Acceptance =
         serde_json::from_value(input).map_err(|_| "invalid invitation acceptance")?;
-    if !peer_valid(peer) || !crate::identifier(org) || input.invitation.len() > 128 {
+    if !kiln_types::is_hex64(peer) || !crate::identifier(org) || input.invitation.len() > 128 {
         return Err("invalid invitation identity".into());
     }
     let now = timestamp(now_ms)?;
@@ -268,7 +262,11 @@ pub fn handle(
             crate::require(&actor, &["owner", "admin"])?;
             let input: MemberList =
                 serde_json::from_value(input).map_err(|_| "invalid membership list")?;
-            if input.after.as_ref().is_some_and(|p| !peer_valid(p)) {
+            if input
+                .after
+                .as_ref()
+                .is_some_and(|p| !kiln_types::is_hex64(p))
+            {
                 return Err("invalid membership page cursor".into());
             }
             let mut statement = tx.prepare("SELECT peer,role,projects,revision,active FROM hosted_memberships WHERE organization=?1 AND peer>?2 ORDER BY peer LIMIT 129").map_err(storage)?;
@@ -307,7 +305,7 @@ pub fn handle(
             let invitation: Invitation =
                 serde_json::from_value(input).map_err(|_| "invalid invitation")?;
             assignable(&actor, &invitation.role)?;
-            if !peer_valid(&invitation.peer)
+            if !kiln_types::is_hex64(&invitation.peer)
                 || !projects_valid(&invitation.projects)
                 || !crate::identifier(&invitation.nonce)
                 || invitation.expires_at_ms <= now_ms
@@ -383,7 +381,7 @@ pub fn handle(
             let change: MembershipChange =
                 serde_json::from_value(input).map_err(|_| "invalid membership change")?;
             assignable(&actor, &change.role)?;
-            if !peer_valid(&change.peer) || !projects_valid(&change.projects) {
+            if !kiln_types::is_hex64(&change.peer) || !projects_valid(&change.projects) {
                 return Err("invalid membership scope".into());
             }
             let prior: Option<(String,i64,bool)> = tx.query_row("SELECT role,revision,active FROM hosted_memberships WHERE organization=?1 AND peer=?2",params![actor.organization,change.peer],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(storage)?;

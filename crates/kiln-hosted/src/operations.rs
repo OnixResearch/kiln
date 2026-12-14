@@ -80,25 +80,18 @@ fn integer(v: u64) -> Result<i64, String> {
     i64::try_from(v).map_err(err)
 }
 fn name(s: &str) -> Result<(), String> {
-    if s.is_empty()
-        || s.len() > 128
-        || !s
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
+    if !kiln_types::is_valid_ascii_identifier_with_extra(s, 128, b"-_") {
         return Err("invalid single-component identity".into());
     }
     Ok(())
 }
 fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
-    let s = v
-        .get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("missing string {key}"))?;
-    if s.is_empty() || s.len() > MAX_TEXT || s.contains('\0') {
-        return Err(format!("invalid {key}"));
-    }
-    Ok(s)
+    crate::required_json_text(
+        v,
+        key,
+        || format!("missing string {key}"),
+        |s| !s.is_empty() && s.len() <= MAX_TEXT && !s.contains('\0'),
+    )
 }
 fn number(v: &Value, key: &str) -> Result<u64, String> {
     v.get(key)

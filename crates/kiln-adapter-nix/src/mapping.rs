@@ -6,7 +6,7 @@ use kiln_ci_core::build::{
     BuildProductObservation, admit_build_evaluation, validate_build_effect_plan,
 };
 use kiln_provider_api::{PortFailure, PortResult};
-use kiln_types::{ContentId, Diagnostic, EffectId};
+use kiln_types::{ContentId, EffectId};
 
 use crate::profile::NixBuildProfile;
 use crate::wire::{BuildRequest, REQUEST_SCHEMA};
@@ -36,7 +36,7 @@ pub(crate) fn lower_request(
         || plan.policy_identity != profile.runtime.policy_identity
         || plan.platform.as_str() != profile.platform
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_request_profile",
             "nix.request",
             "Nix build plan differs from the admitted provider, plan, policy, or platform",
@@ -49,14 +49,14 @@ pub(crate) fn lower_request(
         .map(|output| output.name.clone())
         .collect::<Vec<_>>();
     if plan.required_products != expected_names {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_request_products",
             "nix.request.required_products",
             "Nix build plan products differ from the exact admitted derivation outputs",
         ));
     }
     let derivation_path = profile.runtime.derivation_path.to_str().ok_or_else(|| {
-        domain(
+        PortFailure::domain(
             "nix_request_derivation",
             "nix.request.derivation_path",
             "Nix derivation path is not valid UTF-8",
@@ -70,7 +70,7 @@ pub(crate) fn lower_request(
     request
         .validate(profile.limits.max_required_products)
         .map_err(|_| {
-            domain(
+            PortFailure::domain(
                 "nix_request_contract",
                 "nix.request",
                 "Nix build request failed native contract admission",
@@ -194,7 +194,7 @@ pub(crate) fn shell_outcome(
         BuildEvaluationOutcome::ProviderError => "provider_error",
         BuildEvaluationOutcome::Unknown => "unknown",
         BuildEvaluationOutcome::Success => {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_shell_success",
                 "nix.shell",
                 "Nix success requires one admitted native realisation",
@@ -283,8 +283,4 @@ pub(crate) fn content_identity(domain_tag: &str, fields: &[&[u8]]) -> PortResult
         "Nix identity input length is not representable",
     )
     .map_err(PortFailure::Domain)
-}
-
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
 }

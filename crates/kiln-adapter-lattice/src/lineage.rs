@@ -103,7 +103,7 @@ impl BudgetLineage {
         if !identities
             .into_iter()
             .flatten()
-            .all(|id| is_lattice_identity(id))
+            .all(|id| kiln_types::is_hex64(id))
         {
             return unrepresentable("identity is not 64 lowercase hexadecimal digits");
         }
@@ -213,15 +213,8 @@ fn inconsistent(detail: &str) -> LineageRefusal {
     }
 }
 
-fn is_lattice_identity(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 fn lattice_identity(id: &ContentId) -> Result<String, LineageRefusal> {
-    if is_lattice_identity(id.as_str()) {
+    if kiln_types::is_hex64(id.as_str()) {
         Ok(id.as_str().to_owned())
     } else {
         Err(LineageRefusal::Unrepresentable {

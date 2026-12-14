@@ -29,13 +29,7 @@ const SLO_PROBE_TIMEOUT_SECS: u64 = 10;
 
 pub(crate) fn run(arguments: impl Iterator<Item = String>) -> i32 {
     let outcome = execute(arguments);
-    if let Some(stdout) = outcome.stdout {
-        println!("{stdout}");
-    }
-    if let Some(stderr) = outcome.stderr {
-        eprintln!("{stderr}");
-    }
-    outcome.exit_code
+    crate::emit_cli_outcome(outcome.stdout, outcome.stderr, outcome.exit_code)
 }
 
 pub(crate) fn execute(arguments: impl Iterator<Item = String>) -> core::ShipOutcome {

@@ -10,9 +10,7 @@ use kiln_provider_api::{
     PortFailure, PortResult, ProviderBindingExpectation, admit_declared_provider_operations,
     verify_provider_binding,
 };
-use kiln_types::{
-    Alias, CONTRACT_VERSION_V1, ContentId, Diagnostic, ExternalRef, ProviderProfileId,
-};
+use kiln_types::{Alias, CONTRACT_VERSION_V1, ContentId, ExternalRef, ProviderProfileId};
 use serde::{Deserialize, Serialize};
 
 use crate::wire::{
@@ -135,7 +133,7 @@ impl NixBuildProfileConfig {
             .map(String::as_str)
             .collect::<Vec<_>>();
         if capabilities != REQUIRED_CAPABILITIES {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_profile_capabilities",
                 "nix.profile.capabilities",
                 "Nix profile capabilities differ from the pinned provider contract",
@@ -143,7 +141,7 @@ impl NixBuildProfileConfig {
         }
         let profile_id =
             ProviderProfileId::new(self.provider_profile_id.clone()).map_err(|error| {
-                domain(
+                PortFailure::domain(
                     "nix_profile_id",
                     "nix.profile.provider_profile_id",
                     &error.message,
@@ -265,7 +263,7 @@ pub fn admit_profile(profile: &NixBuildProfile) -> PortResult<()> {
         || profile.command != PINNED_NIX_COMMAND
         || profile.platform != PINNED_NIX_PLATFORM
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_profile_cohort",
             "nix.profile",
             "Nix build profile differs from the pinned native cohort",
@@ -280,7 +278,7 @@ pub fn admit_profile(profile: &NixBuildProfile) -> PortResult<()> {
         || profile.provider.namespace.native_kind.as_str() != "build-provider"
         || profile.provider.namespace.native_id.as_str() != PINNED_NIX_VERSION
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_profile_binding",
             "nix.profile",
             "Nix profile identities, capabilities, or non-claims differ from the cohort",
@@ -316,7 +314,7 @@ fn validate_store_root(root: Option<&Path>) -> PortResult<()> {
         return Ok(());
     };
     let invalid = || {
-        domain(
+        PortFailure::domain(
             "nix_profile_store_root",
             "nix.profile.runtime.store_root",
             "Owned local store root must be an absolute, normalized URI-safe path",
@@ -349,7 +347,7 @@ pub(crate) fn admit_native_store_root(root: Option<&Path>) -> PortResult<()> {
         return Ok(());
     };
     let invalid = || {
-        domain(
+        PortFailure::domain(
             "nix_native_store_root",
             "nix.profile.runtime.store_root",
             "Native local store root must be an existing private directory owned by this process",
@@ -397,21 +395,21 @@ fn validate_paths(profile: &NixBuildProfile) -> PortResult<()> {
         || !runtime.gc_root_base.is_absolute()
         || !runtime.home_base.is_absolute()
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_profile_path",
             "nix.profile.runtime",
             "Nix executable, derivation, store, root, and home paths must be absolute",
         ));
     }
     let store_path = runtime.store_path.to_str().ok_or_else(|| {
-        domain(
+        PortFailure::domain(
             "nix_profile_path",
             "nix.profile.runtime.store_path",
             "Nix store path must be valid UTF-8",
         )
     })?;
     let derivation_path = runtime.derivation_path.to_str().ok_or_else(|| {
-        domain(
+        PortFailure::domain(
             "nix_profile_path",
             "nix.profile.runtime.derivation_path",
             "Nix derivation path must be valid UTF-8",
@@ -422,7 +420,7 @@ fn validate_paths(profile: &NixBuildProfile) -> PortResult<()> {
         || runtime.derivation_path.parent() != Some(runtime.store_path.as_path())
         || runtime.derivation_path.extension() != Some(OsStr::new("drv"))
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_profile_derivation",
             "nix.profile.runtime.derivation_path",
             "Nix derivation must be one safe direct child of the admitted store",
@@ -436,7 +434,7 @@ fn validate_outputs(runtime: &NixRuntimeBinding, limits: NixBuildLimits) -> Port
         || runtime.expected_outputs.len() > limits.max_required_products
         || runtime.expected_outputs.len() > limits.max_products
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_profile_outputs",
             "nix.profile.runtime.expected_outputs",
             "Nix output count is empty or exceeds its named bound",
@@ -446,21 +444,21 @@ fn validate_outputs(runtime: &NixRuntimeBinding, limits: NixBuildLimits) -> Port
     let mut paths = BTreeSet::new();
     for output in &runtime.expected_outputs {
         if !is_valid_product_name(output.name.as_str()) {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_profile_output_name",
                 "nix.profile.runtime.expected_outputs",
                 "Nix output name is not a bounded output name",
             ));
         }
         if previous.is_some_and(|previous| previous >= &output.name) {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_profile_output_order",
                 "nix.profile.runtime.expected_outputs",
                 "Nix outputs must be sorted by unique name",
             ));
         }
         let path = output.path.to_str().ok_or_else(|| {
-            domain(
+            PortFailure::domain(
                 "nix_profile_output_path",
                 "nix.profile.runtime.expected_outputs",
                 "Nix expected output path must be valid UTF-8",
@@ -469,14 +467,14 @@ fn validate_outputs(runtime: &NixRuntimeBinding, limits: NixBuildLimits) -> Port
         if !is_safe_absolute_path(path)
             || output.path.parent() != Some(runtime.store_path.as_path())
         {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_profile_output_path",
                 "nix.profile.runtime.expected_outputs",
                 "Nix expected output must be one safe direct child of the admitted store",
             ));
         }
         if !paths.insert(output.path.clone()) {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_profile_output_duplicate",
                 "nix.profile.runtime.expected_outputs",
                 "Nix expected output path is repeated",
@@ -508,15 +506,11 @@ fn validate_limits(limits: NixBuildLimits) -> PortResult<()> {
         || limits.poll_interval_milliseconds > limits.timeout_milliseconds
         || limits.teardown_timeout_milliseconds == 0
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_profile_limit",
             "nix.profile.limits",
             "Nix limits are zero, inconsistent, or exceed the native contract",
         ));
     }
     Ok(())
-}
-
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
 }

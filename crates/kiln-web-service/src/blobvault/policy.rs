@@ -101,9 +101,10 @@ impl super::CacheKey {
 
     pub fn identity(&self) -> Result<String, String> {
         self.admit()?;
-        let bytes = serde_json::to_vec(&("kiln.shared-cache.key.v1", self))
-            .map_err(|_| "cache key encoding failed")?;
-        Ok(blake3::hash(&bytes).to_hex().to_string())
+        crate::engine::api::blake3_json_hex(
+            &("kiln.shared-cache.key.v1", self),
+            "cache key encoding failed",
+        )
     }
 }
 

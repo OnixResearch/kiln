@@ -36,8 +36,7 @@ use kiln_ci_core::monorepo::{BuildGraph, Package};
 use kiln_ci_core::provider::CapabilityProfile;
 use kiln_ci_core::workflow::{
     WorkflowControlRequest, WorkflowEffectPlan, WorkflowLogChunk, WorkflowLogReadRequest,
-    WorkflowLogReference, WorkflowNodeObservation, WorkflowNodeState, WorkflowObservation,
-    WorkflowState,
+    WorkflowNodeObservation, WorkflowNodeState, WorkflowObservation, WorkflowState,
 };
 use kiln_fleet_core::claims::{ClaimCommand, ClaimOutcome, FleetAgent, default_lease_for};
 use kiln_fleet_core::scope::parse_scope;
@@ -45,7 +44,8 @@ use kiln_http_shell::watch_hub::{WatchHub, WatchHubConfig, WatchItem, WatchTryRe
 use kiln_implementer::{DualWriteMode, Implementer};
 use kiln_provider_api::{PortFailure, PortResult, WorkflowPort};
 use kiln_sim::fixture::{
-    EngineFixtureSpec, init_engine_fixture, open_single_project_engine, port_infra_failure,
+    EngineFixtureSpec, empty_log_chunk, init_engine_fixture, open_single_project_engine,
+    port_external_ref, port_infra_failure,
 };
 use kiln_types::{Alias, AttemptId, CandidateId, EffectId, ExternalRef};
 use kiln_web_service::engine::{Engine, Role};
@@ -527,13 +527,6 @@ fn elapsed_ns(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
-fn is_hex64(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 fn verify_report_json(raw_json: &str) -> Result<BenchmarkReport, String> {
     let report: BenchmarkReport = serde_json::from_str(raw_json)
         .map_err(|err| format!("invalid benchmark report JSON: {err}"))?;
@@ -549,7 +542,9 @@ fn verify_report_json(raw_json: &str) -> Result<BenchmarkReport, String> {
             report.cohort_schema, COHORT_SCHEMA_V1
         ));
     }
-    if !is_hex64(&report.workload_digest) || !is_hex64(&report.report_digest) {
+    if !kiln_types::is_hex64(&report.workload_digest)
+        || !kiln_types::is_hex64(&report.report_digest)
+    {
         return Err(String::from(
             "workload_digest and report_digest must be 64-char lowercase hex BLAKE3 digests",
         ));
@@ -613,8 +608,8 @@ fn verify_report_json(raw_json: &str) -> Result<BenchmarkReport, String> {
             ));
         }
     }
-    if !is_hex64(&report.affected_slice.slice_identity)
-        || !is_hex64(&report.affected_slice.plan_digest)
+    if !kiln_types::is_hex64(&report.affected_slice.slice_identity)
+        || !kiln_types::is_hex64(&report.affected_slice.plan_digest)
         || report.affected_slice.plans_per_sec <= 0.0
         || !report.affected_slice.plans_per_sec.is_finite()
         || !report.affected_slice.deterministic_digests_ok
@@ -995,7 +990,7 @@ fn port_err(code: &str, msg: impl Into<String>) -> PortFailure {
 }
 
 fn port_ext_ref(provider: &str, kind: &str, id: &str) -> PortResult<ExternalRef> {
-    ExternalRef::new(provider, kind, id).map_err(|err| port_err("ext_ref", format!("{err:?}")))
+    port_external_ref(provider, kind, id, "ext_ref")
 }
 
 fn build_running_observation(plan: &WorkflowEffectPlan) -> PortResult<WorkflowObservation> {
@@ -1073,19 +1068,7 @@ impl WorkflowPort for BenchWorkflowPort {
     }
 
     fn read_log(&mut self, request: &WorkflowLogReadRequest) -> PortResult<WorkflowLogChunk> {
-        Ok(WorkflowLogChunk {
-            reference: WorkflowLogReference {
-                node_id: request.node_id.clone(),
-                stream: request.stream,
-                reference: port_ext_ref("lattice", "log", "bench-diag")?,
-                cursor: request.cursor,
-                bytes: 0,
-                truncated: false,
-                gap_before: false,
-                retained: true,
-            },
-            bytes: Vec::new(),
-        })
+        empty_log_chunk(request, "lattice", "log", "bench-diag", "ext_ref")
     }
 }
 
@@ -2424,7 +2407,7 @@ mod tests {
         let cohort = BenchCohort::default();
         cohort.validate()?;
         let digest = cohort.workload_digest()?;
-        assert!(is_hex64(&digest));
+        assert!(kiln_types::is_hex64(&digest));
         Ok(())
     }
 }

@@ -63,7 +63,7 @@ impl LineageReceipt {
             || self.work_identity != instance.work_id
             || self.attempt_identity != instance.attempt_id
             || self.fence != instance.fence
-            || !super::hash(&self.root_id)
+            || !kiln_types::is_hex64(&self.root_id)
             || self.edges.len() > MAX_DIRECT_CHILDREN
         {
             return false;
@@ -73,7 +73,7 @@ impl LineageReceipt {
         self.edges.iter().enumerate().all(|(index, edge)| {
             edge.parent_id == self.root_id
                 && edge.child_id != self.root_id
-                && super::hash(&edge.child_id)
+                && kiln_types::is_hex64(&edge.child_id)
                 && !self
                     .edges
                     .iter()

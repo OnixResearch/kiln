@@ -10,12 +10,7 @@ pub(super) fn dbg<E: std::fmt::Debug>(error: E) -> String {
     format!("{error:?}")
 }
 
-pub(super) fn at(value: &serde_json::Value, pointer: &str) -> serde_json::Value {
-    value
-        .pointer(pointer)
-        .cloned()
-        .unwrap_or(serde_json::Value::Null)
-}
+pub(super) use crate::base::test_json_at as at;
 
 pub(super) fn test_service(root: &std::path::Path) -> Result<Arc<crate::api::Service>, String> {
     test_service_with_authority(root, Some("britton-desktop"))
@@ -69,14 +64,8 @@ pub(super) fn limits() -> kiln_http_shell::async_server::AsyncHttpLimits {
     }
 }
 
-pub(super) fn wait_for(what: &str, mut condition: impl FnMut() -> bool) -> Result<(), String> {
-    for _ in 0..2_000 {
-        if condition() {
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    Err(format!("timed out waiting for {what}"))
+pub(super) fn wait_for(what: &str, condition: impl FnMut() -> bool) -> Result<(), String> {
+    crate::base::test_wait_for(what, 2_000, std::time::Duration::from_millis(20), condition)
 }
 
 fn http_get(address: &str, path: &str) -> Result<String, String> {

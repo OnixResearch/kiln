@@ -73,6 +73,49 @@ pub(crate) fn sqlite_u64(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Res
     u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
 }
 
+pub(crate) fn require_durable_database(
+    db: &rusqlite::Connection,
+    subject: &str,
+) -> Result<(), String> {
+    let synchronous: u32 = db
+        .pragma_query_value(None, "synchronous", |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    let journal: String = db
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    if synchronous < 2 || matches!(journal.as_str(), "off" | "memory") {
+        return Err(format!(
+            "{subject} a file-backed SQLite journal with synchronous FULL or EXTRA"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn init_durable_schema(
+    db: &rusqlite::Connection,
+    subject: &str,
+    ddl: &str,
+) -> Result<(), String> {
+    require_durable_database(db, subject)?;
+    db.execute_batch(ddl).map_err(|e| e.to_string())
+}
+
+pub(crate) fn required_json_text<'a>(
+    v: &'a serde_json::Value,
+    key: &str,
+    missing_message: impl FnOnce() -> String,
+    valid: impl FnOnce(&str) -> bool,
+) -> Result<&'a str, String> {
+    let s = v
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(missing_message)?;
+    if !valid(s) {
+        return Err(format!("invalid {key}"));
+    }
+    Ok(s)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {

@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use kiln_types::ContentId;
 use kiln_microvm::handoff::{CheckpointExpectation, CheckpointManifest, admit_checkpoint};
+use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
 
 const COPY_BUFFER_BYTES: usize = 65_536;

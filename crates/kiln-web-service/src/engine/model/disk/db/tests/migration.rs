@@ -4,7 +4,14 @@ use super::{log_upload_bytes, open_engine_fixture, start_enrolled_run};
 
 fn build_rich_v1_state(
     root: &std::path::Path,
-) -> Result<(crate::profile::ServiceProfile, crate::engine::model::DurableState, String), String> {
+) -> Result<
+    (
+        crate::profile::ServiceProfile,
+        crate::engine::model::DurableState,
+        String,
+    ),
+    String,
+> {
     let (profile, mut engine) = open_engine_fixture(root, None)?;
     let run = start_enrolled_run(&mut engine, "v1-full-migrate")?;
     let run_id = run
@@ -192,12 +199,7 @@ fn build_rich_v1_state(
         },
     );
 
-    let run_source = state
-        .runs
-        .get(&run_id)
-        .ok_or("run missing")?
-        .source
-        .clone();
+    let run_source = state.runs.get(&run_id).ok_or("run missing")?.source.clone();
     let fanout_id = "fanout-v1-1".to_owned();
     let fanout = kiln_impl_core::FanOutRun {
         schema: kiln_impl_core::FANOUT_RUN_SCHEMA.into(),
@@ -528,10 +530,22 @@ fn migrates_partial_v2_database_with_service_state_and_legacy_media_to_schema_v2
     drop(conn);
 
     let (store, migrated, _lock) = super::super::Store::open(&profile)?;
-    assert!(super::super::table_exists(&store.connection, "service_meta")?);
-    assert!(!super::super::table_exists(&store.connection, "service_state")?);
-    assert!(!super::super::table_exists(&store.connection, "run_log_chunks")?);
-    assert!(!super::super::table_exists(&store.connection, "run_artifacts")?);
+    assert!(super::super::table_exists(
+        &store.connection,
+        "service_meta"
+    )?);
+    assert!(!super::super::table_exists(
+        &store.connection,
+        "service_state"
+    )?);
+    assert!(!super::super::table_exists(
+        &store.connection,
+        "run_log_chunks"
+    )?);
+    assert!(!super::super::table_exists(
+        &store.connection,
+        "run_artifacts"
+    )?);
     assert_eq!(migrated.version, base_version.saturating_add(2));
     let run = migrated.runs.get(&run_id).ok_or("run missing")?;
     assert_eq!(run.logs.len(), 1);

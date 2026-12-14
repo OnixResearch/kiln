@@ -6,7 +6,7 @@ use kiln_ci_core::provider::{
 };
 use kiln_ci_core::workflow::WorkflowBounds;
 use kiln_provider_api::{PortFailure, PortResult, role_matches_port};
-use kiln_types::{CONTRACT_VERSION_V1, Diagnostic, ExternalRef, ProviderProfileId};
+use kiln_types::{CONTRACT_VERSION_V1, ExternalRef, ProviderProfileId};
 use lattice_workflow_contract::{
     CapabilityProfile as LatticeCapabilityProfile, ContractLimits, ControlCapabilities,
     EffectClass, GRAPH_SCHEMA, Label, PROFILE_SCHEMA, REQUIRED_NON_CLAIMS, profile_identity,
@@ -117,7 +117,7 @@ pub fn admit_profile(profile: &LatticeProfile) -> PortResult<()> {
         || profile.limits.max_response_bytes == 0
         || profile.limits.max_in_flight == 0
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "lattice_profile",
             "lattice.profile",
             "Lattice profile does not match the pinned contract cohort",
@@ -162,7 +162,7 @@ pub fn admit_profile(profile: &LatticeProfile) -> PortResult<()> {
             })
         || profile.contract.limits != expected_contract_limits
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "lattice_capability_profile",
             "lattice.profile.capabilities",
             "Lattice capability profile differs from the admitted cohort",
@@ -234,13 +234,9 @@ pub(crate) fn to_u64(value: usize, field: &'static str) -> PortResult<u64> {
 }
 
 fn contract_error(error: lattice_workflow_contract::ContractError) -> PortFailure {
-    domain(
+    PortFailure::domain(
         "lattice_contract",
         error.path,
         "Lattice profile failed contract admission",
     )
-}
-
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
 }

@@ -38,12 +38,6 @@ fn provider(error: kiln_provider_api::PortFailure) -> String {
         | PortFailure::Unknown(e) => e.code,
     }
 }
-fn digest_valid(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-}
 fn names(project: &str, connection: &str) -> Result<(), String> {
     if !crate::identifier(project) || !crate::identifier(connection) {
         return Err("invalid project or connection identity".into());
@@ -82,7 +76,10 @@ pub fn admit_profile_scope(
     organization: &str,
     project: &str,
 ) -> Result<(), String> {
-    if !digest_valid(digest) || !crate::identifier(organization) || !crate::identifier(project) {
+    if !kiln_types::is_hex64(digest)
+        || !crate::identifier(organization)
+        || !crate::identifier(project)
+    {
         return Err("invalid source profile scope".into());
     }
     admitted_profile(db, digest, false)?;
@@ -104,7 +101,7 @@ fn profile_scope(
 }
 
 fn read_profile(path: &Path, digest: &str) -> Result<(Vec<u8>, AdmittedGithubConfig), String> {
-    if !path.is_absolute() || !digest_valid(digest) {
+    if !path.is_absolute() || !kiln_types::is_hex64(digest) {
         return Err("invalid operator source profile binding".into());
     }
     let loaded = load_config(path).map_err(provider)?;
@@ -174,7 +171,7 @@ fn admitted_profile(
     digest: &str,
     check_file: bool,
 ) -> Result<AdmittedGithubConfig, String> {
-    if !digest_valid(digest) {
+    if !kiln_types::is_hex64(digest) {
         return Err("invalid profile digest".into());
     }
     let row:Option<(String,Vec<u8>,String)>=db.query_row("SELECT path,bytes,adapter_identity FROM hosted_source_profiles WHERE blake3=?1 AND active=1",[digest],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(storage)?;
@@ -318,7 +315,7 @@ pub fn replay_paths(db: &Connection) -> Result<Vec<std::path::PathBuf>, String> 
             row.map_err(storage)?;
         if bytes.len() > MAXIMUM_PROFILE_BYTES
             || original.len() > MAXIMUM_PROFILE_BYTES
-            || !digest_valid(&digest)
+            || !kiln_types::is_hex64(&digest)
             || blake3::hash(&original).to_hex().as_str() != digest
         {
             return Err("backup source profile integrity failure".into());

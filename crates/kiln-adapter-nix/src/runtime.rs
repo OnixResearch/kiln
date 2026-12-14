@@ -13,7 +13,7 @@ use kiln_provider_api::{
     BoundedFileHashDiagnostics, InfrastructureFailure, PortFailure, PortResult,
     execute_bounded_clear_process, hash_bounded_file,
 };
-use kiln_types::{ContentId, Diagnostic};
+use kiln_types::ContentId;
 
 const NIX_FILE_HASH_DIAGNOSTICS: BoundedFileHashDiagnostics = BoundedFileHashDiagnostics {
     code_prefix: "nix_file",
@@ -162,7 +162,7 @@ impl NixBuildRuntime for BoundedNixBuildRuntime {
 
     fn path_exists(&self, path: &Path) -> PortResult<bool> {
         if !path.is_absolute() {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_path_bound",
                 "nix.path",
                 "Nix path observation needs an absolute path",
@@ -181,7 +181,7 @@ impl NixBuildRuntime for BoundedNixBuildRuntime {
 
 fn read_bounded_bytes(path: &Path, max_bytes: u64) -> PortResult<Vec<u8>> {
     if max_bytes == 0 || !path.is_absolute() {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_file_bound",
             "nix.file",
             "Nix file reading needs an absolute path and a positive bound",
@@ -197,7 +197,7 @@ fn read_bounded_bytes(path: &Path, max_bytes: u64) -> PortResult<Vec<u8>> {
         .metadata()
         .map_err(|_| infrastructure("nix_file_metadata", "Nix file metadata is unavailable"))?;
     if metadata.len() > max_bytes {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_file_bound",
             "nix.file",
             "Nix file exceeds its named byte bound",
@@ -208,7 +208,7 @@ fn read_bounded_bytes(path: &Path, max_bytes: u64) -> PortResult<Vec<u8>> {
         .read_to_end(&mut bytes)
         .map_err(|_| infrastructure("nix_file_read", "Nix file could not be read"))?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_file_bound",
             "nix.file",
             "Nix file exceeds its named byte bound",
@@ -236,7 +236,7 @@ fn execute(
 
 fn prepare_gc_root_directory(path: &Path) -> PortResult<()> {
     if !path.is_absolute() {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_gc_root_path",
             "nix.gc_root",
             "GC-root directory must be absolute",
@@ -244,7 +244,7 @@ fn prepare_gc_root_directory(path: &Path) -> PortResult<()> {
     }
     if path.exists() {
         if !path.is_dir() {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_gc_root_path",
                 "nix.gc_root",
                 "GC-root path exists but is not a directory",
@@ -268,7 +268,7 @@ fn prepare_gc_root_directory(path: &Path) -> PortResult<()> {
 
 fn cleanup_gc_root_directory(path: &Path, max_roots: usize) -> PortResult<()> {
     if !path.is_absolute() || max_roots == 0 {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_gc_root_path",
             "nix.gc_root",
             "GC-root cleanup needs an absolute directory and a positive bound",
@@ -290,7 +290,7 @@ fn cleanup_gc_root_directory(path: &Path, max_roots: usize) -> PortResult<()> {
             .map_err(|_| infrastructure("nix_gc_root_read", "GC-root entry could not be read"))?;
         count = count.saturating_add(1);
         if count > max_roots {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_gc_root_bound",
                 "nix.gc_root",
                 "GC-root directory exceeds its named entry bound",
@@ -300,7 +300,7 @@ fn cleanup_gc_root_directory(path: &Path, max_roots: usize) -> PortResult<()> {
             .file_type()
             .map_err(|_| infrastructure("nix_gc_root_type", "GC-root entry type is unavailable"))?;
         if file_type.is_dir() {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_gc_root_entry",
                 "nix.gc_root",
                 "GC-root directory contains a nested directory",
@@ -322,7 +322,7 @@ fn cleanup_gc_root_directory(path: &Path, max_roots: usize) -> PortResult<()> {
 
 fn read_gc_root_link(path: &Path) -> PortResult<PathBuf> {
     if !path.is_absolute() {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_gc_root_path",
             "nix.gc_root",
             "GC-root link path must be absolute",
@@ -331,17 +331,13 @@ fn read_gc_root_link(path: &Path) -> PortResult<PathBuf> {
     let target = fs::read_link(path)
         .map_err(|_| infrastructure("nix_gc_root_link", "GC-root link could not be read"))?;
     if !target.is_absolute() {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_gc_root_target",
             "nix.gc_root",
             "GC-root target must be absolute",
         ));
     }
     Ok(target)
-}
-
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
 }
 
 fn infrastructure(code: &str, message: &str) -> PortFailure {

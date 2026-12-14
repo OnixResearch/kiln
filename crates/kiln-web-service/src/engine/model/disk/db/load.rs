@@ -55,7 +55,9 @@ pub(super) fn parse_artifact_row(
     let id: String = row.get(1).map_err(|_| "retained artifact id invalid")?;
     let name: String = row.get(2).map_err(|_| "retained artifact name invalid")?;
     let node_id: String = row.get(3).map_err(|_| "retained artifact node invalid")?;
-    let attempt_raw: String = row.get(4).map_err(|_| "retained artifact attempt invalid")?;
+    let attempt_raw: String = row
+        .get(4)
+        .map_err(|_| "retained artifact attempt invalid")?;
     let bytes_i64: i64 = row.get(5).map_err(|_| "retained artifact bytes invalid")?;
     let blake3: String = row.get(6).map_err(|_| "retained artifact blake3 invalid")?;
     let download_path: String = row.get(7).map_err(|_| "retained artifact path invalid")?;
@@ -148,23 +150,40 @@ fn load_service_meta(
     Ok(bytes)
 }
 
+fn load_rows(
+    connection: &rusqlite::Connection,
+    sql: &str,
+    query_err: &str,
+    cursor_err: &str,
+    row_err: &str,
+    mut on_row: impl FnMut(&rusqlite::Row<'_>) -> Result<usize, String>,
+) -> Result<usize, String> {
+    let mut bytes = 0usize;
+    let mut stmt = connection.prepare(sql).map_err(|_| query_err)?;
+    let mut rows = stmt.query([]).map_err(|_| cursor_err)?;
+    while let Some(row) = rows.next().map_err(|_| row_err)? {
+        bytes = bytes.saturating_add(on_row(row)?);
+    }
+    Ok(bytes)
+}
+
 fn load_enrolled_projects(
     connection: &rusqlite::Connection,
     state: &mut crate::engine::model::DurableState,
 ) -> Result<usize, String> {
-    let mut bytes = 0usize;
-    let mut stmt = connection
-        .prepare("SELECT project_id FROM enrolled_projects ORDER BY project_id ASC")
-        .map_err(|_| "enrolled projects query failed")?;
-    let mut rows = stmt
-        .query([])
-        .map_err(|_| "enrolled projects cursor failed")?;
-    while let Some(row) = rows.next().map_err(|_| "enrolled project row failed")? {
-        let project_id: String = row.get(0).map_err(|_| "enrolled project_id invalid")?;
-        bytes = bytes.saturating_add(project_id.len());
-        state.enrolled.insert(project_id);
-    }
-    Ok(bytes)
+    load_rows(
+        connection,
+        "SELECT project_id FROM enrolled_projects ORDER BY project_id ASC",
+        "enrolled projects query failed",
+        "enrolled projects cursor failed",
+        "enrolled project row failed",
+        |row| {
+            let project_id: String = row.get(0).map_err(|_| "enrolled project_id invalid")?;
+            let len = project_id.len();
+            state.enrolled.insert(project_id);
+            Ok(len)
+        },
+    )
 }
 
 fn parse_run_row(
@@ -185,8 +204,9 @@ fn parse_run_row(
     let observation_json: Option<String> = row.get(12).map_err(|_| "stored run obs invalid")?;
     let error_code: Option<String> = row.get(13).map_err(|_| "stored run error invalid")?;
     let superseded_by: Option<String> = row.get(14).map_err(|_| "stored run supersede invalid")?;
-    let superseded_revision: Option<String> =
-        row.get(15).map_err(|_| "stored run supersede rev invalid")?;
+    let superseded_revision: Option<String> = row
+        .get(15)
+        .map_err(|_| "stored run supersede rev invalid")?;
     let created_i64: Option<i64> = row.get(16).map_err(|_| "stored run created invalid")?;
     let started_i64: Option<i64> = row.get(17).map_err(|_| "stored run started invalid")?;
     let completed_i64: Option<i64> = row.get(18).map_err(|_| "stored run completed invalid")?;
@@ -196,14 +216,16 @@ fn parse_run_row(
     let node_timing_json: String = row.get(22).map_err(|_| "stored run node_timing invalid")?;
     let reports_json: String = row.get(23).map_err(|_| "stored run reports invalid")?;
     let step_telemetry_json: String = row.get(24).map_err(|_| "stored run telemetry invalid")?;
-    let dirty_snapshot_json: Option<String> =
-        row.get(25).map_err(|_| "stored run dirty_snapshot invalid")?;
+    let dirty_snapshot_json: Option<String> = row
+        .get(25)
+        .map_err(|_| "stored run dirty_snapshot invalid")?;
     let affected_json: Option<String> = row.get(26).map_err(|_| "stored run affected invalid")?;
     let scope_json: Option<String> = row.get(27).map_err(|_| "stored run scope invalid")?;
     let untrusted_json: Option<String> = row.get(28).map_err(|_| "stored run untrusted invalid")?;
     let impl_ver_json: Option<String> = row.get(29).map_err(|_| "stored run impl_ver invalid")?;
-    let preview_build_json: Option<String> =
-        row.get(30).map_err(|_| "stored run preview_build invalid")?;
+    let preview_build_json: Option<String> = row
+        .get(30)
+        .map_err(|_| "stored run preview_build invalid")?;
     let runbook_json: Option<String> = row.get(31).map_err(|_| "stored run runbook invalid")?;
     let fanout_run_id: Option<String> = row.get(32).map_err(|_| "stored run fanout invalid")?;
 
@@ -370,10 +392,12 @@ fn load_notifications(
     while let Some(row) = rows.next().map_err(|_| "notification row failed")? {
         let kind: String = row.get(0).map_err(|_| "notification kind invalid")?;
         let id: String = row.get(1).map_err(|_| "notification id invalid")?;
-        let registration_id: String =
-            row.get(2).map_err(|_| "notification registration invalid")?;
-        let subject_kind: String =
-            row.get(3).map_err(|_| "notification subject_kind invalid")?;
+        let registration_id: String = row
+            .get(2)
+            .map_err(|_| "notification registration invalid")?;
+        let subject_kind: String = row
+            .get(3)
+            .map_err(|_| "notification subject_kind invalid")?;
         let subject_id: String = row.get(4).map_err(|_| "notification subject_id invalid")?;
         let runbook_id: Option<String> =
             row.get(5).map_err(|_| "notification runbook_id invalid")?;
@@ -459,8 +483,7 @@ fn load_feeds(
         let last_ok_i64: Option<i64> = row.get(5).map_err(|_| "feed last_success_ms invalid")?;
         let error: Option<String> = row.get(6).map_err(|_| "feed error invalid")?;
         let etag: Option<String> = row.get(7).map_err(|_| "feed etag invalid")?;
-        let last_modified: Option<String> =
-            row.get(8).map_err(|_| "feed last_modified invalid")?;
+        let last_modified: Option<String> = row.get(8).map_err(|_| "feed last_modified invalid")?;
         let failures_i64: i64 = row.get(9).map_err(|_| "feed failures invalid")?;
         let enabled_i64: i64 = row.get(10).map_err(|_| "feed enabled invalid")?;
         let entries_json: String = row.get(11).map_err(|_| "feed entries invalid")?;
@@ -545,21 +568,21 @@ fn load_fanouts(
     connection: &rusqlite::Connection,
     state: &mut crate::engine::model::DurableState,
 ) -> Result<usize, String> {
-    let mut bytes = 0usize;
-    let mut stmt = connection
-        .prepare("SELECT fanout_id, payload_json FROM fanouts ORDER BY fanout_id ASC")
-        .map_err(|_| "fanouts query failed")?;
-    let mut rows = stmt.query([]).map_err(|_| "fanouts cursor failed")?;
-    while let Some(row) = rows.next().map_err(|_| "fanout row failed")? {
-        let fanout_id: String = row.get(0).map_err(|_| "fanout id invalid")?;
-        let payload_json: String = row.get(1).map_err(|_| "fanout payload invalid")?;
-        bytes = bytes
-            .saturating_add(fanout_id.len())
-            .saturating_add(payload_json.len());
-        let fanout: kiln_impl_core::FanOutRun = decode_json(&payload_json, "fanout")?;
-        state.fanouts.insert(fanout_id, fanout);
-    }
-    Ok(bytes)
+    load_rows(
+        connection,
+        "SELECT fanout_id, payload_json FROM fanouts ORDER BY fanout_id ASC",
+        "fanouts query failed",
+        "fanouts cursor failed",
+        "fanout row failed",
+        |row| {
+            let fanout_id: String = row.get(0).map_err(|_| "fanout id invalid")?;
+            let payload_json: String = row.get(1).map_err(|_| "fanout payload invalid")?;
+            let len = fanout_id.len().saturating_add(payload_json.len());
+            let fanout: kiln_impl_core::FanOutRun = decode_json(&payload_json, "fanout")?;
+            state.fanouts.insert(fanout_id, fanout);
+            Ok(len)
+        },
+    )
 }
 
 fn load_audit_events(

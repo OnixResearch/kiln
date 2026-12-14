@@ -241,31 +241,59 @@ fn observe_remote_ref(
     }
 }
 
-pub(crate) fn read_branch_observation(
+pub(crate) enum RefObservationTarget {
+    Branch,
+    Target,
+}
+
+pub(crate) fn read_ref_observation(
+    kind: RefObservationTarget,
     repository: &git2::Repository,
     profile: &kiln_adapter_git::native_publication::NativeRemoteProfile,
     plan: &kiln_impl_core::NativeGitPlan,
     credential: &impl Fn(&str, Option<&str>, git2::CredentialType) -> Result<git2::Cred, git2::Error>,
 ) -> Result<kiln_impl_core::NativeGitObservation, String> {
-    observe_remote_ref(
-        repository,
-        profile,
-        plan,
-        RemoteRefQuery {
+    let query = match kind {
+        RefObservationTarget::Branch => RemoteRefQuery {
             ref_name: &plan.branch_ref,
             operation: &plan.branch_operation,
             absent_reason: "candidate branch is absent on remote",
         },
-        credential,
-        || kiln_impl_core::NativeGitObservation::Branch {
-            remote: plan.remote_identity.clone(),
-            branch_ref: plan.branch_ref.clone(),
-            commit: plan.candidate.clone(),
+        RefObservationTarget::Target => RemoteRefQuery {
+            ref_name: &plan.target_ref,
+            operation: &plan.integration_operation,
+            absent_reason: "target ref is absent on remote",
         },
-        |oid| kiln_impl_core::NativeGitObservation::Rejected {
-            operation: plan.branch_operation.clone(),
-            code: "branch_changed".into(),
-            reason: format!("candidate branch now points to {oid}"),
+    };
+    observe_remote_ref(
+        repository,
+        profile,
+        plan,
+        query,
+        credential,
+        || match kind {
+            RefObservationTarget::Branch => kiln_impl_core::NativeGitObservation::Branch {
+                remote: plan.remote_identity.clone(),
+                branch_ref: plan.branch_ref.clone(),
+                commit: plan.candidate.clone(),
+            },
+            RefObservationTarget::Target => kiln_impl_core::NativeGitObservation::Target {
+                remote: plan.remote_identity.clone(),
+                target_ref: plan.target_ref.clone(),
+                previous: plan.expected_old_target.clone(),
+                resulting: plan.candidate.clone(),
+            },
+        },
+        |oid| match kind {
+            RefObservationTarget::Branch => kiln_impl_core::NativeGitObservation::Rejected {
+                operation: plan.branch_operation.clone(),
+                code: "branch_changed".into(),
+                reason: format!("candidate branch now points to {oid}"),
+            },
+            RefObservationTarget::Target => kiln_impl_core::NativeGitObservation::Unknown {
+                operation: plan.integration_operation.clone(),
+                reason: format!("target now points to {oid}; exact operation result is unresolved"),
+            },
         },
     )
 }
@@ -276,7 +304,13 @@ pub(crate) fn branch_guard_observation(
     plan: &kiln_impl_core::NativeGitPlan,
     credential: &impl Fn(&str, Option<&str>, git2::CredentialType) -> Result<git2::Cred, git2::Error>,
 ) -> Result<Option<kiln_impl_core::NativeGitObservation>, String> {
-    match read_branch_observation(repository, profile, plan, credential)? {
+    match read_ref_observation(
+        RefObservationTarget::Branch,
+        repository,
+        profile,
+        plan,
+        credential,
+    )? {
         kiln_impl_core::NativeGitObservation::Branch {
             remote,
             branch_ref,
@@ -314,33 +348,4 @@ pub(crate) fn branch_guard_observation(
             Err("branch read returned a target observation".into())
         }
     }
-}
-
-pub(crate) fn read_target_observation(
-    repository: &git2::Repository,
-    profile: &kiln_adapter_git::native_publication::NativeRemoteProfile,
-    plan: &kiln_impl_core::NativeGitPlan,
-    credential: &impl Fn(&str, Option<&str>, git2::CredentialType) -> Result<git2::Cred, git2::Error>,
-) -> Result<kiln_impl_core::NativeGitObservation, String> {
-    observe_remote_ref(
-        repository,
-        profile,
-        plan,
-        RemoteRefQuery {
-            ref_name: &plan.target_ref,
-            operation: &plan.integration_operation,
-            absent_reason: "target ref is absent on remote",
-        },
-        credential,
-        || kiln_impl_core::NativeGitObservation::Target {
-            remote: plan.remote_identity.clone(),
-            target_ref: plan.target_ref.clone(),
-            previous: plan.expected_old_target.clone(),
-            resulting: plan.candidate.clone(),
-        },
-        |oid| kiln_impl_core::NativeGitObservation::Unknown {
-            operation: plan.integration_operation.clone(),
-            reason: format!("target now points to {oid}; exact operation result is unresolved"),
-        },
-    )
 }

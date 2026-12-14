@@ -134,42 +134,37 @@ impl crate::gateway::core::Service {
         }
     }
 
-    pub(in crate::gateway) fn placement_status(
+    pub(in crate::gateway) fn placement_status_op(
         &self,
+        is_move: bool,
         machine: &str,
         request: &crate::http::Request,
         id: &str,
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
-        self.steer_status(
-            machine,
-            request,
-            id,
-            "GET /v1/placement/split/{id}",
-            "placement",
-            |implementer, identity| {
-                crate::dispatch::placement::status(self, implementer, identity, now_ms)
-            },
-        )
-    }
-
-    pub(in crate::gateway) fn move_status(
-        &self,
-        machine: &str,
-        request: &crate::http::Request,
-        id: &str,
-        now_ms: u64,
-    ) -> crate::gateway::core::Handled {
-        self.steer_status(
-            machine,
-            request,
-            id,
-            "GET /v1/placement/move/{id}",
-            "placement",
-            |implementer, identity| {
-                crate::dispatch::placement::status_move(implementer, identity, now_ms)
-            },
-        )
+        if is_move {
+            self.steer_status(
+                machine,
+                request,
+                id,
+                "GET /v1/placement/move/{id}",
+                "placement",
+                |implementer, identity| {
+                    crate::dispatch::placement::status_move(implementer, identity, now_ms)
+                },
+            )
+        } else {
+            self.steer_status(
+                machine,
+                request,
+                id,
+                "GET /v1/placement/split/{id}",
+                "placement",
+                |implementer, identity| {
+                    crate::dispatch::placement::status(self, implementer, identity, now_ms)
+                },
+            )
+        }
     }
 
     // r[impl kiln.sdlc.guest_move]

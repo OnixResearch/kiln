@@ -405,13 +405,6 @@ struct ChargedDrawRecord {
     tool_invocations: Option<u64>,
 }
 
-fn is_hex_digest(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 /// Extract and validate Lattice's per-attempt draw from raw observation stdout.
 ///
 /// Deserializing directly from raw bytes ensures duplicate JSON keys inside
@@ -428,14 +421,14 @@ pub fn extract_observed_draw(stdout: &[u8]) -> ObservedDraw {
             if object
                 .binding
                 .as_deref()
-                .is_some_and(|binding| !is_hex_digest(binding))
+                .is_some_and(|binding| !kiln_types::is_hex64(binding))
             {
                 return fail_closed();
             }
             object.usage
         }
         (Some(BudgetLineageDrawField::Binding(binding)), Some(usage)) => {
-            if !is_hex_digest(&binding) {
+            if !kiln_types::is_hex64(&binding) {
                 return fail_closed();
             }
             usage

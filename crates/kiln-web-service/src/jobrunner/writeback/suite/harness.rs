@@ -22,11 +22,7 @@ pub(super) fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
     result.unwrap_or_else(|error| unreachable!("{error:?}"))
 }
 
-pub(super) fn digest(label: &str) -> kiln_types::ContentId {
-    ok(kiln_types::ContentId::from_blake3_hex(
-        blake3::hash(label.as_bytes()).to_hex().to_string(),
-    ))
-}
+pub(super) use crate::jobrunner::materialize::suite::harness::content as digest;
 
 pub(super) fn private(path: std::path::PathBuf) -> std::path::PathBuf {
     ok(std::fs::DirBuilder::new()
@@ -36,22 +32,12 @@ pub(super) fn private(path: std::path::PathBuf) -> std::path::PathBuf {
 }
 
 pub(super) fn repository_identity() -> kiln_review_core::projection::AdmittedRepository {
-    let enrolled = [kiln_review_core::projection::RepositoryEnrollment {
-        repository_id: "fixture".into(),
-        binding: kiln_review_core::projection::ProviderBinding {
-            source_provider: ok(kiln_types::ProviderProfileId::new("git-source-v1")),
-            native_repository: ok(kiln_types::ExternalRef::new("git", "repository", "fixture")),
-        },
-        locators: vec![kiln_review_core::projection::RepositoryLocator::LocalPath {
-            path: "/srv/fixture".into(),
-        }],
-    }];
-    ok(kiln_review_core::projection::admit_repositories(
-        &enrolled,
-        &[],
-    ))
-    .pop()
-    .unwrap_or_else(|| unreachable!("one admitted repository"))
+    crate::jobrunner::materialize::suite::harness::admit_test_repository(
+        "fixture",
+        "git",
+        "fixture",
+        "/srv/fixture",
+    )
 }
 
 /// Facts of one commit, read from its tree.
@@ -175,15 +161,5 @@ pub(super) fn tree_of(
 pub(super) fn basalt_currentness(
     candidate: &kiln_review_core::projection::writeback::SealedCandidate,
 ) -> kiln_review_core::projection::authority::SourceCurrentness {
-    kiln_review_core::projection::authority::SourceCurrentness {
-        generation: kiln_adapter_basalt::test_support::GENERATION,
-        revocation_generation: 0,
-        snapshot: kiln_review_core::projection::authority::SnapshotObservation {
-            revision: candidate.base_revision().clone(),
-            ref_name: None,
-            previous: None,
-            fast_forward: false,
-        },
-        attempt: kiln_impl_core::authority::AttemptCurrentness::Current,
-    }
+    crate::jobrunner::materialize::suite::harness::basalt_currentness(candidate.base_revision())
 }

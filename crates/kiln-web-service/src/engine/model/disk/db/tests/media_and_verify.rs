@@ -135,8 +135,7 @@ fn record_artifact_writes_to_artifacts_without_rewriting_service_meta_or_runs_an
     .map_err(|e| e.to_string())?;
     let resp = engine.upload(&run_id, &upload)?;
     assert_eq!(resp.status, 201);
-    let view: serde_json::Value =
-        serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
+    let view: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
     let download_path = view
         .get("download_path")
         .and_then(serde_json::Value::as_str)

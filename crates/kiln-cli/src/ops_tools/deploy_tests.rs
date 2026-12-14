@@ -6,27 +6,20 @@ use super::*;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write as IoWrite};
-use std::net::TcpListener;
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
-use std::thread;
 
-static NEXT_TMP: AtomicUsize = AtomicUsize::new(1);
-
-struct TempDir(PathBuf);
+struct TempDir(crate::ops_tools::common::test_helpers::ScopedTempDir);
 impl TempDir {
     fn new(tag: &str) -> Result<Self, String> {
-        let id = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-        let p = env::temp_dir().join(format!("kiln-deploy-{tag}-{}-{id}", std::process::id()));
-        fs::create_dir_all(&p).map_err(|e| format!("mkdir temp: {e}"))?;
-        Ok(Self(p))
+        crate::ops_tools::common::test_helpers::ScopedTempDir::new("kiln-deploy", tag).map(Self)
     }
 }
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+impl std::ops::Deref for TempDir {
+    type Target = PathBuf;
+    fn deref(&self) -> &Self::Target {
+        &self.0.path
     }
 }
 
@@ -113,45 +106,21 @@ impl MockKilnState {
 struct MockKilnServer {
     url: String,
     state: Arc<(Mutex<MockKilnState>, Condvar)>,
-    stop: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
+    _server: crate::ops_tools::common::test_helpers::MockTcpServer,
 }
 
 impl MockKilnServer {
     fn start(initial: MockKilnState) -> Result<Self, String> {
-        let listener =
-            TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind mock kiln: {e}"))?;
-        let addr = listener
-            .local_addr()
-            .map_err(|e| format!("local_addr: {e}"))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("nonblocking: {e}"))?;
         let state = Arc::new((Mutex::new(initial), Condvar::new()));
-        let stop = Arc::new(AtomicBool::new(false));
         let st_bg = Arc::clone(&state);
-        let stop_bg = Arc::clone(&stop);
-
-        let handle = thread::spawn(move || {
-            while !stop_bg.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        handle_http_conn(&mut stream, &st_bg);
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
+        let server =
+            crate::ops_tools::common::test_helpers::MockTcpServer::start(5, move |stream| {
+                handle_http_conn(stream, &st_bg);
+            })?;
         Ok(Self {
-            url: format!("http://{addr}"),
+            url: format!("http://{}", server.addr),
             state,
-            stop,
-            handle: Some(handle),
+            _server: server,
         })
     }
 
@@ -172,15 +141,6 @@ impl MockKilnServer {
             guard = g;
         }
         true
-    }
-}
-
-impl Drop for MockKilnServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
     }
 }
 
@@ -252,10 +212,7 @@ fn handle_http_conn(
                     }),
                 )
             }
-        } else if method == "POST"
-            && path.starts_with("/v1/claims/")
-            && path.ends_with("/renew")
-        {
+        } else if method == "POST" && path.starts_with("/v1/claims/") && path.ends_with("/renew") {
             let cid = path
                 .strip_prefix("/v1/claims/")
                 .and_then(|p| p.strip_suffix("/renew"))
@@ -283,9 +240,7 @@ fn handle_http_conn(
                     }),
                 )
             }
-        } else if method == "POST"
-            && path.starts_with("/v1/claims/")
-            && path.ends_with("/release")
+        } else if method == "POST" && path.starts_with("/v1/claims/") && path.ends_with("/release")
         {
             let cid = path
                 .strip_prefix("/v1/claims/")
@@ -304,10 +259,7 @@ fn handle_http_conn(
                     json!({"outcome": "released", "claim": {"identity": cid, "fence": st.fence}}),
                 )
             }
-        } else if st.enable_control_plane
-            && method == "POST"
-            && path.starts_with("/v1/machines/")
-        {
+        } else if st.enable_control_plane && method == "POST" && path.starts_with("/v1/machines/") {
             if let Some(h) = path
                 .strip_prefix("/v1/machines/")
                 .and_then(|p| p.strip_suffix("/pause"))
@@ -655,10 +607,9 @@ fn happy_path_claim_renew_switch_smoke_receipt_and_release() -> Result<(), Strin
                 if now >= deadline {
                     break;
                 }
-                if let Ok((g, _)) =
-                    srv_state
-                        .1
-                        .wait_timeout(guard, deadline.saturating_duration_since(now))
+                if let Ok((g, _)) = srv_state
+                    .1
+                    .wait_timeout(guard, deadline.saturating_duration_since(now))
                 {
                     guard = g;
                 } else {
@@ -887,7 +838,10 @@ fn switch_exit_4_evaluation_contracts() {
         Some(target),
         target,
         &[String::from("old.service")],
-        &[String::from("old.service"), String::from("new-broken.service")],
+        &[
+            String::from("old.service"),
+            String::from("new-broken.service"),
+        ],
     );
     assert!(!new_fail.ok);
 }
@@ -1009,7 +963,10 @@ fn detached_switch_script_uses_journal_unit_receipt_polling_and_fallback() -> Re
         );
         let stdout_str = String::from_utf8_lossy(&detached_out.stdout);
         assert!(stdout_str.contains("warning: the following units failed: foo.service"));
-        assert!(!rc_file.exists(), "receipt file should be cleaned up after read");
+        assert!(
+            !rc_file.exists(),
+            "receipt file should be cleaned up after read"
+        );
         let sr_args = fs::read_to_string(&sr_log).map_err(|e| format!("read sr_log: {e}"))?;
         assert!(sr_args.contains("--unit=onix-deploy-switch-britton-desktop-42"));
         assert!(sr_args.contains("--property=StandardOutput=journal"));
@@ -1062,7 +1019,10 @@ fn rollback_timer_arm_disarm_scripts_and_cli_env_options() -> Result<(), String>
     assert!(cli_args.allow_session_restart);
 
     assert_eq!(validate_rollback_timer_secs(0).map_err(|e| e.message)?, 0);
-    assert_eq!(validate_rollback_timer_secs(180).map_err(|e| e.message)?, 180);
+    assert_eq!(
+        validate_rollback_timer_secs(180).map_err(|e| e.message)?,
+        180
+    );
     assert!(validate_rollback_timer_secs(5).is_err());
     assert!(validate_rollback_timer_secs(4000).is_err());
     Ok(())
@@ -1131,7 +1091,10 @@ fn rollback_timer_armed_before_switch_and_disarmed_on_success_and_rollback() -> 
         .ok_or_else(|| String::from("missing rollback timer disarm call"))?;
 
     assert!(lint_idx < arm_idx, "lint must precede timer arm");
-    assert!(arm_idx < switch_idx, "timer arm must precede detached switch");
+    assert!(
+        arm_idx < switch_idx,
+        "timer arm must precede detached switch"
+    );
     assert!(switch_idx < smoke_idx, "detached switch must precede smoke");
     assert!(smoke_idx < disarm_idx, "smoke must precede timer disarm");
 
@@ -1221,7 +1184,10 @@ fn suicide_lint_catches_unsafe_session_restarts_and_allows_safe_configs() -> Res
         )
         .output()
         .map_err(|e| format!("run sh1: {e}"))?;
-    assert!(!sh1.status.success(), "shell lint must fail for unsafe rex.service");
+    assert!(
+        !sh1.status.success(),
+        "shell lint must fail for unsafe rex.service"
+    );
     let sh1_err = String::from_utf8_lossy(&sh1.stderr);
     assert!(sh1_err.contains("rex.service"));
     assert!(sh1_err.contains("--allow-session-restart"));
@@ -1430,7 +1396,8 @@ fn suicide_lint_blocks_switch_and_respects_allow_session_restart_override() -> R
     );
     assert_eq!(rc_a, 0, "stderr: {}", String::from_utf8_lossy(&err_a));
     assert!(
-        String::from_utf8_lossy(&err_a).contains("skipping pre-switch session/transport suicide lint")
+        String::from_utf8_lossy(&err_a)
+            .contains("skipping pre-switch session/transport suicide lint")
     );
     let ran_lint = runner_allow.calls.iter().any(|(cmd, inp)| {
         cmd.first().map(String::as_str) == Some("ssh")

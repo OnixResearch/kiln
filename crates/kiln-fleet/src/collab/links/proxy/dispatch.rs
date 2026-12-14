@@ -27,7 +27,9 @@ impl super::ScopedHcClient {
     ) -> Result<(kiln_adapter_herdr::HerdrPane, String), kiln_adapter_herdr::HerdrFailure> {
         match self {
             Self::Shared(client) => client.read_observed_pane(host, pane_id, lines),
-            Self::Scoped(exec) => exec.read_observed_pane(host, pane_id, lines),
+            Self::Scoped(exec) => exec
+                .read_observed_pane_inner(host, pane_id, lines, false)
+                .map(|(pane, _, text)| (pane, text)),
         }
     }
 
@@ -50,7 +52,7 @@ impl super::ScopedHcClient {
     > {
         match self {
             Self::Shared(client) => client.read_observed_pane_ansi(host, pane_id, lines),
-            Self::Scoped(exec) => exec.read_observed_pane_ansi(host, pane_id, lines),
+            Self::Scoped(exec) => exec.read_observed_pane_inner(host, pane_id, lines, true),
         }
     }
 
@@ -66,7 +68,9 @@ impl super::ScopedHcClient {
     ) -> Result<(), kiln_adapter_herdr::HerdrFailure> {
         match self {
             Self::Shared(client) => client.send_window_text(host, pane_id, text),
-            Self::Scoped(exec) => exec.send_window_text(host, pane_id, text),
+            Self::Scoped(exec) => {
+                exec.send_window_input(host, pane_id, super::calls::WindowInput::Text(text))
+            }
         }
     }
 
@@ -82,7 +86,9 @@ impl super::ScopedHcClient {
     ) -> Result<(), kiln_adapter_herdr::HerdrFailure> {
         match self {
             Self::Shared(client) => client.send_window_keys(host, pane_id, keys),
-            Self::Scoped(exec) => exec.send_window_keys(host, pane_id, keys),
+            Self::Scoped(exec) => {
+                exec.send_window_input(host, pane_id, super::calls::WindowInput::Keys(keys))
+            }
         }
     }
 

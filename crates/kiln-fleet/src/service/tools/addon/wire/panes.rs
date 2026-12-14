@@ -9,16 +9,16 @@ pub(super) fn handle(
     name: &str,
     arguments: &serde_json::Value,
 ) -> Result<Option<super::super::DispatchRoute>, String> {
-    if let Some(route) = window_reads(name, arguments)? {
-        return Ok(Some(route));
-    }
-    if let Some(route) = window_control(name, arguments)? {
-        return Ok(Some(route));
-    }
-    if let Some(route) = window_inputs(name, arguments)? {
-        return Ok(Some(route));
-    }
-    presence_slurm_hc(name, arguments)
+    super::dispatch_first(
+        name,
+        arguments,
+        &[
+            window_reads,
+            window_control,
+            window_inputs,
+            presence_slurm_hc,
+        ],
+    )
 }
 
 fn machine_and_window(

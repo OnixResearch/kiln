@@ -287,10 +287,7 @@ pub fn restore(
         observed("materialization", || {
             restore_local(context.workspace, &envelope, policy)
         })?;
-        (
-            "hit",
-            bytes,
-        )
+        ("hit", bytes)
     } else {
         (restored.outcome.as_str(), 0)
     };

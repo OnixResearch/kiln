@@ -124,22 +124,22 @@ impl<R: NixEvalRuntime> NixEvalAdapter<R> {
                 },
                 on_ready,
             ),
-            NixEvalProcessOutput::TimedOut { .. } => Err(domain(
+            NixEvalProcessOutput::TimedOut { .. } => Err(PortFailure::domain(
                 "nix_eval_stream_timed_out",
                 "nix_eval.process",
                 "nix-eval-jobs timed out before clean completion; discovery cannot seal",
             )),
-            NixEvalProcessOutput::Cancelled { .. } => Err(domain(
+            NixEvalProcessOutput::Cancelled { .. } => Err(PortFailure::domain(
                 "nix_eval_stream_cancelled",
                 "nix_eval.process",
                 "nix-eval-jobs was cancelled before clean completion; discovery cannot seal",
             )),
-            NixEvalProcessOutput::OutputLimitExceeded { .. } => Err(domain(
+            NixEvalProcessOutput::OutputLimitExceeded { .. } => Err(PortFailure::domain(
                 "nix_eval_stream_output_limit",
                 "nix_eval.process",
                 "nix-eval-jobs exceeded its stdout/stderr bound; discovery cannot seal",
             )),
-            NixEvalProcessOutput::Unknown => Err(domain(
+            NixEvalProcessOutput::Unknown => Err(PortFailure::domain(
                 "nix_eval_stream_unknown",
                 "nix_eval.process",
                 "nix-eval-jobs ended with an ambiguous status; discovery cannot seal",
@@ -158,7 +158,7 @@ impl<R: NixEvalRuntime> NixEvalAdapter<R> {
             if record.plan == *plan && record.observation == *observation {
                 return Ok(());
             }
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_eval_restore_conflict",
                 "nix_eval.discovery",
                 "restored discovery conflicts with the recorded request",
@@ -186,7 +186,7 @@ impl<R: NixEvalRuntime> NixEvalAdapter<R> {
         admit_plan(&self.profile, plan)?;
         if let Some(record) = self.discoveries.get(&plan.effect_id) {
             if record.plan != *plan {
-                return Err(domain(
+                return Err(PortFailure::domain(
                     "nix_eval_discovery_conflict",
                     "nix_eval.discovery",
                     "repeated discovery differs from the recorded request",
@@ -210,7 +210,7 @@ impl<R: NixEvalRuntime> NixEvalAdapter<R> {
         }
         let root_directory = gc_root_directory(&self.profile, plan);
         let directory = root_directory.to_str().ok_or_else(|| {
-            domain(
+            PortFailure::domain(
                 "nix_eval_gc_root_identity",
                 "nix_eval.profile.runtime.gc_root_base",
                 "GC-root directory identity requires a UTF-8 path",
@@ -303,14 +303,14 @@ impl<R: NixEvalRuntime> DiscoveryPort for NixEvalAdapter<R> {
     fn reconcile(&mut self, plan: &DiscoveryEffectPlan) -> PortResult<DiscoveryObservation> {
         admit_plan(&self.profile, plan)?;
         let record = self.discoveries.get(&plan.effect_id).ok_or_else(|| {
-            domain(
+            PortFailure::domain(
                 "nix_eval_discovery_missing",
                 "nix_eval.discovery",
                 "discovery has no recorded outcome to reconcile",
             )
         })?;
         if record.plan != *plan {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_eval_reconciliation_conflict",
                 "nix_eval.discovery",
                 "reconciliation differs from the recorded discovery request",
@@ -326,14 +326,14 @@ impl<R: NixEvalRuntime> DiscoveryPort for NixEvalAdapter<R> {
     ) -> PortResult<Vec<TaskProposal>> {
         admit_plan(&self.profile, plan)?;
         let record = self.discoveries.get_mut(&plan.effect_id).ok_or_else(|| {
-            domain(
+            PortFailure::domain(
                 "nix_eval_discovery_missing",
                 "nix_eval.discovery",
                 "GC-root handoff names an unknown discovery",
             )
         })?;
         if record.plan != *plan {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_eval_handoff_conflict",
                 "nix_eval.discovery",
                 "GC-root handoff differs from the recorded discovery request",
@@ -358,14 +358,14 @@ impl<R: NixEvalRuntime> DiscoveryPort for NixEvalAdapter<R> {
     fn cleanup_gc_roots(&mut self, plan: &DiscoveryEffectPlan) -> PortResult<DiscoveryObservation> {
         admit_plan(&self.profile, plan)?;
         let record = self.discoveries.get_mut(&plan.effect_id).ok_or_else(|| {
-            domain(
+            PortFailure::domain(
                 "nix_eval_discovery_missing",
                 "nix_eval.discovery",
                 "GC-root cleanup names an unknown discovery",
             )
         })?;
         if record.plan != *plan {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_eval_cleanup_conflict",
                 "nix_eval.discovery",
                 "GC-root cleanup differs from the recorded discovery request",
@@ -375,7 +375,7 @@ impl<R: NixEvalRuntime> DiscoveryPort for NixEvalAdapter<R> {
             return Ok(record.observation.clone());
         }
         if !record.handoff_complete {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_eval_cleanup_before_handoff",
                 "nix_eval.gc_roots",
                 "GC roots cannot be removed before durable downstream handoff",
@@ -606,7 +606,7 @@ fn verify_runtime<R: NixEvalRuntime>(profile: &NixEvalProfile, runtime: &R) -> P
         profile.limits.max_executable_bytes,
     )?;
     if executable != profile.runtime.executable_identity {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_eval_executable_identity",
             "nix_eval.executable",
             "Nix evaluation executable identity differs from the admitted profile",
@@ -617,7 +617,7 @@ fn verify_runtime<R: NixEvalRuntime>(profile: &NixEvalProfile, runtime: &R) -> P
         profile.limits.max_manifest_bytes,
     )?;
     if manifest_identity != profile.runtime.cohort_manifest_identity {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_eval_manifest_identity",
             "nix_eval.cohort_manifest",
             "Nix evaluation cohort manifest identity differs from the admitted profile",
@@ -629,8 +629,4 @@ fn verify_runtime<R: NixEvalRuntime>(profile: &NixEvalProfile, runtime: &R) -> P
     )?;
     let _admitted = admit_cohort_manifest(profile, &manifest)?;
     Ok(())
-}
-
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
 }

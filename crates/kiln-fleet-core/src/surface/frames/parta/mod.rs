@@ -44,6 +44,65 @@ impl_deserialize_parse_str!(
     SlurmJobId,
 );
 
+macro_rules! impl_str_newtype_traits {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl $ty {
+                /// Construct a validated identifier.
+                ///
+                /// # Errors
+                /// Returns a diagnostic when `raw` violates identifier constraints.
+                pub fn new(raw: impl AsRef<str>) -> Result<Self, alloc::string::String> {
+                    Self::parse(raw.as_ref())
+                }
+
+                /// Validated identifier string slice.
+                #[must_use]
+                pub fn as_str(&self) -> &str {
+                    &self.0
+                }
+
+                /// Consume this identifier and return the owned `String`.
+                #[must_use]
+                pub fn into_inner(self) -> alloc::string::String {
+                    self.0
+                }
+            }
+
+            impl AsRef<str> for $ty {
+                fn as_ref(&self) -> &str {
+                    self.as_str()
+                }
+            }
+
+            impl core::fmt::Display for $ty {
+                fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                    f.write_str(&self.0)
+                }
+            }
+
+            impl core::str::FromStr for $ty {
+                type Err = alloc::string::String;
+
+                fn from_str(s: &str) -> Result<Self, Self::Err> {
+                    Self::parse(s)
+                }
+            }
+
+            impl serde::Serialize for $ty {
+                fn serialize<S: serde::Serializer>(
+                    &self,
+                    serializer: S,
+                ) -> Result<S::Ok, S::Error> {
+                    serializer.serialize_str(&self.0)
+                }
+            }
+        )*
+    };
+}
+
+impl_str_newtype_traits!(HexIdentity, TenantId, HcConnectionId);
+
 pub(super) struct SlugIdSpec {
     pub field: &'static str,
     pub max_bytes: usize,

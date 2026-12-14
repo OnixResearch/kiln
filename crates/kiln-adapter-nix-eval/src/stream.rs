@@ -6,8 +6,8 @@ use kiln_ci_core::discovery::{
     WireAttributeRecord, WireCompletionMarker, WireDiscoveryEvent, WireEvalErrorRecord,
     WireProgressRecord,
 };
-use kiln_types::{ContentId, Diagnostic};
 use kiln_provider_api::{PortFailure, PortResult};
+use kiln_types::ContentId;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -80,13 +80,14 @@ impl StreamingNixEvalDecoder {
         bounds: StreamDiscoveryBounds,
     ) -> PortResult<Self> {
         if max_line_bytes == 0 || max_total_stdout_bytes < max_line_bytes {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_eval_stream_limits",
                 "nix_eval.stream.limits",
                 "streaming line and stdout byte bounds must be positive and consistent",
             ));
         }
-        let reducer = DiscoveryReducer::new(source_identity, bounds).map_err(PortFailure::Domain)?;
+        let reducer =
+            DiscoveryReducer::new(source_identity, bounds).map_err(PortFailure::Domain)?;
         Ok(Self {
             max_line_bytes,
             max_total_stdout_bytes,
@@ -136,14 +137,14 @@ impl StreamingNixEvalDecoder {
     /// deduplicated derivations that immediately became ready to build.
     pub fn push_chunk(&mut self, chunk: &[u8]) -> PortResult<Vec<ReadyDerivation>> {
         self.total_bytes = self.total_bytes.checked_add(chunk.len()).ok_or_else(|| {
-            domain(
+            PortFailure::domain(
                 "nix_eval_stream_overflow",
                 "nix_eval.stream",
                 "streaming stdout byte count overflowed",
             )
         })?;
         if self.total_bytes > self.max_total_stdout_bytes {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_eval_stream_bound",
                 "nix_eval.stream",
                 "streaming stdout exceeds its named total byte bound",
@@ -157,14 +158,14 @@ impl StreamingNixEvalDecoder {
         if !self.pending.is_empty() {
             if let Some(newline) = cursor.iter().position(|byte| *byte == b'\n') {
                 let prefix = cursor.get(..newline).ok_or_else(|| {
-                    domain(
+                    PortFailure::domain(
                         "nix_eval_line_slice",
                         "nix_eval.stream.line",
                         "failed to bound incoming stream line",
                     )
                 })?;
                 if self.pending.len().saturating_add(prefix.len()) > self.max_line_bytes {
-                    return Err(domain(
+                    return Err(PortFailure::domain(
                         "nix_eval_line_bound",
                         "nix_eval.stream.line",
                         "streaming record line exceeds its named byte bound",
@@ -176,7 +177,7 @@ impl StreamingNixEvalDecoder {
                 cursor = cursor.get(newline.saturating_add(1)..).unwrap_or_default();
             } else {
                 if self.pending.len().saturating_add(cursor.len()) > self.max_line_bytes {
-                    return Err(domain(
+                    return Err(PortFailure::domain(
                         "nix_eval_line_bound",
                         "nix_eval.stream.line",
                         "streaming record line exceeds its named byte bound",
@@ -190,7 +191,7 @@ impl StreamingNixEvalDecoder {
         // Fast path: scan complete lines directly from `cursor` without extra copies.
         while let Some(newline) = cursor.iter().position(|byte| *byte == b'\n') {
             let line = cursor.get(..newline).ok_or_else(|| {
-                domain(
+                PortFailure::domain(
                     "nix_eval_line_slice",
                     "nix_eval.stream.line",
                     "failed to bound incoming stream line",
@@ -202,7 +203,7 @@ impl StreamingNixEvalDecoder {
 
         if !cursor.is_empty() {
             if cursor.len() > self.max_line_bytes {
-                return Err(domain(
+                return Err(PortFailure::domain(
                     "nix_eval_line_bound",
                     "nix_eval.stream.line",
                     "streaming record line exceeds its named byte bound",
@@ -232,42 +233,42 @@ impl StreamingNixEvalDecoder {
         signal: Option<i32>,
     ) -> PortResult<SealedDiscovery> {
         if !self.pending.is_empty() {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_eval_stream_truncated",
                 "nix_eval.stream",
                 "nix-eval-jobs stream ended mid-record without a newline",
             ));
         }
         if signal.is_some() {
-            let _ = self.reducer.push_event(WireDiscoveryEvent::Complete(
-                WireCompletionMarker {
+            let _ = self
+                .reducer
+                .push_event(WireDiscoveryEvent::Complete(WireCompletionMarker {
                     exit_status: -1,
                     evaluator_eof_clean: false,
                     expected_record_count: None,
-                },
-            ));
-            return Err(domain(
+                }));
+            return Err(PortFailure::domain(
                 "nix_eval_process_signalled",
                 "nix_eval.process",
                 "nix-eval-jobs terminated by signal before clean completion",
             ));
         }
         let Some(status) = exit_status else {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_eval_process_unknown",
                 "nix_eval.process",
                 "nix-eval-jobs exit status is unavailable; discovery cannot seal",
             ));
         };
         if status != 0 {
-            let _ = self.reducer.push_event(WireDiscoveryEvent::Complete(
-                WireCompletionMarker {
+            let _ = self
+                .reducer
+                .push_event(WireDiscoveryEvent::Complete(WireCompletionMarker {
                     exit_status: status,
                     evaluator_eof_clean: false,
                     expected_record_count: None,
-                },
-            ));
-            return Err(domain(
+                }));
+            return Err(PortFailure::domain(
                 "nix_eval_nonzero_exit",
                 "nix_eval.process",
                 "nix-eval-jobs exited with non-zero status; discovery cannot seal",
@@ -290,7 +291,7 @@ impl StreamingNixEvalDecoder {
         ready_batch: &mut Vec<ReadyDerivation>,
     ) -> PortResult<()> {
         if line.is_empty() || line.len() > self.max_line_bytes {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_eval_line_bound",
                 "nix_eval.stream.line",
                 "stream record line is empty or exceeds its named byte bound",
@@ -415,23 +416,26 @@ struct NixEvalStreamAttribute {
 
 fn parse_nix_eval_line(line: &[u8]) -> PortResult<WireDiscoveryEvent> {
     let value: Value = serde_json::from_slice(line).map_err(|_| {
-        domain(
+        PortFailure::domain(
             "nix_eval_record_json",
             "nix_eval.stream.record",
             "streaming record line is not valid JSON",
         )
     })?;
     let object = value.as_object().ok_or_else(|| {
-        domain(
+        PortFailure::domain(
             "nix_eval_record_shape",
             "nix_eval.stream.record",
             "streaming record line is not a JSON object",
         )
     })?;
 
-    if object.contains_key("evaluated") && !object.contains_key("drvPath") && !object.contains_key("error") {
+    if object.contains_key("evaluated")
+        && !object.contains_key("drvPath")
+        && !object.contains_key("error")
+    {
         let progress: NixEvalStreamProgress = serde_json::from_value(value).map_err(|_| {
-            domain(
+            PortFailure::domain(
                 "nix_eval_progress_schema",
                 "nix_eval.stream.progress",
                 "streaming progress record differs from admitted schema",
@@ -445,7 +449,7 @@ fn parse_nix_eval_line(line: &[u8]) -> PortResult<WireDiscoveryEvent> {
 
     if object.contains_key("error") {
         let record: NixEvalStreamError = serde_json::from_value(value).map_err(|_| {
-            domain(
+            PortFailure::domain(
                 "nix_eval_error_schema",
                 "nix_eval.stream.error",
                 "streaming job error record differs from admitted schema",
@@ -464,14 +468,14 @@ fn parse_nix_eval_line(line: &[u8]) -> PortResult<WireDiscoveryEvent> {
 
     if object.contains_key("drvPath") {
         let record: NixEvalStreamAttribute = serde_json::from_value(value).map_err(|_| {
-            domain(
+            PortFailure::domain(
                 "nix_eval_job_schema",
                 "nix_eval.stream.job",
                 "streaming job record differs from admitted schema",
             )
         })?;
         if record.store_dir != CANONICAL_STORE_DIR {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_eval_store_dir",
                 "nix_eval.stream.job.storeDir",
                 "streaming job storeDir must be canonical /nix/store",
@@ -481,7 +485,7 @@ fn parse_nix_eval_line(line: &[u8]) -> PortResult<WireDiscoveryEvent> {
         let mut outputs = BTreeMap::new();
         for (name, maybe_path) in record.outputs {
             let path = maybe_path.ok_or_else(|| {
-                domain(
+                PortFailure::domain(
                     "nix_eval_output_missing",
                     "nix_eval.stream.job.outputs",
                     "streaming job output path is null or missing",
@@ -503,7 +507,7 @@ fn parse_nix_eval_line(line: &[u8]) -> PortResult<WireDiscoveryEvent> {
         }));
     }
 
-    Err(domain(
+    Err(PortFailure::domain(
         "nix_eval_record_kind",
         "nix_eval.stream.record",
         "streaming record is neither an attribute job, an eval error, nor progress",
@@ -519,7 +523,7 @@ fn resolve_attr_path(attr_path: Vec<String>, attr: Option<String>) -> PortResult
     {
         return Ok(attr.split('.').map(ToString::to_string).collect());
     }
-    Err(domain(
+    Err(PortFailure::domain(
         "nix_eval_attr_path_missing",
         "nix_eval.stream.attrPath",
         "streaming record lacks a non-empty attrPath",
@@ -539,7 +543,7 @@ fn parse_cache_hint(
         (Some("notBuilt"), Some(false)) | (Some("notBuilt"), None) | (None, Some(false)) => {
             Ok(Some(CacheAdvisory::NotBuilt))
         }
-        _ => Err(domain(
+        _ => Err(PortFailure::domain(
             "nix_eval_cache_conflict",
             "nix_eval.stream.job.cache",
             "streaming cache status fields conflict or use an unknown class",
@@ -571,10 +575,6 @@ const fn default_true() -> bool {
 
 fn default_store_dir() -> String {
     CANONICAL_STORE_DIR.to_string()
-}
-
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
 }
 
 #[cfg(test)]
@@ -632,7 +632,9 @@ mod tests {
         }
         for i in 0..ALIAS_ATTRS {
             let target = i * 4;
-            let sys = *systems.get(target % systems.len()).unwrap_or(&"x86_64-linux");
+            let sys = *systems
+                .get(target % systems.len())
+                .unwrap_or(&"x86_64-linux");
             let dep_json = if target >= 500 && target % 25 == 0 {
                 let dep = target - 500;
                 format!(
@@ -687,25 +689,14 @@ mod tests {
             signal: None,
         };
         let mut callback_ready_a = 0_usize;
-        let outcome_a = stream_nix_eval_bytes(
-            source_id("e"),
-            config,
-            &bytes_a,
-            clean_exit,
-            |batch| {
+        let outcome_a =
+            stream_nix_eval_bytes(source_id("e"), config, &bytes_a, clean_exit, |batch| {
                 callback_ready_a = callback_ready_a.saturating_add(batch.len());
-            },
-        )
-        .unwrap_or_else(|error| unreachable!("{error:?}"));
+            })
+            .unwrap_or_else(|error| unreachable!("{error:?}"));
 
-        let outcome_b = stream_nix_eval_bytes(
-            source_id("e"),
-            config,
-            &bytes_b,
-            clean_exit,
-            |_| {},
-        )
-        .unwrap_or_else(|error| unreachable!("{error:?}"));
+        let outcome_b = stream_nix_eval_bytes(source_id("e"), config, &bytes_b, clean_exit, |_| {})
+            .unwrap_or_else(|error| unreachable!("{error:?}"));
 
         assert_eq!(
             outcome_a.sealed.manifest_digest(),
@@ -717,7 +708,10 @@ mod tests {
         assert_eq!(outcome_b.metrics.admitted_records, 52_000);
         assert!(callback_ready_a > 0);
         assert!(outcome_a.metrics.time_to_first_ready_ms.is_some());
-        assert_eq!(outcome_a.metrics.ready_emitted_before_seal, callback_ready_a);
+        assert_eq!(
+            outcome_a.metrics.ready_emitted_before_seal,
+            callback_ready_a
+        );
     }
 
     // r[verify kiln.ci.discovery.sealed]

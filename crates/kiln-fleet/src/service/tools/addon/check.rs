@@ -6,11 +6,12 @@ const MAX_FINALIZER_ID_LEN: usize = 128;
 
 /// Validate a 64-character lowercase hex identity.
 pub(in crate::service::tools) fn hex_identity(value: &str, field: &str) -> Result<String, String> {
-    if kiln_types::is_lowercase_hex_len(value, HEX_IDENTITY_LEN) {
-        Ok(value.to_owned())
-    } else {
-        Err(format!("{field} must be a 64-character lowercase hex id"))
-    }
+    crate::service::tools::host::codec::validate_owned_id(
+        value,
+        kiln_types::is_lowercase_hex_len(value, HEX_IDENTITY_LEN),
+        field,
+        "a 64-character lowercase hex id",
+    )
 }
 
 pub(super) use crate::service::tools::host::codec::valid_machine_label as valid_machine;

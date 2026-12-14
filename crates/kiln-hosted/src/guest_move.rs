@@ -1019,25 +1019,10 @@ impl AspenPlacementFencePort for MoltenAspenPlacementFence {
     }
 }
 
-fn durable_database(db: &Connection) -> Result<(), String> {
-    let synchronous: u32 = db
-        .pragma_query_value(None, "synchronous", |row| row.get(0))
-        .map_err(|e| e.to_string())?;
-    let journal: String = db
-        .pragma_query_value(None, "journal_mode", |row| row.get(0))
-        .map_err(|e| e.to_string())?;
-    if synchronous < 2 || matches!(journal.as_str(), "off" | "memory") {
-        return Err(
-            "guest move journal requires a file-backed SQLite journal with synchronous FULL or EXTRA"
-                .into(),
-        );
-    }
-    Ok(())
-}
-
 pub fn init(db: &Connection) -> Result<(), String> {
-    durable_database(db)?;
-    db.execute_batch(
+    crate::init_durable_schema(
+        db,
+        "guest move journal requires",
         "CREATE TABLE IF NOT EXISTS hosted_guest_move(
             plan TEXT PRIMARY KEY,
             attempt TEXT NOT NULL,
@@ -1064,7 +1049,6 @@ pub fn init(db: &Connection) -> Result<(), String> {
             FOREIGN KEY(plan) REFERENCES hosted_guest_move(plan)
         );",
     )
-    .map_err(|e| e.to_string())
 }
 
 fn outcome_label(outcome: GuestMoveOutcome) -> &'static str {
@@ -1281,7 +1265,7 @@ where
     L: LatticeGuestReconnectPort,
     R: GuestRuntimePort,
 {
-    durable_database(db)?;
+    crate::require_durable_database(db, "guest move journal requires")?;
     aspen.check_available()?;
     lattice.check_available()?;
     let admission = aspen.admit_destination(&request.destination, &source.profile)?;
@@ -1563,7 +1547,7 @@ where
     L: LatticeGuestReconnectPort,
     R: GuestRuntimePort,
 {
-    durable_database(db)?;
+    crate::require_durable_database(db, "guest move journal requires")?;
     aspen.check_available()?;
     lattice.check_available()?;
     let mut state = load_move(db, plan)?

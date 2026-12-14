@@ -150,14 +150,6 @@ fn log_entry_json(row: &serde_json::Value) -> serde_json::Value {
     })
 }
 
-pub(in crate::sources) fn tree(
-    policy: &super::super::model::SourcePolicy,
-    revision: &str,
-    components: &[&str],
-) -> Result<crate::engine::ApiResponse, String> {
-    tree_filtered(policy, revision, components, None)
-}
-
 pub(in crate::sources) fn tree_filtered(
     policy: &super::super::model::SourcePolicy,
     revision: &str,

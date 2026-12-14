@@ -182,8 +182,7 @@ fn batched_log_ingest_streams_four_batches_with_prior_logs_group_commit_and_vali
             assert_eq!(engine.store.log_batch_commits(), 1);
             assert_eq!(
                 engine.store.log_chunks_batched(),
-                u64::try_from(super::super::LOG_BATCH_COMMIT_CHUNKS)
-                    .map_err(|e| e.to_string())?
+                u64::try_from(super::super::LOG_BATCH_COMMIT_CHUNKS).map_err(|e| e.to_string())?
             );
             assert!(!engine.store.is_synchronous_full());
             let sync_mode: i64 = engine
@@ -206,12 +205,8 @@ fn batched_log_ingest_streams_four_batches_with_prior_logs_group_commit_and_vali
             );
 
             // Mid-stream negative check: bad cursor must reject without changing batch counters.
-            let mid_bad = log_upload_bytes(
-                &run,
-                "stdout",
-                stdout_cursor.saturating_add(1),
-                b"mid-bad",
-            )?;
+            let mid_bad =
+                log_upload_bytes(&run, "stdout", stdout_cursor.saturating_add(1), b"mid-bad")?;
             assert_eq!(engine.upload_log(&run_id, &mid_bad)?.status, 409);
             assert_eq!(engine.store.log_batch_commits(), 1);
             assert_eq!(engine.store.pending_log_chunk_count(), 0);
@@ -581,6 +576,9 @@ fn hard_crash_never_reuses_a_group_committed_version_exposed_to_clients() -> Res
         201
     );
     let next = live_version(&mut reopened)?;
-    assert!(next > exposed, "next version {next} reuses exposed {exposed}");
+    assert!(
+        next > exposed,
+        "next version {next} reuses exposed {exposed}"
+    );
     Ok(())
 }

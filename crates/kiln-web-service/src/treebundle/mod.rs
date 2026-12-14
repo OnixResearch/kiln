@@ -106,7 +106,6 @@ impl SnapshotManifest {
 
     pub fn identity(&self) -> Result<String, String> {
         self.admit()?;
-        let bytes = serde_json::to_vec(self).map_err(|_| "snapshot_encoding_invalid")?;
-        Ok(blake3::hash(&bytes).to_hex().to_string())
+        crate::engine::api::blake3_json_hex(self, "snapshot_encoding_invalid")
     }
 }
