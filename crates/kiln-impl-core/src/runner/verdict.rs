@@ -186,7 +186,7 @@ fn identifier(value: &str, max: usize) -> bool {
 }
 
 fn hex(value: &str) -> bool {
-    kiln_types::is_valid_blake3_hex(value)
+    kiln_types::is_valid_lowercase_blake3_hex(value)
 }
 
 use crate::refusal;

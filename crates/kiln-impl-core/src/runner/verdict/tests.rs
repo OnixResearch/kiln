@@ -181,3 +181,33 @@ fn refuses_failed_partial_or_mismatched_evidence() -> Result<(), &'static str> {
     assert!(super::admit_candidate_verification(&work, &attempt, &handoff, &duplicate).is_err());
     Ok(())
 }
+
+#[test]
+fn artifact_digest_enforces_canonical_lowercase_blake3_hex() -> Result<(), &'static str> {
+    assert!(super::hex(&"a".repeat(64)));
+    assert!(super::hex(&"0123456789abcdef".repeat(4)));
+    assert!(!super::hex(&"A".repeat(64)));
+    assert!(!super::hex(&alloc::format!("{}A", "a".repeat(63))));
+    assert!(!super::hex(&"a".repeat(63)));
+    assert!(!super::hex(&"a".repeat(65)));
+
+    let work = work();
+    let mut ledger = crate::AttemptLedger::default();
+    let attempt = ledger
+        .claim(&work, 0, crate::DEFAULT_LEASE_MS)
+        .unwrap_or_else(|_| unreachable!());
+    let handoff = handoff(&work, &attempt);
+    let handoff_identity = crate::admit_candidate_handoff(&work, &attempt, &handoff)
+        .unwrap_or_else(|_| unreachable!());
+    let mut uppercase_digest = make_receipt(&work, &handoff, &handoff_identity);
+    uppercase_digest
+        .run
+        .checks
+        .first_mut()
+        .ok_or("verification check missing")?
+        .artifact_digest = Some("A".repeat(64));
+    assert!(
+        super::admit_candidate_verification(&work, &attempt, &handoff, &uppercase_digest).is_err()
+    );
+    Ok(())
+}

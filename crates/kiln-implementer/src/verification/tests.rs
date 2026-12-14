@@ -493,3 +493,17 @@ fn egglog_gate_passes_equivalent_refactor_fails_drift_and_skips_when_absent() ->
 
     Ok(())
 }
+
+#[test]
+fn source_oid_enforces_canonical_lowercase_hex_for_sha1_and_sha256() {
+    assert!(source::oid(&"a".repeat(40)));
+    assert!(source::oid(&"0123456789abcdef".repeat(4)));
+    assert!(!source::oid(&"A".repeat(40)));
+    assert!(!source::oid(&"A".repeat(64)));
+    assert!(!source::oid(&format!("{}A", "a".repeat(39))));
+    assert!(!source::oid(&format!("{}A", "a".repeat(63))));
+    assert!(!source::oid(&"a".repeat(39)));
+    assert!(!source::oid(&"a".repeat(41)));
+    assert!(!source::oid(&"a".repeat(63)));
+    assert!(!source::oid(&"a".repeat(65)));
+}

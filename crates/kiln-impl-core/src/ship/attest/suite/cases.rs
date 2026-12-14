@@ -122,3 +122,38 @@ fn egglog_backend_validates_required_roles_and_rejects_missing_roles() {
     ];
     assert!(super::super::validate_manifest(&policy, &expected, &manifest).is_ok());
 }
+
+#[test]
+fn valid_blake3_and_valid_sha256_enforce_canonical_lowercase_hex() {
+    let lower = "a".repeat(64);
+    let full_lower = "0123456789abcdef".repeat(4);
+    let upper = "A".repeat(64);
+    let mixed = alloc::format!("{}A", "a".repeat(63));
+    let short = "a".repeat(63);
+    let long = "a".repeat(65);
+
+    for check in [super::super::valid_blake3, super::super::valid_sha256] {
+        assert!(check(&lower));
+        assert!(check(&full_lower));
+        assert!(!check(&upper));
+        assert!(!check(&mixed));
+        assert!(!check(&short));
+        assert!(!check(&long));
+    }
+
+    let (mut policy, expected, mut manifest) = super::fixtures::fixture();
+    policy.specification_blake3 = upper.clone();
+    manifest.specification_blake3 = upper.clone();
+    let blake3_err = super::super::validate_manifest(&policy, &expected, &manifest)
+        .err()
+        .unwrap_or_else(|| unreachable!("uppercase BLAKE3 digest must fail"));
+    assert_eq!(blake3_err.code.as_str(), "proof_profile_malformed");
+
+    let (mut policy, expected, mut manifest) = super::fixtures::fixture();
+    policy.producer_profile_sha256 = upper.clone();
+    manifest.producer_profile_sha256 = upper;
+    let sha256_err = super::super::validate_manifest(&policy, &expected, &manifest)
+        .err()
+        .unwrap_or_else(|| unreachable!("uppercase SHA-256 digest must fail"));
+    assert_eq!(sha256_err.code.as_str(), "proof_profile_malformed");
+}
