@@ -7,7 +7,7 @@ use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::http_client::{GithubHttpClient, HttpClientSpec};
+use crate::http_client::{GithubHttpClient, HttpClientSpec, format_rfc3339_utc};
 use crate::implementation::timestamp_millis;
 use crate::poll_http::next_page;
 use crate::runbook_routing::{PullRequestHead, PullRequestHeadRepo, PullRequestOriginCheck};
@@ -28,15 +28,13 @@ const HTTP_CLIENT_SPEC: HttpClientSpec = HttpClientSpec {
     max_timeout_ms: Some(MAX_TIMEOUT_MS),
     validate_token_header_bytes: true,
     token_code: "github_comment_token",
-};
-
-#[cfg(any(test, feature = "protocol-fixtures"))]
-const FIXTURE_ENDPOINT_SPEC: crate::http_client::FixtureEndpointSpec =
-    crate::http_client::FixtureEndpointSpec {
+    #[cfg(any(test, feature = "protocol-fixtures"))]
+    fixture: crate::http_client::FixtureEndpointSpec {
         code: "github_comment_endpoint",
         field: "comments.endpoint",
         missing_port_message: "fixture endpoint must declare a loopback port",
-    };
+    },
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IssueCommentPollRecord {
@@ -139,13 +137,7 @@ impl GithubCommentClient {
     #[cfg(any(test, feature = "protocol-fixtures"))]
     pub fn new_fixture(token: ResolvedSecret, timeout_ms: u64, endpoint: &str) -> PortResult<Self> {
         Ok(Self {
-            http: GithubHttpClient::new_fixture(
-                token,
-                timeout_ms,
-                endpoint,
-                &HTTP_CLIENT_SPEC,
-                &FIXTURE_ENDPOINT_SPEC,
-            )?,
+            http: GithubHttpClient::new_fixture(token, timeout_ms, endpoint, &HTTP_CLIENT_SPEC)?,
         })
     }
 
@@ -746,40 +738,7 @@ fn unknown(code: &str, message: &str) -> PortFailure {
 }
 
 fn rfc3339(ms: u64) -> PortResult<String> {
-    let seconds = i64::try_from(ms / 1_000).map_err(|_| {
-        domain(
-            "github_comment_timestamp",
-            "poll.since",
-            "poll timestamp exceeds its supported range",
-        )
-    })?;
-    let days = seconds.div_euclid(86_400);
-    let rem = seconds.rem_euclid(86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    if month <= 2 {
-        year += 1;
-    }
-    if !(1970..=9999).contains(&year) {
-        return Err(domain(
-            "github_comment_timestamp",
-            "poll.since",
-            "poll timestamp is outside the supported range",
-        ));
-    }
-    let hour = rem / 3_600;
-    let minute = (rem % 3_600) / 60;
-    let second = rem % 60;
-    Ok(format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
-    ))
+    format_rfc3339_utc(ms, "github_comment_timestamp", "poll.since")
 }
 
 #[cfg(test)]

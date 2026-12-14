@@ -31,28 +31,15 @@ pub enum HcConnectionError {
     },
 }
 
+crate::delivery::impl_coded_error_ctors!(HcConnectionError {
+    invalid => Invalid,
+    forbidden => Forbidden,
+    not_found => NotFound,
+    unavailable => Unavailable,
+    internal => Internal,
+});
+
 impl HcConnectionError {
-    pub(super) fn invalid(code: &'static str, message: impl Into<String>) -> Self {
-        Self::Invalid {
-            code,
-            message: message.into(),
-        }
-    }
-
-    pub(super) fn forbidden(code: &'static str, message: impl Into<String>) -> Self {
-        Self::Forbidden {
-            code,
-            message: message.into(),
-        }
-    }
-
-    pub(super) fn not_found(code: &'static str, message: impl Into<String>) -> Self {
-        Self::NotFound {
-            code,
-            message: message.into(),
-        }
-    }
-
     pub(super) fn conflict(code: &'static str, message: impl Into<String>) -> Self {
         Self::Conflict {
             code,
@@ -70,20 +57,6 @@ impl HcConnectionError {
             ),
             expected_rv: Some(expected_rv),
             current_rv: Some(current_rv),
-        }
-    }
-
-    pub(super) fn unavailable(code: &'static str, message: impl Into<String>) -> Self {
-        Self::Unavailable {
-            code,
-            message: message.into(),
-        }
-    }
-
-    pub(super) fn internal(code: &'static str, message: impl Into<String>) -> Self {
-        Self::Internal {
-            code,
-            message: message.into(),
         }
     }
 

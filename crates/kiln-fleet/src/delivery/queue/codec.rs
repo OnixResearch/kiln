@@ -9,42 +9,49 @@ pub const SPECULATIVE_TRAIN_STORE_SCHEMA: &str = "kiln.speculative-train-store.v
 /// Maximum serialized byte size of [`kiln_review_core::merge_train::MergeTrainState`] persisted in SQLite (2 MiB).
 pub const MAX_MERGE_TRAIN_STATE_BYTES: usize = 2 * 1024 * 1024;
 
+fn persist_json_state_tx<T: serde::Serialize, E>(
+    tx: &rusqlite::Transaction<'_>,
+    upsert_sql: &str,
+    schema: &str,
+    label: &str,
+    state: &T,
+    updated_ms: u64,
+    storage_err: impl Fn(String) -> E,
+) -> Result<(), E> {
+    let encoded = serde_json::to_vec(state)
+        .map_err(|error| storage_err(format!("cannot encode {label} state: {error}")))?;
+    if encoded.len() > MAX_MERGE_TRAIN_STATE_BYTES {
+        return Err(storage_err(format!(
+            "{label} state ({} bytes) exceeds limit ({MAX_MERGE_TRAIN_STATE_BYTES} bytes)",
+            encoded.len()
+        )));
+    }
+    let updated_i64 = i64::try_from(updated_ms)
+        .map_err(|_| storage_err(format!("{label} updated_ms exceeds SQLite i64 range")))?;
+    tx.execute(upsert_sql, rusqlite::params![schema, encoded, updated_i64])
+        .map_err(|error| storage_err(format!("cannot persist {label} state: {error}")))?;
+    Ok(())
+}
+
 pub(super) fn persist_state_tx(
     tx: &rusqlite::Transaction<'_>,
     state: &kiln_review_core::merge_train::MergeTrainState,
     updated_ms: u64,
 ) -> Result<(), super::ledger::MergeTrainStoreError> {
-    let encoded = serde_json::to_vec(state).map_err(|error| {
-        super::ledger::MergeTrainStoreError::Storage(format!(
-            "cannot encode merge train state: {error}"
-        ))
-    })?;
-    if encoded.len() > MAX_MERGE_TRAIN_STATE_BYTES {
-        return Err(super::ledger::MergeTrainStoreError::Storage(format!(
-            "merge train state ({} bytes) exceeds limit ({MAX_MERGE_TRAIN_STATE_BYTES} bytes)",
-            encoded.len()
-        )));
-    }
-    let updated_i64 = i64::try_from(updated_ms).map_err(|_| {
-        super::ledger::MergeTrainStoreError::Storage(
-            "merge train updated_ms exceeds SQLite i64 range".to_owned(),
-        )
-    })?;
-    tx.execute(
+    persist_json_state_tx(
+        tx,
         "INSERT INTO merge_train_state (id, schema, document, updated_ms)
          VALUES (1, ?1, ?2, ?3)
          ON CONFLICT(id) DO UPDATE SET
              schema = excluded.schema,
              document = excluded.document,
              updated_ms = excluded.updated_ms",
-        rusqlite::params![MERGE_TRAIN_STORE_SCHEMA, encoded, updated_i64],
+        MERGE_TRAIN_STORE_SCHEMA,
+        "merge train",
+        state,
+        updated_ms,
+        super::ledger::MergeTrainStoreError::Storage,
     )
-    .map_err(|error| {
-        super::ledger::MergeTrainStoreError::Storage(format!(
-            "cannot persist merge train state: {error}"
-        ))
-    })?;
-    Ok(())
 }
 
 pub(super) fn persist_speculative_state_tx(
@@ -52,37 +59,20 @@ pub(super) fn persist_speculative_state_tx(
     state: &kiln_ci_core::speculative_train::SpeculativeTrainState,
     updated_ms: u64,
 ) -> Result<(), super::ledger::SpeculativeStoreError> {
-    let encoded = serde_json::to_vec(state).map_err(|error| {
-        super::ledger::SpeculativeStoreError::Storage(format!(
-            "cannot encode speculative train state: {error}"
-        ))
-    })?;
-    if encoded.len() > MAX_MERGE_TRAIN_STATE_BYTES {
-        return Err(super::ledger::SpeculativeStoreError::Storage(format!(
-            "speculative train state ({} bytes) exceeds limit ({MAX_MERGE_TRAIN_STATE_BYTES} bytes)",
-            encoded.len()
-        )));
-    }
-    let updated_i64 = i64::try_from(updated_ms).map_err(|_| {
-        super::ledger::SpeculativeStoreError::Storage(
-            "speculative train updated_ms exceeds SQLite i64 range".to_owned(),
-        )
-    })?;
-    tx.execute(
+    persist_json_state_tx(
+        tx,
         "INSERT INTO speculative_train_state (id, schema, document, updated_ms)
          VALUES (1, ?1, ?2, ?3)
          ON CONFLICT(id) DO UPDATE SET
              schema = excluded.schema,
              document = excluded.document,
              updated_ms = excluded.updated_ms",
-        rusqlite::params![SPECULATIVE_TRAIN_STORE_SCHEMA, encoded, updated_i64],
+        SPECULATIVE_TRAIN_STORE_SCHEMA,
+        "speculative train",
+        state,
+        updated_ms,
+        super::ledger::SpeculativeStoreError::Storage,
     )
-    .map_err(|error| {
-        super::ledger::SpeculativeStoreError::Storage(format!(
-            "cannot persist speculative train state: {error}"
-        ))
-    })?;
-    Ok(())
 }
 
 pub(super) fn initial_state() -> kiln_review_core::merge_train::MergeTrainState {
@@ -123,8 +113,13 @@ pub(super) fn initial_state() -> kiln_review_core::merge_train::MergeTrainState 
 
 pub(super) fn initial_speculative_state()
 -> Result<kiln_ci_core::speculative_train::SpeculativeTrainState, String> {
-    let base_revision = kiln_types::ContentId::from_blake3_hex("0".repeat(64))
-        .map_err(|error| format!("invalid initial speculative base revision: {}", error.message))?;
+    let base_revision =
+        kiln_types::ContentId::from_blake3_hex("0".repeat(64)).map_err(|error| {
+            format!(
+                "invalid initial speculative base revision: {}",
+                error.message
+            )
+        })?;
     kiln_ci_core::speculative_train::SpeculativeTrainState::new(
         base_revision,
         kiln_ci_core::speculative_train::MAX_TRAIN_DEPTH,

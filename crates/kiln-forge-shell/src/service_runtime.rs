@@ -1535,10 +1535,12 @@ pub fn wall_clock_ms() -> u64 {
 }
 
 fn status_missing(schema: &ServiceSchema) -> PortFailure {
-    domain_err(
-        &format!("{}_status_missing", schema.prefix),
-        &format!("{}.status", schema.prefix),
-        &format!("{} status intent disappeared", schema.display_name),
+    crate::prefixed_domain_err(
+        schema.prefix,
+        schema.display_name,
+        "status_missing",
+        "status",
+        "status intent disappeared",
     )
 }
 

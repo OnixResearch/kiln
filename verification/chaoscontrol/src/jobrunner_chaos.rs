@@ -34,58 +34,54 @@ use tempfile::TempDir;
 
 use crate::{AssertionOracle, ChaosEntropy, PropertyKind};
 
-fn sample_build_graph() -> BuildGraph {
+fn build_graph(
+    packages: &[(&str, &str)],
+    edges: &[(&str, &str)],
+    roots_touching_all: &[&str],
+) -> BuildGraph {
     BuildGraph {
-        packages: vec![
-            Package {
-                id: "core".to_owned(),
-                dir: "crates/core".to_owned(),
-            },
-            Package {
-                id: "middle".to_owned(),
-                dir: "crates/middle".to_owned(),
-            },
-            Package {
-                id: "leaf-app".to_owned(),
-                dir: "crates/leaf-app".to_owned(),
-            },
-            Package {
-                id: "isolated".to_owned(),
-                dir: "crates/isolated".to_owned(),
-            },
-        ],
-        // `(dependent_dir, dependency_dir)`:
-        // leaf-app -> middle -> core; isolated has no edges.
-        edges: vec![
-            ("crates/middle".to_owned(), "crates/core".to_owned()),
-            ("crates/leaf-app".to_owned(), "crates/middle".to_owned()),
-        ],
-        roots_touching_all: vec![
-            "Cargo.toml".to_owned(),
-            "Cargo.lock".to_owned(),
-            "flake.nix".to_owned(),
-        ],
+        packages: packages
+            .iter()
+            .map(|(id, dir)| Package {
+                id: (*id).to_owned(),
+                dir: (*dir).to_owned(),
+            })
+            .collect(),
+        edges: edges
+            .iter()
+            .map(|(dep, target)| ((*dep).to_owned(), (*target).to_owned()))
+            .collect(),
+        roots_touching_all: roots_touching_all
+            .iter()
+            .map(|root| (*root).to_owned())
+            .collect(),
     }
 }
 
+fn sample_build_graph() -> BuildGraph {
+    // `(dependent_dir, dependency_dir)`:
+    // leaf-app -> middle -> core; isolated has no edges.
+    build_graph(
+        &[
+            ("core", "crates/core"),
+            ("middle", "crates/middle"),
+            ("leaf-app", "crates/leaf-app"),
+            ("isolated", "crates/isolated"),
+        ],
+        &[
+            ("crates/middle", "crates/core"),
+            ("crates/leaf-app", "crates/middle"),
+        ],
+        &["Cargo.toml", "Cargo.lock", "flake.nix"],
+    )
+}
+
 fn cyclic_build_graph() -> BuildGraph {
-    BuildGraph {
-        packages: vec![
-            Package {
-                id: "pkg-a".to_owned(),
-                dir: "crates/a".to_owned(),
-            },
-            Package {
-                id: "pkg-b".to_owned(),
-                dir: "crates/b".to_owned(),
-            },
-        ],
-        edges: vec![
-            ("crates/a".to_owned(), "crates/b".to_owned()),
-            ("crates/b".to_owned(), "crates/a".to_owned()),
-        ],
-        roots_touching_all: vec!["Cargo.toml".to_owned()],
-    }
+    build_graph(
+        &[("pkg-a", "crates/a"), ("pkg-b", "crates/b")],
+        &[("crates/a", "crates/b"), ("crates/b", "crates/a")],
+        &["Cargo.toml"],
+    )
 }
 
 fn make_valid_worker_profile() -> WorkerProfile {
@@ -297,9 +293,16 @@ fn exercise_affected_slice(
         }
         3 => {
             // Escaping / absolute / NUL paths MUST fail closed.
-            let bad_paths = ["../outside/secret.rs", "/etc/passwd", "crates/core/\0bad.rs"];
+            let bad_paths = [
+                "../outside/secret.rs",
+                "/etc/passwd",
+                "crates/core/\0bad.rs",
+            ];
             let idx = entropy.choose(bad_paths.len());
-            let bad = bad_paths.get(idx).copied().unwrap_or("../outside/secret.rs");
+            let bad = bad_paths
+                .get(idx)
+                .copied()
+                .unwrap_or("../outside/secret.rs");
             let rejected = plan_job_affected_slice(graph, [bad]).is_err();
             cc_assert_always!(
                 rejected,

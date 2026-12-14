@@ -168,39 +168,10 @@ pub enum CairnError {
     },
 }
 
-impl CairnError {
-    pub(super) fn invalid(code: &'static str, message: impl Into<String>) -> Self {
-        Self::Invalid {
-            code,
-            message: message.into(),
-        }
-    }
-
-    pub(super) fn forbidden(code: &'static str, message: impl Into<String>) -> Self {
-        Self::Forbidden {
-            code,
-            message: message.into(),
-        }
-    }
-
-    pub(super) fn not_found(code: &'static str, message: impl Into<String>) -> Self {
-        Self::NotFound {
-            code,
-            message: message.into(),
-        }
-    }
-
-    pub(super) fn conflict(code: &'static str, message: impl Into<String>) -> Self {
-        Self::Conflict {
-            code,
-            message: message.into(),
-        }
-    }
-
-    pub(super) fn internal(code: &'static str, message: impl Into<String>) -> Self {
-        Self::Internal {
-            code,
-            message: message.into(),
-        }
-    }
-}
+crate::delivery::impl_coded_error_ctors!(CairnError {
+    invalid => Invalid,
+    forbidden => Forbidden,
+    not_found => NotFound,
+    conflict => Conflict,
+    internal => Internal,
+});

@@ -92,6 +92,64 @@ impl ChaosEntropy for VmGuidedEntropy {
     }
 }
 
+/// Function signature for one adversarial ChaosControl surface step.
+pub type ChaosSurfaceFn =
+    fn(&mut dyn ChaosEntropy, usize, &mut AssertionOracle, &mut blake3::Hasher) -> bool;
+
+/// Dispatch `steps` randomly across chaos `surfaces`, accumulating BLAKE3 digest
+/// and per-surface coverage flags.
+pub fn dispatch_chaos_surfaces(
+    entropy: &mut dyn ChaosEntropy,
+    steps: usize,
+    oracle: &mut AssertionOracle,
+    surfaces: &[ChaosSurfaceFn],
+) -> (String, Vec<bool>) {
+    let mut hasher = blake3::Hasher::new();
+    let mut saw = vec![false; surfaces.len()];
+    for step in 0..steps {
+        let idx = entropy.choose(surfaces.len());
+        if let (Some(flag), Some(surface)) = (saw.get_mut(idx), surfaces.get(idx)) {
+            *flag |= surface(entropy, step, oracle, &mut hasher);
+        }
+    }
+    (hasher.finalize().to_hex().to_string(), saw)
+}
+
+/// Run a multi-surface adversarial ChaosControl harness, asserting full surface
+/// coverage (`Sometimes`) and completion (`Reachable`), returning `(digest_hex, steps)`.
+#[macro_export]
+macro_rules! run_multi_surface_chaos {
+    (
+        entropy: $entropy:expr,
+        steps: $steps:expr,
+        oracle: $oracle:expr,
+        all_exercised: $all_name:literal,
+        completed: $done_name:literal,
+        surfaces: [$( ($label:literal, $func:expr) ),+ $(,)?]
+    ) => {{
+        let labels: &[&str] = &[$($label),+];
+        let funcs: &[$crate::ChaosSurfaceFn] = &[$($func),+];
+        let (digest, saw) = $crate::dispatch_chaos_surfaces($entropy, $steps, $oracle, funcs);
+        let all_exercised = saw.iter().all(|&flag| flag);
+        let mut details = serde_json::Map::new();
+        for (label, flag) in labels.iter().zip(saw.iter()) {
+            details.insert((*label).to_owned(), serde_json::Value::Bool(*flag));
+        }
+        chaoscontrol_sdk::prelude::cc_assert_sometimes!(
+            all_exercised,
+            $all_name,
+            &serde_json::Value::Object(details)
+        );
+        $oracle.record($all_name, $crate::PropertyKind::Sometimes, all_exercised);
+        chaoscontrol_sdk::prelude::cc_assert_reachable!(
+            $done_name,
+            &serde_json::json!({ "steps": $steps })
+        );
+        $oracle.record($done_name, $crate::PropertyKind::Reachable, true);
+        (digest, $steps)
+    }};
+}
+
 /// Stable schema identifier for Kiln's offline ChaosControl evidence receipt.
 pub const EVIDENCE_SCHEMA: &str = "kiln.chaoscontrol-evidence.v1";
 
@@ -333,11 +391,7 @@ pub fn execute_with_entropy(
     }
 }
 
-fn run_fleet_domain(
-    seed: u64,
-    steps: usize,
-    oracle: &mut AssertionOracle,
-) -> (String, usize) {
+fn run_fleet_domain(seed: u64, steps: usize, oracle: &mut AssertionOracle) -> (String, usize) {
     let config = kiln_sim::SimConfig {
         seed,
         steps,
@@ -361,13 +415,16 @@ fn run_fleet_domain(
         "kiln.fleet.zero_invariant_violations",
         &json!({ "seed": seed, "steps": steps })
     );
-    oracle.record("kiln.fleet.zero_invariant_violations", PropertyKind::Always, is_ok);
+    oracle.record(
+        "kiln.fleet.zero_invariant_violations",
+        PropertyKind::Always,
+        is_ok,
+    );
 
     match result {
         Ok(report) => {
-            let deterministic_repeat =
-                kiln_sim::run_simulation_with_faults(&config, &faults)
-                    .is_ok_and(|second| second == report);
+            let deterministic_repeat = kiln_sim::run_simulation_with_faults(&config, &faults)
+                .is_ok_and(|second| second == report);
             cc_assert_always!(
                 deterministic_repeat,
                 "kiln.fleet.deterministic_replay",
@@ -385,7 +442,11 @@ fn run_fleet_domain(
                 "kiln.fleet.claims_granted",
                 &json!({ "granted": report.claims_granted })
             );
-            oracle.record("kiln.fleet.claims_granted", PropertyKind::Sometimes, claims_active);
+            oracle.record(
+                "kiln.fleet.claims_granted",
+                PropertyKind::Sometimes,
+                claims_active,
+            );
 
             let claims_contested = report.claims_denied > 0;
             cc_assert_sometimes!(
@@ -423,7 +484,8 @@ fn run_fleet_domain(
                 drift_seen,
             );
 
-            let finalizers_seen = report.finalizers_completed > 0 || report.finalizers_force_cleared > 0;
+            let finalizers_seen =
+                report.finalizers_completed > 0 || report.finalizers_force_cleared > 0;
             cc_assert_sometimes!(
                 finalizers_seen,
                 "kiln.fleet.finalizer_lifecycle_exercised",
@@ -442,7 +504,11 @@ fn run_fleet_domain(
                 "kiln.fleet.simulation_completed",
                 &json!({ "steps": report.steps_executed })
             );
-            oracle.record("kiln.fleet.simulation_completed", PropertyKind::Reachable, true);
+            oracle.record(
+                "kiln.fleet.simulation_completed",
+                PropertyKind::Reachable,
+                true,
+            );
 
             (report.final_digest_hex, report.steps_executed)
         }
@@ -619,11 +685,12 @@ fn run_terminal_protocol_domain(
         rex_block_admitted && unsafe_handle_rejected,
     );
 
-    cc_assert_reachable!(
+    cc_assert_reachable!("kiln.protocol.fuzz_completed", &json!({ "rounds": rounds }));
+    oracle.record(
         "kiln.protocol.fuzz_completed",
-        &json!({ "rounds": rounds })
+        PropertyKind::Reachable,
+        true,
     );
-    oracle.record("kiln.protocol.fuzz_completed", PropertyKind::Reachable, true);
 
     (hasher.finalize().to_hex().to_string(), rounds)
 }
@@ -713,7 +780,10 @@ mod tests {
         let first = run_offline_campaign(8, 80, 0x4B49_4C4E_0001);
         let second = run_offline_campaign(8, 80, 0x4B49_4C4E_0001);
 
-        assert_eq!(first, second, "identical seeds must produce byte-identical receipts");
+        assert_eq!(
+            first, second,
+            "identical seeds must produce byte-identical receipts"
+        );
         assert!(
             first.unsatisfied_properties.is_empty(),
             "unsatisfied: {:?}",

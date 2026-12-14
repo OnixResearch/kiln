@@ -199,16 +199,18 @@ fn verify_registry_invariants(
     let mut exclusive_counts: BTreeMap<&str, usize> = BTreeMap::new();
     let mut counting_state: BTreeMap<&str, (u32, u32)> = BTreeMap::new();
     let mut resource_ok = true;
-    for lease in registry.resource_leases.values().filter(|l| l.is_live(now_ms)) {
+    for lease in registry
+        .resource_leases
+        .values()
+        .filter(|l| l.is_live(now_ms))
+    {
         for req in &lease.resources {
             match req.mode {
                 ResourceLockMode::Exclusive => {
                     if counting_state.contains_key(req.resource.as_str()) {
                         resource_ok = false;
                     }
-                    let count = exclusive_counts
-                        .entry(req.resource.as_str())
-                        .or_insert(0);
+                    let count = exclusive_counts.entry(req.resource.as_str()).or_insert(0);
                     *count = count.saturating_add(1);
                     if *count > 1 {
                         resource_ok = false;
@@ -321,6 +323,8 @@ pub fn run_claim_authority_chaos(
                     whole_reason: want_whole.then(|| "repo-wide refactor".to_owned()),
                     pinned,
                     known_units: vec!["crates/a".to_owned(), "crates/b".to_owned()],
+                    holder_pid: None,
+                    rex_block_id: None,
                 };
                 if let Ok((next, outcome, effects)) = decide(&registry, cmd, &ctx) {
                     if !effects.is_empty()

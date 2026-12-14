@@ -77,28 +77,11 @@ pub enum ProjectError {
     Internal { code: &'static str, message: String },
 }
 
-impl ProjectError {
-    pub(super) fn invalid(code: &'static str, message: impl Into<String>) -> Self {
-        Self::Invalid {
-            code,
-            message: message.into(),
-        }
-    }
-
-    pub(super) fn not_found(code: &'static str, message: impl Into<String>) -> Self {
-        Self::NotFound {
-            code,
-            message: message.into(),
-        }
-    }
-
-    pub(super) fn internal(code: &'static str, message: impl Into<String>) -> Self {
-        Self::Internal {
-            code,
-            message: message.into(),
-        }
-    }
-}
+crate::delivery::impl_coded_error_ctors!(ProjectError {
+    invalid => Invalid,
+    not_found => NotFound,
+    internal => Internal,
+});
 
 /// Static baseline repository metadata extracted from enrollment, inventory,
 /// and `config.cairn_roots`.

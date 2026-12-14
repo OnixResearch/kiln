@@ -945,10 +945,12 @@ pub fn cli_arguments_error(schema: &ForgeCliSchema) -> PortFailure {
 /// Construct the canonical missing-run [`PortFailure`] for `schema`.
 #[must_use]
 pub fn cli_run_missing_error(schema: &ForgeCliSchema) -> PortFailure {
-    domain_err(
-        &format!("{}_run_missing", schema.prefix),
-        &format!("{}.run", schema.prefix),
-        &format!("{} run does not exist", schema.display_name),
+    crate::prefixed_domain_err(
+        schema.prefix,
+        schema.display_name,
+        "run_missing",
+        "run",
+        "run does not exist",
     )
 }
 

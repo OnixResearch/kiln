@@ -2,9 +2,7 @@
 
 use alloc::string::ToString;
 
-fn refusal(code: &str, field: &str, message: &str) -> crate::types::Diagnostic {
-    crate::types::Diagnostic::new(code, field, message)
-}
+use crate::refusal;
 
 // r[impl kiln.fleet.scope]
 /// Parse and normalize one claim scope.

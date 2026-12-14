@@ -361,71 +361,38 @@ pub(super) fn evaluate_label_route<C: PullRequestOriginCheck>(
     pr_check: &mut C,
     now_ms: u64,
 ) -> PortResult<RoutingOutcome> {
-    let repository_key = policy.repository_key();
-    let repo_id = policy.repository.repository_id;
-    let base_audit = |code: &str| RoutingAuditRecord {
-        recorded_at_ms: now_ms,
-        repository_id: repo_id,
-        repository: repository_key.clone(),
-        actor: sanitize_actor(&actor.login),
-        trigger_kind: "label",
-        issue_number,
-        comment_id: None,
-        label_name: Some(route.label.clone()),
-        runbook_id: Some(route.runbook_id.clone()),
-        outcome: "refused",
-        decision_code: code.to_string(),
-        request_id: None,
-        dispatch_id: None,
-    };
-    if !is_admitted_actor(actor, enrolled_actors, routing) {
-        return Ok(refusal(
-            "github_actor_denied",
-            "sender.login",
-            "GitHub actor is not allowlisted for runbook routing",
-            base_audit("github_actor_denied"),
-        ));
-    }
-    if routing.require_push_association
-        && !kiln_ci_core::untrusted::author_has_push_access(author_association)
-    {
-        return Ok(refusal(
-            "github_outside_contributor_denied",
-            "issue.author_association",
-            "outside contributors cannot trigger runbook routing",
-            base_audit("github_outside_contributor_denied"),
-        ));
-    }
-    if is_pull_request
-        && let Some(refusal_outcome) = verify_pr_origin(policy, pr_check, issue_number, base_audit)?
-    {
-        return Ok(refusal_outcome);
-    }
-    let resolved_target =
-        resolve_rule_target(policy, route.target.as_deref(), route.target_ref.as_deref());
-    let source_key = label_source_key(repo_id, issue_number, &route.label);
-    let request_id = deterministic_request_id(
-        &source_key,
-        &route.runbook_id,
-        route.mode,
-        resolved_target.as_deref(),
-    );
-    Ok(RoutingOutcome::Matched(RoutingMatch {
-        source_key,
-        request_id,
-        trigger_kind: RoutingTriggerKind::Label,
-        repository_id: repo_id,
-        repository_key,
-        issue_number,
-        comment_id: None,
-        label_name: Some(route.label.clone()),
-        actor: actor.login.clone(),
-        runbook_id: route.runbook_id.clone(),
-        mode: route.mode,
-        target: resolved_target,
-        params: route.params.clone(),
-        fanout: route.fanout.clone(),
-    }))
+    let source_key = label_source_key(policy.repository.repository_id, issue_number, &route.label);
+    evaluate_route(
+        &RouteEvalInput {
+            policy,
+            routing,
+            enrolled_actors,
+            actor,
+            issue_number,
+            author_association,
+            is_pull_request,
+            now_ms,
+        },
+        &RouteRuleRef {
+            runbook_id: &route.runbook_id,
+            target: route.target.as_deref(),
+            target_ref: route.target_ref.as_deref(),
+            params: &route.params,
+            mode: route.mode,
+            fanout: route.fanout.as_ref(),
+        },
+        RouteTriggerSpec {
+            trigger_kind: RoutingTriggerKind::Label,
+            trigger_label: "label",
+            actor_field: "sender.login",
+            association_field: "issue.author_association",
+            comment_id: None,
+            label_name: Some(&route.label),
+            source_key,
+            enforce_comment_policy: false,
+        },
+        pr_check,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -442,86 +409,162 @@ pub(super) fn evaluate_comment_route<C: PullRequestOriginCheck>(
     pr_check: &mut C,
     now_ms: u64,
 ) -> PortResult<RoutingOutcome> {
-    let repository_key = policy.repository_key();
-    let repo_id = policy.repository.repository_id;
+    let source_key = comment_source_key(
+        policy.repository.repository_id,
+        comment_id,
+        &route.runbook_id,
+    );
+    evaluate_route(
+        &RouteEvalInput {
+            policy,
+            routing,
+            enrolled_actors,
+            actor,
+            issue_number,
+            author_association,
+            is_pull_request,
+            now_ms,
+        },
+        &RouteRuleRef {
+            runbook_id: &route.runbook_id,
+            target: route.target.as_deref(),
+            target_ref: route.target_ref.as_deref(),
+            params: &route.params,
+            mode: route.mode,
+            fanout: route.fanout.as_ref(),
+        },
+        RouteTriggerSpec {
+            trigger_kind: RoutingTriggerKind::Comment,
+            trigger_label: "comment",
+            actor_field: "comment.user.login",
+            association_field: "comment.author_association",
+            comment_id: Some(comment_id),
+            label_name: None,
+            source_key,
+            enforce_comment_policy: true,
+        },
+        pr_check,
+    )
+}
+
+struct RouteRuleRef<'a> {
+    runbook_id: &'a str,
+    target: Option<&'a str>,
+    target_ref: Option<&'a str>,
+    params: &'a std::collections::BTreeMap<String, RoutingParamValue>,
+    mode: RunbookRoutingMode,
+    fanout: Option<&'a RoutingFanoutOptions>,
+}
+
+struct RouteTriggerSpec<'a> {
+    trigger_kind: RoutingTriggerKind,
+    trigger_label: &'static str,
+    actor_field: &'static str,
+    association_field: &'static str,
+    comment_id: Option<u64>,
+    label_name: Option<&'a str>,
+    source_key: String,
+    enforce_comment_policy: bool,
+}
+
+struct RouteEvalInput<'a> {
+    policy: &'a ImplementationIssuePolicy,
+    routing: &'a RunbookRoutingPolicy,
+    enrolled_actors: &'a BTreeSet<String>,
+    actor: &'a WireActor,
+    issue_number: u64,
+    author_association: Option<&'a str>,
+    is_pull_request: bool,
+    now_ms: u64,
+}
+
+fn evaluate_route<C: PullRequestOriginCheck>(
+    input: &RouteEvalInput<'_>,
+    rule: &RouteRuleRef<'_>,
+    trigger: RouteTriggerSpec<'_>,
+    pr_check: &mut C,
+) -> PortResult<RoutingOutcome> {
+    let repository_key = input.policy.repository_key();
+    let repo_id = input.policy.repository.repository_id;
     let base_audit = |code: &str| RoutingAuditRecord {
-        recorded_at_ms: now_ms,
+        recorded_at_ms: input.now_ms,
         repository_id: repo_id,
         repository: repository_key.clone(),
-        actor: sanitize_actor(&actor.login),
-        trigger_kind: "comment",
-        issue_number,
-        comment_id: Some(comment_id),
-        label_name: None,
-        runbook_id: Some(route.runbook_id.clone()),
+        actor: sanitize_actor(&input.actor.login),
+        trigger_kind: trigger.trigger_label,
+        issue_number: input.issue_number,
+        comment_id: trigger.comment_id,
+        label_name: trigger.label_name.map(str::to_string),
+        runbook_id: Some(rule.runbook_id.to_string()),
         outcome: "refused",
         decision_code: code.to_string(),
         request_id: None,
         dispatch_id: None,
     };
-    if !is_pull_request && !routing.allow_issue_comments {
-        return Ok(refusal(
-            "github_issue_comment_denied",
-            "issue_comment",
-            "issue comments are disabled for runbook routing",
-            base_audit("github_issue_comment_denied"),
-        ));
+    if trigger.enforce_comment_policy {
+        if !input.is_pull_request && !input.routing.allow_issue_comments {
+            return Ok(refusal(
+                "github_issue_comment_denied",
+                "issue_comment",
+                "issue comments are disabled for runbook routing",
+                base_audit("github_issue_comment_denied"),
+            ));
+        }
+        if input.is_pull_request && !input.routing.allow_pull_request_comments {
+            return Ok(refusal(
+                "github_pull_request_comment_denied",
+                "issue_comment",
+                "pull request comments are disabled for runbook routing",
+                base_audit("github_pull_request_comment_denied"),
+            ));
+        }
     }
-    if is_pull_request && !routing.allow_pull_request_comments {
-        return Ok(refusal(
-            "github_pull_request_comment_denied",
-            "issue_comment",
-            "pull request comments are disabled for runbook routing",
-            base_audit("github_pull_request_comment_denied"),
-        ));
-    }
-    if !is_admitted_actor(actor, enrolled_actors, routing) {
+    if !is_admitted_actor(input.actor, input.enrolled_actors, input.routing) {
         return Ok(refusal(
             "github_actor_denied",
-            "comment.user.login",
+            trigger.actor_field,
             "GitHub actor is not allowlisted for runbook routing",
             base_audit("github_actor_denied"),
         ));
     }
-    if routing.require_push_association
-        && !kiln_ci_core::untrusted::author_has_push_access(author_association)
+    if input.routing.require_push_association
+        && !kiln_ci_core::untrusted::author_has_push_access(input.author_association)
     {
         return Ok(refusal(
             "github_outside_contributor_denied",
-            "comment.author_association",
+            trigger.association_field,
             "outside contributors cannot trigger runbook routing",
             base_audit("github_outside_contributor_denied"),
         ));
     }
-    if is_pull_request
-        && let Some(refusal_outcome) = verify_pr_origin(policy, pr_check, issue_number, base_audit)?
+    if input.is_pull_request
+        && let Some(refusal_outcome) =
+            verify_pr_origin(input.policy, pr_check, input.issue_number, base_audit)?
     {
         return Ok(refusal_outcome);
     }
-    let resolved_target =
-        resolve_rule_target(policy, route.target.as_deref(), route.target_ref.as_deref());
-    let source_key = comment_source_key(repo_id, comment_id, &route.runbook_id);
+    let resolved_target = resolve_rule_target(input.policy, rule.target, rule.target_ref);
     let request_id = deterministic_request_id(
-        &source_key,
-        &route.runbook_id,
-        route.mode,
+        &trigger.source_key,
+        rule.runbook_id,
+        rule.mode,
         resolved_target.as_deref(),
     );
     Ok(RoutingOutcome::Matched(RoutingMatch {
-        source_key,
+        source_key: trigger.source_key,
         request_id,
-        trigger_kind: RoutingTriggerKind::Comment,
+        trigger_kind: trigger.trigger_kind,
         repository_id: repo_id,
         repository_key,
-        issue_number,
-        comment_id: Some(comment_id),
-        label_name: None,
-        actor: actor.login.clone(),
-        runbook_id: route.runbook_id.clone(),
-        mode: route.mode,
+        issue_number: input.issue_number,
+        comment_id: trigger.comment_id,
+        label_name: trigger.label_name.map(str::to_string),
+        actor: input.actor.login.clone(),
+        runbook_id: rule.runbook_id.to_string(),
+        mode: rule.mode,
         target: resolved_target,
-        params: route.params.clone(),
-        fanout: route.fanout.clone(),
+        params: rule.params.clone(),
+        fanout: rule.fanout.cloned(),
     }))
 }
 

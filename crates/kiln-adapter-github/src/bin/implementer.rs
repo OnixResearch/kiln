@@ -805,8 +805,17 @@ fn reserve_plan(flags: &BTreeMap<String, String>) -> Result<(), ()> {
     }
 }
 
-// r[impl kiln.implementation.dispatch] r[impl kiln.implementation.dispatch_reservation]
-fn start(flags: &BTreeMap<String, String>) -> Result<(), ()> {
+fn run_workflow_transition(
+    flags: &BTreeMap<String, String>,
+    output_key: &str,
+    apply: impl FnOnce(
+        &mut kiln_implementer::Implementer,
+        &kiln_types::ContentId,
+        u64,
+        u64,
+        &kiln_types::ExternalRef,
+    ) -> Result<(), String>,
+) -> Result<(), ()> {
     let identity = match required_identity(flags, "--attempt") {
         Ok(identity) => identity,
         Err(error) => return fail(&error),
@@ -832,13 +841,26 @@ fn start(flags: &BTreeMap<String, String>) -> Result<(), ()> {
         Ok(implementer) => implementer,
         Err(error) => return fail(&error),
     };
-    match implementer.start_execution(&identity, fence, wall_clock_ms(), &workflow) {
+    match apply(
+        &mut implementer,
+        &identity,
+        fence,
+        wall_clock_ms(),
+        &workflow,
+    ) {
         Ok(()) => {
-            println!("{{\"started\":\"{}\"}}", identity.as_str());
+            println!("{{\"{output_key}\":\"{}\"}}", identity.as_str());
             Ok(())
         }
         Err(error) => fail(&error),
     }
+}
+
+// r[impl kiln.implementation.dispatch] r[impl kiln.implementation.dispatch_reservation]
+fn start(flags: &BTreeMap<String, String>) -> Result<(), ()> {
+    run_workflow_transition(flags, "started", |implementer, id, fence, now, wf| {
+        implementer.start_execution(id, fence, now, wf)
+    })
 }
 
 // r[impl kiln.implementation.publication]
@@ -2106,38 +2128,9 @@ struct MetricsInput {
 
 // r[impl kiln.implementation.dispatch]
 fn reconcile(flags: &BTreeMap<String, String>) -> Result<(), ()> {
-    let identity = match required_identity(flags, "--attempt") {
-        Ok(identity) => identity,
-        Err(error) => return fail(&error),
-    };
-    let fence = match required_positive_u64(flags, "--fence") {
-        Ok(fence) => fence,
-        Err(error) => return fail(&error),
-    };
-    let namespace = flags.get("--namespace").map_or("lattice", String::as_str);
-    let kind = match required_value(flags, "--workflow-kind") {
-        Ok(kind) => kind,
-        Err(error) => return fail(&error),
-    };
-    let id = match required_value(flags, "--workflow-id") {
-        Ok(id) => id,
-        Err(error) => return fail(&error),
-    };
-    let workflow = match kiln_types::ExternalRef::new(namespace, &kind, &id) {
-        Ok(workflow) => workflow,
-        Err(_) => return fail("--workflow-kind or --workflow-id is malformed"),
-    };
-    let mut implementer = match open_implementer(flags) {
-        Ok(implementer) => implementer,
-        Err(error) => return fail(&error),
-    };
-    match implementer.reconcile_dispatch(&identity, fence, wall_clock_ms(), &workflow) {
-        Ok(()) => {
-            println!("{{\"reconciled\":\"{}\"}}", identity.as_str());
-            Ok(())
-        }
-        Err(error) => fail(&error),
-    }
+    run_workflow_transition(flags, "reconciled", |implementer, id, fence, now, wf| {
+        implementer.reconcile_dispatch(id, fence, now, wf)
+    })
 }
 
 // r[impl kiln.implementation.candidate_handoff]

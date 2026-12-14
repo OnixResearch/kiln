@@ -18,16 +18,7 @@ pub use model::{
 };
 pub use store::WorkLedger;
 
-pub(crate) fn refusal(code: &str, field: &str, message: &str) -> crate::types::Diagnostic {
-    crate::types::Diagnostic::new(code, field, message)
-}
-
-pub(crate) fn push_str(
-    bytes: &mut impl core::iter::Extend<u8>,
-    value: &str,
-) -> crate::types::CoreResult<()> {
-    encode::push_str(bytes, value)
-}
+pub(crate) use crate::refusal;
 
 pub(crate) fn content_identity(bytes: &[u8]) -> crate::types::CoreResult<crate::types::ContentId> {
     encode::content_identity(bytes)

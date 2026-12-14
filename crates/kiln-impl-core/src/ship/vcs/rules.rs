@@ -244,6 +244,4 @@ fn is_commit_ref(reference: &crate::types::ExternalRef) -> bool {
             .all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn refusal(code: &str, field: &str, message: &str) -> crate::types::Diagnostic {
-    crate::types::Diagnostic::new(code, field, message)
-}
+use crate::refusal;

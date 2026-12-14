@@ -45,10 +45,17 @@ fn populate_repo_launchability(
     }
 }
 
-pub(in crate::delivery::lifecycle) fn scan_repo_change_summaries(
+fn scan_repo_entries<T>(
     project: &crate::projects::ProjectRecord,
     should_include_archived: bool,
-) -> Result<Vec<super::super::model::CairnChangeSummary>, super::super::model::CairnError> {
+    read_entry: impl Fn(
+        &str,
+        &str,
+        &std::path::Path,
+        bool,
+    ) -> Result<T, super::super::model::CairnError>,
+    sort_key: impl Fn(&T) -> (bool, &str),
+) -> Result<Vec<T>, super::super::model::CairnError> {
     let checkout = super::fsops::require_checkout(project)?;
     let cairn_root = checkout.join(".cairn");
     if !super::fsops::is_plain_dir(&cairn_root) {
@@ -56,54 +63,41 @@ pub(in crate::delivery::lifecycle) fn scan_repo_change_summaries(
     }
 
     let mut out = Vec::new();
-    let changes_dir = cairn_root.join("changes");
-    if super::fsops::is_plain_dir(&changes_dir) {
-        out.extend(collect_dir_change_summaries(
-            &project.repository,
-            &changes_dir,
-            false,
-        )?);
-    }
-    if should_include_archived {
-        let archive_dir = cairn_root.join("archive");
-        if super::fsops::is_plain_dir(&archive_dir) {
-            out.extend(collect_dir_change_summaries(
-                &project.repository,
-                &archive_dir,
-                true,
-            )?);
+    for (dir_name, is_archived) in [("changes", false), ("archive", true)] {
+        if is_archived && !should_include_archived {
+            continue;
+        }
+        let parent = cairn_root.join(dir_name);
+        if !super::fsops::is_plain_dir(&parent) {
+            continue;
+        }
+        let entries = scan_valid_change_dirs(&parent, is_archived)?;
+        let mut collected = 0usize;
+        for (change_id, path) in entries {
+            if collected >= super::super::model::MAX_CAIRN_CHANGES_SCAN {
+                break;
+            }
+            if let Ok(item) = read_entry(&project.repository, &change_id, &path, is_archived) {
+                out.push(item);
+                collected = collected.saturating_add(1);
+            }
         }
     }
-    out.sort_by(|a, b| {
-        a.archived
-            .cmp(&b.archived)
-            .then_with(|| a.change_id.cmp(&b.change_id))
-    });
-    populate_repo_launchability(&project.repository, &mut out);
+    out.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
     Ok(out)
 }
 
-fn collect_dir_change_summaries(
-    repository: &str,
-    parent: &std::path::Path,
-    is_archived: bool,
+pub(in crate::delivery::lifecycle) fn scan_repo_change_summaries(
+    project: &crate::projects::ProjectRecord,
+    should_include_archived: bool,
 ) -> Result<Vec<super::super::model::CairnChangeSummary>, super::super::model::CairnError> {
-    let entries = scan_valid_change_dirs(parent, is_archived)?;
-    let mut out = Vec::with_capacity(
-        entries
-            .len()
-            .min(super::super::model::MAX_CAIRN_CHANGES_SCAN),
-    );
-    for (change_id, path) in entries {
-        if out.len() >= super::super::model::MAX_CAIRN_CHANGES_SCAN {
-            break;
-        }
-        if let Ok(summary) =
-            super::loader::read_change_summary(repository, &change_id, &path, is_archived)
-        {
-            out.push(summary);
-        }
-    }
+    let mut out = scan_repo_entries(
+        project,
+        should_include_archived,
+        super::loader::read_change_summary,
+        |item| (item.archived, item.change_id.as_str()),
+    )?;
+    populate_repo_launchability(&project.repository, &mut out);
     Ok(out)
 }
 
@@ -117,67 +111,12 @@ pub(in crate::delivery::lifecycle) fn scan_repo_changes(
     )>,
     super::super::model::CairnError,
 > {
-    let checkout = super::fsops::require_checkout(project)?;
-    let cairn_root = checkout.join(".cairn");
-    if !super::fsops::is_plain_dir(&cairn_root) {
-        return Ok(Vec::new());
-    }
-
-    let mut out = Vec::new();
-    let changes_dir = cairn_root.join("changes");
-    if super::fsops::is_plain_dir(&changes_dir) {
-        out.extend(collect_dir_changes(
-            &project.repository,
-            &changes_dir,
-            false,
-        )?);
-    }
-    if should_include_archived {
-        let archive_dir = cairn_root.join("archive");
-        if super::fsops::is_plain_dir(&archive_dir) {
-            out.extend(collect_dir_changes(
-                &project.repository,
-                &archive_dir,
-                true,
-            )?);
-        }
-    }
-    out.sort_by(|a, b| {
-        a.0.archived
-            .cmp(&b.0.archived)
-            .then_with(|| a.0.change_id.cmp(&b.0.change_id))
-    });
-    Ok(out)
-}
-
-fn collect_dir_changes(
-    repository: &str,
-    parent: &std::path::Path,
-    is_archived: bool,
-) -> Result<
-    Vec<(
-        super::super::model::CairnChangeSummary,
-        super::super::model::CairnChangeDetail,
-    )>,
-    super::super::model::CairnError,
-> {
-    let entries = scan_valid_change_dirs(parent, is_archived)?;
-    let mut out = Vec::with_capacity(
-        entries
-            .len()
-            .min(super::super::model::MAX_CAIRN_CHANGES_SCAN),
-    );
-    for (change_id, path) in entries {
-        if out.len() >= super::super::model::MAX_CAIRN_CHANGES_SCAN {
-            break;
-        }
-        if let Ok(parsed) =
-            super::loader::read_change_dir(repository, &change_id, &path, is_archived)
-        {
-            out.push(parsed);
-        }
-    }
-    Ok(out)
+    scan_repo_entries(
+        project,
+        should_include_archived,
+        super::loader::read_change_dir,
+        |item| (item.0.archived, item.0.change_id.as_str()),
+    )
 }
 
 fn scan_valid_change_dirs(

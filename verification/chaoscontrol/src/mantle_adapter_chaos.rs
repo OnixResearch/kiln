@@ -119,7 +119,13 @@ impl MantleRuntime for ChaosMantleRuntime {
     }
 }
 
-fn sample_build_profile() -> Option<(MantleProfile, BuildEffectPlan, ContentId, ContentId, ContentId)> {
+fn sample_build_profile() -> Option<(
+    MantleProfile,
+    BuildEffectPlan,
+    ContentId,
+    ContentId,
+    ContentId,
+)> {
     let exe_id = ContentId::from_blake3_hex(PINNED_MANTLE_EXECUTABLE_BLAKE3).ok()?;
     let plan_id = hex_content('2')?;
     let policy_id = hex_content('3')?;
@@ -377,9 +383,11 @@ fn exercise_wire_and_core_contracts(
             input_closure_complete: true,
             derivation_identity: None,
             products: vec![BuildProductObservation {
-                name: plan.required_products.first().cloned().unwrap_or_else(|| {
-                    Alias::new("out").unwrap_or_else(|_| unreachable!())
-                }),
+                name: plan
+                    .required_products
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| Alias::new("out").unwrap_or_else(|_| unreachable!())),
                 artifact_identity: c2.clone(),
                 store_identity: c2.clone(),
                 store: None,
@@ -405,7 +413,11 @@ fn exercise_wire_and_core_contracts(
             PropertyKind::Always,
             core_rejected,
         );
-        hasher.update(&[u8::from(wire_rejected), u8::from(deser_rejected), u8::from(core_rejected)]);
+        hasher.update(&[
+            u8::from(wire_rejected),
+            u8::from(deser_rejected),
+            u8::from(core_rejected),
+        ]);
     }
     true
 }
@@ -445,12 +457,11 @@ fn exercise_adapter_invocation_and_paths(
             .map(|inv| inv.args.as_slice())
             .unwrap_or(&[]);
         let has_dry_run_plan_flag = args.contains(&OsString::from("--plan"));
-        let ends_with_build_file = args.ends_with(&[
-            OsString::from("build"),
-            OsString::from(PLAN_PATH),
-        ]);
-        let invocation_ok =
-            !has_dry_run_plan_flag && ends_with_build_file && obs.outcome == BuildEvaluationOutcome::Success;
+        let ends_with_build_file =
+            args.ends_with(&[OsString::from("build"), OsString::from(PLAN_PATH)]);
+        let invocation_ok = !has_dry_run_plan_flag
+            && ends_with_build_file
+            && obs.outcome == BuildEvaluationOutcome::Success;
         cc_assert_always!(
             invocation_ok,
             "kiln.mantle.adapter.invocation_runs_real_build_not_dry_run_plan",
@@ -666,7 +677,8 @@ fn exercise_realize_receipt_invariants(
         "non_claims": []
     });
     let contra_bytes = sign_realize_receipt_json(contradictory);
-    let contra_rejected = admit_realization_receipt(&profile, &plan, &binding, &contra_bytes).is_err();
+    let contra_rejected =
+        admit_realization_receipt(&profile, &plan, &binding, &contra_bytes).is_err();
     cc_assert_always!(
         contra_rejected,
         "kiln.mantle.realize.rejects_contradictory_complete_and_failure_receipt",
@@ -769,50 +781,17 @@ pub fn run_mantle_adapter_chaos(
     steps: usize,
     oracle: &mut AssertionOracle,
 ) -> (String, usize) {
-    let mut hasher = blake3::Hasher::new();
-    let mut saw_wire = false;
-    let mut saw_adapter = false;
-    let mut saw_realize = false;
-    let mut saw_operator_host = false;
-
-    for step in 0..steps {
-        match entropy.choose(4) {
-            0 => saw_wire |= exercise_wire_and_core_contracts(entropy, step, oracle, &mut hasher),
-            1 => saw_adapter |= exercise_adapter_invocation_and_paths(entropy, step, oracle, &mut hasher),
-            2 => saw_realize |= exercise_realize_receipt_invariants(entropy, step, oracle, &mut hasher),
-            _ => {
-                saw_operator_host |=
-                    exercise_operator_host_and_ui_snapshot_invariants(entropy, step, oracle, &mut hasher);
-            }
-        }
-    }
-
-    let all_exercised = saw_wire && saw_adapter && saw_realize && saw_operator_host;
-    cc_assert_sometimes!(
-        all_exercised,
-        "kiln.mantle.all_three_surfaces_exercised",
-        &json!({
-            "wire": saw_wire,
-            "adapter": saw_adapter,
-            "realize": saw_realize,
-            "operator_host": saw_operator_host
-        })
-    );
-    oracle.record(
-        "kiln.mantle.all_three_surfaces_exercised",
-        PropertyKind::Sometimes,
-        all_exercised,
-    );
-
-    cc_assert_reachable!(
-        "kiln.mantle.adapter_chaos_completed",
-        &json!({ "steps": steps })
-    );
-    oracle.record(
-        "kiln.mantle.adapter_chaos_completed",
-        PropertyKind::Reachable,
-        true,
-    );
-
-    (hasher.finalize().to_hex().to_string(), steps)
+    crate::run_multi_surface_chaos!(
+        entropy: entropy,
+        steps: steps,
+        oracle: oracle,
+        all_exercised: "kiln.mantle.all_three_surfaces_exercised",
+        completed: "kiln.mantle.adapter_chaos_completed",
+        surfaces: [
+            ("wire", exercise_wire_and_core_contracts),
+            ("adapter", exercise_adapter_invocation_and_paths),
+            ("realize", exercise_realize_receipt_invariants),
+            ("operator_host", exercise_operator_host_and_ui_snapshot_invariants),
+        ]
+    )
 }

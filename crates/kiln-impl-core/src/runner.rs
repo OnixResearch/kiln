@@ -10,21 +10,7 @@ pub mod summary {
     pub use super::tally::*;
 }
 
-pub(crate) fn push_str(
-    bytes: &mut impl core::iter::Extend<u8>,
-    value: &str,
-) -> crate::types::CoreResult<()> {
-    let length = u32::try_from(value.len()).map_err(|_| {
-        crate::types::Diagnostic::new(
-            "implementation_encoding",
-            "work.identity",
-            "work field exceeds the encoding bound",
-        )
-    })?;
-    bytes.extend(length.to_be_bytes());
-    bytes.extend(value.as_bytes().iter().copied());
-    Ok(())
-}
+pub(crate) use crate::push_str;
 
 pub(crate) fn push_external(
     bytes: &mut impl core::iter::Extend<u8>,

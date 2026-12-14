@@ -10,31 +10,15 @@ fn handoff(
     work: &crate::ImplementationWork,
     attempt: &crate::ImplementationAttempt,
 ) -> crate::CandidateHandoff {
-    crate::CandidateHandoff {
-        schema: crate::CANDIDATE_HANDOFF_SCHEMA.to_string(),
-        work_identity: work.identity().unwrap_or_else(|_| unreachable!()),
-        work_revision: work.revision,
-        attempt_identity: attempt.identity.clone(),
-        fence: attempt.fence,
-        repository: work.repository.clone(),
-        base: None,
-        candidate: crate::types::ExternalRef::new("git", "commit", "candidate")
+    crate::test_support::sample_handoff(
+        work,
+        attempt.identity.clone(),
+        attempt.fence,
+        crate::types::ExternalRef::new("git", "commit", "candidate")
             .unwrap_or_else(|_| unreachable!()),
-        tree: crate::types::ExternalRef::new("git", "tree", "tree")
-            .unwrap_or_else(|_| unreachable!()),
-        changed_paths: alloc::vec!["crates/src/lib.rs".to_string()],
-        acceptance_digest: crate::acceptance_digest(work).unwrap_or_else(|_| unreachable!()),
-        verification_profile: work.verification_profile.clone(),
-        toolchain: content('7'),
-        environment: content('8'),
-        evidence: alloc::vec![crate::CandidateEvidence {
-            identity: content('e'),
-            kind: crate::EvidenceKind::Check,
-            outcome: crate::EvidenceOutcome::Passed,
-            reference: crate::types::ExternalRef::new("kiln", "run", "candidate-check")
-                .unwrap_or_else(|_| unreachable!()),
-        }],
-    }
+        crate::types::ExternalRef::new("git", "tree", "tree").unwrap_or_else(|_| unreachable!()),
+        "crates/src/lib.rs",
+    )
 }
 
 fn make_receipt(
@@ -83,28 +67,7 @@ fn prepare_verifying_attempt(
     crate::CandidateHandoff,
     crate::types::ContentId,
 ) {
-    let mut ledger = crate::AttemptLedger::default();
-    let attempt = ledger
-        .claim(work, 0, crate::DEFAULT_LEASE_MS)
-        .unwrap_or_else(|_| unreachable!());
-    ledger
-        .reserve_dispatch(
-            &attempt.identity,
-            attempt.fence,
-            1,
-            &content('d'),
-            &crate::types::ProviderProfileId::new("lattice").unwrap_or_else(|_| unreachable!()),
-        )
-        .unwrap_or_else(|_| unreachable!());
-    ledger
-        .start_execution(
-            &attempt.identity,
-            attempt.fence,
-            2,
-            &crate::types::ExternalRef::new("lattice", "run", "one")
-                .unwrap_or_else(|_| unreachable!()),
-        )
-        .unwrap_or_else(|_| unreachable!());
+    let (mut ledger, attempt) = crate::test_support::executing_attempt(work);
     let handoff = handoff(work, &attempt);
     let handoff_identity = ledger
         .admit_candidate_handoff(work, &attempt.identity, attempt.fence, 3, &handoff)

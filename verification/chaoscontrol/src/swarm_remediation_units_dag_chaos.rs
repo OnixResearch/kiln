@@ -23,8 +23,8 @@ use kiln_fleet_core::remediation::{
 };
 use kiln_fleet_core::scope::parse_scope;
 use kiln_fleet_core::swarm::{
-    BoardPostInput, BoardPostKind, MentionTarget, SpawnMemberRequest, SwarmEnvelope, SwarmLedger,
-    SwarmMemberState, SwarmRole, SwarmRunConfig, SwarmRunPhase, SubmitVerdictInput,
+    BoardPostInput, BoardPostKind, MentionTarget, SpawnMemberRequest, SubmitVerdictInput,
+    SwarmEnvelope, SwarmLedger, SwarmMemberState, SwarmRole, SwarmRunConfig, SwarmRunPhase,
     VerdictDecision, VerdictOutcome, WatchdogAction, admit_spawn, advance_read_cursor,
     create_swarm_run, evaluate_watchdog, post_to_board, submit_verdict, update_member_state,
 };
@@ -105,6 +105,8 @@ fn exercise_swarm_control_plane(
         whole_reason: None,
         pinned: Vec::new(),
         known_units: Vec::new(),
+        holder_pid: None,
+        rex_block_id: None,
     };
     if let Ok((reg_widened, ClaimOutcome::Granted(_), _)) =
         decide(&FleetClaimRegistry::default(), acq_set, &ctx)
@@ -157,6 +159,8 @@ fn exercise_swarm_control_plane(
         whole_reason: Some("mechanical format".to_owned()),
         pinned: Vec::new(),
         known_units: vec!["crates/a".to_owned(), "crates/b".to_owned()],
+        holder_pid: None,
+        rex_block_id: None,
     };
     if let Ok((reg_whole, ClaimOutcome::Granted(whole_claim), _)) =
         decide(&FleetClaimRegistry::default(), acq_whole, &ctx)
@@ -194,6 +198,8 @@ fn exercise_swarm_control_plane(
             whole_reason: None,
             pinned: Vec::new(),
             known_units: Vec::new(),
+            holder_pid: None,
+            rex_block_id: None,
         };
         if let Ok((reg_carved, ClaimOutcome::Granted(carved_claim), _)) =
             decide(&reg_whole, carve_cmd, &carve_ctx)
@@ -362,10 +368,7 @@ fn exercise_swarm_control_plane(
             // Advance `author-1` read cursor to `post3.seq` (e.g. 3), then pause with a stale
             // `board_cursor` (e.g. 0 or 1). `last_read_seq` MUST remain monotonic (>= prior).
             if let Ok(run4) = advance_read_cursor(&run3, "author-1", post3.seq) {
-                let prior_cursor = run4
-                    .members
-                    .get("author-1")
-                    .map_or(0, |m| m.last_read_seq);
+                let prior_cursor = run4.members.get("author-1").map_or(0, |m| m.last_read_seq);
                 let stale_cursor = u64::try_from(entropy.choose(2)).unwrap_or(0);
                 let pause_state = SwarmMemberState::PausedQuota {
                     checkpoint_commit: Some(SAMPLE_COMMIT.to_owned()),
@@ -660,10 +663,9 @@ fn exercise_units_and_handoff(
     };
     let holder_a = fleet_agent("aspen1", "h-a");
     let holder_b = fleet_agent("aspen2", "h-b");
-    if let (Ok(scope_a), Ok(scope_b)) = (
-        parse_scope(REPO, "crates/a"),
-        parse_scope(REPO, "crates/b"),
-    ) {
+    if let (Ok(scope_a), Ok(scope_b)) =
+        (parse_scope(REPO, "crates/a"), parse_scope(REPO, "crates/b"))
+    {
         let cmd = ClaimCommand::AcquireSet {
             scopes: vec![scope_a, scope_b],
             holder: holder_a.clone(),
@@ -674,6 +676,8 @@ fn exercise_units_and_handoff(
             whole_reason: None,
             pinned: Vec::new(),
             known_units: Vec::new(),
+            holder_pid: None,
+            rex_block_id: None,
         };
         if let Ok((reg, _, _)) = decide(&FleetClaimRegistry::default(), cmd, &ctx) {
             let own_ok = check_handoff_files(
@@ -753,8 +757,8 @@ fn exercise_cairn_dag(
         },
     ];
     let cyc_verdict = evaluate_cairn_dag_launchability(&cyclic_candidates, REPO, Some("root-c"));
-    let cyc_ok = cyc_verdict == CairnDagLaunchability::DependencyCycle
-        && !cyc_verdict.is_launchable();
+    let cyc_ok =
+        cyc_verdict == CairnDagLaunchability::DependencyCycle && !cyc_verdict.is_launchable();
     cc_assert_always!(
         cyc_ok,
         "kiln.cairn_dag.trimmed_depends_on_cycle_detected",
@@ -856,47 +860,17 @@ pub fn run_swarm_remediation_units_dag_chaos(
     steps: usize,
     oracle: &mut AssertionOracle,
 ) -> (String, usize) {
-    let mut hasher = blake3::Hasher::new();
-    let mut saw_swarm = false;
-    let mut saw_remediation = false;
-    let mut saw_units = false;
-    let mut saw_dag = false;
-
-    for step in 0..steps {
-        match entropy.choose(4) {
-            0 => saw_swarm |= exercise_swarm_control_plane(entropy, step, oracle, &mut hasher),
-            1 => saw_remediation |= exercise_remediation(entropy, step, oracle, &mut hasher),
-            2 => saw_units |= exercise_units_and_handoff(entropy, step, oracle, &mut hasher),
-            _ => saw_dag |= exercise_cairn_dag(entropy, step, oracle, &mut hasher),
-        }
-    }
-
-    let all_exercised = saw_swarm && saw_remediation && saw_units && saw_dag;
-    cc_assert_sometimes!(
-        all_exercised,
-        "kiln.pass5.all_four_domains_exercised",
-        &json!({
-            "swarm": saw_swarm,
-            "remediation": saw_remediation,
-            "units": saw_units,
-            "dag": saw_dag
-        })
-    );
-    oracle.record(
-        "kiln.pass5.all_four_domains_exercised",
-        PropertyKind::Sometimes,
-        all_exercised,
-    );
-
-    cc_assert_reachable!(
-        "kiln.pass5.swarm_remediation_units_dag_completed",
-        &json!({ "steps": steps })
-    );
-    oracle.record(
-        "kiln.pass5.swarm_remediation_units_dag_completed",
-        PropertyKind::Reachable,
-        true,
-    );
-
-    (hasher.finalize().to_hex().to_string(), steps)
+    crate::run_multi_surface_chaos!(
+        entropy: entropy,
+        steps: steps,
+        oracle: oracle,
+        all_exercised: "kiln.pass5.all_four_domains_exercised",
+        completed: "kiln.pass5.swarm_remediation_units_dag_completed",
+        surfaces: [
+            ("swarm", exercise_swarm_control_plane),
+            ("remediation", exercise_remediation),
+            ("units", exercise_units_and_handoff),
+            ("dag", exercise_cairn_dag),
+        ]
+    )
 }

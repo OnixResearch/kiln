@@ -234,6 +234,4 @@ fn validate_execution_bindings(
     Ok(())
 }
 
-pub(super) fn refusal(code: &str, field: &str, message: &str) -> crate::types::Diagnostic {
-    crate::types::Diagnostic::new(code, field, message)
-}
+pub(super) use crate::refusal;

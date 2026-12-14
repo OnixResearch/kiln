@@ -17,7 +17,10 @@ use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
 use kiln_types::{ContentId, Diagnostic, ExternalRef};
 use serde::{Deserialize, Serialize};
 
-use crate::http_client::{GithubHttpClient, HttpClientSpec};
+use crate::http_client::{
+    GithubHttpClient, HttpClientSpec, HttpDecodeSpec, HttpGetSpec,
+    has_next_link as check_next_link, percent_encode as encode,
+};
 use crate::secret::ResolvedSecret;
 use crate::{domain, infrastructure};
 
@@ -35,15 +38,36 @@ const HTTP_CLIENT_SPEC: HttpClientSpec = HttpClientSpec {
     max_timeout_ms: None,
     validate_token_header_bytes: false,
     token_code: "",
-};
-
-#[cfg(any(test, feature = "protocol-fixtures"))]
-const FIXTURE_ENDPOINT_SPEC: crate::http_client::FixtureEndpointSpec =
-    crate::http_client::FixtureEndpointSpec {
+    #[cfg(any(test, feature = "protocol-fixtures"))]
+    fixture: crate::http_client::FixtureEndpointSpec {
         code: "github_landing_endpoint",
         field: "landing.endpoint",
         missing_port_message: "fixture endpoint must declare a port",
-    };
+    },
+};
+
+const HTTP_GET_SPEC: HttpGetSpec = HttpGetSpec {
+    unauthorized_code: "github_landing_unauthorized",
+    http_field: "landing.http",
+    unauthorized_message: "GitHub landing observation credentials were refused",
+    not_found_code: "github_landing_not_found",
+    not_found_message: "GitHub pull request or commit was not found",
+    rate_limited: None,
+    status_code: "github_landing_status",
+    status_prefix: "GitHub landing observation returned HTTP",
+    transport_code: "github_landing_transport",
+    transport_message: "GitHub landing observation transport failed",
+};
+
+const HTTP_DECODE_SPEC: HttpDecodeSpec = HttpDecodeSpec {
+    body_code: "github_landing_body",
+    body_message: "GitHub landing observation body could not be read",
+    bound_code: "github_landing_bound",
+    response_field: "landing.response",
+    bound_message: "GitHub landing observation exceeds its byte bound",
+    payload_code: "github_landing_payload",
+    payload_message: "GitHub landing observation payload is malformed",
+};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -285,18 +309,6 @@ fn bounded_name(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_NAME_BYTES && !value.chars().any(char::is_control)
 }
 
-fn encode(value: &str) -> String {
-    let mut encoded = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            encoded.push(char::from(byte));
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    encoded
-}
-
 fn commit(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -317,68 +329,25 @@ impl std::fmt::Debug for GithubLandingClient {
 
 impl GithubLandingClient {
     pub fn new(token: ResolvedSecret, timeout_ms: u64) -> PortResult<Self> {
-        // Default builds never read this qualification-only transport override.
-        #[cfg(feature = "protocol-fixtures")]
-        if let Some(endpoint) = std::env::var_os("KILN_GITHUB_FIXTURE_LANDING_ENDPOINT") {
-            let endpoint = endpoint.into_string().map_err(|_| {
-                domain(
-                    "github_landing_endpoint",
-                    "landing.endpoint",
-                    "fixture endpoint must be a UTF-8 loopback HTTP origin",
-                )
-            })?;
-            return Self::new_fixture(token, timeout_ms, &endpoint);
-        }
         Ok(Self {
-            http: GithubHttpClient::new(token, timeout_ms, &HTTP_CLIENT_SPEC)?,
-        })
-    }
-
-    #[cfg(any(test, feature = "protocol-fixtures"))]
-    fn new_fixture(token: ResolvedSecret, timeout_ms: u64, endpoint: &str) -> PortResult<Self> {
-        Ok(Self {
-            http: GithubHttpClient::new_fixture(
+            http: GithubHttpClient::new_or_fixture_env(
                 token,
                 timeout_ms,
-                endpoint,
                 &HTTP_CLIENT_SPEC,
-                &FIXTURE_ENDPOINT_SPEC,
+                "KILN_GITHUB_FIXTURE_LANDING_ENDPOINT",
             )?,
         })
     }
 
+    #[cfg(test)]
+    fn new_fixture(token: ResolvedSecret, timeout_ms: u64, endpoint: &str) -> PortResult<Self> {
+        Ok(Self {
+            http: GithubHttpClient::new_fixture(token, timeout_ms, endpoint, &HTTP_CLIENT_SPEC)?,
+        })
+    }
+
     fn get(&self, url: &str) -> PortResult<ureq::Response> {
-        let token = self.http.token.as_str()?;
-        match self
-            .http
-            .agent
-            .get(url)
-            .set("Authorization", &format!("Bearer {token}"))
-            .set("Accept", "application/vnd.github+json")
-            .set("X-GitHub-Api-Version", API_VERSION)
-            .set("User-Agent", "kiln")
-            .call()
-        {
-            Ok(response) => Ok(response),
-            Err(ureq::Error::Status(401 | 403, _)) => Err(domain(
-                "github_landing_unauthorized",
-                "landing.http",
-                "GitHub landing observation credentials were refused",
-            )),
-            Err(ureq::Error::Status(404, _)) => Err(domain(
-                "github_landing_not_found",
-                "landing.http",
-                "GitHub pull request or commit was not found",
-            )),
-            Err(ureq::Error::Status(status, _)) => Err(infrastructure(
-                "github_landing_status",
-                &format!("GitHub landing observation returned HTTP {status}"),
-            )),
-            Err(_) => Err(infrastructure(
-                "github_landing_transport",
-                "GitHub landing observation transport failed",
-            )),
-        }
+        self.http.get_response(url, API_VERSION, &HTTP_GET_SPEC)
     }
 
     /// Read on-demand evidence. No remote mutation occurs.
@@ -737,31 +706,7 @@ impl GithubLandingClient {
     }
 
     fn decode<T: serde::de::DeserializeOwned>(&self, response: ureq::Response) -> PortResult<T> {
-        let mut bytes = Vec::new();
-        response
-            .into_reader()
-            .take(u64::try_from(MAX_RESPONSE_BYTES + 1).unwrap_or(u64::MAX))
-            .read_to_end(&mut bytes)
-            .map_err(|_| {
-                infrastructure(
-                    "github_landing_body",
-                    "GitHub landing observation body could not be read",
-                )
-            })?;
-        if bytes.len() > MAX_RESPONSE_BYTES {
-            return Err(domain(
-                "github_landing_bound",
-                "landing.response",
-                "GitHub landing observation exceeds its byte bound",
-            ));
-        }
-        serde_json::from_slice(&bytes).map_err(|_| {
-            domain(
-                "github_landing_payload",
-                "landing.response",
-                "GitHub landing observation payload is malformed",
-            )
-        })
+        GithubHttpClient::decode_json(response, MAX_RESPONSE_BYTES, &HTTP_DECODE_SPEC)
     }
 
     fn get_json_without_next<T: serde::de::DeserializeOwned>(&self, url: &str) -> PortResult<T> {
@@ -945,32 +890,12 @@ fn stack_landing_plan_error() -> PortFailure {
 }
 
 fn has_next_link(link: Option<&str>) -> PortResult<bool> {
-    let Some(link) = link else {
-        return Ok(false);
-    };
-    if link.len() > 2048
-        || link.chars().any(char::is_control)
-        || !link.split(',').all(|part| {
-            let part = part.trim();
-            part.starts_with('<')
-                && part.contains(">; rel=\"")
-                && [
-                    "rel=\"next\"",
-                    "rel=\"prev\"",
-                    "rel=\"first\"",
-                    "rel=\"last\"",
-                ]
-                .iter()
-                .any(|relation| part.ends_with(*relation))
-        })
-    {
-        return Err(domain(
-            "github_landing_link",
-            "landing.link",
-            "GitHub landing Link header is malformed or oversized",
-        ));
-    }
-    Ok(link.contains("rel=\"next\""))
+    check_next_link(
+        link,
+        "github_landing_link",
+        "landing.link",
+        "GitHub landing Link header is malformed or oversized",
+    )
 }
 
 fn refusal(code: &str, field: &str, message: &str) -> Diagnostic {

@@ -370,24 +370,22 @@ impl Write for BoundedOutput {
 }
 
 fn export_bound(schema: &ExportSchema) -> PortFailure {
-    domain_err(
-        &format!("{}_export_bound", schema.prefix),
-        &format!("{}.export", schema.prefix),
-        &format!(
-            "{} observation exceeds its bounded JSON encoding",
-            schema.display_name
-        ),
+    crate::prefixed_domain_err(
+        schema.prefix,
+        schema.display_name,
+        "export_bound",
+        "export",
+        "observation exceeds its bounded JSON encoding",
     )
 }
 
 fn output_path_error(schema: &ExportSchema) -> PortFailure {
-    domain_err(
-        &format!("{}_export_output", schema.prefix),
-        &format!("{}.export.output", schema.prefix),
-        &format!(
-            "{} export requires a regular output distinct from its profile, database and database sidecars",
-            schema.display_name
-        ),
+    crate::prefixed_domain_err(
+        schema.prefix,
+        schema.display_name,
+        "export_output",
+        "export.output",
+        "export requires a regular output distinct from its profile, database and database sidecars",
     )
 }
 

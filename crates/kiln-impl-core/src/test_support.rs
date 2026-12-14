@@ -45,3 +45,100 @@ pub(crate) fn sample_work(
         }],
     }
 }
+
+pub(crate) fn sample_handoff(
+    work: &crate::ImplementationWork,
+    attempt_identity: crate::types::ContentId,
+    fence: u64,
+    candidate: crate::types::ExternalRef,
+    tree: crate::types::ExternalRef,
+    changed_path: &str,
+) -> crate::CandidateHandoff {
+    crate::CandidateHandoff {
+        schema: crate::CANDIDATE_HANDOFF_SCHEMA.to_string(),
+        work_identity: work.identity().unwrap_or_else(|_| unreachable!()),
+        work_revision: work.revision,
+        attempt_identity,
+        fence,
+        repository: work.repository.clone(),
+        base: work.base.clone(),
+        candidate,
+        tree,
+        changed_paths: alloc::vec![changed_path.to_string()],
+        acceptance_digest: crate::acceptance_digest(work).unwrap_or_else(|_| unreachable!()),
+        verification_profile: work.verification_profile.clone(),
+        toolchain: content_id('7'),
+        environment: content_id('8'),
+        evidence: alloc::vec![crate::CandidateEvidence {
+            identity: content_id('e'),
+            kind: crate::EvidenceKind::Check,
+            outcome: crate::EvidenceOutcome::Passed,
+            reference: crate::types::ExternalRef::new("kiln", "run", "candidate-check")
+                .unwrap_or_else(|_| unreachable!()),
+        }],
+    }
+}
+
+pub(crate) fn verified_attempt(
+    work: &crate::ImplementationWork,
+    handoff: crate::CandidateHandoff,
+    workflow: Option<crate::types::ExternalRef>,
+    verification: Option<crate::CandidateVerification>,
+) -> crate::ImplementationAttempt {
+    crate::ImplementationAttempt {
+        schema: crate::ATTEMPT_SCHEMA.to_string(),
+        identity: content_id('a'),
+        canonical_key: content_id('b'),
+        work_identity: work.identity().unwrap_or_else(|_| unreachable!()),
+        work_revision: work.revision,
+        base: work.base.clone(),
+        ordinal: 1,
+        fence: 4,
+        lease_until_ms: 100,
+        claimed_at_ms: 10,
+        ended_at_ms: Some(20),
+        phase: crate::AttemptPhase::Verified,
+        dispatch: None,
+        dispatch_request_binding: None,
+        workflow,
+        candidate: Some(handoff.candidate.clone()),
+        handoff: Some(handoff),
+        verification,
+        publication: None,
+        metrics: None,
+        worker_observation: None,
+        verification_outcome: None,
+        failure: None,
+        cause: None,
+        superseded_by: None,
+        authority: None,
+    }
+}
+
+pub(crate) fn executing_attempt(
+    work: &crate::ImplementationWork,
+) -> (crate::AttemptLedger, crate::ImplementationAttempt) {
+    let mut ledger = crate::AttemptLedger::default();
+    let attempt = ledger
+        .claim(work, 0, crate::DEFAULT_LEASE_MS)
+        .unwrap_or_else(|_| unreachable!());
+    ledger
+        .reserve_dispatch(
+            &attempt.identity,
+            attempt.fence,
+            1,
+            &content_id('d'),
+            &crate::types::ProviderProfileId::new("lattice").unwrap_or_else(|_| unreachable!()),
+        )
+        .unwrap_or_else(|_| unreachable!());
+    ledger
+        .start_execution(
+            &attempt.identity,
+            attempt.fence,
+            2,
+            &crate::types::ExternalRef::new("lattice", "run", "one")
+                .unwrap_or_else(|_| unreachable!()),
+        )
+        .unwrap_or_else(|_| unreachable!());
+    (ledger, attempt)
+}

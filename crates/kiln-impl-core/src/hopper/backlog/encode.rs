@@ -91,21 +91,7 @@ fn push_alias(
     Ok(())
 }
 
-pub(super) fn push_str(
-    bytes: &mut impl core::iter::Extend<u8>,
-    value: &str,
-) -> crate::types::CoreResult<()> {
-    let length = u32::try_from(value.len()).map_err(|_| {
-        super::refusal(
-            "implementation_encoding",
-            "work.identity",
-            "work field exceeds the encoding bound",
-        )
-    })?;
-    bytes.extend(length.to_be_bytes());
-    bytes.extend(value.as_bytes().iter().copied());
-    Ok(())
-}
+pub(super) use crate::push_str;
 
 pub(super) fn content_identity(bytes: &[u8]) -> crate::types::CoreResult<crate::types::ContentId> {
     crate::types::ContentId::from_blake3_hex(blake3::hash(bytes).to_hex().to_string())

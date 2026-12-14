@@ -26,6 +26,4 @@ pub(super) fn bounded_cause(cause: &str) -> crate::types::CoreResult<alloc::stri
     lease::bounded_cause(cause)
 }
 
-pub(super) fn refusal(code: &str, field: &str, message: &str) -> crate::types::Diagnostic {
-    lease::refusal(code, field, message)
-}
+pub(super) use crate::refusal;

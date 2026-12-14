@@ -73,6 +73,36 @@ pub struct MergeTrainKickbackTraceInput<'a> {
     pub at_ms: u64,
 }
 
+fn wrap_single_event_failure_trace(
+    trace_kind: &str,
+    repository: String,
+    host: String,
+    id_parts: &[&str],
+    at_ms: u64,
+    event_kind: serde_json::Value,
+) -> serde_json::Value {
+    let mut parts = Vec::with_capacity(id_parts.len() + 2);
+    parts.push(repository.as_str());
+    parts.push(host.as_str());
+    parts.extend_from_slice(id_parts);
+    let trace_id = deterministic_trace_id(trace_kind, &parts, at_ms);
+    serde_json::json!({
+        "schema": FAILURE_TRACE_SCHEMA_V1,
+        "trace_id": trace_id,
+        "repository": repository,
+        "hosts": [host.clone()],
+        "captured_at_ms": at_ms,
+        "events": [
+            {
+                "seq": 1u64,
+                "at_ms": at_ms,
+                "host": host,
+                "kind": event_kind,
+            }
+        ]
+    })
+}
+
 /// Build a bounded `kiln.failure-trace.v1` JSON record for a terminal claim conflict
 /// or orphan race observed during dispatch acquisition.
 #[must_use]
@@ -89,34 +119,22 @@ pub fn build_claim_conflict_failure_trace(
         "unknown-competitor",
     );
     let fence = input.fence.max(1);
-    let trace_id = deterministic_trace_id(
+    let kind = serde_json::json!({
+        "type": "claim_conflict_orphan_race",
+        "scope": scope,
+        "holder": holder,
+        "competing_holder": competing_holder,
+        "fence": fence,
+        "orphaned": input.orphaned,
+    });
+    wrap_single_event_failure_trace(
         "claim_conflict",
-        &[&repository, &host, &scope, &holder, &competing_holder],
+        repository,
+        host,
+        &[&scope, &holder, &competing_holder],
         input.at_ms,
-    );
-
-    serde_json::json!({
-        "schema": FAILURE_TRACE_SCHEMA_V1,
-        "trace_id": trace_id,
-        "repository": repository,
-        "hosts": [host.clone()],
-        "captured_at_ms": input.at_ms,
-        "events": [
-            {
-                "seq": 1u64,
-                "at_ms": input.at_ms,
-                "host": host,
-                "kind": {
-                    "type": "claim_conflict_orphan_race",
-                    "scope": scope,
-                    "holder": holder,
-                    "competing_holder": competing_holder,
-                    "fence": fence,
-                    "orphaned": input.orphaned,
-                }
-            }
-        ]
-    })
+        kind,
+    )
 }
 
 /// Build a bounded `kiln.failure-trace.v1` JSON record for a terminal attempt
@@ -125,37 +143,29 @@ pub fn build_claim_conflict_failure_trace(
 pub fn build_attempt_failure_trace(input: &AttemptFailureTraceInput<'_>) -> serde_json::Value {
     let repository = sanitize_repository(input.repository);
     let host = sanitize_host(input.host, "unknown-host");
-    let attempt_id = sanitize_text(input.attempt_id, MAX_FAILURE_TRACE_ID_LEN, "unknown-attempt");
+    let attempt_id = sanitize_text(
+        input.attempt_id,
+        MAX_FAILURE_TRACE_ID_LEN,
+        "unknown-attempt",
+    );
     let work_id = sanitize_text(input.work_id, MAX_FAILURE_TRACE_ID_LEN, "unknown-work");
     let holder = sanitize_text(input.holder, MAX_FAILURE_TRACE_ID_LEN, "unknown-holder");
     let lease_expired_by_ms = input.lease_expired_by_ms.max(1);
-    let trace_id = deterministic_trace_id(
+    let kind = serde_json::json!({
+        "type": "attempt_lease_expiry",
+        "attempt_id": attempt_id,
+        "work_id": work_id,
+        "holder": holder,
+        "lease_expired_by_ms": lease_expired_by_ms,
+    });
+    wrap_single_event_failure_trace(
         "attempt_failure",
-        &[&repository, &host, &attempt_id, &work_id, &holder],
+        repository,
+        host,
+        &[&attempt_id, &work_id, &holder],
         input.at_ms,
-    );
-
-    serde_json::json!({
-        "schema": FAILURE_TRACE_SCHEMA_V1,
-        "trace_id": trace_id,
-        "repository": repository,
-        "hosts": [host.clone()],
-        "captured_at_ms": input.at_ms,
-        "events": [
-            {
-                "seq": 1u64,
-                "at_ms": input.at_ms,
-                "host": host,
-                "kind": {
-                    "type": "attempt_lease_expiry",
-                    "attempt_id": attempt_id,
-                    "work_id": work_id,
-                    "holder": holder,
-                    "lease_expired_by_ms": lease_expired_by_ms,
-                }
-            }
-        ]
-    })
+        kind,
+    )
 }
 
 /// Build a bounded `kiln.failure-trace.v1` JSON record for a terminal merge-train
@@ -185,39 +195,21 @@ pub fn build_merge_train_kickback_failure_trace(
             (!cleaned.is_empty()).then_some(cleaned)
         })
         .collect();
-    let trace_id = deterministic_trace_id(
+    let kind = serde_json::json!({
+        "type": "merge_train_kickback",
+        "candidate_id": candidate_id,
+        "target_branch": target_branch,
+        "reason": input.reason.as_str(),
+        "conflicted_paths": conflicted_paths,
+    });
+    wrap_single_event_failure_trace(
         "merge_train_kickback",
-        &[
-            &repository,
-            &host,
-            &candidate_id,
-            &target_branch,
-            input.reason.as_str(),
-        ],
+        repository,
+        host,
+        &[&candidate_id, &target_branch, input.reason.as_str()],
         input.at_ms,
-    );
-
-    serde_json::json!({
-        "schema": FAILURE_TRACE_SCHEMA_V1,
-        "trace_id": trace_id,
-        "repository": repository,
-        "hosts": [host.clone()],
-        "captured_at_ms": input.at_ms,
-        "events": [
-            {
-                "seq": 1u64,
-                "at_ms": input.at_ms,
-                "host": host,
-                "kind": {
-                    "type": "merge_train_kickback",
-                    "candidate_id": candidate_id,
-                    "target_branch": target_branch,
-                    "reason": input.reason.as_str(),
-                    "conflicted_paths": conflicted_paths,
-                }
-            }
-        ]
-    })
+        kind,
+    )
 }
 
 /// Emit a structured, bounded `kiln.failure-trace.v1` JSON log event so

@@ -32,10 +32,7 @@ pub(super) fn insert_service_meta(
     Ok(())
 }
 
-fn update_service_meta(
-    tx: &rusqlite::Transaction<'_>,
-    meta: &EncodedMeta,
-) -> Result<(), String> {
+fn update_service_meta(tx: &rusqlite::Transaction<'_>, meta: &EncodedMeta) -> Result<(), String> {
     tx.execute(
         UPDATE_SERVICE_META_SQL,
         rusqlite::params![
@@ -54,13 +51,18 @@ fn update_service_meta(
     Ok(())
 }
 
-fn execute_insert_run(
+fn execute_run_statement(
     stmt: &mut rusqlite::Statement<'_>,
     row: &EncodedRun,
+    run_id_first: bool,
+    err_msg: &str,
 ) -> Result<(), String> {
-    let params: [&dyn rusqlite::ToSql; 33] = [
-        &row.run_id,
-        &row.ordinal,
+    let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(33);
+    if run_id_first {
+        params.push(&row.run_id);
+    }
+    params.extend([
+        &row.ordinal as &dyn rusqlite::ToSql,
         &row.project_id,
         &row.pipeline_identity,
         &row.source_json,
@@ -92,54 +94,20 @@ fn execute_insert_run(
         &row.preview_build_json,
         &row.runbook_json,
         &row.fanout_run_id,
-    ];
-    stmt.execute(params.as_slice())
-        .map_err(|_| "run relational insert failed")?;
+    ]);
+    if !run_id_first {
+        params.push(&row.run_id);
+    }
+    stmt.execute(params.as_slice()).map_err(|_| err_msg)?;
     Ok(())
 }
 
-fn execute_update_run(
-    stmt: &mut rusqlite::Statement<'_>,
-    row: &EncodedRun,
-) -> Result<(), String> {
-    let params: [&dyn rusqlite::ToSql; 33] = [
-        &row.ordinal,
-        &row.project_id,
-        &row.pipeline_identity,
-        &row.source_json,
-        &row.requested_reference,
-        &row.requested_pull_request,
-        &row.requested_trigger,
-        &row.plan_json,
-        &row.events_json,
-        &row.event_recorded_at_ms_json,
-        &row.phase,
-        &row.observation_json,
-        &row.error_code,
-        &row.superseded_by,
-        &row.superseded_revision,
-        &row.created_at_ms,
-        &row.started_at_ms,
-        &row.completed_at_ms,
-        &row.parent_run_id,
-        &row.auto_retry,
-        &row.selected_nodes_json,
-        &row.node_timing_json,
-        &row.reports_json,
-        &row.step_telemetry_json,
-        &row.dirty_snapshot_json,
-        &row.affected_json,
-        &row.scope_json,
-        &row.untrusted_json,
-        &row.implementation_verification_json,
-        &row.preview_build_json,
-        &row.runbook_json,
-        &row.fanout_run_id,
-        &row.run_id,
-    ];
-    stmt.execute(params.as_slice())
-        .map_err(|_| "run relational update failed")?;
-    Ok(())
+fn execute_insert_run(stmt: &mut rusqlite::Statement<'_>, row: &EncodedRun) -> Result<(), String> {
+    execute_run_statement(stmt, row, true, "run relational insert failed")
+}
+
+fn execute_update_run(stmt: &mut rusqlite::Statement<'_>, row: &EncodedRun) -> Result<(), String> {
+    execute_run_statement(stmt, row, false, "run relational update failed")
 }
 
 fn sync_enrolled_deltas(
@@ -170,8 +138,11 @@ fn sync_runs_deltas(
     synced: &std::collections::BTreeMap<String, [u8; 32]>,
 ) -> Result<(), String> {
     for removed in synced.keys().filter(|id| !runs.contains_key(*id)) {
-        tx.execute("DELETE FROM runs WHERE run_id=?1", rusqlite::params![removed])
-            .map_err(|_| "run relational delete failed")?;
+        tx.execute(
+            "DELETE FROM runs WHERE run_id=?1",
+            rusqlite::params![removed],
+        )
+        .map_err(|_| "run relational delete failed")?;
         tx.execute(
             "DELETE FROM run_logs WHERE run_id=?1",
             rusqlite::params![removed],
@@ -281,150 +252,164 @@ fn sync_notifications_deltas(
     Ok(())
 }
 
-fn sync_feeds_deltas(
-    tx: &rusqlite::Transaction<'_>,
-    feeds: &std::collections::BTreeMap<String, EncodedFeed>,
-    synced: &std::collections::BTreeMap<String, [u8; 32]>,
-) -> Result<(), String> {
-    for removed in synced.keys().filter(|id| !feeds.contains_key(*id)) {
-        tx.execute(
-            "DELETE FROM feeds WHERE feed_id=?1",
-            rusqlite::params![removed],
-        )
-        .map_err(|_| "feed relational delete failed")?;
-    }
-    for (feed_id, row) in feeds {
-        match synced.get(feed_id) {
-            Some(prev) if *prev == row.hash => {}
-            Some(_) => {
-                tx.execute(
-                    "UPDATE feeds SET url=?1, label=?2, title=?3, fetched_at_ms=?4, \
-                     last_success_ms=?5, error=?6, etag=?7, last_modified=?8, failures=?9, \
-                     enabled=?10, entries_json=?11 WHERE feed_id=?12",
-                    rusqlite::params![
-                        row.url,
-                        row.label,
-                        row.title,
-                        row.fetched_at_ms,
-                        row.last_success_ms,
-                        row.error,
-                        row.etag,
-                        row.last_modified,
-                        row.failures,
-                        row.enabled,
-                        row.entries_json,
-                        row.feed_id,
-                    ],
-                )
-                .map_err(|_| "feed relational update failed")?;
-            }
-            None => {
-                tx.execute(
-                    "INSERT INTO feeds \
-                     (feed_id, url, label, title, fetched_at_ms, last_success_ms, error, \
-                      etag, last_modified, failures, enabled, entries_json) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                    rusqlite::params![
-                        row.feed_id,
-                        row.url,
-                        row.label,
-                        row.title,
-                        row.fetched_at_ms,
-                        row.last_success_ms,
-                        row.error,
-                        row.etag,
-                        row.last_modified,
-                        row.failures,
-                        row.enabled,
-                        row.entries_json,
-                    ],
-                )
-                .map_err(|_| "feed relational insert failed")?;
-            }
-        }
-    }
-    Ok(())
+trait HashedTableRow {
+    const DELETE_SQL: &'static str;
+    const DELETE_ERR: &'static str;
+
+    fn hash(&self) -> [u8; 32];
+    fn update_row(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), String>;
+    fn insert_row(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), String>;
 }
 
-fn sync_requests_deltas(
-    tx: &rusqlite::Transaction<'_>,
-    requests: &std::collections::BTreeMap<String, EncodedRequest>,
-    synced: &std::collections::BTreeMap<String, [u8; 32]>,
-) -> Result<(), String> {
-    for removed in synced.keys().filter(|id| !requests.contains_key(*id)) {
-        tx.execute(
-            "DELETE FROM requests WHERE request_id=?1",
-            rusqlite::params![removed],
-        )
-        .map_err(|_| "request relational delete failed")?;
-    }
-    for (request_id, row) in requests {
-        match synced.get(request_id) {
-            Some(prev) if *prev == row.hash => {}
-            Some(_) => {
-                tx.execute(
-                    "UPDATE requests SET fingerprint=?1, resource=?2, kind=?3, status=?4, \
-                     response_json=?5 WHERE request_id=?6",
-                    rusqlite::params![
-                        row.fingerprint,
-                        row.resource,
-                        row.kind,
-                        row.status,
-                        row.response_json,
-                        row.request_id,
-                    ],
-                )
-                .map_err(|_| "request relational update failed")?;
-            }
-            None => {
-                tx.execute(
-                    "INSERT INTO requests (request_id, fingerprint, resource, kind, status, response_json) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    rusqlite::params![
-                        row.request_id,
-                        row.fingerprint,
-                        row.resource,
-                        row.kind,
-                        row.status,
-                        row.response_json,
-                    ],
-                )
-                .map_err(|_| "request relational insert failed")?;
-            }
+impl EncodedFeed {
+    fn execute_statement(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        sql: &str,
+        id_first: bool,
+        err_msg: &str,
+    ) -> Result<(), String> {
+        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(12);
+        if id_first {
+            params.push(&self.feed_id);
         }
+        params.extend([
+            &self.url as &dyn rusqlite::ToSql,
+            &self.label,
+            &self.title,
+            &self.fetched_at_ms,
+            &self.last_success_ms,
+            &self.error,
+            &self.etag,
+            &self.last_modified,
+            &self.failures,
+            &self.enabled,
+            &self.entries_json,
+        ]);
+        if !id_first {
+            params.push(&self.feed_id);
+        }
+        tx.execute(sql, params.as_slice()).map_err(|_| err_msg)?;
+        Ok(())
     }
-    Ok(())
 }
 
-fn sync_fanouts_deltas(
+impl HashedTableRow for EncodedFeed {
+    const DELETE_SQL: &'static str = "DELETE FROM feeds WHERE feed_id=?1";
+    const DELETE_ERR: &'static str = "feed relational delete failed";
+
+    fn hash(&self) -> [u8; 32] {
+        self.hash
+    }
+
+    fn update_row(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+        self.execute_statement(
+            tx,
+            "UPDATE feeds SET url=?1, label=?2, title=?3, fetched_at_ms=?4, \
+             last_success_ms=?5, error=?6, etag=?7, last_modified=?8, failures=?9, \
+             enabled=?10, entries_json=?11 WHERE feed_id=?12",
+            false,
+            "feed relational update failed",
+        )
+    }
+
+    fn insert_row(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+        self.execute_statement(
+            tx,
+            "INSERT INTO feeds \
+             (feed_id, url, label, title, fetched_at_ms, last_success_ms, error, \
+              etag, last_modified, failures, enabled, entries_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            true,
+            "feed relational insert failed",
+        )
+    }
+}
+
+impl HashedTableRow for EncodedRequest {
+    const DELETE_SQL: &'static str = "DELETE FROM requests WHERE request_id=?1";
+    const DELETE_ERR: &'static str = "request relational delete failed";
+
+    fn hash(&self) -> [u8; 32] {
+        self.hash
+    }
+
+    fn update_row(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+        tx.execute(
+            "UPDATE requests SET fingerprint=?1, resource=?2, kind=?3, status=?4, \
+             response_json=?5 WHERE request_id=?6",
+            rusqlite::params![
+                self.fingerprint,
+                self.resource,
+                self.kind,
+                self.status,
+                self.response_json,
+                self.request_id,
+            ],
+        )
+        .map_err(|_| "request relational update failed")?;
+        Ok(())
+    }
+
+    fn insert_row(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+        tx.execute(
+            "INSERT INTO requests (request_id, fingerprint, resource, kind, status, response_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                self.request_id,
+                self.fingerprint,
+                self.resource,
+                self.kind,
+                self.status,
+                self.response_json,
+            ],
+        )
+        .map_err(|_| "request relational insert failed")?;
+        Ok(())
+    }
+}
+
+impl HashedTableRow for EncodedFanout {
+    const DELETE_SQL: &'static str = "DELETE FROM fanouts WHERE fanout_id=?1";
+    const DELETE_ERR: &'static str = "fanout relational delete failed";
+
+    fn hash(&self) -> [u8; 32] {
+        self.hash
+    }
+
+    fn update_row(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+        tx.execute(
+            "UPDATE fanouts SET payload_json=?1 WHERE fanout_id=?2",
+            rusqlite::params![self.payload_json, self.fanout_id],
+        )
+        .map_err(|_| "fanout relational update failed")?;
+        Ok(())
+    }
+
+    fn insert_row(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+        tx.execute(
+            "INSERT INTO fanouts (fanout_id, payload_json) VALUES (?1, ?2)",
+            rusqlite::params![self.fanout_id, self.payload_json],
+        )
+        .map_err(|_| "fanout relational insert failed")?;
+        Ok(())
+    }
+}
+
+fn sync_hashed_map_deltas<T: HashedTableRow>(
     tx: &rusqlite::Transaction<'_>,
-    fanouts: &std::collections::BTreeMap<String, EncodedFanout>,
+    rows: &std::collections::BTreeMap<String, T>,
     synced: &std::collections::BTreeMap<String, [u8; 32]>,
 ) -> Result<(), String> {
-    for removed in synced.keys().filter(|id| !fanouts.contains_key(*id)) {
-        tx.execute(
-            "DELETE FROM fanouts WHERE fanout_id=?1",
-            rusqlite::params![removed],
-        )
-        .map_err(|_| "fanout relational delete failed")?;
+    for removed in synced.keys().filter(|id| !rows.contains_key(*id)) {
+        tx.execute(T::DELETE_SQL, rusqlite::params![removed])
+            .map_err(|_| T::DELETE_ERR)?;
     }
-    for (fanout_id, row) in fanouts {
-        match synced.get(fanout_id) {
-            Some(prev) if *prev == row.hash => {}
-            Some(_) => {
-                tx.execute(
-                    "UPDATE fanouts SET payload_json=?1 WHERE fanout_id=?2",
-                    rusqlite::params![row.payload_json, row.fanout_id],
-                )
-                .map_err(|_| "fanout relational update failed")?;
-            }
-            None => {
-                tx.execute(
-                    "INSERT INTO fanouts (fanout_id, payload_json) VALUES (?1, ?2)",
-                    rusqlite::params![row.fanout_id, row.payload_json],
-                )
-                .map_err(|_| "fanout relational insert failed")?;
-            }
+    for (id, row) in rows {
+        match synced.get(id) {
+            Some(prev) if *prev == row.hash() => {}
+            Some(_) => row.update_row(tx)?,
+            None => row.insert_row(tx)?,
         }
     }
     Ok(())
@@ -508,9 +493,9 @@ pub(super) fn apply_state_deltas(
     sync_runs_deltas(tx, &encoded.runs, &synced.runs)?;
     sync_unsynced_media_rows(tx, state, &synced.log_counts, &synced.artifact_counts)?;
     sync_notifications_deltas(tx, &encoded.notifications, &synced.notifications)?;
-    sync_feeds_deltas(tx, &encoded.feeds, &synced.feeds)?;
-    sync_requests_deltas(tx, &encoded.requests, &synced.requests)?;
-    sync_fanouts_deltas(tx, &encoded.fanouts, &synced.fanouts)?;
+    sync_hashed_map_deltas(tx, &encoded.feeds, &synced.feeds)?;
+    sync_hashed_map_deltas(tx, &encoded.requests, &synced.requests)?;
+    sync_hashed_map_deltas(tx, &encoded.fanouts, &synced.fanouts)?;
     sync_audit_deltas(tx, &encoded.audit_events, &synced.audit_events)?;
     Ok(())
 }

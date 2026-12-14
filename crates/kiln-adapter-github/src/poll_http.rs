@@ -9,10 +9,10 @@ use std::io::Read;
 #[cfg(test)]
 use std::time::Duration;
 
-use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
+use kiln_provider_api::PortResult;
 use serde::Deserialize;
 
-use crate::http_client::{GithubHttpClient, HttpClientSpec};
+use crate::http_client::{GithubHttpClient, HttpClientSpec, HttpGetSpec, format_rfc3339_utc};
 use crate::implementation::timestamp_millis;
 use crate::poll::{IssuePollPage, IssuePollRecord, IssuePollRequest, IssuePollTransport};
 use crate::secret::ResolvedSecret;
@@ -30,15 +30,29 @@ const HTTP_CLIENT_SPEC: HttpClientSpec = HttpClientSpec {
     max_timeout_ms: None,
     validate_token_header_bytes: false,
     token_code: "",
-};
-
-#[cfg(test)]
-const FIXTURE_ENDPOINT_SPEC: crate::http_client::FixtureEndpointSpec =
-    crate::http_client::FixtureEndpointSpec {
+    #[cfg(any(test, feature = "protocol-fixtures"))]
+    fixture: crate::http_client::FixtureEndpointSpec {
         code: "github_poll_endpoint",
         field: "poll.endpoint",
         missing_port_message: "fixture endpoint must declare a loopback port",
-    };
+    },
+};
+
+const HTTP_GET_SPEC: HttpGetSpec = HttpGetSpec {
+    unauthorized_code: "github_poll_unauthorized",
+    http_field: "poll.http",
+    unauthorized_message: "GitHub polling credentials were refused",
+    not_found_code: "github_poll_not_found",
+    not_found_message: "GitHub repository was not found for polling",
+    rate_limited: Some((
+        "github_poll_rate_limited",
+        "GitHub polling was rate limited; outcome is unknown",
+    )),
+    status_code: "github_poll_status",
+    status_prefix: "GitHub polling returned HTTP",
+    transport_code: "github_poll_transport",
+    transport_message: "GitHub polling transport failed",
+};
 
 /// Fixed-origin GitHub issue polling transport.
 pub struct GithubIssuePollClient {
@@ -64,13 +78,7 @@ impl GithubIssuePollClient {
     #[cfg(test)]
     fn new_fixture(token: ResolvedSecret, timeout_ms: u64, endpoint: &str) -> PortResult<Self> {
         Ok(Self {
-            http: GithubHttpClient::new_fixture(
-                token,
-                timeout_ms,
-                endpoint,
-                &HTTP_CLIENT_SPEC,
-                &FIXTURE_ENDPOINT_SPEC,
-            )?,
+            http: GithubHttpClient::new_fixture(token, timeout_ms, endpoint, &HTTP_CLIENT_SPEC)?,
         })
     }
 
@@ -99,41 +107,7 @@ impl GithubIssuePollClient {
     }
 
     fn get(&self, url: &str) -> PortResult<ureq::Response> {
-        let token = self.http.token.as_str()?;
-        match self
-            .http
-            .agent
-            .get(url)
-            .set("Authorization", &format!("Bearer {token}"))
-            .set("Accept", "application/vnd.github+json")
-            .set("X-GitHub-Api-Version", API_VERSION)
-            .set("User-Agent", "kiln")
-            .call()
-        {
-            Ok(response) => Ok(response),
-            Err(ureq::Error::Status(401 | 403, _)) => Err(domain(
-                "github_poll_unauthorized",
-                "poll.http",
-                "GitHub polling credentials were refused",
-            )),
-            Err(ureq::Error::Status(404, _)) => Err(domain(
-                "github_poll_not_found",
-                "poll.http",
-                "GitHub repository was not found for polling",
-            )),
-            Err(ureq::Error::Status(429, _)) => Err(PortFailure::Unknown(InfrastructureFailure {
-                code: "github_poll_rate_limited".to_string(),
-                message: "GitHub polling was rate limited; outcome is unknown".to_string(),
-            })),
-            Err(ureq::Error::Status(status, _)) => Err(infrastructure(
-                "github_poll_status",
-                &format!("GitHub polling returned HTTP {status}"),
-            )),
-            Err(_) => Err(infrastructure(
-                "github_poll_transport",
-                "GitHub polling transport failed",
-            )),
-        }
+        self.http.get_response(url, API_VERSION, &HTTP_GET_SPEC)
     }
 }
 
@@ -294,41 +268,7 @@ pub(crate) fn next_page(link: Option<&str>, current: u32) -> PortResult<Option<u
 }
 
 fn rfc3339(ms: u64) -> PortResult<String> {
-    let seconds = i64::try_from(ms / 1_000).map_err(|_| {
-        domain(
-            "github_poll_timestamp",
-            "poll.since",
-            "poll timestamp exceeds its supported range",
-        )
-    })?;
-    let days = seconds.div_euclid(86_400);
-    let rem = seconds.rem_euclid(86_400);
-    // Howard Hinnant's civil-from-days, admitted for 1970..9999.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    if month <= 2 {
-        year += 1;
-    }
-    if !(1970..=9999).contains(&year) {
-        return Err(domain(
-            "github_poll_timestamp",
-            "poll.since",
-            "poll timestamp is outside the supported range",
-        ));
-    }
-    let hour = rem / 3_600;
-    let minute = (rem % 3_600) / 60;
-    let second = rem % 60;
-    Ok(format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
-    ))
+    format_rfc3339_utc(ms, "github_poll_timestamp", "poll.since")
 }
 
 #[cfg(test)]

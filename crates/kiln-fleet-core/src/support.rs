@@ -50,16 +50,13 @@ pub(crate) fn push_field(
     value: &str,
     field: &str,
 ) -> crate::types::CoreResult<()> {
-    let length = u32::try_from(value.len()).map_err(|_| {
-        crate::types::Diagnostic::new(
-            "fleet_encoding",
-            field,
-            "fleet identity input exceeds the encoding bound",
-        )
-    })?;
-    bytes.extend(length.to_be_bytes());
-    bytes.extend(value.as_bytes().iter().copied());
-    Ok(())
+    kiln_impl_core::push_length_prefixed_str(
+        bytes,
+        value,
+        "fleet_encoding",
+        field,
+        "fleet identity input exceeds the encoding bound",
+    )
 }
 
 pub(crate) fn content_identity(bytes: &[u8]) -> crate::types::CoreResult<crate::types::ContentId> {
@@ -80,9 +77,7 @@ pub(crate) fn bounded_token(value: &str, maximum: usize) -> bool {
     !value.is_empty() && value.len() <= maximum && value.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
-pub(crate) fn refusal(code: &str, field: &str, message: &str) -> crate::types::Diagnostic {
-    crate::types::Diagnostic::new(code, field, message)
-}
+pub(crate) use kiln_impl_core::refusal;
 
 /// First `count` characters of an identity, for human-facing labels.
 pub(crate) fn short(identity: &crate::types::ContentId, count: usize) -> &str {

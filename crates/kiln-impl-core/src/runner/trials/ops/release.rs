@@ -47,6 +47,32 @@ impl super::super::AttemptLedger {
         Ok(digest)
     }
 
+    fn transition_publication(
+        &mut self,
+        identity: &crate::types::ContentId,
+        fence: u64,
+        missing_message: &str,
+        apply: impl FnOnce(&mut crate::PublicationRecord) -> crate::types::CoreResult<()>,
+    ) -> crate::types::CoreResult<()> {
+        let attempt = self.authorized_fence(identity, fence)?;
+        if attempt.publication.is_none() {
+            return Err(super::refusal(
+                "implementation_publication_missing",
+                "attempt.publication",
+                missing_message,
+            ));
+        }
+        let attempt = self.attempt_mut(identity)?;
+        let publication = attempt.publication.as_mut().ok_or_else(|| {
+            super::refusal(
+                "implementation_publication_missing",
+                "attempt.publication",
+                missing_message,
+            )
+        })?;
+        apply(publication)
+    }
+
     /// Record the observed candidate branch head.
     // r[impl kiln.implementation.publication]
     pub fn record_branch_published(
@@ -55,39 +81,35 @@ impl super::super::AttemptLedger {
         fence: u64,
         remote_head: &crate::types::ExternalRef,
     ) -> crate::types::CoreResult<()> {
-        let attempt = self.authorized_fence(identity, fence)?;
-        let publication = attempt.publication.as_ref().ok_or_else(|| {
-            super::refusal(
-                "implementation_publication_missing",
-                "attempt.publication",
-                "branch publication requires a prepared publication plan",
-            )
-        })?;
-        if publication.phase != crate::PublicationPhase::Prepared {
-            if publication.remote_head.as_ref() == Some(remote_head)
-                && publication.phase == crate::PublicationPhase::BranchPublished
-            {
-                return Ok(());
-            }
-            return Err(super::refusal(
-                "implementation_publication_phase",
-                "attempt.publication",
-                "publication phase does not admit branch publication",
-            ));
-        }
-        if remote_head != &publication.plan.candidate {
-            return Err(super::refusal(
-                "implementation_publication_head",
-                "attempt.publication.remote_head",
-                "remote branch head differs from the verified candidate",
-            ));
-        }
-        let attempt = self.attempt_mut(identity)?;
-        if let Some(publication) = &mut attempt.publication {
-            publication.remote_head = Some(remote_head.clone());
-            publication.phase = crate::PublicationPhase::BranchPublished;
-        }
-        Ok(())
+        self.transition_publication(
+            identity,
+            fence,
+            "branch publication requires a prepared publication plan",
+            |publication| {
+                if publication.phase != crate::PublicationPhase::Prepared {
+                    if publication.remote_head.as_ref() == Some(remote_head)
+                        && publication.phase == crate::PublicationPhase::BranchPublished
+                    {
+                        return Ok(());
+                    }
+                    return Err(super::refusal(
+                        "implementation_publication_phase",
+                        "attempt.publication",
+                        "publication phase does not admit branch publication",
+                    ));
+                }
+                if remote_head != &publication.plan.candidate {
+                    return Err(super::refusal(
+                        "implementation_publication_head",
+                        "attempt.publication.remote_head",
+                        "remote branch head differs from the verified candidate",
+                    ));
+                }
+                publication.remote_head = Some(remote_head.clone());
+                publication.phase = crate::PublicationPhase::BranchPublished;
+                Ok(())
+            },
+        )
     }
 
     /// Record the observed pull request for the published branch.
@@ -99,37 +121,33 @@ impl super::super::AttemptLedger {
         pull_request: &crate::types::ExternalRef,
         head: &crate::types::ExternalRef,
     ) -> crate::types::CoreResult<()> {
-        let attempt = self.authorized_fence(identity, fence)?;
-        let publication = attempt.publication.as_ref().ok_or_else(|| {
-            super::refusal(
-                "implementation_publication_missing",
-                "attempt.publication",
-                "pull request publication requires a prepared publication plan",
-            )
-        })?;
-        if publication.phase == crate::PublicationPhase::PullRequestPublished
-            && publication.pull_request.as_ref() == Some(pull_request)
-            && publication.remote_head.as_ref() == Some(head)
-        {
-            return Ok(());
-        }
-        if publication.phase != crate::PublicationPhase::BranchPublished
-            || publication.remote_head.as_ref() != Some(head)
-            || head != &publication.plan.candidate
-        {
-            return Err(super::refusal(
-                "implementation_publication_pr",
-                "attempt.publication.pull_request",
-                "pull request head or phase differs from the verified candidate branch",
-            ));
-        }
-        pull_request.validate()?;
-        let attempt = self.attempt_mut(identity)?;
-        if let Some(publication) = &mut attempt.publication {
-            publication.pull_request = Some(pull_request.clone());
-            publication.phase = crate::PublicationPhase::PullRequestPublished;
-        }
-        Ok(())
+        self.transition_publication(
+            identity,
+            fence,
+            "pull request publication requires a prepared publication plan",
+            |publication| {
+                if publication.phase == crate::PublicationPhase::PullRequestPublished
+                    && publication.pull_request.as_ref() == Some(pull_request)
+                    && publication.remote_head.as_ref() == Some(head)
+                {
+                    return Ok(());
+                }
+                if publication.phase != crate::PublicationPhase::BranchPublished
+                    || publication.remote_head.as_ref() != Some(head)
+                    || head != &publication.plan.candidate
+                {
+                    return Err(super::refusal(
+                        "implementation_publication_pr",
+                        "attempt.publication.pull_request",
+                        "pull request head or phase differs from the verified candidate branch",
+                    ));
+                }
+                pull_request.validate()?;
+                publication.pull_request = Some(pull_request.clone());
+                publication.phase = crate::PublicationPhase::PullRequestPublished;
+                Ok(())
+            },
+        )
     }
 
     /// Read the retained publication record for one attempt.

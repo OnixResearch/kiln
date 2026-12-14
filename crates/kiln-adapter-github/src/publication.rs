@@ -4,7 +4,6 @@
 //! profile; candidate objects are pushed through guarded native Git before PR
 //! reconciliation. No merge or source-status mutation is performed here.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use git2::{Cred, CredentialType, Oid, Repository};
@@ -20,7 +19,10 @@ use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
 use kiln_types::{ContentId, ExternalRef};
 use serde::Deserialize;
 
-use crate::http_client::{GITHUB_API_ORIGIN as API, GithubHttpClient, HttpClientSpec};
+use crate::http_client::{
+    GITHUB_API_ORIGIN as API, GithubHttpClient, HttpClientSpec, HttpDecodeSpec,
+    has_next_link as check_next_link, percent_encode as encode,
+};
 use crate::secret::ResolvedSecret;
 use crate::{domain, infrastructure};
 /// Operator-owned source and remote authority for candidate publication.
@@ -65,15 +67,23 @@ const HTTP_CLIENT_SPEC: HttpClientSpec = HttpClientSpec {
     max_timeout_ms: None,
     validate_token_header_bytes: false,
     token_code: "",
-};
-
-#[cfg(any(test, feature = "protocol-fixtures"))]
-const FIXTURE_ENDPOINT_SPEC: crate::http_client::FixtureEndpointSpec =
-    crate::http_client::FixtureEndpointSpec {
+    #[cfg(any(test, feature = "protocol-fixtures"))]
+    fixture: crate::http_client::FixtureEndpointSpec {
         code: "github_publication_endpoint",
         field: "publication.endpoint",
         missing_port_message: "fixture endpoint must declare a port",
-    };
+    },
+};
+
+const HTTP_DECODE_SPEC: HttpDecodeSpec = HttpDecodeSpec {
+    body_code: "github_publication_body",
+    body_message: "body could not be read",
+    bound_code: "github_publication_bound",
+    response_field: "publication.response",
+    bound_message: "GitHub publication response exceeds its byte bound",
+    payload_code: "github_publication_payload",
+    payload_message: "GitHub publication response is malformed",
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PublicationOutcome {
@@ -99,33 +109,20 @@ impl std::fmt::Debug for GithubPublicationClient {
 
 impl GithubPublicationClient {
     pub fn new(token: ResolvedSecret, timeout_ms: u64) -> PortResult<Self> {
-        // Default builds never read this qualification-only transport override.
-        #[cfg(feature = "protocol-fixtures")]
-        if let Some(endpoint) = std::env::var_os("KILN_GITHUB_FIXTURE_PUBLICATION_ENDPOINT") {
-            let endpoint = endpoint.into_string().map_err(|_| {
-                domain(
-                    "github_publication_endpoint",
-                    "publication.endpoint",
-                    "fixture endpoint must be a UTF-8 loopback HTTP origin",
-                )
-            })?;
-            return Self::new_fixture(token, timeout_ms, &endpoint);
-        }
         Ok(Self {
-            http: GithubHttpClient::new(token, timeout_ms, &HTTP_CLIENT_SPEC)?,
+            http: GithubHttpClient::new_or_fixture_env(
+                token,
+                timeout_ms,
+                &HTTP_CLIENT_SPEC,
+                "KILN_GITHUB_FIXTURE_PUBLICATION_ENDPOINT",
+            )?,
         })
     }
 
-    #[cfg(any(test, feature = "protocol-fixtures"))]
+    #[cfg(test)]
     fn new_fixture(token: ResolvedSecret, timeout_ms: u64, endpoint: &str) -> PortResult<Self> {
         Ok(Self {
-            http: GithubHttpClient::new_fixture(
-                token,
-                timeout_ms,
-                endpoint,
-                &HTTP_CLIENT_SPEC,
-                &FIXTURE_ENDPOINT_SPEC,
-            )?,
+            http: GithubHttpClient::new_fixture(token, timeout_ms, endpoint, &HTTP_CLIENT_SPEC)?,
         })
     }
 
@@ -536,26 +533,7 @@ impl GithubPublicationClient {
     }
 
     fn decode<T: serde::de::DeserializeOwned>(&self, response: ureq::Response) -> PortResult<T> {
-        let mut bytes = Vec::new();
-        response
-            .into_reader()
-            .take(u64::try_from(MAX_RESPONSE_BYTES + 1).unwrap_or(u64::MAX))
-            .read_to_end(&mut bytes)
-            .map_err(|_| infrastructure("github_publication_body", "body could not be read"))?;
-        if bytes.len() > MAX_RESPONSE_BYTES {
-            return Err(domain(
-                "github_publication_bound",
-                "publication.response",
-                "GitHub publication response exceeds its byte bound",
-            ));
-        }
-        serde_json::from_slice(&bytes).map_err(|_| {
-            domain(
-                "github_publication_payload",
-                "publication.response",
-                "GitHub publication response is malformed",
-            )
-        })
+        GithubHttpClient::decode_json(response, MAX_RESPONSE_BYTES, &HTTP_DECODE_SPEC)
     }
 }
 
@@ -847,35 +825,12 @@ fn https_remote_matches_repository(remote_url: &str, owner: &str, repository: &s
 }
 
 fn has_next_link(link: Option<&str>) -> PortResult<bool> {
-    let Some(link) = link else {
-        return Ok(false);
-    };
-    if link.len() > 2048
-        || link.chars().any(char::is_control)
-        || !link.split(',').all(|part| {
-            let part = part.trim();
-            part.starts_with('<')
-                && part.contains(">; rel=\"")
-                && [
-                    "rel=\"next\"",
-                    "rel=\"prev\"",
-                    "rel=\"first\"",
-                    "rel=\"last\"",
-                ]
-                .iter()
-                .any(|relation| part.ends_with(*relation))
-        })
-    {
-        return Err(domain(
-            "github_publication_link",
-            "publication.link",
-            "GitHub publication Link header is malformed or oversized",
-        ));
-    }
-    if link.contains("rel=\"next\"") {
-        return Ok(true);
-    }
-    Ok(false)
+    check_next_link(
+        link,
+        "github_publication_link",
+        "publication.link",
+        "GitHub publication Link header is malformed or oversized",
+    )
 }
 
 fn outcome(plan: &PublicationPlan, pull: &RawPull) -> PortResult<PublicationOutcome> {
@@ -911,18 +866,6 @@ fn commit_ref(sha: &str) -> PortResult<ExternalRef> {
             "candidate commit identity is not a bounded external reference",
         )
     })
-}
-
-fn encode(value: &str) -> String {
-    let mut encoded = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            encoded.push(char::from(byte));
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    encoded
 }
 
 enum HttpError {

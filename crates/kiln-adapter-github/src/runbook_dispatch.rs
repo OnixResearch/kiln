@@ -283,12 +283,14 @@ impl WebRunbookDispatchClient {
     }
 }
 
-impl RunbookDispatchPort for WebRunbookDispatchClient {
-    fn dispatch_runbook(
-        &mut self,
+impl WebRunbookDispatchClient {
+    fn dispatch_endpoint<Req: Serialize, Resp: serde::de::DeserializeOwned>(
+        &self,
         runbook_id: &str,
-        payload: &RunbookDispatchPayload,
-    ) -> PortResult<RunbookDispatchOutcome> {
+        action: &str,
+        label: &str,
+        payload: &Req,
+    ) -> PortResult<Resp> {
         if !crate::runbook_routing::valid_runbook_id(runbook_id) {
             return Err(domain(
                 "runbook_id_invalid",
@@ -299,16 +301,26 @@ impl RunbookDispatchPort for WebRunbookDispatchClient {
         let body = serde_json::to_vec(payload).map_err(|_| {
             infrastructure(
                 "web_dispatch_encode",
-                "runbook dispatch payload could not be encoded",
+                &format!("{label} dispatch payload could not be encoded"),
             )
         })?;
-        let bytes = self.post_json(&format!("/api/runbooks/{runbook_id}/dispatch"), &body)?;
+        let bytes = self.post_json(&format!("/api/runbooks/{runbook_id}/{action}"), &body)?;
         serde_json::from_slice(&bytes).map_err(|_| {
             PortFailure::Unknown(InfrastructureFailure {
                 code: "web_dispatch_decode_unknown".to_string(),
-                message: "runbook dispatch response could not be decoded".to_string(),
+                message: format!("{label} dispatch response could not be decoded"),
             })
         })
+    }
+}
+
+impl RunbookDispatchPort for WebRunbookDispatchClient {
+    fn dispatch_runbook(
+        &mut self,
+        runbook_id: &str,
+        payload: &RunbookDispatchPayload,
+    ) -> PortResult<RunbookDispatchOutcome> {
+        self.dispatch_endpoint(runbook_id, "dispatch", "runbook", payload)
     }
 
     fn dispatch_fanout(
@@ -316,26 +328,7 @@ impl RunbookDispatchPort for WebRunbookDispatchClient {
         runbook_id: &str,
         payload: &RunbookFanoutPayload,
     ) -> PortResult<RunbookFanoutOutcome> {
-        if !crate::runbook_routing::valid_runbook_id(runbook_id) {
-            return Err(domain(
-                "runbook_id_invalid",
-                "runbook_id",
-                "runbook identifier is invalid",
-            ));
-        }
-        let body = serde_json::to_vec(payload).map_err(|_| {
-            infrastructure(
-                "web_dispatch_encode",
-                "fan-out dispatch payload could not be encoded",
-            )
-        })?;
-        let bytes = self.post_json(&format!("/api/runbooks/{runbook_id}/fanout"), &body)?;
-        serde_json::from_slice(&bytes).map_err(|_| {
-            PortFailure::Unknown(InfrastructureFailure {
-                code: "web_dispatch_decode_unknown".to_string(),
-                message: "fan-out dispatch response could not be decoded".to_string(),
-            })
-        })
+        self.dispatch_endpoint(runbook_id, "fanout", "fan-out", payload)
     }
 }
 

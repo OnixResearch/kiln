@@ -39,29 +39,14 @@ fn work() -> crate::ImplementationWork {
 }
 
 fn handoff(work: &crate::ImplementationWork) -> crate::CandidateHandoff {
-    crate::CandidateHandoff {
-        schema: crate::CANDIDATE_HANDOFF_SCHEMA.to_string(),
-        work_identity: work.identity().unwrap_or_else(|_| unreachable!()),
-        work_revision: work.revision,
-        attempt_identity: content('a'),
-        fence: 4,
-        repository: work.repository.clone(),
-        base: work.base.clone(),
-        candidate: commit(TOP),
-        tree: tree(TOP_TREE),
-        changed_paths: alloc::vec!["crates/src/lib.rs".to_string()],
-        acceptance_digest: crate::acceptance_digest(work).unwrap_or_else(|_| unreachable!()),
-        verification_profile: work.verification_profile.clone(),
-        toolchain: content('7'),
-        environment: content('8'),
-        evidence: alloc::vec![crate::CandidateEvidence {
-            identity: content('e'),
-            kind: crate::EvidenceKind::Check,
-            outcome: crate::EvidenceOutcome::Passed,
-            reference: crate::types::ExternalRef::new("kiln", "run", "candidate-check")
-                .unwrap_or_else(|_| unreachable!()),
-        }],
-    }
+    crate::test_support::sample_handoff(
+        work,
+        content('a'),
+        4,
+        commit(TOP),
+        tree(TOP_TREE),
+        "crates/src/lib.rs",
+    )
 }
 
 fn run(work: &crate::ImplementationWork, revision: char) -> kiln_ci_core::ci_facts::CiFact {
@@ -90,35 +75,7 @@ fn attempt(
     work: &crate::ImplementationWork,
     verification: Option<crate::CandidateVerification>,
 ) -> crate::ImplementationAttempt {
-    let handoff = handoff(work);
-    crate::ImplementationAttempt {
-        schema: crate::ATTEMPT_SCHEMA.to_string(),
-        identity: content('a'),
-        canonical_key: content('b'),
-        work_identity: work.identity().unwrap_or_else(|_| unreachable!()),
-        work_revision: work.revision,
-        base: work.base.clone(),
-        ordinal: 1,
-        fence: 4,
-        lease_until_ms: 100,
-        claimed_at_ms: 10,
-        ended_at_ms: Some(20),
-        phase: crate::AttemptPhase::Verified,
-        dispatch: None,
-        dispatch_request_binding: None,
-        workflow: None,
-        candidate: Some(handoff.candidate.clone()),
-        handoff: Some(handoff),
-        verification,
-        publication: None,
-        metrics: None,
-        worker_observation: None,
-        verification_outcome: None,
-        failure: None,
-        cause: None,
-        superseded_by: None,
-        authority: None,
-    }
+    crate::test_support::verified_attempt(work, handoff(work), None, verification)
 }
 
 pub(super) struct Fixture {

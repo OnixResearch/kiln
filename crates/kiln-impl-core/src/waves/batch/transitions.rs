@@ -1,50 +1,51 @@
 use alloc::string::ToString;
 
 impl crate::waves::batch::model::FanOutRun {
-    pub fn pause(&mut self, now_ms: u64) -> crate::types::CoreResult<()> {
+    fn set_admission_state(
+        &mut self,
+        now_ms: u64,
+        target: crate::waves::batch::model::FanoutAdmissionState,
+        cancelled_message: &str,
+        completed_message: &str,
+    ) -> crate::types::CoreResult<()> {
         if self.admission == crate::waves::batch::model::FanoutAdmissionState::Cancelled
             || self.phase == crate::waves::batch::model::FanoutPhase::Cancelled
         {
             return Err(crate::refusal(
                 "fanout_cancelled",
                 "admission",
-                "cancelled fan-out run cannot be paused",
+                cancelled_message,
             ));
         }
         if self.phase == crate::waves::batch::model::FanoutPhase::Completed {
             return Err(crate::refusal(
                 "fanout_completed",
                 "phase",
-                "completed fan-out run cannot be paused",
+                completed_message,
             ));
         }
-        self.admission = crate::waves::batch::model::FanoutAdmissionState::Paused;
+        self.admission = target;
         self.updated_at_ms = now_ms;
         self.recompute_phase(now_ms);
         Ok(())
     }
 
+    pub fn pause(&mut self, now_ms: u64) -> crate::types::CoreResult<()> {
+        self.set_admission_state(
+            now_ms,
+            crate::waves::batch::model::FanoutAdmissionState::Paused,
+            "cancelled fan-out run cannot be paused",
+            "completed fan-out run cannot be paused",
+        )
+    }
+
     pub fn continue_admission(&mut self, now_ms: u64) -> crate::types::CoreResult<()> {
-        if self.admission == crate::waves::batch::model::FanoutAdmissionState::Cancelled
-            || self.phase == crate::waves::batch::model::FanoutPhase::Cancelled
-        {
-            return Err(crate::refusal(
-                "fanout_cancelled",
-                "admission",
-                "cancelled fan-out run cannot be continued",
-            ));
-        }
-        if self.phase == crate::waves::batch::model::FanoutPhase::Completed {
-            return Err(crate::refusal(
-                "fanout_completed",
-                "phase",
-                "completed fan-out run cannot be continued",
-            ));
-        }
-        self.admission = crate::waves::batch::model::FanoutAdmissionState::Open;
-        self.updated_at_ms = now_ms;
-        self.recompute_phase(now_ms);
-        Ok(())
+        self.set_admission_state(
+            now_ms,
+            crate::waves::batch::model::FanoutAdmissionState::Open,
+            "cancelled fan-out run cannot be continued",
+            "completed fan-out run cannot be continued",
+        )
     }
 
     pub fn cancel(&mut self, now_ms: u64) -> crate::types::CoreResult<()> {

@@ -328,13 +328,33 @@ impl Implementer {
         }
     }
 
-    fn reserve_stack_publication_effect(
+    fn reserve_stack_effect(
         &mut self,
         work: &ImplementationWork,
         identity: &ContentId,
         fence: u64,
         plan: &StackPlan,
-    ) -> Result<(StackEffectReservation, EffectDispatch), String> {
+        kind: StackEffectKind,
+    ) -> Result<
+        (
+            StackEffectReservation,
+            EffectDispatch,
+            Option<StackPublication>,
+        ),
+        String,
+    > {
+        let (operation, effect_suffix, label) = match kind {
+            StackEffectKind::Publish => (
+                ProtectedOperation::PublicationPublish,
+                "publish",
+                "stack publication",
+            ),
+            StackEffectKind::Integration => (
+                ProtectedOperation::IntegrationLand,
+                "integration",
+                "stack integration",
+            ),
+        };
         let now_ms = self.now_ms();
         let facts = self.authority_facts(identity, fence)?;
         let stack = stack_identity(plan).map_err(diagnostic)?;
@@ -343,10 +363,10 @@ impl Implementer {
             .last()
             .map(|layer| &layer.candidate)
             .ok_or("stack plan requires at least two layers")?;
-        let effect = format!("{}:publish", stack.as_str());
+        let effect = format!("{}:{effect_suffix}", stack.as_str());
         let expected = format!("refs/heads/{}", plan.trunk_branch);
         let request = facts.request(
-            ProtectedOperation::PublicationPublish,
+            operation,
             &effect,
             &expected,
             &[
@@ -374,9 +394,11 @@ impl Implementer {
             .map_err(diagnostic)?;
         let work_identity = work.identity().map_err(diagnostic)?;
         if attempt.work_identity != work_identity || attempt.work_revision != work.revision {
-            return Err("stack publication work does not own the exact verified attempt".into());
+            return Err(format!(
+                "{label} work does not own the exact verified attempt"
+            ));
         }
-        if attempt.publication.is_some() {
+        if matches!(kind, StackEffectKind::Publish) && attempt.publication.is_some() {
             return Err(
                 "stack publication conflicts with already-prepared single-PR publication".into(),
             );
@@ -386,7 +408,16 @@ impl Implementer {
         if retained.stack != stack || retained.plan != *plan {
             return Err("stack plan differs from the prepared stack publication".into());
         }
-        let key = effect_key(identity, StackEffectKind::Publish);
+        let publication = if matches!(kind, StackEffectKind::Integration) {
+            let (publication, _) =
+                load_optional::<StackPublication>(&transaction, &publication_key(identity))?;
+            let publication = publication.ok_or("stack publication is not retained")?;
+            admit_stack_publication(plan, &publication).map_err(diagnostic)?;
+            Some(publication)
+        } else {
+            None
+        };
+        let key = effect_key(identity, kind);
         let (existing, version) = load_optional::<StackEffectReservation>(&transaction, &key)?;
         if let Some(existing) = existing {
             if existing.work != work_identity
@@ -394,15 +425,15 @@ impl Implementer {
                 || existing.attempt != *identity
                 || existing.fence != fence
                 || existing.stack != stack
-                || existing.kind != StackEffectKind::Publish
+                || existing.kind != kind
                 || existing.plan != *plan
             {
-                return Err(
-                    "stack publication reservation conflicts with retained exact operation".into(),
-                );
+                return Err(format!(
+                    "{label} reservation conflicts with retained exact operation"
+                ));
             }
             transaction.commit().map_err(text)?;
-            return Ok((existing, EffectDispatch::ReconcileOnly));
+            return Ok((existing, EffectDispatch::ReconcileOnly, publication));
         }
         let mut reservation = StackEffectReservation {
             operation: work_identity.clone(),
@@ -411,14 +442,26 @@ impl Implementer {
             attempt: identity.clone(),
             fence,
             stack,
-            kind: StackEffectKind::Publish,
+            kind,
             plan: plan.clone(),
             observed: None,
         };
         reservation.operation = operation_identity(&reservation)?;
         save(&transaction, &key, version, &reservation)?;
         transaction.commit().map_err(text)?;
-        Ok((reservation, EffectDispatch::FirstDispatch))
+        Ok((reservation, EffectDispatch::FirstDispatch, publication))
+    }
+
+    fn reserve_stack_publication_effect(
+        &mut self,
+        work: &ImplementationWork,
+        identity: &ContentId,
+        fence: u64,
+        plan: &StackPlan,
+    ) -> Result<(StackEffectReservation, EffectDispatch), String> {
+        let (reservation, dispatch, _) =
+            self.reserve_stack_effect(work, identity, fence, plan, StackEffectKind::Publish)?;
+        Ok((reservation, dispatch))
     }
 
     fn acknowledge_stack_publication_effect(
@@ -555,90 +598,10 @@ impl Implementer {
         fence: u64,
         plan: &StackPlan,
     ) -> Result<(StackEffectReservation, EffectDispatch, StackPublication), String> {
-        let now_ms = self.now_ms();
-        let facts = self.authority_facts(identity, fence)?;
-        let stack = stack_identity(plan).map_err(diagnostic)?;
-        let top_candidate = plan
-            .layers
-            .last()
-            .map(|layer| &layer.candidate)
-            .ok_or("stack plan requires at least two layers")?;
-        let effect = format!("{}:integration", stack.as_str());
-        let expected = format!("refs/heads/{}", plan.trunk_branch);
-        let request = facts.request(
-            ProtectedOperation::IntegrationLand,
-            &effect,
-            &expected,
-            &[
-                stack.as_str(),
-                plan.handoff.as_str(),
-                plan.verification.as_str(),
-                plan.repository.as_str(),
-                plan.trunk_branch.as_str(),
-            ],
-            Some(top_candidate),
-        )?;
-        let currentness = self.attempt_currentness(identity, fence, now_ms);
-        let session = self.admit_authority(&request, currentness, now_ms)?;
-        self.revalidate_authority(session, &request, currentness, now_ms)?;
-
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(text)?;
-        let (ledger, _) = load::<WorkLedger>(&transaction, WORK_KIND)?;
-        let (attempts, _) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
-        current_work(&ledger, work)?;
-        let attempt = attempts
-            .authorize_publication(identity, fence)
-            .map_err(diagnostic)?;
-        let work_identity = work.identity().map_err(diagnostic)?;
-        if attempt.work_identity != work_identity || attempt.work_revision != work.revision {
-            return Err("stack integration work does not own the exact verified attempt".into());
-        }
-        let (retained, _) = load_optional::<RetainedStackPlan>(&transaction, &plan_key(identity))?;
-        let retained = retained.ok_or("stack publication plan is not prepared")?;
-        if retained.stack != stack || retained.plan != *plan {
-            return Err("stack plan differs from the prepared stack publication".into());
-        }
-        let (publication, _) =
-            load_optional::<StackPublication>(&transaction, &publication_key(identity))?;
+        let (reservation, dispatch, publication) =
+            self.reserve_stack_effect(work, identity, fence, plan, StackEffectKind::Integration)?;
         let publication = publication.ok_or("stack publication is not retained")?;
-        admit_stack_publication(plan, &publication).map_err(diagnostic)?;
-
-        let key = effect_key(identity, StackEffectKind::Integration);
-        let (existing, version) = load_optional::<StackEffectReservation>(&transaction, &key)?;
-        if let Some(existing) = existing {
-            if existing.work != work_identity
-                || existing.revision != work.revision
-                || existing.attempt != *identity
-                || existing.fence != fence
-                || existing.stack != stack
-                || existing.kind != StackEffectKind::Integration
-                || existing.plan != *plan
-            {
-                return Err(
-                    "stack integration reservation conflicts with retained exact operation".into(),
-                );
-            }
-            transaction.commit().map_err(text)?;
-            return Ok((existing, EffectDispatch::ReconcileOnly, publication));
-        }
-        let mut reservation = StackEffectReservation {
-            operation: work_identity.clone(),
-            work: work_identity,
-            revision: work.revision,
-            attempt: identity.clone(),
-            fence,
-            stack,
-            kind: StackEffectKind::Integration,
-            plan: plan.clone(),
-            observed: None,
-        };
-        reservation.operation = operation_identity(&reservation)?;
-        save(&transaction, &key, version, &reservation)?;
-        transaction.commit().map_err(text)?;
-        Ok((reservation, EffectDispatch::FirstDispatch, publication))
+        Ok((reservation, dispatch, publication))
     }
 
     fn acknowledge_stack_integration_effect(

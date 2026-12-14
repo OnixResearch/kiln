@@ -4,6 +4,7 @@
 //! not close a concurrently edited/reopened issue from stale admission. Observe
 //! externally closed state; leave an open source for operator reconciliation.
 
+#[cfg(test)]
 use std::io::Read;
 #[cfg(test)]
 use std::time::Duration;
@@ -12,9 +13,9 @@ use kiln_impl_core::SourceStatusPlan;
 use kiln_provider_api::PortResult;
 use serde::Deserialize;
 
-use crate::http_client::{GithubHttpClient, HttpClientSpec};
+use crate::domain;
+use crate::http_client::{GithubHttpClient, HttpClientSpec, HttpDecodeSpec, HttpGetSpec};
 use crate::secret::ResolvedSecret;
-use crate::{domain, infrastructure};
 
 const API_VERSION: &str = "2022-11-28";
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
@@ -26,15 +27,36 @@ const HTTP_CLIENT_SPEC: HttpClientSpec = HttpClientSpec {
     max_timeout_ms: None,
     validate_token_header_bytes: false,
     token_code: "",
-};
-
-#[cfg(test)]
-const FIXTURE_ENDPOINT_SPEC: crate::http_client::FixtureEndpointSpec =
-    crate::http_client::FixtureEndpointSpec {
+    #[cfg(any(test, feature = "protocol-fixtures"))]
+    fixture: crate::http_client::FixtureEndpointSpec {
         code: "github_source_endpoint",
         field: "source.endpoint",
         missing_port_message: "fixture endpoint must declare a port",
-    };
+    },
+};
+
+const HTTP_GET_SPEC: HttpGetSpec = HttpGetSpec {
+    unauthorized_code: "github_source_unauthorized",
+    http_field: "source.http",
+    unauthorized_message: "GitHub source credentials were refused",
+    not_found_code: "github_source_not_found",
+    not_found_message: "GitHub source issue was not found",
+    rate_limited: None,
+    status_code: "github_source_status",
+    status_prefix: "GitHub source returned HTTP",
+    transport_code: "github_source_transport",
+    transport_message: "GitHub source transport failed",
+};
+
+const HTTP_DECODE_SPEC: HttpDecodeSpec = HttpDecodeSpec {
+    body_code: "github_source_body",
+    body_message: "source body could not be read",
+    bound_code: "github_source_bound",
+    response_field: "source.response",
+    bound_message: "GitHub source response exceeds its byte bound",
+    payload_code: "github_source_payload",
+    payload_message: "GitHub source response is malformed",
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GithubSourceObservation {
@@ -65,13 +87,7 @@ impl GithubSourceStatusClient {
     #[cfg(test)]
     fn new_fixture(token: ResolvedSecret, timeout_ms: u64, endpoint: &str) -> PortResult<Self> {
         Ok(Self {
-            http: GithubHttpClient::new_fixture(
-                token,
-                timeout_ms,
-                endpoint,
-                &HTTP_CLIENT_SPEC,
-                &FIXTURE_ENDPOINT_SPEC,
-            )?,
+            http: GithubHttpClient::new_fixture(token, timeout_ms, endpoint, &HTTP_CLIENT_SPEC)?,
         })
     }
 
@@ -146,60 +162,8 @@ impl GithubSourceStatusClient {
     }
 
     fn get<T: serde::de::DeserializeOwned>(&self, url: &str) -> PortResult<T> {
-        let token = self.http.token.as_str()?;
-        match self
-            .http
-            .agent
-            .get(url)
-            .set("Authorization", &format!("Bearer {token}"))
-            .set("Accept", "application/vnd.github+json")
-            .set("X-GitHub-Api-Version", API_VERSION)
-            .set("User-Agent", "kiln")
-            .call()
-        {
-            Ok(response) => self.decode(response),
-            Err(ureq::Error::Status(401 | 403, _)) => Err(domain(
-                "github_source_unauthorized",
-                "source.http",
-                "GitHub source credentials were refused",
-            )),
-            Err(ureq::Error::Status(404, _)) => Err(domain(
-                "github_source_not_found",
-                "source.http",
-                "GitHub source issue was not found",
-            )),
-            Err(ureq::Error::Status(status, _)) => Err(infrastructure(
-                "github_source_status",
-                &format!("GitHub source returned HTTP {status}"),
-            )),
-            Err(_) => Err(infrastructure(
-                "github_source_transport",
-                "GitHub source transport failed",
-            )),
-        }
-    }
-
-    fn decode<T: serde::de::DeserializeOwned>(&self, response: ureq::Response) -> PortResult<T> {
-        let mut bytes = Vec::new();
-        response
-            .into_reader()
-            .take(u64::try_from(MAX_RESPONSE_BYTES + 1).unwrap_or(u64::MAX))
-            .read_to_end(&mut bytes)
-            .map_err(|_| infrastructure("github_source_body", "source body could not be read"))?;
-        if bytes.len() > MAX_RESPONSE_BYTES {
-            return Err(domain(
-                "github_source_bound",
-                "source.response",
-                "GitHub source response exceeds its byte bound",
-            ));
-        }
-        serde_json::from_slice(&bytes).map_err(|_| {
-            domain(
-                "github_source_payload",
-                "source.response",
-                "GitHub source response is malformed",
-            )
-        })
+        let response = self.http.get_response(url, API_VERSION, &HTTP_GET_SPEC)?;
+        GithubHttpClient::decode_json(response, MAX_RESPONSE_BYTES, &HTTP_DECODE_SPEC)
     }
 }
 

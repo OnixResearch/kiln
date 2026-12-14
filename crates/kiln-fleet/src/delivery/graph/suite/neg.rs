@@ -1,70 +1,74 @@
 //! Negative validation tests for Slurm Cairn DAG launching.
 
+fn expect_launch_error(
+    registry: &crate::projects::ProjectRegistry,
+    bridge: &crate::slurm::SlurmClusterBridge,
+    req: &kiln_fleet_core::wire_types::SlurmCairnDagLaunchRequest,
+    label: &str,
+    expected_status: u16,
+    expected_code: Option<&str>,
+) -> Result<super::super::CairnDagError, String> {
+    let err = super::super::launch_slurm_cairn_dag(registry, bridge, req, "operator", 1_000)
+        .err()
+        .ok_or_else(|| format!("expected {label} error"))?;
+    assert_eq!(err.status(), expected_status);
+    if let Some(code) = expected_code {
+        assert_eq!(err.code(), code);
+    }
+    Ok(err)
+}
+
 fn verify_negative_launch_cases(
     registry: &crate::projects::ProjectRegistry,
     bridge: &crate::slurm::SlurmClusterBridge,
     base_req: &kiln_fleet_core::wire_types::SlurmCairnDagLaunchRequest,
 ) -> Result<(), String> {
-    let archived_err = super::super::launch_slurm_cairn_dag(
+    let archived_err = expect_launch_error(
         registry,
         bridge,
         &kiln_fleet_core::wire_types::SlurmCairnDagLaunchRequest {
             root_change_id: Some("old-feature".to_owned()),
             ..base_req.clone()
         },
-        "operator",
-        1_000,
-    )
-    .err()
-    .ok_or_else(|| "expected archived root error".to_owned())?;
-    assert_eq!(archived_err.status(), 400);
-    assert_eq!(archived_err.code(), "cairn_dag_root_archived");
+        "archived root",
+        400,
+        Some("cairn_dag_root_archived"),
+    )?;
     assert!(archived_err.message().contains("archived"));
 
-    let missing_err = super::super::launch_slurm_cairn_dag(
+    let _ = expect_launch_error(
         registry,
         bridge,
         &kiln_fleet_core::wire_types::SlurmCairnDagLaunchRequest {
             root_change_id: Some("does-not-exist".to_owned()),
             ..base_req.clone()
         },
-        "operator",
-        1_000,
-    )
-    .err()
-    .ok_or_else(|| "expected missing root error".to_owned())?;
-    assert_eq!(missing_err.status(), 404);
-    assert_eq!(missing_err.code(), "cairn_dag_root_not_found");
-
-    let part_err = super::super::launch_slurm_cairn_dag(
+        "missing root",
+        404,
+        Some("cairn_dag_root_not_found"),
+    )?;
+    let _ = expect_launch_error(
         registry,
         bridge,
         &kiln_fleet_core::wire_types::SlurmCairnDagLaunchRequest {
             partition: Some("bogus".to_owned()),
             ..base_req.clone()
         },
-        "operator",
-        1_000,
-    )
-    .err()
-    .ok_or_else(|| "expected invalid partition error".to_owned())?;
-    assert_eq!(part_err.status(), 400);
-    assert_eq!(part_err.code(), "slurm_partition_denied");
-
-    let agent_err = super::super::launch_slurm_cairn_dag(
+        "invalid partition",
+        400,
+        Some("slurm_partition_denied"),
+    )?;
+    let _ = expect_launch_error(
         registry,
         bridge,
         &kiln_fleet_core::wire_types::SlurmCairnDagLaunchRequest {
             agent_kind: Some("evil-sh".to_owned()),
             ..base_req.clone()
         },
-        "operator",
-        1_000,
-    )
-    .err()
-    .ok_or_else(|| "expected invalid agent error".to_owned())?;
-    assert_eq!(agent_err.status(), 400);
-    assert_eq!(agent_err.code(), "cairn_dag_agent_invalid");
+        "invalid agent",
+        400,
+        Some("cairn_dag_agent_invalid"),
+    )?;
     Ok(())
 }
 
@@ -73,26 +77,25 @@ fn verify_missing_and_empty_repo(
     bridge: &crate::slurm::SlurmClusterBridge,
     base_req: &kiln_fleet_core::wire_types::SlurmCairnDagLaunchRequest,
 ) -> Result<(), String> {
-    let missing_repo = super::super::launch_slurm_cairn_dag(
+    let _ = expect_launch_error(
         registry,
         bridge,
         &kiln_fleet_core::wire_types::SlurmCairnDagLaunchRequest {
             repository: "onixresearch/unknown".to_owned(),
             ..base_req.clone()
         },
-        "operator",
-        1_000,
-    )
-    .err()
-    .ok_or_else(|| "expected missing repo error".to_owned())?;
-    assert_eq!(missing_repo.status(), 404);
-
-    let empty_err =
-        super::super::launch_slurm_cairn_dag(registry, bridge, base_req, "operator", 1_000)
-            .err()
-            .ok_or_else(|| "expected empty dag error".to_owned())?;
-    assert_eq!(empty_err.status(), 400);
-    assert_eq!(empty_err.code(), "cairn_dag_empty");
+        "missing repo",
+        404,
+        None,
+    )?;
+    let _ = expect_launch_error(
+        registry,
+        bridge,
+        base_req,
+        "empty dag",
+        400,
+        Some("cairn_dag_empty"),
+    )?;
     Ok(())
 }
 

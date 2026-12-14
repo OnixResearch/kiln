@@ -30,15 +30,37 @@ mod ship;
 pub(crate) mod test_support;
 mod waves;
 
-pub(crate) fn refusal(code: &str, field: &str, message: &str) -> crate::types::Diagnostic {
-    crate::hopper::backlog::refusal(code, field, message)
+#[doc(hidden)]
+pub fn refusal(code: &str, field: &str, message: &str) -> crate::types::Diagnostic {
+    crate::types::Diagnostic::new(code, field, message)
+}
+
+/// Append one big-endian `u32` length-prefixed UTF-8 field to a canonical digest buffer.
+#[doc(hidden)]
+pub fn push_length_prefixed_str(
+    bytes: &mut impl core::iter::Extend<u8>,
+    value: &str,
+    code: &str,
+    field: &str,
+    message: &str,
+) -> crate::types::CoreResult<()> {
+    let length = u32::try_from(value.len()).map_err(|_| refusal(code, field, message))?;
+    bytes.extend(length.to_be_bytes());
+    bytes.extend(value.as_bytes().iter().copied());
+    Ok(())
 }
 
 pub(crate) fn push_str(
     bytes: &mut impl core::iter::Extend<u8>,
     value: &str,
 ) -> crate::types::CoreResult<()> {
-    crate::hopper::backlog::push_str(bytes, value)
+    push_length_prefixed_str(
+        bytes,
+        value,
+        "implementation_encoding",
+        "work.identity",
+        "work field exceeds the encoding bound",
+    )
 }
 
 pub(crate) fn content_identity(bytes: &[u8]) -> crate::types::CoreResult<crate::types::ContentId> {

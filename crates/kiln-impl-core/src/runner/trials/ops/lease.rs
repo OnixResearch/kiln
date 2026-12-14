@@ -212,16 +212,13 @@ pub(super) fn push(
     bytes: &mut impl core::iter::Extend<u8>,
     value: &str,
 ) -> crate::types::CoreResult<()> {
-    let length = u32::try_from(value.len()).map_err(|_| {
-        refusal(
-            "implementation_attempt_encoding",
-            "attempt.identity",
-            "attempt identity input is over its bound",
-        )
-    })?;
-    bytes.extend(length.to_be_bytes());
-    bytes.extend(value.as_bytes().iter().copied());
-    Ok(())
+    crate::push_length_prefixed_str(
+        bytes,
+        value,
+        "implementation_attempt_encoding",
+        "attempt.identity",
+        "attempt identity input is over its bound",
+    )
 }
 
 pub(super) fn bounded_cause(cause: &str) -> crate::types::CoreResult<alloc::string::String> {
@@ -235,6 +232,4 @@ pub(super) fn bounded_cause(cause: &str) -> crate::types::CoreResult<alloc::stri
     Ok(cause.to_string())
 }
 
-pub(super) fn refusal(code: &str, field: &str, message: &str) -> crate::types::Diagnostic {
-    crate::types::Diagnostic::new(code, field, message)
-}
+pub(super) use crate::refusal;

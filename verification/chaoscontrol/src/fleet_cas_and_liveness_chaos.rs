@@ -394,12 +394,12 @@ fn exercise_builder_liveness(
     let obs_blank = json!({ "host": "   ", "machine": "", "name": "" });
 
     let r_host = reconcile_builder_liveness(&record, Some(&obs_host), now_ms, stale_window_ms);
-    let r_machine = reconcile_builder_liveness(&record, Some(&obs_machine), now_ms, stale_window_ms);
+    let r_machine =
+        reconcile_builder_liveness(&record, Some(&obs_machine), now_ms, stale_window_ms);
     let r_name = reconcile_builder_liveness(&record, Some(&obs_name), now_ms, stale_window_ms);
 
-    let aliases_match = r_host == r_machine
-        && r_machine == r_name
-        && resolve_builder_alias(&obs_blank).is_none();
+    let aliases_match =
+        r_host == r_machine && r_machine == r_name && resolve_builder_alias(&obs_blank).is_none();
     cc_assert_always!(
         aliases_match,
         "kiln.fleet_cas.builder_alias_resolution_consistent",
@@ -416,7 +416,12 @@ fn exercise_builder_liveness(
         health: BuilderHealth::Draining,
         ..record.clone()
     };
-    let drained = reconcile_builder_liveness(&draining_record, Some(&obs_machine), now_ms, stale_window_ms);
+    let drained = reconcile_builder_liveness(
+        &draining_record,
+        Some(&obs_machine),
+        now_ms,
+        stale_window_ms,
+    );
     let draining_safe = drained.health == BuilderHealth::Draining && !drained.dispatchable;
     cc_assert_always!(
         draining_safe,
@@ -461,10 +466,13 @@ fn exercise_builder_liveness(
     );
 
     hasher.update(host.as_bytes());
-    hasher.update(&[u8::from(aliases_match), u8::from(draining_safe), u8::from(staleness_ok)]);
+    hasher.update(&[
+        u8::from(aliases_match),
+        u8::from(draining_safe),
+        u8::from(staleness_ok),
+    ]);
     true
 }
-
 
 fn exercise_dual_host_cas_equivalence(
     entropy: &mut dyn ChaosEntropy,
@@ -472,15 +480,9 @@ fn exercise_dual_host_cas_equivalence(
     oracle: &mut AssertionOracle,
     hasher: &mut blake3::Hasher,
 ) -> bool {
-    let drv = format!(
-        "/mantle/store/{:032x}-kiln-fleet.drv",
-        entropy.next_u64()
-    );
+    let drv = format!("/mantle/store/{:032x}-kiln-fleet.drv", entropy.next_u64());
     let payload_seed = entropy.next_u64();
-    let canonical_digest = format!(
-        "b3:{}",
-        blake3::hash(&payload_seed.to_le_bytes()).to_hex()
-    );
+    let canonical_digest = format!("b3:{}", blake3::hash(&payload_seed.to_le_bytes()).to_hex());
     let nar_size = 4096_u64.saturating_add(payload_seed % 65_536);
 
     let desktop = DualHostCasReceipt {
@@ -524,7 +526,12 @@ fn exercise_dual_host_cas_equivalence(
 
     let verdict = verify_dual_host_equivalence(&desktop, &aspen3);
     let expected_ok = match mode {
-        0 => verdict == EquivalenceVerdict::Equivalent { digest: canonical_digest },
+        0 => {
+            verdict
+                == EquivalenceVerdict::Equivalent {
+                    digest: canonical_digest,
+                }
+        }
         1 => matches!(verdict, EquivalenceVerdict::Equivocation { .. }),
         _ => verdict == EquivalenceVerdict::InvalidStorePrefix,
     };
@@ -569,25 +576,30 @@ fn exercise_claim_fence_monotonic_epochs(
 
     let first = ledger.acquire(&unit, "worker-a", now_ms, ttl_ms);
     let Ok(f1) = first else {
-        oracle.record("kiln.fleet_cas.claim_fence_monotonic_epoch", PropertyKind::Always, false);
+        oracle.record(
+            "kiln.fleet_cas.claim_fence_monotonic_epoch",
+            PropertyKind::Always,
+            false,
+        );
         return false;
     };
 
     // Overlapping claim while active must be rejected.
-    let overlap_denied = ledger
-        .acquire(&unit, "worker-b", now_ms.saturating_add(1_000), ttl_ms)
+    let overlap_denied = ledger.acquire(&unit, "worker-b", now_ms.saturating_add(1_000), ttl_ms)
         == Err(ClaimFenceError::UnitAlreadyClaimed);
 
     // Advance clock past expiry and reclaim with strictly greater epoch.
-    now_ms = now_ms.saturating_add(ttl_ms).saturating_add(1 + (entropy.next_u64() % 5_000));
+    now_ms = now_ms
+        .saturating_add(ttl_ms)
+        .saturating_add(1 + (entropy.next_u64() % 5_000));
     let reclaimed = ledger.acquire(&unit, "worker-b", now_ms, ttl_ms);
     let (reclaimed_ok, stale_rejected) = match reclaimed {
         Ok(f2) => {
             let epoch_increased = f2.epoch > f1.epoch;
             let stale_renew = ledger.renew(&unit, "worker-a", f1.epoch, now_ms, ttl_ms)
                 == Err(ClaimFenceError::StaleEpoch);
-            let stale_release = ledger.release(&unit, "worker-a", f1.epoch)
-                == Err(ClaimFenceError::StaleEpoch);
+            let stale_release =
+                ledger.release(&unit, "worker-a", f1.epoch) == Err(ClaimFenceError::StaleEpoch);
             (epoch_increased, stale_renew && stale_release)
         }
         Err(_) => (false, false),
@@ -639,52 +651,18 @@ pub fn run_fleet_cas_and_liveness_chaos(
     steps: usize,
     oracle: &mut AssertionOracle,
 ) -> (String, usize) {
-    let mut hasher = blake3::Hasher::new();
-    let mut saw_liveness = false;
-    let mut saw_dual_host = false;
-    let mut saw_claim_fence = false;
-
-    for step in 0..steps {
-        match entropy.choose(3) {
-            0 => saw_liveness |= exercise_builder_liveness(entropy, step, oracle, &mut hasher),
-            1 => {
-                saw_dual_host |=
-                    exercise_dual_host_cas_equivalence(entropy, step, oracle, &mut hasher);
-            }
-            _ => {
-                saw_claim_fence |=
-                    exercise_claim_fence_monotonic_epochs(entropy, step, oracle, &mut hasher);
-            }
-        }
-    }
-
-    let all_exercised = saw_liveness && saw_dual_host && saw_claim_fence;
-    cc_assert_sometimes!(
-        all_exercised,
-        "kiln.fleet_cas.all_three_surfaces_exercised",
-        &json!({
-            "liveness": saw_liveness,
-            "dual_host": saw_dual_host,
-            "claim_fence": saw_claim_fence
-        })
-    );
-    oracle.record(
-        "kiln.fleet_cas.all_three_surfaces_exercised",
-        PropertyKind::Sometimes,
-        all_exercised,
-    );
-
-    cc_assert_reachable!(
-        "kiln.fleet_cas.harness_completed",
-        &json!({ "steps": steps })
-    );
-    oracle.record(
-        "kiln.fleet_cas.harness_completed",
-        PropertyKind::Reachable,
-        true,
-    );
-
-    (hasher.finalize().to_hex().to_string(), steps)
+    crate::run_multi_surface_chaos!(
+        entropy: entropy,
+        steps: steps,
+        oracle: oracle,
+        all_exercised: "kiln.fleet_cas.all_three_surfaces_exercised",
+        completed: "kiln.fleet_cas.harness_completed",
+        surfaces: [
+            ("liveness", exercise_builder_liveness),
+            ("dual_host", exercise_dual_host_cas_equivalence),
+            ("claim_fence", exercise_claim_fence_monotonic_epochs),
+        ]
+    )
 }
 
 #[cfg(test)]

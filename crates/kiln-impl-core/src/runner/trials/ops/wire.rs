@@ -1,5 +1,11 @@
 use alloc::string::ToString;
 
+#[derive(Clone, Copy)]
+enum DispatchRecordMode {
+    Start,
+    Reconcile,
+}
+
 impl super::super::AttemptLedger {
     /// Require a recorded transport start before any workflow is recorded for
     /// this attempt. Idempotent.
@@ -22,19 +28,24 @@ impl super::super::AttemptLedger {
         self.dispatch_started.contains(identity.as_str())
     }
 
-    /// Mark dispatch executed and record the provider workflow run.
-    ///
-    /// A reservation MUST exist first. Repeating the exact same observation is
-    /// idempotent. A conflicting run identity is refused rather than silently
-    /// replaced.
-    // r[impl kiln.implementation.dispatch] r[impl kiln.implementation.dispatch_reservation]
-    pub fn start_execution(
+    fn record_workflow_execution(
         &mut self,
         identity: &crate::types::ContentId,
         fence: u64,
         now_ms: u64,
         workflow: &crate::types::ExternalRef,
+        mode: DispatchRecordMode,
     ) -> crate::types::CoreResult<()> {
+        let (missing_reservation_message, conflict_message) = match mode {
+            DispatchRecordMode::Start => (
+                "dispatch requires a durable reservation before transport",
+                "attempt already records a different workflow execution",
+            ),
+            DispatchRecordMode::Reconcile => (
+                "dispatch reconciliation requires a durable reservation",
+                "reconciliation observed a different workflow execution",
+            ),
+        };
         self.require_phase(
             identity,
             fence,
@@ -52,23 +63,38 @@ impl super::super::AttemptLedger {
             return Err(super::refusal(
                 "implementation_dispatch_reservation_missing",
                 "attempt.dispatch",
-                "dispatch requires a durable reservation before transport",
+                missing_reservation_message,
             ));
         }
         match &attempt.workflow {
-            Some(existing) if existing == workflow => return Ok(()),
-            Some(_) => {
-                return Err(super::refusal(
-                    "implementation_dispatch_conflict",
-                    "attempt.workflow",
-                    "attempt already records a different workflow execution",
-                ));
+            Some(existing) if existing == workflow => Ok(()),
+            Some(_) => Err(super::refusal(
+                "implementation_dispatch_conflict",
+                "attempt.workflow",
+                conflict_message,
+            )),
+            None => {
+                attempt.workflow = Some(workflow.clone());
+                attempt.phase = super::super::AttemptPhase::Executing;
+                Ok(())
             }
-            None => {}
         }
-        attempt.workflow = Some(workflow.clone());
-        attempt.phase = super::super::AttemptPhase::Executing;
-        Ok(())
+    }
+
+    /// Mark dispatch executed and record the provider workflow run.
+    ///
+    /// A reservation MUST exist first. Repeating the exact same observation is
+    /// idempotent. A conflicting run identity is refused rather than silently
+    /// replaced.
+    // r[impl kiln.implementation.dispatch] r[impl kiln.implementation.dispatch_reservation]
+    pub fn start_execution(
+        &mut self,
+        identity: &crate::types::ContentId,
+        fence: u64,
+        now_ms: u64,
+        workflow: &crate::types::ExternalRef,
+    ) -> crate::types::CoreResult<()> {
+        self.record_workflow_execution(identity, fence, now_ms, workflow, DispatchRecordMode::Start)
     }
 
     /// Reconcile an ambiguous dispatch without a blind duplicate.
@@ -83,39 +109,13 @@ impl super::super::AttemptLedger {
         now_ms: u64,
         observed: &crate::types::ExternalRef,
     ) -> crate::types::CoreResult<()> {
-        self.require_phase(
+        self.record_workflow_execution(
             identity,
             fence,
             now_ms,
-            &[
-                super::super::AttemptPhase::Claimed,
-                super::super::AttemptPhase::Executing,
-            ],
-        )?;
-        observed.validate()?;
-        self.refuse_crossed_run(identity, observed)?;
-        self.require_bound_transport_start(identity)?;
-        let attempt = self.attempt_mut(identity)?;
-        if attempt.dispatch.is_none() {
-            return Err(super::refusal(
-                "implementation_dispatch_reservation_missing",
-                "attempt.dispatch",
-                "dispatch reconciliation requires a durable reservation",
-            ));
-        }
-        match &attempt.workflow {
-            None => {
-                attempt.workflow = Some(observed.clone());
-                attempt.phase = super::super::AttemptPhase::Executing;
-                Ok(())
-            }
-            Some(existing) if existing == observed => Ok(()),
-            Some(_) => Err(super::refusal(
-                "implementation_dispatch_conflict",
-                "attempt.workflow",
-                "reconciliation observed a different workflow execution",
-            )),
-        }
+            observed,
+            DispatchRecordMode::Reconcile,
+        )
     }
 
     /// Reserve transport before dispatch. True means recovery is mandatory.

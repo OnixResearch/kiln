@@ -217,6 +217,4 @@ fn is_commit_identity(reference: &crate::types::ExternalRef) -> bool {
         && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-pub(super) fn refusal(code: &str, field: &str, message: &str) -> crate::types::Diagnostic {
-    crate::types::Diagnostic::new(code, field, message)
-}
+pub(super) use crate::refusal;

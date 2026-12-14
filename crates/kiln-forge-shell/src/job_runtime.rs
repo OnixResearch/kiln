@@ -1195,6 +1195,207 @@ macro_rules! define_forge_job_git_runtime {
     };
 }
 
+/// Define a forge job profile struct with the standard bounded fields (plus
+/// optional forge-specific fields) and implement [`ForgeJobProfile`].
+#[macro_export]
+macro_rules! define_forge_job_profile {
+    (
+        schema: $schema:expr,
+        $(extra_fields: { $( $(#[$extra_meta:meta])* pub $extra_name:ident : $extra_ty:ty ),* $(,)? },)?
+        $(admit_extra: |$self_var:ident| $extra:block,)?
+    ) => {
+        #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct JobProfile {
+            pub schema_version: u32,
+            pub owner: String,
+            pub repository: String,
+            $( $( $(#[$extra_meta])* pub $extra_name: $extra_ty, )* )?
+            pub program_path: std::path::PathBuf,
+            pub args: Vec<String>,
+            pub environment: std::collections::BTreeMap<String, String>,
+            pub source_secret: Option<$crate::SecretReference>,
+            #[serde(deserialize_with = "kiln_ci_core::forge_adapter::deserialize_snapshot_limits")]
+            pub snapshot_limits: kiln_ci_core::source::GitSnapshotLimits,
+            pub maximum_transfer_bytes: usize,
+            pub acquisition_timeout_ms: u64,
+            pub command_timeout_ms: u64,
+            pub maximum_output_bytes: usize,
+            pub teardown_grace_ms: u64,
+        }
+
+        $crate::impl_forge_job_profile!(
+            JobProfile,
+            schema: $schema
+            $(, admit_extra: |$self_var| $extra)?
+        );
+    };
+}
+
+/// Define a [`SupervisorTransport`] backed by caller-supplied stream/listener
+/// primitives and detached-spawn hook so `kiln-forge-shell` stays portable.
+#[macro_export]
+macro_rules! define_lifeline_transport {
+    (
+        transport: $transport:ident,
+        stream_ty: $stream_ty:ty,
+        listener_ty: $listener_ty:ty,
+        bind: |$bind_path:ident| $bind_body:block,
+        connect: |$conn_path:ident| $conn_body:block,
+        spawn_detached: |$spawn_cmd:ident| $spawn_body:block $(,)?
+    ) => {
+        struct LifelineTransportStream($stream_ty);
+
+        impl std::io::Read for LifelineTransportStream {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0.read(buf)
+            }
+        }
+
+        impl std::io::Write for LifelineTransportStream {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.write(buf)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.0.flush()
+            }
+        }
+
+        impl $crate::job_runtime::LifelineStream for LifelineTransportStream {
+            fn set_read_timeout(
+                &self,
+                duration: Option<std::time::Duration>,
+            ) -> std::io::Result<()> {
+                self.0.set_read_timeout(duration)
+            }
+
+            fn try_clone(&self) -> std::io::Result<Self> {
+                self.0.try_clone().map(Self)
+            }
+
+            fn shutdown_write(&self) -> std::io::Result<()> {
+                self.0.shutdown(std::net::Shutdown::Write)
+            }
+
+            fn shutdown_both(&self) -> std::io::Result<()> {
+                self.0.shutdown(std::net::Shutdown::Both)
+            }
+        }
+
+        struct LifelineTransportListener($listener_ty);
+
+        impl $crate::job_runtime::LifelineListener for LifelineTransportListener {
+            type Stream = LifelineTransportStream;
+
+            fn accept_nonblocking(&self) -> std::io::Result<Self::Stream> {
+                self.0
+                    .accept()
+                    .map(|(stream, _)| LifelineTransportStream(stream))
+            }
+        }
+
+        struct $transport;
+
+        impl $crate::job_runtime::SupervisorTransport for $transport {
+            type Stream = LifelineTransportStream;
+            type Listener = LifelineTransportListener;
+
+            fn bind_listener(
+                &self,
+                $bind_path: &std::path::Path,
+            ) -> std::io::Result<Self::Listener> {
+                let listener: std::io::Result<$listener_ty> = $bind_body;
+                Ok(LifelineTransportListener(listener?))
+            }
+
+            fn connect_stream(
+                &self,
+                $conn_path: &std::path::Path,
+            ) -> std::io::Result<Self::Stream> {
+                let stream: std::io::Result<$stream_ty> = $conn_body;
+                Ok(LifelineTransportStream(stream?))
+            }
+
+            fn spawn_detached(
+                &self,
+                $spawn_cmd: &mut std::process::Command,
+            ) -> std::io::Result<std::process::Child> {
+                $spawn_body
+            }
+        }
+    };
+}
+
+/// Define an entire forge adapter `job` module surface (schema, `JobProfile`,
+/// lifeline transport, Git source acquisition runtime, re-exports, and
+/// `job_tests.rs` test hook) in one invocation.
+#[macro_export]
+macro_rules! define_forge_job_module {
+    (
+        prefix: $prefix:literal,
+        display_name: $display:literal,
+        forbidden_env_prefixes: $forbidden:expr,
+        provider_id: $provider_id:literal,
+        $(extra_fields: { $( $(#[$extra_meta:meta])* pub $extra_name:ident : $extra_ty:ty ),* $(,)? },)?
+        $(admit_extra: |$self_var:ident| $extra:block,)?
+        stream_ty: $stream_ty:ty,
+        listener_ty: $listener_ty:ty,
+        bind: |$bind_path:ident| $bind_body:block,
+        connect: |$conn_path:ident| $conn_body:block,
+        spawn_detached: |$spawn_cmd:ident| $spawn_body:block,
+        remote_url: |$url_profile:ident| $remote_url:block,
+        set_file_mode: |$mode_file:ident, $is_exec:ident| $set_mode:block $(,)?
+    ) => {
+        pub use kiln_ci_core::forge_adapter::{
+            JOB_SCHEMA_VERSION, JobOutcome, JobTermination, SourceContext,
+        };
+        pub use $crate::job_runtime::MAXIMUM_PROFILE_BYTES;
+        #[cfg(test)]
+        use std::collections::BTreeMap;
+        #[cfg(test)]
+        use std::path::PathBuf;
+        #[cfg(test)]
+        use kiln_ci_core::source::GitSnapshotLimits;
+        #[cfg(test)]
+        use $crate::job_runtime::execute_command;
+
+        const JOB_SCHEMA: $crate::job_runtime::JobSchema = $crate::job_schema!(
+            prefix: $prefix,
+            display_name: $display,
+            forbidden_env_prefixes: $forbidden,
+        );
+
+        $crate::define_forge_job_profile!(
+            schema: JOB_SCHEMA,
+            $(extra_fields: { $( $(#[$extra_meta])* pub $extra_name : $extra_ty ),* },)?
+            $(admit_extra: |$self_var| $extra,)?
+        );
+
+        $crate::define_lifeline_transport!(
+            transport: LifelineTransport,
+            stream_ty: $stream_ty,
+            listener_ty: $listener_ty,
+            bind: |$bind_path| $bind_body,
+            connect: |$conn_path| $conn_body,
+            spawn_detached: |$spawn_cmd| $spawn_body,
+        );
+
+        $crate::define_forge_job_git_runtime!(
+            schema: JOB_SCHEMA,
+            profile_ty: JobProfile,
+            provider_id: $provider_id,
+            transport: LifelineTransport,
+            remote_url: |$url_profile| $remote_url,
+            set_file_mode: |$mode_file, $is_exec| $set_mode,
+        );
+
+        #[cfg(test)]
+        #[path = "job_tests.rs"]
+        mod tests;
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use serde::{Deserialize, Serialize};

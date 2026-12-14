@@ -16,9 +16,7 @@ fn is_bounded_token(value: &str, maximum: usize) -> bool {
     !value.is_empty() && value.len() <= maximum && value.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
-fn refusal(code: &str, field: &str, message: &str) -> crate::types::Diagnostic {
-    crate::types::Diagnostic::new(code, field, message)
-}
+use crate::refusal;
 
 /// The agent holding a claim. All agents on one machine share its swarm
 /// account, so the tool and session distinguish them.

@@ -19,65 +19,27 @@ pub(super) fn work() -> crate::ImplementationWork {
 pub(super) fn make_attempt(work: &crate::ImplementationWork) -> crate::ImplementationAttempt {
     let handoff = handoff(work);
     let verification = verification(work, &handoff);
-    crate::ImplementationAttempt {
-        schema: crate::ATTEMPT_SCHEMA.to_string(),
-        identity: content('a'),
-        canonical_key: content('b'),
-        work_identity: work.identity().unwrap_or_else(|_| unreachable!()),
-        work_revision: work.revision,
-        base: work.base.clone(),
-        ordinal: 1,
-        fence: 4,
-        lease_until_ms: 100,
-        claimed_at_ms: 10,
-        ended_at_ms: Some(20),
-        phase: crate::AttemptPhase::Verified,
-        dispatch: None,
-        dispatch_request_binding: None,
-        workflow: Some(
+    crate::test_support::verified_attempt(
+        work,
+        handoff,
+        Some(
             crate::types::ExternalRef::new("lattice", "run", "one")
                 .unwrap_or_else(|_| unreachable!()),
         ),
-        candidate: Some(handoff.candidate.clone()),
-        handoff: Some(handoff),
-        verification: Some(verification),
-        publication: None,
-        metrics: None,
-        worker_observation: None,
-        verification_outcome: None,
-        failure: None,
-        cause: None,
-        superseded_by: None,
-        authority: None,
-    }
+        Some(verification),
+    )
 }
 
 fn handoff(work: &crate::ImplementationWork) -> crate::CandidateHandoff {
-    crate::CandidateHandoff {
-        schema: crate::CANDIDATE_HANDOFF_SCHEMA.to_string(),
-        work_identity: work.identity().unwrap_or_else(|_| unreachable!()),
-        work_revision: work.revision,
-        attempt_identity: content('a'),
-        fence: 4,
-        repository: work.repository.clone(),
-        base: work.base.clone(),
-        candidate: crate::types::ExternalRef::new("git", "commit", "candidate")
+    crate::test_support::sample_handoff(
+        work,
+        content('a'),
+        4,
+        crate::types::ExternalRef::new("git", "commit", "candidate")
             .unwrap_or_else(|_| unreachable!()),
-        tree: crate::types::ExternalRef::new("git", "tree", "tree")
-            .unwrap_or_else(|_| unreachable!()),
-        changed_paths: alloc::vec!["crates/src/lib.rs".to_string()],
-        acceptance_digest: crate::acceptance_digest(work).unwrap_or_else(|_| unreachable!()),
-        verification_profile: work.verification_profile.clone(),
-        toolchain: content('7'),
-        environment: content('8'),
-        evidence: alloc::vec![crate::CandidateEvidence {
-            identity: content('e'),
-            kind: crate::EvidenceKind::Check,
-            outcome: crate::EvidenceOutcome::Passed,
-            reference: crate::types::ExternalRef::new("kiln", "run", "candidate-check")
-                .unwrap_or_else(|_| unreachable!()),
-        }],
-    }
+        crate::types::ExternalRef::new("git", "tree", "tree").unwrap_or_else(|_| unreachable!()),
+        "crates/src/lib.rs",
+    )
 }
 
 fn verification(
@@ -122,34 +84,7 @@ fn attempt_stub(
     work: &crate::ImplementationWork,
     handoff: &crate::CandidateHandoff,
 ) -> crate::ImplementationAttempt {
-    crate::ImplementationAttempt {
-        schema: crate::ATTEMPT_SCHEMA.to_string(),
-        identity: content('a'),
-        canonical_key: content('b'),
-        work_identity: work.identity().unwrap_or_else(|_| unreachable!()),
-        work_revision: work.revision,
-        base: work.base.clone(),
-        ordinal: 1,
-        fence: 4,
-        lease_until_ms: 100,
-        claimed_at_ms: 10,
-        ended_at_ms: Some(20),
-        phase: crate::AttemptPhase::Verified,
-        dispatch: None,
-        dispatch_request_binding: None,
-        workflow: None,
-        candidate: Some(handoff.candidate.clone()),
-        handoff: Some(handoff.clone()),
-        verification: None,
-        publication: None,
-        metrics: None,
-        worker_observation: None,
-        verification_outcome: None,
-        failure: None,
-        cause: None,
-        superseded_by: None,
-        authority: None,
-    }
+    crate::test_support::verified_attempt(work, handoff.clone(), None, None)
 }
 
 pub(super) fn make_plan(

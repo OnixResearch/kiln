@@ -157,6 +157,4 @@ pub(super) fn missing_plan() -> crate::types::Diagnostic {
     )
 }
 
-pub(super) fn refusal(code: &str, field: &str, message: &str) -> crate::types::Diagnostic {
-    crate::types::Diagnostic::new(code, field, message)
-}
+pub(super) use crate::refusal;

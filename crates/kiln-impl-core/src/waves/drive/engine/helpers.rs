@@ -50,9 +50,7 @@ pub(super) fn is_valid_text(value: &str) -> bool {
         && !value.chars().any(char::is_control)
 }
 
-pub(super) fn refusal(code: &str, field: &str, message: &str) -> crate::types::Diagnostic {
-    crate::types::Diagnostic::new(code, field, message)
-}
+pub(super) use crate::refusal;
 
 pub(super) fn decision(
     operation: crate::waves::drive::schema::CampaignOperation,
