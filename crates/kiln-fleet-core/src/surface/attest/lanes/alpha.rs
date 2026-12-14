@@ -16,12 +16,7 @@ pub fn prove_project_enroll(
     checkout: Option<&str>,
 ) -> Result<VerifiedProjectEnroll, crate::surface::attest::ActionBlock> {
     auth.authorize_action(crate::tokens::ApiTokenAction::ProjectManage, None)?;
-    let repo = crate::wire_types::RepoSlug::parse(repository.trim()).map_err(|detail| {
-        crate::surface::attest::ActionBlock::InvalidInput {
-            field: "repository",
-            detail,
-        }
-    })?;
+    let repo = crate::surface::attest::primer::epsilon::parse_repo_slug(repository)?;
     let project = crate::surface::attest::primer::epsilon::validate_bounded_single_line(
         project, "project", 128,
     )?;
@@ -56,12 +51,7 @@ pub fn prove_project_remove(
     is_static: bool,
 ) -> Result<VerifiedProjectRemove, crate::surface::attest::ActionBlock> {
     auth.authorize_action(crate::tokens::ApiTokenAction::ProjectManage, None)?;
-    let repo = crate::wire_types::RepoSlug::parse(repository.trim()).map_err(|detail| {
-        crate::surface::attest::ActionBlock::InvalidInput {
-            field: "repository",
-            detail,
-        }
-    })?;
+    let repo = crate::surface::attest::primer::epsilon::parse_repo_slug(repository)?;
     if !is_enrolled {
         return Err(crate::surface::attest::ActionBlock::ProjectNotEnrolled);
     }
@@ -105,12 +95,9 @@ pub fn prove_projects_sync_cairns(
         }
     })?;
     let repo = match repository.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => Some(crate::wire_types::RepoSlug::parse(raw).map_err(|detail| {
-            crate::surface::attest::ActionBlock::InvalidInput {
-                field: "repository",
-                detail,
-            }
-        })?),
+        Some(raw) => Some(crate::surface::attest::primer::epsilon::parse_repo_slug(
+            raw,
+        )?),
         None => None,
     };
     Ok(crate::surface::attest::VerifiedAction::new(
@@ -144,26 +131,12 @@ pub fn prove_cairn_create(
     auth: &crate::surface::attest::CallerAuthContext<'_>,
     input: &CairnCreateInput<'_>,
 ) -> Result<VerifiedCairnCreate, crate::surface::attest::ActionBlock> {
-    let repo = crate::wire_types::RepoSlug::parse(input.repository.trim()).map_err(|detail| {
-        crate::surface::attest::ActionBlock::InvalidInput {
-            field: "repository",
-            detail,
-        }
-    })?;
-    auth.authorize_action(
-        crate::tokens::ApiTokenAction::CairnWrite,
-        Some(repo.as_str()),
+    let (repo, cid) = crate::surface::attest::primer::epsilon::prove_cairn_change_base(
+        auth,
+        input.repository,
+        input.change_id,
+        input.project_has_checkout,
     )?;
-    if !input.project_has_checkout {
-        return Err(crate::surface::attest::ActionBlock::ProjectMissingCheckout);
-    }
-    let cid =
-        crate::wire_types::CairnChangeId::parse(input.change_id.trim()).map_err(|detail| {
-            crate::surface::attest::ActionBlock::InvalidInput {
-                field: "change_id",
-                detail,
-            }
-        })?;
     if input.already_exists {
         return Err(crate::surface::attest::ActionBlock::CairnAlreadyExists);
     }

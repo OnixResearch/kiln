@@ -47,14 +47,7 @@ pub(super) fn valid_slurm_job_id(value: &str) -> Result<String, String> {
 }
 
 pub(super) fn valid_finalizer_id(value: &str) -> Result<String, String> {
-    if !value.is_empty()
-        && value.len() <= MAX_FINALIZER_ID_LEN
-        && value != "."
-        && value != ".."
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
+    if kiln_types::is_valid_segment(value, MAX_FINALIZER_ID_LEN) {
         Ok(value.to_owned())
     } else {
         Err("attempt_id must be a valid finalizer attempt identifier".to_owned())

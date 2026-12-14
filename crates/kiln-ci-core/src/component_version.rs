@@ -14,11 +14,7 @@ pub struct ComponentVersion {
 impl ComponentVersion {
     #[must_use]
     pub fn is_admissible(&self) -> bool {
-        valid_component_text(&self.name, DEFAULT_MAX_ID_BYTES)
-            && valid_component_text(&self.version, DEFAULT_MAX_ID_BYTES)
+        kiln_types::bounded_nonblank_text(&self.name, DEFAULT_MAX_ID_BYTES)
+            && kiln_types::bounded_nonblank_text(&self.version, DEFAULT_MAX_ID_BYTES)
     }
-}
-
-fn valid_component_text(value: &str, max_bytes: usize) -> bool {
-    !value.trim().is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control)
 }

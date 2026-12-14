@@ -100,20 +100,30 @@ impl BoundedText {
     }
 
     pub(crate) fn bounded(&self, max_bytes: impl ByteBound) -> bool {
-        !self.0.is_empty()
-            && max_bytes.within_len(self.0.len())
-            && !self.0.chars().any(char::is_control)
+        bounded_text(&self.0, max_bytes)
     }
+}
+
+/// Return `true` when `value` is non-empty, within `max_bytes`, and free of control characters.
+#[must_use]
+pub fn bounded_text(value: &str, max_bytes: impl ByteBound) -> bool {
+    !value.is_empty() && max_bytes.within_len(value.len()) && !value.chars().any(char::is_control)
+}
+
+/// Return `true` when `value` contains non-whitespace text, fits within `max_bytes`,
+/// and is free of control characters.
+#[must_use]
+pub fn bounded_nonblank_text(value: &str, max_bytes: impl ByteBound) -> bool {
+    !value.trim().is_empty()
+        && max_bytes.within_len(value.len())
+        && !value.chars().any(char::is_control)
 }
 
 /// Return `true` when `value` is non-empty, within `max_bytes`, trimmed of leading
 /// and trailing whitespace, and free of control characters.
 #[must_use]
 pub fn bounded_line(value: &str, max_bytes: impl ByteBound) -> bool {
-    !value.is_empty()
-        && max_bytes.within_len(value.len())
-        && value.trim() == value
-        && !value.chars().any(char::is_control)
+    bounded_text(value, max_bytes) && value.trim() == value
 }
 
 /// Validate that `value` satisfies [`bounded_line`], returning a structured [`crate::Diagnostic`] on failure.

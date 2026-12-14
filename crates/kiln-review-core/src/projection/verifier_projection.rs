@@ -874,7 +874,11 @@ fn projection_digest(
         "projection.schema",
         VERIFIER_PROJECTION_SCHEMA.as_bytes(),
     );
-    update_field(&mut hasher, "repository", full.repository.as_str().as_bytes());
+    update_field(
+        &mut hasher,
+        "repository",
+        full.repository.as_str().as_bytes(),
+    );
     update_external(&mut hasher, "base_revision", &full.base_revision);
     update_field(
         &mut hasher,
@@ -882,10 +886,18 @@ fn projection_digest(
         full.candidate_identity.as_str().as_bytes(),
     );
     match &full.candidate_facts_identity {
-        Some(id) => update_field(&mut hasher, "candidate_facts_identity", id.as_str().as_bytes()),
+        Some(id) => update_field(
+            &mut hasher,
+            "candidate_facts_identity",
+            id.as_str().as_bytes(),
+        ),
         None => update_field(&mut hasher, "candidate_facts_identity.none", b""),
     }
-    update_field(&mut hasher, "ceiling", ceiling.identity().as_str().as_bytes());
+    update_field(
+        &mut hasher,
+        "ceiling",
+        ceiling.identity().as_str().as_bytes(),
+    );
     update_field(&mut hasher, "audience", scope.audience().as_bytes());
     update_field(
         &mut hasher,
@@ -991,9 +1003,7 @@ fn projection_digest(
     finish(hasher)
 }
 
-fn valid_id(value: &str, max_bytes: usize) -> bool {
-    !value.trim().is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control)
-}
+use kiln_types::bounded_nonblank_text as valid_id;
 
 fn valid_multiline(value: &str, max_bytes: usize) -> bool {
     value.len() <= max_bytes
@@ -1005,19 +1015,19 @@ fn valid_multiline(value: &str, max_bytes: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiln_ci_core::authority_types::AuthorityProvenance;
     use crate::projection::authority::{
         CapabilityContext, EffectiveScopeFacts, SessionCapability, SnapshotRule, SourceGrant,
     };
+    use crate::projection::disclosure::{HandleKey, ScopedEnumeration, ScopedSelection, restrict};
     use crate::projection::{
         ComponentVersion, Coverage, EntryKind, GeneratedInputs, Mount, ProjectionDefinition,
         ProjectionFacts, ProjectionProfile, ProviderBinding, RepositoryEnrollment,
         RepositoryLocator, Selection, SourceCapability, SourceEntry, TargetProfile,
         admit_definition, admit_repositories, resolve,
     };
-    use crate::projection::disclosure::{HandleKey, ScopedEnumeration, ScopedSelection, restrict};
     use crate::types::ProviderProfileId;
     use alloc::vec;
+    use kiln_ci_core::authority_types::AuthorityProvenance;
 
     fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
         result.unwrap_or_else(|error| unreachable!("{error:?}"))
@@ -1123,8 +1133,7 @@ mod tests {
             ceiling,
             vec![
                 SourceGrant {
-                    path: ok(PathScope::from_path("projects/alpha", true)
-                        .ok_or("path")),
+                    path: ok(PathScope::from_path("projects/alpha", true).ok_or("path")),
                     operations: BTreeSet::from([
                         SourceViewOperation::Discover,
                         SourceViewOperation::ReadContent,
@@ -1283,7 +1292,10 @@ mod tests {
         ));
 
         assert_eq!(projected_one.affected_projects().len(), 1);
-        assert_eq!(nth(projected_one.affected_projects(), 0).project_id, "alpha");
+        assert_eq!(
+            nth(projected_one.affected_projects(), 0).project_id,
+            "alpha"
+        );
         assert_eq!(projected_one.test_cases().len(), 1);
         assert_eq!(nth(projected_one.test_cases(), 0).name, "alpha::unit_ok");
         assert_eq!(projected_one.log_chunks().len(), 1);
@@ -1292,9 +1304,15 @@ mod tests {
             "alpha compiled cleanly\n"
         );
         assert_eq!(projected_one.diagnostics().len(), 1);
-        assert_eq!(nth(projected_one.diagnostics(), 0).message, "unused variable");
+        assert_eq!(
+            nth(projected_one.diagnostics(), 0).message,
+            "unused variable"
+        );
         assert_eq!(projected_one.artifacts().len(), 1);
-        assert_eq!(nth(projected_one.artifacts(), 0).name, "alpha-test-report.json");
+        assert_eq!(
+            nth(projected_one.artifacts(), 0).name,
+            "alpha-test-report.json"
+        );
         assert_eq!(projected_one.visible_verdict(), VerificationVerdict::Passed);
         assert_eq!(
             projected_one.external_impact(),
@@ -1305,18 +1323,22 @@ mod tests {
         // Non-interference: add many more hidden projects, tests, logs, diagnostics, artifacts (all passing)
         // and mutate hidden project names and paths. Output MUST be byte-identical.
         let mut full_many_hidden_pass = full_one_hidden_pass.clone();
-        nth_mut(&mut full_many_hidden_pass.affected_projects, 1).project_id =
-            "zeta-renamed".into();
-        full_many_hidden_pass.affected_projects.push(ProjectVerification {
-            project_id: "gamma".into(),
-            scope: PathScope::from_path("projects/gamma", true).unwrap_or_else(|| unreachable!()),
-            verdict: VerificationVerdict::Passed,
-        });
-        full_many_hidden_pass.affected_projects.push(ProjectVerification {
-            project_id: "delta".into(),
-            scope: PathScope::root(),
-            verdict: VerificationVerdict::Passed,
-        });
+        nth_mut(&mut full_many_hidden_pass.affected_projects, 1).project_id = "zeta-renamed".into();
+        full_many_hidden_pass
+            .affected_projects
+            .push(ProjectVerification {
+                project_id: "gamma".into(),
+                scope: PathScope::from_path("projects/gamma", true)
+                    .unwrap_or_else(|| unreachable!()),
+                verdict: VerificationVerdict::Passed,
+            });
+        full_many_hidden_pass
+            .affected_projects
+            .push(ProjectVerification {
+                project_id: "delta".into(),
+                scope: PathScope::root(),
+                verdict: VerificationVerdict::Passed,
+            });
         for idx in 0..20 {
             full_many_hidden_pass.test_cases.push(TestCaseOutcome {
                 project_id: "gamma".into(),

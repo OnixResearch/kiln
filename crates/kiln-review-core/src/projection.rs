@@ -136,19 +136,7 @@ impl Findings {
 
     /// Sorted by code, field and message, so input order never changes them.
     fn into_sorted(self) -> Vec<Diagnostic> {
-        let mut diagnostics = self.0;
-        diagnostics
-            .sort_by(|a, b| (&a.code, &a.field, &a.message).cmp(&(&b.code, &b.field, &b.message)));
-        diagnostics.dedup();
-        if diagnostics.len() > MAX_DIAGNOSTICS {
-            diagnostics.truncate(MAX_DIAGNOSTICS);
-            diagnostics.push(Diagnostic::new(
-                "diagnostics_truncated",
-                "diagnostics",
-                "further diagnostics were omitted at the named bound",
-            ));
-        }
-        diagnostics
+        kiln_types::sort_and_bound_diagnostics(self.0, MAX_DIAGNOSTICS)
     }
 
     fn finish<T>(self, value: T) -> Result<T, Vec<Diagnostic>> {
@@ -173,9 +161,7 @@ fn shown(value: &str) -> String {
     rendered
 }
 
-fn valid_text(value: &str, max_bytes: usize) -> bool {
-    !value.trim().is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control)
-}
+use kiln_types::bounded_nonblank_text as valid_text;
 
 /// A canonical relative path without glob metacharacters.
 fn literal_path(value: &str) -> bool {
@@ -1687,7 +1673,8 @@ pub fn resolve(
                 field,
                 "generated destination must be a canonical relative path within the target bound",
             );
-        } else if !generated.generator.is_admissible() || generated.input_identity.validate().is_err()
+        } else if !generated.generator.is_admissible()
+            || generated.input_identity.validate().is_err()
         {
             findings.push(
                 "invalid_generated_entry",

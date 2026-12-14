@@ -1,6 +1,14 @@
 //! Interactive terminal window control endpoints (text, keys, interrupt)
 //! routed to either Herdr (`kiln-adapter-herdr`) or Rex (`kiln-adapter-rex`).
 
+struct WindowInputContext<'a> {
+    principal: &'a kiln_fleet_core::multi_user::PrincipalIdentity,
+    host: &'a str,
+    pane_id: &'a str,
+    request: &'a crate::http::Request,
+    now_ms: u64,
+}
+
 pub(in crate::gateway) enum WindowControlTarget {
     Herdr(crate::hc_connections::ScopedHcClient),
     Rex(kiln_adapter_rex::RexClient),
@@ -76,6 +84,60 @@ impl crate::gateway::core::Service {
             })
     }
 
+    fn execute_window_input<Req>(
+        &self,
+        ctx: WindowInputContext<'_>,
+        validate_herdr: impl FnOnce(&Req) -> Result<(), kiln_adapter_herdr::HerdrFailure>,
+        send_herdr: impl FnOnce(
+            &crate::hc_connections::ScopedHcClient,
+            &Req,
+        ) -> Result<(), kiln_adapter_herdr::HerdrFailure>,
+        validate_rex: impl FnOnce(&Req) -> Result<(), String>,
+        send_rex: impl FnOnce(
+            &kiln_adapter_rex::RexClient,
+            &Req,
+        ) -> Result<(), kiln_adapter_rex::RexFailure>,
+    ) -> Result<(String, Req), crate::gateway::core::ReplyErr>
+    where
+        Req: serde::de::DeserializeOwned,
+    {
+        let (connection_id, target) = self.validate_window_control_target(
+            ctx.principal,
+            ctx.host,
+            ctx.pane_id,
+            ctx.request.query.as_deref(),
+        )?;
+        let body: Req = crate::gateway::core::diag::parse_body(&ctx.request.body)?;
+        match target {
+            WindowControlTarget::Herdr(herdr) => {
+                if let Err(failure) = validate_herdr(&body) {
+                    return Err(crate::gateway::core::err_reply(
+                        400,
+                        "fleet_herdr_window_invalid",
+                        failure.detail,
+                    ));
+                }
+                self.check_pane_floor_control(ctx.principal, ctx.host, ctx.pane_id, ctx.now_ms)?;
+                send_herdr(&herdr, &body)
+                    .map_err(crate::gateway::core::diag::html::window_control_error)?;
+            }
+            WindowControlTarget::Rex(rex) => {
+                if let Err(msg) = validate_rex(&body) {
+                    return Err(crate::gateway::core::err_reply(
+                        400,
+                        "fleet_herdr_window_invalid",
+                        msg,
+                    ));
+                }
+                self.check_pane_floor_control(ctx.principal, ctx.host, ctx.pane_id, ctx.now_ms)?;
+                send_rex(&rex, &body)
+                    .map_err(crate::gateway::core::diag::html::rex_control_error)?;
+            }
+        }
+        self.pane_cache.invalidate_for(&connection_id, ctx.host);
+        Ok((connection_id, body))
+    }
+
     pub(in crate::gateway) fn send_herdr_window(
         &self,
         principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
@@ -84,47 +146,24 @@ impl crate::gateway::core::Service {
         request: &crate::http::Request,
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
-        let (connection_id, target) = self.validate_window_control_target(
-            principal,
-            host,
-            pane_id,
-            request.query.as_deref(),
-        )?;
-        let body: kiln_fleet_core::wire_types::WindowSendTextRequest =
-            crate::gateway::core::diag::parse_body(&request.body)?;
-        match target {
-            WindowControlTarget::Herdr(herdr) => {
-                if let Err(failure) = kiln_adapter_herdr::hc::validate_window_text(&body.text) {
-                    return Err(crate::gateway::core::err_reply(
-                        400,
-                        "fleet_herdr_window_invalid",
-                        failure.detail,
-                    ));
-                }
-                self.check_pane_floor_control(principal, host, pane_id, now_ms)?;
-                herdr
-                    .send_window_text(host, pane_id, &body.text)
-                    .map_err(crate::gateway::core::diag::html::window_control_error)?;
-            }
-            WindowControlTarget::Rex(rex) => {
-                if let Err(msg) = kiln_adapter_rex::validate_rex_text(&body.text) {
-                    return Err(crate::gateway::core::err_reply(
-                        400,
-                        "fleet_herdr_window_invalid",
-                        msg,
-                    ));
-                }
-                self.check_pane_floor_control(principal, host, pane_id, now_ms)?;
-                rex.send_block_text(host, pane_id, &body.text)
-                    .map_err(crate::gateway::core::diag::html::rex_control_error)?;
-            }
-        }
-        self.pane_cache.invalidate_for(&connection_id, host);
-        let actor = principal.display_name();
+        let (connection_id, body) = self
+            .execute_window_input::<kiln_fleet_core::wire_types::WindowSendTextRequest>(
+                WindowInputContext {
+                    principal,
+                    host,
+                    pane_id,
+                    request,
+                    now_ms,
+                },
+                |body| kiln_adapter_herdr::hc::validate_window_text(&body.text),
+                |herdr, body| herdr.send_window_text(host, pane_id, &body.text),
+                |body| kiln_adapter_rex::validate_rex_text(&body.text),
+                |rex, body| rex.send_block_text(host, pane_id, &body.text),
+            )?;
         crate::log::info(
             "api.herdr_window_sent",
             serde_json::json!({
-                "actor": actor,
+                "actor": principal.display_name(),
                 "connection": connection_id,
                 "machine": host,
                 "pane_id": pane_id,
@@ -149,47 +188,24 @@ impl crate::gateway::core::Service {
         request: &crate::http::Request,
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
-        let (connection_id, target) = self.validate_window_control_target(
-            principal,
-            host,
-            pane_id,
-            request.query.as_deref(),
-        )?;
-        let body: kiln_fleet_core::wire_types::WindowSendKeysRequest =
-            crate::gateway::core::diag::parse_body(&request.body)?;
-        match target {
-            WindowControlTarget::Herdr(herdr) => {
-                if let Err(failure) = kiln_adapter_herdr::hc::validate_window_keys(&body.keys) {
-                    return Err(crate::gateway::core::err_reply(
-                        400,
-                        "fleet_herdr_window_invalid",
-                        failure.detail,
-                    ));
-                }
-                self.check_pane_floor_control(principal, host, pane_id, now_ms)?;
-                herdr
-                    .send_window_keys(host, pane_id, &body.keys)
-                    .map_err(crate::gateway::core::diag::html::window_control_error)?;
-            }
-            WindowControlTarget::Rex(rex) => {
-                if let Err(msg) = kiln_adapter_rex::validate_rex_keys(&body.keys) {
-                    return Err(crate::gateway::core::err_reply(
-                        400,
-                        "fleet_herdr_window_invalid",
-                        msg,
-                    ));
-                }
-                self.check_pane_floor_control(principal, host, pane_id, now_ms)?;
-                rex.send_block_keys(host, pane_id, &body.keys)
-                    .map_err(crate::gateway::core::diag::html::rex_control_error)?;
-            }
-        }
-        self.pane_cache.invalidate_for(&connection_id, host);
-        let actor = principal.display_name();
+        let (connection_id, body) = self
+            .execute_window_input::<kiln_fleet_core::wire_types::WindowSendKeysRequest>(
+                WindowInputContext {
+                    principal,
+                    host,
+                    pane_id,
+                    request,
+                    now_ms,
+                },
+                |body| kiln_adapter_herdr::hc::validate_window_keys(&body.keys),
+                |herdr, body| herdr.send_window_keys(host, pane_id, &body.keys),
+                |body| kiln_adapter_rex::validate_rex_keys(&body.keys),
+                |rex, body| rex.send_block_keys(host, pane_id, &body.keys),
+            )?;
         crate::log::info(
             "api.herdr_window_keys",
             serde_json::json!({
-                "actor": actor,
+                "actor": principal.display_name(),
                 "connection": connection_id,
                 "machine": host,
                 "pane_id": pane_id,

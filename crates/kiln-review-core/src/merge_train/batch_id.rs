@@ -47,14 +47,14 @@ pub fn compute_batch_id(
 ) -> BatchId {
     let mut hasher = blake3::Hasher::new();
     hasher.update(BATCH_ID_DOMAIN);
-    hash_len_prefixed(&mut hasher, repository.as_bytes());
-    hash_len_prefixed(&mut hasher, target_branch.as_bytes());
-    hash_len_prefixed(&mut hasher, base_sha.as_bytes());
+    kiln_ci_core::preview::update_len_prefixed_le(&mut hasher, repository.as_bytes());
+    kiln_ci_core::preview::update_len_prefixed_le(&mut hasher, target_branch.as_bytes());
+    kiln_ci_core::preview::update_len_prefixed_le(&mut hasher, base_sha.as_bytes());
     hasher.update(&sequence.to_le_bytes());
     hasher.update(&(entries.len() as u64).to_le_bytes());
     for entry in entries {
         hasher.update(&entry.pr_number.to_le_bytes());
-        hash_len_prefixed(&mut hasher, entry.head_sha.as_bytes());
+        kiln_ci_core::preview::update_len_prefixed_le(&mut hasher, entry.head_sha.as_bytes());
     }
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(4 + BATCH_ID_DIGEST_BYTES * 2);
@@ -63,9 +63,4 @@ pub fn compute_batch_id(
         let _ = fmt::write(&mut hex, format_args!("{byte:02x}"));
     }
     BatchId(hex)
-}
-
-fn hash_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
-    hasher.update(&(bytes.len() as u64).to_le_bytes());
-    hasher.update(bytes);
 }

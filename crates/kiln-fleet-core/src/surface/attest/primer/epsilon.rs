@@ -156,3 +156,112 @@ pub(in crate::surface::attest) fn validate_attempt_state_active(
         _ => Ok(()),
     }
 }
+
+pub(in crate::surface::attest) fn parse_repo_slug(
+    raw: &str,
+) -> Result<crate::wire_types::RepoSlug, super::ActionBlock> {
+    crate::wire_types::RepoSlug::parse(raw.trim()).map_err(|detail| {
+        super::ActionBlock::InvalidInput {
+            field: "repository",
+            detail,
+        }
+    })
+}
+
+pub(in crate::surface::attest) fn parse_cairn_change_id(
+    raw: &str,
+    field: &'static str,
+) -> Result<crate::wire_types::CairnChangeId, super::ActionBlock> {
+    crate::wire_types::CairnChangeId::parse(raw.trim())
+        .map_err(|detail| super::ActionBlock::InvalidInput { field, detail })
+}
+
+pub(in crate::surface::attest) fn parse_hex_identity(
+    raw: &str,
+    field: &'static str,
+) -> Result<crate::wire_types::HexIdentity, super::ActionBlock> {
+    crate::wire_types::HexIdentity::parse(raw.trim())
+        .map_err(|detail| super::ActionBlock::InvalidInput { field, detail })
+}
+
+pub(in crate::surface::attest) fn parse_work_priority(
+    priority: u16,
+) -> Result<crate::wire_types::WorkPriority, super::ActionBlock> {
+    crate::wire_types::WorkPriority::from_u16(priority).map_err(|detail| {
+        super::ActionBlock::InvalidInput {
+            field: "priority",
+            detail,
+        }
+    })
+}
+
+pub(in crate::surface::attest) fn parse_attempt_budget(
+    budget_attempts: u32,
+) -> Result<crate::wire_types::AttemptBudget, super::ActionBlock> {
+    crate::wire_types::AttemptBudget::new(budget_attempts).map_err(|detail| {
+        super::ActionBlock::InvalidInput {
+            field: "budget_attempts",
+            detail,
+        }
+    })
+}
+
+pub(in crate::surface::attest) fn authorize_repo_action(
+    auth: &super::CallerAuthContext<'_>,
+    action: crate::tokens::ApiTokenAction,
+    repository: &str,
+) -> Result<crate::wire_types::RepoSlug, super::ActionBlock> {
+    let repo = parse_repo_slug(repository)?;
+    auth.authorize_action(action, Some(repo.as_str()))?;
+    Ok(repo)
+}
+
+pub(in crate::surface::attest) fn prove_cairn_change_base(
+    auth: &super::CallerAuthContext<'_>,
+    repository: &str,
+    change_id: &str,
+    project_has_checkout: bool,
+) -> Result<
+    (
+        crate::wire_types::RepoSlug,
+        crate::wire_types::CairnChangeId,
+    ),
+    super::ActionBlock,
+> {
+    let repo = authorize_repo_action(auth, crate::tokens::ApiTokenAction::CairnWrite, repository)?;
+    if !project_has_checkout {
+        return Err(super::ActionBlock::ProjectMissingCheckout);
+    }
+    let cid = parse_cairn_change_id(change_id, "change_id")?;
+    Ok((repo, cid))
+}
+
+pub(in crate::surface::attest) fn prove_active_cairn_change(
+    auth: &super::CallerAuthContext<'_>,
+    repository: &str,
+    change_id: &str,
+    project_has_checkout: bool,
+    archived: bool,
+) -> Result<
+    (
+        crate::wire_types::RepoSlug,
+        crate::wire_types::CairnChangeId,
+    ),
+    super::ActionBlock,
+> {
+    let (repo, cid) = prove_cairn_change_base(auth, repository, change_id, project_has_checkout)?;
+    if archived {
+        return Err(super::ActionBlock::CairnArchived);
+    }
+    Ok((repo, cid))
+}
+
+pub(in crate::surface::attest) fn prove_work_target(
+    auth: &super::CallerAuthContext<'_>,
+    work_id: &str,
+    repository: &str,
+) -> Result<(crate::wire_types::RepoSlug, crate::wire_types::HexIdentity), super::ActionBlock> {
+    let repo = authorize_repo_action(auth, crate::tokens::ApiTokenAction::WorkMutate, repository)?;
+    let work_id = parse_hex_identity(work_id, "work_id")?;
+    Ok((repo, work_id))
+}

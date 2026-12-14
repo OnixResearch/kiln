@@ -1,7 +1,8 @@
 //! Herdr error response mappers and standalone HTML console pointer responses.
 
-pub(in crate::gateway) fn window_read_error(
+fn herdr_window_error(
     failure: kiln_adapter_herdr::HerdrFailure,
+    is_control: bool,
 ) -> crate::http::Response {
     if failure.is_code(kiln_adapter_herdr::client::codes::PANE_NOT_FOUND) {
         crate::http::Response::error(
@@ -14,6 +15,18 @@ pub(in crate::gateway) fn window_read_error(
             503,
             "fleet_herdr_unavailable",
             "Herdr is unavailable on this host",
+        )
+    } else if is_control && failure.class == kiln_adapter_herdr::FailureClass::Rejected {
+        crate::http::Response::error(
+            400,
+            "fleet_herdr_window_rejected",
+            "Herdr rejected the window control request",
+        )
+    } else if is_control {
+        crate::http::Response::error(
+            502,
+            "fleet_herdr_window_control",
+            "Herdr returned an uncertain or invalid window control outcome",
         )
     } else {
         crate::http::Response::error(
@@ -24,38 +37,21 @@ pub(in crate::gateway) fn window_read_error(
     }
 }
 
+pub(in crate::gateway) fn window_read_error(
+    failure: kiln_adapter_herdr::HerdrFailure,
+) -> crate::http::Response {
+    herdr_window_error(failure, false)
+}
+
 pub(in crate::gateway) fn window_control_error(
     failure: kiln_adapter_herdr::HerdrFailure,
 ) -> crate::http::Response {
-    if failure.is_code(kiln_adapter_herdr::client::codes::PANE_NOT_FOUND) {
-        crate::http::Response::error(
-            404,
-            "fleet_herdr_window_unknown",
-            "window is not present on this host",
-        )
-    } else if failure.class == kiln_adapter_herdr::FailureClass::Unavailable {
-        crate::http::Response::error(
-            503,
-            "fleet_herdr_unavailable",
-            "Herdr is unavailable on this host",
-        )
-    } else if failure.class == kiln_adapter_herdr::FailureClass::Rejected {
-        crate::http::Response::error(
-            400,
-            "fleet_herdr_window_rejected",
-            "Herdr rejected the window control request",
-        )
-    } else {
-        crate::http::Response::error(
-            502,
-            "fleet_herdr_window_control",
-            "Herdr returned an uncertain or invalid window control outcome",
-        )
-    }
+    herdr_window_error(failure, true)
 }
 
-pub(in crate::gateway) fn rex_read_error(
+fn rex_window_error(
     failure: kiln_adapter_rex::RexFailure,
+    is_control: bool,
 ) -> crate::http::Response {
     match failure.class {
         kiln_adapter_rex::RexFailureClass::Unavailable => crate::http::Response::error(
@@ -70,10 +66,17 @@ pub(in crate::gateway) fn rex_read_error(
                     "fleet_herdr_window_unknown",
                     "Rex block is not present on this host",
                 )
+            } else if is_control {
+                crate::http::Response::error(400, "fleet_rex_window_rejected", failure.detail)
             } else {
                 crate::http::Response::error(502, "fleet_rex_window_read", failure.detail)
             }
         }
+        kiln_adapter_rex::RexFailureClass::Unknown if is_control => crate::http::Response::error(
+            502,
+            "fleet_rex_window_control",
+            "Rex returned an uncertain or timed-out window control outcome",
+        ),
         kiln_adapter_rex::RexFailureClass::Unknown => crate::http::Response::error(
             502,
             "fleet_rex_window_read",
@@ -82,32 +85,16 @@ pub(in crate::gateway) fn rex_read_error(
     }
 }
 
+pub(in crate::gateway) fn rex_read_error(
+    failure: kiln_adapter_rex::RexFailure,
+) -> crate::http::Response {
+    rex_window_error(failure, false)
+}
+
 pub(in crate::gateway) fn rex_control_error(
     failure: kiln_adapter_rex::RexFailure,
 ) -> crate::http::Response {
-    match failure.class {
-        kiln_adapter_rex::RexFailureClass::Unavailable => crate::http::Response::error(
-            503,
-            "fleet_rex_unavailable",
-            "Rex is unavailable on this host",
-        ),
-        kiln_adapter_rex::RexFailureClass::Rejected => {
-            if failure.detail.contains("not in this host's live inventory") {
-                crate::http::Response::error(
-                    404,
-                    "fleet_herdr_window_unknown",
-                    "Rex block is not present on this host",
-                )
-            } else {
-                crate::http::Response::error(400, "fleet_rex_window_rejected", failure.detail)
-            }
-        }
-        kiln_adapter_rex::RexFailureClass::Unknown => crate::http::Response::error(
-            502,
-            "fleet_rex_window_control",
-            "Rex returned an uncertain or timed-out window control outcome",
-        ),
-    }
+    rex_window_error(failure, true)
 }
 
 pub(in crate::gateway) fn herdr_error_response(

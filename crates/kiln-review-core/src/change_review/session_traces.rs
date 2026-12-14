@@ -54,15 +54,8 @@ pub struct RevisionSessionTraces {
     pub observation: SessionTraceStatus,
 }
 
-fn bounded_text(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_SESSION_TRACE_TEXT_BYTES
-        && value.trim() == value
-        && !value.chars().any(char::is_control)
-}
-
 fn metadata_valid(external_id: &str, host: Option<&str>) -> bool {
-    bounded_text(external_id)
+    kiln_types::bounded_line(external_id, MAX_SESSION_TRACE_TEXT_BYTES)
         && external_id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
@@ -70,7 +63,7 @@ fn metadata_valid(external_id: &str, host: Option<&str>) -> bool {
 }
 
 fn normalized_host_valid(host: &str) -> bool {
-    if !bounded_text(host) {
+    if !kiln_types::bounded_line(host, MAX_SESSION_TRACE_TEXT_BYTES) {
         return false;
     }
     if let Some(address) = host
@@ -106,7 +99,7 @@ fn trace_identity(
     external_id: &str,
     host: Option<&str>,
 ) -> ReviewResult<blake3::Hash> {
-    if !bounded_text(commit)
+    if !kiln_types::bounded_line(commit, MAX_SESSION_TRACE_TEXT_BYTES)
         || note_digest.validate().is_err()
         || !metadata_valid(external_id, host)
     {
@@ -123,18 +116,13 @@ fn trace_identity(
         "git_notes_traces",
         external_id,
     ] {
-        hash_field(&mut hasher, field.as_bytes());
+        kiln_ci_core::preview::update_len_prefixed_le(&mut hasher, field.as_bytes());
     }
-    hash_field(&mut hasher, &[u8::from(host.is_some())]);
+    kiln_ci_core::preview::update_len_prefixed_le(&mut hasher, &[u8::from(host.is_some())]);
     if let Some(host) = host {
-        hash_field(&mut hasher, host.as_bytes());
+        kiln_ci_core::preview::update_len_prefixed_le(&mut hasher, host.as_bytes());
     }
     Ok(hasher.finalize())
-}
-
-fn hash_field(hasher: &mut blake3::Hasher, bytes: &[u8]) {
-    hasher.update(&(bytes.len() as u64).to_le_bytes());
-    hasher.update(bytes);
 }
 
 impl SessionTraceIdentity {
@@ -166,7 +154,8 @@ impl SessionTraceIdentity {
 
 impl RevisionSessionTraces {
     pub fn validate_for(&self, commit: &str) -> ReviewResult<()> {
-        if self.commit != commit || !bounded_text(commit) {
+        if self.commit != commit || !kiln_types::bounded_line(commit, MAX_SESSION_TRACE_TEXT_BYTES)
+        {
             return fail(
                 "invalid_session_traces",
                 "session trace observation must name the exact revision",

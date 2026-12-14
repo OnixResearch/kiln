@@ -93,9 +93,6 @@ pub struct PreviewDescriptor {
 fn reject(code: &str, message: &str) -> Diagnostic {
     Diagnostic::new(code, "preview", message)
 }
-fn text(value: &str) -> bool {
-    !value.is_empty() && value.len() <= MAX_PREVIEW_TEXT && !value.chars().any(char::is_control)
-}
 #[must_use]
 pub fn store_path(path: &str) -> bool {
     let Some(name) = path.strip_prefix("/nix/store/") else {
@@ -128,7 +125,7 @@ pub fn validate_descriptor(descriptor: &PreviewDescriptor, now: u64) -> CoreResu
     let b = &d.binding;
     if ![&b.project, &b.repository, &b.revision]
         .into_iter()
-        .all(|s| text(s))
+        .all(|s| kiln_types::bounded_text(s, MAX_PREVIEW_TEXT))
         || ![
             b.run_id.as_str(),
             b.attempt_id.as_str(),
@@ -136,7 +133,7 @@ pub fn validate_descriptor(descriptor: &PreviewDescriptor, now: u64) -> CoreResu
             b.product.as_str(),
         ]
         .into_iter()
-        .all(text)
+        .all(|s| kiln_types::bounded_text(s, MAX_PREVIEW_TEXT))
         || !(kiln_types::is_ascii_hex_len(&b.revision, 40)
             || kiln_types::is_ascii_hex_len(&b.revision, 64))
     {
@@ -161,7 +158,7 @@ pub fn validate_descriptor(descriptor: &PreviewDescriptor, now: u64) -> CoreResu
         || !d.engine.supports_disposable_session
         || d.engine.guest_memory_bytes == 0
         || d.engine.guest_memory_bytes > 1024 * 1024 * 1024
-        || !text(d.engine.protocol.as_str())
+        || !kiln_types::bounded_text(d.engine.protocol.as_str(), MAX_PREVIEW_TEXT)
     {
         return Err(reject(
             "preview_engine",
@@ -210,7 +207,9 @@ pub fn validate_descriptor(descriptor: &PreviewDescriptor, now: u64) -> CoreResu
         || d.public_keys
             .windows(2)
             .any(|p| matches!(p, [first, second] if first >= second))
-        || d.public_keys.iter().any(|k| !text(k))
+        || d.public_keys
+            .iter()
+            .any(|k| !kiln_types::bounded_text(k, MAX_PREVIEW_TEXT))
     {
         return Err(reject(
             "preview_trust",
@@ -256,7 +255,9 @@ pub fn validate_runtime_closure(
                 .any(|p| matches!(p, [first, second] if first >= second))
             || m.signatures.is_empty()
             || m.signatures.len() > MAX_PREVIEW_KEYS
-            || m.signatures.iter().any(|s| !text(s))
+            || m.signatures
+                .iter()
+                .any(|s| !kiln_types::bounded_text(s, MAX_PREVIEW_TEXT))
         {
             return Err(reject(
                 "preview_member",
@@ -383,13 +384,17 @@ pub fn admit_preview(
     descriptor_identity(descriptor)
 }
 
+/// Feed a little-endian `u64`-length-prefixed byte slice into a BLAKE3 hasher.
+pub fn update_len_prefixed_le(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    hasher.update(&len.to_le_bytes());
+    hasher.update(bytes);
+}
+
 /// BLAKE3 over a versioned, length-framed canonical field sequence. No serialized
 /// copy is allocated; collection lengths distinguish nested/empty collections.
 pub fn descriptor_identity(d: &PreviewDescriptor) -> CoreResult<ContentId> {
-    fn put(h: &mut blake3::Hasher, value: &[u8]) {
-        h.update(&(value.len() as u64).to_le_bytes());
-        h.update(value);
-    }
+    use update_len_prefixed_le as put;
     fn number(h: &mut blake3::Hasher, value: u64) {
         put(h, &value.to_le_bytes());
     }

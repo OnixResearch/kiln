@@ -246,3 +246,40 @@ fn hex_validators_enforce_case_and_length_bounds() {
     assert!(!crate::is_ascii_hex_in_range("0123g567", 4, 8));
     assert!(!crate::is_ascii_hex_in_range("AbCd", 8, 4));
 }
+
+#[test]
+fn bounded_text_and_nonblank_validators_distinguish_whitespace_rules() {
+    assert!(crate::bounded_text(" ", 4));
+    assert!(crate::bounded_text(" ok ", 4));
+    assert!(!crate::bounded_text("", 4));
+    assert!(!crate::bounded_text("12345", 4));
+    assert!(!crate::bounded_text("a\nb", 8));
+
+    assert!(!crate::bounded_nonblank_text(" ", 4));
+    assert!(crate::bounded_nonblank_text(" ok ", 4));
+    assert!(!crate::bounded_nonblank_text("", 4));
+    assert!(!crate::bounded_nonblank_text("12345", 4));
+    assert!(!crate::bounded_nonblank_text("a\tb", 8));
+
+    assert!(!crate::bounded_line(" ", 4));
+    assert!(!crate::bounded_line(" ok ", 4));
+    assert!(crate::bounded_line("ok", 4));
+}
+
+#[test]
+fn sort_and_bound_diagnostics_orders_dedups_and_truncates() {
+    let input = alloc::vec![
+        crate::Diagnostic::new("b", "f2", "m2"),
+        crate::Diagnostic::new("a", "f1", "m1"),
+        crate::Diagnostic::new("a", "f1", "m1"),
+        crate::Diagnostic::new("c", "f3", "m3"),
+    ];
+    let sorted = crate::sort_and_bound_diagnostics(input, 2);
+    assert_eq!(sorted.len(), 3);
+    assert_eq!(sorted.first().map(|d| d.code.as_str()), Some("a"));
+    assert_eq!(sorted.get(1).map(|d| d.code.as_str()), Some("b"));
+    assert_eq!(
+        sorted.get(2).map(|d| d.code.as_str()),
+        Some("diagnostics_truncated")
+    );
+}

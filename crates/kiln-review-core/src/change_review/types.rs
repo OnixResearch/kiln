@@ -128,20 +128,14 @@ pub enum AuthorshipClass {
 impl AuthorshipClass {
     pub const ALL: [Self; 4] = [Self::Human, Self::Agent, Self::Mixed, Self::Undeclared];
 }
-fn authorship_text_valid(value: &str) -> bool {
-    !value.is_empty()
-        && value.trim() == value
-        && value.len() <= MAX_AUTHORSHIP_TEXT_BYTES
-        && !value.chars().any(char::is_control)
-}
 /// Reject empty, untrimmed, control-character or over-bound harness/model text.
 // r[impl kiln.review.authorship.scenario.invalid]
 pub fn validate_authorship(authorship: &Authorship) -> ReviewResult<()> {
     if let Authorship::Agent { harness, model } = authorship
-        && (!authorship_text_valid(harness)
+        && (!kiln_types::bounded_line(harness, MAX_AUTHORSHIP_TEXT_BYTES)
             || model
                 .as_deref()
-                .is_some_and(|model| !authorship_text_valid(model)))
+                .is_some_and(|model| !kiln_types::bounded_line(model, MAX_AUTHORSHIP_TEXT_BYTES)))
     {
         return fail(
             "invalid_authorship",

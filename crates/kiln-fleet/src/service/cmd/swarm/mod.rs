@@ -26,3 +26,29 @@ pub(super) fn handle(arguments: &[String]) -> Result<i32, super::args::Usage> {
         ))),
     }
 }
+
+pub(super) fn insert_opt_strings(
+    body: &mut serde_json::Value,
+    parsed: &super::args::Flags,
+    fields: &[(&str, &str)],
+) {
+    if let Some(object) = body.as_object_mut() {
+        for &(flag, key) in fields {
+            if let Some(value) = parsed.get(flag) {
+                object.insert((*key).into(), serde_json::json!(value));
+            }
+        }
+    }
+}
+
+pub(super) fn post_swarm(
+    parsed: &super::args::Flags,
+    suffix: &str,
+    body: serde_json::Value,
+) -> Result<i32, super::args::Usage> {
+    let path = format!(
+        "/v1/swarms/{}/{suffix}",
+        super::args::identity(parsed, "--swarm")?
+    );
+    super::transport::call(parsed, "POST", path, Some(body))
+}

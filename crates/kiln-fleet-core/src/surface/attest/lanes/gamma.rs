@@ -31,15 +31,10 @@ pub fn prove_cairn_promote(
     auth: &crate::surface::attest::CallerAuthContext<'_>,
     input: &CairnPromoteInput<'_>,
 ) -> Result<VerifiedCairnPromote, crate::surface::attest::ActionBlock> {
-    let repo = crate::wire_types::RepoSlug::parse(input.repository.trim()).map_err(|detail| {
-        crate::surface::attest::ActionBlock::InvalidInput {
-            field: "repository",
-            detail,
-        }
-    })?;
-    auth.authorize_action(
+    let repo = crate::surface::attest::primer::epsilon::authorize_repo_action(
+        auth,
         crate::tokens::ApiTokenAction::CairnWrite,
-        Some(repo.as_str()),
+        input.repository,
     )?;
     auth.authorize_action(
         crate::tokens::ApiTokenAction::WorkMutate,
@@ -51,13 +46,10 @@ pub fn prove_cairn_promote(
     if !input.is_dispatchable {
         return Err(crate::surface::attest::ActionBlock::ProjectObservedMode);
     }
-    let cid =
-        crate::wire_types::CairnChangeId::parse(input.change_id.trim()).map_err(|detail| {
-            crate::surface::attest::ActionBlock::InvalidInput {
-                field: "change_id",
-                detail,
-            }
-        })?;
+    let cid = crate::surface::attest::primer::epsilon::parse_cairn_change_id(
+        input.change_id,
+        "change_id",
+    )?;
     if input.archived {
         return Err(crate::surface::attest::ActionBlock::CairnArchived);
     }
@@ -67,19 +59,9 @@ pub fn prove_cairn_promote(
     if crate::cairn_dag::cairn_change_tasks_complete(input.task_done, input.task_total) {
         return Err(crate::surface::attest::ActionBlock::CairnTasksAlreadyCompleted);
     }
-    let priority = crate::wire_types::WorkPriority::from_u16(input.priority).map_err(|detail| {
-        crate::surface::attest::ActionBlock::InvalidInput {
-            field: "priority",
-            detail,
-        }
-    })?;
+    let priority = crate::surface::attest::primer::epsilon::parse_work_priority(input.priority)?;
     let budget_attempts =
-        crate::wire_types::AttemptBudget::new(input.budget_attempts).map_err(|detail| {
-            crate::surface::attest::ActionBlock::InvalidInput {
-                field: "budget_attempts",
-                detail,
-            }
-        })?;
+        crate::surface::attest::primer::epsilon::parse_attempt_budget(input.budget_attempts)?;
     Ok(crate::surface::attest::VerifiedAction::new(
         CairnPromotePayload {
             repository: repo,
@@ -105,32 +87,18 @@ pub fn prove_cairn_archive(
     project_has_checkout: bool,
     archived: bool,
 ) -> Result<VerifiedCairnArchive, crate::surface::attest::ActionBlock> {
-    let repo = crate::wire_types::RepoSlug::parse(repository.trim()).map_err(|detail| {
-        crate::surface::attest::ActionBlock::InvalidInput {
-            field: "repository",
-            detail,
-        }
-    })?;
-    auth.authorize_action(
-        crate::tokens::ApiTokenAction::CairnWrite,
-        Some(repo.as_str()),
-    )?;
-    if !project_has_checkout {
-        return Err(crate::surface::attest::ActionBlock::ProjectMissingCheckout);
-    }
-    let cid = crate::wire_types::CairnChangeId::parse(change_id.trim()).map_err(|detail| {
-        crate::surface::attest::ActionBlock::InvalidInput {
-            field: "change_id",
-            detail,
-        }
-    })?;
-    if archived {
-        return Err(crate::surface::attest::ActionBlock::CairnArchived);
-    }
+    let (repository, change_id) =
+        crate::surface::attest::primer::epsilon::prove_active_cairn_change(
+            auth,
+            repository,
+            change_id,
+            project_has_checkout,
+            archived,
+        )?;
     Ok(crate::surface::attest::VerifiedAction::new(
         CairnArchivePayload {
-            repository: repo,
-            change_id: cid,
+            repository,
+            change_id,
         },
     ))
 }

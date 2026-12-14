@@ -1,63 +1,108 @@
 //! Merge train, project enrollment, and Cairn lifecycle routes.
 
+const DELIVERY_STATIC_ROUTES: &[super::StaticRoute] = &[
+    super::StaticRoute::get("kiln_merge_train_status", "/v1/merge-train/status"),
+    super::StaticRoute::post(
+        "kiln_merge_train_enqueue",
+        "/v1/merge-train/enqueue",
+        &[
+            super::FieldCheck::U64("pr_number"),
+            super::FieldCheck::Str("repository"),
+            super::FieldCheck::Str("head_sha"),
+            super::FieldCheck::Str("author"),
+        ],
+    ),
+    super::StaticRoute::post(
+        "kiln_merge_train_dequeue",
+        "/v1/merge-train/dequeue",
+        &[super::FieldCheck::U64("pr_number")],
+    ),
+    super::StaticRoute::post("kiln_merge_train_pause", "/v1/merge-train/pause", &[]),
+    super::StaticRoute::post("kiln_merge_train_resume", "/v1/merge-train/resume", &[]),
+    super::StaticRoute::post(
+        "kiln_merge_train_reorder",
+        "/v1/merge-train/reorder",
+        &[
+            super::FieldCheck::U64("pr_number"),
+            super::FieldCheck::U64("new_position"),
+        ],
+    ),
+    super::StaticRoute::post("kiln_merge_train_flush", "/v1/merge-train/flush", &[]),
+    super::StaticRoute::get("kiln_projects", "/v1/projects"),
+    super::StaticRoute::post(
+        "kiln_project_enroll",
+        "/v1/projects/enroll",
+        &[super::FieldCheck::Str("repository")],
+    ),
+    super::StaticRoute::post(
+        "kiln_project_remove",
+        "/v1/projects/remove",
+        &[super::FieldCheck::Str("repository")],
+    ),
+    super::StaticRoute::post("kiln_projects_sync_cairns", "/v1/projects/sync-cairns", &[]),
+    super::StaticRoute::post(
+        "kiln_cairn_create",
+        "/v1/cairn/create",
+        &[
+            super::FieldCheck::Str("repository"),
+            super::FieldCheck::Str("change_id"),
+            super::FieldCheck::Str("request"),
+        ],
+    ),
+    super::StaticRoute::post(
+        "kiln_cairn_artifact",
+        "/v1/cairn/artifact",
+        &[
+            super::FieldCheck::Str("repository"),
+            super::FieldCheck::Str("change_id"),
+            super::FieldCheck::Str("artifact"),
+            super::FieldCheck::Str("content"),
+        ],
+    ),
+    super::StaticRoute::post(
+        "kiln_cairn_validate",
+        "/v1/cairn/validate",
+        &[
+            super::FieldCheck::Str("repository"),
+            super::FieldCheck::Str("change_id"),
+        ],
+    ),
+    super::StaticRoute::post(
+        "kiln_cairn_depend",
+        "/v1/cairn/depend",
+        &[
+            super::FieldCheck::Str("repository"),
+            super::FieldCheck::Str("change_id"),
+            super::FieldCheck::Str("dependency"),
+            super::FieldCheck::Str("action"),
+        ],
+    ),
+    super::StaticRoute::post(
+        "kiln_cairn_promote",
+        "/v1/cairn/promote",
+        &[
+            super::FieldCheck::Str("repository"),
+            super::FieldCheck::Str("change_id"),
+        ],
+    ),
+    super::StaticRoute::post(
+        "kiln_cairn_archive",
+        "/v1/cairn/archive",
+        &[
+            super::FieldCheck::Str("repository"),
+            super::FieldCheck::Str("change_id"),
+        ],
+    ),
+];
+
 pub(super) fn handle(
     name: &str,
     arguments: &serde_json::Value,
 ) -> Result<Option<super::super::DispatchRoute>, String> {
-    if let Some(route) = merge_and_projects(name, arguments)? {
+    if let Some(route) = super::dispatch_static(name, arguments, DELIVERY_STATIC_ROUTES)? {
         return Ok(Some(route));
     }
-    if let Some(route) = cairn_reads(name, arguments)? {
-        return Ok(Some(route));
-    }
-    cairn_mutations(name, arguments)
-}
-
-fn merge_and_projects(
-    name: &str,
-    arguments: &serde_json::Value,
-) -> Result<Option<super::super::DispatchRoute>, String> {
-    match name {
-        "kiln_merge_train_status" => super::json_get("/v1/merge-train/status".to_owned()),
-        "kiln_merge_train_enqueue" => {
-            super::super::check::require_u64(arguments, name, "pr_number")?;
-            super::super::check::require_str(arguments, name, "repository")?;
-            super::super::check::require_str(arguments, name, "head_sha")?;
-            super::super::check::require_str(arguments, name, "author")?;
-            super::json_post("/v1/merge-train/enqueue".to_owned(), arguments.clone())
-        }
-        "kiln_merge_train_dequeue" => {
-            super::super::check::require_u64(arguments, name, "pr_number")?;
-            super::json_post("/v1/merge-train/dequeue".to_owned(), arguments.clone())
-        }
-        "kiln_merge_train_pause" => {
-            super::json_post("/v1/merge-train/pause".to_owned(), arguments.clone())
-        }
-        "kiln_merge_train_resume" => {
-            super::json_post("/v1/merge-train/resume".to_owned(), arguments.clone())
-        }
-        "kiln_merge_train_reorder" => {
-            super::super::check::require_u64(arguments, name, "pr_number")?;
-            super::super::check::require_u64(arguments, name, "new_position")?;
-            super::json_post("/v1/merge-train/reorder".to_owned(), arguments.clone())
-        }
-        "kiln_merge_train_flush" => {
-            super::json_post("/v1/merge-train/flush".to_owned(), arguments.clone())
-        }
-        "kiln_projects" => super::json_get("/v1/projects".to_owned()),
-        "kiln_project_enroll" => {
-            super::super::check::require_str(arguments, name, "repository")?;
-            super::json_post("/v1/projects/enroll".to_owned(), arguments.clone())
-        }
-        "kiln_project_remove" => {
-            super::super::check::require_str(arguments, name, "repository")?;
-            super::json_post("/v1/projects/remove".to_owned(), arguments.clone())
-        }
-        "kiln_projects_sync_cairns" => {
-            super::json_post("/v1/projects/sync-cairns".to_owned(), arguments.clone())
-        }
-        _ => Ok(None),
-    }
+    cairn_reads(name, arguments)
 }
 
 fn cairn_reads(
@@ -98,50 +143,6 @@ fn cairn_reads(
                 "/v1/cairn/detail",
                 &query,
             ))
-        }
-        _ => Ok(None),
-    }
-}
-
-fn cairn_mutations(
-    name: &str,
-    arguments: &serde_json::Value,
-) -> Result<Option<super::super::DispatchRoute>, String> {
-    match name {
-        "kiln_cairn_create" => {
-            super::super::check::require_str(arguments, name, "repository")?;
-            super::super::check::require_str(arguments, name, "change_id")?;
-            super::super::check::require_str(arguments, name, "request")?;
-            super::json_post("/v1/cairn/create".to_owned(), arguments.clone())
-        }
-        "kiln_cairn_artifact" => {
-            super::super::check::require_str(arguments, name, "repository")?;
-            super::super::check::require_str(arguments, name, "change_id")?;
-            super::super::check::require_str(arguments, name, "artifact")?;
-            super::super::check::require_str(arguments, name, "content")?;
-            super::json_post("/v1/cairn/artifact".to_owned(), arguments.clone())
-        }
-        "kiln_cairn_validate" => {
-            super::super::check::require_str(arguments, name, "repository")?;
-            super::super::check::require_str(arguments, name, "change_id")?;
-            super::json_post("/v1/cairn/validate".to_owned(), arguments.clone())
-        }
-        "kiln_cairn_depend" => {
-            super::super::check::require_str(arguments, name, "repository")?;
-            super::super::check::require_str(arguments, name, "change_id")?;
-            super::super::check::require_str(arguments, name, "dependency")?;
-            super::super::check::require_str(arguments, name, "action")?;
-            super::json_post("/v1/cairn/depend".to_owned(), arguments.clone())
-        }
-        "kiln_cairn_promote" => {
-            super::super::check::require_str(arguments, name, "repository")?;
-            super::super::check::require_str(arguments, name, "change_id")?;
-            super::json_post("/v1/cairn/promote".to_owned(), arguments.clone())
-        }
-        "kiln_cairn_archive" => {
-            super::super::check::require_str(arguments, name, "repository")?;
-            super::super::check::require_str(arguments, name, "change_id")?;
-            super::json_post("/v1/cairn/archive".to_owned(), arguments.clone())
         }
         _ => Ok(None),
     }

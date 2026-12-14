@@ -677,12 +677,22 @@ impl crate::gateway::core::Service {
         c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
         self.require_leader_fence()?;
-        self.placement_submit(c.principal.machine.as_str(), c.request, c.now_ms)
+        self.placement_op(
+            super::PlacementOp::SplitSubmit,
+            c.principal.machine.as_str(),
+            c.request,
+            c.now_ms,
+        )
     }
 
     pub(super) fn d_place_move(&self, c: &super::DispatchCtx<'_>) -> crate::gateway::core::Handled {
         self.require_leader_fence()?;
-        self.move_submit(c.principal.machine.as_str(), c.request, c.now_ms)
+        self.placement_op(
+            super::PlacementOp::MoveSubmit,
+            c.principal.machine.as_str(),
+            c.request,
+            c.now_ms,
+        )
     }
 
     pub(super) fn d_place_guest_move(
@@ -690,7 +700,12 @@ impl crate::gateway::core::Service {
         c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
         self.require_leader_fence()?;
-        self.guest_move_submit(c.principal.machine.as_str(), c.request, c.now_ms)
+        self.guest_move_op(
+            super::GuestMoveOp::Submit,
+            c.principal.machine.as_str(),
+            c.request,
+            c.now_ms,
+        )
     }
 
     pub(super) fn d_scale_apply(

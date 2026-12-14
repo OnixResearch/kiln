@@ -48,9 +48,7 @@ pub const MAX_PROVIDER_TAG_BYTES: usize = 256;
 /// Maximum bytes for an opaque retention root identifier.
 pub const MAX_RETENTION_ROOT_ID_BYTES: usize = 256;
 
-fn valid_bounded_text(value: &str, max_bytes: usize) -> bool {
-    !value.trim().is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control)
-}
+use kiln_types::bounded_nonblank_text as valid_bounded_text;
 
 fn validate_object_digest(digest: &ContentId, bytes: &[u8]) -> CoreResult<()> {
     digest.validate()?;
@@ -270,11 +268,7 @@ fn compute_record_identity(envelope: &ManifestEnvelope) -> ContentId {
         "schema",
         MANIFEST_RECORD_IDENTITY_SCHEMA.as_bytes(),
     );
-    update_field(
-        &mut hasher,
-        "envelope_schema",
-        envelope.schema.as_bytes(),
-    );
+    update_field(&mut hasher, "envelope_schema", envelope.schema.as_bytes());
     update_field(
         &mut hasher,
         "repository",
@@ -735,7 +729,10 @@ pub struct EvictionPlan {
 }
 
 /// Pure admission of a single-record tier eviction.
-pub fn admit_eviction(policy: &EvictionPolicy, request: &EvictionRequest) -> CoreResult<EvictionPlan> {
+pub fn admit_eviction(
+    policy: &EvictionPolicy,
+    request: &EvictionRequest,
+) -> CoreResult<EvictionPlan> {
     policy.validate()?;
     let candidate = &request.candidate;
     candidate.manifest_identity.validate()?;
@@ -1436,8 +1433,12 @@ pub fn admit_broker_download(
         return Err(BrokerDenial::TicketInvalid);
     }
     if revocations.revoked_tickets.contains(&ticket.ticket_id)
-        || revocations.revoked_audiences.contains(&ticket.scope.audience)
-        || revocations.revoked_views.contains(&ticket.scope.view_binding)
+        || revocations
+            .revoked_audiences
+            .contains(&ticket.scope.audience)
+        || revocations
+            .revoked_views
+            .contains(&ticket.scope.view_binding)
         || ticket.scope.revocation_generation != revocations.revocation_generation
     {
         return Err(BrokerDenial::Revoked);
@@ -1445,7 +1446,8 @@ pub fn admit_broker_download(
     if ticket.scope.generation != revocations.current_generation {
         return Err(BrokerDenial::StaleGeneration);
     }
-    if request.audience != ticket.scope.audience || request.view_binding != ticket.scope.view_binding
+    if request.audience != ticket.scope.audience
+        || request.view_binding != ticket.scope.view_binding
     {
         return Err(BrokerDenial::OutOfScope);
     }
@@ -1579,7 +1581,11 @@ mod tests {
         ok(admit_definition(&def))
     }
 
-    fn sample_manifest() -> (ResolvedProjectionManifest, Vec<u8>, Vec<ManifestObjectBinding>) {
+    fn sample_manifest() -> (
+        ResolvedProjectionManifest,
+        Vec<u8>,
+        Vec<ManifestObjectBinding>,
+    ) {
         let repo = ok(admit_repositories(
             &[RepositoryEnrollment {
                 repository_id: "kiln".into(),
@@ -1672,7 +1678,12 @@ mod tests {
         assert!(admit_cas_write(&req, &TierRecordState::default(), false, 65_536).is_err());
 
         // Enabled S3 admits PutIfAbsent when Absent.
-        let plan = ok(admit_cas_write(&req, &TierRecordState::default(), true, 65_536));
+        let plan = ok(admit_cas_write(
+            &req,
+            &TierRecordState::default(),
+            true,
+            65_536,
+        ));
         let decision = apply_cas_write_outcome(
             &plan,
             &TierRecordState::default(),
@@ -1755,7 +1766,10 @@ mod tests {
         ) else {
             unreachable!("expected evicted");
         };
-        assert_eq!(plan_read_tier(&placement), Ok(ReadTierPlan::S3SecondaryReadback));
+        assert_eq!(
+            plan_read_tier(&placement),
+            Ok(ReadTierPlan::S3SecondaryReadback)
+        );
 
         with_s3.target_tier = StorageTier::S3Secondary;
         assert!(admit_eviction(&policy, &with_s3).is_err());

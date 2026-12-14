@@ -6,6 +6,99 @@ mod placement;
 mod queue;
 mod system;
 
+pub(super) enum FieldCheck {
+    Str(&'static str),
+    U64(&'static str),
+    Bool(&'static str),
+    Array(&'static str, &'static str),
+}
+
+pub(super) struct StaticRoute {
+    name: &'static str,
+    is_post: bool,
+    path: &'static str,
+    checks: &'static [FieldCheck],
+}
+
+impl StaticRoute {
+    pub(super) const fn get(name: &'static str, path: &'static str) -> Self {
+        Self {
+            name,
+            is_post: false,
+            path,
+            checks: &[],
+        }
+    }
+
+    pub(super) const fn post(
+        name: &'static str,
+        path: &'static str,
+        checks: &'static [FieldCheck],
+    ) -> Self {
+        Self {
+            name,
+            is_post: true,
+            path,
+            checks,
+        }
+    }
+}
+
+pub(super) fn check_fields(
+    arguments: &serde_json::Value,
+    name: &str,
+    checks: &[FieldCheck],
+) -> Result<(), String> {
+    for check in checks {
+        match *check {
+            FieldCheck::Str(key) => super::check::require_str(arguments, name, key)?,
+            FieldCheck::U64(key) => super::check::require_u64(arguments, name, key)?,
+            FieldCheck::Bool(key) => super::check::require_bool(arguments, name, key)?,
+            FieldCheck::Array(key, label) => {
+                super::check::require_array(arguments, name, key, label)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn dispatch_static(
+    name: &str,
+    arguments: &serde_json::Value,
+    routes: &[StaticRoute],
+) -> Result<Option<super::DispatchRoute>, String> {
+    let Some(route) = routes.iter().find(|entry| entry.name == name) else {
+        return Ok(None);
+    };
+    check_fields(arguments, name, route.checks)?;
+    if route.is_post {
+        json_post(route.path.to_owned(), arguments.clone())
+    } else {
+        json_get(route.path.to_owned())
+    }
+}
+
+pub(super) struct IdPostSpec {
+    pub(super) id_key: &'static str,
+    pub(super) validate_id: fn(&str) -> Result<String, String>,
+    pub(super) prefix: &'static str,
+    pub(super) suffix: &'static str,
+    pub(super) checks: &'static [FieldCheck],
+}
+
+pub(super) fn checked_id_post(
+    name: &str,
+    arguments: &serde_json::Value,
+    spec: IdPostSpec,
+) -> Result<Option<super::DispatchRoute>, String> {
+    let id = (spec.validate_id)(super::check::req_str(arguments, name, spec.id_key)?)?;
+    check_fields(arguments, name, spec.checks)?;
+    json_post(
+        format!("{}/{id}/{}", spec.prefix, spec.suffix),
+        super::check::strip_keys(arguments, &[spec.id_key]),
+    )
+}
+
 pub(super) fn json_get(path: String) -> Result<Option<super::DispatchRoute>, String> {
     Ok(Some(super::DispatchRoute::Json {
         method: "GET",

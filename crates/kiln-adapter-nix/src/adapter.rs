@@ -9,10 +9,10 @@ use kiln_ci_core::build::{
     BuildLogChunk, BuildLogReadRequest, BuildRebuildObservation, BuildStoreObjectObservation,
     RebuildCheck, admit_build_evaluation,
 };
-use kiln_types::{ContentId, Diagnostic, EffectId};
 use kiln_nix_store::derivation::{DerivationBounds, ExpectedOutput, admit};
 use kiln_nix_store::nar::{NarBounds, input_closure_identity};
 use kiln_provider_api::{BuildPort, InfrastructureFailure, PortFailure, PortResult};
+use kiln_types::{ContentId, Diagnostic, EffectId};
 
 use crate::mapping::{
     NormalizedBuild, gc_root_directory, log_identity, lower_request, normalize_realisation,
@@ -123,7 +123,10 @@ impl<R: NixBuildRuntime> NixBuildAdapter<R> {
 
     // r[impl kiln.nix_build.execution] r[impl kiln.nix_build.preflight]
     pub fn preflight(&mut self) -> PortResult<()> {
-        let invocation = preflight_invocation(&self.profile);
+        let invocation = nix_store_invocation(
+            &self.profile,
+            [OsString::from("--realise"), OsString::from("--dry-run")],
+        );
         match self.runtime.run(&invocation)? {
             NixBuildProcessOutput::Exited {
                 process_status: Some(0),
@@ -222,7 +225,15 @@ impl<R: NixBuildRuntime> NixBuildAdapter<R> {
         self.runtime
             .cleanup_gc_root_directory(&gc_root, self.profile.limits.max_gc_roots)?;
         self.runtime.prepare_gc_root_directory(&gc_root)?;
-        let invocation = invocation(&self.profile, &gc_root);
+        let invocation = nix_store_invocation(
+            &self.profile,
+            [
+                OsString::from("--add-root"),
+                gc_root.join("root").into_os_string(),
+                OsString::from("--indirect"),
+                OsString::from("--realise"),
+            ],
+        );
         let output = match cancellation {
             Some(cancellation) => self
                 .runtime
@@ -718,90 +729,13 @@ fn store_arguments(profile: &NixBuildProfile) -> Vec<OsString> {
         .unwrap_or_default()
 }
 
-fn preflight_invocation(profile: &NixBuildProfile) -> ProcessInvocation {
+fn nix_store_invocation(
+    profile: &NixBuildProfile,
+    extra_args: impl IntoIterator<Item = OsString>,
+) -> ProcessInvocation {
     let mut args = store_arguments(profile);
-    args.extend([
-        OsString::from("--realise"),
-        OsString::from("--dry-run"),
-        profile.runtime.derivation_path.clone().into_os_string(),
-    ]);
-    ProcessInvocation {
-        program: profile.runtime.nix_store_executable_path.clone(),
-        args,
-        current_dir: profile.runtime.home_base.clone(),
-        environment: vec![
-            (
-                OsString::from("HOME"),
-                profile.runtime.home_base.clone().into_os_string(),
-            ),
-            (
-                OsString::from("NIX_CONF_DIR"),
-                profile.runtime.home_base.clone().into_os_string(),
-            ),
-            (
-                OsString::from("NIX_CONFIG"),
-                OsString::from(PINNED_NIX_CONFIG),
-            ),
-        ],
-        limits: ExecutionLimits {
-            timeout_ms: profile.limits.timeout_milliseconds,
-            stdin_max_bytes: profile.limits.stdin_max_bytes,
-            stdout_max_bytes: profile.limits.max_result_bytes,
-            stderr_max_bytes: profile.limits.max_stderr_bytes,
-            poll_interval_ms: profile.limits.poll_interval_milliseconds,
-            teardown_timeout_ms: profile.limits.teardown_timeout_milliseconds,
-        },
-    }
-}
-
-fn invocation(profile: &NixBuildProfile, gc_root: &std::path::Path) -> ProcessInvocation {
-    let mut args = store_arguments(profile);
-    args.extend([
-        OsString::from("--add-root"),
-        gc_root.join("root").into_os_string(),
-        OsString::from("--indirect"),
-        OsString::from("--realise"),
-        profile.runtime.derivation_path.clone().into_os_string(),
-    ]);
-    ProcessInvocation {
-        program: profile.runtime.nix_store_executable_path.clone(),
-        args,
-        current_dir: profile.runtime.home_base.clone(),
-        environment: vec![
-            (
-                OsString::from("HOME"),
-                profile.runtime.home_base.clone().into_os_string(),
-            ),
-            (
-                OsString::from("NIX_CONF_DIR"),
-                profile.runtime.home_base.clone().into_os_string(),
-            ),
-            (
-                OsString::from("NIX_CONFIG"),
-                OsString::from(PINNED_NIX_CONFIG),
-            ),
-        ],
-        limits: ExecutionLimits {
-            timeout_ms: profile.limits.timeout_milliseconds,
-            stdin_max_bytes: profile.limits.stdin_max_bytes,
-            stdout_max_bytes: profile.limits.max_result_bytes,
-            stderr_max_bytes: profile.limits.max_stderr_bytes,
-            poll_interval_ms: profile.limits.poll_interval_milliseconds,
-            teardown_timeout_ms: profile.limits.teardown_timeout_milliseconds,
-        },
-    }
-}
-
-fn check_invocation(profile: &NixBuildProfile) -> ProcessInvocation {
-    let mut args = store_arguments(profile);
-    args.extend([
-        OsString::from("--realise"),
-        OsString::from("--check"),
-        // Keep a differing rebuild beside the realised output instead of
-        // discarding it; the build's own roots and outputs are untouched.
-        OsString::from("-K"),
-        profile.runtime.derivation_path.clone().into_os_string(),
-    ]);
+    args.extend(extra_args);
+    args.push(profile.runtime.derivation_path.clone().into_os_string());
     ProcessInvocation {
         program: profile.runtime.nix_store_executable_path.clone(),
         args,
@@ -842,7 +776,17 @@ fn attach_rebuild_check<R: NixBuildRuntime>(
     runtime: &mut R,
     observation: &mut BuildEvaluationObservation,
 ) {
-    let (status, log) = match runtime.run(&check_invocation(profile)) {
+    // Keep a differing rebuild beside the realised output instead of
+    // discarding it; the build's own roots and outputs are untouched.
+    let invocation = nix_store_invocation(
+        profile,
+        [
+            OsString::from("--realise"),
+            OsString::from("--check"),
+            OsString::from("-K"),
+        ],
+    );
+    let (status, log) = match runtime.run(&invocation) {
         Ok(NixBuildProcessOutput::Exited {
             process_status,
             stdout,

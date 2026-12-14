@@ -76,35 +76,27 @@ pub(super) fn spawn(rest: &[String]) -> Result<i32, super::super::args::Usage> {
         "model": super::super::args::required(&parsed, "--model")?,
         "brief": super::super::args::required(&parsed, "--brief")?,
     });
+    super::insert_opt_strings(
+        &mut body,
+        &parsed,
+        &[
+            ("--host", "host"),
+            ("--scope", "scope"),
+            ("--requester", "requester"),
+        ],
+    );
     if let Some(object) = body.as_object_mut() {
-        if let Some(host) = parsed.get("--host") {
-            object.insert("host".into(), serde_json::json!(host));
-        }
-        if let Some(scope) = parsed.get("--scope") {
-            object.insert("scope".into(), serde_json::json!(scope));
-        }
-        if let Some(requester) = parsed.get("--requester") {
-            object.insert("requester".into(), serde_json::json!(requester));
-        }
-        if parsed.contains_key("--attempt") {
-            object.insert(
-                "attempt".into(),
-                serde_json::json!(super::super::args::identity(&parsed, "--attempt")?),
-            );
-        }
-        if parsed.contains_key("--claim") {
-            object.insert(
-                "claim_identity".into(),
-                serde_json::json!(super::super::args::identity(&parsed, "--claim")?),
-            );
+        for (flag, key) in [("--attempt", "attempt"), ("--claim", "claim_identity")] {
+            if parsed.contains_key(flag) {
+                object.insert(
+                    key.into(),
+                    serde_json::json!(super::super::args::identity(&parsed, flag)?),
+                );
+            }
         }
     }
     super::super::args::insert_number(&mut body, &parsed, "--fence", "claim_fence")?;
-    let path = format!(
-        "/v1/swarms/{}/members",
-        super::super::args::identity(&parsed, "--swarm")?
-    );
-    super::super::transport::call(&parsed, "POST", path, Some(body))
+    super::post_swarm(&parsed, "members", body)
 }
 
 pub(super) fn member_state(rest: &[String]) -> Result<i32, super::super::args::Usage> {
@@ -128,11 +120,7 @@ pub(super) fn member_state(rest: &[String]) -> Result<i32, super::super::args::U
         "state": state_json,
     });
     super::super::args::insert_number(&mut body, &parsed, "--budget-draw", "budget_draw_delta")?;
-    let path = format!(
-        "/v1/swarms/{}/members",
-        super::super::args::identity(&parsed, "--swarm")?
-    );
-    super::super::transport::call(&parsed, "POST", path, Some(body))
+    super::post_swarm(&parsed, "members", body)
 }
 
 fn build_member_state_json(

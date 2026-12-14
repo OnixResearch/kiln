@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::{Alias, CoreResult, Diagnostic, ExternalRef, ProviderProfileId};
 
-use super::stream::{AttributeRowOutcome, RealizationKey, is_valid_nix_store_path, is_valid_sha256_hex, is_valid_system_token};
+use super::stream::{
+    AttributeRowOutcome, RealizationKey, is_valid_nix_store_path, is_valid_sha256_hex,
+    is_valid_system_token,
+};
 
 /// Canonical Nix store prefix used for logical store endpoints.
 pub const CANONICAL_NIX_STORE_DIR: &str = "/nix/store";
@@ -626,28 +629,21 @@ impl RealizationOutcome {
     }
 }
 
-fn is_valid_cache_uri(uri: &str) -> bool {
+fn is_valid_uri_with_schemes(uri: &str, schemes: &[&str]) -> bool {
     !uri.is_empty()
         && uri.len() <= MAX_STORE_URI_BYTES
         && !uri
             .bytes()
             .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
-        && (uri.starts_with("https://")
-            || uri.starts_with("http://")
-            || uri.starts_with("s3://")
-            || uri.starts_with("file:///"))
+        && schemes.iter().any(|scheme| uri.starts_with(scheme))
+}
+
+fn is_valid_cache_uri(uri: &str) -> bool {
+    is_valid_uri_with_schemes(uri, &["https://", "http://", "s3://", "file:///"])
 }
 
 fn is_valid_publish_cache_uri(uri: &str) -> bool {
-    !uri.is_empty()
-        && uri.len() <= MAX_STORE_URI_BYTES
-        && !uri
-            .bytes()
-            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
-        && (uri.starts_with("https://")
-            || uri.starts_with("s3://")
-            || uri.starts_with("ssh-ng://")
-            || uri.starts_with("file:///"))
+    is_valid_uri_with_schemes(uri, &["https://", "s3://", "ssh-ng://", "file:///"])
 }
 
 fn is_valid_key_or_signature(value: &str) -> bool {

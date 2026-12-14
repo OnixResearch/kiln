@@ -124,30 +124,49 @@ pub struct ClaimRenewPayload {
 }
 pub type VerifiedClaimRenew = crate::surface::attest::VerifiedAction<ClaimRenewPayload>;
 
+fn prove_open_claim(
+    auth: &crate::surface::attest::CallerAuthContext<'_>,
+    identity: &str,
+    fence: u64,
+    is_open: bool,
+    expiry: Option<(Option<u64>, u64)>,
+    holder_host: Option<&str>,
+) -> Result<crate::wire_types::HexIdentity, crate::surface::attest::ActionBlock> {
+    auth.authorize_action(crate::tokens::ApiTokenAction::ManageClaims, None)?;
+    let identity = crate::wire_types::HexIdentity::parse(identity.trim())
+        .map_err(|_| crate::surface::attest::ActionBlock::InvalidClaimIdentity)?;
+    if fence == 0 {
+        return Err(crate::surface::attest::ActionBlock::ClaimInvalidFence);
+    }
+    if !is_open {
+        return Err(crate::surface::attest::ActionBlock::ClaimNotOpen);
+    }
+    if let Some((Some(exp), now_ms)) = expiry
+        && exp <= now_ms
+    {
+        return Err(crate::surface::attest::ActionBlock::ClaimExpired);
+    }
+    if let Some(host) = holder_host
+        && !auth.holder_host_or_operator(host)
+    {
+        return Err(crate::surface::attest::ActionBlock::ClaimHolderMismatch);
+    }
+    Ok(identity)
+}
+
 /// Prove that renewing an open, unexpired claim is authorized and well-formed.
 pub fn prove_claim_renew(
     auth: &crate::surface::attest::CallerAuthContext<'_>,
     input: &ClaimRenewInput<'_>,
 ) -> Result<VerifiedClaimRenew, crate::surface::attest::ActionBlock> {
-    auth.authorize_action(crate::tokens::ApiTokenAction::ManageClaims, None)?;
-    let identity = crate::wire_types::HexIdentity::parse(input.identity.trim())
-        .map_err(|_| crate::surface::attest::ActionBlock::InvalidClaimIdentity)?;
-    if input.fence == 0 {
-        return Err(crate::surface::attest::ActionBlock::ClaimInvalidFence);
-    }
-    if !input.is_open {
-        return Err(crate::surface::attest::ActionBlock::ClaimNotOpen);
-    }
-    if let Some(exp) = input.expires_ms
-        && exp <= input.now_ms
-    {
-        return Err(crate::surface::attest::ActionBlock::ClaimExpired);
-    }
-    if let Some(host) = input.holder_host
-        && !auth.holder_host_or_operator(host)
-    {
-        return Err(crate::surface::attest::ActionBlock::ClaimHolderMismatch);
-    }
+    let identity = prove_open_claim(
+        auth,
+        input.identity,
+        input.fence,
+        input.is_open,
+        Some((input.expires_ms, input.now_ms)),
+        input.holder_host,
+    )?;
     Ok(crate::surface::attest::VerifiedAction::new(
         ClaimRenewPayload {
             identity,
@@ -171,20 +190,7 @@ pub fn prove_claim_release(
     is_open: bool,
     holder_host: Option<&str>,
 ) -> Result<VerifiedClaimRelease, crate::surface::attest::ActionBlock> {
-    auth.authorize_action(crate::tokens::ApiTokenAction::ManageClaims, None)?;
-    let identity = crate::wire_types::HexIdentity::parse(identity.trim())
-        .map_err(|_| crate::surface::attest::ActionBlock::InvalidClaimIdentity)?;
-    if fence == 0 {
-        return Err(crate::surface::attest::ActionBlock::ClaimInvalidFence);
-    }
-    if !is_open {
-        return Err(crate::surface::attest::ActionBlock::ClaimNotOpen);
-    }
-    if let Some(host) = holder_host
-        && !auth.holder_host_or_operator(host)
-    {
-        return Err(crate::surface::attest::ActionBlock::ClaimHolderMismatch);
-    }
+    let identity = prove_open_claim(auth, identity, fence, is_open, None, holder_host)?;
     Ok(crate::surface::attest::VerifiedAction::new(
         ClaimReleasePayload { identity, fence },
     ))

@@ -136,12 +136,7 @@ pub fn prove_merge_train_enqueue(
     if !input.reviewed {
         return Err(crate::surface::attest::ActionBlock::MergeTrainPrNotReviewed);
     }
-    let repo = crate::wire_types::RepoSlug::parse(input.repository.trim()).map_err(|detail| {
-        crate::surface::attest::ActionBlock::InvalidInput {
-            field: "repository",
-            detail,
-        }
-    })?;
+    let repo = crate::surface::attest::primer::epsilon::parse_repo_slug(input.repository)?;
     let target_branch = crate::surface::attest::primer::epsilon::validate_bounded_single_line(
         input.target_branch,
         "target_branch",

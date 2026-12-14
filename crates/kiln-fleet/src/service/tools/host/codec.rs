@@ -78,14 +78,7 @@ pub(super) fn valid_machine_label(value: &str) -> Result<String, String> {
 }
 
 pub(super) fn valid_path_id(value: &str, field: &str) -> Result<String, String> {
-    if !value.is_empty()
-        && value.len() <= 128
-        && value != "."
-        && value != ".."
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
+    if kiln_types::is_valid_segment(value, 128) {
         Ok(value.to_owned())
     } else {
         Err(format!("{field} must be a valid path identifier"))

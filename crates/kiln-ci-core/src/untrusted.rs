@@ -202,12 +202,6 @@ impl ApprovalRejection {
     }
 }
 
-fn bounded_text(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_APPROVER_TEXT_BYTES
-        && !value.chars().any(char::is_control)
-}
-
 impl UntrustedGate {
     pub fn new(
         reason: UntrustedReason,
@@ -304,7 +298,9 @@ pub fn decide_approval(
     if command.actor.authority != APPROVER_AUTHORITY {
         return Err(ApprovalRejection::Unauthorized);
     }
-    if !bounded_text(&command.actor.id) || !bounded_text(&command.actor.label) {
+    if !kiln_types::bounded_text(&command.actor.id, MAX_APPROVER_TEXT_BYTES)
+        || !kiln_types::bounded_text(&command.actor.label, MAX_APPROVER_TEXT_BYTES)
+    {
         return Err(ApprovalRejection::InvalidActor);
     }
     if command.run != run_id {
@@ -382,7 +378,8 @@ pub struct UntrustedProvenance {
 }
 impl UntrustedProvenance {
     pub fn admit(&self) -> bool {
-        valid_commit(&self.source_commit) && bounded_text(&self.approver_id)
+        valid_commit(&self.source_commit)
+            && kiln_types::bounded_text(&self.approver_id, MAX_APPROVER_TEXT_BYTES)
     }
 }
 

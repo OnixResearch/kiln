@@ -127,15 +127,10 @@ pub fn prove_work_admit(
     auth: &crate::surface::attest::CallerAuthContext<'_>,
     input: &WorkAdmitInput<'_>,
 ) -> Result<VerifiedWorkAdmit, crate::surface::attest::ActionBlock> {
-    let repo = crate::wire_types::RepoSlug::parse(input.repository.trim()).map_err(|detail| {
-        crate::surface::attest::ActionBlock::InvalidInput {
-            field: "repository",
-            detail,
-        }
-    })?;
-    auth.authorize_action(
+    let repo = crate::surface::attest::primer::epsilon::authorize_repo_action(
+        auth,
         crate::tokens::ApiTokenAction::WorkMutate,
-        Some(repo.as_str()),
+        input.repository,
     )?;
     if !input.is_enrolled_dispatchable {
         return Err(crate::surface::attest::ActionBlock::WorkRepositoryUnenrolled);
@@ -145,19 +140,9 @@ pub fn prove_work_admit(
         "title",
         256,
     )?;
-    let priority = crate::wire_types::WorkPriority::from_u16(input.priority).map_err(|detail| {
-        crate::surface::attest::ActionBlock::InvalidInput {
-            field: "priority",
-            detail,
-        }
-    })?;
+    let priority = crate::surface::attest::primer::epsilon::parse_work_priority(input.priority)?;
     let budget_attempts =
-        crate::wire_types::AttemptBudget::new(input.budget_attempts).map_err(|detail| {
-            crate::surface::attest::ActionBlock::InvalidInput {
-                field: "budget_attempts",
-                detail,
-            }
-        })?;
+        crate::surface::attest::primer::epsilon::parse_attempt_budget(input.budget_attempts)?;
     Ok(crate::surface::attest::VerifiedAction::new(
         WorkAdmitPayload {
             repository: repo,

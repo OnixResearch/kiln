@@ -179,14 +179,7 @@ pub(super) fn strict_bool_flag(flags: &Flags, name: &str) -> Result<Option<bool>
 }
 
 pub(super) fn safe_path_id(value: &str, label: &str) -> Result<String, Usage> {
-    if !value.is_empty()
-        && value.len() <= MAX_PATH_ID_LEN
-        && value != "."
-        && value != ".."
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
+    if kiln_types::is_valid_segment(value, MAX_PATH_ID_LEN) {
         Ok(value.to_owned())
     } else {
         Err(Usage(format!("{label} must be a valid path identifier")))

@@ -10,10 +10,7 @@ pub(super) fn handle(
     if let Some(route) = observability(name, arguments)? {
         return Ok(Some(route));
     }
-    if let Some(route) = machines(name, arguments)? {
-        return Ok(Some(route));
-    }
-    if let Some(route) = budgets_and_finalizers(name, arguments)? {
+    if let Some(route) = machines_and_finalizers(name, arguments)? {
         return Ok(Some(route));
     }
     claim_scope(name, arguments, resolve_fence)
@@ -63,93 +60,74 @@ fn observability(
     }
 }
 
-fn machines(
-    name: &str,
-    arguments: &serde_json::Value,
-) -> Result<Option<super::super::DispatchRoute>, String> {
-    match name {
-        "kiln_machines" => super::json_get("/v1/machines".to_owned()),
-        "kiln_machine_spec" => {
-            let machine = super::super::check::valid_machine(super::super::check::req_str(
-                arguments, name, "machine",
-            )?)?;
-            super::super::check::require_str(arguments, name, "target_rev")?;
-            super::super::check::require_str(arguments, name, "target_flake_ref")?;
-            super::json_post(
-                format!("/v1/machines/{machine}/spec"),
-                super::super::check::strip_keys(arguments, &["machine"]),
-            )
-        }
-        "kiln_machine_status" => {
-            let machine = super::super::check::valid_machine(super::super::check::req_str(
-                arguments, name, "machine",
-            )?)?;
-            super::super::check::require_u64(arguments, name, "observed_generation")?;
-            super::json_post(
-                format!("/v1/machines/{machine}/status"),
-                super::super::check::strip_keys(arguments, &["machine"]),
-            )
-        }
-        "kiln_machine_taints" => {
-            let machine = super::super::check::valid_machine(super::super::check::req_str(
-                arguments, name, "machine",
-            )?)?;
-            super::super::check::require_array(arguments, name, "taints", "an array")?;
-            super::json_post(
-                format!("/v1/machines/{machine}/taints"),
-                super::super::check::strip_keys(arguments, &["machine"]),
-            )
-        }
-        "kiln_machine_drain" => {
-            let machine = super::super::check::valid_machine(super::super::check::req_str(
-                arguments, name, "machine",
-            )?)?;
-            super::super::check::require_bool(arguments, name, "draining")?;
-            super::json_post(
-                format!("/v1/machines/{machine}/drain"),
-                super::super::check::strip_keys(arguments, &["machine"]),
-            )
-        }
-        _ => Ok(None),
-    }
-}
+const SYSTEM_STATIC_ROUTES: &[super::StaticRoute] = &[
+    super::StaticRoute::get("kiln_machines", "/v1/machines"),
+    super::StaticRoute::post(
+        "kiln_disruption_budgets_set",
+        "/v1/disruption-budgets",
+        &[super::FieldCheck::Array("disruption_budgets", "an array")],
+    ),
+];
 
-fn budgets_and_finalizers(
+fn machines_and_finalizers(
     name: &str,
     arguments: &serde_json::Value,
 ) -> Result<Option<super::super::DispatchRoute>, String> {
-    match name {
-        "kiln_disruption_budgets_set" => {
-            super::super::check::require_array(arguments, name, "disruption_budgets", "an array")?;
-            super::json_post("/v1/disruption-budgets".to_owned(), arguments.clone())
-        }
-        "kiln_finalizer_confirm" => {
-            let id = super::super::check::valid_finalizer_id(super::super::check::req_str(
-                arguments,
-                name,
-                "attempt_id",
-            )?)?;
-            super::super::check::require_str(arguments, name, "key")?;
-            super::json_post(
-                format!("/v1/finalizers/{id}/confirm"),
-                super::super::check::strip_keys(arguments, &["attempt_id"]),
-            )
-        }
-        "kiln_finalizer_force_clear" => {
-            let id = super::super::check::valid_finalizer_id(super::super::check::req_str(
-                arguments,
-                name,
-                "attempt_id",
-            )?)?;
-            super::super::check::require_str(arguments, name, "key")?;
-            super::super::check::require_str(arguments, name, "reason")?;
-            super::json_post(
-                format!("/v1/finalizers/{id}/force-clear"),
-                super::super::check::strip_keys(arguments, &["attempt_id"]),
-            )
-        }
-        _ => Ok(None),
+    if let Some(route) = super::dispatch_static(name, arguments, SYSTEM_STATIC_ROUTES)? {
+        return Ok(Some(route));
     }
+    let spec = match name {
+        "kiln_machine_spec" => super::IdPostSpec {
+            id_key: "machine",
+            validate_id: super::super::check::valid_machine,
+            prefix: "/v1/machines",
+            suffix: "spec",
+            checks: &[
+                super::FieldCheck::Str("target_rev"),
+                super::FieldCheck::Str("target_flake_ref"),
+            ],
+        },
+        "kiln_machine_status" => super::IdPostSpec {
+            id_key: "machine",
+            validate_id: super::super::check::valid_machine,
+            prefix: "/v1/machines",
+            suffix: "status",
+            checks: &[super::FieldCheck::U64("observed_generation")],
+        },
+        "kiln_machine_taints" => super::IdPostSpec {
+            id_key: "machine",
+            validate_id: super::super::check::valid_machine,
+            prefix: "/v1/machines",
+            suffix: "taints",
+            checks: &[super::FieldCheck::Array("taints", "an array")],
+        },
+        "kiln_machine_drain" => super::IdPostSpec {
+            id_key: "machine",
+            validate_id: super::super::check::valid_machine,
+            prefix: "/v1/machines",
+            suffix: "drain",
+            checks: &[super::FieldCheck::Bool("draining")],
+        },
+        "kiln_finalizer_confirm" => super::IdPostSpec {
+            id_key: "attempt_id",
+            validate_id: super::super::check::valid_finalizer_id,
+            prefix: "/v1/finalizers",
+            suffix: "confirm",
+            checks: &[super::FieldCheck::Str("key")],
+        },
+        "kiln_finalizer_force_clear" => super::IdPostSpec {
+            id_key: "attempt_id",
+            validate_id: super::super::check::valid_finalizer_id,
+            prefix: "/v1/finalizers",
+            suffix: "force-clear",
+            checks: &[
+                super::FieldCheck::Str("key"),
+                super::FieldCheck::Str("reason"),
+            ],
+        },
+        _ => return Ok(None),
+    };
+    super::checked_id_post(name, arguments, spec)
 }
 
 fn claim_scope(

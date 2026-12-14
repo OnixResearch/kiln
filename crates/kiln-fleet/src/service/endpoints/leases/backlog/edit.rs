@@ -48,6 +48,40 @@ impl crate::gateway::core::Service {
         ))
     }
 
+    fn mutate_work_item<Req>(
+        &self,
+        principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
+        id: &str,
+        body: &[u8],
+        pool: &mut crate::store::PooledImplementer,
+        event: &str,
+        mutate: impl FnOnce(
+            &mut kiln_implementer::Implementer,
+            &kiln_types::ContentId,
+            Req,
+        ) -> Result<
+            kiln_implementer::WorkMutationOutcome,
+            crate::gateway::core::ReplyErr,
+        >,
+    ) -> crate::gateway::core::Handled
+    where
+        Req: serde::de::DeserializeOwned,
+    {
+        let work_id = crate::gateway::core::diag::path_identity(id)?;
+        let parsed: Req = crate::gateway::core::diag::parse_body(body)?;
+        let implementer = crate::gateway::core::checked_out_mut(pool)?;
+        let repo = super::index::find_work_repository(implementer, &work_id)?;
+        self.authorize_principal(
+            principal,
+            kiln_fleet_core::tokens::ApiTokenAction::WorkMutate,
+            repo.as_deref(),
+        )?;
+        let actor = principal.display_name();
+        let out = mutate(implementer, &work_id, parsed)?;
+        self.propagate_work_meta(out.work_id.as_str(), out.new_work_id.as_str());
+        Ok(Self::work_mutation_response(event, &actor, out))
+    }
+
     pub(in crate::gateway) fn reprioritize_work(
         &self,
         principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
@@ -55,33 +89,27 @@ impl crate::gateway::core::Service {
         body: &[u8],
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
-        let work_id = crate::gateway::core::diag::path_identity(id)?;
-        let parsed: kiln_fleet_core::wire_types::WorkPriorityRequest =
-            crate::gateway::core::diag::parse_body(body)?;
         let mut pool = self.open("POST /v1/work/{id}/priority")?;
-        let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
-        let repo = super::index::find_work_repository(implementer, &work_id)?;
-        self.authorize_principal(
+        self.mutate_work_item(
             principal,
-            kiln_fleet_core::tokens::ApiTokenAction::WorkMutate,
-            repo.as_deref(),
-        )?;
-        if parsed.expected_rv.is_some() {
-            let current_rv = implementer
-                .fleet_head_rv()
-                .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
-            self.check_fleet_cas(parsed.expected_rv, current_rv)?;
-        }
-        let actor = principal.display_name();
-        let out = implementer
-            .reprioritize_work(&work_id, parsed.priority.as_u16(), now_ms)
-            .map_err(|error| crate::gateway::core::diag::mappers::work_mutation_error(&error))?;
-        self.propagate_work_meta(out.work_id.as_str(), out.new_work_id.as_str());
-        Ok(Self::work_mutation_response(
+            id,
+            body,
+            &mut pool,
             "api.work_reprioritized",
-            &actor,
-            out,
-        ))
+            |implementer, work_id, parsed: kiln_fleet_core::wire_types::WorkPriorityRequest| {
+                if parsed.expected_rv.is_some() {
+                    let current_rv = implementer
+                        .fleet_head_rv()
+                        .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
+                    self.check_fleet_cas(parsed.expected_rv, current_rv)?;
+                }
+                implementer
+                    .reprioritize_work(work_id, parsed.priority.as_u16(), now_ms)
+                    .map_err(|error| {
+                        crate::gateway::core::diag::mappers::work_mutation_error(&error).into()
+                    })
+            },
+        )
     }
 
     pub(in crate::gateway) fn reset_work_budget(
@@ -91,27 +119,21 @@ impl crate::gateway::core::Service {
         body: &[u8],
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
-        let work_id = crate::gateway::core::diag::path_identity(id)?;
-        let parsed: kiln_fleet_core::wire_types::WorkResetBudgetRequest =
-            crate::gateway::core::diag::parse_body(body)?;
         let mut pool = self.open("POST /v1/work/{id}/reset-budget")?;
-        let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
-        let repo = super::index::find_work_repository(implementer, &work_id)?;
-        self.authorize_principal(
+        self.mutate_work_item(
             principal,
-            kiln_fleet_core::tokens::ApiTokenAction::WorkMutate,
-            repo.as_deref(),
-        )?;
-        let actor = principal.display_name();
-        let out = implementer
-            .reset_work_budget(&work_id, parsed.add_attempts.get(), now_ms)
-            .map_err(|error| crate::gateway::core::diag::mappers::work_mutation_error(&error))?;
-        self.propagate_work_meta(out.work_id.as_str(), out.new_work_id.as_str());
-        Ok(Self::work_mutation_response(
+            id,
+            body,
+            &mut pool,
             "api.work_budget_reset",
-            &actor,
-            out,
-        ))
+            |implementer, work_id, parsed: kiln_fleet_core::wire_types::WorkResetBudgetRequest| {
+                implementer
+                    .reset_work_budget(work_id, parsed.add_attempts.get(), now_ms)
+                    .map_err(|error| {
+                        crate::gateway::core::diag::mappers::work_mutation_error(&error).into()
+                    })
+            },
+        )
     }
 
     pub(in crate::gateway) fn promote_work_fleet(
@@ -121,27 +143,21 @@ impl crate::gateway::core::Service {
         body: &[u8],
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
-        let work_id = crate::gateway::core::diag::path_identity(id)?;
-        let parsed: kiln_fleet_core::wire_types::WorkPromoteFleetRequest =
-            crate::gateway::core::diag::parse_body(body)?;
         let mut pool = self.open("POST /v1/work/{id}/promote-fleet")?;
-        let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
-        let repo = super::index::find_work_repository(implementer, &work_id)?;
-        self.authorize_principal(
+        self.mutate_work_item(
             principal,
-            kiln_fleet_core::tokens::ApiTokenAction::WorkMutate,
-            repo.as_deref(),
-        )?;
-        let actor = principal.display_name();
-        let out = implementer
-            .promote_work_fleet(&work_id, parsed.interactive, parsed.permitted_paths, now_ms)
-            .map_err(|error| crate::gateway::core::diag::mappers::work_mutation_error(&error))?;
-        self.propagate_work_meta(out.work_id.as_str(), out.new_work_id.as_str());
-        Ok(Self::work_mutation_response(
+            id,
+            body,
+            &mut pool,
             "api.work_promoted_fleet",
-            &actor,
-            out,
-        ))
+            |implementer, work_id, parsed: kiln_fleet_core::wire_types::WorkPromoteFleetRequest| {
+                implementer
+                    .promote_work_fleet(work_id, parsed.interactive, parsed.permitted_paths, now_ms)
+                    .map_err(|error| {
+                        crate::gateway::core::diag::mappers::work_mutation_error(&error).into()
+                    })
+            },
+        )
     }
 
     pub(in crate::gateway) fn cancel_work(

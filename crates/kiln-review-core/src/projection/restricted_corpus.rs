@@ -24,10 +24,10 @@ use super::{
     ProviderBinding, RepositoryEnrollment, RepositoryLocator, SourceCapability, SourceEntry,
     admit_definition, admit_repositories, resolve,
 };
+use crate::types::{ContentId, ExternalRef, ProviderProfileId};
 use kiln_ci_core::authority_types::{
     AuthorityCredential, AuthorityProfile, AuthorityProvenance, AuthoritySessionId,
 };
-use crate::types::{ContentId, ExternalRef, ProviderProfileId};
 
 /// `nickel export --format json config/fixtures/source-projection-restricted-positive.ncl`.
 const CORPUS_JSON: &str =

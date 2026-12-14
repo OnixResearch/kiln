@@ -658,17 +658,19 @@ fn declare<'a>(
                     Declaration::Fork { .. } => {
                         states.iter().all(|state| unchanged(origin, *state))
                     }
-                    Declaration::AliasChange { .. } | Declaration::MembershipChange { .. } => origin
-                        .destinations
-                        .iter()
-                        .zip(&states)
-                        .all(|(destination, state)| {
-                            if *destination == from.as_str() {
-                                state.is_none()
-                            } else {
-                                unchanged(origin, *state)
-                            }
-                        }),
+                    Declaration::AliasChange { .. } | Declaration::MembershipChange { .. } => {
+                        origin
+                            .destinations
+                            .iter()
+                            .zip(&states)
+                            .all(|(destination, state)| {
+                                if *destination == from.as_str() {
+                                    state.is_none()
+                                } else {
+                                    unchanged(origin, *state)
+                                }
+                            })
+                    }
                 };
                 if !copied || !shape {
                     findings.push(

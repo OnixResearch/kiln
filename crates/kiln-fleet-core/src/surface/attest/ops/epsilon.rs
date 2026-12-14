@@ -14,35 +14,16 @@ pub fn prove_work_reprioritize(
     current_priority: u8,
     target_priority: u16,
 ) -> Result<VerifiedWorkReprioritize, crate::surface::attest::ActionBlock> {
-    let repo = crate::wire_types::RepoSlug::parse(repository.trim()).map_err(|detail| {
-        crate::surface::attest::ActionBlock::InvalidInput {
-            field: "repository",
-            detail,
-        }
-    })?;
-    auth.authorize_action(
-        crate::tokens::ApiTokenAction::WorkMutate,
-        Some(repo.as_str()),
-    )?;
-    let work_id = crate::wire_types::HexIdentity::parse(work_id.trim()).map_err(|detail| {
-        crate::surface::attest::ActionBlock::InvalidInput {
-            field: "work_id",
-            detail,
-        }
-    })?;
-    let target = crate::wire_types::WorkPriority::from_u16(target_priority).map_err(|detail| {
-        crate::surface::attest::ActionBlock::InvalidInput {
-            field: "priority",
-            detail,
-        }
-    })?;
+    let (repository, work_id) =
+        crate::surface::attest::primer::epsilon::prove_work_target(auth, work_id, repository)?;
+    let target = crate::surface::attest::primer::epsilon::parse_work_priority(target_priority)?;
     if target.get() == current_priority {
         return Err(crate::surface::attest::ActionBlock::WorkPriorityUnchanged);
     }
     Ok(crate::surface::attest::VerifiedAction::new(
         WorkReprioritizePayload {
             work_id,
-            repository: repo,
+            repository,
             target_priority: target,
         },
     ))
@@ -63,22 +44,8 @@ pub fn prove_work_budget_reset(
     attempt_count: u32,
     budget_attempts: u32,
 ) -> Result<VerifiedWorkBudgetReset, crate::surface::attest::ActionBlock> {
-    let repo = crate::wire_types::RepoSlug::parse(repository.trim()).map_err(|detail| {
-        crate::surface::attest::ActionBlock::InvalidInput {
-            field: "repository",
-            detail,
-        }
-    })?;
-    auth.authorize_action(
-        crate::tokens::ApiTokenAction::WorkMutate,
-        Some(repo.as_str()),
-    )?;
-    let work_id = crate::wire_types::HexIdentity::parse(work_id.trim()).map_err(|detail| {
-        crate::surface::attest::ActionBlock::InvalidInput {
-            field: "work_id",
-            detail,
-        }
-    })?;
+    let (repository, work_id) =
+        crate::surface::attest::primer::epsilon::prove_work_target(auth, work_id, repository)?;
     if attempt_count.max(budget_attempts) >= crate::surface::attest::MAX_WORK_ATTEMPTS_BOUND {
         return Err(
             crate::surface::attest::ActionBlock::WorkBudgetAlreadyMaxed {
@@ -89,7 +56,7 @@ pub fn prove_work_budget_reset(
     Ok(crate::surface::attest::VerifiedAction::new(
         WorkBudgetResetPayload {
             work_id,
-            repository: repo,
+            repository,
         },
     ))
 }
@@ -107,26 +74,12 @@ pub fn prove_work_promote_fleet(
     work_id: &str,
     repository: &str,
 ) -> Result<VerifiedWorkPromoteFleet, crate::surface::attest::ActionBlock> {
-    let repo = crate::wire_types::RepoSlug::parse(repository.trim()).map_err(|detail| {
-        crate::surface::attest::ActionBlock::InvalidInput {
-            field: "repository",
-            detail,
-        }
-    })?;
-    auth.authorize_action(
-        crate::tokens::ApiTokenAction::WorkMutate,
-        Some(repo.as_str()),
-    )?;
-    let work_id = crate::wire_types::HexIdentity::parse(work_id.trim()).map_err(|detail| {
-        crate::surface::attest::ActionBlock::InvalidInput {
-            field: "work_id",
-            detail,
-        }
-    })?;
+    let (repository, work_id) =
+        crate::surface::attest::primer::epsilon::prove_work_target(auth, work_id, repository)?;
     Ok(crate::surface::attest::VerifiedAction::new(
         WorkPromoteFleetPayload {
             work_id,
-            repository: repo,
+            repository,
         },
     ))
 }
@@ -144,26 +97,12 @@ pub fn prove_work_cancel(
     work_id: &str,
     repository: &str,
 ) -> Result<VerifiedWorkCancel, crate::surface::attest::ActionBlock> {
-    let repo = crate::wire_types::RepoSlug::parse(repository.trim()).map_err(|detail| {
-        crate::surface::attest::ActionBlock::InvalidInput {
-            field: "repository",
-            detail,
-        }
-    })?;
-    auth.authorize_action(
-        crate::tokens::ApiTokenAction::WorkMutate,
-        Some(repo.as_str()),
-    )?;
-    let work_id = crate::wire_types::HexIdentity::parse(work_id.trim()).map_err(|detail| {
-        crate::surface::attest::ActionBlock::InvalidInput {
-            field: "work_id",
-            detail,
-        }
-    })?;
+    let (repository, work_id) =
+        crate::surface::attest::primer::epsilon::prove_work_target(auth, work_id, repository)?;
     Ok(crate::surface::attest::VerifiedAction::new(
         WorkCancelPayload {
             work_id,
-            repository: repo,
+            repository,
         },
     ))
 }

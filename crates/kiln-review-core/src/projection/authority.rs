@@ -31,12 +31,12 @@ use serde::{Deserialize, Serialize};
 
 use super::disclosure::OpaqueHandle;
 use super::{GLOB_CHARS, MAX_TARGET_PATH_BYTES, update_bool, update_external};
+use crate::monorepo::{finish, update_field, update_usize};
+use crate::types::{ContentId, CoreResult, DEFAULT_MAX_ID_BYTES, Diagnostic, ExternalRef};
 use kiln_ci_core::authority_types::{
     AttemptCurrentness, AuthorityProfile, AuthorityProvenance, AuthoritySessionId,
     ProtectedOperation,
 };
-use crate::monorepo::{finish, update_field, update_usize};
-use crate::types::{ContentId, CoreResult, DEFAULT_MAX_ID_BYTES, Diagnostic, ExternalRef};
 
 pub const SOURCE_AUTHORITY_COVERAGE_SCHEMA: &str = "kiln.source-authority-coverage.v1";
 pub const SOURCE_AUTHORITY_DECISION_SCHEMA: &str = "kiln.source-authority-decision.v1";

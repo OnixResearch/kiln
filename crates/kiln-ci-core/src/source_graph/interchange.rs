@@ -24,8 +24,8 @@ use super::{
     MAX_TEXT_BYTES, MembershipKind, Mint, PackageId, Provenance, RevisionId, SourceGraph,
     check_identity, minted, refuse, valid_name, valid_text,
 };
-use crate::monorepo::{finish, update_field, update_usize};
 use crate::component_version::ComponentVersion;
+use crate::monorepo::{finish, update_field, update_usize};
 use crate::types::{ContentId, Diagnostic, ExternalRef};
 
 /// Schema of an admitted [`GraphLayout`] identity.

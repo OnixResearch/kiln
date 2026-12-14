@@ -26,29 +26,13 @@ pub fn prove_cairn_artifact_update(
     auth: &crate::surface::attest::CallerAuthContext<'_>,
     input: &CairnArtifactUpdateInput<'_>,
 ) -> Result<VerifiedCairnArtifactUpdate, crate::surface::attest::ActionBlock> {
-    let repo = crate::wire_types::RepoSlug::parse(input.repository.trim()).map_err(|detail| {
-        crate::surface::attest::ActionBlock::InvalidInput {
-            field: "repository",
-            detail,
-        }
-    })?;
-    auth.authorize_action(
-        crate::tokens::ApiTokenAction::CairnWrite,
-        Some(repo.as_str()),
+    let (repo, cid) = crate::surface::attest::primer::epsilon::prove_active_cairn_change(
+        auth,
+        input.repository,
+        input.change_id,
+        input.project_has_checkout,
+        input.archived,
     )?;
-    if !input.project_has_checkout {
-        return Err(crate::surface::attest::ActionBlock::ProjectMissingCheckout);
-    }
-    let cid =
-        crate::wire_types::CairnChangeId::parse(input.change_id.trim()).map_err(|detail| {
-            crate::surface::attest::ActionBlock::InvalidInput {
-                field: "change_id",
-                detail,
-            }
-        })?;
-    if input.archived {
-        return Err(crate::surface::attest::ActionBlock::CairnArchived);
-    }
     let artifact_norm = input.artifact.trim().to_ascii_lowercase();
     if !matches!(artifact_norm.as_str(), "proposal" | "design" | "tasks") {
         return Err(crate::surface::attest::ActionBlock::InvalidInput {
@@ -86,32 +70,18 @@ pub fn prove_cairn_validate(
     project_has_checkout: bool,
     archived: bool,
 ) -> Result<VerifiedCairnValidate, crate::surface::attest::ActionBlock> {
-    let repo = crate::wire_types::RepoSlug::parse(repository.trim()).map_err(|detail| {
-        crate::surface::attest::ActionBlock::InvalidInput {
-            field: "repository",
-            detail,
-        }
-    })?;
-    auth.authorize_action(
-        crate::tokens::ApiTokenAction::CairnWrite,
-        Some(repo.as_str()),
-    )?;
-    if !project_has_checkout {
-        return Err(crate::surface::attest::ActionBlock::ProjectMissingCheckout);
-    }
-    let cid = crate::wire_types::CairnChangeId::parse(change_id.trim()).map_err(|detail| {
-        crate::surface::attest::ActionBlock::InvalidInput {
-            field: "change_id",
-            detail,
-        }
-    })?;
-    if archived {
-        return Err(crate::surface::attest::ActionBlock::CairnArchived);
-    }
+    let (repository, change_id) =
+        crate::surface::attest::primer::epsilon::prove_active_cairn_change(
+            auth,
+            repository,
+            change_id,
+            project_has_checkout,
+            archived,
+        )?;
     Ok(crate::surface::attest::VerifiedAction::new(
         CairnValidatePayload {
-            repository: repo,
-            change_id: cid,
+            repository,
+            change_id,
         },
     ))
 }
@@ -213,33 +183,16 @@ pub fn prove_cairn_depend(
     auth: &crate::surface::attest::CallerAuthContext<'_>,
     input: &CairnDependInput<'_>,
 ) -> Result<VerifiedCairnDepend, crate::surface::attest::ActionBlock> {
-    let repo = crate::wire_types::RepoSlug::parse(input.repository.trim()).map_err(|detail| {
-        crate::surface::attest::ActionBlock::InvalidInput {
-            field: "repository",
-            detail,
-        }
-    })?;
-    auth.authorize_action(
-        crate::tokens::ApiTokenAction::CairnWrite,
-        Some(repo.as_str()),
+    let (repo, cid) = crate::surface::attest::primer::epsilon::prove_cairn_change_base(
+        auth,
+        input.repository,
+        input.change_id,
+        input.project_has_checkout,
     )?;
-    if !input.project_has_checkout {
-        return Err(crate::surface::attest::ActionBlock::ProjectMissingCheckout);
-    }
-    let cid =
-        crate::wire_types::CairnChangeId::parse(input.change_id.trim()).map_err(|detail| {
-            crate::surface::attest::ActionBlock::InvalidInput {
-                field: "change_id",
-                detail,
-            }
-        })?;
-    let dep =
-        crate::wire_types::CairnChangeId::parse(input.dependency.trim()).map_err(|detail| {
-            crate::surface::attest::ActionBlock::InvalidInput {
-                field: "dependency",
-                detail,
-            }
-        })?;
+    let dep = crate::surface::attest::primer::epsilon::parse_cairn_change_id(
+        input.dependency,
+        "dependency",
+    )?;
     if input.archived {
         return Err(crate::surface::attest::ActionBlock::CairnArchived);
     }

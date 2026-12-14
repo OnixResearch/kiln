@@ -243,7 +243,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn replay_limits_and_bounded_json_enforce_bounds() {
+    fn replay_limits_and_bounded_json_enforce_bounds() -> Result<(), ReplayCodecError> {
         let valid = ReplayStoreLimits {
             maximum_runs: 10,
             maximum_deliveries: 20,
@@ -272,21 +272,22 @@ mod tests {
             source: String::from("a"),
             target: String::from("b"),
         };
-        let encoded = encode_bounded_json(&edge, 64).expect("fits in bound");
+        let encoded = encode_bounded_json(&edge, 64)?;
         assert_eq!(
             encode_bounded_json(&edge, 4),
             Err(ReplayCodecError::ExceedsBound)
         );
-        let decoded: ConfigEdge = decode_bounded_json(&encoded, 64).expect("decodes");
+        let decoded: ConfigEdge = decode_bounded_json(&encoded, 64)?;
         assert_eq!(decoded, edge);
         assert_eq!(
             decode_bounded_json::<ConfigEdge>(&encoded, 4),
             Err(ReplayCodecError::ExceedsBound)
         );
+        Ok(())
     }
 
     #[test]
-    fn run_phase_and_job_outcome_semantics_hold() {
+    fn run_phase_and_job_outcome_semantics_hold() -> Result<(), kiln_types::Diagnostic> {
         assert_eq!(RunPhase::Queued.as_str(), "queued");
         assert_eq!(RunPhase::DispatchReserved.as_str(), "dispatch_reserved");
         assert_eq!(RunPhase::Active.as_str(), "active");
@@ -296,8 +297,7 @@ mod tests {
 
         let tree = ContentId::from_blake3_hex(String::from(
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-        ))
-        .expect("valid content id");
+        ))?;
         let ok = JobOutcome {
             revision: String::from("abc"),
             canonical_tree: tree.clone(),
@@ -313,5 +313,6 @@ mod tests {
             termination: JobTermination::TimedOut,
         };
         assert!(!fail.successful());
+        Ok(())
     }
 }

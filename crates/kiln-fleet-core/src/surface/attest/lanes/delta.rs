@@ -62,12 +62,7 @@ fn parse_dag_root_and_agent(
         .filter(|s| !s.is_empty())
     {
         Some(raw) => Some(
-            crate::wire_types::CairnChangeId::parse(raw).map_err(|detail| {
-                crate::surface::attest::ActionBlock::InvalidInput {
-                    field: "root_change_id",
-                    detail,
-                }
-            })?,
+            crate::surface::attest::primer::epsilon::parse_cairn_change_id(raw, "root_change_id")?,
         ),
         None => None,
     };
@@ -86,15 +81,10 @@ pub(super) fn validate_dag_common(
     auth: &crate::surface::attest::CallerAuthContext<'_>,
     input: &SlurmCairnDagInput<'_>,
 ) -> Result<ValidatedDagCommon, crate::surface::attest::ActionBlock> {
-    let repo = crate::wire_types::RepoSlug::parse(input.repository.trim()).map_err(|detail| {
-        crate::surface::attest::ActionBlock::InvalidInput {
-            field: "repository",
-            detail,
-        }
-    })?;
-    auth.authorize_action(
+    let repo = crate::surface::attest::primer::epsilon::authorize_repo_action(
+        auth,
         crate::tokens::ApiTokenAction::TriggerBuild,
-        Some(repo.as_str()),
+        input.repository,
     )?;
     if !input.project_has_checkout {
         return Err(crate::surface::attest::ActionBlock::ProjectMissingCheckout);

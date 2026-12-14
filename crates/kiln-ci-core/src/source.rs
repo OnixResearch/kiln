@@ -196,7 +196,13 @@ fn append_framed(output: &mut Vec<u8>, bytes: &[u8]) -> CoreResult<()> {
     Ok(())
 }
 
-fn validate_git_path(path: &str, max_path_bytes: usize) -> CoreResult<()> {
+fn validate_snapshot_path(
+    path: &str,
+    max_path_bytes: usize,
+    code: &str,
+    field: &str,
+    message: &str,
+) -> CoreResult<()> {
     if path.is_empty()
         || path.len() > max_path_bytes
         || path.starts_with('/')
@@ -206,13 +212,19 @@ fn validate_git_path(path: &str, max_path_bytes: usize) -> CoreResult<()> {
             .split('/')
             .any(|component| component.is_empty() || component == "." || component == "..")
     {
-        return Err(Diagnostic::new(
-            "git_snapshot_path",
-            "git.snapshot.path",
-            "Git snapshot path is unsafe or exceeds its named bound",
-        ));
+        return Err(Diagnostic::new(code, field, message));
     }
     Ok(())
+}
+
+fn validate_git_path(path: &str, max_path_bytes: usize) -> CoreResult<()> {
+    validate_snapshot_path(
+        path,
+        max_path_bytes,
+        "git_snapshot_path",
+        "git.snapshot.path",
+        "Git snapshot path is unsafe or exceeds its named bound",
+    )
 }
 
 // r[impl kiln.git.snapshot]
@@ -341,22 +353,13 @@ fn append_pijul_framed(output: &mut Vec<u8>, bytes: &[u8]) -> CoreResult<()> {
 }
 
 fn validate_pijul_path(path: &str, max_path_bytes: usize) -> CoreResult<()> {
-    if path.is_empty()
-        || path.len() > max_path_bytes
-        || path.starts_with('/')
-        || path.contains('\\')
-        || path.contains('\0')
-        || path
-            .split('/')
-            .any(|component| component.is_empty() || component == "." || component == "..")
-    {
-        return Err(Diagnostic::new(
-            "pijul_snapshot_path",
-            "pijul.snapshot.path",
-            "Pijul snapshot path is unsafe or exceeds its named bound",
-        ));
-    }
-    Ok(())
+    validate_snapshot_path(
+        path,
+        max_path_bytes,
+        "pijul_snapshot_path",
+        "pijul.snapshot.path",
+        "Pijul snapshot path is unsafe or exceeds its named bound",
+    )
 }
 
 // r[impl kiln.source.pijul_snapshot]

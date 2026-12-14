@@ -15,6 +15,20 @@ pub(in crate::gateway) struct DispatchCtx<'a> {
     pub(in crate::gateway) now_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(in crate::gateway) enum PlacementOp {
+    SplitPlan,
+    SplitSubmit,
+    MovePlan,
+    MoveSubmit,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::gateway) enum GuestMoveOp {
+    Plan,
+    Submit,
+}
+
 impl crate::gateway::core::Service {
     // r[impl kiln.fleet.unified_console_surface]
     /// Route one request from an authenticated `machine`.
@@ -242,10 +256,14 @@ impl crate::gateway::core::Service {
             ("POST", ["placement", "split"]) => self.d_place_split(c),
             ("POST", ["placement", "move"]) => self.d_place_move(c),
             ("POST", ["placement", "guest-move"]) => self.d_place_guest_move(c),
-            ("POST", ["placement", "split", "plan"]) => self.placement_preview(m, c.request, t),
-            ("POST", ["placement", "move", "plan"]) => self.move_preview(m, c.request, t),
+            ("POST", ["placement", "split", "plan"]) => {
+                self.placement_op(PlacementOp::SplitPlan, m, c.request, t)
+            }
+            ("POST", ["placement", "move", "plan"]) => {
+                self.placement_op(PlacementOp::MovePlan, m, c.request, t)
+            }
             ("POST", ["placement", "guest-move", "plan"]) => {
-                self.guest_move_preview(m, c.request, t)
+                self.guest_move_op(GuestMoveOp::Plan, m, c.request, t)
             }
             ("GET", ["placement", "split", id]) if *id != "plan" => {
                 self.placement_status(m, c.request, id, t)
