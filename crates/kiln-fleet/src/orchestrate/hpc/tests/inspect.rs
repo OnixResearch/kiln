@@ -99,3 +99,26 @@ fn job_detail_handles_pending_missing_logs_post_restart_logs_and_invalid_ids() {
 
     verify_post_restart_logs_and_rejections(&bridge, &work_dir, &corr_42);
 }
+
+#[test]
+fn is_blake3_hex_id_enforces_canonical_lowercase_hex() {
+    assert!(super::super::codec::rules::is_blake3_hex_id(
+        &"a".repeat(64)
+    ));
+    assert!(super::super::codec::rules::is_blake3_hex_id(
+        &"0123456789abcdef".repeat(4)
+    ));
+    assert!(!super::super::codec::rules::is_blake3_hex_id(
+        &"A".repeat(64)
+    ));
+    assert!(!super::super::codec::rules::is_blake3_hex_id(&format!(
+        "{}A",
+        "a".repeat(63)
+    )));
+    assert!(!super::super::codec::rules::is_blake3_hex_id(
+        &"a".repeat(63)
+    ));
+    assert!(!super::super::codec::rules::is_blake3_hex_id(
+        &"a".repeat(65)
+    ));
+}
