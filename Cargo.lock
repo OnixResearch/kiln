@@ -3776,6 +3776,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "bounded-exec",
+ "ed25519-dalek 2.2.0",
  "kiln-ci-core",
  "kiln-nix-store",
  "kiln-provider-api",

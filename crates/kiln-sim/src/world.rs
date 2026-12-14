@@ -265,12 +265,31 @@ pub struct InvariantViolation {
     pub detail: String,
 }
 
+impl InvariantViolation {
+    /// Return the canonical [`crate::rng::ReproSeed`] for replaying this failure.
+    #[must_use]
+    pub const fn repro_seed(&self) -> crate::rng::ReproSeed {
+        crate::rng::ReproSeed::new(self.seed)
+    }
+
+    /// Return the one-line `REPRO_SEED=0x...` token for this failure.
+    #[must_use]
+    pub fn replay_token(&self) -> String {
+        self.repro_seed().format_replay_token()
+    }
+}
+
 impl fmt::Display for InvariantViolation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "invariant {} violated at step {} (seed={:#x}, now_ms={}): {}",
-            self.invariant, self.step, self.seed, self.now_ms, self.detail
+            "invariant {} violated at step {} (seed={:#x}, now_ms={}, {}): {}",
+            self.invariant,
+            self.step,
+            self.seed,
+            self.now_ms,
+            self.replay_token(),
+            self.detail
         )
     }
 }

@@ -31,8 +31,17 @@ pub use fleet_scheduler::{
 pub use profile::*;
 pub use realize::*;
 pub use reproducibility::{
-    DualHostReproducibilityProof, HostBuildAttestation, MAX_REPRODUCIBILITY_ATTESTATIONS,
-    ProvenanceChainSummary, ReproducibilityError, ReproducibilityVerdict,
+    DualHostReproducibilityProof, ED25519_PUBLIC_KEY_BYTES, ED25519_PUBLIC_KEY_HEX_CHARS,
+    ED25519_SIGNATURE_BYTES, ED25519_SIGNATURE_HEX_CHARS, HostBuildAttestation,
+    MANTLE_ATTESTATION_SIGNATURE_DOMAIN, MANTLE_BUILDER_ATTESTATION_SCHEMA,
+    MANTLE_QUORUM_RECEIPT_DOMAIN, MANTLE_QUORUM_RECEIPT_SCHEMA, MAX_MANTLE_ATTESTATIONS,
+    MAX_MANTLE_QUORUM_BUILDERS, MAX_MANTLE_QUORUM_IDENTIFIER_BYTES,
+    MAX_REPRODUCIBILITY_ATTESTATIONS, MIN_MANTLE_QUORUM_BUILDERS, MantleBuilderAttestation,
+    MantleBuilderAttestationPayload, MantleQuorumFailure, MantleQuorumPolicy, MantleQuorumReceipt,
+    MantleQuorumVerification, MantleTrustedBuilder, ProvenanceChainSummary, ReproducibilityError,
+    ReproducibilityVerdict, canonical_mantle_attestation_signing_bytes,
+    compute_mantle_quorum_receipt_digest, evaluate_mantle_quorum_attestations,
+    sign_mantle_builder_attestation, to_host_build_attestations, verify_mantle_quorum_receipt,
 };
 pub use runtime::{BoundedMantleRuntime, MantleProcessOutput, MantleRuntime, ProcessInvocation};
 

@@ -26,7 +26,7 @@ pub use failure_trace::{
     derive_trace_digest_hex, parse_failure_trace_json, replay_failure_trace,
     replay_failure_trace_json, validate_failure_trace,
 };
-pub use rng::{DEFAULT_FALLBACK_SEED, SimRng};
+pub use rng::{DEFAULT_FALLBACK_SEED, REPRO_SEED_ENV, ReproSeed, ReproSeedParseError, SimRng};
 pub use runner::{run_simulation, run_simulation_with_faults};
 pub use workflow_lifecycle::{
     ALLOWED_MERGE_TARGET_BRANCH, ActiveMergeBatch, CairnGateStage, DEFAULT_MAX_BATCH_SIZE,
@@ -935,6 +935,45 @@ mod tests {
         assert!(total_hold > 0, "expected hold decisions");
         assert!(total_cooldown > 0, "expected cooldown decisions");
         assert!(total_budget > 0, "expected budget-cap decisions");
+        Ok(())
+    }
+
+    #[test]
+    fn dst_violations_emit_canonical_repro_seed_replay_tokens() -> Result<(), String> {
+        let seed = ReproSeed::from_env_or(0x0000_5EED_CAFE_0042);
+        let violation = InvariantViolation {
+            seed: seed.as_u64(),
+            step: 17,
+            now_ms: SIM_EPOCH_MS,
+            invariant: InvariantKind::OverlappingOpenClaims,
+            detail: String::from("synthetic conflict"),
+        };
+        let expected_token = seed.format_replay_token();
+        assert_eq!(violation.repro_seed(), seed);
+        assert_eq!(violation.replay_token(), expected_token);
+        assert!(violation.to_string().contains(&expected_token));
+
+        let wf_violation = WorkflowInvariantViolation {
+            seed: seed.as_u64(),
+            step: 9,
+            now_ms: SIM_EPOCH_MS,
+            invariant: WorkflowInvariantKind::ForbiddenMainTarget,
+            detail: String::from("synthetic workflow breach"),
+        };
+        assert_eq!(wf_violation.repro_seed(), seed);
+        assert_eq!(wf_violation.replay_token(), expected_token);
+        assert!(wf_violation.to_string().contains(&expected_token));
+
+        // Round-trip the emitted `0x...` token back into an identical simulation report.
+        let token_hex = expected_token
+            .strip_prefix("REPRO_SEED=")
+            .ok_or_else(|| String::from("missing REPRO_SEED= prefix"))?;
+        let parsed = ReproSeed::parse_str(token_hex).map_err(|err| err.to_string())?;
+        assert_eq!(parsed, seed);
+        let first = run_simulation(&test_config(seed.as_u64(), 120)).map_err(|e| e.to_string())?;
+        let replayed =
+            run_simulation(&test_config(parsed.as_u64(), 120)).map_err(|e| e.to_string())?;
+        assert_eq!(first, replayed);
         Ok(())
     }
 }

@@ -1,0 +1,13 @@
+# Compile-time determinism ratchet for pure core crate `kiln-impl-core`.
+# Enforces deterministic collection ordering and forbids ambient clocks/filesystem reads.
+
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "Use BTreeMap for deterministic iteration order in pure core crates." },
+    { path = "std::collections::HashSet", reason = "Use BTreeSet for deterministic iteration order in pure core crates." },
+]
+
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "Pass explicit timestamps into pure core crates for deterministic replay." },
+    { path = "std::time::Instant::now", reason = "Pass explicit monotonic clocks into pure core crates for deterministic replay." },
+    { path = "std::fs::read_dir", reason = "Pure core crates must not perform non-deterministic filesystem enumeration." },
+]

@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 blake3.workspace = true
 bounded-exec.workspace = true
+ed25519-dalek.workspace = true
 kiln-ci-core.workspace = true
 kiln-types.workspace = true
 kiln-nix-store.workspace = true
