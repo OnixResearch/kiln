@@ -4,17 +4,20 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use bounded_exec::{
-    CommandSpec, Disposition, EnvironmentMode, ExecutionLimits, Input, Operation as ExecOperation,
-    OutcomePolicy, RunError, RunRequest, TerminationScope, run, run_with_cancellation,
-};
-use kiln_types::{ContentId, Diagnostic};
+use bounded_exec::ExecutionLimits;
 use kiln_nix_store::derivation::ReferenceCandidate;
 use kiln_nix_store::nar::{NarBounds, StoreObjectFacts};
-use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
+use kiln_provider_api::{
+    BoundedFileHashDiagnostics, InfrastructureFailure, PortFailure, PortResult,
+    execute_bounded_clear_process, hash_bounded_file,
+};
+use kiln_types::{ContentId, Diagnostic};
 
-const HASH_BUFFER_BYTES: usize = 65_536;
-const SUCCESS_EXIT_CODE: i32 = 0;
+const MANTLE_FILE_HASH_DIAGNOSTICS: BoundedFileHashDiagnostics = BoundedFileHashDiagnostics {
+    code_prefix: "mantle_file",
+    field: "mantle.file",
+    subject: "Mantle file",
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProcessInvocation {
@@ -86,7 +89,7 @@ pub struct BoundedMantleRuntime;
 
 impl MantleRuntime for BoundedMantleRuntime {
     fn file_identity(&self, path: &Path, max_bytes: u64) -> PortResult<ContentId> {
-        hash_bounded_file(path, max_bytes)
+        hash_bounded_file(path, max_bytes, MANTLE_FILE_HASH_DIAGNOSTICS)
     }
 
     fn run(&mut self, invocation: &ProcessInvocation) -> PortResult<MantleProcessOutput> {
@@ -185,144 +188,17 @@ fn execute(
     invocation: &ProcessInvocation,
     cancellation: Option<&AtomicBool>,
 ) -> PortResult<MantleProcessOutput> {
-    let outcome_policy = OutcomePolicy::new(vec![SUCCESS_EXIT_CODE], true, true).map_err(|_| {
-        domain(
-            "mantle_process_policy",
-            "mantle.process",
-            "Mantle process outcome policy is invalid",
-        )
-    })?;
-    let request = RunRequest {
-        command: CommandSpec {
-            program: invocation.program.clone(),
-            args: invocation.args.clone(),
-            current_dir: invocation.current_dir.clone(),
-            environment_mode: EnvironmentMode::Clear,
-            environment: invocation.environment.clone(),
-            input: Input::Null,
-        },
-        limits: invocation.limits,
-        termination_scope: TerminationScope::ProcessGroup,
-        outcome_policy,
-    };
-    let output = match cancellation {
-        Some(cancellation) => run_with_cancellation(request, cancellation),
-        None => run(request),
-    };
-    let output = match output {
-        Ok(output) => output,
-        Err(error) if execution_may_have_started(&error) => {
-            return Ok(MantleProcessOutput::Unknown);
-        }
-        Err(_error) => {
-            return Err(infrastructure(
-                "mantle_process_start",
-                "Mantle process could not start with the admitted invocation",
-            ));
-        }
-    };
-    match output.disposition {
-        Disposition::Succeeded | Disposition::ExitFailed => Ok(MantleProcessOutput::Exited {
-            process_status: output.exit_code,
-            stdout: output.stdout.bytes,
-            stderr: output.stderr.bytes,
-        }),
-        Disposition::TimedOut => Ok(MantleProcessOutput::TimedOut),
-        Disposition::Cancelled => Ok(MantleProcessOutput::Cancelled),
-        Disposition::OutputLimitExceeded(_) => Ok(MantleProcessOutput::OutputLimitExceeded),
-    }
-}
-
-fn execution_may_have_started(error: &RunError) -> bool {
-    match error {
-        RunError::InvalidLimits(_)
-        | RunError::EmptyProgram
-        | RunError::ProgramNotAbsolute
-        | RunError::EmptyCurrentDirectory
-        | RunError::CurrentDirectoryNotAbsolute
-        | RunError::DuplicateEnvironmentName
-        | RunError::InputLimitExceeded
-        | RunError::Io {
-            operation: ExecOperation::Spawn,
-            ..
-        } => false,
-        RunError::MissingPipe(_)
-        | RunError::Io { .. }
-        | RunError::CaptureCountOverflow(_)
-        | RunError::WorkerDisconnected(_)
-        | RunError::WorkerPanicked(_)
-        | RunError::WorkerTeardownTimedOut(_)
-        | RunError::ChildTeardownTimedOut
-        | RunError::ProcessIdentifierOverflow => true,
-    }
-}
-
-fn hash_bounded_file(path: &Path, max_bytes: u64) -> PortResult<ContentId> {
-    if max_bytes == 0 || !path.is_absolute() {
-        return Err(domain(
-            "mantle_file_bound",
-            "mantle.file",
-            "Mantle file hashing needs an absolute path and a positive bound",
-        ));
-    }
-    let mut file = File::open(path).map_err(|_| {
-        infrastructure(
-            "mantle_file_open",
-            "Mantle file is unavailable at the admitted path",
-        )
-    })?;
-    let metadata = file.metadata().map_err(|_| {
-        infrastructure(
-            "mantle_file_metadata",
-            "Mantle file metadata is unavailable",
-        )
-    })?;
-    if !metadata.is_file() || metadata.len() > max_bytes {
-        return Err(domain(
-            "mantle_file_bound",
-            "mantle.file",
-            "Mantle file is not a bounded regular file",
-        ));
-    }
-    let mut hasher = blake3::Hasher::new();
-    let mut observed_bytes = 0_u64;
-    let mut buffer = [0_u8; HASH_BUFFER_BYTES];
-    loop {
-        let count = file.read(&mut buffer).map_err(|_| {
-            infrastructure(
-                "mantle_file_read",
-                "Mantle file could not be read for identity verification",
-            )
-        })?;
-        if count == 0 {
-            break;
-        }
-        observed_bytes = observed_bytes
-            .checked_add(u64::try_from(count).map_err(|_| {
-                infrastructure(
-                    "mantle_file_count",
-                    "Mantle file byte count is not representable",
-                )
-            })?)
-            .ok_or_else(|| {
-                infrastructure("mantle_file_count", "Mantle file byte count overflowed")
-            })?;
-        if observed_bytes > max_bytes {
-            return Err(domain(
-                "mantle_file_bound",
-                "mantle.file",
-                "Mantle file exceeds its named byte bound",
-            ));
-        }
-        let bytes = buffer.get(..count).ok_or_else(|| {
-            infrastructure(
-                "mantle_file_buffer",
-                "Mantle file read exceeded the fixed hashing buffer",
-            )
-        })?;
-        hasher.update(bytes);
-    }
-    ContentId::from_blake3_hex(hasher.finalize().to_hex().to_string()).map_err(PortFailure::Domain)
+    execute_bounded_clear_process!(
+        simple,
+        output_type: MantleProcessOutput,
+        invocation: invocation,
+        cancellation: cancellation,
+        policy_code: "mantle_process_policy",
+        policy_field: "mantle.process",
+        policy_message: "Mantle process outcome policy is invalid",
+        start_code: "mantle_process_start",
+        start_message: "Mantle process could not start with the admitted invocation",
+    )
 }
 
 fn read_bounded_file(

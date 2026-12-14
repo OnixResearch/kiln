@@ -5,18 +5,21 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use bounded_exec::{
-    CommandSpec, Disposition, EnvironmentMode, ExecutionLimits, Input, Operation as ExecOperation,
-    OutcomePolicy, RunError, RunRequest, TerminationScope, run, run_with_cancellation,
-};
+use bounded_exec::ExecutionLimits;
 use kiln_ci_core::build::BuildInputObservation;
-use kiln_types::{ContentId, Diagnostic};
 use kiln_nix_store::derivation::ReferenceCandidate;
 use kiln_nix_store::nar::{NarBounds, StoreObjectFacts};
-use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
+use kiln_provider_api::{
+    BoundedFileHashDiagnostics, InfrastructureFailure, PortFailure, PortResult,
+    execute_bounded_clear_process, hash_bounded_file,
+};
+use kiln_types::{ContentId, Diagnostic};
 
-const HASH_BUFFER_BYTES: usize = 65_536;
-const SUCCESS_EXIT_CODE: i32 = 0;
+const NIX_FILE_HASH_DIAGNOSTICS: BoundedFileHashDiagnostics = BoundedFileHashDiagnostics {
+    code_prefix: "nix_file",
+    field: "nix.file",
+    subject: "Nix file",
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProcessInvocation {
@@ -104,7 +107,7 @@ pub struct BoundedNixBuildRuntime;
 
 impl NixBuildRuntime for BoundedNixBuildRuntime {
     fn file_identity(&self, path: &Path, max_bytes: u64) -> PortResult<ContentId> {
-        hash_bounded_file(path, max_bytes)
+        hash_bounded_file(path, max_bytes, NIX_FILE_HASH_DIAGNOSTICS)
     }
 
     fn prepare_gc_root_directory(&mut self, path: &Path) -> PortResult<()> {
@@ -218,85 +221,17 @@ fn execute(
     invocation: &ProcessInvocation,
     cancellation: Option<&AtomicBool>,
 ) -> PortResult<NixBuildProcessOutput> {
-    let outcome_policy = OutcomePolicy::new(vec![SUCCESS_EXIT_CODE], true, true).map_err(|_| {
-        domain(
-            "nix_process_policy",
-            "nix.process",
-            "Nix process outcome policy is invalid",
-        )
-    })?;
-    let request = RunRequest {
-        command: CommandSpec {
-            program: invocation.program.clone(),
-            args: invocation.args.clone(),
-            current_dir: invocation.current_dir.clone(),
-            environment_mode: EnvironmentMode::Clear,
-            environment: invocation.environment.clone(),
-            input: Input::Null,
-        },
-        limits: invocation.limits,
-        termination_scope: TerminationScope::ProcessGroup,
-        outcome_policy,
-    };
-    let output = match cancellation {
-        Some(cancellation) => run_with_cancellation(request, cancellation),
-        None => run(request),
-    };
-    let output = match output {
-        Ok(output) => output,
-        Err(error) if execution_may_have_started(&error) => {
-            return Ok(NixBuildProcessOutput::Unknown);
-        }
-        Err(_) => {
-            return Err(infrastructure(
-                "nix_process_start",
-                "Nix process could not start with the admitted invocation",
-            ));
-        }
-    };
-    match output.disposition {
-        Disposition::Succeeded | Disposition::ExitFailed => Ok(NixBuildProcessOutput::Exited {
-            process_status: output.exit_code,
-            stdout: output.stdout.bytes,
-            stderr: output.stderr.bytes,
-        }),
-        Disposition::TimedOut => Ok(NixBuildProcessOutput::TimedOut {
-            stdout: output.stdout.bytes,
-            stderr: output.stderr.bytes,
-        }),
-        Disposition::Cancelled => Ok(NixBuildProcessOutput::Cancelled {
-            stdout: output.stdout.bytes,
-            stderr: output.stderr.bytes,
-        }),
-        Disposition::OutputLimitExceeded(_) => Ok(NixBuildProcessOutput::OutputLimitExceeded {
-            stdout: output.stdout.bytes,
-            stderr: output.stderr.bytes,
-        }),
-    }
-}
-
-fn execution_may_have_started(error: &RunError) -> bool {
-    match error {
-        RunError::InvalidLimits(_)
-        | RunError::EmptyProgram
-        | RunError::ProgramNotAbsolute
-        | RunError::EmptyCurrentDirectory
-        | RunError::CurrentDirectoryNotAbsolute
-        | RunError::DuplicateEnvironmentName
-        | RunError::InputLimitExceeded
-        | RunError::Io {
-            operation: ExecOperation::Spawn,
-            ..
-        } => false,
-        RunError::MissingPipe(_)
-        | RunError::Io { .. }
-        | RunError::CaptureCountOverflow(_)
-        | RunError::WorkerDisconnected(_)
-        | RunError::WorkerPanicked(_)
-        | RunError::WorkerTeardownTimedOut(_)
-        | RunError::ChildTeardownTimedOut
-        | RunError::ProcessIdentifierOverflow => true,
-    }
+    execute_bounded_clear_process!(
+        captured,
+        output_type: NixBuildProcessOutput,
+        invocation: invocation,
+        cancellation: cancellation,
+        policy_code: "nix_process_policy",
+        policy_field: "nix.process",
+        policy_message: "Nix process outcome policy is invalid",
+        start_code: "nix_process_start",
+        start_message: "Nix process could not start with the admitted invocation",
+    )
 }
 
 fn prepare_gc_root_directory(path: &Path) -> PortResult<()> {
@@ -403,66 +338,6 @@ fn read_gc_root_link(path: &Path) -> PortResult<PathBuf> {
         ));
     }
     Ok(target)
-}
-
-fn hash_bounded_file(path: &Path, max_bytes: u64) -> PortResult<ContentId> {
-    if max_bytes == 0 || !path.is_absolute() {
-        return Err(domain(
-            "nix_file_bound",
-            "nix.file",
-            "Nix file hashing needs an absolute path and a positive bound",
-        ));
-    }
-    let mut file = File::open(path).map_err(|_| {
-        infrastructure(
-            "nix_file_open",
-            "Nix file is unavailable at the admitted path",
-        )
-    })?;
-    let metadata = file
-        .metadata()
-        .map_err(|_| infrastructure("nix_file_metadata", "Nix file metadata is unavailable"))?;
-    if !metadata.is_file() || metadata.len() > max_bytes {
-        return Err(domain(
-            "nix_file_bound",
-            "nix.file",
-            "Nix file is not a bounded regular file",
-        ));
-    }
-    let mut hasher = blake3::Hasher::new();
-    let mut observed_bytes = 0_u64;
-    let mut buffer = [0_u8; HASH_BUFFER_BYTES];
-    loop {
-        let count = file.read(&mut buffer).map_err(|_| {
-            infrastructure(
-                "nix_file_read",
-                "Nix file could not be read for identity verification",
-            )
-        })?;
-        if count == 0 {
-            break;
-        }
-        observed_bytes = observed_bytes
-            .checked_add(u64::try_from(count).map_err(|_| {
-                infrastructure("nix_file_count", "Nix file byte count is not representable")
-            })?)
-            .ok_or_else(|| infrastructure("nix_file_count", "Nix file byte count overflowed"))?;
-        if observed_bytes > max_bytes {
-            return Err(domain(
-                "nix_file_bound",
-                "nix.file",
-                "Nix file exceeds its named byte bound",
-            ));
-        }
-        let bytes = buffer.get(..count).ok_or_else(|| {
-            infrastructure(
-                "nix_file_buffer",
-                "Nix file read exceeded the fixed hashing buffer",
-            )
-        })?;
-        hasher.update(bytes);
-    }
-    ContentId::from_blake3_hex(hasher.finalize().to_hex().to_string()).map_err(PortFailure::Domain)
 }
 
 fn domain(code: &str, field: &str, message: &str) -> PortFailure {

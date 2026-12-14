@@ -156,15 +156,7 @@ pub fn is_safe_absolute_path(value: &str) -> bool {
 
 #[must_use]
 pub fn is_valid_product_name(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAXIMUM_PRODUCT_NAME_BYTES
-        && value
-            .as_bytes()
-            .first()
-            .is_some_and(|byte| byte.is_ascii_lowercase())
-        && value.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
-        })
+    kiln_ci_core::provider::is_valid_lowercase_identifier(value, MAXIMUM_PRODUCT_NAME_BYTES)
 }
 
 fn diagnostic(code: &str, field: &str, message: &str) -> Diagnostic {

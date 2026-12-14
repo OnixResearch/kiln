@@ -105,26 +105,22 @@ impl MessageCursor {
             || self.position.len() > crate::spi::chat::MAX_CURSOR_BYTES
             || self.position.chars().any(char::is_control)
         {
-            return Err(crate::PortFailure::Domain(
-                kiln_types::Diagnostic::new(
-                    "invalid_cursor",
-                    "cursor.position",
-                    "cursor position must be bounded single-line text",
-                ),
-            ));
+            return Err(crate::PortFailure::Domain(kiln_types::Diagnostic::new(
+                "invalid_cursor",
+                "cursor.position",
+                "cursor position must be bounded single-line text",
+            )));
         }
         if let Some(queue_id) = &self.queue_id
             && (queue_id.is_empty()
                 || queue_id.len() > crate::spi::chat::MAX_CURSOR_BYTES
                 || queue_id.chars().any(char::is_control))
         {
-            return Err(crate::PortFailure::Domain(
-                kiln_types::Diagnostic::new(
-                    "invalid_cursor",
-                    "cursor.queue_id",
-                    "cursor queue_id must be bounded single-line text",
-                ),
-            ));
+            return Err(crate::PortFailure::Domain(kiln_types::Diagnostic::new(
+                "invalid_cursor",
+                "cursor.queue_id",
+                "cursor queue_id must be bounded single-line text",
+            )));
         }
         Ok(())
     }
@@ -187,22 +183,18 @@ pub(crate) fn check_body_bounds(
     field: &'static str,
 ) -> crate::PortResult<()> {
     if body.trim().is_empty() {
-        return Err(crate::PortFailure::Domain(
-            kiln_types::Diagnostic::new(
-                "empty_message_body",
-                field,
-                "message body must not be empty",
-            ),
-        ));
+        return Err(crate::PortFailure::Domain(kiln_types::Diagnostic::new(
+            "empty_message_body",
+            field,
+            "message body must not be empty",
+        )));
     }
     if body.len() > max_bytes {
-        return Err(crate::PortFailure::Domain(
-            kiln_types::Diagnostic::new(
-                "message_bound_exceeded",
-                field,
-                "message body exceeds provider max_message_bytes",
-            ),
-        ));
+        return Err(crate::PortFailure::Domain(kiln_types::Diagnostic::new(
+            "message_bound_exceeded",
+            field,
+            "message body exceeds provider max_message_bytes",
+        )));
     }
     Ok(())
 }

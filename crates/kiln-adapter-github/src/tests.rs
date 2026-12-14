@@ -13,7 +13,6 @@ use kiln_ci_core::workflow::WorkflowEffectClass;
 use kiln_forge_shell::test_suites::fixtures as fx;
 use kiln_impl_core::{AcceptanceObligation, Enrollment, TerminalPolicy, WorkBudget};
 use kiln_implementer::{DeliveryQueue, Implementer};
-use kiln_provider_api::PortResult;
 use kiln_types::ContentId;
 use tempfile::TempDir;
 
@@ -129,28 +128,17 @@ fn hash(character: char) -> ContentId {
 }
 
 fn config(root: &TempDir) -> GithubConfig {
-    let secret = fx::fixture_secret_reference(root.path());
-    GithubConfig {
-        schema: GITHUB_PROFILE_SCHEMA.to_string(),
-        event_policy: fx::octocat_event_policy(),
-        listen_address: "127.0.0.1:19091".parse().unwrap_or_else(|_| unreachable!()),
-        webhook_path: "/github/webhook".into(),
-        replay_database_path: root.path().join("github.sqlite"),
-        implementation_queue: None,
-        runbook_routing_queue: None,
-        maximum_run_records: 4,
-        maximum_delivery_records: 8,
-        maximum_record_bytes: 65536,
-        maximum_body_bytes: 65536,
-        maximum_header_bytes: 8192,
-        read_timeout_ms: 500,
-        write_timeout_ms: 500,
-        maximum_connections: 2,
-        worker_poll_interval_ms: 10,
-        maximum_workflow_polls: 2,
-        maximum_active_runs: 1,
-        webhook_secret: secret.clone(),
-        status_secret: secret,
+    kiln_forge_shell::fixture_forge_config!(
+        config_ty: GithubConfig,
+        workflow_ty: WorkflowConfig,
+        node_ty: ConfigNode,
+        effect_class_test: ConfigEffectClass::Test,
+        root: root,
+        schema: GITHUB_PROFILE_SCHEMA,
+        webhook_path: "/github/webhook",
+        db_filename: "github.sqlite",
+        policy_id: "github-ci-v1",
+        non_claims: REQUIRED_NON_CLAIMS,
         status: StatusConfig {
             owner: "octocat".into(),
             repository: "hello-world".into(),
@@ -160,33 +148,11 @@ fn config(root: &TempDir) -> GithubConfig {
             maximum_pages: 2,
             timeout_ms: 500,
         },
-        workflow: WorkflowConfig {
-            socket_path: root.path().join("lattice.sock"),
-            allowed_user_ids: vec![1000],
-            transport_limits: lattice_workflow_transport::TransportLimits {
-                maximum_frame_bytes: 65536,
-                maximum_log_bytes: 4096,
-                maximum_connections: 64,
-                read_deadline_milliseconds: 500,
-                write_deadline_milliseconds: 500,
-            },
-            adapter_limits: fx::fixture_adapter_limits(),
-            policy_id: "github-ci-v1".into(),
-            provider_profile_id: "lattice-v1".into(),
-            platform: "linux-x86_64".into(),
-            nodes: vec![ConfigNode {
-                id: "test".into(),
-                kind: "test".into(),
-                effect_class: ConfigEffectClass::Test,
-                adapter_kind: "local".into(),
-                operation_identity: hash('b').as_str().into(),
-            }],
-            edges: Vec::new(),
-            controls: fx::fixture_workflow_controls(),
-            bounds: fx::fixture_workflow_bounds(),
+        extra_fields: {
+            implementation_queue: None,
+            runbook_routing_queue: None,
         },
-        non_claims: REQUIRED_NON_CLAIMS.map(str::to_string).to_vec(),
-    }
+    )
 }
 
 fn body(revision: char) -> Vec<u8> {
@@ -217,29 +183,10 @@ kiln_forge_shell::define_forge_test_doubles!(
     status_plan: StatusPlan,
     status_port: StatusPort,
     request_identity: request_identity,
+    admitted_config: AdmittedGithubConfig,
+    service_ty: GithubService,
+    open_store: open_store,
 );
-
-fn service(
-    admitted: &AdmittedGithubConfig,
-    remote: Arc<Mutex<Remote>>,
-    ambiguous: bool,
-    stale: bool,
-    unavailable: bool,
-) -> GithubService<Workflow, Publisher> {
-    let workflow = Workflow {
-        profile: admitted.lattice.provider.clone(),
-        remote,
-        ambiguous,
-        stale,
-        unavailable,
-    };
-    GithubService::new(
-        workflow,
-        Publisher::default(),
-        open_store(admitted).unwrap_or_else(|_| unreachable!()),
-        admitted.config.clone(),
-    )
-}
 
 #[test]
 // r[verify kiln.github.replay]
@@ -582,16 +529,13 @@ fn request(address: std::net::SocketAddr, bytes: &[u8]) -> String {
 }
 
 fn http_event(delivery: u64, duplicate_header: bool) -> Vec<u8> {
-    let bytes = body('a');
-    let headers = headers(&bytes, delivery);
-    let duplicate = if duplicate_header {
-        "X-GitHub-Event: push\r\n"
-    } else {
-        ""
-    };
-    let mut request = format!("POST /github/webhook HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-GitHub-Delivery: {}\r\nX-GitHub-Event: {}\r\nX-Hub-Signature-256: {}\r\n{duplicate}\r\n", bytes.len(), headers.delivery, headers.event, headers.signature).into_bytes();
-    request.extend_from_slice(&bytes);
-    request
+    fx::fixture_octocat_http_webhook_event(
+        "/github/webhook",
+        "X-GitHub",
+        SECRET,
+        delivery,
+        duplicate_header,
+    )
 }
 
 #[test]
@@ -1434,38 +1378,6 @@ fn separate_queues_isolate_issues_and_issue_comments_and_reject_conflicts_http()
     );
     assert!(impl_queue.is_empty().unwrap_or_else(|_| unreachable!()));
     assert_eq!(rb_queue.len().unwrap_or_else(|_| unreachable!()), 2);
-}
-
-#[derive(Debug, Default)]
-struct ScriptedStatusPort {
-    failures: std::collections::VecDeque<kiln_provider_api::PortFailure>,
-    published: Vec<StatusPlan>,
-    reconciles: usize,
-}
-
-impl StatusPort for ScriptedStatusPort {
-    fn publish(&mut self, plan: &StatusPlan) -> PortResult<Publication> {
-        if let Some(failure) = self.failures.pop_front() {
-            return Err(failure);
-        }
-        self.published.push(plan.clone());
-        Ok(Publication {
-            status_id: u64::try_from(self.published.len()).unwrap_or(u64::MAX),
-            request_identity: request_identity(plan)?,
-        })
-    }
-
-    fn reconcile(&mut self, plan: &StatusPlan) -> PortResult<Option<Publication>> {
-        self.reconciles += 1;
-        Ok(self
-            .published
-            .iter()
-            .position(|written| written == plan)
-            .map(|index| Publication {
-                status_id: u64::try_from(index + 1).unwrap_or(u64::MAX),
-                request_identity: request_identity(plan).unwrap_or_else(|_| unreachable!()),
-            }))
-    }
 }
 
 #[test]

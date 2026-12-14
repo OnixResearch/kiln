@@ -1,14 +1,14 @@
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use kiln_ci_core::domain::Outcome;
 use kiln_ci_core::provider::{
-    CapabilityProfile, Operation, OperationRequest, ProviderLimits, ProviderRole, admit_operation,
+    CapabilityProfile, ProviderLimits, ProviderRole, build_provider_operations,
+    standard_provider_outcomes,
 };
-use kiln_types::{
-    CONTRACT_VERSION_V1, ContentId, Diagnostic, ExternalRef, ProviderProfileId,
+use kiln_provider_api::{
+    PortFailure, PortResult, ProviderBindingExpectation, admit_declared_provider_operations,
+    verify_provider_binding,
 };
-use kiln_provider_api::{PortFailure, PortResult, role_matches_port};
+use kiln_types::{CONTRACT_VERSION_V1, ContentId, Diagnostic, ExternalRef, ProviderProfileId};
 use serde::{Deserialize, Serialize};
 
 use crate::wire::{
@@ -130,8 +130,8 @@ impl MantleProfile {
                 profile_id,
                 role: ProviderRole::Build,
                 namespace: ExternalRef::new("mantle", "build-provider", PINNED_MANTLE_REVISION)?,
-                operations: required_operations(),
-                outcomes: required_outcomes(),
+                operations: build_provider_operations(),
+                outcomes: standard_provider_outcomes(),
                 limits: ProviderLimits {
                     max_request_bytes: limits.max_request_bytes,
                     max_result_bytes: limits.max_result_bytes,
@@ -183,8 +183,8 @@ impl MantleProfile {
                 profile_id,
                 role: ProviderRole::Build,
                 namespace: ExternalRef::new("mantle", "build-provider", &revision)?,
-                operations: required_operations(),
-                outcomes: required_outcomes(),
+                operations: build_provider_operations(),
+                outcomes: standard_provider_outcomes(),
                 limits: ProviderLimits {
                     max_request_bytes: limits.max_request_bytes,
                     max_result_bytes: limits.max_result_bytes,
@@ -259,43 +259,26 @@ pub fn admit_profile_with_mode(
             }
         }
     }
-    if profile.required_non_claims
-        != REQUIRED_NON_CLAIMS
-            .iter()
-            .map(|value| (*value).to_string())
-            .collect::<Vec<_>>()
-        || profile.provider.operations != required_operations()
-        || profile.provider.outcomes != required_outcomes()
-        || profile.provider.limits
-            != (ProviderLimits {
+    verify_provider_binding(
+        &profile.provider,
+        &ProviderBindingExpectation {
+            required_non_claims: &profile.required_non_claims,
+            expected_non_claims: &REQUIRED_NON_CLAIMS,
+            expected_operations: &build_provider_operations(),
+            expected_outcomes: &standard_provider_outcomes(),
+            expected_limits: ProviderLimits {
                 max_request_bytes: profile.limits.max_request_bytes,
                 max_result_bytes: profile.limits.max_result_bytes,
                 max_in_flight: profile.limits.max_in_flight,
-            })
-    {
-        return Err(domain(
-            "mantle_profile_binding",
-            "mantle.profile",
-            "Mantle profile identities, capabilities, or non-claims differ from the cohort",
-        ));
-    }
+            },
+            binding_code: "mantle_profile_binding",
+            binding_field: "mantle.profile",
+            binding_message: "Mantle profile identities, capabilities, or non-claims differ from the cohort",
+        },
+    )?;
     validate_paths(profile)?;
     validate_limits(profile.limits)?;
-    role_matches_port(&profile.provider, ProviderRole::Build)?;
-    for operation in &profile.provider.operations {
-        admit_operation(
-            &profile.provider,
-            &OperationRequest {
-                contract_version: CONTRACT_VERSION_V1,
-                selected_profile: profile.provider.profile_id.clone(),
-                role: ProviderRole::Build,
-                operation: *operation,
-                request_bytes: 0,
-                required_outcomes: profile.provider.outcomes.clone(),
-            },
-        )?;
-    }
-    Ok(())
+    admit_declared_provider_operations(&profile.provider, ProviderRole::Build)
 }
 
 fn validate_paths(profile: &MantleProfile) -> PortResult<()> {
@@ -351,27 +334,6 @@ fn validate_limits(limits: MantleAdapterLimits) -> PortResult<()> {
         ));
     }
     Ok(())
-}
-
-fn required_operations() -> BTreeSet<Operation> {
-    BTreeSet::from([
-        Operation::Dispatch,
-        Operation::Observe,
-        Operation::Cancel,
-        Operation::ReadLogs,
-        Operation::Reconcile,
-    ])
-}
-
-fn required_outcomes() -> BTreeSet<Outcome> {
-    BTreeSet::from([
-        Outcome::Success,
-        Outcome::DomainFailure,
-        Outcome::Cancelled,
-        Outcome::TimedOut,
-        Outcome::ProviderError,
-        Outcome::Unknown,
-    ])
 }
 
 fn domain(code: &str, field: &str, message: &str) -> PortFailure {

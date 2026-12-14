@@ -3,8 +3,8 @@ use cairn_gate_contract::{
     Label, NATIVE_OBSERVATION_SCHEMA, NativeGateObservation, build_result,
 };
 use kiln_ci_core::gating::{GateEffectPlan, GateEvaluationObservation, GateEvaluationOutcome};
-use kiln_types::Diagnostic;
 use kiln_provider_api::{PortFailure, PortResult};
+use kiln_types::Diagnostic;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -221,7 +221,7 @@ fn verify_native_receipt_hash(
     receipt: &NativeGateReceipt,
 ) -> PortResult<()> {
     let mut value = serde_json::to_value(receipt).map_err(|_| {
-        infrastructure(
+        PortFailure::infrastructure(
             "cairn_native_encoding",
             "Cairn native receipt could not be normalized for identity verification",
         )
@@ -278,7 +278,7 @@ fn portable_json(value: &Value, root: &str, canonical_root: Option<&str>) -> Val
 fn canonical_json(value: &Value) -> PortResult<String> {
     let canonical = canonical_json_value(value);
     serde_json::to_string(&canonical).map_err(|_| {
-        infrastructure(
+        PortFailure::infrastructure(
             "cairn_native_canonical_json",
             "Cairn native receipt canonical JSON could not be encoded",
         )
@@ -440,11 +440,4 @@ struct NativeGateReceipt {
 
 fn domain(code: &str, field: &str, message: &str) -> PortFailure {
     PortFailure::Domain(Diagnostic::new(code, field, message))
-}
-
-fn infrastructure(code: &str, message: &str) -> PortFailure {
-    PortFailure::Infrastructure(kiln_provider_api::InfrastructureFailure {
-        code: code.to_string(),
-        message: message.to_string(),
-    })
 }

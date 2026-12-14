@@ -324,16 +324,11 @@ fn is_canonical_hex64(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn update_str(hasher: &mut blake3::Hasher, value: &str) {
-    hasher.update(&(value.len() as u64).to_le_bytes());
-    hasher.update(value.as_bytes());
-}
-
-fn update_opt_str(hasher: &mut blake3::Hasher, value: Option<&str>) {
+pub(crate) fn update_opt_str(hasher: &mut blake3::Hasher, value: Option<&str>) {
     match value {
         Some(text) => {
             hasher.update(&[1]);
-            update_str(hasher, text);
+            kiln_ci_core::preview::update_len_prefixed_le(hasher, text.as_bytes());
         }
         None => {
             hasher.update(&[0]);
@@ -350,32 +345,34 @@ fn compute_chain_digest(
     agreed_nar_sha256: Option<&str>,
     receipt_identities: &[ContentId],
 ) -> ContentId {
+    use kiln_ci_core::preview::update_len_prefixed_le as update_le;
     let mut hasher = blake3::Hasher::new();
     hasher.update(PROVENANCE_CHAIN_DOMAIN.as_bytes());
     hasher.update(&[0]);
-    update_str(&mut hasher, candidate_identity.as_str());
-    update_str(&mut hasher, derivation_identity.as_str());
+    update_le(&mut hasher, candidate_identity.as_str().as_bytes());
+    update_le(&mut hasher, derivation_identity.as_str().as_bytes());
     hasher.update(&(attestation_count as u64).to_le_bytes());
     hasher.update(&(distinct_hosts.len() as u64).to_le_bytes());
     for host in distinct_hosts {
-        update_str(&mut hasher, host);
+        update_le(&mut hasher, host.as_bytes());
     }
     update_opt_str(&mut hasher, agreed_output_blake3);
     update_opt_str(&mut hasher, agreed_nar_sha256);
     hasher.update(&(receipt_identities.len() as u64).to_le_bytes());
     for receipt in receipt_identities {
-        update_str(&mut hasher, receipt.as_str());
+        update_le(&mut hasher, receipt.as_str().as_bytes());
     }
     let hex = hasher.finalize().to_hex().to_string();
     ContentId::from_blake3_hex(hex).unwrap_or_else(|_| candidate_identity.clone())
 }
 
 fn compute_proof_digest(verdict: ReproducibilityVerdict, chain_digest: &ContentId) -> ContentId {
+    use kiln_ci_core::preview::update_len_prefixed_le as update_le;
     let mut hasher = blake3::Hasher::new();
     hasher.update(REPRODUCIBILITY_PROOF_DOMAIN.as_bytes());
     hasher.update(&[0]);
-    update_str(&mut hasher, verdict.as_str());
-    update_str(&mut hasher, chain_digest.as_str());
+    update_le(&mut hasher, verdict.as_str().as_bytes());
+    update_le(&mut hasher, chain_digest.as_str().as_bytes());
     let hex = hasher.finalize().to_hex().to_string();
     ContentId::from_blake3_hex(hex).unwrap_or_else(|_| chain_digest.clone())
 }
@@ -1372,7 +1369,12 @@ fn validate_mantle_receipt_seal(receipt: &MantleQuorumReceipt) -> Result<(), Man
     Ok(())
 }
 
-fn validate_mantle_builder_id(value: &str, field: &'static str) -> Result<(), MantleQuorumFailure> {
+fn validate_mantle_identifier(
+    value: &str,
+    field: &'static str,
+    allow_colon: bool,
+    reject_dot_segments: bool,
+) -> Result<(), MantleQuorumFailure> {
     if value.is_empty() {
         return Err(MantleQuorumFailure::InvalidField {
             field: field.to_owned(),
@@ -1385,72 +1387,35 @@ fn validate_mantle_builder_id(value: &str, field: &'static str) -> Result<(), Ma
             detail: "exceeds-max-bytes".to_owned(),
         });
     }
-    if matches!(value, "." | "..") {
+    if reject_dot_segments && matches!(value, "." | "..") {
         return Err(MantleQuorumFailure::InvalidField {
             field: field.to_owned(),
             detail: "reserved-path-component".to_owned(),
         });
     }
-    if !value
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
+    if !value.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_' | b'.')
+            || (allow_colon && byte == b':')
+    }) {
         return Err(MantleQuorumFailure::InvalidField {
             field: field.to_owned(),
             detail: "disallowed-character".to_owned(),
         });
     }
     Ok(())
+}
+
+fn validate_mantle_builder_id(value: &str, field: &'static str) -> Result<(), MantleQuorumFailure> {
+    validate_mantle_identifier(value, field, false, true)
 }
 
 fn validate_mantle_key_id(value: &str, field: &'static str) -> Result<(), MantleQuorumFailure> {
-    if value.is_empty() {
-        return Err(MantleQuorumFailure::InvalidField {
-            field: field.to_owned(),
-            detail: "empty".to_owned(),
-        });
-    }
-    if value.len() > MAX_MANTLE_QUORUM_IDENTIFIER_BYTES {
-        return Err(MantleQuorumFailure::InvalidField {
-            field: field.to_owned(),
-            detail: "exceeds-max-bytes".to_owned(),
-        });
-    }
-    if !value
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
-    {
-        return Err(MantleQuorumFailure::InvalidField {
-            field: field.to_owned(),
-            detail: "disallowed-character".to_owned(),
-        });
-    }
-    Ok(())
+    validate_mantle_identifier(value, field, true, false)
 }
 
 fn validate_mantle_host_arch(value: &str, field: &'static str) -> Result<(), MantleQuorumFailure> {
-    if value.is_empty() {
-        return Err(MantleQuorumFailure::InvalidField {
-            field: field.to_owned(),
-            detail: "empty".to_owned(),
-        });
-    }
-    if value.len() > MAX_MANTLE_QUORUM_IDENTIFIER_BYTES {
-        return Err(MantleQuorumFailure::InvalidField {
-            field: field.to_owned(),
-            detail: "exceeds-max-bytes".to_owned(),
-        });
-    }
-    if !value
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
-        return Err(MantleQuorumFailure::InvalidField {
-            field: field.to_owned(),
-            detail: "disallowed-character".to_owned(),
-        });
-    }
-    Ok(())
+    validate_mantle_identifier(value, field, false, false)
 }
 
 fn validate_mantle_blake3_hex(value: &str, field: &'static str) -> Result<(), MantleQuorumFailure> {

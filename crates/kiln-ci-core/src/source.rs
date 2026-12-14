@@ -183,17 +183,27 @@ const GIT_ENTRY_REGULAR: u8 = b'f';
 const GIT_ENTRY_EXECUTABLE: u8 = b'x';
 const GIT_ENTRY_SYMLINK: u8 = b'l';
 
-fn append_framed(output: &mut Vec<u8>, bytes: &[u8]) -> CoreResult<()> {
-    let length = u64::try_from(bytes.len()).map_err(|_| {
-        Diagnostic::new(
-            "git_snapshot_bound",
-            "git.snapshot",
-            "Git snapshot field length exceeds the framing range",
-        )
-    })?;
+fn append_framed_with(
+    output: &mut Vec<u8>,
+    bytes: &[u8],
+    code: &str,
+    field: &str,
+    message: &str,
+) -> CoreResult<()> {
+    let length = u64::try_from(bytes.len()).map_err(|_| Diagnostic::new(code, field, message))?;
     output.extend_from_slice(&length.to_be_bytes());
     output.extend_from_slice(bytes);
     Ok(())
+}
+
+fn append_framed(output: &mut Vec<u8>, bytes: &[u8]) -> CoreResult<()> {
+    append_framed_with(
+        output,
+        bytes,
+        "git_snapshot_bound",
+        "git.snapshot",
+        "Git snapshot field length exceeds the framing range",
+    )
 }
 
 fn validate_snapshot_path(
@@ -340,16 +350,13 @@ const PIJUL_ENTRY_EXECUTABLE: u8 = b'x';
 const PIJUL_ENTRY_DIRECTORY: u8 = b'd';
 
 fn append_pijul_framed(output: &mut Vec<u8>, bytes: &[u8]) -> CoreResult<()> {
-    let length = u64::try_from(bytes.len()).map_err(|_| {
-        Diagnostic::new(
-            "pijul_snapshot_bound",
-            "pijul.snapshot",
-            "Pijul snapshot field length exceeds the framing range",
-        )
-    })?;
-    output.extend_from_slice(&length.to_be_bytes());
-    output.extend_from_slice(bytes);
-    Ok(())
+    append_framed_with(
+        output,
+        bytes,
+        "pijul_snapshot_bound",
+        "pijul.snapshot",
+        "Pijul snapshot field length exceeds the framing range",
+    )
 }
 
 fn validate_pijul_path(path: &str, max_path_bytes: usize) -> CoreResult<()> {

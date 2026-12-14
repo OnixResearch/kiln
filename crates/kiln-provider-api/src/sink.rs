@@ -135,6 +135,23 @@ pub type PortResult<T> = Result<T, PortFailure>;
 
 impl PortFailure {
     #[must_use]
+    pub fn domain(code: impl AsRef<str>, field: impl AsRef<str>, message: impl AsRef<str>) -> Self {
+        Self::Domain(kiln_types::Diagnostic::new(
+            code.as_ref(),
+            field.as_ref(),
+            message.as_ref(),
+        ))
+    }
+
+    #[must_use]
+    pub fn infrastructure(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Infrastructure(InfrastructureFailure {
+            code: code.into(),
+            message: message.into(),
+        })
+    }
+
+    #[must_use]
     pub const fn disposition(&self) -> kiln_ci_core::provider::ProviderFailureDisposition {
         let class = match self {
             Self::Domain(_) => kiln_ci_core::provider::ProviderFailureClass::Domain,

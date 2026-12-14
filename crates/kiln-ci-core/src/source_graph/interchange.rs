@@ -424,30 +424,38 @@ impl ExportRecord {
 
     /// Recompute the tree and record identities from the record's own fields.
     pub fn verify(&self) -> Result<(), Vec<Diagnostic>> {
-        let mut findings = Findings::default();
-        if self.schema != EXPORT_SCHEMA {
-            findings.push(
-                "unsupported_schema",
-                "schema",
-                "the export schema is not supported",
-            );
-        }
-        if self.entries.len() > MAX_TREE_ENTRIES {
-            findings.push(
-                "bound_exceeded",
-                "entries",
-                "the export exceeds the tree entry bound",
-            );
-        }
-        if self.tree != tree_identity(&self.entries) || self.identity != self.compute_identity() {
-            findings.push(
-                "forged_record",
-                "identity",
-                "the export identities do not match its fields",
-            );
-        }
-        findings.finish(())
+        verify_record_envelope(
+            &self.schema,
+            EXPORT_SCHEMA,
+            "the export schema is not supported",
+            self.entries.len(),
+            "the export exceeds the tree entry bound",
+            self.tree == tree_identity(&self.entries) && self.identity == self.compute_identity(),
+            "the export identities do not match its fields",
+        )
     }
+}
+
+fn verify_record_envelope(
+    schema: &str,
+    expected_schema: &str,
+    unsupported_message: &'static str,
+    entry_count: usize,
+    bound_message: &'static str,
+    identities_match: bool,
+    forged_message: &'static str,
+) -> Result<(), Vec<Diagnostic>> {
+    let mut findings = Findings::default();
+    if schema != expected_schema {
+        findings.push("unsupported_schema", "schema", unsupported_message);
+    }
+    if entry_count > MAX_TREE_ENTRIES {
+        findings.push("bound_exceeded", "entries", bound_message);
+    }
+    if !identities_match {
+        findings.push("forged_record", "identity", forged_message);
+    }
+    findings.finish(())
 }
 
 // r[impl kiln.source.graph.interchange.scenario.round_trip]
@@ -688,29 +696,15 @@ impl ImportRecord {
 
     /// Recompute the record identity from its own fields.
     pub fn verify(&self) -> Result<(), Vec<Diagnostic>> {
-        let mut findings = Findings::default();
-        if self.schema != IMPORT_SCHEMA {
-            findings.push(
-                "unsupported_schema",
-                "schema",
-                "the import schema is not supported",
-            );
-        }
-        if self.entries.len() > MAX_TREE_ENTRIES {
-            findings.push(
-                "bound_exceeded",
-                "entries",
-                "the import exceeds the tree entry bound",
-            );
-        }
-        if self.identity != self.compute_identity() {
-            findings.push(
-                "forged_record",
-                "identity",
-                "the import identity does not match its fields",
-            );
-        }
-        findings.finish(())
+        verify_record_envelope(
+            &self.schema,
+            IMPORT_SCHEMA,
+            "the import schema is not supported",
+            self.entries.len(),
+            "the import exceeds the tree entry bound",
+            self.identity == self.compute_identity(),
+            "the import identity does not match its fields",
+        )
     }
 }
 

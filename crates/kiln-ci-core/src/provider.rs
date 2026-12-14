@@ -1,8 +1,11 @@
 use alloc::collections::BTreeSet;
+use alloc::string::{String, ToString};
 use serde::{Deserialize, Serialize};
 
 use crate::domain::Outcome;
-use crate::types::{CONTRACT_VERSION_V1, CoreResult, Diagnostic, ExternalRef, ProviderProfileId};
+use crate::types::{
+    CONTRACT_VERSION_V1, ContentId, CoreResult, Diagnostic, ExternalRef, ProviderProfileId,
+};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum ProviderRole {
@@ -188,6 +191,152 @@ pub fn admit_observation(
         reference.validate()?;
     }
     Ok(())
+}
+
+/// Standard outcome set preserved by deterministic provider adapters.
+#[must_use]
+pub fn standard_provider_outcomes() -> BTreeSet<Outcome> {
+    BTreeSet::from([
+        Outcome::Success,
+        Outcome::DomainFailure,
+        Outcome::Cancelled,
+        Outcome::TimedOut,
+        Outcome::ProviderError,
+        Outcome::Unknown,
+    ])
+}
+
+/// Standard provider outcomes extended with [`Outcome::Denied`] for gate providers.
+#[must_use]
+pub fn standard_provider_outcomes_with_denied() -> BTreeSet<Outcome> {
+    let mut outcomes = standard_provider_outcomes();
+    outcomes.insert(Outcome::Denied);
+    outcomes
+}
+
+const BUILD_PROVIDER_OPERATIONS: [Operation; 5] = [
+    Operation::Dispatch,
+    Operation::Observe,
+    Operation::Cancel,
+    Operation::ReadLogs,
+    Operation::Reconcile,
+];
+
+const REALIZE_PROVIDER_OPERATIONS: [Operation; 5] = [
+    Operation::Dispatch,
+    Operation::Realize,
+    Operation::Observe,
+    Operation::Cancel,
+    Operation::Reconcile,
+];
+
+/// Standard build provider operation set (`Dispatch`, `Observe`, `Cancel`, `ReadLogs`, `Reconcile`).
+#[must_use]
+pub fn build_provider_operations() -> BTreeSet<Operation> {
+    BTreeSet::from(BUILD_PROVIDER_OPERATIONS)
+}
+
+/// Standard realization provider operation set (`Dispatch`, `Realize`, `Observe`, `Cancel`, `Reconcile`).
+#[must_use]
+pub fn realize_provider_operations() -> BTreeSet<Operation> {
+    BTreeSet::from(REALIZE_PROVIDER_OPERATIONS)
+}
+
+/// Validate a bounded lowercase ASCII identifier (`[a-z][a-z0-9_-]*`).
+#[must_use]
+pub fn is_valid_lowercase_identifier(value: &str, max_bytes: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max_bytes
+        && value.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && value.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+        })
+}
+
+/// Streaming pure-core BLAKE3 hasher for deterministic content identities.
+#[derive(Clone, Debug, Default)]
+pub struct Blake3ContentHasher {
+    inner: blake3::Hasher,
+}
+
+impl Blake3ContentHasher {
+    /// Start an empty BLAKE3 content hasher.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: blake3::Hasher::new(),
+        }
+    }
+
+    /// Feed raw bytes into the hasher.
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.inner.update(bytes);
+    }
+
+    /// Feed a `u64` little-endian length-framed byte slice into the hasher.
+    pub fn update_framed(
+        &mut self,
+        bytes: &[u8],
+        code: &str,
+        field: &str,
+        message: &str,
+    ) -> CoreResult<()> {
+        let length =
+            u64::try_from(bytes.len()).map_err(|_| Diagnostic::new(code, field, message))?;
+        self.inner.update(&length.to_le_bytes());
+        self.inner.update(bytes);
+        Ok(())
+    }
+
+    /// Finalize the hasher into a canonical 64-character lowercase hex digest.
+    #[must_use]
+    pub fn finalize_hex(self) -> String {
+        self.inner.finalize().to_hex().to_string()
+    }
+
+    /// Finalize the hasher into a validated [`ContentId`].
+    pub fn finalize_content_id(self) -> CoreResult<ContentId> {
+        ContentId::from_blake3_hex(self.finalize_hex())
+    }
+}
+
+/// Compute a length-framed domain-separated BLAKE3 hex digest across `fields`.
+pub fn tagged_blake3_hex(
+    domain_tag: &str,
+    fields: &[&[u8]],
+    length_code: &str,
+    length_field: &str,
+    length_message: &str,
+) -> CoreResult<String> {
+    let mut hasher = Blake3ContentHasher::new();
+    hasher.update_framed(
+        domain_tag.as_bytes(),
+        length_code,
+        length_field,
+        length_message,
+    )?;
+    for field in fields {
+        hasher.update_framed(field, length_code, length_field, length_message)?;
+    }
+    Ok(hasher.finalize_hex())
+}
+
+/// Compute a length-framed domain-separated [`ContentId`] across `fields`.
+pub fn tagged_content_id(
+    domain_tag: &str,
+    fields: &[&[u8]],
+    length_code: &str,
+    length_field: &str,
+    length_message: &str,
+) -> CoreResult<ContentId> {
+    let hex = tagged_blake3_hex(
+        domain_tag,
+        fields,
+        length_code,
+        length_field,
+        length_message,
+    )?;
+    ContentId::from_blake3_hex(hex)
 }
 
 #[cfg(test)]

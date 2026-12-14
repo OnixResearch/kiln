@@ -525,6 +525,44 @@ impl StreamRedactor {
     }
 }
 
+/// Convert already-redacted `<prefix_marker>[REDACTED]` spans to `<prefix_marker>x`
+/// so passing them back through [`StreamRedactor`] (with empty declared secrets)
+/// yields the exact original redacted bytes without double-redacting the trailing `]`.
+#[must_use]
+pub fn prepare_for_idempotent_redaction(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut index = 0_usize;
+    while index < input.len() {
+        if let Some(marker) = PREFIX_SECRET_MARKERS
+            .iter()
+            .filter(|marker| starts_with_ci_at(input, index, marker))
+            .max_by_key(|marker| marker.len())
+        {
+            let after_marker = index.saturating_add(marker.len());
+            let after_redacted = after_marker.saturating_add(LOG_REDACTED_MARKER.len());
+            let has_redacted = input
+                .get(after_marker..after_redacted)
+                .is_some_and(|slice| slice == LOG_REDACTED_MARKER);
+            let followed_by_delim = input
+                .get(after_redacted)
+                .is_none_or(|byte| is_token_delimiter(*byte));
+            if has_redacted && followed_by_delim {
+                if let Some(prefix) = input.get(index..after_marker) {
+                    out.extend_from_slice(prefix);
+                }
+                out.push(b'x');
+                index = after_redacted;
+                continue;
+            }
+        }
+        if let Some(byte) = input.get(index) {
+            out.push(*byte);
+        }
+        index = index.saturating_add(1);
+    }
+    out
+}
+
 fn is_token_delimiter(byte: u8) -> bool {
     byte.is_ascii_whitespace()
         || matches!(byte, b',' | b';' | b'"' | b'\'' | b')' | b']' | b'}' | b'&')

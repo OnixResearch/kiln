@@ -25,13 +25,11 @@ pub fn dispatch_semantic_check<P: SemanticCheckerPort>(
     cancellation: &core::sync::atomic::AtomicBool,
 ) -> crate::PortResult<kiln_review_core::semantic_merge::CheckerObservation> {
     if port.producer() != &request.request.request().checker {
-        return Err(crate::PortFailure::Domain(
-            kiln_types::Diagnostic::new(
-                "semantic_checker_substitution",
-                "semantic_merge.binding.checker",
-                "checker port runs a producer other than the admitted checker",
-            ),
-        ));
+        return Err(crate::PortFailure::Domain(kiln_types::Diagnostic::new(
+            "semantic_checker_substitution",
+            "semantic_merge.binding.checker",
+            "checker port runs a producer other than the admitted checker",
+        )));
     }
     port.check(request, cancellation)
 }
@@ -42,11 +40,17 @@ pub const fn producer_failure(
     failure: &crate::PortFailure,
 ) -> kiln_review_core::semantic_merge::ProducerFailure {
     match failure {
-        crate::PortFailure::TimedOut(_) => kiln_review_core::semantic_merge::ProducerFailure::TimedOut,
-        crate::PortFailure::Cancelled(_) => kiln_review_core::semantic_merge::ProducerFailure::Cancelled,
+        crate::PortFailure::TimedOut(_) => {
+            kiln_review_core::semantic_merge::ProducerFailure::TimedOut
+        }
+        crate::PortFailure::Cancelled(_) => {
+            kiln_review_core::semantic_merge::ProducerFailure::Cancelled
+        }
         crate::PortFailure::Domain(_)
         | crate::PortFailure::Infrastructure(_)
         | crate::PortFailure::Retryable(_)
-        | crate::PortFailure::Unknown(_) => kiln_review_core::semantic_merge::ProducerFailure::ToolError,
+        | crate::PortFailure::Unknown(_) => {
+            kiln_review_core::semantic_merge::ProducerFailure::ToolError
+        }
     }
 }

@@ -6,8 +6,8 @@ use kiln_ci_core::build::{
     BuildMetricObservation, BuildProductObservation, admit_build_evaluation,
     validate_build_effect_plan,
 };
-use kiln_types::{Alias, ContentId, Diagnostic};
 use kiln_provider_api::{PortFailure, PortResult};
+use kiln_types::{Alias, ContentId, Diagnostic};
 use serde::Deserialize;
 
 use crate::profile::MantleProfile;
@@ -1049,24 +1049,22 @@ fn label(value: &str, field: &str) -> PortResult<Label> {
 }
 
 fn identity_from_content(content: &ContentId) -> PortResult<Identity> {
-    Identity::new(format!("b3:{}", content.as_str())).map_err(|_| {
-        domain(
-            "mantle_identity",
-            "mantle.identity",
-            "Kiln content identity does not fit the Mantle contract",
-        )
-    })
+    kiln_provider_api::parse_b3_identity(
+        content,
+        Identity::new,
+        "mantle_identity",
+        "mantle.identity",
+        "Kiln content identity does not fit the Mantle contract",
+    )
 }
 
 fn content_from_identity(identity: &Identity) -> PortResult<ContentId> {
-    let value = identity.as_str().strip_prefix("b3:").ok_or_else(|| {
-        domain(
-            "mantle_identity",
-            "mantle.identity",
-            "Mantle identity is missing its BLAKE3 prefix",
-        )
-    })?;
-    ContentId::from_blake3_hex(value).map_err(PortFailure::Domain)
+    kiln_provider_api::content_from_b3_identity(
+        identity.as_str(),
+        "mantle_identity",
+        "mantle.identity",
+        "Mantle identity is missing its BLAKE3 prefix",
+    )
 }
 
 fn text_identity(domain_tag: &str, value: &str) -> PortResult<Identity> {
@@ -1074,31 +1072,20 @@ fn text_identity(domain_tag: &str, value: &str) -> PortResult<Identity> {
 }
 
 fn tagged_identity(domain_tag: &str, fields: &[&[u8]]) -> PortResult<Identity> {
-    let mut hasher = blake3::Hasher::new();
-    frame(&mut hasher, domain_tag.as_bytes())?;
-    for field in fields {
-        frame(&mut hasher, field)?;
-    }
-    Identity::new(format!("b3:{}", hasher.finalize().to_hex())).map_err(|_| {
+    let hex = kiln_ci_core::provider::tagged_blake3_hex(
+        domain_tag,
+        fields,
+        "mantle_identity_length",
+        "mantle.identity",
+        "Mantle identity input length is not representable",
+    )?;
+    Identity::new(format!("b3:{hex}")).map_err(|_| {
         domain(
             "mantle_identity",
             "mantle.identity",
             "Mantle identity input did not produce a canonical BLAKE3 identity",
         )
     })
-}
-
-fn frame(hasher: &mut blake3::Hasher, bytes: &[u8]) -> PortResult<()> {
-    let length = u64::try_from(bytes.len()).map_err(|_| {
-        domain(
-            "mantle_identity_length",
-            "mantle.identity",
-            "Mantle identity input length is not representable",
-        )
-    })?;
-    hasher.update(&length.to_le_bytes());
-    hasher.update(bytes);
-    Ok(())
 }
 
 fn contract_error(_error: crate::wire::ContractError) -> PortFailure {

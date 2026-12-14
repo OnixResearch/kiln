@@ -12,13 +12,13 @@ use kiln_ci_core::build::{
     BuildEffectPlan, BuildEvaluationOutcome, BuildLogReadRequest, RebuildCheck,
     admit_build_evaluation,
 };
+use kiln_nix_store::derivation::ReferenceCandidate;
+use kiln_nix_store::nar::{NarBounds, StoreObjectFacts};
+use kiln_provider_api::{BuildPort, InfrastructureFailure, PortFailure, PortResult};
 use kiln_types::{
     Alias, AttemptId, CandidateId, ContentId, Diagnostic, EffectId, PipelineRevisionId,
     ProviderProfileId,
 };
-use kiln_nix_store::derivation::ReferenceCandidate;
-use kiln_nix_store::nar::{NarBounds, StoreObjectFacts};
-use kiln_provider_api::{BuildPort, InfrastructureFailure, PortFailure, PortResult};
 
 use super::*;
 use crate::adapter::physical_store_path;
@@ -33,20 +33,10 @@ const DEV_PATH: &str = "/nix/store/cccccccccccccccccccccccccccccccc-fixture-dev"
 const OUTSIDE_PATH: &str = "/tmp/kiln-nix-outside";
 const GC_ROOT_BASE: &str = "/tmp/kiln-nix-roots";
 const HOME_PATH: &str = "/tmp/kiln-nix-home";
-const MAX_REQUIRED_PRODUCTS: usize = 8;
-const MAX_PRODUCTS: usize = 8;
-const MAX_REQUEST_BYTES: usize = 1_048_576;
 const MAX_RESULT_BYTES: usize = 1_048_576;
 const MAX_STDERR_BYTES: usize = 65_536;
 const MAX_LOG_BYTES: usize = 65_536;
-const MAX_EXECUTABLE_BYTES: u64 = 268_435_456;
-const MAX_DERIVATION_BYTES: u64 = 1_048_576;
-const MAX_IN_FLIGHT: usize = 4;
-const STDIN_MAX_BYTES: usize = 1;
 const TIMEOUT_MILLISECONDS: u64 = 30_000;
-const POLL_INTERVAL_MILLISECONDS: u64 = 5;
-const TEARDOWN_TIMEOUT_MILLISECONDS: u64 = 1_000;
-const MAX_GC_ROOTS: usize = 16;
 
 fn content(character: char) -> ContentId {
     ContentId::from_blake3_hex(character.to_string().repeat(IDENTITY_HEX_BYTES))
@@ -67,23 +57,13 @@ fn alias(value: &str) -> Alias {
 }
 
 fn limits() -> NixBuildLimits {
-    NixBuildLimits {
-        max_required_products: MAX_REQUIRED_PRODUCTS,
-        max_products: MAX_PRODUCTS,
+    kiln_provider_api::standard_test_build_limits!(
+        NixBuildLimits,
+        max_in_flight: 4,
         max_logs: 1,
-        max_gc_roots: MAX_GC_ROOTS,
-        max_request_bytes: MAX_REQUEST_BYTES,
-        max_result_bytes: MAX_RESULT_BYTES,
-        max_stderr_bytes: MAX_STDERR_BYTES,
-        max_log_bytes: MAX_LOG_BYTES,
-        max_executable_bytes: MAX_EXECUTABLE_BYTES,
-        max_derivation_bytes: MAX_DERIVATION_BYTES,
-        max_in_flight: MAX_IN_FLIGHT,
-        stdin_max_bytes: STDIN_MAX_BYTES,
-        timeout_milliseconds: TIMEOUT_MILLISECONDS,
-        poll_interval_milliseconds: POLL_INTERVAL_MILLISECONDS,
-        teardown_timeout_milliseconds: TEARDOWN_TIMEOUT_MILLISECONDS,
-    }
+        max_gc_roots: 16,
+        max_derivation_bytes: 1_048_576,
+    )
 }
 
 fn output(name: &str, path: &str) -> NixOutputBinding {

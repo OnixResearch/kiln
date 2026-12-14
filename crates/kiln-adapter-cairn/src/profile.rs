@@ -5,15 +5,13 @@ use cairn_gate_contract::{
     GATE_RECEIPT_SCHEMA, MACHINE_DIAGNOSTIC_SCHEMA, MACHINE_SCHEMA, MAXIMUM_EVIDENCE_IDENTITIES,
     MAXIMUM_FINDINGS, POLICY_SCHEMA, REQUEST_SCHEMA, REQUIRED_NON_CLAIMS, RESULT_SCHEMA,
 };
-use kiln_ci_core::domain::Outcome;
 use kiln_ci_core::gating::LifecycleGateStage;
 use kiln_ci_core::provider::{
-    CapabilityProfile, Operation, OperationRequest, ProviderLimits, ProviderRole, admit_operation,
+    CapabilityProfile, Operation, ProviderLimits, ProviderRole,
+    standard_provider_outcomes_with_denied,
 };
-use kiln_types::{
-    CONTRACT_VERSION_V1, ContentId, Diagnostic, ExternalRef, ProviderProfileId,
-};
-use kiln_provider_api::{PortFailure, PortResult, role_matches_port};
+use kiln_provider_api::{PortFailure, PortResult, admit_declared_provider_operations};
+use kiln_types::{CONTRACT_VERSION_V1, ContentId, Diagnostic, ExternalRef, ProviderProfileId};
 use serde::{Deserialize, Serialize};
 
 pub const PINNED_CAIRN_SOURCE: &str = "ssh://git@github.com/OnixResearch/cairn.git";
@@ -165,7 +163,7 @@ impl CairnProfile {
                 role: ProviderRole::Gate,
                 namespace: ExternalRef::new("cairn", "gate-provider", PINNED_CAIRN_REVISION)?,
                 operations: required_operations(),
-                outcomes: required_outcomes(),
+                outcomes: standard_provider_outcomes_with_denied(),
                 limits: ProviderLimits {
                     max_request_bytes: limits.max_request_bytes,
                     max_result_bytes: limits.max_result_bytes,
@@ -235,7 +233,7 @@ pub fn admit_profile(profile: &CairnProfile) -> PortResult<()> {
                 LifecycleGateStage::Tasks,
             ])
         || profile.provider.operations != required_operations()
-        || profile.provider.outcomes != required_outcomes()
+        || profile.provider.outcomes != standard_provider_outcomes_with_denied()
         || profile.provider.limits
             != (ProviderLimits {
                 max_request_bytes: profile.limits.max_request_bytes,
@@ -264,21 +262,7 @@ pub fn admit_profile(profile: &CairnProfile) -> PortResult<()> {
             "Cairn profile bindings or non-claims differ from the admitted cohort",
         ));
     }
-    role_matches_port(&profile.provider, ProviderRole::Gate)?;
-    for operation in &profile.provider.operations {
-        admit_operation(
-            &profile.provider,
-            &OperationRequest {
-                contract_version: CONTRACT_VERSION_V1,
-                selected_profile: profile.provider.profile_id.clone(),
-                role: ProviderRole::Gate,
-                operation: *operation,
-                request_bytes: 0,
-                required_outcomes: profile.provider.outcomes.clone(),
-            },
-        )?;
-    }
-    Ok(())
+    admit_declared_provider_operations(&profile.provider, ProviderRole::Gate)
 }
 
 fn validate_paths(profile: &CairnProfile) -> PortResult<()> {
@@ -337,18 +321,6 @@ const fn pinned_exit_statuses() -> CairnMachineExitStatuses {
 
 fn required_operations() -> BTreeSet<Operation> {
     BTreeSet::from([Operation::Dispatch, Operation::Reconcile])
-}
-
-fn required_outcomes() -> BTreeSet<Outcome> {
-    BTreeSet::from([
-        Outcome::Success,
-        Outcome::DomainFailure,
-        Outcome::Denied,
-        Outcome::Cancelled,
-        Outcome::TimedOut,
-        Outcome::ProviderError,
-        Outcome::Unknown,
-    ])
 }
 
 fn content_id(value: &str) -> PortResult<ContentId> {

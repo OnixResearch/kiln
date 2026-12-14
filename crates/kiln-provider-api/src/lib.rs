@@ -11,10 +11,12 @@ mod defaults;
 mod engine;
 mod fusion;
 mod overlay;
+mod runtime_helpers;
 mod sink;
 mod spi;
 
 pub use crate::engine::*;
+pub use crate::runtime_helpers::*;
 pub use crate::sink::*;
 
 pub mod change_review {

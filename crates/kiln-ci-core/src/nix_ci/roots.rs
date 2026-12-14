@@ -41,15 +41,27 @@ fn reject(code: &str, field: &str, message: &str) -> Diagnostic {
     Diagnostic::new(code, field, message)
 }
 
-fn validate_key_field(value: &str, field: &str) -> CoreResult<()> {
-    if !non_empty_trimmed_text(value) || value.len() > MAX_RETENTION_KEY_FIELD_BYTES {
-        return Err(reject(
-            "retention_key_invalid_field",
-            field,
-            "retention key field must be non-empty, trimmed, control-free, and within MAX_RETENTION_KEY_FIELD_BYTES",
-        ));
+fn validate_bounded_trimmed_field(
+    value: &str,
+    max_bytes: usize,
+    code: &str,
+    field: &str,
+    message: &str,
+) -> CoreResult<()> {
+    if !non_empty_trimmed_text(value) || value.len() > max_bytes {
+        return Err(reject(code, field, message));
     }
     Ok(())
+}
+
+fn validate_key_field(value: &str, field: &str) -> CoreResult<()> {
+    validate_bounded_trimmed_field(
+        value,
+        MAX_RETENTION_KEY_FIELD_BYTES,
+        "retention_key_invalid_field",
+        field,
+        "retention key field must be non-empty, trimmed, control-free, and within MAX_RETENTION_KEY_FIELD_BYTES",
+    )
 }
 
 fn validate_store_path(path: &str, field: &str) -> CoreResult<()> {
@@ -65,9 +77,7 @@ fn validate_store_path(path: &str, field: &str) -> CoreResult<()> {
             "store path must be a valid bounded /nix/store/... path without traversal",
         ));
     }
-    let remainder = path
-        .strip_prefix(NIX_STORE_PREFIX)
-        .unwrap_or_default();
+    let remainder = path.strip_prefix(NIX_STORE_PREFIX).unwrap_or_default();
     if remainder.is_empty() || remainder.starts_with('/') {
         return Err(reject(
             "retention_invalid_store_path",
@@ -91,20 +101,17 @@ fn validate_drv_path(path: &str, field: &str) -> CoreResult<()> {
 }
 
 fn validate_diagnostics_ref(reference: &str, field: &str) -> CoreResult<()> {
-    if !non_empty_trimmed_text(reference) || reference.len() > MAX_DIAGNOSTICS_REF_BYTES {
-        return Err(reject(
-            "retention_invalid_diagnostics_ref",
-            field,
-            "diagnostics/log reference must be non-empty, trimmed, and within MAX_DIAGNOSTICS_REF_BYTES",
-        ));
-    }
-    Ok(())
+    validate_bounded_trimmed_field(
+        reference,
+        MAX_DIAGNOSTICS_REF_BYTES,
+        "retention_invalid_diagnostics_ref",
+        field,
+        "diagnostics/log reference must be non-empty, trimmed, and within MAX_DIAGNOSTICS_REF_BYTES",
+    )
 }
 
 /// Monotonic admitted run generation used for strict CAS pointer ordering.
-#[derive(
-    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, Serialize, Deserialize,
-)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct RunGeneration(pub u64);
 
 impl RunGeneration {
@@ -629,8 +636,7 @@ pub fn verify_root_swap(
         .collect();
 
     for expected in &tx.planned_links {
-        if observed.get(expected.link_name.as_str()) != Some(&expected.target_store_path.as_str())
-        {
+        if observed.get(expected.link_name.as_str()) != Some(&expected.target_store_path.as_str()) {
             return Err(reject(
                 "root_swap_verification_failed",
                 "verified_links",
@@ -656,7 +662,11 @@ pub fn verify_root_swap(
 pub fn commit_root_swap(
     registry: &RetentionRegistry,
     mut tx: RootSwapTransaction,
-) -> CoreResult<(RetentionRegistry, RootSwapTransaction, RootSwapCommitOutcome)> {
+) -> CoreResult<(
+    RetentionRegistry,
+    RootSwapTransaction,
+    RootSwapCommitOutcome,
+)> {
     if tx.phase != RootSwapPhase::Verified {
         return Err(reject(
             "root_swap_unverified_commit",
@@ -779,9 +789,7 @@ pub fn plan_root_reconciliation(
     let mut broken_committed_links = Vec::new();
     for (link_name, expected_target) in &committed {
         match observed_by_name.get(link_name.as_str()) {
-            Some(obs)
-                if obs.target_exists && obs.target_store_path == *expected_target =>
-            {
+            Some(obs) if obs.target_exists && obs.target_store_path == *expected_target => {
                 keep_links.push(link_name.clone());
             }
             _ => {

@@ -7,8 +7,8 @@ use kiln_ci_core::gating::{
     GateEffectPlan, GateEvaluationObservation, GateEvaluationOutcome, LifecycleGateStage,
     admit_gate_evaluation,
 };
-use kiln_types::{Diagnostic, EffectId};
 use kiln_provider_api::{GatePort, PortFailure, PortResult};
+use kiln_types::{Diagnostic, EffectId};
 
 use crate::machine::interpret_output;
 use crate::mapping::lower_request;
@@ -125,7 +125,7 @@ impl<R: CairnRuntime> CairnAdapter<R> {
         }
         verify_executable(&self.profile, &self.runtime)?;
         let encoded_request = serde_json::to_vec(&request).map_err(|_| {
-            infrastructure(
+            PortFailure::infrastructure(
                 "cairn_request_encoding",
                 "Cairn request could not be encoded for its byte-bound check",
             )
@@ -201,14 +201,13 @@ fn verify_executable<R: CairnRuntime>(profile: &CairnProfile, runtime: &R) -> Po
         &profile.runtime.executable_path,
         profile.limits.max_executable_bytes,
     )?;
-    if observed != profile.runtime.executable_identity {
-        return Err(domain(
-            "cairn_executable_identity",
-            "cairn.executable",
-            "Cairn executable identity differs from the admitted profile",
-        ));
-    }
-    Ok(())
+    kiln_provider_api::verify_expected_identity(
+        &observed,
+        &profile.runtime.executable_identity,
+        "cairn_executable_identity",
+        "cairn.executable",
+        "Cairn executable identity differs from the admitted profile",
+    )
 }
 
 fn invocation(profile: &CairnProfile, plan: &GateEffectPlan) -> ProcessInvocation {
@@ -247,11 +246,4 @@ fn stage_name(stage: LifecycleGateStage) -> &'static str {
 
 fn domain(code: &str, field: &str, message: &str) -> PortFailure {
     PortFailure::Domain(Diagnostic::new(code, field, message))
-}
-
-fn infrastructure(code: &str, message: &str) -> PortFailure {
-    PortFailure::Infrastructure(kiln_provider_api::InfrastructureFailure {
-        code: code.to_string(),
-        message: message.to_string(),
-    })
 }

@@ -7,11 +7,11 @@ use kiln_ci_core::build::{
     BuildCacheKind, BuildEffectPlan, BuildEvaluationObservation, BuildEvaluationOutcome,
     BuildLogReadRequest,
 };
+use kiln_nix_store::nar::{NarBounds, StoreObjectFacts};
+use kiln_provider_api::{BuildPort, PortResult};
 use kiln_types::{
     Alias, AttemptId, CandidateId, ContentId, EffectId, PipelineRevisionId, ProviderProfileId,
 };
-use kiln_nix_store::nar::{NarBounds, StoreObjectFacts};
-use kiln_provider_api::{BuildPort, PortResult};
 use serde::Deserialize;
 
 use super::*;
@@ -22,22 +22,7 @@ use crate::wire::{
 };
 
 const IDENTITY_HEX_BYTES: usize = 64;
-const MAX_REQUIRED_PRODUCTS: usize = 8;
-const MAX_PRODUCTS: usize = 8;
-const MAX_LOGS: usize = 8;
-const MAX_METRICS: usize = 64;
-const MAX_REQUEST_BYTES: usize = 1_048_576;
-const MAX_RESULT_BYTES: usize = 1_048_576;
-const MAX_STDERR_BYTES: usize = 65_536;
 const MAX_LOG_BYTES: usize = 65_536;
-const MAX_EXECUTABLE_BYTES: u64 = 268_435_456;
-const MAX_PLAN_BYTES: u64 = 1_048_576;
-const MAX_STORE_IDENTITY_BYTES: u64 = 65_536;
-const MAX_IN_FLIGHT: usize = 4;
-const STDIN_MAX_BYTES: usize = 1;
-const TIMEOUT_MILLISECONDS: u64 = 30_000;
-const POLL_INTERVAL_MILLISECONDS: u64 = 5;
-const TEARDOWN_TIMEOUT_MILLISECONDS: u64 = 1_000;
 const SUCCESS_STATUS: i32 = 0;
 
 fn content(character: char) -> ContentId {
@@ -45,35 +30,33 @@ fn content(character: char) -> ContentId {
         .unwrap_or_else(|_| unreachable!())
 }
 
-fn limits() -> MantleAdapterLimits {
-    MantleAdapterLimits {
-        max_required_products: MAX_REQUIRED_PRODUCTS,
-        max_products: MAX_PRODUCTS,
-        max_logs: MAX_LOGS,
-        max_metrics: MAX_METRICS,
-        max_request_bytes: MAX_REQUEST_BYTES,
-        max_result_bytes: MAX_RESULT_BYTES,
-        max_stderr_bytes: MAX_STDERR_BYTES,
-        max_log_bytes: MAX_LOG_BYTES,
-        max_executable_bytes: MAX_EXECUTABLE_BYTES,
-        max_plan_bytes: MAX_PLAN_BYTES,
-        max_store_identity_bytes: MAX_STORE_IDENTITY_BYTES,
-        max_in_flight: MAX_IN_FLIGHT,
-        stdin_max_bytes: STDIN_MAX_BYTES,
-        timeout_milliseconds: TIMEOUT_MILLISECONDS,
-        poll_interval_milliseconds: POLL_INTERVAL_MILLISECONDS,
-        teardown_timeout_milliseconds: TEARDOWN_TIMEOUT_MILLISECONDS,
-    }
+pub(crate) fn fixture_limits(max_in_flight: usize) -> MantleAdapterLimits {
+    kiln_provider_api::standard_test_build_limits!(
+        MantleAdapterLimits,
+        max_in_flight: max_in_flight,
+        max_logs: 8,
+        max_metrics: 64,
+        max_plan_bytes: 1_048_576,
+        max_store_identity_bytes: 65_536,
+    )
 }
 
-fn profile() -> MantleProfile {
+fn limits() -> MantleAdapterLimits {
+    fixture_limits(4)
+}
+
+pub(crate) fn fixture_profile(
+    profile_id: &str,
+    plan_path: &str,
+    max_in_flight: usize,
+) -> MantleProfile {
     MantleProfile::pinned(
-        ProviderProfileId::new("mantle-build-v1").unwrap_or_else(|_| unreachable!()),
+        ProviderProfileId::new(profile_id).unwrap_or_else(|_| unreachable!()),
         MantleRuntimeBinding {
             executable_path: PathBuf::from(PINNED_MANTLE_EXECUTABLE_PATH),
             executable_identity: ContentId::from_blake3_hex(PINNED_MANTLE_EXECUTABLE_BLAKE3)
                 .unwrap_or_else(|_| unreachable!()),
-            plan_path: PathBuf::from("/etc/kiln/mantle-plan.ncl"),
+            plan_path: PathBuf::from(plan_path),
             plan_identity: content('2'),
             policy_identity: content('3'),
             store_prefix: PathBuf::from("/mantle/store"),
@@ -85,9 +68,13 @@ fn profile() -> MantleProfile {
             store_identity: content('6'),
             bwrap_executable: None,
         },
-        limits(),
+        fixture_limits(max_in_flight),
     )
     .unwrap_or_else(|_| unreachable!())
+}
+
+fn profile() -> MantleProfile {
+    fixture_profile("mantle-build-v1", "/etc/kiln/mantle-plan.ncl", 4)
 }
 
 fn plan() -> BuildEffectPlan {
@@ -251,14 +238,12 @@ impl MantleRuntime for FakeRuntime {
     }
 
     fn run(&mut self, invocation: &ProcessInvocation) -> PortResult<MantleProcessOutput> {
-        self.runs = self.runs.saturating_add(1);
         self.invocations.push(invocation.clone());
-        self.outputs.pop_front().ok_or_else(|| {
-            kiln_provider_api::PortFailure::Unknown(kiln_provider_api::InfrastructureFailure {
-                code: "fixture_output_missing".to_string(),
-                message: "fixture has no Mantle process output".to_string(),
-            })
-        })
+        kiln_provider_api::pop_fixture_output(
+            &mut self.runs,
+            &mut self.outputs,
+            "fixture has no Mantle process output",
+        )
     }
 
     fn run_with_cancellation(
@@ -540,8 +525,8 @@ fn core_and_provider_manifests_do_not_import_mantle_or_bounded_exec() {
         "crates/kiln-ci-core/Cargo.toml",
         "crates/kiln-provider-api/Cargo.toml",
     ] {
-        let manifest = std::fs::read_to_string(root.join(relative))
-            .unwrap_or_else(|_| unreachable!());
+        let manifest =
+            std::fs::read_to_string(root.join(relative)).unwrap_or_else(|_| unreachable!());
         for forbidden in [
             "mantle-build-contract",
             "bounded-exec",
@@ -1082,17 +1067,13 @@ fn wire_contract_rejects_malformed_deserialization_and_non_success_products() {
     }
 
     let mut bare_store = success_report_value(false, true);
-    if let Some(path) = bare_store
-        .pointer_mut("/outcomes/0/outputs/0/path")
-    {
+    if let Some(path) = bare_store.pointer_mut("/outcomes/0/outputs/0/path") {
         *path = serde_json::json!("/var/lib/kiln/mantle-store");
     }
     assert!(report_is_rejected(bare_store));
 
     let mut curdir_store = success_report_value(false, true);
-    if let Some(path) = curdir_store
-        .pointer_mut("/outcomes/0/outputs/0/path")
-    {
+    if let Some(path) = curdir_store.pointer_mut("/outcomes/0/outputs/0/path") {
         *path = serde_json::json!("/var/lib/kiln/mantle-store/./binary");
     }
     assert!(report_is_rejected(curdir_store));
@@ -1135,9 +1116,7 @@ fn operator_host_mode_admits_host_binary_and_passes_bwrap_while_pinned_cohort_re
     // Negative: relative bwrap path is rejected.
     let mut bad_bwrap = host_profile.clone();
     bad_bwrap.runtime.bwrap_executable = Some(PathBuf::from("bwrap"));
-    assert!(
-        admit_profile_with_mode(&bad_bwrap, crate::MantleAdmissionMode::OperatorHost).is_err()
-    );
+    assert!(admit_profile_with_mode(&bad_bwrap, crate::MantleAdmissionMode::OperatorHost).is_err());
 
     // Negative: empty revision or drifted schema is rejected even in OperatorHost mode.
     assert!(
@@ -1163,8 +1142,8 @@ fn operator_host_mode_admits_host_binary_and_passes_bwrap_while_pinned_cohort_re
     }]);
     runtime.executable_path = host_exe;
     runtime.executable_identity = host_exe_id;
-    let mut adapter = MantleAdapter::new_operator_host(host_profile, runtime)
-        .unwrap_or_else(|_| unreachable!());
+    let mut adapter =
+        MantleAdapter::new_operator_host(host_profile, runtime).unwrap_or_else(|_| unreachable!());
     let observation = adapter.dispatch(&plan()).unwrap_or_else(|_| unreachable!());
     assert_eq!(observation.outcome, BuildEvaluationOutcome::Success);
     assert_eq!(adapter.runtime().invocations.len(), 1);

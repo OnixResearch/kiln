@@ -211,6 +211,53 @@ pub fn fixture_workflow_bounds() -> WorkflowBounds {
     }
 }
 
+/// Build a raw HTTP/1.1 webhook POST request with signed forge headers and an optional
+/// duplicate event header for ambiguity testing.
+#[must_use]
+pub fn fixture_http_webhook_event(
+    webhook_path: &str,
+    header_prefix: &str,
+    body: &[u8],
+    headers: &DeliveryHeaders,
+    duplicate_header: bool,
+) -> Vec<u8> {
+    let duplicate = if duplicate_header {
+        format!("{header_prefix}-Event: push\r\n")
+    } else {
+        String::new()
+    };
+    let mut request = format!(
+        "POST {webhook_path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{header_prefix}-Delivery: {}\r\n{header_prefix}-Event: {}\r\nX-Hub-Signature-256: {}\r\n{duplicate}\r\n",
+        body.len(),
+        headers.delivery,
+        headers.event,
+        headers.signature
+    )
+    .into_bytes();
+    request.extend_from_slice(body);
+    request
+}
+
+/// Build a signed `octocat/Hello-World` push HTTP/1.1 webhook POST request for forge daemon tests.
+#[must_use]
+pub fn fixture_octocat_http_webhook_event(
+    webhook_path: &str,
+    header_prefix: &str,
+    secret: &[u8],
+    delivery: u64,
+    duplicate_header: bool,
+) -> Vec<u8> {
+    let body = octocat_push_body('a', "refs/heads/main");
+    let headers = signed_push_headers(&body, secret, delivery, true);
+    fixture_http_webhook_event(
+        webhook_path,
+        header_prefix,
+        &body,
+        &headers,
+        duplicate_header,
+    )
+}
+
 /// Construct a deterministic [`WorkflowObservation`] for a dispatched plan.
 #[must_use]
 pub fn fixture_workflow_observation(
@@ -272,7 +319,10 @@ macro_rules! define_forge_test_doubles {
     (
         status_plan: $status_plan:path,
         status_port: $status_port:path,
-        request_identity: $request_identity:path $(,)?
+        request_identity: $request_identity:path,
+        admitted_config: $admitted_config:path,
+        service_ty: $service_ty:ident,
+        open_store: $open_store:path $(,)?
     ) => {
         #[derive(Debug, Default)]
         struct Remote {
@@ -419,5 +469,139 @@ macro_rules! define_forge_test_doubles {
                     }))
             }
         }
+
+        #[derive(Debug, Default)]
+        struct ScriptedStatusPort {
+            failures: std::collections::VecDeque<kiln_provider_api::PortFailure>,
+            published: Vec<$status_plan>,
+            reconciles: usize,
+        }
+
+        impl $status_port for ScriptedStatusPort {
+            fn publish(
+                &mut self,
+                plan: &$status_plan,
+            ) -> kiln_provider_api::PortResult<$crate::service_runtime::Publication> {
+                if let Some(failure) = self.failures.pop_front() {
+                    return Err(failure);
+                }
+                self.published.push(plan.clone());
+                Ok($crate::service_runtime::Publication {
+                    status_id: u64::try_from(self.published.len()).unwrap_or(u64::MAX),
+                    request_identity: $request_identity(plan)?,
+                })
+            }
+
+            fn reconcile(
+                &mut self,
+                plan: &$status_plan,
+            ) -> kiln_provider_api::PortResult<Option<$crate::service_runtime::Publication>> {
+                self.reconciles += 1;
+                Ok(self
+                    .published
+                    .iter()
+                    .position(|written| written == plan)
+                    .map(|index| $crate::service_runtime::Publication {
+                        status_id: u64::try_from(index + 1).unwrap_or(u64::MAX),
+                        request_identity: $request_identity(plan)
+                            .unwrap_or_else(|_| unreachable!()),
+                    }))
+            }
+        }
+
+        fn service(
+            admitted: &$admitted_config,
+            remote: std::sync::Arc<std::sync::Mutex<Remote>>,
+            ambiguous: bool,
+            stale: bool,
+            unavailable: bool,
+        ) -> $service_ty<Workflow, Publisher> {
+            let workflow = Workflow {
+                profile: admitted.lattice.provider.clone(),
+                remote,
+                ambiguous,
+                stale,
+                unavailable,
+            };
+            $service_ty::new(
+                workflow,
+                Publisher::default(),
+                $open_store(admitted).unwrap_or_else(|_| unreachable!()),
+                admitted.config.clone(),
+            )
+        }
     };
+}
+
+/// Construct a deterministic forge adapter service config fixture rooted in `$root`,
+/// sharing the standard webhook, replay-store, and workflow limits across forge test suites.
+#[macro_export]
+macro_rules! fixture_forge_config {
+    (
+        config_ty: $config_ty:ident,
+        workflow_ty: $workflow_ty:ident,
+        node_ty: $node_ty:ident,
+        effect_class_test: $effect_class_test:expr,
+        root: $root:expr,
+        schema: $schema:expr,
+        webhook_path: $webhook_path:expr,
+        db_filename: $db_filename:expr,
+        policy_id: $policy_id:expr,
+        non_claims: $non_claims:expr,
+        status: $status:expr,
+        extra_fields: { $($extra_field:ident : $extra_value:expr),* $(,)? } $(,)?
+    ) => {{
+        let root_path = $root.path();
+        let secret = $crate::test_suites::fixtures::fixture_secret_reference(root_path);
+        $config_ty {
+            schema: ($schema).to_string(),
+            event_policy: $crate::test_suites::fixtures::octocat_event_policy(),
+            listen_address: "127.0.0.1:19091".parse().unwrap_or_else(|_| unreachable!()),
+            webhook_path: ($webhook_path).into(),
+            replay_database_path: root_path.join($db_filename),
+            $($extra_field: $extra_value,)*
+            maximum_run_records: 4,
+            maximum_delivery_records: 8,
+            maximum_record_bytes: 65536,
+            maximum_body_bytes: 65536,
+            maximum_header_bytes: 8192,
+            read_timeout_ms: 500,
+            write_timeout_ms: 500,
+            maximum_connections: 2,
+            worker_poll_interval_ms: 10,
+            maximum_workflow_polls: 2,
+            maximum_active_runs: 1,
+            webhook_secret: secret.clone(),
+            status_secret: secret,
+            status: $status,
+            workflow: $workflow_ty {
+                socket_path: root_path.join("lattice.sock"),
+                allowed_user_ids: vec![1000],
+                transport_limits: ::lattice_workflow_transport::TransportLimits {
+                    maximum_frame_bytes: 65536,
+                    maximum_log_bytes: 4096,
+                    maximum_connections: 64,
+                    read_deadline_milliseconds: 500,
+                    write_deadline_milliseconds: 500,
+                },
+                adapter_limits: $crate::test_suites::fixtures::fixture_adapter_limits(),
+                policy_id: ($policy_id).into(),
+                provider_profile_id: "lattice-v1".into(),
+                platform: "linux-x86_64".into(),
+                nodes: vec![$node_ty {
+                    id: "test".into(),
+                    kind: "test".into(),
+                    effect_class: $effect_class_test,
+                    adapter_kind: "local".into(),
+                    operation_identity: $crate::test_suites::fixtures::repeat_content_id('b')
+                        .as_str()
+                        .into(),
+                }],
+                edges: Vec::new(),
+                controls: $crate::test_suites::fixtures::fixture_workflow_controls(),
+                bounds: $crate::test_suites::fixtures::fixture_workflow_bounds(),
+            },
+            non_claims: ($non_claims).map(str::to_string).to_vec(),
+        }
+    }};
 }

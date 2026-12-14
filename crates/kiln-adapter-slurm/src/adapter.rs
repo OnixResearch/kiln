@@ -8,15 +8,15 @@ use std::time::Duration;
 
 use bounded_exec::{
     CommandSpec, Disposition, EnvironmentMode, ExecutionLimits, ExecutionOutput, Input,
-    Operation as ExecOperation, OutcomePolicy, RunError, RunRequest, TerminationScope, run,
+    OutcomePolicy, RunError, RunRequest, TerminationScope, run,
 };
 use kiln_ci_core::domain::Outcome;
 use kiln_ci_core::remote::{RemoteAction, RemoteCapability, RemoteObservation, RemoteProfile};
-use kiln_types::{Diagnostic, EffectId, ExternalRef};
 use kiln_provider_api::{
     InfrastructureFailure, PortFailure, PortResult, RemoteExecutionPort, RemoteLifecyclePort,
     RemoteTransportObservation,
 };
+use kiln_types::{Diagnostic, EffectId, ExternalRef};
 
 use crate::protocol::{
     SLURM_JOB_NATIVE_KIND, SLURM_PROVIDER_NAMESPACE, SlurmCorrelation, SlurmJobPhase,
@@ -680,16 +680,14 @@ impl RemoteLifecyclePort for SlurmAdapter {
     }
 
     fn download(&mut self, output: &ExternalRef, max_bytes: usize) -> PortResult<Vec<u8>> {
-        admit_profile(&self.profile).map_err(PortFailure::Domain)?;
-        self.require_capability(RemoteCapability::Download)?;
-        output.validate().map_err(PortFailure::Domain)?;
-        if max_bytes == 0 || max_bytes > self.profile.bounds.max_log_bytes {
-            return Err(domain(
-                "slurm_download_bound",
-                "slurm.download.max_bytes",
-                "download byte bound must be positive and within max_log_bytes",
-            ));
-        }
+        self.admit_bounded_ref_request(
+            RemoteCapability::Download,
+            output,
+            max_bytes,
+            "slurm_download_bound",
+            "slurm.download.max_bytes",
+            "download byte bound must be positive and within max_log_bytes",
+        )?;
         Err(domain(
             "remote_capability_unsupported",
             "slurm.download",
@@ -698,16 +696,14 @@ impl RemoteLifecyclePort for SlurmAdapter {
     }
 
     fn read_log(&mut self, log: &ExternalRef, max_bytes: usize) -> PortResult<Vec<u8>> {
-        admit_profile(&self.profile).map_err(PortFailure::Domain)?;
-        self.require_capability(RemoteCapability::LogStream)?;
-        log.validate().map_err(PortFailure::Domain)?;
-        if max_bytes == 0 || max_bytes > self.profile.bounds.max_log_bytes {
-            return Err(domain(
-                "slurm_log_bound",
-                "slurm.read_log.max_bytes",
-                "log read byte bound must be positive and within max_log_bytes",
-            ));
-        }
+        self.admit_bounded_ref_request(
+            RemoteCapability::LogStream,
+            log,
+            max_bytes,
+            "slurm_log_bound",
+            "slurm.read_log.max_bytes",
+            "log read byte bound must be positive and within max_log_bytes",
+        )?;
         if log.provider_namespace.as_str() != SLURM_PROVIDER_NAMESPACE {
             return Err(domain(
                 "slurm_log_namespace",
@@ -717,6 +713,26 @@ impl RemoteLifecyclePort for SlurmAdapter {
         }
         let path = resolve_log_path(&self.profile, &self.operations, &self.staged, log)?;
         read_bounded_file(&path, max_bytes)
+    }
+}
+
+impl SlurmAdapter {
+    fn admit_bounded_ref_request(
+        &self,
+        capability: RemoteCapability,
+        reference: &ExternalRef,
+        max_bytes: usize,
+        code: &'static str,
+        field: &'static str,
+        message: &'static str,
+    ) -> PortResult<()> {
+        admit_profile(&self.profile).map_err(PortFailure::Domain)?;
+        self.require_capability(capability)?;
+        reference.validate().map_err(PortFailure::Domain)?;
+        if max_bytes == 0 || max_bytes > self.profile.bounds.max_log_bytes {
+            return Err(domain(code, field, message));
+        }
+        Ok(())
     }
 }
 
@@ -756,7 +772,9 @@ fn classify_cli_result(
 ) -> PortResult<CliOutcome> {
     let output = match result {
         Ok(output) => output,
-        Err(err) if execution_may_have_started(&err) => return Ok(CliOutcome::Ambiguous),
+        Err(err) if kiln_provider_api::bounded_exec_may_have_started!(&err) => {
+            return Ok(CliOutcome::Ambiguous);
+        }
         Err(err) => {
             return Err(PortFailure::Infrastructure(infrastructure(
                 &format!("{code_prefix}_spawn"),
@@ -784,30 +802,6 @@ fn classify_cli_result(
             "Slurm CLI invocation was cancelled",
         ))),
         Disposition::OutputLimitExceeded(_) => Ok(CliOutcome::Ambiguous),
-    }
-}
-
-const fn execution_may_have_started(error: &RunError) -> bool {
-    match error {
-        RunError::InvalidLimits(_)
-        | RunError::EmptyProgram
-        | RunError::ProgramNotAbsolute
-        | RunError::EmptyCurrentDirectory
-        | RunError::CurrentDirectoryNotAbsolute
-        | RunError::DuplicateEnvironmentName
-        | RunError::InputLimitExceeded
-        | RunError::Io {
-            operation: ExecOperation::Spawn,
-            ..
-        } => false,
-        RunError::MissingPipe(_)
-        | RunError::Io { .. }
-        | RunError::CaptureCountOverflow(_)
-        | RunError::WorkerDisconnected(_)
-        | RunError::WorkerPanicked(_)
-        | RunError::WorkerTeardownTimedOut(_)
-        | RunError::ChildTeardownTimedOut
-        | RunError::ProcessIdentifierOverflow => true,
     }
 }
 

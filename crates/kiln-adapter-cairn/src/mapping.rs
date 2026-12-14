@@ -9,8 +9,8 @@ use kiln_ci_core::gating::{
     GateEffectPlan, GateEvaluationObservation, GateEvaluationOutcome, GateFinding,
     LifecycleGateStage, validate_gate_effect_plan,
 };
-use kiln_types::{BoundedText, ContentId, Diagnostic};
 use kiln_provider_api::{PortFailure, PortResult};
+use kiln_types::{BoundedText, ContentId, Diagnostic};
 
 use crate::profile::{CairnProfile, PINNED_CAIRN_REVISION};
 
@@ -233,50 +233,39 @@ fn lower_stage(stage: LifecycleGateStage) -> CairnGateStage {
 }
 
 pub(crate) fn identity_from_content(content: &ContentId) -> PortResult<Identity> {
-    Identity::new(format!("b3:{}", content.as_str())).map_err(|_| {
-        domain(
-            "cairn_identity",
-            "cairn.identity",
-            "Kiln content identity does not fit the Cairn contract",
-        )
-    })
+    kiln_provider_api::parse_b3_identity(
+        content,
+        Identity::new,
+        "cairn_identity",
+        "cairn.identity",
+        "Kiln content identity does not fit the Cairn contract",
+    )
 }
 
 fn content_from_identity(identity: &Identity) -> PortResult<ContentId> {
-    let value = identity.as_str().strip_prefix("b3:").ok_or_else(|| {
-        domain(
-            "cairn_identity",
-            "cairn.identity",
-            "Cairn identity is missing the BLAKE3 prefix",
-        )
-    })?;
-    ContentId::from_blake3_hex(value).map_err(PortFailure::Domain)
+    kiln_provider_api::content_from_b3_identity(
+        identity.as_str(),
+        "cairn_identity",
+        "cairn.identity",
+        "Cairn identity is missing the BLAKE3 prefix",
+    )
 }
 
 fn text_identity(domain_tag: &str, value: &str) -> PortResult<Identity> {
-    let mut hasher = blake3::Hasher::new();
-    frame(&mut hasher, domain_tag.as_bytes())?;
-    frame(&mut hasher, value.as_bytes())?;
-    Identity::new(format!("b3:{}", hasher.finalize().to_hex())).map_err(|_| {
+    let hex = kiln_ci_core::provider::tagged_blake3_hex(
+        domain_tag,
+        &[value.as_bytes()],
+        "cairn_identity_length",
+        "cairn.identity",
+        "Cairn identity input length is not representable",
+    )?;
+    Identity::new(format!("b3:{hex}")).map_err(|_| {
         domain(
             "cairn_identity",
             "cairn.identity",
             "Kiln label identity does not fit the Cairn contract",
         )
     })
-}
-
-fn frame(hasher: &mut blake3::Hasher, bytes: &[u8]) -> PortResult<()> {
-    let length = u64::try_from(bytes.len()).map_err(|_| {
-        domain(
-            "cairn_identity_length",
-            "cairn.identity",
-            "Cairn identity input length is not representable",
-        )
-    })?;
-    hasher.update(&length.to_le_bytes());
-    hasher.update(bytes);
-    Ok(())
 }
 
 fn bounded(value: &str, max_bytes: usize, field: &'static str) -> PortResult<BoundedText> {

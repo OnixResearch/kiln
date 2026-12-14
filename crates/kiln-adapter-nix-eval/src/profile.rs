@@ -2,15 +2,14 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use kiln_ci_core::discovery::DiscoveryEvaluatorCohort;
-use kiln_ci_core::domain::Outcome;
 use kiln_ci_core::provider::{
-    CapabilityProfile, Operation, OperationRequest, ProviderLimits, ProviderRole, admit_operation,
+    CapabilityProfile, Operation, ProviderLimits, ProviderRole, standard_provider_outcomes,
 };
+use kiln_provider_api::{PortFailure, PortResult, admit_declared_provider_operations};
 use kiln_types::{
     BLAKE3_HEX_BYTES, CONTRACT_VERSION_V1, ContentId, DEFAULT_MAX_ID_BYTES, Diagnostic,
     ExternalRef, ProviderProfileId,
 };
-use kiln_provider_api::{PortFailure, PortResult, role_matches_port};
 use serde::{Deserialize, Serialize};
 
 use crate::onix::{
@@ -230,7 +229,7 @@ impl NixEvalProfile {
                 role: ProviderRole::Discovery,
                 namespace: ExternalRef::new("nix-eval-jobs", "discovery-provider", revision)?,
                 operations: required_operations(),
-                outcomes: required_outcomes(),
+                outcomes: standard_provider_outcomes(),
                 limits: ProviderLimits {
                     max_request_bytes: limits.max_line_bytes,
                     max_result_bytes: limits.max_total_stdout_bytes,
@@ -400,7 +399,7 @@ pub fn admit_profile(profile: &NixEvalProfile) -> PortResult<()> {
             .map(String::as_str)
             .eq(non_claims.iter().copied())
         || profile.provider.operations != required_operations()
-        || profile.provider.outcomes != required_outcomes()
+        || profile.provider.outcomes != standard_provider_outcomes()
         || profile.provider.limits
             != (ProviderLimits {
                 max_request_bytes: profile.limits.max_line_bytes,
@@ -416,21 +415,7 @@ pub fn admit_profile(profile: &NixEvalProfile) -> PortResult<()> {
     }
     validate_paths(profile)?;
     validate_limits(profile.limits)?;
-    role_matches_port(&profile.provider, ProviderRole::Discovery)?;
-    for operation in &profile.provider.operations {
-        admit_operation(
-            &profile.provider,
-            &OperationRequest {
-                contract_version: CONTRACT_VERSION_V1,
-                selected_profile: profile.provider.profile_id.clone(),
-                role: ProviderRole::Discovery,
-                operation: *operation,
-                request_bytes: 0,
-                required_outcomes: profile.provider.outcomes.clone(),
-            },
-        )?;
-    }
-    Ok(())
+    admit_declared_provider_operations(&profile.provider, ProviderRole::Discovery)
 }
 
 fn validate_paths(profile: &NixEvalProfile) -> PortResult<()> {
@@ -530,17 +515,6 @@ fn required_operations() -> BTreeSet<Operation> {
         Operation::Observe,
         Operation::Cancel,
         Operation::Reconcile,
-    ])
-}
-
-fn required_outcomes() -> BTreeSet<Outcome> {
-    BTreeSet::from([
-        Outcome::Success,
-        Outcome::DomainFailure,
-        Outcome::Cancelled,
-        Outcome::TimedOut,
-        Outcome::ProviderError,
-        Outcome::Unknown,
     ])
 }
 

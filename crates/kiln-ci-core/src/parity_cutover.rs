@@ -110,32 +110,45 @@ fn reject(code: &str, field: &str, message: &str) -> Diagnostic {
     Diagnostic::new(code, field, message)
 }
 
-fn validate_identifier(value: &str, field: &str) -> CoreResult<()> {
+fn validate_bounded_text_field(
+    value: &str,
+    field: &str,
+    max_bytes: usize,
+    require_exact_trim: bool,
+    code: &str,
+    message: &str,
+) -> CoreResult<()> {
     let trimmed = value.trim();
     if trimmed.is_empty()
-        || trimmed != value
-        || value.len() > MAX_IDENTIFIER_BYTES
+        || (require_exact_trim && trimmed != value)
+        || value.len() > max_bytes
         || value.chars().any(char::is_control)
     {
-        return Err(reject(
-            "invalid_identifier",
-            field,
-            "identifier must be non-empty, trimmed, within MAX_IDENTIFIER_BYTES, and free of control characters",
-        ));
+        return Err(reject(code, field, message));
     }
     Ok(())
 }
 
+fn validate_identifier(value: &str, field: &str) -> CoreResult<()> {
+    validate_bounded_text_field(
+        value,
+        field,
+        MAX_IDENTIFIER_BYTES,
+        true,
+        "invalid_identifier",
+        "identifier must be non-empty, trimmed, within MAX_IDENTIFIER_BYTES, and free of control characters",
+    )
+}
+
 fn validate_detail(value: &str, field: &str) -> CoreResult<()> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() || value.len() > MAX_DETAIL_BYTES || value.chars().any(char::is_control) {
-        return Err(reject(
-            "invalid_detail",
-            field,
-            "detail text must be non-empty, within MAX_DETAIL_BYTES, and free of control characters",
-        ));
-    }
-    Ok(())
+    validate_bounded_text_field(
+        value,
+        field,
+        MAX_DETAIL_BYTES,
+        false,
+        "invalid_detail",
+        "detail text must be non-empty, within MAX_DETAIL_BYTES, and free of control characters",
+    )
 }
 
 fn validate_absolute_path(path: &str, field: &str) -> CoreResult<()> {
@@ -341,7 +354,8 @@ impl LegacyCiInventory {
                 "schedules exceeds MAX_INVENTORY_SCHEDULES",
             ));
         }
-        if self.required_contexts.is_empty() || self.required_contexts.len() > MAX_INVENTORY_CONTEXTS
+        if self.required_contexts.is_empty()
+            || self.required_contexts.len() > MAX_INVENTORY_CONTEXTS
         {
             return Err(reject(
                 "inventory_contexts_bound",
@@ -601,7 +615,11 @@ impl LegacyCiInventory {
             hash_str(&mut hasher, "builder.name", &builder.name);
             hash_str(&mut hasher, "builder.host", &builder.host);
             hash_str(&mut hasher, "builder.role", &builder.role);
-            hash_u64(&mut hasher, "builder.slots", u64::from(builder.worker_slots));
+            hash_u64(
+                &mut hasher,
+                "builder.slots",
+                u64::from(builder.worker_slots),
+            );
             hash_u64(&mut hasher, "builder.eval", u64::from(builder.eval_workers));
             let mut systems = builder.systems;
             systems.sort();
@@ -1131,7 +1149,8 @@ pub struct ShadowParityComparator {
     policy: ShadowIsolationPolicy,
 }
 
-type NormalizedAttrs = BTreeMap<(String, String), (AttrOutcomeKind, BTreeMap<String, AttrOutcomeKind>)>;
+type NormalizedAttrs =
+    BTreeMap<(String, String), (AttrOutcomeKind, BTreeMap<String, AttrOutcomeKind>)>;
 
 impl ShadowParityComparator {
     /// Constructs a comparator after validating strict shadow isolation.
@@ -1239,8 +1258,10 @@ impl ShadowParityComparator {
 
         let legacy_attrs = normalize_attributes(&legacy.attributes, "legacy.attributes")?;
         let shadow_attrs = normalize_attributes(&shadow.attributes, "shadow.attributes")?;
-        let legacy_retained = normalize_retained(&legacy.retained_objects, "legacy.retained_objects")?;
-        let shadow_retained = normalize_retained(&shadow.retained_objects, "shadow.retained_objects")?;
+        let legacy_retained =
+            normalize_retained(&legacy.retained_objects, "legacy.retained_objects")?;
+        let shadow_retained =
+            normalize_retained(&shadow.retained_objects, "shadow.retained_objects")?;
 
         let mut divergences = Vec::new();
 
@@ -1504,7 +1525,10 @@ impl ShadowParityComparator {
                 return Err(reject(
                     "shadow_drill_failed",
                     "drills",
-                    &format!("required shadow drill '{}' did not pass", drill.kind.as_str()),
+                    &format!(
+                        "required shadow drill '{}' did not pass",
+                        drill.kind.as_str()
+                    ),
                 ));
             }
             if passed_drills
@@ -1611,20 +1635,34 @@ fn normalize_attributes(
     Ok(map)
 }
 
-fn normalize_retained(objects: &[String], field: &str) -> CoreResult<BTreeSet<String>> {
-    if objects.len() > MAX_RETAINED_OBJECTS {
-        return Err(reject(
-            "parity_retained_bound",
-            field,
-            "retained_objects exceeds MAX_RETAINED_OBJECTS",
-        ));
+fn collect_bounded_identifiers(
+    items: &[String],
+    field: &str,
+    require_non_empty: bool,
+    max_entries: usize,
+    code: &str,
+    message: &str,
+) -> CoreResult<BTreeSet<String>> {
+    if (require_non_empty && items.is_empty()) || items.len() > max_entries {
+        return Err(reject(code, field, message));
     }
     let mut set = BTreeSet::new();
-    for obj in objects {
-        validate_identifier(obj, field)?;
-        set.insert(obj.clone());
+    for item in items {
+        validate_identifier(item, field)?;
+        set.insert(item.clone());
     }
     Ok(set)
+}
+
+fn normalize_retained(objects: &[String], field: &str) -> CoreResult<BTreeSet<String>> {
+    collect_bounded_identifiers(
+        objects,
+        field,
+        false,
+        MAX_RETAINED_OBJECTS,
+        "parity_retained_bound",
+        "retained_objects exceeds MAX_RETAINED_OBJECTS",
+    )
 }
 
 fn push_divergence(
@@ -2093,7 +2131,10 @@ impl SingleWriterCutoverMachine {
                     ));
                 }
                 self.phase = CutoverPhase::LegacyDrained;
-                self.record(from_phase, "drained all legacy builds and effects".to_string());
+                self.record(
+                    from_phase,
+                    "drained all legacy builds and effects".to_string(),
+                );
             }
 
             CutoverEvent::RevokeLegacyCredentials {
@@ -2362,19 +2403,14 @@ impl SingleWriterCutoverMachine {
 }
 
 fn collect_scopes(scopes: &[String], field: &str) -> CoreResult<BTreeSet<String>> {
-    if scopes.is_empty() || scopes.len() > MAX_CUTOVER_SCOPES {
-        return Err(reject(
-            "cutover_scopes_bound",
-            field,
-            "scopes must contain between 1 and MAX_CUTOVER_SCOPES entries",
-        ));
-    }
-    let mut set = BTreeSet::new();
-    for scope in scopes {
-        validate_identifier(scope, field)?;
-        set.insert(scope.clone());
-    }
-    Ok(set)
+    collect_bounded_identifiers(
+        scopes,
+        field,
+        true,
+        MAX_CUTOVER_SCOPES,
+        "cutover_scopes_bound",
+        "scopes must contain between 1 and MAX_CUTOVER_SCOPES entries",
+    )
 }
 
 // ============================================================================
@@ -2416,16 +2452,38 @@ pub struct PreservedInfrastructureStatus {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RetirementActionKind {
-    UnlinkLegacyGcRoot { host: String, path: String },
-    DisableLegacySystemdUnit { host: String, unit: String },
-    RemoveLegacyWebhook { repository: String, webhook_id: String },
-    RemoveLegacySecret { host: String, secret_scope: String },
-    CloseLegacyFirewallPort { host: String, port: u16 },
-    RemoveLegacyWrapper { repository: String, wrapper_name: String },
+    UnlinkLegacyGcRoot {
+        host: String,
+        path: String,
+    },
+    DisableLegacySystemdUnit {
+        host: String,
+        unit: String,
+    },
+    RemoveLegacyWebhook {
+        repository: String,
+        webhook_id: String,
+    },
+    RemoveLegacySecret {
+        host: String,
+        secret_scope: String,
+    },
+    CloseLegacyFirewallPort {
+        host: String,
+        port: u16,
+    },
+    RemoveLegacyWrapper {
+        repository: String,
+        wrapper_name: String,
+    },
     /// Explicitly modeled so retirement verification fails closed if attempted.
-    RemoveNixDaemon { host: String },
+    RemoveNixDaemon {
+        host: String,
+    },
     /// Explicitly modeled so retirement verification fails closed if attempted.
-    RemoveRemoteBuilderConfig { host: String },
+    RemoveRemoteBuilderConfig {
+        host: String,
+    },
     /// Explicitly modeled so retirement verification fails closed if attempted.
     RemoveKilnAdapterNix,
 }
@@ -2547,8 +2605,7 @@ impl RetirementVerifier {
                 "legacy_gc_root_prefixes must contain between 1 and MAX_INVENTORY_GC_PREFIXES entries",
             ));
         }
-        if plan.replacement_roots.is_empty()
-            || plan.replacement_roots.len() > MAX_RETIREMENT_ROOTS
+        if plan.replacement_roots.is_empty() || plan.replacement_roots.len() > MAX_RETIREMENT_ROOTS
         {
             return Err(reject(
                 "retirement_roots_bound",
@@ -2556,9 +2613,7 @@ impl RetirementVerifier {
                 "replacement_roots must contain between 1 and MAX_RETIREMENT_ROOTS entries",
             ));
         }
-        if plan.planned_actions.is_empty()
-            || plan.planned_actions.len() > MAX_RETIREMENT_ACTIONS
-        {
+        if plan.planned_actions.is_empty() || plan.planned_actions.len() > MAX_RETIREMENT_ACTIONS {
             return Err(reject(
                 "retirement_actions_bound",
                 "retirement.planned_actions",
@@ -2681,8 +2736,14 @@ impl RetirementVerifier {
         // Verify historical build-record archive receipts for every cut-over repo.
         let mut archived_repos = BTreeSet::new();
         for receipt in &plan.archive_receipts {
-            validate_identifier(&receipt.repository, "retirement.archive_receipts.repository")?;
-            validate_identifier(&receipt.archive_uri, "retirement.archive_receipts.archive_uri")?;
+            validate_identifier(
+                &receipt.repository,
+                "retirement.archive_receipts.repository",
+            )?;
+            validate_identifier(
+                &receipt.archive_uri,
+                "retirement.archive_receipts.archive_uri",
+            )?;
             validate_blake3_hex(
                 &receipt.receipt_blake3,
                 "retirement.archive_receipts.receipt_blake3",
@@ -2992,7 +3053,10 @@ mod tests {
                     name: "onix-effects-secrets".to_string(),
                     host: "aspen1".to_string(),
                     secret_store: "clan-vars".to_string(),
-                    scopes: vec!["contents:write".to_string(), "pull_requests:write".to_string()],
+                    scopes: vec![
+                        "contents:write".to_string(),
+                        "pull_requests:write".to_string(),
+                    ],
                 },
             ],
             consumers: vec![
@@ -3036,7 +3100,9 @@ mod tests {
         assert!(is_protected_infrastructure_unit("nix-daemon.service"));
         assert!(is_protected_infrastructure_unit("nix-daemon.socket"));
         assert!(is_protected_infrastructure_unit("kiln-web-service.service"));
-        assert!(is_protected_infrastructure_unit("nix-build-farm-node.service"));
+        assert!(is_protected_infrastructure_unit(
+            "nix-build-farm-node.service"
+        ));
         assert!(!is_protected_infrastructure_unit("buildbot-master.service"));
         assert!(!is_protected_infrastructure_unit("buildbot-worker.service"));
         assert_eq!(sample_digest('a').len(), BLAKE3_HEX_BYTES);

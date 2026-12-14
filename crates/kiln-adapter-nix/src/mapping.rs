@@ -5,8 +5,8 @@ use kiln_ci_core::build::{
     BuildCacheKind, BuildEffectPlan, BuildEvaluationObservation, BuildEvaluationOutcome,
     BuildProductObservation, admit_build_evaluation, validate_build_effect_plan,
 };
-use kiln_types::{ContentId, Diagnostic, EffectId};
 use kiln_provider_api::{PortFailure, PortResult};
+use kiln_types::{ContentId, Diagnostic, EffectId};
 
 use crate::profile::NixBuildProfile;
 use crate::wire::{BuildRequest, REQUEST_SCHEMA};
@@ -275,25 +275,14 @@ pub(crate) fn log_identity(stderr: &[u8]) -> PortResult<ContentId> {
 }
 
 pub(crate) fn content_identity(domain_tag: &str, fields: &[&[u8]]) -> PortResult<ContentId> {
-    let mut hasher = blake3::Hasher::new();
-    frame(&mut hasher, domain_tag.as_bytes())?;
-    for field in fields {
-        frame(&mut hasher, field)?;
-    }
-    ContentId::from_blake3_hex(hasher.finalize().to_hex().to_string()).map_err(PortFailure::Domain)
-}
-
-fn frame(hasher: &mut blake3::Hasher, bytes: &[u8]) -> PortResult<()> {
-    let length = u64::try_from(bytes.len()).map_err(|_| {
-        domain(
-            "nix_identity_length",
-            "nix.identity",
-            "Nix identity input length is not representable",
-        )
-    })?;
-    hasher.update(&length.to_le_bytes());
-    hasher.update(bytes);
-    Ok(())
+    kiln_ci_core::provider::tagged_content_id(
+        domain_tag,
+        fields,
+        "nix_identity_length",
+        "nix.identity",
+        "Nix identity input length is not representable",
+    )
+    .map_err(PortFailure::Domain)
 }
 
 fn domain(code: &str, field: &str, message: &str) -> PortFailure {

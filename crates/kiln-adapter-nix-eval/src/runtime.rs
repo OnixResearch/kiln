@@ -4,15 +4,13 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use bounded_exec::{
-    CommandSpec, Disposition, EnvironmentMode, ExecutionLimits, Input, Operation as ExecOperation,
-    OutcomePolicy, RunError, RunRequest, TerminationScope, run, run_with_cancellation,
+use bounded_exec::ExecutionLimits;
+use kiln_provider_api::{
+    InfrastructureFailure, PortFailure, PortResult, execute_bounded_clear_process,
 };
 use kiln_types::{ContentId, Diagnostic, ExternalRef};
-use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
 
 const HASH_BUFFER_BYTES: usize = 65_536;
-const SUCCESS_EXIT_STATUS: i32 = 0;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProcessInvocation {
@@ -152,87 +150,17 @@ fn execute(
     invocation: &ProcessInvocation,
     cancellation: Option<&AtomicBool>,
 ) -> PortResult<NixEvalProcessOutput> {
-    let outcome_policy =
-        OutcomePolicy::new(vec![SUCCESS_EXIT_STATUS], true, true).map_err(|_| {
-            domain(
-                "nix_eval_process_policy",
-                "nix_eval.process",
-                "Nix evaluation process outcome policy is invalid",
-            )
-        })?;
-    let request = RunRequest {
-        command: CommandSpec {
-            program: invocation.program.clone(),
-            args: invocation.args.clone(),
-            current_dir: invocation.current_dir.clone(),
-            environment_mode: EnvironmentMode::Clear,
-            environment: invocation.environment.clone(),
-            input: Input::Null,
-        },
-        limits: invocation.limits,
-        termination_scope: TerminationScope::ProcessGroup,
-        outcome_policy,
-    };
-    let output = match cancellation {
-        Some(cancellation) => run_with_cancellation(request, cancellation),
-        None => run(request),
-    };
-    let output = match output {
-        Ok(output) => output,
-        Err(error) if execution_may_have_started(&error) => {
-            return Ok(NixEvalProcessOutput::Unknown);
-        }
-        Err(_) => {
-            return Err(infrastructure(
-                "nix_eval_process_start",
-                "Nix evaluation process could not start with the admitted invocation",
-            ));
-        }
-    };
-    match output.disposition {
-        Disposition::Succeeded | Disposition::ExitFailed => Ok(NixEvalProcessOutput::Exited {
-            process_status: output.exit_code,
-            signal: output.signal,
-            stdout: output.stdout.bytes,
-            stderr: output.stderr.bytes,
-        }),
-        Disposition::TimedOut => Ok(NixEvalProcessOutput::TimedOut {
-            stdout: output.stdout.bytes,
-            stderr: output.stderr.bytes,
-        }),
-        Disposition::Cancelled => Ok(NixEvalProcessOutput::Cancelled {
-            stdout: output.stdout.bytes,
-            stderr: output.stderr.bytes,
-        }),
-        Disposition::OutputLimitExceeded(_) => Ok(NixEvalProcessOutput::OutputLimitExceeded {
-            stdout: output.stdout.bytes,
-            stderr: output.stderr.bytes,
-        }),
-    }
-}
-
-fn execution_may_have_started(error: &RunError) -> bool {
-    match error {
-        RunError::InvalidLimits(_)
-        | RunError::EmptyProgram
-        | RunError::ProgramNotAbsolute
-        | RunError::EmptyCurrentDirectory
-        | RunError::CurrentDirectoryNotAbsolute
-        | RunError::DuplicateEnvironmentName
-        | RunError::InputLimitExceeded
-        | RunError::Io {
-            operation: ExecOperation::Spawn,
-            ..
-        } => false,
-        RunError::MissingPipe(_)
-        | RunError::Io { .. }
-        | RunError::CaptureCountOverflow(_)
-        | RunError::WorkerDisconnected(_)
-        | RunError::WorkerPanicked(_)
-        | RunError::WorkerTeardownTimedOut(_)
-        | RunError::ChildTeardownTimedOut
-        | RunError::ProcessIdentifierOverflow => true,
-    }
+    execute_bounded_clear_process!(
+        captured_with_signal,
+        output_type: NixEvalProcessOutput,
+        invocation: invocation,
+        cancellation: cancellation,
+        policy_code: "nix_eval_process_policy",
+        policy_field: "nix_eval.process",
+        policy_message: "Nix evaluation process outcome policy is invalid",
+        start_code: "nix_eval_process_start",
+        start_message: "Nix evaluation process could not start with the admitted invocation",
+    )
 }
 
 fn hash_bounded_file(path: &Path, max_bytes: u64) -> PortResult<ContentId> {

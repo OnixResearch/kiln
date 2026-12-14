@@ -68,10 +68,26 @@ pub enum CausalDiffEntry {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CausalDiffError {
-    TooManyInputs { side: DiffSide, count: usize, max: usize },
-    TooManyEnvVars { side: DiffSide, count: usize, max: usize },
-    TooManyTargets { side: DiffSide, count: usize, max: usize },
-    TooManyOutputs { side: DiffSide, count: usize, max: usize },
+    TooManyInputs {
+        side: DiffSide,
+        count: usize,
+        max: usize,
+    },
+    TooManyEnvVars {
+        side: DiffSide,
+        count: usize,
+        max: usize,
+    },
+    TooManyTargets {
+        side: DiffSide,
+        count: usize,
+        max: usize,
+    },
+    TooManyOutputs {
+        side: DiffSide,
+        count: usize,
+        max: usize,
+    },
 }
 
 /// Identifies which side of a causal diff exceeded a structural bound.
@@ -324,24 +340,6 @@ fn validate_fingerprint(
     Ok(())
 }
 
-fn update_opt_str(hasher: &mut blake3::Hasher, value: Option<&str>) {
-    match value {
-        Some(text) => {
-            hasher.update(&[1]);
-            hasher.update(&(text.len() as u64).to_le_bytes());
-            hasher.update(text.as_bytes());
-        }
-        None => {
-            hasher.update(&[0]);
-        }
-    }
-}
-
-fn update_str(hasher: &mut blake3::Hasher, value: &str) {
-    hasher.update(&(value.len() as u64).to_le_bytes());
-    hasher.update(value.as_bytes());
-}
-
 fn compute_diff_digest(
     baseline_id: &ContentId,
     candidate_id: &ContentId,
@@ -349,11 +347,14 @@ fn compute_diff_digest(
     total_diff_count: usize,
     truncated_count: usize,
 ) -> ContentId {
+    use crate::reproducibility::update_opt_str;
+    use kiln_ci_core::preview::update_len_prefixed_le as update_le;
+
     let mut hasher = blake3::Hasher::new();
     hasher.update(CAUSAL_DIFF_DOMAIN.as_bytes());
     hasher.update(&[0]);
-    update_str(&mut hasher, baseline_id.as_str());
-    update_str(&mut hasher, candidate_id.as_str());
+    update_le(&mut hasher, baseline_id.as_str().as_bytes());
+    update_le(&mut hasher, candidate_id.as_str().as_bytes());
     hasher.update(&(total_diff_count as u64).to_le_bytes());
     hasher.update(&(truncated_count as u64).to_le_bytes());
 
@@ -364,8 +365,8 @@ fn compute_diff_digest(
                 candidate,
             } => {
                 hasher.update(&[1]);
-                update_str(&mut hasher, baseline);
-                update_str(&mut hasher, candidate);
+                update_le(&mut hasher, baseline.as_bytes());
+                update_le(&mut hasher, candidate.as_bytes());
             }
             CausalDiffEntry::InputDerivationChanged {
                 input_name,
@@ -373,7 +374,7 @@ fn compute_diff_digest(
                 candidate,
             } => {
                 hasher.update(&[2]);
-                update_str(&mut hasher, input_name);
+                update_le(&mut hasher, input_name.as_bytes());
                 update_opt_str(&mut hasher, baseline.as_ref().map(ContentId::as_str));
                 update_opt_str(&mut hasher, candidate.as_ref().map(ContentId::as_str));
             }
@@ -383,7 +384,7 @@ fn compute_diff_digest(
                 candidate,
             } => {
                 hasher.update(&[3]);
-                update_str(&mut hasher, key);
+                update_le(&mut hasher, key.as_bytes());
                 update_opt_str(&mut hasher, baseline.as_deref());
                 update_opt_str(&mut hasher, candidate.as_deref());
             }
@@ -392,18 +393,18 @@ fn compute_diff_digest(
                 candidate,
             } => {
                 hasher.update(&[4]);
-                update_str(&mut hasher, baseline);
-                update_str(&mut hasher, candidate);
+                update_le(&mut hasher, baseline.as_bytes());
+                update_le(&mut hasher, candidate.as_bytes());
             }
             CausalDiffEntry::TargetAdded { target, digest } => {
                 hasher.update(&[5]);
-                update_str(&mut hasher, target);
-                update_str(&mut hasher, digest.as_str());
+                update_le(&mut hasher, target.as_bytes());
+                update_le(&mut hasher, digest.as_str().as_bytes());
             }
             CausalDiffEntry::TargetRemoved { target, digest } => {
                 hasher.update(&[6]);
-                update_str(&mut hasher, target);
-                update_str(&mut hasher, digest.as_str());
+                update_le(&mut hasher, target.as_bytes());
+                update_le(&mut hasher, digest.as_str().as_bytes());
             }
             CausalDiffEntry::OutputHashDiverged {
                 output_name,
@@ -411,7 +412,7 @@ fn compute_diff_digest(
                 candidate,
             } => {
                 hasher.update(&[7]);
-                update_str(&mut hasher, output_name);
+                update_le(&mut hasher, output_name.as_bytes());
                 update_opt_str(&mut hasher, baseline.as_ref().map(ContentId::as_str));
                 update_opt_str(&mut hasher, candidate.as_ref().map(ContentId::as_str));
             }

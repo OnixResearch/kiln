@@ -8,14 +8,12 @@ use kiln_ci_core::build::{
     BuildEffectPlan, BuildEvaluationObservation, BuildEvaluationOutcome, BuildLogChunk,
     BuildLogReadRequest, BuildStoreObjectObservation, admit_build_evaluation,
 };
-use kiln_types::{ContentId, Diagnostic, EffectId};
 use kiln_nix_store::nar::NarBounds;
 use kiln_provider_api::{BuildPort, PortFailure, PortResult};
+use kiln_types::{ContentId, Diagnostic, EffectId};
 
 use crate::mapping::{NormalizedBuild, lower_request, normalize_native_report, shell_outcome};
-use crate::profile::{
-    MantleAdmissionMode, MantleProfile, admit_profile, admit_profile_with_mode,
-};
+use crate::profile::{MantleAdmissionMode, MantleProfile, admit_profile_with_mode};
 use crate::runtime::{MantleProcessOutput, MantleRuntime, ProcessInvocation};
 use crate::wire::BuildRequest;
 
@@ -36,9 +34,22 @@ pub struct MantleAdapter<R> {
     builds: BTreeMap<EffectId, BuildRecord>,
 }
 
+const MANTLE_RECONCILE_DIAGNOSTICS: kiln_provider_api::ReconcileDiagnostics =
+    kiln_provider_api::ReconcileDiagnostics {
+        missing_code: "mantle_build_missing",
+        conflict_code: "mantle_reconciliation_conflict",
+        field: "mantle.build",
+        missing_message: "Mantle build has no recorded outcome to reconcile",
+        conflict_message: "Mantle reconciliation differs from the recorded build request",
+    };
+
 impl<R: MantleRuntime> MantleAdapter<R> {
-    pub fn new(profile: MantleProfile, runtime: R) -> PortResult<Self> {
-        admit_profile(&profile)?;
+    fn new_with_mode(
+        profile: MantleProfile,
+        runtime: R,
+        mode: MantleAdmissionMode,
+    ) -> PortResult<Self> {
+        admit_profile_with_mode(&profile, mode)?;
         verify_runtime(&profile, &runtime)?;
         Ok(Self {
             profile,
@@ -47,16 +58,14 @@ impl<R: MantleRuntime> MantleAdapter<R> {
         })
     }
 
+    pub fn new(profile: MantleProfile, runtime: R) -> PortResult<Self> {
+        Self::new_with_mode(profile, runtime, MantleAdmissionMode::PinnedCohort)
+    }
+
     /// Construct a Mantle build adapter for an operator-installed host binary.
     /// Still verifies exact executable, plan, and store identity hashes before dispatch.
     pub fn new_operator_host(profile: MantleProfile, runtime: R) -> PortResult<Self> {
-        admit_profile_with_mode(&profile, MantleAdmissionMode::OperatorHost)?;
-        verify_runtime(&profile, &runtime)?;
-        Ok(Self {
-            profile,
-            runtime,
-            builds: BTreeMap::new(),
-        })
+        Self::new_with_mode(profile, runtime, MantleAdmissionMode::OperatorHost)
     }
 
     #[must_use]
@@ -137,7 +146,7 @@ impl<R: MantleRuntime> MantleAdapter<R> {
         }
         verify_runtime(&self.profile, &self.runtime)?;
         let encoded_request = serde_json::to_vec(&request).map_err(|_| {
-            infrastructure(
+            PortFailure::infrastructure(
                 "mantle_request_encoding",
                 "Mantle request could not be encoded for its byte-bound check",
             )
@@ -196,16 +205,14 @@ impl<R: MantleRuntime> BuildPort for MantleAdapter<R> {
     }
 
     fn observe(&mut self, effect_id: &EffectId) -> PortResult<BuildEvaluationObservation> {
-        self.builds
-            .get(effect_id)
-            .map(|record| record.observation.clone())
-            .ok_or_else(|| {
-                domain(
-                    "mantle_build_missing",
-                    "mantle.build",
-                    "Mantle build has no recorded observation",
-                )
-            })
+        kiln_provider_api::observe_recorded_effect(
+            &self.builds,
+            effect_id,
+            |record| record.observation.clone(),
+            "mantle_build_missing",
+            "mantle.build",
+            "Mantle build has no recorded observation",
+        )
     }
 
     fn read_log(&mut self, request: &BuildLogReadRequest) -> PortResult<BuildLogChunk> {
@@ -247,21 +254,13 @@ impl<R: MantleRuntime> BuildPort for MantleAdapter<R> {
 
     fn reconcile(&mut self, plan: &BuildEffectPlan) -> PortResult<BuildEvaluationObservation> {
         let request = lower_request(&self.profile, plan)?;
-        let record = self.builds.get(&plan.effect_id).ok_or_else(|| {
-            domain(
-                "mantle_build_missing",
-                "mantle.build",
-                "Mantle build has no recorded outcome to reconcile",
-            )
-        })?;
-        if record.plan != *plan || record.request != request {
-            return Err(domain(
-                "mantle_reconciliation_conflict",
-                "mantle.build",
-                "Mantle reconciliation differs from the recorded build request",
-            ));
-        }
-        Ok(record.observation.clone())
+        kiln_provider_api::reconcile_recorded_effect(
+            &self.builds,
+            &plan.effect_id,
+            |record| record.plan == *plan && record.request == request,
+            |record| record.observation.clone(),
+            MANTLE_RECONCILE_DIAGNOSTICS,
+        )
     }
 }
 
@@ -416,11 +415,4 @@ fn invocation(profile: &MantleProfile) -> ProcessInvocation {
 
 fn domain(code: &str, field: &str, message: &str) -> PortFailure {
     PortFailure::Domain(Diagnostic::new(code, field, message))
-}
-
-fn infrastructure(code: &str, message: &str) -> PortFailure {
-    PortFailure::Infrastructure(kiln_provider_api::InfrastructureFailure {
-        code: code.to_string(),
-        message: message.to_string(),
-    })
 }

@@ -484,9 +484,7 @@ pub fn reduce_sealed_gate(
         }
     } else if missing_required == failures.len() {
         DiscoveryGateStatus::Incomplete {
-            reason: format!(
-                "{missing_required} required attribute row(s) lack terminal evidence"
-            ),
+            reason: format!("{missing_required} required attribute row(s) lack terminal evidence"),
         }
     } else {
         DiscoveryGateStatus::Failed {
@@ -659,10 +657,7 @@ impl DiscoveryReducer {
     /// Notify the reducer that `drv_path` has finished realizing so any waiting
     /// downstream derivations whose remaining input edges are now clear become
     /// immediately dispatchable even while discovery is still streaming.
-    pub fn mark_derivation_realized(
-        &mut self,
-        drv_path: &str,
-    ) -> CoreResult<Vec<ReadyDerivation>> {
+    pub fn mark_derivation_realized(&mut self, drv_path: &str) -> CoreResult<Vec<ReadyDerivation>> {
         if !is_valid_drv_path(drv_path) {
             return Err(Diagnostic::new(
                 "discovery_invalid_derivation_path",
@@ -1049,10 +1044,7 @@ impl DiscoveryReducer {
                 "attribute input derivation count exceeds its named bound",
             ));
         }
-        let mut payload_bytes = record
-            .system
-            .len()
-            .saturating_add(record.drv_path.len());
+        let mut payload_bytes = record.system.len().saturating_add(record.drv_path.len());
         for segment in &record.attr_path {
             payload_bytes = payload_bytes.saturating_add(segment.len());
         }
@@ -1308,15 +1300,7 @@ pub(crate) fn is_valid_drv_path(path: &str) -> bool {
 }
 
 pub(crate) fn is_valid_output_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= MAX_OUTPUT_NAME_BYTES
-        && name
-            .as_bytes()
-            .first()
-            .is_some_and(|byte| byte.is_ascii_lowercase())
-        && name.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
-        })
+    crate::provider::is_valid_lowercase_identifier(name, MAX_OUTPUT_NAME_BYTES)
 }
 
 pub(crate) fn is_valid_system_token(system: &str) -> bool {

@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use kiln_ci_core::ci_scheduler::step_logs::{
-    LOG_REDACTED_MARKER, LogChannel, LogOffset, LogRangeQuery, LogSequence, LogStreamKey,
-    LogTailCursor, MAX_LOG_CHUNK_BYTES, MAX_LOG_READ_BYTES, RedactedChunk, SecretRedactor,
-    StepLogBook, StepLogBounds, StepLogError, StepLogKey,
+    LogChannel, LogOffset, LogRangeQuery, LogSequence, LogStreamKey, LogTailCursor,
+    MAX_LOG_CHUNK_BYTES, MAX_LOG_READ_BYTES, RedactedChunk, SecretRedactor, StepLogBook,
+    StepLogBounds, StepLogError, StepLogKey, prepare_for_idempotent_redaction,
 };
 use kiln_types::{Alias, AttemptId};
 use serde::{Deserialize, Serialize};
@@ -42,18 +42,6 @@ const CHUNK_HEADER_BYTES: usize = 1 + 1 + 8 + 8 + 4;
 const COMPLETE_HEADER_BYTES: usize = 1 + 8;
 const CHECKSUM_BYTES: usize = blake3::OUT_LEN;
 const MAX_META_BYTES: usize = 4_096;
-
-const PREFIX_SECRET_MARKERS: &[&[u8]] = &[
-    b"Bearer ",
-    b"X-Api-Key:",
-    b"X-Api-Key: ",
-    b"Authorization:",
-    b"API_KEY=",
-    b"SECRET_KEY=",
-    b"PASSWORD=",
-    b"AWS_SECRET_ACCESS_KEY=",
-    b"RAW_SECRET:",
-];
 
 /// Wire format negotiated for `/api/v1/ci/logs`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -781,51 +769,6 @@ fn replay_redacted_chunk(
         return Err(StepLogDiskError::Corrupt("step_log_corrupt"));
     }
     Ok(())
-}
-
-fn prepare_for_idempotent_redaction(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len());
-    let mut index = 0_usize;
-    while index < input.len() {
-        if let Some(marker) = PREFIX_SECRET_MARKERS
-            .iter()
-            .filter(|marker| starts_with_ci_at(input, index, marker))
-            .max_by_key(|marker| marker.len())
-        {
-            let after_marker = index.saturating_add(marker.len());
-            let after_redacted = after_marker.saturating_add(LOG_REDACTED_MARKER.len());
-            let has_redacted = input
-                .get(after_marker..after_redacted)
-                .is_some_and(|slice| slice == LOG_REDACTED_MARKER);
-            let followed_by_delim = input
-                .get(after_redacted)
-                .is_none_or(|byte| is_token_delimiter(*byte));
-            if has_redacted && followed_by_delim {
-                if let Some(prefix) = input.get(index..after_marker) {
-                    out.extend_from_slice(prefix);
-                }
-                out.push(b'x');
-                index = after_redacted;
-                continue;
-            }
-        }
-        if let Some(byte) = input.get(index) {
-            out.push(*byte);
-        }
-        index = index.saturating_add(1);
-    }
-    out
-}
-
-fn starts_with_ci_at(input: &[u8], index: usize, pattern: &[u8]) -> bool {
-    input
-        .get(index..index.saturating_add(pattern.len()))
-        .is_some_and(|head| head.len() == pattern.len() && head.eq_ignore_ascii_case(pattern))
-}
-
-fn is_token_delimiter(byte: u8) -> bool {
-    byte.is_ascii_whitespace()
-        || matches!(byte, b',' | b';' | b'"' | b'\'' | b')' | b']' | b'}' | b'&')
 }
 
 fn parse_segment_index(name: &str) -> Option<u32> {

@@ -16,14 +16,17 @@ use kiln_ci_core::build::{
     BuildCacheKind, BuildEffectPlan, BuildEvaluationObservation, BuildEvaluationOutcome,
     BuildProductObservation, admit_build_evaluation,
 };
-use kiln_ci_core::domain::Outcome;
 use kiln_ci_core::provider::{
-    CapabilityProfile, Operation, OperationRequest, ProviderLimits, ProviderRole, admit_operation,
+    CapabilityProfile, ProviderLimits, ProviderRole, realize_provider_operations,
+    standard_provider_outcomes,
+};
+use kiln_provider_api::{
+    BuildPort, PortFailure, PortResult, ProviderBindingExpectation,
+    admit_declared_provider_operations, observe_recorded_effect, verify_provider_binding,
 };
 use kiln_types::{
     CONTRACT_VERSION_V1, ContentId, Diagnostic, EffectId, ExternalRef, ProviderProfileId,
 };
-use kiln_provider_api::{BuildPort, PortFailure, PortResult, role_matches_port};
 use serde::{Deserialize, Serialize};
 
 use crate::runtime::{MantleProcessOutput, MantleRuntime, ProcessInvocation};
@@ -185,8 +188,8 @@ impl MantleRealizeProfile {
                     "foreign-realize-provider",
                     PINNED_REALIZE_MANTLE_REVISION,
                 )?,
-                operations: required_operations(),
-                outcomes: required_outcomes(),
+                operations: realize_provider_operations(),
+                outcomes: standard_provider_outcomes(),
                 limits: ProviderLimits {
                     max_request_bytes: limits.max_request_bytes,
                     max_result_bytes: limits.max_result_bytes,
@@ -275,19 +278,6 @@ pub fn admit_realize_profile(profile: &MantleRealizeProfile) -> PortResult<()> {
     if profile.runtime.executable_path != *PINNED_REALIZE_MANTLE_EXECUTABLE_PATH
         || profile.runtime.executable_identity.as_str() != PINNED_REALIZE_MANTLE_EXECUTABLE_BLAKE3
         || profile.runtime.store_prefix != *PINNED_REALIZE_STORE_PREFIX
-        || profile.required_non_claims
-            != REALIZE_NON_CLAIMS
-                .iter()
-                .map(|value| (*value).to_string())
-                .collect::<Vec<_>>()
-        || profile.provider.operations != required_operations()
-        || profile.provider.outcomes != required_outcomes()
-        || profile.provider.limits
-            != (ProviderLimits {
-                max_request_bytes: profile.limits.max_request_bytes,
-                max_result_bytes: profile.limits.max_result_bytes,
-                max_in_flight: profile.limits.max_in_flight,
-            })
     {
         return Err(domain(
             "mantle_realize_profile_binding",
@@ -295,22 +285,26 @@ pub fn admit_realize_profile(profile: &MantleRealizeProfile) -> PortResult<()> {
             "Mantle realize profile identities, capabilities, or non-claims differ from the cohort",
         ));
     }
+    verify_provider_binding(
+        &profile.provider,
+        &ProviderBindingExpectation {
+            required_non_claims: &profile.required_non_claims,
+            expected_non_claims: &REALIZE_NON_CLAIMS,
+            expected_operations: &realize_provider_operations(),
+            expected_outcomes: &standard_provider_outcomes(),
+            expected_limits: ProviderLimits {
+                max_request_bytes: profile.limits.max_request_bytes,
+                max_result_bytes: profile.limits.max_result_bytes,
+                max_in_flight: profile.limits.max_in_flight,
+            },
+            binding_code: "mantle_realize_profile_binding",
+            binding_field: "mantle.realize.profile",
+            binding_message: "Mantle realize profile identities, capabilities, or non-claims differ from the cohort",
+        },
+    )?;
     validate_realize_paths(profile)?;
     validate_realize_limits(profile.limits)?;
-    role_matches_port(&profile.provider, ProviderRole::Build)?;
-    for operation in &profile.provider.operations {
-        admit_operation(
-            &profile.provider,
-            &OperationRequest {
-                contract_version: CONTRACT_VERSION_V1,
-                selected_profile: profile.provider.profile_id.clone(),
-                role: ProviderRole::Build,
-                operation: *operation,
-                request_bytes: 0,
-                required_outcomes: profile.provider.outcomes.clone(),
-            },
-        )?;
-    }
+    admit_declared_provider_operations(&profile.provider, ProviderRole::Build)?;
     validate_bindings(profile)
 }
 
@@ -437,27 +431,6 @@ fn validate_bindings(profile: &MantleRealizeProfile) -> PortResult<()> {
         }
     }
     Ok(())
-}
-
-fn required_operations() -> BTreeSet<Operation> {
-    BTreeSet::from([
-        Operation::Dispatch,
-        Operation::Realize,
-        Operation::Observe,
-        Operation::Cancel,
-        Operation::Reconcile,
-    ])
-}
-
-fn required_outcomes() -> BTreeSet<Outcome> {
-    BTreeSet::from([
-        Outcome::Success,
-        Outcome::DomainFailure,
-        Outcome::Cancelled,
-        Outcome::TimedOut,
-        Outcome::ProviderError,
-        Outcome::Unknown,
-    ])
 }
 
 #[derive(Debug)]
@@ -607,16 +580,14 @@ impl<R: MantleRuntime> BuildPort for MantleRealizeAdapter<R> {
     }
 
     fn observe(&mut self, effect_id: &EffectId) -> PortResult<BuildEvaluationObservation> {
-        self.realizations
-            .get(effect_id)
-            .map(|record| record.observation.clone())
-            .ok_or_else(|| {
-                domain(
-                    "mantle_realize_missing",
-                    "mantle.realize",
-                    "Mantle realization has no recorded observation",
-                )
-            })
+        observe_recorded_effect(
+            &self.realizations,
+            effect_id,
+            |record| record.observation.clone(),
+            "mantle_realize_missing",
+            "mantle.realize",
+            "Mantle realization has no recorded observation",
+        )
     }
 
     fn read_log(
@@ -658,14 +629,13 @@ fn verify_executable<R: MantleRuntime>(
         &profile.runtime.executable_path,
         profile.limits.max_executable_bytes,
     )?;
-    if executable != profile.runtime.executable_identity {
-        return Err(domain(
-            "mantle_realize_executable_identity",
-            "mantle.realize.executable",
-            "Mantle realize executable identity differs from the admitted profile",
-        ));
-    }
-    Ok(())
+    kiln_provider_api::verify_expected_identity(
+        &executable,
+        &profile.runtime.executable_identity,
+        "mantle_realize_executable_identity",
+        "mantle.realize.executable",
+        "Mantle realize executable identity differs from the admitted profile",
+    )
 }
 
 fn verify_runtime<R: MantleRuntime>(
@@ -1254,7 +1224,7 @@ fn receipt_digest(receipt: &RealizationReceipt) -> PortResult<String> {
     let mut material = receipt.clone();
     material.receipt_blake3.clear();
     let canonical = serde_json::to_vec(&material).map_err(|_| {
-        infrastructure(
+        PortFailure::infrastructure(
             "mantle_realize_receipt_encoding",
             "Mantle realization receipt could not be canonically encoded",
         )
@@ -1289,13 +1259,6 @@ fn safe_logical_path(path: &Path, prefix: &Path) -> bool {
 
 fn domain(code: &str, field: &str, message: &str) -> PortFailure {
     PortFailure::Domain(Diagnostic::new(code, field, message))
-}
-
-fn infrastructure(code: &str, message: &str) -> PortFailure {
-    PortFailure::Infrastructure(kiln_provider_api::InfrastructureFailure {
-        code: code.to_string(),
-        message: message.to_string(),
-    })
 }
 
 #[cfg(test)]

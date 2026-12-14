@@ -3,6 +3,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+use kiln_ci_core::provider::Operation;
 use kiln_types::{Alias, AttemptId, CandidateId, EffectId, PipelineRevisionId};
 
 use super::*;
@@ -119,18 +120,19 @@ fn mutate_receipt(mutator: impl FnOnce(&mut RealizationReceipt)) -> Vec<u8> {
     serde_json::to_vec(&receipt).unwrap_or_else(|_| unreachable!())
 }
 
-fn assert_code(result: PortResult<BuildEvaluationObservation>, code: &str) {
+fn assert_domain_code<T: std::fmt::Debug>(result: PortResult<T>, code: &str, label: &str) {
     match result {
         Err(PortFailure::Domain(diagnostic)) => assert_eq!(diagnostic.code, code),
-        other => unreachable!("expected domain refusal {code}, got {other:?}"),
+        other => unreachable!("expected {label} refusal {code}, got {other:?}"),
     }
 }
 
+fn assert_code(result: PortResult<BuildEvaluationObservation>, code: &str) {
+    assert_domain_code(result, code, "domain");
+}
+
 fn assert_profile_code(result: PortResult<()>, code: &str) {
-    match result {
-        Err(PortFailure::Domain(diagnostic)) => assert_eq!(diagnostic.code, code),
-        other => unreachable!("expected profile refusal {code}, got {other:?}"),
-    }
+    assert_domain_code(result, code, "profile");
 }
 
 #[derive(Debug)]
@@ -191,14 +193,12 @@ impl MantleRuntime for FakeRealizeRuntime {
     }
 
     fn run(&mut self, invocation: &ProcessInvocation) -> PortResult<MantleProcessOutput> {
-        self.runs = self.runs.saturating_add(1);
         self.invocations.push(invocation.clone());
-        self.outputs.pop_front().ok_or_else(|| {
-            PortFailure::Unknown(kiln_provider_api::InfrastructureFailure {
-                code: "fixture_output_missing".to_string(),
-                message: "fixture has no Mantle process output".to_string(),
-            })
-        })
+        kiln_provider_api::pop_fixture_output(
+            &mut self.runs,
+            &mut self.outputs,
+            "fixture has no Mantle process output",
+        )
     }
 
     fn run_with_cancellation(

@@ -664,15 +664,25 @@ fn effect_identity(idempotency_key: &ContentId) -> CoreResult<EffectId> {
     EffectId::new(format!("evidence-{prefix}"))
 }
 
-fn bounded(value: &str, max_bytes: usize, field: &str) -> CoreResult<()> {
+/// Validate that `value` is non-empty, within `max_bytes`, and contains no control characters.
+pub fn validate_bounded_text(
+    value: &str,
+    max_bytes: usize,
+    code: &'static str,
+    field: &str,
+) -> CoreResult<()> {
     if value.is_empty() || value.len() > max_bytes || value.chars().any(char::is_control) {
         return Err(Diagnostic::new(
-            "convergence_text_bound",
+            code,
             field,
             "value is empty, oversized or contains control characters",
         ));
     }
     Ok(())
+}
+
+fn bounded(value: &str, max_bytes: usize, field: &str) -> CoreResult<()> {
+    validate_bounded_text(value, max_bytes, "convergence_text_bound", field)
 }
 
 fn state_name(state: EvidenceState) -> &'static str {

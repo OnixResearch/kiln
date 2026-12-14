@@ -4,12 +4,12 @@ use std::io::Read;
 use std::sync::atomic::AtomicBool;
 
 use bounded_exec::{
-    CommandSpec, Disposition, EnvironmentMode, ExecutionLimits, Input, Operation as ExecOperation,
-    OutcomePolicy, RunError, RunRequest, TerminationScope, run, run_with_cancellation,
+    CommandSpec, Disposition, EnvironmentMode, ExecutionLimits, Input, OutcomePolicy, RunRequest,
+    TerminationScope, run, run_with_cancellation,
 };
+use kiln_provider_api::{PortFailure, PortResult, bounded_exec_may_have_started};
 use kiln_review_core::review::ReviewEffectPlan;
 use kiln_types::ContentId;
-use kiln_provider_api::{PortFailure, PortResult};
 
 use crate::{PatchgateProfile, domain, failure};
 
@@ -149,35 +149,11 @@ pub(crate) fn execute(
                 "patchgate_process",
                 "Bounded Patchgate process execution failed",
             );
-            Err(if may_have_started(&error) {
+            Err(if bounded_exec_may_have_started!(&error) {
                 PortFailure::Unknown(detail)
             } else {
                 PortFailure::Infrastructure(detail)
             })
         }
-    }
-}
-
-fn may_have_started(error: &RunError) -> bool {
-    match error {
-        RunError::InvalidLimits(_)
-        | RunError::EmptyProgram
-        | RunError::ProgramNotAbsolute
-        | RunError::EmptyCurrentDirectory
-        | RunError::CurrentDirectoryNotAbsolute
-        | RunError::DuplicateEnvironmentName
-        | RunError::InputLimitExceeded
-        | RunError::Io {
-            operation: ExecOperation::Spawn,
-            ..
-        } => false,
-        RunError::MissingPipe(_)
-        | RunError::Io { .. }
-        | RunError::CaptureCountOverflow(_)
-        | RunError::WorkerDisconnected(_)
-        | RunError::WorkerPanicked(_)
-        | RunError::WorkerTeardownTimedOut(_)
-        | RunError::ChildTeardownTimedOut
-        | RunError::ProcessIdentifierOverflow => true,
     }
 }

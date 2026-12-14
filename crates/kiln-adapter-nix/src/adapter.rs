@@ -282,16 +282,14 @@ impl<R: NixBuildRuntime> BuildPort for NixBuildAdapter<R> {
     }
 
     fn observe(&mut self, effect_id: &EffectId) -> PortResult<BuildEvaluationObservation> {
-        self.builds
-            .get(effect_id)
-            .map(|record| record.observation.clone())
-            .ok_or_else(|| {
-                domain(
-                    "nix_build_missing",
-                    "nix.build",
-                    "Nix build has no recorded observation",
-                )
-            })
+        kiln_provider_api::observe_recorded_effect(
+            &self.builds,
+            effect_id,
+            |record| record.observation.clone(),
+            "nix_build_missing",
+            "nix.build",
+            "Nix build has no recorded observation",
+        )
     }
 
     fn read_log(&mut self, request: &BuildLogReadRequest) -> PortResult<BuildLogChunk> {
@@ -341,23 +339,24 @@ impl<R: NixBuildRuntime> BuildPort for NixBuildAdapter<R> {
 
     fn reconcile(&mut self, plan: &BuildEffectPlan) -> PortResult<BuildEvaluationObservation> {
         let request = lower_request(&self.profile, plan)?;
-        let record = self.builds.get(&plan.effect_id).ok_or_else(|| {
-            domain(
-                "nix_build_missing",
-                "nix.build",
-                "Nix build has no recorded outcome to reconcile",
-            )
-        })?;
-        if record.plan != *plan || record.request != request {
-            return Err(domain(
-                "nix_reconciliation_conflict",
-                "nix.build",
-                "Nix reconciliation differs from the recorded build request",
-            ));
-        }
-        Ok(record.observation.clone())
+        kiln_provider_api::reconcile_recorded_effect(
+            &self.builds,
+            &plan.effect_id,
+            |record| record.plan == *plan && record.request == request,
+            |record| record.observation.clone(),
+            NIX_RECONCILE_DIAGNOSTICS,
+        )
     }
 }
+
+const NIX_RECONCILE_DIAGNOSTICS: kiln_provider_api::ReconcileDiagnostics =
+    kiln_provider_api::ReconcileDiagnostics {
+        missing_code: "nix_build_missing",
+        conflict_code: "nix_reconciliation_conflict",
+        field: "nix.build",
+        missing_message: "Nix build has no recorded outcome to reconcile",
+        conflict_message: "Nix reconciliation differs from the recorded build request",
+    };
 
 pub(crate) fn physical_store_path(
     profile: &NixBuildProfile,

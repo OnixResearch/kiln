@@ -14,10 +14,10 @@ use kiln_ci_core::gating::{
     CandidateChange, CandidateSet, GateEffectPlan, GateEvaluationOutcome, GateTarget,
     LifecycleGateStage,
 };
+use kiln_provider_api::{GatePort, PortResult};
 use kiln_types::{
     CandidateId, ContentId, EffectId, ExternalRef, PipelineRevisionId, PolicyId, ProviderProfileId,
 };
-use kiln_provider_api::{GatePort, PortResult};
 use serde::Deserialize;
 
 use super::*;
@@ -120,28 +120,26 @@ fn plan() -> GateEffectPlan {
     }
 }
 
-fn pass_output() -> CairnProcessOutput {
+fn fixture_gate_output(stdout: &[u8]) -> CairnProcessOutput {
     CairnProcessOutput::Exited {
         process_status: Some(SUCCESS_STATUS),
-        stdout: include_bytes!(concat!(
-            "../../../fixtures/cairn/gate-machine/",
-            "15f00875562025e7ea7e0d1f4af24d1a2e2ac06f/tasks-pass.json"
-        ))
-        .to_vec(),
+        stdout: stdout.to_vec(),
         stderr: Vec::new(),
     }
 }
 
+fn pass_output() -> CairnProcessOutput {
+    fixture_gate_output(include_bytes!(concat!(
+        "../../../fixtures/cairn/gate-machine/",
+        "15f00875562025e7ea7e0d1f4af24d1a2e2ac06f/tasks-pass.json"
+    )))
+}
+
 fn block_output() -> CairnProcessOutput {
-    CairnProcessOutput::Exited {
-        process_status: Some(SUCCESS_STATUS),
-        stdout: include_bytes!(concat!(
-            "../../../fixtures/cairn/gate-machine/",
-            "15f00875562025e7ea7e0d1f4af24d1a2e2ac06f/tasks-block.json"
-        ))
-        .to_vec(),
-        stderr: Vec::new(),
-    }
+    fixture_gate_output(include_bytes!(concat!(
+        "../../../fixtures/cairn/gate-machine/",
+        "15f00875562025e7ea7e0d1f4af24d1a2e2ac06f/tasks-block.json"
+    )))
 }
 
 #[derive(Debug)]
@@ -172,13 +170,11 @@ impl CairnRuntime for FakeRuntime {
     }
 
     fn run(&mut self, _invocation: &ProcessInvocation) -> PortResult<CairnProcessOutput> {
-        self.runs = self.runs.saturating_add(1);
-        self.outputs.pop_front().ok_or_else(|| {
-            kiln_provider_api::PortFailure::Unknown(kiln_provider_api::InfrastructureFailure {
-                code: "fixture_output_missing".to_string(),
-                message: "fixture has no process output".to_string(),
-            })
-        })
+        kiln_provider_api::pop_fixture_output(
+            &mut self.runs,
+            &mut self.outputs,
+            "fixture has no process output",
+        )
     }
 
     fn run_with_cancellation(

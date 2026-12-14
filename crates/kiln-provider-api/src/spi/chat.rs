@@ -34,6 +34,25 @@ pub enum ChannelRef {
     },
 }
 
+fn bounded_single_line(
+    value: impl Into<String>,
+    max_bytes: usize,
+    code: &str,
+    field: &'static str,
+    message: &str,
+) -> crate::PortResult<kiln_types::BoundedText> {
+    let raw = value.into();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(crate::PortFailure::domain(code, field, message));
+    }
+    Ok(kiln_types::BoundedText::new(
+        trimmed.to_owned(),
+        max_bytes,
+        field,
+    )?)
+}
+
 impl ChannelRef {
     /// Construct a validated channel/stream/room destination.
     ///
@@ -41,21 +60,12 @@ impl ChannelRef {
     /// Returns [`crate::PortFailure::Domain`] when `name` is empty, oversized, or
     /// contains control characters.
     pub fn channel(name: impl Into<String>) -> crate::PortResult<Self> {
-        let raw = name.into();
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-            return Err(crate::PortFailure::Domain(
-                kiln_types::Diagnostic::new(
-                    "invalid_channel",
-                    "channel.name",
-                    "channel name must be non-empty single-line text",
-                ),
-            ));
-        }
-        let bounded = kiln_types::BoundedText::new(
-            trimmed.to_owned(),
+        let bounded = bounded_single_line(
+            name,
             MAX_CHANNEL_NAME_BYTES,
+            "invalid_channel",
             "channel.name",
+            "channel name must be non-empty single-line text",
         )?;
         Ok(Self::Channel { name: bounded })
     }
@@ -67,25 +77,21 @@ impl ChannelRef {
     /// [`MAX_DIRECT_RECIPIENTS`], or contains invalid entries.
     pub fn direct(recipients: Vec<String>) -> crate::PortResult<Self> {
         if recipients.is_empty() || recipients.len() > MAX_DIRECT_RECIPIENTS {
-            return Err(crate::PortFailure::Domain(
-                kiln_types::Diagnostic::new(
-                    "invalid_direct_recipients",
-                    "channel.recipients",
-                    "direct message requires between 1 and 32 recipients",
-                ),
-            ));
+            return Err(crate::PortFailure::Domain(kiln_types::Diagnostic::new(
+                "invalid_direct_recipients",
+                "channel.recipients",
+                "direct message requires between 1 and 32 recipients",
+            )));
         }
         let mut bounded = Vec::with_capacity(recipients.len());
         for recipient in recipients {
             let trimmed = recipient.trim();
             if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-                return Err(crate::PortFailure::Domain(
-                    kiln_types::Diagnostic::new(
-                        "invalid_recipient",
-                        "channel.recipients",
-                        "direct recipient must be non-empty single-line text",
-                    ),
-                ));
+                return Err(crate::PortFailure::Domain(kiln_types::Diagnostic::new(
+                    "invalid_recipient",
+                    "channel.recipients",
+                    "direct recipient must be non-empty single-line text",
+                )));
             }
             bounded.push(kiln_types::BoundedText::new(
                 trimmed.to_owned(),
@@ -124,19 +130,13 @@ impl ThreadKey {
     /// # Errors
     /// Returns [`crate::PortFailure::Domain`] when empty, oversized, or containing control chars.
     pub fn new(value: impl Into<String>) -> crate::PortResult<Self> {
-        let raw = value.into();
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-            return Err(crate::PortFailure::Domain(
-                kiln_types::Diagnostic::new(
-                    "invalid_thread_key",
-                    "thread",
-                    "thread key must be non-empty single-line text",
-                ),
-            ));
-        }
-        let bounded =
-            kiln_types::BoundedText::new(trimmed.to_owned(), MAX_THREAD_KEY_BYTES, "thread")?;
+        let bounded = bounded_single_line(
+            value,
+            MAX_THREAD_KEY_BYTES,
+            "invalid_thread_key",
+            "thread",
+            "thread key must be non-empty single-line text",
+        )?;
         Ok(Self(bounded))
     }
 
@@ -181,13 +181,11 @@ impl MessagingCapabilities {
                 ));
             }
             if thread.as_str().len() > self.max_topic_bytes {
-                return Err(crate::PortFailure::Domain(
-                    kiln_types::Diagnostic::new(
-                        "topic_bound_exceeded",
-                        "outbound.thread",
-                        "thread/topic exceeds provider max_topic_bytes",
-                    ),
-                ));
+                return Err(crate::PortFailure::Domain(kiln_types::Diagnostic::new(
+                    "topic_bound_exceeded",
+                    "outbound.thread",
+                    "thread/topic exceeds provider max_topic_bytes",
+                )));
             }
         }
         crate::spi::relay::check_body_bounds(&msg.body, self.max_message_bytes, "outbound.body")
@@ -197,11 +195,7 @@ impl MessagingCapabilities {
     ///
     /// # Errors
     /// Returns [`crate::PortFailure::Domain`] when editing is unsupported or `body` is invalid.
-    pub fn check_edit(
-        &self,
-        id: &kiln_types::ExternalRef,
-        body: &str,
-    ) -> crate::PortResult<()> {
+    pub fn check_edit(&self, id: &kiln_types::ExternalRef, body: &str) -> crate::PortResult<()> {
         if !self.supports_edit {
             return Err(crate::spi::relay::unsupported_capability(
                 "messaging.edit",
@@ -216,11 +210,7 @@ impl MessagingCapabilities {
     ///
     /// # Errors
     /// Returns [`crate::PortFailure::Domain`] when reactions are unsupported or `emoji` is invalid.
-    pub fn check_react(
-        &self,
-        id: &kiln_types::ExternalRef,
-        emoji: &str,
-    ) -> crate::PortResult<()> {
+    pub fn check_react(&self, id: &kiln_types::ExternalRef, emoji: &str) -> crate::PortResult<()> {
         if !self.supports_reactions {
             return Err(crate::spi::relay::unsupported_capability(
                 "messaging.reactions",
@@ -235,13 +225,11 @@ impl MessagingCapabilities {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+'))
         {
-            return Err(crate::PortFailure::Domain(
-                kiln_types::Diagnostic::new(
-                    "invalid_reaction_emoji",
-                    "react.emoji",
-                    "emoji must be bounded ASCII `[A-Za-z0-9_+-]`",
-                ),
-            ));
+            return Err(crate::PortFailure::Domain(kiln_types::Diagnostic::new(
+                "invalid_reaction_emoji",
+                "react.emoji",
+                "emoji must be bounded ASCII `[A-Za-z0-9_+-]`",
+            )));
         }
         Ok(())
     }
@@ -257,13 +245,11 @@ impl MessagingCapabilities {
         limit: impl kiln_types::ByteBound,
     ) -> crate::PortResult<()> {
         if !kiln_types::is_nonzero_bound(limit) {
-            return Err(crate::PortFailure::Domain(
-                kiln_types::Diagnostic::new(
-                    "invalid_poll_limit",
-                    "poll.limit",
-                    "poll limit must be at least 1",
-                ),
-            ));
+            return Err(crate::PortFailure::Domain(kiln_types::Diagnostic::new(
+                "invalid_poll_limit",
+                "poll.limit",
+                "poll limit must be at least 1",
+            )));
         }
         if let Some(cur) = cursor {
             cur.validate()?;

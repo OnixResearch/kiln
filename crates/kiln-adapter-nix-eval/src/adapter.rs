@@ -7,8 +7,8 @@ use kiln_ci_core::discovery::{
     GcRootObservation, GcRootState, ProcessCompletionFact, ReadyDerivation, StreamDiscoveryBounds,
     TaskProposal, admit_discovery_observation, decide_gc_root_handoff,
 };
-use kiln_types::{Alias, Diagnostic, EffectId, ExternalRef, TaskId};
 use kiln_provider_api::{DiscoveryPort, PortFailure, PortResult};
+use kiln_types::{Alias, Diagnostic, EffectId, ExternalRef, TaskId};
 
 use crate::mapping::{
     admit_cohort_manifest, admit_plan, build_observation, gc_root_directory, invocation,
@@ -290,16 +290,14 @@ impl<R: NixEvalRuntime> DiscoveryPort for NixEvalAdapter<R> {
     }
 
     fn observe(&mut self, effect_id: &EffectId) -> PortResult<DiscoveryObservation> {
-        self.discoveries
-            .get(effect_id)
-            .map(|record| record.observation.clone())
-            .ok_or_else(|| {
-                domain(
-                    "nix_eval_discovery_missing",
-                    "nix_eval.discovery",
-                    "discovery has no recorded observation",
-                )
-            })
+        kiln_provider_api::observe_recorded_effect(
+            &self.discoveries,
+            effect_id,
+            |record| record.observation.clone(),
+            "nix_eval_discovery_missing",
+            "nix_eval.discovery",
+            "discovery has no recorded observation",
+        )
     }
 
     fn reconcile(&mut self, plan: &DiscoveryEffectPlan) -> PortResult<DiscoveryObservation> {

@@ -509,14 +509,7 @@ fn state(value: &str) -> Result<EvidenceState, Diagnostic> {
 }
 
 fn bounded(value: &str, max_bytes: usize, field: &str) -> Result<(), Diagnostic> {
-    if value.is_empty() || value.len() > max_bytes || value.chars().any(char::is_control) {
-        return Err(Diagnostic::new(
-            ISSUE_TEXT_BOUND,
-            field,
-            "value is empty, oversized or contains control characters",
-        ));
-    }
-    Ok(())
+    kiln_ci_core::convergence::validate_bounded_text(value, max_bytes, ISSUE_TEXT_BOUND, field)
 }
 
 fn invalid_identity(field: &str) -> Diagnostic {

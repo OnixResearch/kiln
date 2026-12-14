@@ -4,67 +4,25 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use kiln_ci_core::build::{BuildEffectPlan, BuildEvaluationOutcome};
+use kiln_provider_api::{BuildPort, PortFailure, PortResult};
 use kiln_types::{
     Alias, AttemptId, CandidateId, ContentId, EffectId, PipelineRevisionId, ProviderProfileId,
 };
-use kiln_provider_api::{BuildPort, PortFailure, PortResult};
 
-use crate::{
-    MantleAdapter, MantleAdapterLimits, MantleProcessOutput, MantleProfile, MantleRuntime,
-    MantleRuntimeBinding, PINNED_MANTLE_EXECUTABLE_BLAKE3, PINNED_MANTLE_EXECUTABLE_PATH,
-    ProcessInvocation,
-};
+use crate::{MantleAdapter, MantleProcessOutput, MantleProfile, MantleRuntime, ProcessInvocation};
 
 const HEX_LEN: usize = 64;
 
 fn cid(ch: char) -> ContentId {
-    ContentId::from_blake3_hex(ch.to_string().repeat(HEX_LEN))
-        .unwrap_or_else(|_| unreachable!())
-}
-
-fn fault_limits(max_in_flight: usize) -> MantleAdapterLimits {
-    MantleAdapterLimits {
-        max_required_products: 8,
-        max_products: 8,
-        max_logs: 8,
-        max_metrics: 64,
-        max_request_bytes: 1_048_576,
-        max_result_bytes: 1_048_576,
-        max_stderr_bytes: 65_536,
-        max_log_bytes: 65_536,
-        max_executable_bytes: 268_435_456,
-        max_plan_bytes: 1_048_576,
-        max_store_identity_bytes: 65_536,
-        max_in_flight,
-        stdin_max_bytes: 1,
-        timeout_milliseconds: 30_000,
-        poll_interval_milliseconds: 5,
-        teardown_timeout_milliseconds: 1_000,
-    }
+    ContentId::from_blake3_hex(ch.to_string().repeat(HEX_LEN)).unwrap_or_else(|_| unreachable!())
 }
 
 fn fault_profile(max_in_flight: usize) -> MantleProfile {
-    MantleProfile::pinned(
-        ProviderProfileId::new("mantle-fault-v1").unwrap_or_else(|_| unreachable!()),
-        MantleRuntimeBinding {
-            executable_path: PathBuf::from(PINNED_MANTLE_EXECUTABLE_PATH),
-            executable_identity: ContentId::from_blake3_hex(PINNED_MANTLE_EXECUTABLE_BLAKE3)
-                .unwrap_or_else(|_| unreachable!()),
-            plan_path: PathBuf::from("/etc/kiln/mantle-fault-plan.ncl"),
-            plan_identity: cid('2'),
-            policy_identity: cid('3'),
-            store_prefix: PathBuf::from("/mantle/store"),
-            store_path: PathBuf::from("/var/lib/kiln/mantle-store"),
-            state_path: PathBuf::from("/var/lib/kiln/mantle-state"),
-            store_identity_path: PathBuf::from("/var/lib/kiln/mantle-state/store-identity.json"),
-            builder_identity: cid('4'),
-            worker_identity: cid('5'),
-            store_identity: cid('6'),
-            bwrap_executable: None,
-        },
-        fault_limits(max_in_flight),
+    crate::tests::fixture_profile(
+        "mantle-fault-v1",
+        "/etc/kiln/mantle-fault-plan.ncl",
+        max_in_flight,
     )
-    .unwrap_or_else(|_| unreachable!())
 }
 
 fn fault_plan(effect_id: &str) -> BuildEffectPlan {
@@ -177,7 +135,9 @@ impl FaultRuntime {
     }
 
     fn drift_identity(&self, path: &Path, drifted: ContentId) {
-        self.identities.borrow_mut().insert(path.to_path_buf(), drifted);
+        self.identities
+            .borrow_mut()
+            .insert(path.to_path_buf(), drifted);
     }
 }
 
@@ -416,7 +376,8 @@ fn fault_replay_idempotency_after_failure_vs_success() {
 
     // 3. Mutated plan on same effect_id fails with conflict
     let mut mutated_plan = ok_plan;
-    mutated_plan.candidate_id = CandidateId::new("candidate-mutated").unwrap_or_else(|_| unreachable!());
+    mutated_plan.candidate_id =
+        CandidateId::new("candidate-mutated").unwrap_or_else(|_| unreachable!());
     let conflict = adapter.dispatch(&mutated_plan);
     assert!(matches!(
         conflict,
