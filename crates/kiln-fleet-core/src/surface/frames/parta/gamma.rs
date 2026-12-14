@@ -110,13 +110,6 @@ impl serde::Serialize for PaneHandle {
     }
 }
 
-impl<'de> serde::Deserialize<'de> for PaneHandle {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = <alloc::string::String as serde::Deserialize>::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
-    }
-}
-
 /// Validated lowercase fleet machine label: `[a-z0-9][a-z0-9-]{0,62}`.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct MachineLabel(alloc::string::String);
@@ -186,12 +179,5 @@ impl core::str::FromStr for MachineLabel {
 impl serde::Serialize for MachineLabel {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.0)
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for MachineLabel {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = <alloc::string::String as serde::Deserialize>::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
     }
 }

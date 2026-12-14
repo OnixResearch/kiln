@@ -1,15 +1,13 @@
-use kiln_codec::encode_and_identify;
-use kiln_types::{
-    Alias, AttemptId, CandidateId, EffectId, PipelineRevisionId, PolicyId, RunId,
-};
 use kiln_ci_core::workflow::{
     WorkflowEffectPlan, WorkflowObservation, WorkflowSourceContext, WorkflowState,
     validate_workflow_plan,
 };
+use kiln_codec::encode_and_identify;
 use kiln_provider_api::{
     PortFailure, PortResult, TriggerIntakePort, TriggerLifecyclePolicy, TriggerRequest, TriggerRun,
     TriggerTerminal, WorkflowPort,
 };
+use kiln_types::{Alias, AttemptId, CandidateId, EffectId, PipelineRevisionId, PolicyId, RunId};
 
 use crate::profile::{RadicleShellConfig, workflow_edges, workflow_nodes};
 use crate::replay::{ReplayRecord, ReplayState, ReplayStore, ReserveResult, reserved_record};
@@ -57,7 +55,9 @@ impl<W: WorkflowPort, R: ReplayStore> TriggerIntakePort for RadicleWorkflowServi
             ReserveResult::Inserted(record) => {
                 let observation = match self.workflow.dispatch(&record.plan) {
                     Ok(observation) => observation,
-                    Err(PortFailure::Unknown(_)) => return self.persist_uncertain(&record),
+                    Err(PortFailure::Unknown(_)) => {
+                        return self.persist_uncertain_with(&record, TriggerTerminal::Unknown);
+                    }
                     Err(error) => return Err(error),
                 };
                 self.persist_observation(&record, observation)
@@ -68,7 +68,9 @@ impl<W: WorkflowPort, R: ReplayStore> TriggerIntakePort for RadicleWorkflowServi
                 }
                 let observation = match self.workflow.recover_dispatch(&record.plan) {
                     Ok(observation) => observation,
-                    Err(PortFailure::Unknown(_)) => return self.persist_uncertain(&record),
+                    Err(PortFailure::Unknown(_)) => {
+                        return self.persist_uncertain_with(&record, TriggerTerminal::Unknown);
+                    }
                     Err(error) => return Err(error),
                 };
                 self.persist_observation(&record, observation)
@@ -107,8 +109,12 @@ impl<W: WorkflowPort, R: ReplayStore> TriggerIntakePort for RadicleWorkflowServi
             };
             let observation = match result {
                 Ok(observation) => observation,
-                Err(PortFailure::Unknown(_)) => return self.persist_uncertain(&record),
-                Err(PortFailure::TimedOut(_)) => return self.persist_timeout(&record),
+                Err(PortFailure::Unknown(_)) => {
+                    return self.persist_uncertain_with(&record, TriggerTerminal::Unknown);
+                }
+                Err(PortFailure::TimedOut(_)) => {
+                    return self.persist_uncertain_with(&record, TriggerTerminal::TimedOut);
+                }
                 Err(error) => return Err(error),
             };
             let run = self.persist_observation(&record, observation)?;
@@ -123,7 +129,7 @@ impl<W: WorkflowPort, R: ReplayStore> TriggerIntakePort for RadicleWorkflowServi
                 return Ok(record.run);
             }
         }
-        self.persist_timeout(&record)
+        self.persist_uncertain_with(&record, TriggerTerminal::TimedOut)
     }
 }
 
@@ -150,18 +156,14 @@ impl<W: WorkflowPort, R: ReplayStore> RadicleWorkflowService<W, R> {
         Ok(next.run)
     }
 
-    fn persist_uncertain(&mut self, current: &ReplayRecord) -> PortResult<TriggerRun> {
+    fn persist_uncertain_with(
+        &mut self,
+        current: &ReplayRecord,
+        terminal: TriggerTerminal,
+    ) -> PortResult<TriggerRun> {
         let mut next = current.clone();
         next.state = ReplayState::Uncertain;
-        next.run.terminal = TriggerTerminal::Unknown;
-        self.replay.replace(current, next.clone())?;
-        Ok(next.run)
-    }
-
-    fn persist_timeout(&mut self, current: &ReplayRecord) -> PortResult<TriggerRun> {
-        let mut next = current.clone();
-        next.state = ReplayState::Uncertain;
-        next.run.terminal = TriggerTerminal::TimedOut;
+        next.run.terminal = terminal;
         self.replay.replace(current, next.clone())?;
         Ok(next.run)
     }
@@ -248,19 +250,15 @@ fn trigger_run(observation: &WorkflowObservation, run_id: RunId) -> TriggerRun {
     }
 }
 
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(kiln_types::Diagnostic::new(code, field, message))
-}
+use crate::source::error::domain;
 
 #[cfg(test)]
 pub(crate) fn fixture_record(character: char) -> ReplayRecord {
-    use kiln_types::{ContentId, ExternalRef, ProviderProfileId};
     use kiln_ci_core::workflow::{WorkflowBounds, WorkflowControls};
     use kiln_provider_api::TriggerEventKind;
+    use kiln_types::{ContentId, ExternalRef, ProviderProfileId};
 
-    let hex = character
-        .to_string()
-        .repeat(kiln_types::BLAKE3_HEX_BYTES);
+    let hex = character.to_string().repeat(kiln_types::BLAKE3_HEX_BYTES);
     let trigger = TriggerRequest {
         repository: ExternalRef::new("radicle", "repository", "rad:zrepo")
             .unwrap_or_else(|_| unreachable!()),
@@ -319,12 +317,12 @@ mod tests {
     use kiln_adapter_lattice::{LatticeAdapterLimits, LatticeProfile};
     use kiln_ci_core::domain::Outcome;
     use kiln_ci_core::provider::CapabilityProfile;
-    use kiln_types::{ExternalRef, ProviderProfileId};
     use kiln_ci_core::workflow::{
         WorkflowBounds, WorkflowControlRequest, WorkflowControls, WorkflowLogChunk,
         WorkflowLogReadRequest, WorkflowNodeObservation, WorkflowNodeState,
     };
     use kiln_provider_api::{InfrastructureFailure, TriggerEventKind};
+    use kiln_types::{ExternalRef, ProviderProfileId};
     use lattice_workflow_transport::TransportLimits;
     use tempfile::tempdir;
 

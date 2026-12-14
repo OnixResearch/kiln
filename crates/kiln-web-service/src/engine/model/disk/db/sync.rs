@@ -326,6 +326,29 @@ impl HashedTableRow for EncodedFeed {
     }
 }
 
+impl EncodedRequest {
+    fn execute_statement(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        sql: &str,
+        err_msg: &str,
+    ) -> Result<(), String> {
+        tx.execute(
+            sql,
+            rusqlite::params![
+                self.request_id,
+                self.fingerprint,
+                self.resource,
+                self.kind,
+                self.status,
+                self.response_json,
+            ],
+        )
+        .map_err(|_| err_msg)?;
+        Ok(())
+    }
+}
+
 impl HashedTableRow for EncodedRequest {
     const DELETE_SQL: &'static str = "DELETE FROM requests WHERE request_id=?1";
     const DELETE_ERR: &'static str = "request relational delete failed";
@@ -335,36 +358,33 @@ impl HashedTableRow for EncodedRequest {
     }
 
     fn update_row(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
-        tx.execute(
-            "UPDATE requests SET fingerprint=?1, resource=?2, kind=?3, status=?4, \
-             response_json=?5 WHERE request_id=?6",
-            rusqlite::params![
-                self.fingerprint,
-                self.resource,
-                self.kind,
-                self.status,
-                self.response_json,
-                self.request_id,
-            ],
+        self.execute_statement(
+            tx,
+            "UPDATE requests SET fingerprint=?2, resource=?3, kind=?4, status=?5, \
+             response_json=?6 WHERE request_id=?1",
+            "request relational update failed",
         )
-        .map_err(|_| "request relational update failed")?;
-        Ok(())
     }
 
     fn insert_row(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
-        tx.execute(
+        self.execute_statement(
+            tx,
             "INSERT INTO requests (request_id, fingerprint, resource, kind, status, response_json) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            rusqlite::params![
-                self.request_id,
-                self.fingerprint,
-                self.resource,
-                self.kind,
-                self.status,
-                self.response_json,
-            ],
+            "request relational insert failed",
         )
-        .map_err(|_| "request relational insert failed")?;
+    }
+}
+
+impl EncodedFanout {
+    fn execute_statement(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        sql: &str,
+        err_msg: &str,
+    ) -> Result<(), String> {
+        tx.execute(sql, rusqlite::params![self.fanout_id, self.payload_json])
+            .map_err(|_| err_msg)?;
         Ok(())
     }
 }
@@ -378,21 +398,19 @@ impl HashedTableRow for EncodedFanout {
     }
 
     fn update_row(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
-        tx.execute(
-            "UPDATE fanouts SET payload_json=?1 WHERE fanout_id=?2",
-            rusqlite::params![self.payload_json, self.fanout_id],
+        self.execute_statement(
+            tx,
+            "UPDATE fanouts SET payload_json=?2 WHERE fanout_id=?1",
+            "fanout relational update failed",
         )
-        .map_err(|_| "fanout relational update failed")?;
-        Ok(())
     }
 
     fn insert_row(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
-        tx.execute(
+        self.execute_statement(
+            tx,
             "INSERT INTO fanouts (fanout_id, payload_json) VALUES (?1, ?2)",
-            rusqlite::params![self.fanout_id, self.payload_json],
+            "fanout relational insert failed",
         )
-        .map_err(|_| "fanout relational insert failed")?;
-        Ok(())
     }
 }
 

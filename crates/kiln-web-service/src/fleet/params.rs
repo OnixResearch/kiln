@@ -59,14 +59,23 @@ fn validated_work_owner_param(value: &str) -> Option<&str> {
     Some(value)
 }
 
-pub(super) fn validated_tenant_param(value: &str) -> Option<String> {
-    let decoded = value.replace("%40", "@");
+fn validated_decoded_param<T, E>(
+    decoded: String,
+    parse: fn(&str) -> Result<T, E>,
+    into_inner: fn(T) -> String,
+) -> Option<String> {
     if decoded.contains('%') {
         return None;
     }
-    kiln_fleet_core::wire_types::TenantId::parse(&decoded)
-        .ok()
-        .map(kiln_fleet_core::wire_types::TenantId::into_inner)
+    parse(&decoded).ok().map(into_inner)
+}
+
+pub(super) fn validated_tenant_param(value: &str) -> Option<String> {
+    validated_decoded_param(
+        value.replace("%40", "@"),
+        kiln_fleet_core::wire_types::TenantId::parse,
+        kiln_fleet_core::wire_types::TenantId::into_inner,
+    )
 }
 
 const MAX_WORK_LIST_LIMIT: usize = 200;
@@ -99,9 +108,7 @@ pub(super) fn validated_work_list_query(raw: &str) -> Option<String> {
             "mine" if mine.is_none() && matches!(value, "true" | "false") => {
                 mine = Some(value);
             }
-            "actionable_only"
-                if actionable_only.is_none() && matches!(value, "true" | "false") =>
-            {
+            "actionable_only" if actionable_only.is_none() && matches!(value, "true" | "false") => {
                 actionable_only = Some(value);
             }
             "compact" if compact.is_none() && matches!(value, "true" | "false") => {
@@ -263,11 +270,9 @@ pub(super) fn validated_windows_stream_query(raw: &str) -> Option<String> {
 }
 
 pub(super) fn validated_repo_slug_param(value: &str) -> Option<String> {
-    let decoded = value.replace("%2F", "/").replace("%2f", "/");
-    if decoded.contains('%') {
-        return None;
-    }
-    kiln_fleet_core::wire_types::RepoSlug::parse(&decoded)
-        .ok()
-        .map(kiln_fleet_core::wire_types::RepoSlug::into_inner)
+    validated_decoded_param(
+        value.replace("%2F", "/").replace("%2f", "/"),
+        kiln_fleet_core::wire_types::RepoSlug::parse,
+        kiln_fleet_core::wire_types::RepoSlug::into_inner,
+    )
 }

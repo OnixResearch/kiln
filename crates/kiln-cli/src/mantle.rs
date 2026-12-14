@@ -19,10 +19,10 @@ use kiln_adapter_mantle::{
 use kiln_ci_core::build::{
     BuildCacheKind, BuildEffectPlan, BuildEvaluationObservation, BuildEvaluationOutcome,
 };
+use kiln_provider_api::BuildPort;
 use kiln_types::{
     Alias, AttemptId, CandidateId, ContentId, EffectId, PipelineRevisionId, ProviderProfileId,
 };
-use kiln_provider_api::BuildPort;
 
 pub(crate) const DEFAULT_STORE_PATH: &str = "/var/lib/kiln-mantle/store";
 pub(crate) const DEFAULT_STATE_PATH: &str = "/var/lib/kiln-mantle/state";
@@ -223,9 +223,7 @@ fn parse_build_args(mut iter: impl Iterator<Item = String>) -> Result<Action, Pa
 }
 
 fn next_value(iter: &mut impl Iterator<Item = String>) -> Result<String, ParseError> {
-    iter.next()
-        .filter(|value| !value.is_empty() && !value.starts_with("--"))
-        .ok_or_else(|| ParseError::Usage(USAGE.to_owned()))
+    crate::init::next_non_flag_value(iter).ok_or_else(|| ParseError::Usage(USAGE.to_owned()))
 }
 
 fn set_once(slot: &mut Option<PathBuf>, value: String) -> Result<(), ParseError> {

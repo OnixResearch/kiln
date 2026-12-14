@@ -31,26 +31,25 @@ impl AcpMode {
     /// All supported Kiln ACP modes in deterministic display order.
     pub const ALL: [Self; 4] = [Self::FleetOps, Self::CairnDag, Self::Swarm, Self::ReadOnly];
 
+    const fn meta(self) -> (&'static str, &'static str) {
+        match self {
+            Self::FleetOps => ("fleet-ops", "Fleet Ops"),
+            Self::CairnDag => ("cairn-dag", "Cairn DAG"),
+            Self::Swarm => ("swarm", "Swarm"),
+            Self::ReadOnly => ("read-only", "Read-Only"),
+        }
+    }
+
     /// Canonical wire identifier.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::FleetOps => "fleet-ops",
-            Self::CairnDag => "cairn-dag",
-            Self::Swarm => "swarm",
-            Self::ReadOnly => "read-only",
-        }
+        self.meta().0
     }
 
     /// Human-readable title for ACP mode selectors.
     #[must_use]
     pub const fn name(self) -> &'static str {
-        match self {
-            Self::FleetOps => "Fleet Ops",
-            Self::CairnDag => "Cairn DAG",
-            Self::Swarm => "Swarm",
-            Self::ReadOnly => "Read-Only",
-        }
+        self.meta().1
     }
 
     /// Short description advertised in `session/new` / `session/load`.

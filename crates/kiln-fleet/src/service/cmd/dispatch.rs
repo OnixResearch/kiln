@@ -76,17 +76,25 @@ fn route_command(command: &str, rest: &[String]) -> Result<i32, super::args::Usa
 
 fn route_parsed_request(command: &str, rest: &[String]) -> Result<i32, super::args::Usage> {
     let request = match command {
-        "tokens" => super::decode::identity::parse_tokens(rest)?,
-        "approvals" => super::decode::review::parse_approvals(rest)?,
+        "tokens" => super::decode::parse_simple_get(rest, "/v1/tokens")?,
+        "approvals" => super::decode::parse_simple_get(rest, "/v1/approvals")?,
         "id-token" => super::decode::identity::parse_id_token(rest)?,
         "token-create" => super::decode::identity::parse_token_create(rest)?,
         "token-revoke" => super::decode::identity::parse_token_revoke(rest)?,
         "approve" => super::decode::review::parse_approve(rest)?,
-        "remediate-plan" => super::decode::review::parse_remediate_plan(rest)?,
-        "remediate-apply" => super::decode::review::parse_remediate_apply(rest)?,
+        "remediate-plan" => {
+            super::decode::review::parse_remediate_request(rest, "/v1/remediate/plan")?
+        }
+        "remediate-apply" => {
+            super::decode::review::parse_remediate_request(rest, "/v1/remediate/apply")?
+        }
         "config-reload" => super::decode::policy::parse_config_reload(rest)?,
-        "scale-plan" => super::decode::capacity::parse_scale_plan(rest)?,
-        "scale-apply" => super::decode::capacity::parse_scale_apply(rest)?,
+        "scale-plan" => {
+            super::decode::capacity::parse_scale_request(rest, "/v1/compute/scale/plan")?
+        }
+        "scale-apply" => {
+            super::decode::capacity::parse_scale_request(rest, "/v1/compute/scale/apply")?
+        }
         other => return Err(super::args::Usage(format!("unknown command {other}"))),
     };
     super::transport::execute_parsed(request)

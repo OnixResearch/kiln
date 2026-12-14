@@ -56,10 +56,7 @@ fn verify_snapshot_works_and_ranking(works: &[&kiln_impl_core::ImplementationWor
     assert_eq!(second.priority, 25);
 
     let alias = first.aliases.first().unwrap_or_else(|| unreachable!());
-    assert_eq!(
-        alias.kind,
-        kiln_impl_core::WorkSourceKind::LinearIssue
-    );
+    assert_eq!(alias.kind, kiln_impl_core::WorkSourceKind::LinearIssue);
     assert_eq!(alias.native_id, "ENG-101");
     assert_eq!(alias.source.provider_namespace.as_str(), "linear");
     assert_eq!(alias.source.native_kind.as_str(), "issue");

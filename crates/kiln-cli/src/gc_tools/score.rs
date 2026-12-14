@@ -1,6 +1,8 @@
 //! Deterministic garbage-collection scorecard (`kiln-gc-score`).
 
-use crate::gc_tools::score_lexer::{count_cargo_dead_code_warnings, count_rust_allow_expect_attributes};
+use crate::gc_tools::score_lexer::{
+    count_cargo_dead_code_warnings, count_rust_allow_expect_attributes,
+};
 use crate::gc_tools::util::{
     canonical_json, has_symlink_component, path_to_posix, posix_normpath, resolve_vein_bin,
     sha256_hex, strict_u64, write_file_plain,
@@ -101,11 +103,9 @@ fn is_crate_rs(rel_posix: &str) -> bool {
 }
 
 fn is_prod_crate_rs(rel_posix: &str) -> bool {
-    let parts: Vec<&str> = rel_posix.split('/').collect();
-    parts.len() >= 4
-        && parts.first().copied() == Some("crates")
-        && parts.get(2).copied() == Some("src")
-        && rel_posix.ends_with(".rs")
+    is_crate_rs(rel_posix)
+        && rel_posix.split('/').nth(2) == Some("src")
+        && rel_posix.split('/').count() >= 4
 }
 
 fn walk_rs_files(repo_resolved: &Path, base_dir: &Path) -> (Vec<(String, PathBuf)>, usize) {
@@ -302,18 +302,34 @@ fn parse_vein_match(item: &Value, repo_root: &Path) -> Result<(String, String, u
         obj.get("left").and_then(Value::as_object),
         obj.get("right").and_then(Value::as_object),
     ) else {
-        return Err(String::from("vein match missing dict 'left' or 'right' unit"));
+        return Err(String::from(
+            "vein match missing dict 'left' or 'right' unit",
+        ));
     };
-    let Some(left_raw) = left.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
-        return Err(String::from("vein match left.path must be a non-empty string"));
+    let Some(left_raw) = left
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Err(String::from(
+            "vein match left.path must be a non-empty string",
+        ));
     };
-    let Some(right_raw) = right.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
-        return Err(String::from("vein match right.path must be a non-empty string"));
+    let Some(right_raw) = right
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Err(String::from(
+            "vein match right.path must be a non-empty string",
+        ));
     };
     let left_path = normalize_rel_path(left_raw, Some(repo_root));
     let right_path = normalize_rel_path(right_raw, Some(repo_root));
     if left_path.is_empty() || right_path.is_empty() {
-        return Err(String::from("vein match left.path or right.path normalized to empty"));
+        return Err(String::from(
+            "vein match left.path or right.path normalized to empty",
+        ));
     }
 
     let dup_lines = if obj.contains_key("dup_lines") {
@@ -411,7 +427,11 @@ fn evaluate_vein_report_json(
         return ("error", None, None, 1);
     };
 
-    for counter_key in ["files_indexed", "units_indexed", "files_skipped_parse_error"] {
+    for counter_key in [
+        "files_indexed",
+        "units_indexed",
+        "files_skipped_parse_error",
+    ] {
         if strict_u64(obj.get(counter_key)).is_none() {
             eprintln!(
                 "kiln-gc-score: vein report missing or invalid non-negative int {counter_key:?}: {:?}",
@@ -712,7 +732,11 @@ fn validate_score_doc(doc: &Map<String, Value>, label: &str) -> Result<(), Strin
         ));
     }
 
-    for key in ["prod_allow_suppressions", "god_files_over_1500_loc", "prod_loc"] {
+    for key in [
+        "prod_allow_suppressions",
+        "god_files_over_1500_loc",
+        "prod_loc",
+    ] {
         if strict_u64(doc.get(key)).is_none() {
             return Err(format!("{label}: {key} must be a non-negative int"));
         }
@@ -772,22 +796,40 @@ fn load_and_validate_compare_pair(args: &CompareArgs) -> Result<ScorePair, Strin
     validate_score_doc(&before, "before")?;
     validate_score_doc(&after, "after")?;
 
-    let b_vs = before.get("vein_status").and_then(Value::as_str).unwrap_or("");
-    let a_vs = after.get("vein_status").and_then(Value::as_str).unwrap_or("");
+    let b_vs = before
+        .get("vein_status")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let a_vs = after
+        .get("vein_status")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if b_vs != a_vs {
         return Err(format!(
             "mismatched vein_status: before={b_vs:?}, after={a_vs:?}"
         ));
     }
-    let b_sm = before.get("scope_mode").and_then(Value::as_str).unwrap_or("");
-    let a_sm = after.get("scope_mode").and_then(Value::as_str).unwrap_or("");
+    let b_sm = before
+        .get("scope_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let a_sm = after
+        .get("scope_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if b_sm != a_sm {
         return Err(format!(
             "mismatched scope_mode: before={b_sm:?}, after={a_sm:?}"
         ));
     }
-    let b_sd = before.get("scope_digest").and_then(Value::as_str).unwrap_or("");
-    let a_sd = after.get("scope_digest").and_then(Value::as_str).unwrap_or("");
+    let b_sd = before
+        .get("scope_digest")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let a_sd = after
+        .get("scope_digest")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if b_sd != a_sd {
         return Err(format!(
             "mismatched scope_digest: before={b_sd:?}, after={a_sd:?}"
@@ -854,8 +896,14 @@ fn cmd_compare(args: &CompareArgs) -> i32 {
 
     let prod_loc_delta = deltas.get("prod_loc").and_then(|v| *v).unwrap_or(0);
     let vein_matches_delta = deltas.get("vein_matches").and_then(|v| *v);
-    let b_vs = before.get("vein_status").and_then(Value::as_str).unwrap_or("");
-    let a_vs = after.get("vein_status").and_then(Value::as_str).unwrap_or("");
+    let b_vs = before
+        .get("vein_status")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let a_vs = after
+        .get("vein_status")
+        .and_then(Value::as_str)
+        .unwrap_or("");
 
     if prod_loc_delta > 0 {
         let can_excuse = args.allow_loc_increase_if_vein_drops
@@ -1163,10 +1211,9 @@ mod tests {
             "--skip-vein".into(),
         ]);
         assert_eq!(rc2, 0);
-        let sdata: Value = serde_json::from_str(
-            &fs::read_to_string(&scoped_out).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
+        let sdata: Value =
+            serde_json::from_str(&fs::read_to_string(&scoped_out).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
         let expected_digest = sha256_hex(
             "README.md\ncrates/alpha/src/lib.rs\ncrates/alpha/tests/it.rs\ncrates/deleted/src/gone.rs"
                 .as_bytes(),
@@ -1216,7 +1263,10 @@ mod tests {
         let (tmp, repo) = setup_fixture_repo()?;
         let ok_json = r#"{"files_indexed":2,"files_skipped_parse_error":0,"units_indexed":4,"matches":[{"left":{"path":"crates/alpha/src/lib.rs","line_count":30},"right":{"path":"crates/beta/src/huge.rs","line_count":25}},{"left":{"path":"crates/beta/src/huge.rs","line_count":40},"right":{"path":"crates/beta/src/huge.rs","line_count":42}}],"repeated_types":[]}"#;
         let (status, matches, dup_lines, errs) = evaluate_vein_report_json(ok_json, &repo, None);
-        assert_eq!((status, matches, dup_lines, errs), ("ok", Some(2), Some(65), 0));
+        assert_eq!(
+            (status, matches, dup_lines, errs),
+            ("ok", Some(2), Some(65), 0)
+        );
 
         let mut scope = BTreeSet::new();
         scope.insert(String::from("crates/alpha/src/lib.rs"));
@@ -1282,25 +1332,46 @@ mod tests {
         let before = write_doc("before.json", valid_score_json(&[]))?;
         let after_ok = write_doc(
             "after_ok.json",
-            valid_score_json(&[("prod_allow_suppressions", json!(8)), ("prod_loc", json!(4980))]),
+            valid_score_json(&[
+                ("prod_allow_suppressions", json!(8)),
+                ("prod_loc", json!(4980)),
+            ]),
         )?;
         assert_eq!(
-            run(&["compare".into(), before.clone(), after_ok, "--strict".into()]),
+            run(&[
+                "compare".into(),
+                before.clone(),
+                after_ok,
+                "--strict".into()
+            ]),
             0
         );
 
         let after_reg = write_doc(
             "after_reg.json",
-            valid_score_json(&[("vein_matches", json!(3)), ("prod_allow_suppressions", json!(11))]),
+            valid_score_json(&[
+                ("vein_matches", json!(3)),
+                ("prod_allow_suppressions", json!(11)),
+            ]),
         )?;
         assert_eq!(
-            run(&["compare".into(), before.clone(), after_reg, "--strict".into()]),
+            run(&[
+                "compare".into(),
+                before.clone(),
+                after_reg,
+                "--strict".into()
+            ]),
             1
         );
 
         let after_noop = write_doc("after_noop.json", valid_score_json(&[]))?;
         assert_eq!(
-            run(&["compare".into(), before.clone(), after_noop.clone(), "--strict".into()]),
+            run(&[
+                "compare".into(),
+                before.clone(),
+                after_noop.clone(),
+                "--strict".into()
+            ]),
             1
         );
         assert_eq!(
@@ -1323,7 +1394,12 @@ mod tests {
             ]),
         )?;
         assert_eq!(
-            run(&["compare".into(), before.clone(), after_vein.clone(), "--strict".into()]),
+            run(&[
+                "compare".into(),
+                before.clone(),
+                after_vein.clone(),
+                "--strict".into()
+            ]),
             1
         );
         assert_eq!(
@@ -1342,7 +1418,12 @@ mod tests {
             valid_score_json(&[("vein_status", json!(["ok"]))]),
         )?;
         assert_eq!(
-            run(&["compare".into(), before.clone(), bad_vein_type, "--strict".into()]),
+            run(&[
+                "compare".into(),
+                before.clone(),
+                bad_vein_type,
+                "--strict".into()
+            ]),
             2
         );
 

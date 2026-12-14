@@ -5,13 +5,8 @@
 //! `WorkflowEffectPlan` bound to the exact object id, with
 //! `kiln_ci_core::domain` events recording its lifecycle.
 
-use kiln_codec::encode_and_identify;
 use kiln_ci_core::domain::{Command, CommandEnvelope, Event, Outcome, State, decide, evolve};
 use kiln_ci_core::monorepo::ChangedFiles;
-use kiln_types::{
-    Alias, AttemptId, CONTRACT_VERSION_V1, CandidateId, CommandId, ContentId, EffectId,
-    ExternalRef, Limits, PipelineRevisionId, PolicyId, ProviderProfileId, RunId,
-};
 use kiln_ci_core::untrusted::{
     ApprovalRejection, ApproveUntrustedRun, Approver, ApproverAuthority, UntrustedGate,
     decide_approval,
@@ -20,7 +15,12 @@ use kiln_ci_core::workflow::{
     WorkflowEffectClass, WorkflowEffectPlan, WorkflowNode, WorkflowObservation,
     WorkflowSourceContext, WorkflowState, admit_workflow_observation, validate_workflow_plan,
 };
+use kiln_codec::encode_and_identify;
 use kiln_provider_api::PortResult;
+use kiln_types::{
+    Alias, AttemptId, CONTRACT_VERSION_V1, CandidateId, CommandId, ContentId, EffectId,
+    ExternalRef, Limits, PipelineRevisionId, PolicyId, ProviderProfileId, RunId,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -767,26 +767,22 @@ pub fn restore(record: &mut PipelineRecord) -> TangledResult<()> {
     Ok(())
 }
 
-fn pipeline_not_found() -> Rejection {
-    Rejection::new(
-        RejectionClass::NotFound("PipelineNotFound"),
-        "tangled_pipeline_unknown",
-        "Pipeline not found",
-    )
-}
-
 /// The record must belong to the named repository; otherwise it does not exist
 /// for this caller.
 pub fn owned(record: &PipelineRecord, repo_did: &str) -> TangledResult<()> {
     if record.repo_did == repo_did {
         Ok(())
     } else {
-        Err(pipeline_not_found())
+        Err(not_found())
     }
 }
 
 pub fn not_found() -> Rejection {
-    pipeline_not_found()
+    Rejection::new(
+        RejectionClass::NotFound("PipelineNotFound"),
+        "tangled_pipeline_unknown",
+        "Pipeline not found",
+    )
 }
 
 // r[impl kiln.tangled.untrusted]

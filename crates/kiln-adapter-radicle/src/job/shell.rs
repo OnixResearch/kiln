@@ -125,7 +125,12 @@ impl RadicleJobShell {
         reduce(
             &GitCobStore::new(opened.repository()),
             JobCob::type_name_static(),
-            parse_object_id(object)?,
+            crate::status::shell::parse_cob_object_id(
+                object,
+                "job_object_identity_invalid",
+                "job_plan.object_id",
+                "Declared job object identity did not parse",
+            )?,
         )
     }
 
@@ -188,7 +193,8 @@ impl RadicleJobShell {
                 "Resolved SecretSpec signer differs from the admitted job signer identity",
             )));
         }
-        let resolved_namespace = public_key_of(&signer)?;
+        let resolved_namespace =
+            crate::status::shell::parse_signer_public_key(&signer, "radicle_job.signer")?;
         if resolved_namespace != namespace {
             return Err(PortFailure::Domain(Diagnostic::new(
                 "radicle_job_signer_mismatch",
@@ -315,14 +321,13 @@ impl RadicleJobShell {
 
     fn admit_plan(&self, plan: &JobPlan) -> PortResult<()> {
         admit_job_plan(plan, &self.allowed_rids).map_err(PortFailure::Domain)?;
-        if plan.max_payload_bytes > self.profile.max_payload_bytes {
-            return Err(PortFailure::Domain(Diagnostic::new(
-                "job_payload_bound",
-                "job_plan.max_payload_bytes",
-                "Radicle job payload bound exceeds the profile maximum",
-            )));
-        }
-        Ok(())
+        crate::status::shell::check_payload_bound(
+            plan.max_payload_bytes,
+            self.profile.max_payload_bytes,
+            "job_payload_bound",
+            "job_plan.max_payload_bytes",
+            "Radicle job payload bound exceeds the profile maximum",
+        )
     }
 
     fn resolve_target(
@@ -334,7 +339,12 @@ impl RadicleJobShell {
     ) -> PortResult<JobTarget> {
         let type_name = JobCob::type_name_static().clone();
         if let Some(declared) = &plan.object_id {
-            let object_id = parse_object_id(declared)?;
+            let object_id = crate::status::shell::parse_cob_object_id(
+                declared,
+                "job_object_identity_invalid",
+                "job_plan.object_id",
+                "Declared job object identity did not parse",
+            )?;
             let job = reduce(store, &type_name, object_id)?;
             if job.oid() != revision {
                 return Err(PortFailure::Domain(Diagnostic::new(
@@ -659,16 +669,6 @@ fn revision_oid(plan: &JobPlan) -> PortResult<Oid> {
     })
 }
 
-fn parse_object_id(object_id: &ExternalRef) -> PortResult<ObjectId> {
-    ObjectId::from_str(object_id.native_id.as_str()).map_err(|_| {
-        PortFailure::Domain(Diagnostic::new(
-            "job_object_identity_invalid",
-            "job_plan.object_id",
-            "Declared job object identity did not parse",
-        ))
-    })
-}
-
 fn object_external_ref(object_id: ObjectId) -> PortResult<ExternalRef> {
     ExternalRef::new("radicle", "cob", &object_id.to_string()).map_err(PortFailure::Domain)
 }
@@ -679,16 +679,6 @@ fn head_external_ref(head: Oid) -> PortResult<ExternalRef> {
 
 fn resolved_signer_identity(signer: &ResolvedSigner) -> PortResult<ExternalRef> {
     ExternalRef::new("radicle", "node", signer.public_key()).map_err(PortFailure::Domain)
-}
-
-fn public_key_of(signer: &ResolvedSigner) -> PortResult<PublicKey> {
-    PublicKey::from_str(signer.public_key()).map_err(|_| {
-        PortFailure::Domain(Diagnostic::new(
-            "radicle_signer_identity_invalid",
-            "radicle_job.signer",
-            "Resolved signer identity did not parse as a node public key",
-        ))
-    })
 }
 
 fn storage_failure(error: GitCobStoreError) -> PortFailure {

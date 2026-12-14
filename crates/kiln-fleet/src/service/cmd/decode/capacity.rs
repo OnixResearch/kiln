@@ -5,19 +5,7 @@ const DEFAULT_SCALE_UP_COOLDOWN_MS: u64 = 60_000;
 const DEFAULT_SCALE_DOWN_COOLDOWN_MS: u64 = 300_000;
 const DEFAULT_MAX_SCALE_STEP: u32 = 4;
 
-pub(in crate::service::cmd) fn parse_scale_plan(
-    arguments: &[String],
-) -> Result<super::super::args::ParsedRequest, super::super::args::Usage> {
-    parse_scale_request(arguments, "/v1/compute/scale/plan")
-}
-
-pub(in crate::service::cmd) fn parse_scale_apply(
-    arguments: &[String],
-) -> Result<super::super::args::ParsedRequest, super::super::args::Usage> {
-    parse_scale_request(arguments, "/v1/compute/scale/apply")
-}
-
-fn parse_scale_request(
+pub(in crate::service::cmd) fn parse_scale_request(
     arguments: &[String],
     path: &str,
 ) -> Result<super::super::args::ParsedRequest, super::super::args::Usage> {
@@ -88,8 +76,18 @@ fn build_scale_spec(
             kiln_fleet_core::autoscaler::MAX_POOL_WORKERS
         )));
     }
-    let target_queue_per_worker = parse_target_queue(parsed)?;
-    let max_scale_step = parse_max_step(parsed)?;
+    let target_queue_per_worker = parse_bounded_u32_flag(
+        parsed,
+        "--target-queue",
+        DEFAULT_TARGET_QUEUE_PER_WORKER,
+        None,
+    )?;
+    let max_scale_step = parse_bounded_u32_flag(
+        parsed,
+        "--max-step",
+        DEFAULT_MAX_SCALE_STEP,
+        Some(kiln_fleet_core::autoscaler::MAX_SCALE_STEP),
+    )?;
     let scale_up_cooldown_ms =
         parse_cooldown(parsed, "--up-cooldown-ms", DEFAULT_SCALE_UP_COOLDOWN_MS)?;
     let scale_down_cooldown_ms =
@@ -114,34 +112,24 @@ fn build_scale_spec(
     }))
 }
 
-fn parse_target_queue(
+fn parse_bounded_u32_flag(
     parsed: &super::super::args::Flags,
+    flag: &str,
+    default: u32,
+    max: Option<u32>,
 ) -> Result<u32, super::super::args::Usage> {
-    if parsed.contains_key("--target-queue") {
-        let value = super::super::args::u32_flag(parsed, "--target-queue")?;
-        if value == 0 {
-            return Err(super::super::args::Usage(
-                "--target-queue must be at least 1".into(),
-            ));
-        }
-        Ok(value)
-    } else {
-        Ok(DEFAULT_TARGET_QUEUE_PER_WORKER)
+    if !parsed.contains_key(flag) {
+        return Ok(default);
     }
-}
-
-fn parse_max_step(parsed: &super::super::args::Flags) -> Result<u32, super::super::args::Usage> {
-    if parsed.contains_key("--max-step") {
-        let value = super::super::args::u32_flag(parsed, "--max-step")?;
-        if value == 0 || value > kiln_fleet_core::autoscaler::MAX_SCALE_STEP {
-            return Err(super::super::args::Usage(format!(
-                "--max-step must be between 1 and {}",
-                kiln_fleet_core::autoscaler::MAX_SCALE_STEP
-            )));
-        }
-        Ok(value)
-    } else {
-        Ok(DEFAULT_MAX_SCALE_STEP)
+    let value = super::super::args::u32_flag(parsed, flag)?;
+    match max {
+        Some(limit) if value == 0 || value > limit => Err(super::super::args::Usage(format!(
+            "{flag} must be between 1 and {limit}"
+        ))),
+        None if value == 0 => Err(super::super::args::Usage(format!(
+            "{flag} must be at least 1"
+        ))),
+        _ => Ok(value),
     }
 }
 

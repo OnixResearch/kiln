@@ -29,7 +29,13 @@ fn work_mutations(
                 super::super::check::req_str(arguments, name, "work")?,
                 "work",
             )?;
-            super::super::check::require_u64(arguments, name, "priority")?;
+            super::super::check::require_field(
+                arguments,
+                name,
+                "priority",
+                "an integer",
+                super::super::check::opt_u64,
+            )?;
             super::json_post(
                 format!("/v1/work/{id}/priority"),
                 super::super::check::strip_keys(arguments, &["work"]),
@@ -40,7 +46,13 @@ fn work_mutations(
                 super::super::check::req_str(arguments, name, "work")?,
                 "work",
             )?;
-            super::super::check::require_u64(arguments, name, "add_attempts")?;
+            super::super::check::require_field(
+                arguments,
+                name,
+                "add_attempts",
+                "an integer",
+                super::super::check::opt_u64,
+            )?;
             super::json_post(
                 format!("/v1/work/{id}/reset-budget"),
                 super::super::check::strip_keys(arguments, &["work"]),

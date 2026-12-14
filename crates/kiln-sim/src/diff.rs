@@ -11,7 +11,7 @@
 
 // r[impl kiln.assurance.diff_real_sqlite_backend]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use base64::Engine as _;
 use differential_execution_core::{
@@ -42,7 +42,6 @@ use kiln_fleet_core::workload_identity::{
     WorkloadIdentityPolicy, WorkloadTokenFormat, WorkloadTokenRequest, assemble_signed_jwt,
     build_ed25519_jwks, build_oidc_discovery, prepare_workload_token,
 };
-use kiln_impl_core::Enrollment;
 use kiln_implementer::Implementer;
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
@@ -546,13 +545,6 @@ struct EngineNormalizedOutput {
     events: Vec<SemanticEvent>,
     resource_detail: Identity,
     set_metadata: Vec<Identity>,
-}
-
-fn temp_implementer_enrollment() -> Enrollment {
-    Enrollment {
-        repositories: BTreeSet::from([String::from("OnixResearch/kiln")]),
-        actors: BTreeSet::from([String::from("kiln-automation")]),
-    }
 }
 
 fn evaluate_pure_engine_pair(
@@ -1229,7 +1221,7 @@ fn execute_tokens_pure(scenario: &TokensScenario) -> Result<TokensOutcome, Strin
 fn execute_tokens_sqlite(scenario: &TokensScenario) -> Result<TokensOutcome, String> {
     let dir = TempDir::new().map_err(|err| format!("tokens sqlite tempdir failed: {err}"))?;
     let db_path = dir.path().join("tokens.sqlite3");
-    let enrollment = temp_implementer_enrollment();
+    let enrollment = crate::world::single_enrollment("OnixResearch/kiln", "kiln-automation");
 
     let minted_in = mint_api_token_record(&scenario.spec, &scenario.plaintext, scenario.now_ms)
         .map_err(|err| format!("mint_api_token_record failed: {}", err.message))?;
@@ -1610,7 +1602,7 @@ fn execute_remediation_sqlite(
 ) -> Result<RemediationOutcome, String> {
     let dir = TempDir::new().map_err(|err| format!("remediation sqlite tempdir failed: {err}"))?;
     let db_path = dir.path().join("remediation.sqlite3");
-    let enrollment = temp_implementer_enrollment();
+    let enrollment = crate::world::single_enrollment("OnixResearch/kiln", "kiln-automation");
 
     let mut implementer = Implementer::open_wal(&db_path, enrollment.clone())?;
     let mut decisions = Vec::with_capacity(scenario.build_reports.len());
@@ -1914,7 +1906,7 @@ fn execute_nix_ci_pure(scenario: &NixCiScenario) -> Result<NixCiOutcome, String>
 fn execute_nix_ci_sqlite(scenario: &NixCiScenario) -> Result<NixCiOutcome, String> {
     let dir = TempDir::new().map_err(|err| format!("nix_ci sqlite tempdir failed: {err}"))?;
     let db_path = dir.path().join("nix_ci.sqlite3");
-    let enrollment = temp_implementer_enrollment();
+    let enrollment = crate::world::single_enrollment("OnixResearch/kiln", "kiln-automation");
 
     {
         let mut implementer = Implementer::open_wal(&db_path, enrollment.clone())?;

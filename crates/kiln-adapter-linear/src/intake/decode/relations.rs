@@ -1,11 +1,46 @@
 //! Linear issue blocker and relation connection decoding.
 
+struct RelationSpec<'a> {
+    connection_key: &'a str,
+    connection_field: &'a str,
+    bound_err: &'a str,
+    node_err: &'a str,
+    allowed_types: &'a [&'a str],
+    target_key: &'a str,
+    target_field: &'a str,
+    missing_target_err: &'a str,
+}
+
 pub(super) fn parse_blockers(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> kiln_provider_api::PortResult<Vec<crate::intake::LinearBlockerRef>> {
     let mut collector = BlockerCollector::new();
-    collector.collect_direct(obj)?;
-    collector.collect_inverse(obj)?;
+    collector.collect_relations(
+        obj,
+        RelationSpec {
+            connection_key: "relations",
+            connection_field: "issue.relations",
+            bound_err: "Linear issue relations exceed bound",
+            node_err: "Linear relation node must be an object",
+            allowed_types: &["blockedBy", "blocked_by"],
+            target_key: "relatedIssue",
+            target_field: "issue.relations.relatedIssue",
+            missing_target_err: "blockedBy relation is missing relatedIssue",
+        },
+    )?;
+    collector.collect_relations(
+        obj,
+        RelationSpec {
+            connection_key: "inverseRelations",
+            connection_field: "issue.inverseRelations",
+            bound_err: "Linear issue inverseRelations exceed bound",
+            node_err: "Linear inverseRelation node must be an object",
+            allowed_types: &["blocks"],
+            target_key: "issue",
+            target_field: "issue.inverseRelations.issue",
+            missing_target_err: "blocks inverseRelation is missing issue",
+        },
+    )?;
     collector.collect_snapshot(obj)?;
     Ok(collector.into_sorted())
 }
@@ -31,71 +66,37 @@ impl BlockerCollector {
         Ok(())
     }
 
-    fn collect_direct(
+    fn collect_relations(
         &mut self,
         obj: &serde_json::Map<String, serde_json::Value>,
+        spec: RelationSpec<'_>,
     ) -> kiln_provider_api::PortResult<()> {
-        for entry in extract_connection_nodes(obj.get("relations"), "issue.relations")? {
-            self.bump("issue.relations", "Linear issue relations exceed bound")?;
+        for entry in extract_connection_nodes(obj.get(spec.connection_key), spec.connection_field)?
+        {
+            self.bump(spec.connection_field, spec.bound_err)?;
             let rel = entry.as_object().ok_or_else(|| {
                 crate::domain(
                     "linear_issue_relations",
-                    "issue.relations",
-                    "Linear relation node must be an object",
+                    spec.connection_field,
+                    spec.node_err,
                 )
             })?;
             let rel_type = rel
                 .get("type")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
-            if matches!(rel_type, "blockedBy" | "blocked_by") {
-                let related = rel
-                    .get("relatedIssue")
+            if spec.allowed_types.contains(&rel_type) {
+                let target = rel
+                    .get(spec.target_key)
                     .and_then(serde_json::Value::as_object)
                     .ok_or_else(|| {
                         crate::domain(
                             "linear_issue_relations",
-                            "issue.relations.relatedIssue",
-                            "blockedBy relation is missing relatedIssue",
+                            spec.target_field,
+                            spec.missing_target_err,
                         )
                     })?;
-                self.blockers.push(parse_blocker_issue_object(related)?);
-            }
-        }
-        Ok(())
-    }
-
-    fn collect_inverse(
-        &mut self,
-        obj: &serde_json::Map<String, serde_json::Value>,
-    ) -> kiln_provider_api::PortResult<()> {
-        for entry in
-            extract_connection_nodes(obj.get("inverseRelations"), "issue.inverseRelations")?
-        {
-            self.bump(
-                "issue.inverseRelations",
-                "Linear issue inverseRelations exceed bound",
-            )?;
-            let rel = entry.as_object().ok_or_else(|| {
-                crate::domain(
-                    "linear_issue_relations",
-                    "issue.inverseRelations",
-                    "Linear inverseRelation node must be an object",
-                )
-            })?;
-            if rel.get("type").and_then(serde_json::Value::as_str) == Some("blocks") {
-                let source_issue = rel
-                    .get("issue")
-                    .and_then(serde_json::Value::as_object)
-                    .ok_or_else(|| {
-                        crate::domain(
-                            "linear_issue_relations",
-                            "issue.inverseRelations.issue",
-                            "blocks inverseRelation is missing issue",
-                        )
-                    })?;
-                self.blockers
-                    .push(parse_blocker_issue_object(source_issue)?);
+                self.blockers.push(parse_blocker_issue_object(target)?);
             }
         }
         Ok(())

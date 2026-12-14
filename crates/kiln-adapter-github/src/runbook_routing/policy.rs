@@ -340,12 +340,7 @@ fn validate_rule_common(
 }
 
 pub fn valid_runbook_id(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    (1..=64).contains(&bytes.len())
-        && bytes.first().is_some_and(u8::is_ascii_lowercase)
-        && bytes
-            .iter()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+    kiln_types::is_valid_lowercase_token(value, 64usize, false, b"-")
 }
 
 pub(crate) fn valid_routing_actor_login(value: &str) -> bool {
@@ -359,12 +354,7 @@ pub(crate) fn valid_routing_actor_login(value: &str) -> bool {
 }
 
 fn valid_param_name(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    (1..=64).contains(&bytes.len())
-        && bytes.first().is_some_and(u8::is_ascii_lowercase)
-        && bytes
-            .iter()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'_')
+    kiln_types::is_valid_lowercase_token(value, 64usize, false, b"_")
 }
 
 fn valid_target_ref(value: &str) -> bool {

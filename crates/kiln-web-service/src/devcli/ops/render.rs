@@ -1,15 +1,18 @@
 //! Human-readable text formatters for dispatch, preview, fanout, and rollup responses.
 
+fn bool_field(obj: &serde_json::Value, key: &str) -> Result<bool, String> {
+    obj.get(key)
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| format!("developer response field {key} invalid"))
+}
+
 pub fn format_dispatch_text(response: &serde_json::Value) -> Result<String, String> {
     let runbook_id = super::super::transport::text(response, "runbook_id")?;
     let run_id = super::super::transport::text(response, "run_id")?;
     let target = super::super::transport::text(response, "target")?;
     let source_revision = super::super::transport::text(response, "source_revision")?;
     let request_id = super::super::transport::text(response, "request_id")?;
-    let was_replayed = response
-        .get("replayed")
-        .and_then(serde_json::Value::as_bool)
-        .ok_or("developer response field replayed invalid")?;
+    let was_replayed = bool_field(response, "replayed")?;
     Ok(format!(
         "runbook_id: {runbook_id}\nrun_id: {run_id}\ntarget: {target}\nsource_revision: {source_revision}\nreplayed: {was_replayed}\nrequest_id: {request_id}\n"
     ))
@@ -19,18 +22,12 @@ pub fn format_preview_text(response: &serde_json::Value) -> Result<String, Strin
     let runbook_id = super::super::transport::text(response, "runbook_id")?;
     let mode = super::super::transport::text(response, "mode")?;
     let approval_gate = super::super::transport::text(response, "approval_gate")?;
-    let can_dispatch = response
-        .get("can_dispatch")
-        .and_then(serde_json::Value::as_bool)
-        .ok_or("developer response field can_dispatch invalid")?;
+    let can_dispatch = bool_field(response, "can_dispatch")?;
     let refusal = response
         .get("dispatch_refusal")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("none");
-    let is_bundle_pin_verified = response
-        .get("bundle_pin_verified")
-        .and_then(serde_json::Value::as_bool)
-        .ok_or("developer response field bundle_pin_verified invalid")?;
+    let is_bundle_pin_verified = bool_field(response, "bundle_pin_verified")?;
     let bundle_identity = super::super::transport::text(response, "bundle_identity")?;
     let workflow_revision = super::super::transport::text(response, "workflow_revision")?;
     let budget = response
@@ -39,10 +36,7 @@ pub fn format_preview_text(response: &serde_json::Value) -> Result<String, Strin
     let max_conc = super::super::transport::number(budget, "max_concurrency")?;
     let budget_cap = super::super::transport::number(budget, "budget_cap")?;
     let est_units = super::super::transport::number(budget, "estimated_units")?;
-    let is_within_budget = budget
-        .get("within_budget")
-        .and_then(serde_json::Value::as_bool)
-        .ok_or("developer response field within_budget invalid")?;
+    let is_within_budget = bool_field(budget, "within_budget")?;
 
     let mut lines = vec![
         format!("runbook_id: {runbook_id}"),
@@ -97,10 +91,7 @@ fn format_preview_target(target: &serde_json::Value) -> String {
 pub fn format_fanout_text(response: &serde_json::Value) -> Result<String, String> {
     let fanout_id = super::super::transport::text(response, "fanout_id")?;
     let request_id = super::super::transport::text(response, "request_id")?;
-    let was_replayed = response
-        .get("replayed")
-        .and_then(serde_json::Value::as_bool)
-        .ok_or("developer response field replayed invalid")?;
+    let was_replayed = bool_field(response, "replayed")?;
     let fanout = response
         .get("fanout")
         .ok_or("developer response field fanout invalid")?;

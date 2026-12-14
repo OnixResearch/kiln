@@ -277,16 +277,16 @@ impl SubprocessSpeculativePort {
         load_receipt_if_present(&self.receipt_path(stack_identity))
     }
 
-    fn stack_mountpoint(&self, stack_identity: &kiln_types::ContentId) -> std::path::PathBuf {
-        let short: String = stack_identity.as_str().chars().take(12).collect();
-        self.state_root.join("mounts").join(format!("mt-{short}"))
-    }
-
-    fn stack_socket(&self, stack_identity: &kiln_types::ContentId) -> std::path::PathBuf {
+    fn stack_path(
+        &self,
+        subdir: &str,
+        suffix: &str,
+        stack_identity: &kiln_types::ContentId,
+    ) -> std::path::PathBuf {
         let short: String = stack_identity.as_str().chars().take(12).collect();
         self.state_root
-            .join("sockets")
-            .join(format!("mt-{short}.sock"))
+            .join(subdir)
+            .join(format!("mt-{short}{suffix}"))
     }
 
     fn query_jj_single_commit(
@@ -384,7 +384,11 @@ impl SubprocessSpeculativePort {
         let git_source = if workspace_dir.join(".git").exists() {
             workspace_dir.to_path_buf()
         } else {
-            workspace_dir.join(".jj").join("repo").join("store").join("git")
+            workspace_dir
+                .join(".jj")
+                .join("repo")
+                .join("store")
+                .join("git")
         };
 
         let add_res = with_runtime_path(crate::exec::Child::new(
@@ -448,7 +452,11 @@ fn with_runtime_path(mut child: crate::exec::Child) -> crate::exec::Child {
 fn generate_port_instance_id() -> String {
     let mut entropy = [0_u8; 16];
     match crate::runtime::fill_random(&mut entropy) {
-        Ok(()) => format!("port-{}-{}", std::process::id(), blake3::hash(&entropy).to_hex()),
+        Ok(()) => format!(
+            "port-{}-{}",
+            std::process::id(),
+            blake3::hash(&entropy).to_hex()
+        ),
         Err(_) => format!(
             "port-{}-{}",
             std::process::id(),
@@ -458,13 +466,7 @@ fn generate_port_instance_id() -> String {
 }
 
 fn validate_safe_token(field: &str, value: &str) -> Result<(), String> {
-    if value.is_empty()
-        || value.len() > MAX_SUBPROCESS_TOKEN_BYTES
-        || value.starts_with('-')
-        || value
-            .bytes()
-            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
-    {
+    if !crate::base::is_safe_cli_token(value, MAX_SUBPROCESS_TOKEN_BYTES) {
         return Err(format!("speculative_port_invalid_{field}: unsafe token"));
     }
     Ok(())
@@ -607,54 +609,54 @@ fn evaluate_gate_execution(
         Ok(finished) => {
             let stdout_summary = truncate_utf8_summary(&finished.stdout);
             let stderr_summary = crate::exec::detail(&finished.stderr);
-            let (lattice_summary, lattice_terminal_pass, lattice_reject_reason) =
-                if mode_label == "lattice_workflow" {
-                    match serde_json::from_slice::<serde_json::Value>(&finished.stdout) {
-                        Ok(summary) => {
-                            let status_opt = summary
-                                .get("status")
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::to_ascii_lowercase);
-                            let failures_zero = summary
-                                .get("failures")
-                                .and_then(serde_json::Value::as_u64)
-                                .is_none_or(|count| count == 0);
-                            let lifecycle_ok = summary
-                                .get("lifecycle")
-                                .and_then(serde_json::Value::as_object)
-                                .is_some_and(|lc| {
-                                    lc.get("terminal").and_then(serde_json::Value::as_bool)
-                                        == Some(true)
-                                        && lc.get("failures").and_then(serde_json::Value::as_u64)
-                                            == Some(0)
-                                });
-                            let status_terminal_pass = matches!(
-                                status_opt.as_deref(),
-                                Some("succeeded" | "passed" | "ok")
-                            ) && failures_zero;
-                            if status_terminal_pass || lifecycle_ok {
-                                (Some(summary), true, None)
-                            } else {
-                                (
-                                    Some(summary),
-                                    false,
-                                    Some(format!(
-                                        "{gate_id}: lattice JSON lacks terminal success (status={status_opt:?}, failures_zero={failures_zero})"
-                                    )),
-                                )
-                            }
+            let (lattice_summary, lattice_terminal_pass, lattice_reject_reason) = if mode_label
+                == "lattice_workflow"
+            {
+                match serde_json::from_slice::<serde_json::Value>(&finished.stdout) {
+                    Ok(summary) => {
+                        let status_opt = summary
+                            .get("status")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_ascii_lowercase);
+                        let failures_zero = summary
+                            .get("failures")
+                            .and_then(serde_json::Value::as_u64)
+                            .is_none_or(|count| count == 0);
+                        let lifecycle_ok = summary
+                            .get("lifecycle")
+                            .and_then(serde_json::Value::as_object)
+                            .is_some_and(|lc| {
+                                lc.get("terminal").and_then(serde_json::Value::as_bool)
+                                    == Some(true)
+                                    && lc.get("failures").and_then(serde_json::Value::as_u64)
+                                        == Some(0)
+                            });
+                        let status_terminal_pass =
+                            matches!(status_opt.as_deref(), Some("succeeded" | "passed" | "ok"))
+                                && failures_zero;
+                        if status_terminal_pass || lifecycle_ok {
+                            (Some(summary), true, None)
+                        } else {
+                            (
+                                Some(summary),
+                                false,
+                                Some(format!(
+                                    "{gate_id}: lattice JSON lacks terminal success (status={status_opt:?}, failures_zero={failures_zero})"
+                                )),
+                            )
                         }
-                        Err(err) => (
-                            None,
-                            false,
-                            Some(format!(
-                                "{gate_id}: missing or malformed lattice JSON stdout ({err})"
-                            )),
-                        ),
                     }
-                } else {
-                    (None, true, None)
-                };
+                    Err(err) => (
+                        None,
+                        false,
+                        Some(format!(
+                            "{gate_id}: missing or malformed lattice JSON stdout ({err})"
+                        )),
+                    ),
+                }
+            } else {
+                (None, true, None)
+            };
             let passed = finished.succeeded() && lattice_terminal_pass;
             let reason = if passed {
                 String::new()
@@ -710,8 +712,8 @@ impl SpeculativeTrainPort for SubprocessSpeculativePort {
             ));
         }
 
-        let mountpoint = self.stack_mountpoint(stack_identity);
-        let socket = self.stack_socket(stack_identity);
+        let mountpoint = self.stack_path("mounts", "", stack_identity);
+        let socket = self.stack_path("sockets", ".sock", stack_identity);
         let storage = self.state_root.join("storage");
         let cache_root = self.state_root.join("cache");
         let short: String = stack_identity.as_str().chars().take(12).collect();
@@ -823,7 +825,7 @@ impl SpeculativeTrainPort for SubprocessSpeculativePort {
         }
 
         let receipt_path = self.receipt_path(stack_identity);
-        let expected_mountpoint = self.stack_mountpoint(stack_identity);
+        let expected_mountpoint = self.stack_path("mounts", "", stack_identity);
         let (work_dir, tested_rev) = {
             let _io_guard = self
                 .receipt_io_lock
@@ -941,7 +943,8 @@ impl SpeculativeTrainPort for SubprocessSpeculativePort {
                 workers.remove(stack_identity);
             }
             if let Ok(_io_guard) = self.receipt_io_lock.lock()
-                && let Ok(Some(mut current)) = load_receipt_if_present(&self.receipt_path(stack_identity))
+                && let Ok(Some(mut current)) =
+                    load_receipt_if_present(&self.receipt_path(stack_identity))
             {
                 current.state = StackGateState::Failed {
                     tested_rev: current.tested_rev.clone(),
@@ -1177,7 +1180,7 @@ impl SpeculativeTrainPort for SubprocessSpeculativePort {
             };
             let _ = persist_receipt_atomic(&receipt_path, &current);
         }
-        let socket = self.stack_socket(stack_identity);
+        let socket = self.stack_path("sockets", ".sock", stack_identity);
         if !socket.exists() {
             return Ok(());
         }
@@ -1431,7 +1434,9 @@ impl MergeTrainDriver {
                         Ok(base) => base,
                         Err(error) => {
                             self.emit_driver_kickback_trace(
-                                candidates.first().map_or("stack", kiln_types::CandidateId::as_str),
+                                candidates
+                                    .first()
+                                    .map_or("stack", kiln_types::CandidateId::as_str),
                                 super::failure_trace::FailureTraceKickbackReason::LogicConflict,
                                 &[],
                                 now_ms,
@@ -1460,8 +1465,7 @@ impl MergeTrainDriver {
                     self.reconcile_evicted_pr_in_store(candidate_id, reason, now_ms);
                 }
                 kiln_ci_core::speculative_train::TrainEffect::ScheduleBisectProbe {
-                    plan,
-                    ..
+                    plan, ..
                 } => {
                     report.bisect_probes_scheduled.push(plan.clone());
                 }
@@ -1527,7 +1531,10 @@ impl MergeTrainDriver {
         let Ok(mt_state) = self.store.load_state() else {
             return;
         };
-        let landed_prs: Vec<u64> = candidates.iter().filter_map(parse_pr_candidate_id).collect();
+        let landed_prs: Vec<u64> = candidates
+            .iter()
+            .filter_map(parse_pr_candidate_id)
+            .collect();
         if landed_prs.is_empty() {
             return;
         }
@@ -1864,7 +1871,9 @@ fn merge_step_reports(into: &mut MergeTrainStepReport, from: MergeTrainStepRepor
     into.merge_train_batches_planned = into
         .merge_train_batches_planned
         .saturating_add(from.merge_train_batches_planned);
-    into.speculative_synced = into.speculative_synced.saturating_add(from.speculative_synced);
+    into.speculative_synced = into
+        .speculative_synced
+        .saturating_add(from.speculative_synced);
     into.materialized_stacks.extend(from.materialized_stacks);
     into.gates_launched.extend(from.gates_launched);
     into.bisect_probes_scheduled

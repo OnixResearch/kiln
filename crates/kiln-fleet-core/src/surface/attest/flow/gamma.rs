@@ -159,10 +159,11 @@ pub fn prove_pane_window_input(
                         detail: "input text must be provided".to_string(),
                     })?;
             Some(
-                crate::surface::attest::primer::epsilon::validate_bounded_multiline(
+                crate::surface::attest::primer::epsilon::validate_bounded_text(
                     raw,
                     "text",
                     crate::surface::attest::MAX_PANE_INPUT_BYTES,
+                    true,
                 )?,
             )
         }

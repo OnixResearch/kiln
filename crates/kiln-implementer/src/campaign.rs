@@ -41,11 +41,8 @@ pub struct CampaignStore {
 impl CampaignStore {
     /// Open the campaign table in the existing implementation database. No work or attempt rows are copied.
     pub fn open(path: &Path) -> Result<Self, String> {
-        let connection = Connection::open(path).map_err(text)?;
-        connection
-            .busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
-            .map_err(text)?;
-        connection.execute_batch(SCHEMA).map_err(text)?;
+        let connection =
+            crate::ledger_access::open_sqlite_with_schema(path, BUSY_TIMEOUT_MS, SCHEMA)?;
         Ok(Self { connection })
     }
     pub fn start(&mut self, contract: CampaignContract) -> Result<CampaignState, String> {

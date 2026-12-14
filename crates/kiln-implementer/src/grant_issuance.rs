@@ -578,22 +578,33 @@ impl GrantIssuanceState {
         self.is_intent_fenced_or_revoked(intent)
     }
 
+    fn has_unresolved_unknown_matching(
+        &self,
+        matches_grant: impl Fn(&IntentState) -> bool,
+    ) -> bool {
+        self.intents.values().any(|state| {
+            matches_grant(state) && matches!(state.lifecycle, IntentLifecycle::UnknownFenced { .. })
+        })
+    }
+
+    fn intents_matching(&self, matches_grant: impl Fn(&IntentState) -> bool) -> Vec<ContentId> {
+        self.intents
+            .iter()
+            .filter(|(_, state)| matches_grant(state))
+            .map(|(intent, _)| intent.clone())
+            .collect()
+    }
+
     /// Whether `work` has any unresolved `UnknownFenced` grant.
     #[must_use]
     pub fn has_unresolved_unknown_for_work(&self, work: &ContentId) -> bool {
-        self.intents.values().any(|state| {
-            &state.grant.work == work
-                && matches!(state.lifecycle, IntentLifecycle::UnknownFenced { .. })
-        })
+        self.has_unresolved_unknown_matching(|state| &state.grant.work == work)
     }
 
     /// Whether `attempt` has any unresolved `UnknownFenced` grant.
     #[must_use]
     pub fn has_unresolved_unknown_for_attempt(&self, attempt: &ContentId) -> bool {
-        self.intents.values().any(|state| {
-            &state.grant.attempt == attempt
-                && matches!(state.lifecycle, IntentLifecycle::UnknownFenced { .. })
-        })
+        self.has_unresolved_unknown_matching(|state| &state.grant.attempt == attempt)
     }
 
     /// Whether any grant for `attempt` is revoked, unknown-fenced, or abandoned.
@@ -613,31 +624,19 @@ impl GrantIssuanceState {
     /// All intents recorded for a work identity.
     #[must_use]
     pub fn intents_for_work(&self, work: &ContentId) -> Vec<ContentId> {
-        self.intents
-            .iter()
-            .filter(|(_, state)| &state.grant.work == work)
-            .map(|(intent, _)| intent.clone())
-            .collect()
+        self.intents_matching(|state| &state.grant.work == work)
     }
 
     /// All intents recorded for an attempt identity.
     #[must_use]
     pub fn intents_for_attempt(&self, attempt: &ContentId) -> Vec<ContentId> {
-        self.intents
-            .iter()
-            .filter(|(_, state)| &state.grant.attempt == attempt)
-            .map(|(intent, _)| intent.clone())
-            .collect()
+        self.intents_matching(|state| &state.grant.attempt == attempt)
     }
 
     /// All intents charged to `account`.
     #[must_use]
     pub fn intents_for_account(&self, account: &ContentId) -> Vec<ContentId> {
-        self.intents
-            .iter()
-            .filter(|(_, state)| &state.grant.budget.account == account)
-            .map(|(intent, _)| intent.clone())
-            .collect()
+        self.intents_matching(|state| &state.grant.budget.account == account)
     }
 
     /// Count active, pending, and unresolved-unknown child slots held under `parent_binding`.

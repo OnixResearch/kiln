@@ -107,10 +107,11 @@ pub fn prove_attempt_prompt(
     if agent_name.trim().is_empty() {
         return Err(crate::surface::attest::ActionBlock::AttemptNotStarted);
     }
-    let text = crate::surface::attest::primer::epsilon::validate_bounded_multiline(
+    let text = crate::surface::attest::primer::epsilon::validate_bounded_text(
         text,
         "text",
         crate::surface::attest::MAX_ATTEMPT_PROMPT_BYTES,
+        true,
     )?;
     Ok(crate::surface::attest::VerifiedAction::new(
         AttemptPromptPayload { attempt_id, text },

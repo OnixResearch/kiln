@@ -60,7 +60,12 @@ impl crate::engine::Engine {
             return Ok(false);
         };
         if !snapshot.budget.can_admit() {
-            return Ok(mark_budget_exhausted(self, fanout_id, advance.now_ms));
+            return Ok(exhaust_fanout_budget(
+                self,
+                fanout_id,
+                advance.now_ms,
+                false,
+            ));
         }
         if snapshot.mode == kiln_impl_core::FanoutMode::Mutating
             && matches!(self.fleet_claims, super::FleetClaimsSnapshot::Unavailable)
@@ -85,7 +90,7 @@ impl crate::engine::Engine {
                 }
             }
         }
-        if maybe_exhaust_after_pass(self, fanout_id, advance.now_ms) {
+        if exhaust_fanout_budget(self, fanout_id, advance.now_ms, true) {
             is_changed = true;
         }
         Ok(is_changed)
@@ -209,9 +214,7 @@ fn collect_busy_projects(
         .collect()
 }
 
-fn live_claims_snapshot(
-    snapshot: &super::FleetClaimsSnapshot,
-) -> Vec<kiln_fleet_core::FleetClaim> {
+fn live_claims_snapshot(snapshot: &super::FleetClaimsSnapshot) -> Vec<kiln_fleet_core::FleetClaim> {
     match snapshot {
         super::FleetClaimsSnapshot::Available(claims) => claims.clone(),
         super::FleetClaimsSnapshot::Unconfigured | super::FleetClaimsSnapshot::Unavailable => {
@@ -220,22 +223,14 @@ fn live_claims_snapshot(
     }
 }
 
-fn mark_budget_exhausted(engine: &mut crate::engine::Engine, fanout_id: &str, now_ms: u64) -> bool {
-    if let Some(fanout) = engine.state.fanouts.get_mut(fanout_id) {
-        fanout.exhaust_budget(now_ms);
-        return true;
-    }
-    false
-}
-
-fn maybe_exhaust_after_pass(
+fn exhaust_fanout_budget(
     engine: &mut crate::engine::Engine,
     fanout_id: &str,
     now_ms: u64,
+    only_if_blocked: bool,
 ) -> bool {
     if let Some(fanout) = engine.state.fanouts.get_mut(fanout_id)
-        && fanout.pending_count() > 0
-        && !fanout.budget.can_admit()
+        && (!only_if_blocked || (fanout.pending_count() > 0 && !fanout.budget.can_admit()))
     {
         fanout.exhaust_budget(now_ms);
         return true;

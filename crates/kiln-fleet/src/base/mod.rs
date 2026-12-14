@@ -34,6 +34,43 @@ pub(crate) fn decode_versioned_snapshot<T: serde::de::DeserializeOwned>(
     Ok(parsed)
 }
 
+/// Validate a non-empty UTF-8 root directory path free of control characters and `..` traversal.
+pub(crate) fn validate_clean_root_path(
+    path: &std::path::Path,
+    code_prefix: &str,
+    label: &str,
+    traversal_suffix: &str,
+) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err(format!("{code_prefix}: {label} must not be empty"));
+    }
+    let text = path
+        .to_str()
+        .ok_or_else(|| format!("{code_prefix}: {label} must be valid UTF-8"))?;
+    if text.chars().any(char::is_control) {
+        return Err(format!(
+            "{code_prefix}: {label} must not contain control characters"
+        ));
+    }
+    for component in path.components() {
+        if matches!(component, std::path::Component::ParentDir) {
+            return Err(format!("{code_prefix}: {label} {traversal_suffix}"));
+        }
+    }
+    Ok(())
+}
+
+/// Check that a CLI argument/token is bounded, non-empty, does not start with `-`, and has no ASCII control or whitespace bytes.
+#[must_use]
+pub(crate) fn is_safe_cli_token(value: &str, max_bytes: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max_bytes
+        && !value.starts_with('-')
+        && !value
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+}
+
 /// Default bounded HTTP limits for the async `kiln-fleet` listener.
 pub(crate) fn default_async_limits() -> kiln_http_shell::async_server::AsyncHttpLimits {
     kiln_http_shell::async_server::AsyncHttpLimits {

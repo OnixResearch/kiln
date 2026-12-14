@@ -7,12 +7,6 @@ struct ScannedApprove {
     is_rejected: bool,
 }
 
-pub(in crate::service::cmd) fn parse_approvals(
-    arguments: &[String],
-) -> Result<super::super::args::ParsedRequest, super::super::args::Usage> {
-    super::parse_simple_get(arguments, "/v1/approvals")
-}
-
 pub(in crate::service::cmd) fn parse_approve(
     arguments: &[String],
 ) -> Result<super::super::args::ParsedRequest, super::super::args::Usage> {
@@ -123,19 +117,7 @@ fn scan_approve_args(arguments: &[String]) -> Result<ScannedApprove, super::supe
     })
 }
 
-pub(in crate::service::cmd) fn parse_remediate_plan(
-    arguments: &[String],
-) -> Result<super::super::args::ParsedRequest, super::super::args::Usage> {
-    parse_remediate_request(arguments, "/v1/remediate/plan")
-}
-
-pub(in crate::service::cmd) fn parse_remediate_apply(
-    arguments: &[String],
-) -> Result<super::super::args::ParsedRequest, super::super::args::Usage> {
-    parse_remediate_request(arguments, "/v1/remediate/apply")
-}
-
-fn parse_remediate_request(
+pub(in crate::service::cmd) fn parse_remediate_request(
     arguments: &[String],
     path: &str,
 ) -> Result<super::super::args::ParsedRequest, super::super::args::Usage> {

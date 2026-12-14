@@ -219,11 +219,8 @@ impl RunbookRoutingStore {
         if maximum_entries == 0 || maximum_entries > MAX_STORE_ENTRIES {
             return Err("runbook routing store bound is zero or exceeds its maximum".to_string());
         }
-        let connection = Connection::open(path).map_err(text)?;
-        connection
-            .busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
-            .map_err(text)?;
-        connection.execute_batch(SCHEMA).map_err(text)?;
+        let connection =
+            crate::ledger_access::open_sqlite_with_schema(path, BUSY_TIMEOUT_MS, SCHEMA)?;
         Ok(Self {
             connection,
             maximum_entries,

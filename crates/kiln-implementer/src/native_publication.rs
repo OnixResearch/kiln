@@ -194,8 +194,7 @@ impl Implementer {
         let (review_identity, checks_identity) = current_review_identities(review, work, plan)?;
         plan.review = review_identity;
         plan.checks = checks_identity;
-        plan.branch_operation =
-            kiln_impl_core::native_branch_operation_id(plan).map_err(show)?;
+        plan.branch_operation = kiln_impl_core::native_branch_operation_id(plan).map_err(show)?;
         plan.integration_operation =
             kiln_impl_core::native_integration_operation_id(plan).map_err(show)?;
         let plan_identity =
@@ -332,8 +331,7 @@ impl Implementer {
         if dispatch == NativeGitDispatch::FirstDispatch {
             let current = observe_authority()?;
             let transaction = self.connection.transaction().map_err(text)?;
-            let (ledger, _) =
-                load::<kiln_impl_core::WorkLedger>(&transaction, WORK_KIND)?;
+            let (ledger, _) = load::<kiln_impl_core::WorkLedger>(&transaction, WORK_KIND)?;
             let (attempts, _) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
             let attempt = attempts
                 .get(identity)
@@ -528,20 +526,18 @@ impl Implementer {
                         && previous == &retained.plan.expected_old_target && resulting == &retained.plan.candidate)
             {
                 let receipt = receipt_for(&retained);
-                kiln_impl_core::admit_native_git_receipt(
-                    kiln_impl_core::NativeGitReceiptInput {
-                        work,
-                        attempt,
-                        plan: &retained.plan,
-                        plan_id: &retained.plan_identity,
-                        receipt: &receipt,
-                        current: kiln_impl_core::NativeGitCurrentness {
-                            authority: true,
-                            policy: true,
-                            review: true,
-                        },
+                kiln_impl_core::admit_native_git_receipt(kiln_impl_core::NativeGitReceiptInput {
+                    work,
+                    attempt,
+                    plan: &retained.plan,
+                    plan_id: &retained.plan_identity,
+                    receipt: &receipt,
+                    current: kiln_impl_core::NativeGitCurrentness {
+                        authority: true,
+                        policy: true,
+                        review: true,
                     },
-                )
+                })
                 .map_err(show)?;
                 retained.receipt = Some(receipt);
             }
@@ -609,20 +605,18 @@ impl Implementer {
                 "native Git lifecycle authority, policy, review or checks are stale".into(),
             );
         }
-        kiln_impl_core::admit_native_git_receipt(
-            kiln_impl_core::NativeGitReceiptInput {
-                work,
-                attempt,
-                plan: &effect.plan,
-                plan_id: &effect.plan_identity,
-                receipt: integration,
-                current: kiln_impl_core::NativeGitCurrentness {
-                    authority: true,
-                    policy: true,
-                    review: true,
-                },
+        kiln_impl_core::admit_native_git_receipt(kiln_impl_core::NativeGitReceiptInput {
+            work,
+            attempt,
+            plan: &effect.plan,
+            plan_id: &effect.plan_identity,
+            receipt: integration,
+            current: kiln_impl_core::NativeGitCurrentness {
+                authority: true,
+                policy: true,
+                review: true,
             },
-        )
+        })
         .map_err(show)?;
         let verification = attempt
             .verification
@@ -635,8 +629,7 @@ impl Implementer {
             .filter(|check| check.name == "cairn-authoritative-completion");
         let completion = completion_checks.next();
         if work.terminal_policy != kiln_impl_core::TerminalPolicy::VerifiedIntegrated
-            || observation.binding.source.kind
-                != kiln_impl_core::WorkSourceKind::CairnTask
+            || observation.binding.source.kind != kiln_impl_core::WorkSourceKind::CairnTask
             || !work.aliases.contains(&observation.binding.source)
             || observation.binding.handoff != integration.handoff
             || observation.binding.verification != integration.verification
@@ -688,17 +681,21 @@ impl Implementer {
         Ok(receipt)
     }
 
+    fn load_native_record<T: serde::de::DeserializeOwned>(
+        &mut self,
+        key: &str,
+    ) -> Result<Option<T>, String> {
+        let transaction = self.connection.transaction().map_err(text)?;
+        let (value, _) = load::<Option<T>>(&transaction, key)?;
+        transaction.commit().map_err(text)?;
+        Ok(value)
+    }
+
     pub fn native_cairn_lifecycle(
         &mut self,
         identity: &ContentId,
     ) -> Result<Option<NativeCairnLifecycleReceipt>, String> {
-        let transaction = self.connection.transaction().map_err(text)?;
-        let (receipt, _) = load::<Option<NativeCairnLifecycleReceipt>>(
-            &transaction,
-            &format!("native-git-lifecycle:{}", identity.as_str()),
-        )?;
-        transaction.commit().map_err(text)?;
-        Ok(receipt)
+        self.load_native_record(&format!("native-git-lifecycle:{}", identity.as_str()))
     }
 
     /// Read a retained native-Git plan without preparing or dispatching it.
@@ -706,13 +703,7 @@ impl Implementer {
         &mut self,
         identity: &ContentId,
     ) -> Result<Option<(NativeGitPlan, ContentId)>, String> {
-        let transaction = self.connection.transaction().map_err(text)?;
-        let (value, _) = load::<Option<(NativeGitPlan, ContentId)>>(
-            &transaction,
-            &format!("{PLAN_PREFIX}{}", identity.as_str()),
-        )?;
-        transaction.commit().map_err(text)?;
-        Ok(value)
+        self.load_native_record(&format!("{PLAN_PREFIX}{}", identity.as_str()))
     }
 
     /// Read one durable native-Git effect intent for restart gating.

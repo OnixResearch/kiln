@@ -42,9 +42,8 @@ impl crate::gateway::core::Service {
             && transport.verified_iroh_peer.is_none()
             && !peer.to_canonical().is_loopback()
         {
-            let reason =
-                kiln_fleet_core::iroh_peer::PeerAuthRejection::TailscaleDisallowedByPolicy
-                    .to_string();
+            let reason = kiln_fleet_core::iroh_peer::PeerAuthRejection::TailscaleDisallowedByPolicy
+                .to_string();
             crate::log::warn(
                 "api.refused_peer",
                 serde_json::json!({ "peer": peer.to_string(), "reason": reason }),
@@ -242,10 +241,12 @@ impl crate::gateway::core::Service {
                 );
                 response
             }
-            Err(crate::orchestrate::plane::cluster::forward::ForwardError::PostSendIndeterminate {
-                status,
-                reason,
-            }) => {
+            Err(
+                crate::orchestrate::plane::cluster::forward::ForwardError::PostSendIndeterminate {
+                    status,
+                    reason,
+                },
+            ) => {
                 crate::log::warn(
                     "cluster.forward_failed",
                     serde_json::json!({
@@ -419,33 +420,40 @@ impl crate::gateway::core::Service {
         })
     }
 
+    fn require_operator_access(
+        &self,
+        machine: &str,
+        allow_admin_token: bool,
+    ) -> Result<(), crate::gateway::core::ReplyErr> {
+        if self.is_effective_operator(machine)
+            || (allow_admin_token && machine.starts_with("token:"))
+        {
+            Ok(())
+        } else {
+            let message = if allow_admin_token {
+                "only an operator machine or authorized admin token may use this route"
+            } else {
+                "only an operator machine may use this route"
+            };
+            Err(crate::gateway::core::err_reply(
+                403,
+                "fleet_operator",
+                message,
+            ))
+        }
+    }
+
     pub(in crate::gateway) fn operator_or_token(
         &self,
         machine: &str,
     ) -> Result<(), crate::gateway::core::ReplyErr> {
-        if self.is_effective_operator(machine) || machine.starts_with("token:") {
-            Ok(())
-        } else {
-            Err(crate::gateway::core::err_reply(
-                403,
-                "fleet_operator",
-                "only an operator machine or authorized admin token may use this route",
-            ))
-        }
+        self.require_operator_access(machine, true)
     }
 
     pub(in crate::gateway) fn operator(
         &self,
         machine: &str,
     ) -> Result<(), crate::gateway::core::ReplyErr> {
-        if self.is_effective_operator(machine) {
-            Ok(())
-        } else {
-            Err(crate::gateway::core::err_reply(
-                403,
-                "fleet_operator",
-                "only an operator machine may use this route",
-            ))
-        }
+        self.require_operator_access(machine, false)
     }
 }

@@ -48,28 +48,26 @@ pub enum SlurmError {
 }
 
 impl SlurmError {
+    const fn status_and_code(&self) -> (u16, &'static str) {
+        match self {
+            Self::NotConfigured { .. } => (501, "slurm_not_configured"),
+            Self::InvalidInput { code, .. } => (400, code),
+            Self::Conflict { code, .. } => (409, code),
+            Self::NotFound { .. } => (404, "slurm_job_not_found"),
+            Self::Unavailable { code, .. } => (502, code),
+        }
+    }
+
     /// Canonical stable error code string.
     #[must_use]
     pub const fn code(&self) -> &'static str {
-        match self {
-            Self::NotConfigured { .. } => "slurm_not_configured",
-            Self::InvalidInput { code, .. }
-            | Self::Conflict { code, .. }
-            | Self::Unavailable { code, .. } => code,
-            Self::NotFound { .. } => "slurm_job_not_found",
-        }
+        self.status_and_code().1
     }
 
     /// HTTP status code corresponding to this error variant.
     #[must_use]
     pub const fn status(&self) -> u16 {
-        match self {
-            Self::NotConfigured { .. } => 501,
-            Self::InvalidInput { .. } => 400,
-            Self::Conflict { .. } => 409,
-            Self::NotFound { .. } => 404,
-            Self::Unavailable { .. } => 502,
-        }
+        self.status_and_code().0
     }
 
     /// Human-readable error diagnostic.

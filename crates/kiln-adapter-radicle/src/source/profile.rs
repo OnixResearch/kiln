@@ -3,11 +3,11 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use kiln_ci_core::source::{SourceCapability, SourceProviderProfile, admit_source_capability};
-use kiln_types::{Alias, Diagnostic, ExternalRef, ProviderProfileId};
-use kiln_provider_api::{PortFailure, PortResult};
+use kiln_provider_api::PortResult;
 use kiln_radicle_source_contract::{
     CONTRACT_SCHEMA_VERSION, SnapshotLimits, SourceRequest, admit_request,
 };
+use kiln_types::{Alias, ExternalRef, ProviderProfileId};
 use radicle_core::RepoId;
 use radicle_crypto::PublicKey;
 use radicle_git_ref_format::RefString;
@@ -270,6 +270,4 @@ pub fn admit_source_profile(profile: &RadicleSourceProfile) -> PortResult<Source
     Ok(admitted)
 }
 
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
-}
+use super::error::domain;

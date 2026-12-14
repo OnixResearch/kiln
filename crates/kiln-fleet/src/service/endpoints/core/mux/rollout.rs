@@ -58,16 +58,23 @@ impl crate::gateway::core::Service {
             .collect()
     }
 
+    fn with_watchdog_inbox<R>(
+        &self,
+        f: impl FnOnce(&mut crate::gateway::core::WatchdogProbeInbox) -> R,
+    ) -> R {
+        match self.watchdog_probes.lock() {
+            Ok(mut inbox) => f(&mut inbox),
+            Err(poisoned) => f(&mut poisoned.into_inner()),
+        }
+    }
+
     /// Drain newly ingested `onix-watchdog` probe entries (preserving any
     /// per-probe policy envelope) for `Dispatcher::autonomous_rollout_step`.
     #[must_use]
     pub(crate) fn drain_ingested_watchdog_probes(
         &self,
     ) -> Vec<crate::gateway::core::IngestedWatchdogProbe> {
-        match self.watchdog_probes.lock() {
-            Ok(mut inbox) => inbox.drain_entries(),
-            Err(poisoned) => poisoned.into_inner().drain_entries(),
-        }
+        self.with_watchdog_inbox(crate::gateway::core::WatchdogProbeInbox::drain_entries)
     }
 
     /// Snapshot the latest stored `(probe, ingested_at_ms, evaluation)` per
@@ -90,10 +97,7 @@ impl crate::gateway::core::Service {
     pub(crate) fn latest_watchdog_probe_entries(
         &self,
     ) -> Vec<crate::gateway::core::IngestedWatchdogProbe> {
-        match self.watchdog_probes.lock() {
-            Ok(inbox) => inbox.latest_entries(),
-            Err(poisoned) => poisoned.into_inner().latest_entries(),
-        }
+        self.with_watchdog_inbox(|inbox| inbox.latest_entries())
     }
 
     /// Publish a fresh bounded autonomous rollout telemetry snapshot from
@@ -203,9 +207,36 @@ impl crate::gateway::core::Service {
                     ));
                 }
                 let body = &c.request.body;
+                let now_ms = c.now_ms;
                 let response = match *route {
-                    "speculative-plan" => self.handle_speculative_plan_http(body, c.now_ms),
-                    _ => self.handle_canary_plan_http(body, c.now_ms),
+                    "speculative-plan" => Self::handle_rollout_plan_http(
+                        || {
+                            crate::service::cmd::decode::rollout_plan::parse_speculative_plan_body(
+                                body,
+                            )
+                        },
+                        |input| input.use_live_fleet,
+                        |input| self.hydrate_live_speculative_fleet(input, now_ms),
+                        |input, live_fleet| {
+                            crate::service::cmd::decode::rollout_plan::evaluate_speculative_plan_parsed(
+                                &input,
+                                crate::service::cmd::decode::rollout_plan::HTTP_SPECULATIVE_SCHEMA,
+                                live_fleet,
+                            )
+                        },
+                    ),
+                    _ => Self::handle_rollout_plan_http(
+                        || crate::service::cmd::decode::rollout_plan::parse_canary_plan_body(body),
+                        |input| input.use_live_fleet,
+                        |input| self.hydrate_live_canary_fleet(&input.plan, now_ms),
+                        |input, live_fleet| {
+                            crate::service::cmd::decode::rollout_plan::evaluate_canary_plan_parsed(
+                                input,
+                                crate::service::cmd::decode::rollout_plan::HTTP_CANARY_SCHEMA,
+                                live_fleet,
+                            )
+                        },
+                    ),
                 };
                 Some(response)
             }
@@ -321,36 +352,6 @@ impl crate::gateway::core::Service {
             Ok(payload) => crate::http::Response::new(200, payload),
             Err(error) => crate::http::Response::new(error.status, error.body),
         }
-    }
-
-    fn handle_speculative_plan_http(&self, body: &[u8], now_ms: u64) -> crate::http::Response {
-        Self::handle_rollout_plan_http(
-            || crate::service::cmd::decode::rollout_plan::parse_speculative_plan_body(body),
-            |input| input.use_live_fleet,
-            |input| self.hydrate_live_speculative_fleet(input, now_ms),
-            |input, live_fleet| {
-                crate::service::cmd::decode::rollout_plan::evaluate_speculative_plan_parsed(
-                    &input,
-                    crate::service::cmd::decode::rollout_plan::HTTP_SPECULATIVE_SCHEMA,
-                    live_fleet,
-                )
-            },
-        )
-    }
-
-    fn handle_canary_plan_http(&self, body: &[u8], now_ms: u64) -> crate::http::Response {
-        Self::handle_rollout_plan_http(
-            || crate::service::cmd::decode::rollout_plan::parse_canary_plan_body(body),
-            |input| input.use_live_fleet,
-            |input| self.hydrate_live_canary_fleet(&input.plan, now_ms),
-            |input, live_fleet| {
-                crate::service::cmd::decode::rollout_plan::evaluate_canary_plan_parsed(
-                    input,
-                    crate::service::cmd::decode::rollout_plan::HTTP_CANARY_SCHEMA,
-                    live_fleet,
-                )
-            },
-        )
     }
 
     fn hydrate_live_speculative_fleet(

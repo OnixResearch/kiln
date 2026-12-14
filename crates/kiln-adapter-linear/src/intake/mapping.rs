@@ -15,16 +15,14 @@ pub fn linear_issue_to_tracked(
         };
     let mut blocked_by = Vec::with_capacity(issue.blocked_by.len());
     for blocker in &issue.blocked_by {
-        let blocker_ref =
-            kiln_types::ExternalRef::new("linear", "issue", &blocker.identifier).map_err(
-                |_| {
-                    crate::domain(
-                        "linear_issue_relations",
-                        "issue.blockedBy",
-                        "Linear blocker identifier could not be encoded as ExternalRef",
-                    )
-                },
-            )?;
+        let blocker_ref = kiln_types::ExternalRef::new("linear", "issue", &blocker.identifier)
+            .map_err(|_| {
+                crate::domain(
+                    "linear_issue_relations",
+                    "issue.blockedBy",
+                    "Linear blocker identifier could not be encoded as ExternalRef",
+                )
+            })?;
         blocked_by.push(kiln_provider_api::issue_tracker::IssueDependency {
             issue_ref: blocker_ref,
             native_id: blocker.identifier.clone(),

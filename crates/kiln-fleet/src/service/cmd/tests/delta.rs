@@ -2,22 +2,25 @@
 
 #[test]
 fn parses_scale_plan_defaults() {
-    let planned = super::super::decode::capacity::parse_scale_plan(&super::args(&[
-        "--pool",
-        "microvm-ci",
-        "--provider",
-        "micro_vm_pool",
-        "--min",
-        "1",
-        "--max",
-        "8",
-        "--queue",
-        "12",
-        "--active",
-        "2",
-        "--idle",
-        "0",
-    ]));
+    let planned = super::super::decode::capacity::parse_scale_request(
+        &super::args(&[
+            "--pool",
+            "microvm-ci",
+            "--provider",
+            "micro_vm_pool",
+            "--min",
+            "1",
+            "--max",
+            "8",
+            "--queue",
+            "12",
+            "--active",
+            "2",
+            "--idle",
+            "0",
+        ]),
+        "/v1/compute/scale/plan",
+    );
     assert_eq!(
         planned,
         Ok(super::super::args::ParsedRequest {
@@ -90,7 +93,10 @@ fn scale_apply_override_args() -> Vec<String> {
 
 #[test]
 fn parses_scale_apply_with_overrides() {
-    let applied = super::super::decode::capacity::parse_scale_apply(&scale_apply_override_args());
+    let applied = super::super::decode::capacity::parse_scale_request(
+        &scale_apply_override_args(),
+        "/v1/compute/scale/apply",
+    );
     assert_eq!(
         applied,
         Ok(super::super::args::ParsedRequest {
@@ -147,24 +153,24 @@ fn base_scale_args(provider: &str, min: &str, max: &str, extra: &[&str]) -> Vec<
 #[test]
 fn rejects_invalid_scale_inputs() {
     assert!(
-        super::super::decode::capacity::parse_scale_plan(&super::args(&["--pool", "p"])).is_err()
-    );
-    assert!(
-        super::super::decode::capacity::parse_scale_plan(&base_scale_args(
-            "invalid",
-            "1",
-            "4",
-            &[],
-        ))
+        super::super::decode::capacity::parse_scale_request(
+            &super::args(&["--pool", "p"]),
+            "/v1/compute/scale/plan",
+        )
         .is_err()
     );
     assert!(
-        super::super::decode::capacity::parse_scale_plan(&base_scale_args(
-            "dry_run",
-            "5",
-            "2",
-            &[],
-        ))
+        super::super::decode::capacity::parse_scale_request(
+            &base_scale_args("invalid", "1", "4", &[]),
+            "/v1/compute/scale/plan",
+        )
+        .is_err()
+    );
+    assert!(
+        super::super::decode::capacity::parse_scale_request(
+            &base_scale_args("dry_run", "5", "2", &[]),
+            "/v1/compute/scale/plan",
+        )
         .is_err()
     );
     for (provider, extra) in [
@@ -173,9 +179,10 @@ fn rejects_invalid_scale_inputs() {
         ("dry_run", ["--max-step", "0"]),
     ] {
         assert!(
-            super::super::decode::capacity::parse_scale_apply(&base_scale_args(
-                provider, "1", "4", &extra,
-            ))
+            super::super::decode::capacity::parse_scale_request(
+                &base_scale_args(provider, "1", "4", &extra),
+                "/v1/compute/scale/apply",
+            )
             .is_err()
         );
     }
@@ -214,12 +221,14 @@ fn local_scale_plan_computes_scale_up_drain_budget_cap_and_rejects_invalid_capac
     ]));
     assert!(matches!(
         scale_up,
-        Ok(Ok(kiln_fleet_core::autoscaler::AutoscaleDecision::ScaleUp {
-            delta: 3,
-            current_workers: 1,
-            target_workers: 4,
-            ..
-        }))
+        Ok(Ok(
+            kiln_fleet_core::autoscaler::AutoscaleDecision::ScaleUp {
+                delta: 3,
+                current_workers: 1,
+                target_workers: 4,
+                ..
+            }
+        ))
     ));
 
     let drain = super::super::decode::local_plan::evaluate_scale_plan_local(&super::args(&[
@@ -245,12 +254,14 @@ fn local_scale_plan_computes_scale_up_drain_budget_cap_and_rejects_invalid_capac
     ]));
     assert!(matches!(
         drain,
-        Ok(Ok(kiln_fleet_core::autoscaler::AutoscaleDecision::ScaleDown {
-            delta: 2,
-            current_workers: 4,
-            target_workers: 2,
-            ..
-        }))
+        Ok(Ok(
+            kiln_fleet_core::autoscaler::AutoscaleDecision::ScaleDown {
+                delta: 2,
+                current_workers: 4,
+                target_workers: 2,
+                ..
+            }
+        ))
     ));
 
     let over_budget = super::super::decode::local_plan::evaluate_scale_plan_local(&super::args(&[
@@ -278,10 +289,12 @@ fn local_scale_plan_computes_scale_up_drain_budget_cap_and_rejects_invalid_capac
     ]));
     assert!(matches!(
         over_budget,
-        Ok(Ok(kiln_fleet_core::autoscaler::AutoscaleDecision::BudgetCapped {
-            max_affordable_workers: 1,
-            ..
-        }))
+        Ok(Ok(
+            kiln_fleet_core::autoscaler::AutoscaleDecision::BudgetCapped {
+                max_affordable_workers: 1,
+                ..
+            }
+        ))
     ));
 
     let invalid_cap = super::super::decode::local_plan::evaluate_scale_plan_local(&super::args(&[
@@ -330,7 +343,10 @@ fn local_placement_plan_validates_disjoint_multi_host_units_and_rejects_overlap(
     })
     .to_string();
     let ok = super::super::decode::local_plan::evaluate_placement_plan_local(&valid_json);
-    assert!(ok.is_ok(), "expected valid multi-host placement, got {ok:?}");
+    assert!(
+        ok.is_ok(),
+        "expected valid multi-host placement, got {ok:?}"
+    );
 
     let overlap_json = serde_json::json!({
         "units": [
@@ -352,5 +368,8 @@ fn local_placement_plan_validates_disjoint_multi_host_units_and_rejects_overlap(
     })
     .to_string();
     let err = super::super::decode::local_plan::evaluate_placement_plan_local(&overlap_json);
-    assert!(err.is_err(), "overlapping scopes must be rejected fail-closed");
+    assert!(
+        err.is_err(),
+        "overlapping scopes must be rejected fail-closed"
+    );
 }

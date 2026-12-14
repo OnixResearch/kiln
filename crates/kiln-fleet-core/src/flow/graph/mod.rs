@@ -74,42 +74,36 @@ impl CairnDagLaunchability {
         )
     }
 
-    /// Number of transitive active prerequisites of the selected root that still have
-    /// incomplete tasks (`0` for repo-wide selections or when no prerequisites remain).
-    #[must_use]
-    pub const fn incomplete_ancestors(self) -> usize {
+    const fn counts(self) -> (usize, u64) {
         match self {
             Self::Launchable {
                 incomplete_ancestors,
+                launchable_nodes,
                 ..
-            }
-            | Self::RootAlreadyCompleted {
+            } => (incomplete_ancestors, launchable_nodes as u64),
+            Self::RootAlreadyCompleted {
                 incomplete_ancestors,
-            } => incomplete_ancestors,
+            } => (incomplete_ancestors, 0),
             Self::RepositoryEmpty
             | Self::NoActiveChanges
             | Self::RootNotFound
             | Self::RootArchived
             | Self::AllTasksCompleted { .. }
-            | Self::DependencyCycle => 0,
+            | Self::DependencyCycle => (0, 0),
         }
+    }
+
+    /// Number of transitive active prerequisites of the selected root that still have
+    /// incomplete tasks (`0` for repo-wide selections or when no prerequisites remain).
+    #[must_use]
+    pub const fn incomplete_ancestors(self) -> usize {
+        self.counts().0
     }
 
     /// Number of incomplete active nodes that a live launch would submit (`0` when blocked).
     #[must_use]
     pub const fn launchable_nodes(self) -> u64 {
-        match self {
-            Self::Launchable {
-                launchable_nodes, ..
-            } => launchable_nodes as u64,
-            Self::RepositoryEmpty
-            | Self::NoActiveChanges
-            | Self::RootNotFound
-            | Self::RootArchived
-            | Self::RootAlreadyCompleted { .. }
-            | Self::AllTasksCompleted { .. }
-            | Self::DependencyCycle => 0,
-        }
+        self.counts().1
     }
 
     /// Human-readable reason explaining why live launch is blocked (`None` when launchable).

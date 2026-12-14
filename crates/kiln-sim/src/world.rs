@@ -533,7 +533,7 @@ pub fn compute_world_digest_hex(world: &SimWorld) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-fn hash_json<T: Serialize>(hasher: &mut blake3::Hasher, value: &T) {
+pub(crate) fn hash_json<T: Serialize>(hasher: &mut blake3::Hasher, value: &T) {
     match serde_json::to_vec(value) {
         Ok(bytes) => {
             hasher.update(&(bytes.len() as u64).to_le_bytes());
@@ -542,5 +542,14 @@ fn hash_json<T: Serialize>(hasher: &mut blake3::Hasher, value: &T) {
         Err(_) => {
             hasher.update(&u64::MAX.to_le_bytes());
         }
+    }
+}
+
+/// Construct a single-repository, single-actor [`kiln_impl_core::Enrollment`].
+#[must_use]
+pub fn single_enrollment(repository: &str, actor: &str) -> kiln_impl_core::Enrollment {
+    kiln_impl_core::Enrollment {
+        repositories: BTreeSet::from([String::from(repository)]),
+        actors: BTreeSet::from([String::from(actor)]),
     }
 }

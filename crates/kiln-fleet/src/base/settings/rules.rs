@@ -144,14 +144,7 @@ pub fn valid_herdr_core_version(version: &str) -> bool {
 /// `[a-z0-9][a-z0-9-]*`, bounded.
 #[must_use]
 pub fn machine_label(value: &str) -> bool {
-    value.len() <= super::MAX_MACHINE_LABEL_BYTES
-        && value
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    kiln_types::is_valid_lowercase_token(value, super::MAX_MACHINE_LABEL_BYTES, true, b"-")
 }
 
 pub(super) fn node_name(value: &str) -> bool {
@@ -181,31 +174,22 @@ pub(super) fn slurm_identifier(value: &str, max_bytes: usize) -> bool {
 }
 
 pub(super) fn slurm_gres_prefix(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= super::MAX_SLURM_GRES_PREFIX_BYTES
-        && value
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_alphanumeric())
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'-' | b'_' | b'.'))
+    value
+        .bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric())
         && !value.ends_with(':')
+        && kiln_types::is_valid_ascii_identifier_with_extra(
+            value,
+            super::MAX_SLURM_GRES_PREFIX_BYTES,
+            b":-_.",
+        )
 }
 
 /// Validate an `hc` saved machine alias (`[A-Za-z0-9][A-Za-z0-9._-]*`, bounded, no `..`).
 #[must_use]
 pub fn valid_herdr_machine_alias(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= super::MAX_HERDR_MACHINE_ALIAS_BYTES
-        && !value.contains("..")
-        && value
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_alphanumeric())
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    !value.contains("..") && slurm_identifier(value, super::MAX_HERDR_MACHINE_ALIAS_BYTES)
 }
 
 pub(super) fn valid_env_key(key: &str) -> bool {

@@ -53,7 +53,13 @@ impl super::Capturer {
     fn load_verification_profile(
         &self,
         work: &kiln_impl_core::ImplementationWork,
-    ) -> Result<(std::path::PathBuf, kiln_implementer::verification::VerificationProfile), String> {
+    ) -> Result<
+        (
+            std::path::PathBuf,
+            kiln_implementer::verification::VerificationProfile,
+        ),
+        String,
+    > {
         let indexed_path = self
             .capture
             .verification_profiles
@@ -67,8 +73,9 @@ impl super::Capturer {
                 .map_err(|error| format!("verification profile is malformed: {error}"))?;
             return Ok((indexed_path, profile));
         }
-        if let Some((configured_path, configured_id, profile)) =
-            self.capture.load_repo_verification_profile(&work.repository)?
+        if let Some((configured_path, configured_id, profile)) = self
+            .capture
+            .load_repo_verification_profile(&work.repository)?
         {
             if configured_id == work.verification_profile {
                 return Ok((configured_path, profile));

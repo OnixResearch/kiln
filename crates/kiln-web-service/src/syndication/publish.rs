@@ -121,6 +121,11 @@ pub fn render_rss(title: &str, link: &str, description: &str, items: &[super::At
     )
 }
 
+const WEEKDAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTH_NAMES: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
 /// RFC 2822 UTC timestamp for an epoch millisecond value.
 #[must_use]
 pub fn rfc2822(ms: u64) -> String {
@@ -128,42 +133,19 @@ pub fn rfc2822(ms: u64) -> String {
     let days = seconds / 86_400;
     let day_seconds = seconds % 86_400;
     let (year, month, day) = civil_from_days(days);
-    let weekday = weekday_name((days + 4) % 7);
-    let month_text = month_name(month);
+    let weekday = usize::try_from((days + 4) % 7)
+        .ok()
+        .and_then(|idx| WEEKDAY_NAMES.get(idx).copied())
+        .unwrap_or("Sat");
+    let month_text = month
+        .checked_sub(1)
+        .and_then(|idx| usize::try_from(idx).ok())
+        .and_then(|idx| MONTH_NAMES.get(idx).copied())
+        .unwrap_or("");
     let hour = day_seconds / 3_600;
     let minute = (day_seconds % 3_600) / 60;
     let second = day_seconds % 60;
     format!("{weekday}, {day:02} {month_text} {year:04} {hour:02}:{minute:02}:{second:02} +0000")
-}
-
-fn weekday_name(index: u64) -> &'static str {
-    match index {
-        0 => "Sun",
-        1 => "Mon",
-        2 => "Tue",
-        3 => "Wed",
-        4 => "Thu",
-        5 => "Fri",
-        _ => "Sat",
-    }
-}
-
-fn month_name(month: u64) -> &'static str {
-    match month {
-        1 => "Jan",
-        2 => "Feb",
-        3 => "Mar",
-        4 => "Apr",
-        5 => "May",
-        6 => "Jun",
-        7 => "Jul",
-        8 => "Aug",
-        9 => "Sep",
-        10 => "Oct",
-        11 => "Nov",
-        12 => "Dec",
-        _ => "",
-    }
 }
 
 /// Render an OPML 2.0 subscription list for repository feeds.

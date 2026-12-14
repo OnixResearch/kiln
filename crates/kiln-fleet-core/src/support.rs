@@ -86,9 +86,7 @@ pub(crate) fn sanitize_control_bounded(trimmed: &str, max_bytes: usize) -> alloc
     clean
 }
 
-pub(crate) fn is_lowercase_commit_hex(value: &str) -> bool {
-    kiln_types::is_hex40(value) || kiln_types::is_hex64(value)
-}
+pub(crate) use kiln_types::is_lowercase_commit_hex;
 
 /// Bounded single-line text: non-empty, within `maximum` bytes, no control
 /// characters and no surrounding whitespace.

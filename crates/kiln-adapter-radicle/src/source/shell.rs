@@ -2,11 +2,10 @@ use std::path::Path;
 use std::str::FromStr;
 
 use git2::{Oid, Repository};
-use kiln_codec::identity_from_bytes;
 use kiln_ci_core::source::{
     GitObjectFormat, GitResolutionFacts, SourceNativeFacts, SourceResolution, validate_resolution,
 };
-use kiln_types::{Alias, ExternalRef};
+use kiln_codec::identity_from_bytes;
 use kiln_provider_api::{
     PortResult, SourceRepositoryBackend, SourceRepositoryObservation, SourceRepositoryPort,
     SourceResolutionObservation,
@@ -16,6 +15,7 @@ use kiln_radicle_source_contract::{
     CONTRACT_SCHEMA_VERSION, FeatureLevel, SignedRefsObservation, SnapshotEvidence, SourceReceipt,
     Verification, admit_receipt,
 };
+use kiln_types::{Alias, ExternalRef};
 use radicle_core::RepoId;
 use radicle_crypto::PublicKey;
 use serde::{Deserialize, Serialize};

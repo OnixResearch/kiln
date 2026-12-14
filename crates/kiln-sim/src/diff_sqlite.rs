@@ -209,7 +209,11 @@ fn build_port_observation(
         nodes.push(build_node_obs(node, state, is_terminal, node_state)?);
     }
     let receipt = if is_terminal {
-        Some(port_ext_ref("lattice", "receipt", "diff-execution-receipt")?)
+        Some(port_ext_ref(
+            "lattice",
+            "receipt",
+            "diff-execution-receipt",
+        )?)
     } else {
         None
     };
@@ -668,7 +672,9 @@ impl PureReferenceBackend {
             target_machine_degraded: is_degraded,
         };
         if admit_mutation(&adm_req, &adm_ctx).is_ok() {
-            self.world.pauses.insert(host.to_owned(), PauseState::Active);
+            self.world
+                .pauses
+                .insert(host.to_owned(), PauseState::Active);
             self.emit_watch(
                 WatchEventKind::Modified,
                 WatchResourceKind::MachineScheduling,
@@ -694,8 +700,7 @@ impl PureReferenceBackend {
                     self.world.finalizers_force_cleared.saturating_add(1);
             }
             if !was_terminal && next.phase.is_terminal() {
-                self.world.finalizers_completed =
-                    self.world.finalizers_completed.saturating_add(1);
+                self.world.finalizers_completed = self.world.finalizers_completed.saturating_add(1);
             }
             self.world.finalizers.insert(attempt_id.to_owned(), next);
             self.emit_watch(
@@ -735,15 +740,15 @@ impl PureReferenceBackend {
             holds: BTreeSet::new(),
             seen_commands: BTreeSet::new(),
         };
-        let run_id =
-            RunId::new(format!("pure-run-{request_id}")).map_err(|err| err.message)?;
+        let run_id = RunId::new(format!("pure-run-{request_id}")).map_err(|err| err.message)?;
         let attempt_id =
             AttemptId::new(format!("pure-attempt-{request_id}")).map_err(|err| err.message)?;
         let provider_profile =
             ProviderProfileId::new("reviewed-lattice").map_err(|err| err.message)?;
         let effect_id =
             EffectId::new(format!("pure-effect-{request_id}")).map_err(|err| err.message)?;
-        let cmd_id = CommandId::new(format!("pure-cmd-{request_id}-0")).map_err(|err| err.message)?;
+        let cmd_id =
+            CommandId::new(format!("pure-cmd-{request_id}-0")).map_err(|err| err.message)?;
         let envelope = CommandEnvelope {
             contract_version: CONTRACT_VERSION_V1,
             command_id: cmd_id,
@@ -1172,7 +1177,9 @@ impl RealSqliteBackend {
 
     fn apply_status(&mut self, status: MachineObservedStatus, now_ms: u64) -> Result<(), String> {
         let host = status.machine.clone();
-        let _ = self.impl_mut()?.fleet_report_machine_status(status, now_ms)?;
+        let _ = self
+            .impl_mut()?
+            .fleet_report_machine_status(status, now_ms)?;
         self.watch_events_emitted = self.watch_events_emitted.saturating_add(1);
         self.refresh_host_drift(&host, now_ms)?;
         Ok(())
@@ -1276,7 +1283,9 @@ impl RealSqliteBackend {
                 .lock()
                 .map_err(|_| String::from("shared port mutex poisoned"))?;
             guard.active_run_key = Some(request_id.to_owned());
-            guard.runs.insert(request_id.to_owned(), PortRunState::default());
+            guard
+                .runs
+                .insert(request_id.to_owned(), PortRunState::default());
         }
         let body = serde_json::to_vec(&serde_json::json!({
             "project_id": SIM_PROJECT_ID,
@@ -1332,12 +1341,7 @@ impl RealSqliteBackend {
         Ok(())
     }
 
-    fn apply_ci_log(
-        &mut self,
-        request_id: &str,
-        stream: &str,
-        bytes: &[u8],
-    ) -> Result<(), String> {
+    fn apply_ci_log(&mut self, request_id: &str, stream: &str, bytes: &[u8]) -> Result<(), String> {
         let (run_id, attempt_id, execution, source_revision, cursor) = {
             let handle = self
                 .ci_handles
@@ -1449,12 +1453,9 @@ impl RealSqliteBackend {
                 }))
                 .map_err(|err| format!("control request encode failed: {err}"))?;
                 let ctrl_target = format!("/api/runs/{run_id}/control");
-                let ctrl_resp = self.engine_mut()?.api(
-                    "POST",
-                    &ctrl_target,
-                    &ctrl_body,
-                    Role::Operator,
-                )?;
+                let ctrl_resp =
+                    self.engine_mut()?
+                        .api("POST", &ctrl_target, &ctrl_body, Role::Operator)?;
                 if ctrl_resp.status != 200 {
                     return Err(format!(
                         "engine cancel run {request_id} failed with {}: {}",
@@ -1482,11 +1483,12 @@ impl RealSqliteBackend {
             DEFAULT_STATUS_STALE_AFTER_MS,
             now_ms,
         )?;
-        let current = reports
-            .get(host)
-            .map_or(MachineDriftState::Unknown {
+        let current = reports.get(host).map_or(
+            MachineDriftState::Unknown {
                 reason: String::from("missing"),
-            }, |r| r.drift.clone());
+            },
+            |r| r.drift.clone(),
+        );
         let changed = self
             .last_drift_states
             .get(host)
@@ -1521,7 +1523,8 @@ impl RealSqliteBackend {
         }
 
         let mut implementer = Implementer::open_wal(&self.impl_db_path, self.enrollment.clone())?;
-        let mut engine = open_engine_with_port(&self.service_profile, Arc::clone(&self.shared_port))?;
+        let mut engine =
+            open_engine_with_port(&self.service_profile, Arc::clone(&self.shared_port))?;
         self.sqlite_reopens = self.sqlite_reopens.saturating_add(1);
 
         let fleet_snap = implementer.fleet_snapshot(now_ms)?;
@@ -1664,7 +1667,7 @@ pub(crate) fn run_paired_backends(
     config: &SimConfig,
     fault: SqliteFaultInjection,
 ) -> Result<(BackendRunResult, BackendRunResult), String> {
-    let enrollment = default_enrollment();
+    let enrollment = crate::world::single_enrollment(SIM_REPO, SIM_ACTOR);
     let mut pure = PureReferenceBackend::new(config, enrollment.clone());
     let mut sqlite = RealSqliteBackend::open_fresh(config, enrollment)?;
 
@@ -1680,7 +1683,14 @@ pub(crate) fn run_paired_backends(
 
     // Seed guaranteed coverage of claims + touched + finalizers + work + CI runs/logs/gates
     // even for short step counts, then run the full seeded chaos schedule.
-    seed_baseline_coverage(config, &mut pure, &mut sqlite, &mut now_ms, &mut next_attempt_seq, &mut next_work_seq)?;
+    seed_baseline_coverage(
+        config,
+        &mut pure,
+        &mut sqlite,
+        &mut now_ms,
+        &mut next_attempt_seq,
+        &mut next_work_seq,
+    )?;
 
     let reopen_step = (config.steps / 2).max(1);
     let mut did_mid_reopen = false;
@@ -1716,9 +1726,21 @@ pub(crate) fn run_paired_backends(
         } else if roll < 86 {
             step_pause_and_taints(&mut pure, &mut sqlite, &mut rng, now_ms)?;
         } else if roll < 96 {
-            step_finalizer(&mut pure, &mut sqlite, &mut rng, now_ms, &mut next_attempt_seq)?;
+            step_finalizer(
+                &mut pure,
+                &mut sqlite,
+                &mut rng,
+                now_ms,
+                &mut next_attempt_seq,
+            )?;
         } else if next_work_seq <= 4 {
-            step_admit_work(&mut pure, &mut sqlite, config.seed, now_ms, &mut next_work_seq)?;
+            step_admit_work(
+                &mut pure,
+                &mut sqlite,
+                config.seed,
+                now_ms,
+                &mut next_work_seq,
+            )?;
         } else {
             step_claim_mutate(&mut pure, &mut sqlite, &mut rng, now_ms)?;
         }
@@ -2061,21 +2083,21 @@ fn step_observed_status(
         (Some(target_rev), spec_gen)
     };
 
-    let mut status = pure
-        .world
-        .observed
-        .get(&host)
-        .cloned()
-        .unwrap_or_else(|| MachineObservedStatus {
-            machine: host.clone(),
-            observed_rev: obs_rev.clone(),
-            observed_generation: obs_gen,
-            system_path: Some(format!(
-                "/nix/store/00000000000000000000000000000000-nixos-{host}"
-            )),
-            conditions: Vec::new(),
-            reported_ms: now_ms,
-        });
+    let mut status =
+        pure.world
+            .observed
+            .get(&host)
+            .cloned()
+            .unwrap_or_else(|| MachineObservedStatus {
+                machine: host.clone(),
+                observed_rev: obs_rev.clone(),
+                observed_generation: obs_gen,
+                system_path: Some(format!(
+                    "/nix/store/00000000000000000000000000000000-nixos-{host}"
+                )),
+                conditions: Vec::new(),
+                reported_ms: now_ms,
+            });
     status.observed_rev = obs_rev;
     status.observed_generation = obs_gen;
     status.reported_ms = now_ms;
@@ -2209,10 +2231,7 @@ fn step_finalizer(
         return Ok(());
     }
 
-    let Some(attempt_id) = active_ids
-        .get(rng.next_usize(active_ids.len()))
-        .cloned()
-    else {
+    let Some(attempt_id) = active_ids.get(rng.next_usize(active_ids.len())).cloned() else {
         return Ok(());
     };
     let Some(state) = pure.world.finalizers.get(&attempt_id).cloned() else {
@@ -2301,13 +2320,6 @@ fn step_admit_work(
     sqlite.apply_admit_work(&spec, now_ms)
 }
 
-fn default_enrollment() -> Enrollment {
-    Enrollment {
-        repositories: BTreeSet::from([String::from(SIM_REPO)]),
-        actors: BTreeSet::from([String::from(SIM_ACTOR)]),
-    }
-}
-
 fn build_operator_work(spec: &OperatorWorkSpec) -> Result<ImplementationWork, String> {
     let mut hasher = blake3::Hasher::new();
     for field in [
@@ -2347,7 +2359,8 @@ fn build_operator_work(spec: &OperatorWorkSpec) -> Result<ImplementationWork, St
         .to_string();
     let verification_profile = ContentId::from_blake3_hex(verification_hex)
         .map_err(|err| format!("verification profile invalid: {}", err.message))?;
-    let priority = u8::try_from(spec.priority).map_err(|_| String::from("priority out of range"))?;
+    let priority =
+        u8::try_from(spec.priority).map_err(|_| String::from("priority out of range"))?;
     let attempts =
         u8::try_from(spec.budget_attempts).map_err(|_| String::from("budget out of range"))?;
 
@@ -2416,7 +2429,8 @@ fn read_engine_log_stream(
     run_id: &str,
     stream: &str,
 ) -> Result<(u64, String), String> {
-    let target = format!("/api/runs/{run_id}/logs?node_id=job&stream={stream}&cursor=0&max_bytes=4096");
+    let target =
+        format!("/api/runs/{run_id}/logs?node_id=job&stream={stream}&cursor=0&max_bytes=4096");
     let resp = engine.api("GET", &target, &[], Role::Viewer)?;
     if resp.status != 200 {
         return Err(format!(

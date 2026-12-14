@@ -198,15 +198,12 @@ impl BasaltSourceAuthority {
     }
 
     fn insert_session(&mut self, live: LiveSourceSession) -> AuthoritySessionId {
-        if self.sessions.len() >= MAX_SOURCE_SESSIONS
-            && let Some(oldest) = self.sessions.keys().next().copied()
-        {
-            self.sessions.remove(&oldest);
-        }
-        let id = self.next_session;
-        self.next_session = self.next_session.saturating_add(1);
-        self.sessions.insert(id, live);
-        AuthoritySessionId(id)
+        AuthoritySessionId(crate::insert_bounded_session(
+            &mut self.sessions,
+            &mut self.next_session,
+            MAX_SOURCE_SESSIONS,
+            live,
+        ))
     }
 
     fn map_token_error(error: &TokenError) -> SourceDenialReason {

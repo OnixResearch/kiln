@@ -18,8 +18,8 @@ use bounded_exec::{
     OutcomePolicy, RunRequest, TerminationScope,
 };
 use kiln_ci_core::source::valid_jujutsu_change_id;
-use kiln_types::{CoreResult, Diagnostic};
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
+use kiln_types::{CoreResult, Diagnostic};
 use serde::{Deserialize, Serialize};
 
 /// Exact Git commit SHA length in lowercase hexadecimal characters.
@@ -305,28 +305,39 @@ fn is_lower_hex(value: &str, expected_len: usize) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-/// Pure: validate an exact 40-char lowercase hex Git commit SHA.
-pub fn validate_commit_sha(sha: &str) -> CoreResult<()> {
-    if !is_lower_hex(sha, COMMIT_ID_HEX) {
-        return Err(diagnostic(
-            "commit_sha_invalid",
-            "merge_train.commit_sha",
-            "expected a 40-character lowercase hexadecimal Git commit SHA",
-        ));
+fn validate_lower_hex_field(
+    value: &str,
+    expected_len: usize,
+    code: &str,
+    field: &str,
+    message: &str,
+) -> CoreResult<()> {
+    if !is_lower_hex(value, expected_len) {
+        return Err(diagnostic(code, field, message));
     }
     Ok(())
 }
 
+/// Pure: validate an exact 40-char lowercase hex Git commit SHA.
+pub fn validate_commit_sha(sha: &str) -> CoreResult<()> {
+    validate_lower_hex_field(
+        sha,
+        COMMIT_ID_HEX,
+        "commit_sha_invalid",
+        "merge_train.commit_sha",
+        "expected a 40-character lowercase hexadecimal Git commit SHA",
+    )
+}
+
 /// Pure: validate an exact 128-char lowercase hex `jj` operation ID.
 pub fn validate_operation_id(op: &str) -> CoreResult<()> {
-    if !is_lower_hex(op, OPERATION_ID_HEX) {
-        return Err(diagnostic(
-            "operation_id_invalid",
-            "merge_train.operation_id",
-            "expected a 128-character lowercase hexadecimal jj operation ID",
-        ));
-    }
-    Ok(())
+    validate_lower_hex_field(
+        op,
+        OPERATION_ID_HEX,
+        "operation_id_invalid",
+        "merge_train.operation_id",
+        "expected a 128-character lowercase hexadecimal jj operation ID",
+    )
 }
 
 /// Pure: validate an exact revision identifier (40-char Git commit SHA or 32-char `jj` change ID).
@@ -352,18 +363,20 @@ pub fn revset_for_exact_revision(rev: &str) -> CoreResult<String> {
     }
 }
 
+fn is_bounded_git_token(value: &str, extra_bytes: &[u8]) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_IDENTIFIER_BYTES
+        && !value.starts_with('-')
+        && !value.ends_with('.')
+        && !value.contains("..")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || extra_bytes.contains(&b))
+}
+
 /// Pure: validate a Git remote name.
 pub fn validate_remote_name(remote: &str) -> CoreResult<()> {
-    if remote.is_empty()
-        || remote.len() > MAX_IDENTIFIER_BYTES
-        || remote.starts_with('-')
-        || remote.starts_with('.')
-        || remote.ends_with('.')
-        || remote.contains("..")
-        || !remote
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
+    if remote.starts_with('.') || !is_bounded_git_token(remote, b"-_.") {
         return Err(diagnostic(
             "remote_name_invalid",
             "merge_train.remote_name",
@@ -376,19 +389,12 @@ pub fn validate_remote_name(remote: &str) -> CoreResult<()> {
 /// Pure: validate a Merge Train target branch name and enforce default protection
 /// against targeting `"main"` or `"master"`.
 pub fn validate_branch_name(branch: &str, allow_protected_target_override: bool) -> CoreResult<()> {
-    if branch.is_empty()
-        || branch.len() > MAX_IDENTIFIER_BYTES
-        || branch.starts_with('-')
+    if !is_bounded_git_token(branch, b"-_./")
         || branch.starts_with('/')
         || branch.ends_with('/')
-        || branch.ends_with('.')
         || branch.ends_with(".lock")
-        || branch.contains("..")
         || branch.contains("//")
         || branch.contains("@{")
-        || !branch
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
     {
         return Err(diagnostic(
             "target_branch_invalid",

@@ -14,12 +14,12 @@ pub fn mirror_claim_via_port(
     };
     let issue_ref = kiln_types::ExternalRef::new("linear", "issue", &plan.issue_identifier)
         .map_err(|_| {
-        crate::domain(
-            "linear_mirror_identifier",
-            "issue_identifier",
-            "Linear issue identifier could not be encoded as ExternalRef",
-        )
-    })?;
+            crate::domain(
+                "linear_mirror_identifier",
+                "issue_identifier",
+                "Linear issue identifier could not be encoded as ExternalRef",
+            )
+        })?;
     let mut is_state_updated = false;
     if let Some(target_state) = plan.target_state {
         let transition = kiln_provider_api::issue_tracker::IssueStateTransition {

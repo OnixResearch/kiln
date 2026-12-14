@@ -241,7 +241,10 @@ fn resolve_changed_paths(
     }
 }
 
-fn discover_repo_build_graph(repository_path: &std::path::Path, revision: &str) -> Option<BuildGraph> {
+fn discover_repo_build_graph(
+    repository_path: &std::path::Path,
+    revision: &str,
+) -> Option<BuildGraph> {
     let repository = git2::Repository::open(repository_path).ok()?;
     let tree = kiln_review_service::monorepo::manifest_tree(&repository, revision).ok()?;
     for facts in [
@@ -413,8 +416,12 @@ pub(crate) fn build_admitted_step_tracker(
         capability_tier,
         steps: selected_nodes,
     };
-    let admitted_selected = admit_step_plan(&selected_plan, None)
-        .map_err(|err| format!("selected step plan admission failed ({}): {}", err.code, err.message))?;
+    let admitted_selected = admit_step_plan(&selected_plan, None).map_err(|err| {
+        format!(
+            "selected step plan admission failed ({}): {}",
+            err.code, err.message
+        )
+    })?;
     let execution_order = admitted_selected
         .topological_order()
         .iter()
@@ -450,26 +457,25 @@ pub enum JobTriageAction {
 }
 
 impl JobTriageAction {
+    const fn label_and_spec(&self) -> (&'static str, &RepairWorkSpec) {
+        match self {
+            Self::AutoRetry { spec, .. } => ("auto_retry", spec),
+            Self::AutoRebase { spec } => ("auto_rebase", spec),
+            Self::DispatchRepairWork(spec) => ("dispatch_repair_work", spec),
+            Self::Escalate { spec, .. } => ("escalate", spec),
+        }
+    }
+
     /// Fixed worker-owned classification tag suitable for safe diagnostics.
     #[must_use]
     pub const fn kind_label(&self) -> &'static str {
-        match self {
-            Self::AutoRetry { .. } => "auto_retry",
-            Self::AutoRebase { .. } => "auto_rebase",
-            Self::DispatchRepairWork(_) => "dispatch_repair_work",
-            Self::Escalate { .. } => "escalate",
-        }
+        self.label_and_spec().0
     }
 
     /// Underlying deterministic [`RepairWorkSpec`] produced by failure triage.
     #[must_use]
     pub const fn spec(&self) -> &RepairWorkSpec {
-        match self {
-            Self::AutoRetry { spec, .. }
-            | Self::AutoRebase { spec }
-            | Self::DispatchRepairWork(spec)
-            | Self::Escalate { spec, .. } => spec,
-        }
+        self.label_and_spec().1
     }
 }
 

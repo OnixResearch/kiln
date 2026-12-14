@@ -374,17 +374,18 @@ mod tests {
     #[test]
     fn iroh_peer_auth_enforces_verified_transport_and_rejects_header_spoofing() -> Result<(), String>
     {
-        let endpoint_a =
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let endpoint_unknown =
-            "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let endpoint_a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let endpoint_unknown = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
         let id_a = kiln_fleet_core::iroh_peer::IrohEndpointId::parse_hex(endpoint_a)
             .map_err(|err| err.to_string())?;
         let id_unknown = kiln_fleet_core::iroh_peer::IrohEndpointId::parse_hex(endpoint_unknown)
             .map_err(|err| err.to_string())?;
         let mut doc = crate::config::tests_fixture_for_cli();
         let obj = doc.as_object_mut().ok_or("fixture must be a JSON object")?;
-        obj.insert("transport_policy".to_owned(), serde_json::json!("iroh_only"));
+        obj.insert(
+            "transport_policy".to_owned(),
+            serde_json::json!("iroh_only"),
+        );
         obj.insert(
             "iroh_peers".to_owned(),
             serde_json::json!({ endpoint_a: "aspen3" }),
@@ -396,12 +397,8 @@ mod tests {
         let tailscale_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, 10));
         let public_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 7));
         let loopback_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
-        let plain_req = crate::http::Request::new(
-            "GET".to_owned(),
-            "/metrics".to_owned(),
-            None,
-            Vec::new(),
-        );
+        let plain_req =
+            crate::http::Request::new("GET".to_owned(), "/metrics".to_owned(), None, Vec::new());
 
         // Verified out-of-band Iroh transport context in allowlist succeeds.
         let verified_ctx = super::TransportPeerContext::iroh(
@@ -438,7 +435,10 @@ mod tests {
             )
             .err()
             .ok_or("spoofed x-iroh-endpoint-id header over plain TCP must be rejected")?;
-        assert!(spoof_err.contains("unverified"), "unexpected error: {spoof_err}");
+        assert!(
+            spoof_err.contains("unverified"),
+            "unexpected error: {spoof_err}"
+        );
 
         // Mismatched header alongside a verified Iroh peer fails closed.
         let mut mismatch_req = plain_req.clone();

@@ -23,35 +23,40 @@ const FOREIGN_RID: &str = "rad:zForeignRepository";
 const FIXTURE_SECRET: &str = "0101010101010101010101010101010101010101010101010101010101010101";
 const ZERO_SECRET: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
-fn external(provider: &str, kind: &str, id: &str) -> ExternalRef {
+pub(crate) fn external(provider: &str, kind: &str, id: &str) -> ExternalRef {
     ExternalRef::new(provider, kind, id).unwrap_or_else(|_| unreachable!())
 }
 
-fn declaration() -> SecretSpecDeclaration {
-    super::profile::fixture_declaration()
-}
-
-fn executable() -> PinnedSecretSpecExecutable {
-    PinnedSecretSpecExecutable {
-        path: PathBuf::from(PINNED_SECRETSPEC_EXECUTABLE_PATH),
-        blake3: PINNED_SECRETSPEC_EXECUTABLE_BLAKE3.to_string(),
-        version: PINNED_SECRETSPEC_VERSION.to_string(),
-    }
-}
-
-fn profile() -> RadicleStatusProfile {
-    RadicleStatusProfile::pinned(
-        BTreeSet::from([ALLOWED_RID.to_string()]),
+pub(crate) fn fixture_profile_inputs(
+    allowed_rid: &str,
+    secret: &str,
+) -> (
+    BTreeSet<String>,
+    ExternalRef,
+    SecretSpecDeclaration,
+    PinnedSecretSpecExecutable,
+) {
+    (
+        BTreeSet::from([allowed_rid.to_string()]),
         external(
             "radicle",
             "node",
-            ResolvedSigner::from_resolved_secret(FIXTURE_SECRET)
+            ResolvedSigner::from_resolved_secret(secret)
                 .unwrap_or_else(|_| unreachable!())
                 .public_key(),
         ),
-        declaration(),
-        executable(),
+        super::profile::fixture_declaration(),
+        PinnedSecretSpecExecutable {
+            path: PathBuf::from(PINNED_SECRETSPEC_EXECUTABLE_PATH),
+            blake3: PINNED_SECRETSPEC_EXECUTABLE_BLAKE3.to_string(),
+            version: PINNED_SECRETSPEC_VERSION.to_string(),
+        },
     )
+}
+
+fn profile() -> RadicleStatusProfile {
+    let (rids, node, decl, exec) = fixture_profile_inputs(ALLOWED_RID, FIXTURE_SECRET);
+    RadicleStatusProfile::pinned(rids, node, decl, exec)
 }
 
 fn plan(repository: &str) -> StatusPlan {
@@ -270,7 +275,7 @@ fn malformed_and_zero_signers_are_rejected() {
 #[test]
 fn empty_resolution_reason_fails_before_executable_access() {
     let resolver = SignerResolver::new(
-        declaration(),
+        super::profile::fixture_declaration(),
         PathBuf::from("/path/does/not/exist"),
         PINNED_SECRETSPEC_EXECUTABLE_BLAKE3.to_string(),
     );
@@ -292,7 +297,7 @@ fn production_profile_rejects_executable_substitution() {
 fn executable_identity_drift_fails_closed() {
     let temporary = tempfile::NamedTempFile::new().unwrap_or_else(|_| unreachable!());
     let resolver = SignerResolver::new(
-        declaration(),
+        super::profile::fixture_declaration(),
         temporary.path().to_path_buf(),
         PINNED_SECRETSPEC_EXECUTABLE_BLAKE3.to_string(),
     );

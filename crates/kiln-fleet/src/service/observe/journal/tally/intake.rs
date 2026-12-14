@@ -25,7 +25,7 @@ pub(super) fn validate_metric_sample(
     value: bounded_observability_core::model::MetricValue,
     labels: &[(&str, &str)],
 ) -> Result<super::model::MetricKind, super::model::MetricRecordError> {
-    if !super::model::valid_metric_name(metric) {
+    if !super::model::valid_tally_name(metric, super::super::policy::MAX_METRIC_NAME_BYTES, b':') {
         return Err(super::model::MetricRecordError::InvalidMetricName);
     }
     let kind = match value {
@@ -54,7 +54,7 @@ pub(super) fn prepare_metric_labels(
     let mut drafts = Vec::with_capacity(labels.len());
     let mut seen_keys = Vec::with_capacity(labels.len());
     for &(key, raw_value) in labels {
-        if !super::model::valid_label_name(key) {
+        if !super::model::valid_tally_name(key, super::super::policy::MAX_LOG_NAME_BYTES, b'-') {
             return Err(super::model::MetricRecordError::InvalidLabelName);
         }
         if seen_keys.contains(&key) {

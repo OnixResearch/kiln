@@ -9,8 +9,8 @@ use git2::{ObjectType, Oid, Repository, Tree};
 use kiln_ci_core::source::{
     GitEntryKind, GitSnapshotEntry, GitSnapshotLimits, build_git_snapshot_manifest,
 };
-use kiln_types::ExternalRef;
 use kiln_provider_api::{PortFailure, PortResult};
+use kiln_types::ExternalRef;
 
 use super::error::{domain, git_failure, platform_bound_failure};
 use super::profile::RadicleSourceProfile;

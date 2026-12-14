@@ -141,32 +141,43 @@ pub struct Response {
 }
 
 impl Response {
-    #[must_use]
-    pub const fn new(status: u16, body: serde_json::Value) -> Self {
+    const fn build(
+        status: u16,
+        body: serde_json::Value,
+        html: Option<String>,
+        text: Option<String>,
+        sse: Option<String>,
+        location: Option<String>,
+        etag: Option<String>,
+    ) -> Self {
         Self {
             status,
             body,
-            html: None,
-            text: None,
-            sse: None,
-            location: None,
-            etag: None,
+            html,
+            text,
+            sse,
+            location,
+            etag,
             extra_headers: Vec::new(),
         }
     }
 
     #[must_use]
+    pub const fn new(status: u16, body: serde_json::Value) -> Self {
+        Self::build(status, body, None, None, None, None, None)
+    }
+
+    #[must_use]
     pub fn not_modified(etag: impl Into<String>) -> Self {
-        Self {
-            status: 304,
-            body: serde_json::Value::Null,
-            html: None,
-            text: None,
-            sse: None,
-            location: None,
-            etag: Some(etag.into()),
-            extra_headers: Vec::new(),
-        }
+        Self::build(
+            304,
+            serde_json::Value::Null,
+            None,
+            None,
+            None,
+            None,
+            Some(etag.into()),
+        )
     }
 
     #[must_use]
@@ -183,58 +194,54 @@ impl Response {
 
     #[must_use]
     pub const fn html(status: u16, document: String) -> Self {
-        Self {
+        Self::build(
             status,
-            body: serde_json::Value::Null,
-            html: Some(document),
-            text: None,
-            sse: None,
-            location: None,
-            etag: None,
-            extra_headers: Vec::new(),
-        }
+            serde_json::Value::Null,
+            Some(document),
+            None,
+            None,
+            None,
+            None,
+        )
     }
 
     #[must_use]
     pub const fn redirect(location: String, document: String) -> Self {
-        Self {
-            status: 303,
-            body: serde_json::Value::Null,
-            html: Some(document),
-            text: None,
-            sse: None,
-            location: Some(location),
-            etag: None,
-            extra_headers: Vec::new(),
-        }
+        Self::build(
+            303,
+            serde_json::Value::Null,
+            Some(document),
+            None,
+            None,
+            Some(location),
+            None,
+        )
     }
 
     #[must_use]
     pub const fn text(status: u16, body: String) -> Self {
-        Self {
+        Self::build(
             status,
-            body: serde_json::Value::Null,
-            html: None,
-            text: Some(body),
-            sse: None,
-            location: None,
-            etag: None,
-            extra_headers: Vec::new(),
-        }
+            serde_json::Value::Null,
+            None,
+            Some(body),
+            None,
+            None,
+            None,
+        )
     }
 
     #[must_use]
     pub const fn sse(body: String) -> Self {
-        Self {
-            status: 200,
-            body: serde_json::Value::Null,
-            html: None,
-            text: None,
-            sse: Some(body),
-            location: None,
-            etag: None,
-            extra_headers: Vec::new(),
-        }
+        Self::build(
+            200,
+            serde_json::Value::Null,
+            None,
+            None,
+            Some(body),
+            None,
+            None,
+        )
     }
 
     #[must_use]

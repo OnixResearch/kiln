@@ -3,7 +3,7 @@
 #[test]
 fn parses_approvals_and_approve_accepted() {
     assert_eq!(
-        super::super::decode::review::parse_approvals(&super::args(&[])),
+        super::super::decode::parse_simple_get(&super::args(&[]), "/v1/approvals"),
         Ok(super::super::args::ParsedRequest {
             server: None,
             method: "GET",
@@ -99,20 +99,23 @@ fn parses_approve_rejected_and_rejects_invalid_inputs() {
 
 #[test]
 fn parses_remediate_plan_nix_build() {
-    let nix_build = super::super::decode::review::parse_remediate_plan(&super::args(&[
-        "--repo",
-        "OnixResearch/kiln",
-        "--branch",
-        "main",
-        "--rev",
-        "abc123",
-        "--candidate",
-        "cand-9",
-        "--summary",
-        "clippy failed",
-        "--attr",
-        "packages.x86_64-linux.kiln",
-    ]));
+    let nix_build = super::super::decode::review::parse_remediate_request(
+        &super::args(&[
+            "--repo",
+            "OnixResearch/kiln",
+            "--branch",
+            "main",
+            "--rev",
+            "abc123",
+            "--candidate",
+            "cand-9",
+            "--summary",
+            "clippy failed",
+            "--attr",
+            "packages.x86_64-linux.kiln",
+        ]),
+        "/v1/remediate/plan",
+    );
     assert_eq!(
         nix_build,
         Ok(super::super::args::ParsedRequest {
@@ -139,18 +142,21 @@ fn parses_remediate_plan_nix_build() {
 
 #[test]
 fn parses_remediate_plan_nix_eval() {
-    let nix_eval = super::super::decode::review::parse_remediate_plan(&super::args(&[
-        "--repo",
-        "OnixResearch/kiln",
-        "--branch",
-        "main",
-        "--rev",
-        "abc123",
-        "--candidate",
-        "cand-11",
-        "--summary",
-        "flake eval failed",
-    ]));
+    let nix_eval = super::super::decode::review::parse_remediate_request(
+        &super::args(&[
+            "--repo",
+            "OnixResearch/kiln",
+            "--branch",
+            "main",
+            "--rev",
+            "abc123",
+            "--candidate",
+            "cand-11",
+            "--summary",
+            "flake eval failed",
+        ]),
+        "/v1/remediate/plan",
+    );
     assert_eq!(
         nix_eval,
         Ok(super::super::args::ParsedRequest {
@@ -173,22 +179,25 @@ fn parses_remediate_plan_nix_eval() {
 
 #[test]
 fn parses_remediate_plan_deploy_guard() {
-    let deploy_guard = super::super::decode::review::parse_remediate_plan(&super::args(&[
-        "--repo",
-        "OnixResearch/onix-core",
-        "--branch",
-        "main",
-        "--rev",
-        "def456",
-        "--candidate",
-        "cand-10",
-        "--summary",
-        "systemd unit degraded",
-        "--host",
-        "aspen1",
-        "--failed-check",
-        "kiln-fleet.service",
-    ]));
+    let deploy_guard = super::super::decode::review::parse_remediate_request(
+        &super::args(&[
+            "--repo",
+            "OnixResearch/onix-core",
+            "--branch",
+            "main",
+            "--rev",
+            "def456",
+            "--candidate",
+            "cand-10",
+            "--summary",
+            "systemd unit degraded",
+            "--host",
+            "aspen1",
+            "--failed-check",
+            "kiln-fleet.service",
+        ]),
+        "/v1/remediate/plan",
+    );
     assert_eq!(
         deploy_guard,
         Ok(super::super::args::ParsedRequest {

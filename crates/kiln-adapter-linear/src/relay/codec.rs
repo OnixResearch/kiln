@@ -120,20 +120,15 @@ pub(super) fn decode_graphql_envelope(
     bytes: &[u8],
     operation: &str,
 ) -> kiln_provider_api::PortResult<serde_json::Value> {
-    if bytes.is_empty() || bytes.len() > crate::intake::MAX_RESPONSE_BYTES {
-        return Err(crate::domain(
+    crate::intake::wire::decode_json_bytes(
+        bytes,
+        (
             "linear_mirror_response_bound",
-            "response",
-            &format!("Linear {operation} response is empty or exceeds bound"),
-        ));
-    }
-    serde_json::from_slice(bytes).map_err(|_| {
-        crate::domain(
             "linear_mirror_response_json",
-            "response",
-            &format!("Linear {operation} response is not valid JSON"),
-        )
-    })
+        ),
+        "response",
+        &format!("Linear {operation} response"),
+    )
 }
 
 pub(super) fn envelope_object<'a>(

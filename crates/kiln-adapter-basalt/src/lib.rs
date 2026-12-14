@@ -280,6 +280,23 @@ impl std::fmt::Debug for BasaltAuthority {
     }
 }
 
+pub(crate) fn insert_bounded_session<T>(
+    sessions: &mut BTreeMap<u64, T>,
+    next_session: &mut u64,
+    limit: usize,
+    live: T,
+) -> u64 {
+    if sessions.len() >= limit
+        && let Some(oldest) = sessions.keys().next().copied()
+    {
+        sessions.remove(&oldest);
+    }
+    let id = *next_session;
+    *next_session = next_session.saturating_add(1);
+    sessions.insert(id, live);
+    id
+}
+
 impl BasaltAuthority {
     /// Build a verified UCAN authority adapter.
     ///
@@ -487,15 +504,12 @@ impl BasaltAuthority {
     }
 
     fn insert_session(&mut self, live: LiveSession) -> u64 {
-        if self.sessions.len() >= MAX_AUTHORITY_SESSIONS
-            && let Some(oldest) = self.sessions.keys().next().copied()
-        {
-            self.sessions.remove(&oldest);
-        }
-        let id = self.next_session;
-        self.next_session = self.next_session.saturating_add(1);
-        self.sessions.insert(id, live);
-        id
+        insert_bounded_session(
+            &mut self.sessions,
+            &mut self.next_session,
+            MAX_AUTHORITY_SESSIONS,
+            live,
+        )
     }
 
     fn record(&mut self, decision: AuthorityDecision) -> AuthorityDecision {
@@ -715,9 +729,7 @@ fn basalt_request(
     }
 }
 
-const fn basalt_operation(
-    operation: kiln_impl_core::authority::ProtectedOperation,
-) -> Operation {
+const fn basalt_operation(operation: kiln_impl_core::authority::ProtectedOperation) -> Operation {
     use kiln_impl_core::authority::ProtectedOperation as Protected;
     match operation {
         Protected::ClaimAcquire => Operation::ClaimAcquire,
@@ -765,9 +777,7 @@ fn valid_operator_text(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiln_impl_core::authority::{
-        AUTHORITY_DIGEST_BYTES, ProtectedOperation, coverage,
-    };
+    use kiln_impl_core::authority::{AUTHORITY_DIGEST_BYTES, ProtectedOperation, coverage};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use ucan::token::DenyUnknownCaveats;

@@ -767,15 +767,30 @@ fn reload_step_dir(
                             file: label.clone(),
                             reason: "invalid channel byte",
                         })?;
-                    let sequence = LogSequence::new(read_le_u64(header, 2, &label)?);
-                    let offset = LogOffset::new(read_le_u64(header, 10, &label)?);
-                    let payload_len =
-                        usize::try_from(read_le_u32(header, 18, &label)?).map_err(|_| {
-                            StepLogPersistenceError::CorruptSegment {
-                                file: label.clone(),
-                                reason: "chunk length exceeds addressable range",
-                            }
-                        })?;
+                    let sequence = LogSequence::new(u64::from_le_bytes(read_le_bytes(
+                        header,
+                        2,
+                        &label,
+                        "truncated u64 field",
+                    )?));
+                    let offset = LogOffset::new(u64::from_le_bytes(read_le_bytes(
+                        header,
+                        10,
+                        &label,
+                        "truncated u64 field",
+                    )?));
+                    let payload_len = usize::try_from(u32::from_le_bytes(read_le_bytes(
+                        header,
+                        18,
+                        &label,
+                        "truncated u32 field",
+                    )?))
+                    .map_err(|_| {
+                        StepLogPersistenceError::CorruptSegment {
+                            file: label.clone(),
+                            reason: "chunk length exceeds addressable range",
+                        }
+                    })?;
                     if payload_len == 0 || payload_len > MAX_LOG_CHUNK_BYTES {
                         return Err(StepLogPersistenceError::CorruptSegment {
                             file: label,
@@ -838,7 +853,12 @@ fn reload_step_dir(
                             reason: "completion BLAKE3 checksum mismatch",
                         });
                     }
-                    let final_sequence = LogSequence::new(read_le_u64(signed, 1, &label)?);
+                    let final_sequence = LogSequence::new(u64::from_le_bytes(read_le_bytes(
+                        signed,
+                        1,
+                        &label,
+                        "truncated u64 field",
+                    )?));
                     if book.next_sequence(&key)? != final_sequence {
                         return Err(StepLogPersistenceError::CorruptSegment {
                             file: label,
@@ -916,30 +936,22 @@ fn replay_redacted_chunk(
     Ok(())
 }
 
-fn read_le_u64(slice: &[u8], start: usize, label: &str) -> Result<u64, StepLogPersistenceError> {
-    let end = start.saturating_add(8);
+fn read_le_bytes<const N: usize>(
+    slice: &[u8],
+    start: usize,
+    label: &str,
+    reason: &'static str,
+) -> Result<[u8; N], StepLogPersistenceError> {
+    let end = start.saturating_add(N);
     let raw = slice
         .get(start..end)
         .ok_or_else(|| StepLogPersistenceError::CorruptSegment {
             file: label.to_owned(),
-            reason: "truncated u64 field",
+            reason,
         })?;
-    let mut array = [0_u8; 8];
+    let mut array = [0_u8; N];
     array.copy_from_slice(raw);
-    Ok(u64::from_le_bytes(array))
-}
-
-fn read_le_u32(slice: &[u8], start: usize, label: &str) -> Result<u32, StepLogPersistenceError> {
-    let end = start.saturating_add(4);
-    let raw = slice
-        .get(start..end)
-        .ok_or_else(|| StepLogPersistenceError::CorruptSegment {
-            file: label.to_owned(),
-            reason: "truncated u32 field",
-        })?;
-    let mut array = [0_u8; 4];
-    array.copy_from_slice(raw);
-    Ok(u32::from_le_bytes(array))
+    Ok(array)
 }
 
 fn io_error(operation: &'static str, error: &std::io::Error) -> StepLogPersistenceError {

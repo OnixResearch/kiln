@@ -142,12 +142,7 @@ fn is_allowed_option(command: &str, key: &str) -> bool {
         "watch" => key == "--run",
         "shadow-status" => matches!(
             key,
-            "--project"
-                | "--repo"
-                | "--revision"
-                | "--dry-run"
-                | "--execute"
-                | "--token-file"
+            "--project" | "--repo" | "--revision" | "--dry-run" | "--execute" | "--token-file"
         ),
         "logs" => matches!(key, "--run" | "--follow"),
         "cancel" | "retry" => matches!(key, "--run" | "--request-id"),
@@ -178,10 +173,18 @@ fn dispatch_command(
     match command {
         "preview" => super::ops::handlers::run_preview(client, options),
         "dispatch" => super::ops::handlers::run_dispatch(client, options),
-        "dispatch-list" => super::ops::handlers::run_dispatch_list(client, options),
+        "dispatch-list" => super::ops::handlers::run_list_query(
+            client,
+            options,
+            super::ops::queries::dispatch_list_path,
+        ),
         "dispatch-rollup" => super::ops::handlers::run_dispatch_rollup(client, options),
         "fanout" => super::ops::handlers::run_fanout(client, options),
-        "fanout-list" => super::ops::handlers::run_fanout_list(client, options),
+        "fanout-list" => super::ops::handlers::run_list_query(
+            client,
+            options,
+            super::ops::queries::fanout_list_path,
+        ),
         "fanout-status" | "fanout-rollup" | "fanout-watch" | "fanout-pause" | "fanout-continue"
         | "fanout-cancel" => super::ops::handlers::run_fanout_action(client, command, options),
         "review-submit" => super::actions::run_review_submit(client, options),

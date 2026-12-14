@@ -17,7 +17,7 @@
 // r[impl kiln.storage.fleet_row_delta]
 // r[impl kiln.storage.web_batched_log_ingest]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,9 +28,8 @@ use std::time::Instant;
 use base64::Engine as _;
 use kiln_build_graph::compute_affected_slice;
 use kiln_ci_core::ci_scheduler::{
-    CapabilityTier, StepEffectKind, StepInputBinding, StepInputSource, StepNode,
-    StepOutputBinding, StepPlan, StepPropertySchema, StepPropertyType, StepPropertyValue,
-    admit_step_plan,
+    CapabilityTier, StepEffectKind, StepInputBinding, StepInputSource, StepNode, StepOutputBinding,
+    StepPlan, StepPropertySchema, StepPropertyType, StepPropertyValue, admit_step_plan,
 };
 use kiln_ci_core::domain::Outcome as CiOutcome;
 use kiln_ci_core::monorepo::{BuildGraph, Package};
@@ -43,7 +42,6 @@ use kiln_ci_core::workflow::{
 use kiln_fleet_core::claims::{ClaimCommand, ClaimOutcome, FleetAgent, default_lease_for};
 use kiln_fleet_core::scope::parse_scope;
 use kiln_http_shell::watch_hub::{WatchHub, WatchHubConfig, WatchItem, WatchTryRecvError};
-use kiln_impl_core::Enrollment;
 use kiln_implementer::{DualWriteMode, Implementer};
 use kiln_provider_api::{PortFailure, PortResult, WorkflowPort};
 use kiln_sim::fixture::{
@@ -235,10 +233,16 @@ impl BenchCohort {
         }
         let c = &self.workloads.claims;
         if !(16..=1024).contains(&c.existing_claims) {
-            return Err(format!("claims.existing_claims out of range: {}", c.existing_claims));
+            return Err(format!(
+                "claims.existing_claims out of range: {}",
+                c.existing_claims
+            ));
         }
         if !(8..=512).contains(&c.operation_cycles) {
-            return Err(format!("claims.operation_cycles out of range: {}", c.operation_cycles));
+            return Err(format!(
+                "claims.operation_cycles out of range: {}",
+                c.operation_cycles
+            ));
         }
         if !(1..=16).contains(&c.touched_paths_per_cycle) {
             return Err(format!(
@@ -263,7 +267,10 @@ impl BenchCohort {
             ));
         }
         if !(64..=4096).contains(&l.chunk_bytes) {
-            return Err(format!("log_ingest.chunk_bytes out of range: {}", l.chunk_bytes));
+            return Err(format!(
+                "log_ingest.chunk_bytes out of range: {}",
+                l.chunk_bytes
+            ));
         }
         if l.batch_commit_chunks != LOG_BATCH_COMMIT_CHUNKS {
             return Err(format!(
@@ -273,7 +280,9 @@ impl BenchCohort {
 
         let s = &self.workloads.sse_fanout;
         if s.subscriber_tiers.is_empty() {
-            return Err(String::from("sse_fanout.subscriber_tiers must be non-empty"));
+            return Err(String::from(
+                "sse_fanout.subscriber_tiers must be non-empty",
+            ));
         }
         let mut prev = 0_usize;
         for &tier in &s.subscriber_tiers {
@@ -291,7 +300,10 @@ impl BenchCohort {
             ));
         }
         if !(32..=4096).contains(&s.payload_bytes) {
-            return Err(format!("sse_fanout.payload_bytes out of range: {}", s.payload_bytes));
+            return Err(format!(
+                "sse_fanout.payload_bytes out of range: {}",
+                s.payload_bytes
+            ));
         }
 
         let a = &self.workloads.affected_slice;
@@ -308,12 +320,18 @@ impl BenchCohort {
             ));
         }
         if !(8..=512).contains(&a.iterations) {
-            return Err(format!("affected_slice.iterations out of range: {}", a.iterations));
+            return Err(format!(
+                "affected_slice.iterations out of range: {}",
+                a.iterations
+            ));
         }
 
         let r = &self.workloads.snapshot_reads;
         if !(8..=128).contains(&r.seed_chunks) {
-            return Err(format!("snapshot_reads.seed_chunks out of range: {}", r.seed_chunks));
+            return Err(format!(
+                "snapshot_reads.seed_chunks out of range: {}",
+                r.seed_chunks
+            ));
         }
         if !(64..=100_000).contains(&r.read_iterations) {
             return Err(format!(
@@ -510,7 +528,10 @@ fn elapsed_ns(start: Instant) -> u64 {
 }
 
 fn is_hex64(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn verify_report_json(raw_json: &str) -> Result<BenchmarkReport, String> {
@@ -541,7 +562,10 @@ fn verify_report_json(raw_json: &str) -> Result<BenchmarkReport, String> {
         ));
     }
     if report.verdict != "PASS" {
-        return Err(format!("benchmark verdict is not PASS: {:?}", report.verdict));
+        return Err(format!(
+            "benchmark verdict is not PASS: {:?}",
+            report.verdict
+        ));
     }
     if report.claims.sqlite_journal_mode != "wal"
         || report.claims.ops_per_sec <= 0.0
@@ -613,7 +637,9 @@ fn verify_report_json(raw_json: &str) -> Result<BenchmarkReport, String> {
         || report.claims.p50_us > report.claims.p99_us
         || report.log_ingest.p50_us > report.log_ingest.p99_us
     {
-        return Err(String::from("build_profile or latency percentile invariants failed"));
+        return Err(String::from(
+            "build_profile or latency percentile invariants failed",
+        ));
     }
     let neg = &report.storage_negative_checks;
     if !(neg.legacy_migration_backfill_ok
@@ -624,13 +650,6 @@ fn verify_report_json(raw_json: &str) -> Result<BenchmarkReport, String> {
         return Err(String::from("storage_negative_checks failed"));
     }
     Ok(report)
-}
-
-fn default_enrollment() -> Enrollment {
-    Enrollment {
-        repositories: BTreeSet::from([String::from(BENCH_REPO)]),
-        actors: BTreeSet::from([String::from(BENCH_COORDINATOR)]),
-    }
 }
 
 fn bench_agent(idx: usize) -> FleetAgent {
@@ -656,7 +675,7 @@ fn bench_claims(
 ) -> Result<ClaimsBenchReport, String> {
     let dir = TempDir::new().map_err(|err| format!("claims tempdir failed: {err}"))?;
     let db_path = dir.path().join("implementer.sqlite3");
-    let enrollment = default_enrollment();
+    let enrollment = kiln_sim::world::single_enrollment(BENCH_REPO, BENCH_COORDINATOR);
     let mut implementer = Implementer::open_wal(&db_path, enrollment.clone())?;
 
     let journal_mode: String = {
@@ -667,7 +686,9 @@ fn bench_claims(
             .to_ascii_lowercase()
     };
     if journal_mode != "wal" {
-        return Err(format!("expected WAL mode on implementer db, got {journal_mode:?}"));
+        return Err(format!(
+            "expected WAL mode on implementer db, got {journal_mode:?}"
+        ));
     }
 
     // Seed `existing_claims` background active claims across distinct unit scopes.
@@ -748,7 +769,9 @@ fn bench_claims(
         )?;
         op_latencies_ns.push(elapsed_ns(op_start));
         if !matches!(touch_outcome, ClaimOutcome::Touched(_)) {
-            return Err(format!("expected Touched in cycle {cycle}, got {touch_outcome:?}"));
+            return Err(format!(
+                "expected Touched in cycle {cycle}, got {touch_outcome:?}"
+            ));
         }
         now_ms = now_ms.saturating_add(5);
 
@@ -765,7 +788,9 @@ fn bench_claims(
         )?;
         op_latencies_ns.push(elapsed_ns(op_start));
         if !matches!(renew_outcome, ClaimOutcome::Renewed(_)) {
-            return Err(format!("expected Renewed in cycle {cycle}, got {renew_outcome:?}"));
+            return Err(format!(
+                "expected Renewed in cycle {cycle}, got {renew_outcome:?}"
+            ));
         }
         now_ms = now_ms.saturating_add(5);
 
@@ -782,7 +807,9 @@ fn bench_claims(
         )?;
         op_latencies_ns.push(elapsed_ns(op_start));
         if !matches!(release_outcome, ClaimOutcome::Released(_)) {
-            return Err(format!("expected Released in cycle {cycle}, got {release_outcome:?}"));
+            return Err(format!(
+                "expected Released in cycle {cycle}, got {release_outcome:?}"
+            ));
         }
         now_ms = now_ms.saturating_add(5);
     }
@@ -1244,7 +1271,8 @@ fn bench_log_ingest(
     for (idx, payload) in payloads.iter().enumerate() {
         let chunk_start = Instant::now();
         let resp = engine.api("POST", &target, payload, Role::Worker)?;
-        chunk_latencies_ns.push(u64::try_from(chunk_start.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        chunk_latencies_ns
+            .push(u64::try_from(chunk_start.elapsed().as_nanos()).unwrap_or(u64::MAX));
         if resp.status != 201 {
             return Err(format!(
                 "upload_log chunk {idx} failed with {}: {}",
@@ -1276,7 +1304,9 @@ fn bench_log_ingest(
         (jm, count_usize)
     };
     if journal_mode != "wal" {
-        return Err(format!("expected WAL mode on service.sqlite, got {journal_mode:?}"));
+        return Err(format!(
+            "expected WAL mode on service.sqlite, got {journal_mode:?}"
+        ));
     }
     if persisted_rows != cfg.chunk_count {
         return Err(format!(
@@ -1311,7 +1341,9 @@ fn bench_log_ingest(
         .map_err(|err| format!("log readback base64 decode failed: {err}"))?;
     let reopen_readback_ok = decoded == first_chunk_raw;
     if !reopen_readback_ok {
-        return Err(String::from("reopened log readback bytes did not match chunk 0"));
+        return Err(String::from(
+            "reopened log readback bytes did not match chunk 0",
+        ));
     }
 
     let elapsed_secs = (elapsed_us as f64) / 1_000_000.0;
@@ -1370,7 +1402,10 @@ fn bench_snapshot_reads(
     for (idx, payload) in payloads.iter().enumerate() {
         let resp = engine.api("POST", &target, payload, Role::Worker)?;
         if resp.status != 201 {
-            return Err(format!("snapshot seed chunk {idx} failed with {}", resp.status));
+            return Err(format!(
+                "snapshot seed chunk {idx} failed with {}",
+                resp.status
+            ));
         }
     }
     engine.flush_pending_log_chunks()?;
@@ -1430,7 +1465,10 @@ fn bench_snapshot_reads(
             let resp = engine.api("GET", &target, &[], Role::Viewer)?;
             cold_ns.push(elapsed_ns(cold_start));
             if resp.status != 200 {
-                return Err(format!("cold list read {target} failed with {}", resp.status));
+                return Err(format!(
+                    "cold list read {target} failed with {}",
+                    resp.status
+                ));
             }
         }
     }
@@ -1449,7 +1487,10 @@ fn bench_snapshot_reads(
         let resp = engine.api("GET", target, &[], Role::Viewer)?;
         let ns = u64::try_from(read_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
         if resp.status != 200 || resp.body.is_empty() {
-            return Err(format!("snapshot read {iteration} failed with {}", resp.status));
+            return Err(format!(
+                "snapshot read {iteration} failed with {}",
+                resp.status
+            ));
         }
         latencies_ns.push(ns);
     }
@@ -1470,7 +1511,8 @@ fn bench_snapshot_reads(
             "snapshot reads rebuilt state {cache_misses} times for an unchanged version"
         ));
     }
-    let read_ops_per_sec = round3((cfg.read_iterations as f64) / ((elapsed_us as f64) / 1_000_000.0));
+    let read_ops_per_sec =
+        round3((cfg.read_iterations as f64) / ((elapsed_us as f64) / 1_000_000.0));
     let floor = thresholds.active_min_snapshot_reads_per_sec();
     if read_ops_per_sec < floor {
         return Err(format!(
@@ -1565,7 +1607,8 @@ fn bench_sse_fanout(seed: u32, cfg: &SseFanoutWorkload) -> Result<SseFanoutBench
             for sub in &mut subs {
                 match sub.try_recv() {
                     Ok(WatchItem::Event(received)) => {
-                        if received.seq != expected_seq || received.payload.len() != cfg.payload_bytes
+                        if received.seq != expected_seq
+                            || received.payload.len() != cfg.payload_bytes
                         {
                             return Err(format!(
                                 "SSE fanout frame corruption: expected seq {expected_seq}, got {}",
@@ -1686,9 +1729,10 @@ fn lower_affected_slice_to_step_plan(
         .collect();
     let mut deps_by_pkg: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (dep_dir, target_dir) in &graph.edges {
-        if let (Some(&dependent), Some(&dependency)) =
-            (dir_to_id.get(dep_dir.as_str()), dir_to_id.get(target_dir.as_str()))
-            && affected_targets.contains(dependent)
+        if let (Some(&dependent), Some(&dependency)) = (
+            dir_to_id.get(dep_dir.as_str()),
+            dir_to_id.get(target_dir.as_str()),
+        ) && affected_targets.contains(dependent)
             && affected_targets.contains(dependency)
         {
             deps_by_pkg.entry(dependent).or_default().push(dependency);
@@ -1841,7 +1885,7 @@ fn run_storage_negative_checks(seed: u32) -> Result<StorageNegativeChecksReport,
     let (legacy_migration_backfill_ok, corrupt_claim_parity_detected) = {
         let dir = TempDir::new().map_err(|err| format!("negative parity tempdir failed: {err}"))?;
         let db_path = dir.path().join("legacy-parity.sqlite3");
-        let enrollment = default_enrollment();
+        let enrollment = kiln_sim::world::single_enrollment(BENCH_REPO, BENCH_COORDINATOR);
         let mut implementer = Implementer::open_wal(&db_path, enrollment)?;
         implementer.set_dual_write_mode(DualWriteMode::Enabled);
 
@@ -1864,7 +1908,9 @@ fn run_storage_negative_checks(seed: u32) -> Result<StorageNegativeChecksReport,
         }
         let initial_parity = implementer.verify_normalized_fleet_parity()?;
         if !initial_parity.in_sync {
-            return Err(String::from("expected initial DualWriteMode::Enabled parity in_sync"));
+            return Err(String::from(
+                "expected initial DualWriteMode::Enabled parity in_sync",
+            ));
         }
 
         // Wipe normalized fleet_claims to simulate legacy blob-only DB prior to backfill.
@@ -1924,7 +1970,7 @@ fn run_storage_negative_checks(seed: u32) -> Result<StorageNegativeChecksReport,
     let corrupt_claim_reopen_rejected = {
         let dir = TempDir::new().map_err(|err| format!("corrupt reopen tempdir failed: {err}"))?;
         let db_path = dir.path().join("norm-corrupt.sqlite3");
-        let enrollment = default_enrollment();
+        let enrollment = kiln_sim::world::single_enrollment(BENCH_REPO, BENCH_COORDINATOR);
         {
             let mut implementer = Implementer::open_wal(&db_path, enrollment.clone())?;
             let scope = parse_scope(BENCH_REPO, "crates/norm-corrupt-unit")
@@ -1994,8 +2040,8 @@ fn run_storage_negative_checks(seed: u32) -> Result<StorageNegativeChecksReport,
         // Tamper with the retained log file on disk (flip bytes without changing size).
         let logs_dir = profile.state_directory.join("logs");
         let mut tampered_any = false;
-        for entry in fs::read_dir(&logs_dir)
-            .map_err(|err| format!("read logs dir failed: {err}"))?
+        for entry in
+            fs::read_dir(&logs_dir).map_err(|err| format!("read logs dir failed: {err}"))?
         {
             let entry = entry.map_err(|err| format!("logs dir entry failed: {err}"))?;
             let path = entry.path();
@@ -2049,7 +2095,11 @@ fn run_benchmarks(cohort: &BenchCohort) -> Result<BenchmarkReport, String> {
     cohort.validate()?;
     let workload_digest = cohort.workload_digest()?;
     let claims = bench_claims(&cohort.workloads.claims, &cohort.thresholds)?;
-    let log_ingest = bench_log_ingest(cohort.seed, &cohort.workloads.log_ingest, &cohort.thresholds)?;
+    let log_ingest = bench_log_ingest(
+        cohort.seed,
+        &cohort.workloads.log_ingest,
+        &cohort.thresholds,
+    )?;
     let snapshot_reads = bench_snapshot_reads(
         cohort.seed,
         &cohort.workloads.snapshot_reads,
@@ -2288,10 +2338,26 @@ mod tests {
         assert!(report_a.claims.p99_us >= report_a.claims.p50_us);
         assert!(report_a.log_ingest.p99_us >= report_a.log_ingest.p50_us);
         assert_eq!(report_a.sse_fanout.tiers.len(), 2);
-        assert!(report_a.storage_negative_checks.legacy_migration_backfill_ok);
-        assert!(report_a.storage_negative_checks.corrupt_claim_parity_detected);
-        assert!(report_a.storage_negative_checks.corrupt_claim_reopen_rejected);
-        assert!(report_a.storage_negative_checks.corrupt_log_readback_rejected);
+        assert!(
+            report_a
+                .storage_negative_checks
+                .legacy_migration_backfill_ok
+        );
+        assert!(
+            report_a
+                .storage_negative_checks
+                .corrupt_claim_parity_detected
+        );
+        assert!(
+            report_a
+                .storage_negative_checks
+                .corrupt_claim_reopen_rejected
+        );
+        assert!(
+            report_a
+                .storage_negative_checks
+                .corrupt_log_readback_rejected
+        );
 
         let json_a = serde_json::to_string_pretty(&report_a)
             .map_err(|err| format!("serialize report_a failed: {err}"))?;
@@ -2333,8 +2399,8 @@ mod tests {
         assert!(verify_report_json(&bad_blob_json).is_err());
 
         // 5. Unknown extra JSON field fails closed (`deny_unknown_fields`).
-        let mut value = serde_json::to_value(&report)
-            .map_err(|err| format!("to_value failed: {err}"))?;
+        let mut value =
+            serde_json::to_value(&report).map_err(|err| format!("to_value failed: {err}"))?;
         if let Some(obj) = value.as_object_mut() {
             obj.insert(String::from("unexpected_field"), serde_json::json!(true));
         }

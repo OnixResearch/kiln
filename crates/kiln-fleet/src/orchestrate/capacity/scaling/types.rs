@@ -116,21 +116,12 @@ impl ComputeProvisioner for FailClosedProvisioner {
 }
 
 pub(super) fn validate_root_dir(root_dir: &std::path::Path) -> Result<(), String> {
-    if root_dir.as_os_str().is_empty() {
-        return Err("autoscaler_path: root_dir must not be empty".into());
-    }
-    let text = root_dir
-        .to_str()
-        .ok_or_else(|| "autoscaler_path: root_dir must be valid UTF-8".to_owned())?;
-    if text.chars().any(char::is_control) {
-        return Err("autoscaler_path: root_dir must not contain control characters".into());
-    }
-    for component in root_dir.components() {
-        if matches!(component, std::path::Component::ParentDir) {
-            return Err("autoscaler_path: root_dir must not contain '..' traversal".into());
-        }
-    }
-    Ok(())
+    crate::base::validate_clean_root_path(
+        root_dir,
+        "autoscaler_path",
+        "root_dir",
+        "must not contain '..' traversal",
+    )
 }
 
 pub(super) fn validate_pool_id(pool_id: &str) -> Result<(), String> {

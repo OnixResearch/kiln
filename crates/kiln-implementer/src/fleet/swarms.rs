@@ -52,6 +52,22 @@ impl Implementer {
         })
     }
 
+    fn update_swarm_run<R>(
+        &mut self,
+        identity: &ContentId,
+        mutate: impl FnOnce(
+            &SwarmRun,
+            &fleet::FleetClaimRegistry,
+        ) -> Result<(SwarmRun, R), kiln_types::Diagnostic>,
+    ) -> Result<R, String> {
+        self.with_fleet(Access::Write, |fleet| {
+            let current = fleet.swarms.runs.get(identity).ok_or_else(unknown_swarm)?;
+            let (updated, result) = mutate(current, &fleet.claims).map_err(diagnostic)?;
+            fleet.swarms.runs.insert(identity.clone(), updated);
+            Ok(result)
+        })
+    }
+
     // r[impl kiln.fleet.swarm.surface] r[impl kiln.fleet.swarm.delegation]
     /// Admit and persist one bounded member spawn inside a swarm run, checked
     /// atomically against the live `FleetClaimRegistry`.
@@ -65,13 +81,10 @@ impl Implementer {
         request: SpawnMemberRequest,
         now_ms: u64,
     ) -> Result<(SwarmMember, BoardPost), String> {
-        self.with_fleet(Access::Write, |fleet| {
-            let current = fleet.swarms.runs.get(identity).ok_or_else(unknown_swarm)?;
+        self.update_swarm_run(identity, |current, claims| {
             let (updated, member, post) =
-                fleet::admit_spawn(current, requester, request, &fleet.claims, now_ms)
-                    .map_err(diagnostic)?;
-            fleet.swarms.runs.insert(identity.clone(), updated);
-            Ok((member, post))
+                fleet::admit_spawn(current, requester, request, claims, now_ms)?;
+            Ok((updated, (member, post)))
         })
     }
 
@@ -88,13 +101,8 @@ impl Implementer {
         budget_draw_delta: u64,
         now_ms: u64,
     ) -> Result<SwarmMember, String> {
-        self.with_fleet(Access::Write, |fleet| {
-            let current = fleet.swarms.runs.get(identity).ok_or_else(unknown_swarm)?;
-            let (updated, member) =
-                fleet::update_member_state(current, member, state, budget_draw_delta, now_ms)
-                    .map_err(diagnostic)?;
-            fleet.swarms.runs.insert(identity.clone(), updated);
-            Ok(member)
+        self.update_swarm_run(identity, |current, _| {
+            fleet::update_member_state(current, member, state, budget_draw_delta, now_ms)
         })
     }
 
@@ -224,12 +232,9 @@ impl Implementer {
         request: QuotaFailoverRequest,
         now_ms: u64,
     ) -> Result<(SwarmMember, BoardPost), String> {
-        self.with_fleet(Access::Write, |fleet| {
-            let current = fleet.swarms.runs.get(identity).ok_or_else(unknown_swarm)?;
-            let (updated, member, post) =
-                fleet::apply_quota_failover(current, request, now_ms).map_err(diagnostic)?;
-            fleet.swarms.runs.insert(identity.clone(), updated);
-            Ok((member, post))
+        self.update_swarm_run(identity, |current, _| {
+            let (updated, member, post) = fleet::apply_quota_failover(current, request, now_ms)?;
+            Ok((updated, (member, post)))
         })
     }
 

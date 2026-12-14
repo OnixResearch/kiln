@@ -89,7 +89,8 @@ fn collect_matches(
     query_text: &str,
     admitted: &AdmittedView<'_>,
 ) -> Result<Vec<serde_json::Value>, crate::engine::ApiResponse> {
-    let ceiling = kiln_review_core::projection::disclosure::ViewCeiling::from_definition(repo.definition);
+    let ceiling =
+        kiln_review_core::projection::disclosure::ViewCeiling::from_definition(repo.definition);
     let needle = query_text.to_lowercase();
     let repository = if policy.kind == "pijul" {
         None
@@ -149,7 +150,8 @@ fn evaluate_entry(
             kiln_review_core::projection::authority::SourceViewOperation::Discover,
         )
         .ok()?;
-    let kiln_review_core::projection::EntryOrigin::Native { path: origin, .. } = &manifest_entry.origin
+    let kiln_review_core::projection::EntryOrigin::Native { path: origin, .. } =
+        &manifest_entry.origin
     else {
         return None;
     };

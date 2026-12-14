@@ -218,8 +218,9 @@ impl MoltenCoordinationDriver {
             };
             let admitted = validate_membership(voter, raw_membership, &binding)
                 .map_err(|err| format!("molten-raft-core membership admission failed: {err}"))?;
-            let replica = initial_state(voter.clone(), admitted, profile.clone(), &KilnRaftIdentity)
-                .map_err(|err| format!("molten-raft-core initial_state failed: {err}"))?;
+            let replica =
+                initial_state(voter.clone(), admitted, profile.clone(), &KilnRaftIdentity)
+                    .map_err(|err| format!("molten-raft-core initial_state failed: {err}"))?;
             replicas.insert(voter.clone(), replica);
         }
         if !replicas.contains_key(&local_node) {
@@ -442,10 +443,11 @@ impl MoltenCoordinationDriver {
         let expires_at = lease_expiry(Some(self.lease_ttl_ms), admitted_now)
             .map_err(|err| format!("molten-coordination-core lease expiry failed: {err}"))?;
 
-        let token_num = guard
-            .coordination
-            .next_fencing_token
-            .max(self.last_committed_fence.load(Ordering::Acquire).saturating_add(1));
+        let token_num = guard.coordination.next_fencing_token.max(
+            self.last_committed_fence
+                .load(Ordering::Acquire)
+                .saturating_add(1),
+        );
         guard.coordination.next_fencing_token = token_num
             .checked_add(1)
             .ok_or_else(|| "molten fencing token overflow".to_owned())?;
@@ -488,28 +490,27 @@ impl MoltenCoordinationDriver {
         }
     }
 
-    #[must_use]
-    pub(crate) fn current_raft_term(&self) -> u64 {
-        self.state.lock().map_or(0, |guard| {
+    fn active_replica_progress(&self) -> (u64, u64) {
+        self.state.lock().map_or((0, 0), |guard| {
             guard
                 .active_leader
                 .as_ref()
                 .and_then(|id| guard.replicas.get(id))
                 .or_else(|| guard.replicas.get(&self.local_node))
-                .map_or(0, |replica| replica.current_term)
+                .map_or((0, 0), |replica| {
+                    (replica.current_term, replica.commit_index)
+                })
         })
     }
 
     #[must_use]
+    pub(crate) fn current_raft_term(&self) -> u64 {
+        self.active_replica_progress().0
+    }
+
+    #[must_use]
     pub(crate) fn current_commit_index(&self) -> u64 {
-        self.state.lock().map_or(0, |guard| {
-            guard
-                .active_leader
-                .as_ref()
-                .and_then(|id| guard.replicas.get(id))
-                .or_else(|| guard.replicas.get(&self.local_node))
-                .map_or(0, |replica| replica.commit_index)
-        })
+        self.active_replica_progress().1
     }
 
     #[must_use]
@@ -778,7 +779,12 @@ fn deliver_envelopes(
             },
             &KilnRaftIdentity,
         )
-        .map_err(|err| format!("molten-raft-core message step on {} failed: {err}", envelope.to))?;
+        .map_err(|err| {
+            format!(
+                "molten-raft-core message step on {} failed: {err}",
+                envelope.to
+            )
+        })?;
         state.replicas.insert(envelope.to, step.next);
         for effect in step.effects {
             if let ReplicaEffect::Send { envelope: next_env } = effect {

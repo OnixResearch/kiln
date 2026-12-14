@@ -8,29 +8,8 @@ use super::normalized_meta::{read_meta_u64, table_exists, upsert_fleet_meta};
 use super::{
     FleetState, MAX_DURABLE_WATCH_LOG_ROWS, META_KEY_HEAD_RV, META_KEY_OLDEST_RETAINED_RV,
 };
+use crate::ledger_access::{decode_enum_tag, encode_enum_tag};
 use crate::{i64_to_u64, text, u64_to_i64};
-
-pub(super) fn encode_watch_kind(kind: WatchEventKind) -> Result<String, String> {
-    match serde_json::to_value(kind).map_err(text)? {
-        serde_json::Value::String(value) => Ok(value),
-        other => Err(format!("unexpected serialized watch kind: {other}")),
-    }
-}
-
-pub(super) fn decode_watch_kind(raw: &str) -> Result<WatchEventKind, String> {
-    serde_json::from_value(serde_json::Value::String(raw.to_owned())).map_err(text)
-}
-
-pub(super) fn encode_watch_resource(resource: WatchResourceKind) -> Result<String, String> {
-    match serde_json::to_value(resource).map_err(text)? {
-        serde_json::Value::String(value) => Ok(value),
-        other => Err(format!("unexpected serialized watch resource: {other}")),
-    }
-}
-
-pub(super) fn decode_watch_resource(raw: &str) -> Result<WatchResourceKind, String> {
-    serde_json::from_value(serde_json::Value::String(raw.to_owned())).map_err(text)
-}
 
 pub(super) fn append_watch_log_row(
     transaction: &Transaction<'_>,
@@ -38,8 +17,8 @@ pub(super) fn append_watch_log_row(
 ) -> Result<(), String> {
     let rv = u64_to_i64(event.rv)?;
     let observed_ms = u64_to_i64(event.observed_ms)?;
-    let kind = encode_watch_kind(event.kind)?;
-    let resource = encode_watch_resource(event.resource)?;
+    let kind = encode_enum_tag(event.kind, "watch kind")?;
+    let resource = encode_enum_tag(event.resource, "watch resource")?;
     transaction
         .execute(
             "INSERT OR REPLACE INTO fleet_watch_log (rv, kind, resource, key, observed_ms, payload_json)
@@ -94,8 +73,8 @@ pub(super) fn insert_watch_log_row_if_missing(
 ) -> Result<bool, String> {
     let rv = u64_to_i64(event.rv)?;
     let observed_ms = u64_to_i64(event.observed_ms)?;
-    let kind = encode_watch_kind(event.kind)?;
-    let resource = encode_watch_resource(event.resource)?;
+    let kind = encode_enum_tag(event.kind, "watch kind")?;
+    let resource = encode_enum_tag(event.resource, "watch resource")?;
     let changed = transaction
         .execute(
             "INSERT OR IGNORE INTO fleet_watch_log (rv, kind, resource, key, observed_ms, payload_json)
@@ -280,8 +259,8 @@ pub(super) fn query_watch_log_since(
         let payload_json: Option<String> = row.get(5).map_err(text)?;
         events.push(WatchEvent {
             rv,
-            kind: decode_watch_kind(&kind_raw)?,
-            resource: decode_watch_resource(&resource_raw)?,
+            kind: decode_enum_tag(&kind_raw)?,
+            resource: decode_enum_tag(&resource_raw)?,
             key,
             observed_ms,
             payload_json,

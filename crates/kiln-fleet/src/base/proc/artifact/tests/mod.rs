@@ -196,7 +196,9 @@ fn configured_repo_verification_profile_loads_on_capture_and_rejects_identity_mi
         session: self::harness::content('9')?,
     };
     let Err(err) = capturer.prepare(&mismatched, &fx.attempt, &fx.plan, &source) else {
-        return Err("expected capture to refuse mismatched verification profile identity".to_owned());
+        return Err(
+            "expected capture to refuse mismatched verification profile identity".to_owned(),
+        );
     };
     assert!(
         err.contains("has identity") && err.contains("but work requires"),

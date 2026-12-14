@@ -797,11 +797,11 @@ impl Implementer {
 }
 
 fn current_work(ledger: &WorkLedger, work: &ImplementationWork) -> Result<(), String> {
-    if ledger.current().any(|current| current == work) {
-        Ok(())
-    } else {
-        Err("stack publication requires the exact retained current source version".into())
-    }
+    crate::publication_effects::ensure_current_work(
+        ledger,
+        work,
+        "stack publication requires the exact retained current source version",
+    )
 }
 
 fn plan_key(identity: &ContentId) -> String {

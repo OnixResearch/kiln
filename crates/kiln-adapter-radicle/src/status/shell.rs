@@ -219,7 +219,7 @@ impl RadicleStatusShell {
                 "Resolved SecretSpec signer differs from the admitted public signer identity",
             )));
         }
-        let namespace = public_key_of(&signer)?;
+        let namespace = parse_signer_public_key(&signer, "radicle_status.signer")?;
         let type_name = CiJobStatus::type_name_static().clone();
         let message = format!("kiln status {}", plan.idempotency_key.native_id.as_str());
         match target {
@@ -331,14 +331,13 @@ impl RadicleStatusShell {
 
     fn admit_plan(&self, plan: &StatusPlan) -> PortResult<()> {
         admit_status_plan(plan, &self.allowed_rids).map_err(PortFailure::Domain)?;
-        if plan.max_payload_bytes > self.profile.max_payload_bytes {
-            return Err(PortFailure::Domain(Diagnostic::new(
-                "status_payload_bound",
-                "status_plan.max_payload_bytes",
-                "Radicle status payload bound exceeds the profile maximum",
-            )));
-        }
-        Ok(())
+        check_payload_bound(
+            plan.max_payload_bytes,
+            self.profile.max_payload_bytes,
+            "status_payload_bound",
+            "status_plan.max_payload_bytes",
+            "Radicle status payload bound exceeds the profile maximum",
+        )
     }
 
     // r[impl kiln.radicle.status_store_scan]
@@ -349,7 +348,12 @@ impl RadicleStatusShell {
         signer_identity: &ExternalRef,
     ) -> PortResult<TargetState> {
         if let Some(declared) = &plan.object_id {
-            let object_id = parse_object_id(declared)?;
+            let object_id = parse_cob_object_id(
+                declared,
+                "radicle_object_id_invalid",
+                "radicle_status.object_id",
+                "ci-job object identity did not parse as a COB object id",
+            )?;
             let observed = read_heads(repository, object_id)?;
             if observed.heads.is_empty() {
                 return Err(PortFailure::Domain(Diagnostic::new(
@@ -564,24 +568,40 @@ fn resolved_signer_identity(signer: &ResolvedSigner) -> PortResult<ExternalRef> 
     ExternalRef::new("radicle", "node", signer.public_key()).map_err(PortFailure::Domain)
 }
 
-fn public_key_of(signer: &ResolvedSigner) -> PortResult<PublicKey> {
+pub(crate) fn check_payload_bound(
+    actual: usize,
+    maximum: usize,
+    code: &str,
+    field: &str,
+    message: &str,
+) -> PortResult<()> {
+    if actual > maximum {
+        return Err(PortFailure::Domain(Diagnostic::new(code, field, message)));
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_signer_public_key(
+    signer: &ResolvedSigner,
+    field: &str,
+) -> PortResult<PublicKey> {
     PublicKey::from_str(signer.public_key()).map_err(|_| {
         PortFailure::Domain(Diagnostic::new(
             "radicle_signer_identity_invalid",
-            "radicle_status.signer",
+            field,
             "Resolved signer identity did not parse as a node public key",
         ))
     })
 }
 
-fn parse_object_id(object_id: &ExternalRef) -> PortResult<ObjectId> {
-    ObjectId::from_str(object_id.native_id.as_str()).map_err(|_| {
-        PortFailure::Domain(Diagnostic::new(
-            "radicle_object_id_invalid",
-            "radicle_status.object_id",
-            "ci-job object identity did not parse as a COB object id",
-        ))
-    })
+pub(crate) fn parse_cob_object_id(
+    object_id: &ExternalRef,
+    code: &str,
+    field: &str,
+    message: &str,
+) -> PortResult<ObjectId> {
+    ObjectId::from_str(object_id.native_id.as_str())
+        .map_err(|_| PortFailure::Domain(Diagnostic::new(code, field, message)))
 }
 
 fn non_empty_payload(payload: Vec<u8>) -> PortResult<Contents> {

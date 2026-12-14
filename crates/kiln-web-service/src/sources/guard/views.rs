@@ -108,7 +108,8 @@ fn repo_contains_revision(
     revision: &str,
     access: &mut super::super::model::RestrictedSourceAccess<'_>,
 ) -> bool {
-    let ceiling = kiln_review_core::projection::disclosure::ViewCeiling::from_definition(repo.definition);
+    let ceiling =
+        kiln_review_core::projection::disclosure::ViewCeiling::from_definition(repo.definition);
     let read_history = kiln_review_core::projection::authority::SourceViewOperation::ReadHistory;
     if !ceiling.operations().contains(&read_history) {
         return false;
@@ -144,7 +145,8 @@ pub(super) fn log(
     values: &std::collections::BTreeMap<String, String>,
     access: &mut super::super::model::RestrictedSourceAccess<'_>,
 ) -> Result<crate::engine::ApiResponse, crate::engine::ApiResponse> {
-    let ceiling = kiln_review_core::projection::disclosure::ViewCeiling::from_definition(repo.definition);
+    let ceiling =
+        kiln_review_core::projection::disclosure::ViewCeiling::from_definition(repo.definition);
     let read_history = kiln_review_core::projection::authority::SourceViewOperation::ReadHistory;
     if !ceiling.operations().contains(&read_history) {
         return Err(super::super::util::public_unavailable());
@@ -195,11 +197,14 @@ pub(super) fn diff(
     if call.policy.kind == "pijul" {
         return Err(super::super::util::public_unavailable());
     }
-    let ceiling =
-        kiln_review_core::projection::disclosure::ViewCeiling::from_definition(call.repo.definition);
+    let ceiling = kiln_review_core::projection::disclosure::ViewCeiling::from_definition(
+        call.repo.definition,
+    );
     let read_history = kiln_review_core::projection::authority::SourceViewOperation::ReadHistory;
     if !ceiling.operations().contains(&read_history)
-        || !kiln_review_core::projection::disclosure::permits_unfiltered_history(call.repo.definition)
+        || !kiln_review_core::projection::disclosure::permits_unfiltered_history(
+            call.repo.definition,
+        )
     {
         return Err(super::super::util::public_unavailable());
     }

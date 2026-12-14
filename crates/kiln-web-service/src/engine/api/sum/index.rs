@@ -64,20 +64,6 @@ fn decode_dispatch_cursor(
     })
 }
 
-fn encode_dispatch_cursor(
-    last: Option<&&crate::engine::model::RunRecord>,
-    query: &DispatchQuery,
-    snapshot: u64,
-) -> Result<Option<String>, String> {
-    crate::engine::api::encode_snapshot_cursor(
-        last,
-        &query.fingerprint,
-        query.order,
-        snapshot,
-        "dispatch cursor encoding failed",
-    )
-}
-
 fn filter_and_sort_dispatches<'a>(
     runs: &'a std::collections::BTreeMap<String, crate::engine::model::RunRecord>,
     query: &DispatchQuery,
@@ -157,7 +143,13 @@ impl crate::engine::Engine {
         let page_items: Vec<&crate::engine::model::RunRecord> =
             items.into_iter().take(query.limit).collect();
         let next_cursor = if has_more {
-            encode_dispatch_cursor(page_items.last(), &query, snapshot)?
+            crate::engine::api::encode_snapshot_cursor(
+                page_items.last(),
+                &query.fingerprint,
+                query.order,
+                snapshot,
+                "dispatch cursor encoding failed",
+            )?
         } else {
             None
         };

@@ -4,11 +4,11 @@ use kiln_adapter_lattice::{
     LatticeAdapterLimits, LatticeProfile, PINNED_LATTICE_CONTRACT_LICENSE, PINNED_LATTICE_REVISION,
     PINNED_LATTICE_SOURCE,
 };
-use kiln_types::{Alias, ContentId, Diagnostic, ProviderProfileId};
 use kiln_ci_core::workflow::{
     WorkflowBounds, WorkflowControls, WorkflowEdge, WorkflowEffectClass, WorkflowNode,
 };
 use kiln_provider_api::{PortFailure, PortResult};
+use kiln_types::{Alias, ContentId, Diagnostic, ProviderProfileId};
 use lattice_workflow_transport::{
     PeerPolicy, REQUIRED_NON_CLAIMS as TRANSPORT_NON_CLAIMS, TRANSPORT_PROFILE_SCHEMA,
     TransportLimits, TransportProfile, validate_transport_profile,
@@ -267,6 +267,4 @@ pub fn workflow_edges(template: &WorkflowTemplate) -> PortResult<Vec<WorkflowEdg
         .map_err(PortFailure::from)
 }
 
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
-}
+use crate::source::error::domain;

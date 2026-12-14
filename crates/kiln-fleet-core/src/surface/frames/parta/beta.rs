@@ -110,13 +110,6 @@ impl serde::Serialize for RepoSlug {
     }
 }
 
-impl<'de> serde::Deserialize<'de> for RepoSlug {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = <alloc::string::String as serde::Deserialize>::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
-    }
-}
-
 /// Validated Cairn change identifier: `[a-z0-9][a-z0-9-]{0,95}`.
 ///
 /// Rejects path separators (`/`, `\`), `..`, uppercase ASCII, control
@@ -189,12 +182,5 @@ impl core::str::FromStr for CairnChangeId {
 impl serde::Serialize for CairnChangeId {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.0)
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for CairnChangeId {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = <alloc::string::String as serde::Deserialize>::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
     }
 }

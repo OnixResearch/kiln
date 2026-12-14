@@ -118,8 +118,7 @@ impl BatchStepSummary {
     }
 }
 
-/// Pure: validate Gitea `owner` and `repo` coordinates and return `"owner/repo"`.
-pub fn admit_driver_coords(owner: &str, repo: &str) -> PortResult<String> {
+pub(crate) fn admit_owner_repo(owner: &str, repo: &str, message: &str) -> PortResult<String> {
     let owner_valid = !owner.is_empty()
         && owner.len() <= MAX_OWNER_BYTES
         && !matches!(owner, "." | "..")
@@ -129,13 +128,18 @@ pub fn admit_driver_coords(owner: &str, repo: &str) -> PortResult<String> {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte));
     if !owner_valid || !valid_repository_name(repo) {
-        return Err(domain(
-            "gitea_merge_train_repo",
-            "repository",
-            "Gitea merge train repository owner or name is invalid",
-        ));
+        return Err(domain("gitea_merge_train_repo", "repository", message));
     }
     Ok(format!("{owner}/{repo}"))
+}
+
+/// Pure: validate Gitea `owner` and `repo` coordinates and return `"owner/repo"`.
+pub fn admit_driver_coords(owner: &str, repo: &str) -> PortResult<String> {
+    admit_owner_repo(
+        owner,
+        repo,
+        "Gitea merge train repository owner or name is invalid",
+    )
 }
 
 /// Pure: map a [`MergeTrainError`] from `kiln-review-core` into a domain [`PortFailure`].

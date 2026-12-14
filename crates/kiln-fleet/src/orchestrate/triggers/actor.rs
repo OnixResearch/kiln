@@ -54,12 +54,21 @@ pub struct TriggerHandle {
 }
 
 impl TriggerHandle {
-    async fn call<T>(&self, build: impl FnOnce(Reply<T>) -> Command) -> Result<T, TriggerError> {
+    fn send_command<T>(
+        &self,
+        build: impl FnOnce(Reply<T>) -> Command,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<T, TriggerError>>, TriggerError> {
         let (reply, response) = tokio::sync::oneshot::channel();
         self.tx
             .send(build(reply))
             .map_err(|_| TriggerError::Stopped)?;
-        response.await.map_err(|_| TriggerError::Stopped)?
+        Ok(response)
+    }
+
+    async fn call<T>(&self, build: impl FnOnce(Reply<T>) -> Command) -> Result<T, TriggerError> {
+        self.send_command(build)?
+            .await
+            .map_err(|_| TriggerError::Stopped)?
     }
 
     /// Synchronous twin of [`Self::call`] for the fleet's blocking HTTP
@@ -69,11 +78,7 @@ impl TriggerHandle {
     /// Tokio panics when called from inside an async execution context; the
     /// fleet's request handlers never are.
     fn call_blocking<T>(&self, build: impl FnOnce(Reply<T>) -> Command) -> Result<T, TriggerError> {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        self.tx
-            .send(build(reply))
-            .map_err(|_| TriggerError::Stopped)?;
-        response
+        self.send_command(build)?
             .blocking_recv()
             .map_err(|_| TriggerError::Stopped)?
     }

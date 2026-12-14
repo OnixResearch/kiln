@@ -4,18 +4,12 @@ pub(super) fn binding(
     run: &crate::engine::model::RunRecord,
     node: &str,
 ) -> Result<crate::reports::ReportBinding, String> {
-    let execution = &run
-        .observation
-        .as_ref()
-        .ok_or("execution unavailable")?
-        .execution;
-    Ok(crate::reports::ReportBinding {
-        run_id: run.id.clone(),
-        source_revision: run.source.exact_revision.native_id.as_str().into(),
-        attempt_id: run.plan.attempt_id.as_str().into(),
-        execution: serde_json::to_value(execution).map_err(|_| "execution encoding failed")?,
-        node_id: node.into(),
-    })
+    crate::engine::model::metrics::telem::expected_report_binding(
+        run,
+        node,
+        "execution unavailable",
+        "execution encoding failed",
+    )
 }
 
 pub(super) fn record_digest(

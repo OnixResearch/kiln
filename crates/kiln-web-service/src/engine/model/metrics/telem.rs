@@ -1,18 +1,15 @@
-fn expected_binding(
+pub(crate) fn expected_report_binding(
     run: &crate::engine::model::RunRecord,
     node: &str,
+    unavailable_err: &'static str,
+    encoding_err: &'static str,
 ) -> Result<crate::reports::ReportBinding, String> {
+    let execution = &run.observation.as_ref().ok_or(unavailable_err)?.execution;
     Ok(crate::reports::ReportBinding {
         run_id: run.id.clone(),
         source_revision: run.source.exact_revision.native_id.as_str().into(),
         attempt_id: run.plan.attempt_id.as_str().into(),
-        execution: serde_json::to_value(
-            &run.observation
-                .as_ref()
-                .ok_or("telemetry execution unavailable")?
-                .execution,
-        )
-        .map_err(|_| "telemetry execution encoding failed")?,
+        execution: serde_json::to_value(execution).map_err(|_| encoding_err)?,
         node_id: node.into(),
     })
 }
@@ -36,7 +33,13 @@ fn admit(
         .nodes
         .iter()
         .any(|node| node.id.as_str() == upload.binding.node_id)
-        || upload.binding != expected_binding(run, &upload.binding.node_id)?
+        || upload.binding
+            != expected_report_binding(
+                run,
+                &upload.binding.node_id,
+                "telemetry execution unavailable",
+                "telemetry execution encoding failed",
+            )?
     {
         return Err("telemetry binding rejected".into());
     }

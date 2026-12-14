@@ -72,23 +72,29 @@ impl Implementer {
         transaction.commit().map_err(text)
     }
 
-    /// Return all persisted API token records ordered deterministically by creation time.
-    pub fn list_api_tokens(&self) -> Result<Vec<ApiTokenRecord>, String> {
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT token_id, label, owner, role, allowed_repos_json, digest_blake3,
-                        created_ms, expires_ms, revoked_at_ms
-                 FROM fleet_api_tokens
-                 ORDER BY created_ms ASC, token_id ASC",
-            )
-            .map_err(text)?;
+    fn query_records<T>(
+        &self,
+        sql: &str,
+        decode: fn(&rusqlite::Row<'_>) -> Result<T, String>,
+    ) -> Result<Vec<T>, String> {
+        let mut statement = self.connection.prepare(sql).map_err(text)?;
         let mut rows = statement.query([]).map_err(text)?;
         let mut records = Vec::new();
         while let Some(row) = rows.next().map_err(text)? {
-            records.push(decode_api_token_row(row)?);
+            records.push(decode(row)?);
         }
         Ok(records)
+    }
+
+    /// Return all persisted API token records ordered deterministically by creation time.
+    pub fn list_api_tokens(&self) -> Result<Vec<ApiTokenRecord>, String> {
+        self.query_records(
+            "SELECT token_id, label, owner, role, allowed_repos_json, digest_blake3,
+                    created_ms, expires_ms, revoked_at_ms
+             FROM fleet_api_tokens
+             ORDER BY created_ms ASC, token_id ASC",
+            decode_api_token_row,
+        )
     }
 
     /// Revoke a persisted API token record via `kiln_fleet_core::tokens::revoke_api_token`.
@@ -178,21 +184,13 @@ impl Implementer {
 
     /// Return all persisted PR approval records ordered deterministically by creation time.
     pub fn list_pr_approvals(&self) -> Result<Vec<PrApprovalRecord>, String> {
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT approval_id, repository, pull_request_number, candidate_id, revision,
-                        author, association, status, decided_by, decided_ms, reason, created_ms
-                 FROM fleet_pr_approvals
-                 ORDER BY created_ms ASC, approval_id ASC",
-            )
-            .map_err(text)?;
-        let mut rows = statement.query([]).map_err(text)?;
-        let mut records = Vec::new();
-        while let Some(row) = rows.next().map_err(text)? {
-            records.push(decode_pr_approval_row(row)?);
-        }
-        Ok(records)
+        self.query_records(
+            "SELECT approval_id, repository, pull_request_number, candidate_id, revision,
+                    author, association, status, decided_by, decided_ms, reason, created_ms
+             FROM fleet_pr_approvals
+             ORDER BY created_ms ASC, approval_id ASC",
+            decode_pr_approval_row,
+        )
     }
 
     /// Record or update a realized Nix derivation build hit in `nix_build_reuse`.

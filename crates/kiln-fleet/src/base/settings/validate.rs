@@ -113,7 +113,9 @@ impl super::FleetConfig {
         for (endpoint_hex, machine) in &self.iroh_peers {
             if let Err(error) = kiln_fleet_core::iroh_peer::IrohEndpointId::parse_hex(endpoint_hex)
             {
-                return Err(format!("iroh peer endpoint id {endpoint_hex:?} is invalid: {error}"));
+                return Err(format!(
+                    "iroh peer endpoint id {endpoint_hex:?} is invalid: {error}"
+                ));
             }
             if !super::machine_label(machine) {
                 return Err(format!("iroh peer machine {machine:?} is not a label"));

@@ -129,13 +129,6 @@ impl serde::Serialize for SlurmJobId {
     }
 }
 
-impl<'de> serde::Deserialize<'de> for SlurmJobId {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = <String as serde::Deserialize>::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use alloc::string::String;

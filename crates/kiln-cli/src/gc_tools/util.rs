@@ -454,16 +454,17 @@ pub fn validate_owner_private_dir(path: &Path, _check_mode: bool) -> Result<Path
         .map_err(|err| format!("failed to resolve RUN_DIR {}: {err}", path.display()))
 }
 
+fn non_symlink_file_len(path: &Path) -> Option<u64> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    (!meta.file_type().is_symlink() && meta.is_file()).then_some(meta.len())
+}
+
 pub fn is_non_symlink_file(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .map(|m| !m.file_type().is_symlink() && m.is_file())
-        .unwrap_or(false)
+    non_symlink_file_len(path).is_some()
 }
 
 pub fn is_non_symlink_nonempty_file(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0)
-        .unwrap_or(false)
+    non_symlink_file_len(path).is_some_and(|len| len > 0)
 }
 
 /// Current UTC time formatted as `YYYY-MM-DDTHH:MM:SSZ`.

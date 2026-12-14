@@ -312,13 +312,8 @@ impl Implementer {
         let key = effect_key(&reservation.attempt, &reservation.kind);
         let (mut retained, version) =
             load_effect(&transaction, &key)?.ok_or("publication effect was not reserved")?;
-        match classify_acknowledgement(
-            &retained,
-            reservation,
-            &work_id,
-            work.revision,
-            &observed,
-        )? {
+        match classify_acknowledgement(&retained, reservation, &work_id, work.revision, &observed)?
+        {
             AcknowledgementTransition::IdempotentReplay => {
                 transaction.commit().map_err(text)?;
                 return Ok(retained);
@@ -469,12 +464,24 @@ impl Implementer {
     }
 }
 
-fn current_work(ledger: &WorkLedger, work: &ImplementationWork) -> Result<(), String> {
+pub(crate) fn ensure_current_work(
+    ledger: &WorkLedger,
+    work: &ImplementationWork,
+    error_message: &'static str,
+) -> Result<(), String> {
     if ledger.current().any(|current| current == work) {
         Ok(())
     } else {
-        Err("publication requires the exact retained current source version".into())
+        Err(error_message.into())
     }
+}
+
+fn current_work(ledger: &WorkLedger, work: &ImplementationWork) -> Result<(), String> {
+    ensure_current_work(
+        ledger,
+        work,
+        "publication requires the exact retained current source version",
+    )
 }
 
 fn admit_stage(
@@ -489,8 +496,7 @@ fn admit_stage(
         PublicationEffectKind::PullRequest => publication.phase == P::BranchPublished,
         PublicationEffectKind::Integration => publication.phase == P::PullRequestPublished,
         PublicationEffectKind::SourceStatus(plan) => {
-            kiln_impl_core::admit_source_status_plan(work, attempt, plan)
-                .map_err(diagnostic)?;
+            kiln_impl_core::admit_source_status_plan(work, attempt, plan).map_err(diagnostic)?;
             publication.phase == P::Integrated
         }
         PublicationEffectKind::CairnLifecycle(binding) => {

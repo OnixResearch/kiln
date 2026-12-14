@@ -119,7 +119,7 @@ fn print_runbook_output(
     Ok(())
 }
 
-fn run_list_query(
+pub(in crate::devcli) fn run_list_query(
     client: &super::super::transport::Client,
     options: &OptionMap<'_>,
     build_path: fn(&OptionMap<'_>) -> Result<String, String>,
@@ -127,13 +127,6 @@ fn run_list_query(
     let path = build_path(options)?;
     super::super::transport::print_json(&client.request(reqwest::Method::GET, &path, None)?)?;
     Ok(0)
-}
-
-pub(in crate::devcli) fn run_dispatch_list(
-    client: &super::super::transport::Client,
-    options: &std::collections::BTreeMap<&str, Vec<String>>,
-) -> Result<i32, String> {
-    run_list_query(client, options, super::queries::dispatch_list_path)
 }
 
 pub(in crate::devcli) fn run_dispatch_rollup(
@@ -170,13 +163,6 @@ pub(in crate::devcli) fn run_fanout(
         super::plans::fanout_body_with_schema,
         super::render::format_fanout_text,
     )
-}
-
-pub(in crate::devcli) fn run_fanout_list(
-    client: &super::super::transport::Client,
-    options: &std::collections::BTreeMap<&str, Vec<String>>,
-) -> Result<i32, String> {
-    run_list_query(client, options, super::queries::fanout_list_path)
 }
 
 pub(in crate::devcli) fn run_fanout_action(

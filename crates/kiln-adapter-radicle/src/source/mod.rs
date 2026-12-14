@@ -1,5 +1,5 @@
 mod canonical;
-mod error;
+pub(crate) mod error;
 mod profile;
 mod protocol;
 mod shell;

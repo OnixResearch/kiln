@@ -127,38 +127,51 @@ pub(super) fn is_hex_identity(value: &str) -> bool {
     kiln_types::is_lowercase_hex_len(value, HEX_IDENTITY_LEN)
 }
 
-pub(super) fn identity(flags: &Flags, name: &str) -> Result<String, Usage> {
+fn required_matching(
+    flags: &Flags,
+    name: &str,
+    check: impl FnOnce(&str) -> bool,
+    err_suffix: &str,
+) -> Result<String, Usage> {
     let value = required(flags, name)?;
-    if is_hex_identity(&value) {
+    if check(&value) {
         Ok(value)
     } else {
-        Err(Usage(format!(
-            "{name} must be a 64-character lowercase hex id"
-        )))
+        Err(Usage(format!("{name} {err_suffix}")))
     }
+}
+
+pub(super) fn identity(flags: &Flags, name: &str) -> Result<String, Usage> {
+    required_matching(
+        flags,
+        name,
+        is_hex_identity,
+        "must be a 64-character lowercase hex id",
+    )
 }
 
 pub(super) fn machine_flag(flags: &Flags, name: &str) -> Result<String, Usage> {
-    let value = required(flags, name)?;
-    if crate::config::machine_label(&value) {
-        Ok(value)
-    } else {
-        Err(Usage(format!("{name} must be a valid machine label")))
-    }
+    required_matching(
+        flags,
+        name,
+        crate::config::machine_label,
+        "must be a valid machine label",
+    )
 }
 
 pub(super) fn attempt_id_flag(flags: &Flags, name: &str) -> Result<String, Usage> {
-    let value = required(flags, name)?;
-    if !value.is_empty()
-        && value.len() <= MAX_PATH_ID_LEN
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
-        Ok(value)
-    } else {
-        Err(Usage(format!("{name} must be a valid attempt id")))
-    }
+    required_matching(
+        flags,
+        name,
+        |value| {
+            !value.is_empty()
+                && value.len() <= MAX_PATH_ID_LEN
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        },
+        "must be a valid attempt id",
+    )
 }
 
 pub(super) fn optional_bool(flags: &Flags, name: &str) -> Result<bool, Usage> {
@@ -179,11 +192,7 @@ pub(super) fn strict_bool_flag(flags: &Flags, name: &str) -> Result<Option<bool>
 }
 
 pub(super) fn safe_path_id(value: &str, label: &str) -> Result<String, Usage> {
-    if kiln_types::is_valid_segment(value, MAX_PATH_ID_LEN) {
-        Ok(value.to_owned())
-    } else {
-        Err(Usage(format!("{label} must be a valid path identifier")))
-    }
+    crate::service::tools::host::codec::valid_path_id(value, label).map_err(Usage)
 }
 
 pub(super) const fn resolve_wal_mode(config_wal_mode: Option<bool>, is_wal_allowed: bool) -> bool {

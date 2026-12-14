@@ -223,8 +223,10 @@ impl crate::engine::Engine {
         if self.storage_failed {
             return Err("durable state is unavailable; restart requires recovery".into());
         }
-        if crate::engine::model::store::publish_retained_unsynced(&directory, &chunk.id, &bytes)
-            .is_err()
+        if crate::engine::model::store::publish_retained_with_sync(
+            &directory, &chunk.id, &bytes, false,
+        )
+        .is_err()
         {
             self.storage_failed = true;
             return crate::engine::api::error(503, "log_storage_unavailable");

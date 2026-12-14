@@ -45,8 +45,13 @@ fn admit_source_op(
         .ok()?;
     let session = decision.session?;
     let scope = access.authority.effective_scope(session)?.clone();
-    kiln_review_core::projection::authority::check_request(&scope, &req, repo.current, access.now_unix_s)
-        .ok()?;
+    kiln_review_core::projection::authority::check_request(
+        &scope,
+        &req,
+        repo.current,
+        access.now_unix_s,
+    )
+    .ok()?;
     Some((session, req, scope))
 }
 
@@ -95,12 +100,16 @@ pub(super) fn build_restricted_view(
     kiln_review_core::projection::AdmittedPartialView,
     kiln_review_core::projection::disclosure::AudienceView,
 )> {
-    let selection = kiln_review_core::projection::disclosure::ScopedSelection::for_holder(scope, ceiling);
+    let selection =
+        kiln_review_core::projection::disclosure::ScopedSelection::for_holder(scope, ceiling);
     let filtered = selection.filter_facts(repo.facts).ok()?;
-    let partial = kiln_review_core::projection::resolve(repo.definition, repo.admitted, &filtered).ok()?;
-    let enumeration =
-        kiln_review_core::projection::disclosure::ScopedEnumeration::new(&selection, partial.clone())
-            .ok()?;
+    let partial =
+        kiln_review_core::projection::resolve(repo.definition, repo.admitted, &filtered).ok()?;
+    let enumeration = kiln_review_core::projection::disclosure::ScopedEnumeration::new(
+        &selection,
+        partial.clone(),
+    )
+    .ok()?;
     let view = kiln_review_core::projection::disclosure::restrict(
         &enumeration,
         scope,

@@ -142,79 +142,90 @@ pub(in crate::gateway) fn cairn_dag_error_response(
     crate::http::Response::error(error.status(), error.code(), error.message())
 }
 
-fn mapped_store_error(
+enum StatusRule {
+    Exact(&'static str, u16),
+    Prefix(&'static str, u16),
+}
+
+fn mapped_store_error_rules(
     error: &str,
     fallback_code: &str,
-    classify: impl FnOnce(Option<&str>) -> u16,
+    rules: &[StatusRule],
 ) -> crate::http::Response {
     let code = crate::store::error_code(error);
-    crate::http::Response::error(classify(code), code.unwrap_or(fallback_code), error)
+    let status = code
+        .and_then(|actual| {
+            rules.iter().find_map(|rule| match *rule {
+                StatusRule::Exact(expected, status) if actual == expected => Some(status),
+                StatusRule::Prefix(prefix, status) if actual.starts_with(prefix) => Some(status),
+                _ => None,
+            })
+        })
+        .unwrap_or(500);
+    crate::http::Response::error(status, code.unwrap_or(fallback_code), error)
 }
 
-pub(in crate::gateway) fn live_policy_error(error: &str) -> crate::http::Response {
-    mapped_store_error(error, "live_policy_error", |code| match code {
-        Some(
-            "live_policy_invalid_patch"
-            | "live_policy_override_cap"
-            | "live_policy_no_source_path"
-            | "live_policy_disk_reload",
-        ) => 400,
-        Some("live_policy_generation_overflow") => 409,
-        _ => 500,
-    })
-}
-
-pub(in crate::gateway) fn remediation_apply_error(error: &str) -> crate::http::Response {
-    let code = crate::store::error_code(error);
-    match code {
-        Some(other) if other.starts_with("remediation_") => {
-            crate::http::Response::error(400, other, error)
-        }
-        Some("fleet_remediation_limit" | "fleet_remediation_exists") => {
-            crate::http::Response::error(409, code.unwrap_or("fleet_remediation"), error)
-        }
-        _ => super::store_error(error),
+fn mapped_store_error_or_default(
+    error: &str,
+    classify: impl FnOnce(&str) -> Option<(u16, &str)>,
+) -> crate::http::Response {
+    match crate::store::error_code(error).and_then(classify) {
+        Some((status, code)) => crate::http::Response::error(status, code, error),
+        None => super::store_error(error),
     }
 }
 
-pub(in crate::gateway) fn autoscale_error(error: &str) -> crate::http::Response {
-    mapped_store_error(error, "autoscaler_error", |code| match code {
-        Some(
-            "autoscaler_invalid_spec"
-            | "autoscaler_invalid_observation"
-            | "autoscaler_pool_id"
-            | "autoscaler_path"
-            | "autoscaler_config"
-            | "autoscaler_scale_up",
-        ) => 400,
-        Some(
-            "compute_provisioner_unavailable"
-            | "compute_provisioner_mismatch"
-            | "autoscaler_capacity"
-            | "autoscaler_scale_down"
-            | "slurm_max_in_flight",
-        ) => 409,
-        Some("slurm_not_configured") => 501,
-        Some(other)
-            if other.starts_with("slurm_sbatch_") || other.starts_with("slurm_scancel_") =>
-        {
-            502
-        }
-        _ => 500,
+const LIVE_POLICY_RULES: &[StatusRule] = &[
+    StatusRule::Exact("live_policy_invalid_patch", 400),
+    StatusRule::Exact("live_policy_override_cap", 400),
+    StatusRule::Exact("live_policy_no_source_path", 400),
+    StatusRule::Exact("live_policy_disk_reload", 400),
+    StatusRule::Exact("live_policy_generation_overflow", 409),
+];
+
+const AUTOSCALE_RULES: &[StatusRule] = &[
+    StatusRule::Exact("autoscaler_invalid_spec", 400),
+    StatusRule::Exact("autoscaler_invalid_observation", 400),
+    StatusRule::Exact("autoscaler_pool_id", 400),
+    StatusRule::Exact("autoscaler_path", 400),
+    StatusRule::Exact("autoscaler_config", 400),
+    StatusRule::Exact("autoscaler_scale_up", 400),
+    StatusRule::Exact("compute_provisioner_unavailable", 409),
+    StatusRule::Exact("compute_provisioner_mismatch", 409),
+    StatusRule::Exact("autoscaler_capacity", 409),
+    StatusRule::Exact("autoscaler_scale_down", 409),
+    StatusRule::Exact("slurm_max_in_flight", 409),
+    StatusRule::Exact("slurm_not_configured", 501),
+    StatusRule::Prefix("slurm_sbatch_", 502),
+    StatusRule::Prefix("slurm_scancel_", 502),
+];
+
+const WORKLOAD_IDENTITY_RULES: &[StatusRule] = &[
+    StatusRule::Exact("workload_identity_audience", 403),
+    StatusRule::Exact("workload_identity_pr_denied", 403),
+    StatusRule::Exact("workload_identity_revoked", 403),
+    StatusRule::Exact("workload_identity_revocation_untrusted", 403),
+    StatusRule::Prefix("workload_identity_", 400),
+];
+
+pub(in crate::gateway) fn live_policy_error(error: &str) -> crate::http::Response {
+    mapped_store_error_rules(error, "live_policy_error", LIVE_POLICY_RULES)
+}
+
+pub(in crate::gateway) fn remediation_apply_error(error: &str) -> crate::http::Response {
+    mapped_store_error_or_default(error, |code| match code {
+        other if other.starts_with("remediation_") => Some((400, other)),
+        "fleet_remediation_limit" | "fleet_remediation_exists" => Some((409, code)),
+        _ => None,
     })
 }
 
+pub(in crate::gateway) fn autoscale_error(error: &str) -> crate::http::Response {
+    mapped_store_error_rules(error, "autoscaler_error", AUTOSCALE_RULES)
+}
+
 pub(in crate::gateway) fn workload_identity_error(error: &str) -> crate::http::Response {
-    mapped_store_error(error, "workload_identity", |code| match code {
-        Some(
-            "workload_identity_audience"
-            | "workload_identity_pr_denied"
-            | "workload_identity_revoked"
-            | "workload_identity_revocation_untrusted",
-        ) => 403,
-        Some(other) if other.starts_with("workload_identity_") => 400,
-        _ => 500,
-    })
+    mapped_store_error_rules(error, "workload_identity", WORKLOAD_IDENTITY_RULES)
 }
 
 pub(in crate::gateway) fn pr_approval_diagnostic_error(
@@ -229,21 +240,14 @@ pub(in crate::gateway) fn pr_approval_diagnostic_error(
 }
 
 pub(in crate::gateway) fn work_mutation_error(error: &str) -> crate::http::Response {
-    let code = crate::store::error_code(error);
-    match code {
-        Some("work_not_found") => crate::http::Response::error(404, "fleet_work_not_found", error),
-        Some("work_budget_maxed" | "work_revision_overflow") => {
-            crate::http::Response::error(409, code.unwrap_or("fleet_work_conflict"), error)
-        }
-        Some(
-            "work_priority_invalid"
-            | "work_budget_invalid"
-            | "work_cancel_reason_invalid"
-            | "work_invalid",
-        ) => crate::http::Response::error(400, code.unwrap_or("fleet_work_invalid"), error),
-        Some(other) if other.starts_with("implementation_") => {
-            crate::http::Response::error(400, other, error)
-        }
-        _ => super::store_error(error),
-    }
+    mapped_store_error_or_default(error, |code| match code {
+        "work_not_found" => Some((404, "fleet_work_not_found")),
+        "work_budget_maxed" | "work_revision_overflow" => Some((409, code)),
+        "work_priority_invalid"
+        | "work_budget_invalid"
+        | "work_cancel_reason_invalid"
+        | "work_invalid" => Some((400, code)),
+        other if other.starts_with("implementation_") => Some((400, other)),
+        _ => None,
+    })
 }

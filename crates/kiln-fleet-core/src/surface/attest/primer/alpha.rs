@@ -240,26 +240,26 @@ impl<'a> CallerAuthContext<'a> {
         })
     }
 
-    /// Returns `true` when the caller is an Admin or owns the resource named by `owner`.
-    #[must_use]
-    pub fn owns_or_is_admin(&self, owner: &str) -> bool {
+    fn admin_or_matches(&self, value: &str, include_principal: bool) -> bool {
         if self.is_admin() {
             return true;
         }
-        let trimmed = owner.trim();
+        let trimmed = value.trim();
         !trimmed.is_empty()
-            && (trimmed.eq_ignore_ascii_case(self.principal)
-                || trimmed.eq_ignore_ascii_case(self.machine))
+            && (trimmed.eq_ignore_ascii_case(self.machine)
+                || (include_principal && trimmed.eq_ignore_ascii_case(self.principal)))
+    }
+
+    /// Returns `true` when the caller is an Admin or owns the resource named by `owner`.
+    #[must_use]
+    pub fn owns_or_is_admin(&self, owner: &str) -> bool {
+        self.admin_or_matches(owner, true)
     }
 
     /// Returns `true` when the caller is an Admin or matches `holder_host`.
     #[must_use]
     pub fn holder_host_or_operator(&self, holder_host: &str) -> bool {
-        if self.is_admin() {
-            return true;
-        }
-        let trimmed = holder_host.trim();
-        !trimmed.is_empty() && trimmed.eq_ignore_ascii_case(self.machine)
+        self.admin_or_matches(holder_host, false)
     }
 
     /// Require a connected session and a peer-operator identity (`token_id.is_none()`).

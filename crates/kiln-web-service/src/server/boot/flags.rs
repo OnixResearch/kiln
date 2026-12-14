@@ -137,32 +137,43 @@ impl Options {
             .transpose()
     }
 
+    fn load_implementation_bound_profile<T>(
+        &self,
+        path: Option<&std::path::Path>,
+        load: fn(&std::path::Path) -> Result<T, String>,
+        db_path: fn(&T) -> &std::path::Path,
+        label: &str,
+    ) -> Result<Option<T>, String> {
+        let Some(path) = path else {
+            return Ok(None);
+        };
+        let profile = load(path)?;
+        if self.implementation_work.as_deref() != Some(db_path(&profile)) {
+            return Err(format!("{label} requires the same implementation database"));
+        }
+        Ok(Some(profile))
+    }
+
     pub(crate) fn native_runtime_config(
         &self,
     ) -> Result<Option<crate::runtime_evidence::RuntimeEvidenceProfile>, String> {
-        let Some(path) = self.native_runtime_evidence.as_deref() else {
-            return Ok(None);
-        };
-        let profile = crate::runtime_evidence::RuntimeEvidenceProfile::load(path)?;
-        if self.implementation_work.as_deref() != Some(profile.implementation_database.as_path()) {
-            return Err(
-                "native runtime evidence requires the same implementation database".to_owned(),
-            );
-        }
-        Ok(Some(profile))
+        self.load_implementation_bound_profile(
+            self.native_runtime_evidence.as_deref(),
+            crate::runtime_evidence::RuntimeEvidenceProfile::load,
+            |profile| profile.implementation_database.as_path(),
+            "native runtime evidence",
+        )
     }
 
     pub(crate) fn execution_artifacts_config(
         &self,
     ) -> Result<Option<crate::execution_artifacts::ExecutionArtifactsProfile>, String> {
-        let Some(path) = self.execution_artifacts.as_deref() else {
-            return Ok(None);
-        };
-        let profile = crate::execution_artifacts::ExecutionArtifactsProfile::load(path)?;
-        if self.implementation_work.as_deref() != Some(profile.implementation_database.as_path()) {
-            return Err("execution artifacts requires the same implementation database".to_owned());
-        }
-        Ok(Some(profile))
+        self.load_implementation_bound_profile(
+            self.execution_artifacts.as_deref(),
+            crate::execution_artifacts::ExecutionArtifactsProfile::load,
+            |profile| profile.implementation_database.as_path(),
+            "execution artifacts",
+        )
     }
 }
 

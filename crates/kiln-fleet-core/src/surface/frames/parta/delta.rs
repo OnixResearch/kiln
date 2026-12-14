@@ -75,13 +75,6 @@ impl serde::Serialize for HexIdentity {
     }
 }
 
-impl<'de> serde::Deserialize<'de> for HexIdentity {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = <alloc::string::String as serde::Deserialize>::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
-    }
-}
-
 /// Validated lowercase tenant identifier: `[a-z0-9][a-z0-9._@-]{0,95}`.
 ///
 /// Canonicalizes ASCII uppercase to lowercase and rejects empty strings, `..`,
@@ -156,12 +149,5 @@ impl core::str::FromStr for TenantId {
 impl serde::Serialize for TenantId {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.0)
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for TenantId {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = <alloc::string::String as serde::Deserialize>::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
     }
 }

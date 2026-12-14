@@ -33,7 +33,14 @@ fn validate_spec_entry(
     spec: &super::model::FleetRpcSpec,
     seen: &mut SeenSets,
 ) -> Result<(), alloc::string::String> {
-    validate_id(spec.id)?;
+    validate_lower_ascii_field(
+        spec.id,
+        super::model::MAX_RPC_ID_BYTES,
+        false,
+        b"._-",
+        || alloc::format!("invalid rpc id length for `{}`", spec.id),
+        || alloc::format!("invalid characters in rpc id `{}`", spec.id),
+    )?;
     if !seen.ids.insert(spec.id) {
         return Err(alloc::format!("duplicate rpc id `{}`", spec.id));
     }
@@ -142,17 +149,6 @@ fn validate_lower_ascii_field(
         return Err(charset_error());
     }
     Ok(())
-}
-
-fn validate_id(id: &str) -> Result<(), alloc::string::String> {
-    validate_lower_ascii_field(
-        id,
-        super::model::MAX_RPC_ID_BYTES,
-        false,
-        b"._-",
-        || alloc::format!("invalid rpc id length for `{id}`"),
-        || alloc::format!("invalid characters in rpc id `{id}`"),
-    )
 }
 
 fn validate_template_path(

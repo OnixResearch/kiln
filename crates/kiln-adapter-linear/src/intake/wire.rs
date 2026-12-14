@@ -247,7 +247,7 @@ fn extract_snapshot_nodes(
     ))
 }
 
-fn decode_json_bytes(
+pub(crate) fn decode_json_bytes(
     bytes: &[u8],
     codes: (&str, &str),
     field: &str,

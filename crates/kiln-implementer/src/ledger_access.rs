@@ -301,3 +301,16 @@ pub(crate) fn encode_enum_tag<T: serde::Serialize>(
 pub(crate) fn decode_enum_tag<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
     serde_json::from_value(serde_json::Value::String(raw.to_owned())).map_err(text)
 }
+
+pub(crate) fn open_sqlite_with_schema(
+    path: &std::path::Path,
+    busy_timeout_ms: u64,
+    schema: &str,
+) -> Result<rusqlite::Connection, String> {
+    let connection = rusqlite::Connection::open(path).map_err(text)?;
+    connection
+        .busy_timeout(std::time::Duration::from_millis(busy_timeout_ms))
+        .map_err(text)?;
+    connection.execute_batch(schema).map_err(text)?;
+    Ok(connection)
+}

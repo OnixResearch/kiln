@@ -49,47 +49,51 @@ pub fn canonical_issue_version(
     )
 }
 
+fn encode_sorted_unique<T: Ord>(
+    encoder: &mut CanonicalEncoder,
+    mut items: Vec<T>,
+    field: &str,
+    bound_err: &str,
+    mut encode_item: impl FnMut(&mut CanonicalEncoder, T) -> kiln_provider_api::PortResult<()>,
+) -> kiln_provider_api::PortResult<()> {
+    items.sort_unstable();
+    items.dedup();
+    let count = u32::try_from(items.len())
+        .map_err(|_| crate::domain("linear_issue_encoding", field, bound_err))?;
+    encoder.push_u32(count);
+    for item in items {
+        encode_item(encoder, item)?;
+    }
+    Ok(())
+}
+
 fn encode_labels(
     encoder: &mut CanonicalEncoder,
     raw_labels: &[String],
 ) -> kiln_provider_api::PortResult<()> {
-    let mut labels: Vec<&str> = raw_labels.iter().map(String::as_str).collect();
-    labels.sort_unstable();
-    labels.dedup();
-    let label_count = u32::try_from(labels.len()).map_err(|_| {
-        crate::domain(
-            "linear_issue_encoding",
-            "issue.labels",
-            "Linear issue labels exceed encoding bound",
-        )
-    })?;
-    encoder.push_u32(label_count);
-    for label in labels {
-        encoder.push_field(label)?;
-    }
-    Ok(())
+    encode_sorted_unique(
+        encoder,
+        raw_labels.iter().map(String::as_str).collect(),
+        "issue.labels",
+        "Linear issue labels exceed encoding bound",
+        CanonicalEncoder::push_field,
+    )
 }
 
 fn encode_blockers(
     encoder: &mut CanonicalEncoder,
     raw_blockers: &[crate::intake::LinearBlockerRef],
 ) -> kiln_provider_api::PortResult<()> {
-    let mut blockers: Vec<&crate::intake::LinearBlockerRef> = raw_blockers.iter().collect();
-    blockers.sort();
-    blockers.dedup();
-    let blocker_count = u32::try_from(blockers.len()).map_err(|_| {
-        crate::domain(
-            "linear_issue_encoding",
-            "issue.blockedBy",
-            "Linear issue blockers exceed encoding bound",
-        )
-    })?;
-    encoder.push_u32(blocker_count);
-    for blocker in blockers {
-        encoder.push_field(&blocker.identifier)?;
-        encoder.push_field(blocker.state_type.as_deref().unwrap_or(""))?;
-    }
-    Ok(())
+    encode_sorted_unique(
+        encoder,
+        raw_blockers.iter().collect(),
+        "issue.blockedBy",
+        "Linear issue blockers exceed encoding bound",
+        |enc, blocker| {
+            enc.push_field(&blocker.identifier)?;
+            enc.push_field(blocker.state_type.as_deref().unwrap_or(""))
+        },
+    )
 }
 
 struct CanonicalEncoder {

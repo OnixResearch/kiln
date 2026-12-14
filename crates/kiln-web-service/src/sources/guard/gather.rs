@@ -27,7 +27,10 @@ impl ScopeBatch {
             || self.grant_paths.len() < kiln_review_core::projection::authority::MAX_SOURCE_GRANTS
     }
 
-    fn push(&mut self, scope: kiln_review_core::projection::authority::EffectiveSourceScope) -> bool {
+    fn push(
+        &mut self,
+        scope: kiln_review_core::projection::authority::EffectiveSourceScope,
+    ) -> bool {
         if scope.grants().is_empty() {
             return false;
         }
@@ -53,7 +56,8 @@ impl ScopeBatch {
         pass: &mut OpPass<'_, '_, '_, '_>,
         entries: &[kiln_review_core::projection::SourceEntry],
     ) {
-        if pass.operation == kiln_review_core::projection::authority::SourceViewOperation::ReadContent
+        if pass.operation
+            == kiln_review_core::projection::authority::SourceViewOperation::ReadContent
             && (!pass.ceiling.operations().contains(&pass.operation) || entries.is_empty())
         {
             return;
@@ -100,11 +104,12 @@ impl ScopeBatch {
         pass: &mut OpPass<'_, '_, '_, '_>,
         entries: &[kiln_review_core::projection::SourceEntry],
     ) {
-        let is_discover =
-            pass.operation == kiln_review_core::projection::authority::SourceViewOperation::Discover;
+        let is_discover = pass.operation
+            == kiln_review_core::projection::authority::SourceViewOperation::Discover;
         for entry in entries {
             if is_discover
-                && self.grant_paths.len() >= kiln_review_core::projection::authority::MAX_SOURCE_GRANTS
+                && self.grant_paths.len()
+                    >= kiln_review_core::projection::authority::MAX_SOURCE_GRANTS
             {
                 break;
             }
@@ -185,7 +190,8 @@ pub(super) fn admit_best_discovery_view(
     kiln_review_core::projection::disclosure::AudienceView,
     kiln_review_core::projection::AdmittedPartialView,
 )> {
-    let ceiling = kiln_review_core::projection::disclosure::ViewCeiling::from_definition(repo.definition);
+    let ceiling =
+        kiln_review_core::projection::disclosure::ViewCeiling::from_definition(repo.definition);
     let mut batch = ScopeBatch::new();
     {
         let mut pass = OpPass {
@@ -203,8 +209,10 @@ pub(super) fn admit_best_discovery_view(
     }
     let disc_scope =
         kiln_review_core::projection::authority::EffectiveSourceScope::join(&batch.scopes).ok()?;
-    let disc_selection =
-        kiln_review_core::projection::disclosure::ScopedSelection::for_holder(&disc_scope, &ceiling);
+    let disc_selection = kiln_review_core::projection::disclosure::ScopedSelection::for_holder(
+        &disc_scope,
+        &ceiling,
+    );
     let disc_filtered = disc_selection.filter_facts(repo.facts).ok()?;
     {
         let mut pass = OpPass {

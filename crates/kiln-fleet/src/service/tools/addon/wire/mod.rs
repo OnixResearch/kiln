@@ -52,8 +52,20 @@ pub(super) fn check_fields(
     for check in checks {
         match *check {
             FieldCheck::Str(key) => super::check::require_str(arguments, name, key)?,
-            FieldCheck::U64(key) => super::check::require_u64(arguments, name, key)?,
-            FieldCheck::Bool(key) => super::check::require_bool(arguments, name, key)?,
+            FieldCheck::U64(key) => super::check::require_field(
+                arguments,
+                name,
+                key,
+                "an integer",
+                super::check::opt_u64,
+            )?,
+            FieldCheck::Bool(key) => super::check::require_field(
+                arguments,
+                name,
+                key,
+                "a boolean",
+                super::check::opt_bool,
+            )?,
             FieldCheck::Array(key, label) => {
                 super::check::require_array(arguments, name, key, label)?;
             }

@@ -3,6 +3,9 @@
 //! A frame is a 4-byte big-endian length followed by that many bytes of JSON.
 //! Every frame carries the versioned schema and is rejected otherwise.
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -124,13 +127,59 @@ pub fn encode<T: Serialize>(message: &T) -> Result<Vec<u8>, String> {
     Ok(frame)
 }
 
-/// Validate a received length prefix before reading the body.
-pub fn frame_length(prefix: [u8; 4]) -> Result<usize, String> {
+/// Connected guest/host vsock byte stream.
+pub type GuestStream = UnixStream;
+
+/// Connect a `CLOEXEC` stream vsock socket to `(cid, port)`.
+pub fn connect_vsock_stream(cid: u32, port: u32) -> Result<GuestStream, String> {
+    let fd = nix::sys::socket::socket(
+        nix::sys::socket::AddressFamily::Vsock,
+        nix::sys::socket::SockType::Stream,
+        nix::sys::socket::SockFlag::SOCK_CLOEXEC,
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    nix::sys::socket::connect(fd.as_raw_fd(), &nix::sys::socket::VsockAddr::new(cid, port))
+        .map_err(|e| e.to_string())?;
+    Ok(UnixStream::from(fd))
+}
+
+/// Read one 4-byte length-prefixed frame body using `parse_length` for bounds validation.
+pub fn read_frame_bytes(
+    stream: &mut impl Read,
+    parse_length: fn([u8; 4]) -> Result<usize, String>,
+) -> Result<Vec<u8>, String> {
+    let mut prefix = [0_u8; 4];
+    stream.read_exact(&mut prefix).map_err(|e| e.to_string())?;
+    let mut body = vec![0_u8; parse_length(prefix)?];
+    stream.read_exact(&mut body).map_err(|e| e.to_string())?;
+    Ok(body)
+}
+
+/// Write one already-encoded frame payload to a guest stream.
+pub fn write_frame_bytes(stream: &mut impl Write, frame: &[u8]) -> Result<(), String> {
+    stream.write_all(frame).map_err(|e| e.to_string())
+}
+
+pub(crate) fn bounded_frame_length(
+    prefix: [u8; 4],
+    max_bytes: usize,
+    bound_err: &str,
+) -> Result<usize, String> {
     let length = usize::try_from(u32::from_be_bytes(prefix)).map_err(|_| "frame length")?;
-    if length == 0 || length > MAX_FRAME_BYTES {
-        return Err("microVM frame length outside bound".into());
+    if length == 0 || length > max_bytes {
+        return Err(bound_err.into());
     }
     Ok(length)
+}
+
+/// Validate a received length prefix before reading the body.
+pub fn frame_length(prefix: [u8; 4]) -> Result<usize, String> {
+    bounded_frame_length(
+        prefix,
+        MAX_FRAME_BYTES,
+        "microVM frame length outside bound",
+    )
 }
 
 fn decode<T: DeserializeOwned>(body: &[u8], schema: impl Fn(&T) -> &str) -> Result<T, String> {

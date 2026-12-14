@@ -545,24 +545,39 @@ struct SnapshotExpected<'a> {
     schema: &'a str,
     counts: &'a BTreeMap<String, u64>,
 }
+impl<'a> SnapshotExpected<'a> {
+    fn from_fields(
+        bytes: u64,
+        digest: &'a str,
+        schema: &'a str,
+        counts: &'a BTreeMap<String, u64>,
+    ) -> Self {
+        Self {
+            bytes,
+            digest,
+            schema,
+            counts,
+        }
+    }
+}
 impl BackupManifest {
     fn expected(&self) -> SnapshotExpected<'_> {
-        SnapshotExpected {
-            bytes: self.database_bytes,
-            digest: &self.database_blake3,
-            schema: &self.schema_blake3,
-            counts: &self.table_rows,
-        }
+        SnapshotExpected::from_fields(
+            self.database_bytes,
+            &self.database_blake3,
+            &self.schema_blake3,
+            &self.table_rows,
+        )
     }
 }
 impl ReplaySnapshot {
     fn expected(&self) -> SnapshotExpected<'_> {
-        SnapshotExpected {
-            bytes: self.database_bytes,
-            digest: &self.database_blake3,
-            schema: &self.schema_blake3,
-            counts: &self.table_rows,
-        }
+        SnapshotExpected::from_fields(
+            self.database_bytes,
+            &self.database_blake3,
+            &self.schema_blake3,
+            &self.table_rows,
+        )
     }
 }
 fn verify_snapshot(

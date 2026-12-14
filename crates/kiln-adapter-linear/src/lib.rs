@@ -76,8 +76,7 @@ pub(crate) mod defaults {
         std::collections::BTreeSet::new()
     }
 
-    pub(crate) fn empty_work_ledger()
-    -> kiln_provider_api::PortResult<kiln_impl_core::WorkLedger> {
+    pub(crate) fn empty_work_ledger() -> kiln_provider_api::PortResult<kiln_impl_core::WorkLedger> {
         serde_json::from_str(
             r#"{"current":{},"superseded":[],"plan_review":null,"plan_threads":{}}"#,
         )
@@ -95,25 +94,23 @@ pub(crate) fn domain(code: &str, field: &str, message: &str) -> kiln_provider_ap
     kiln_provider_api::PortFailure::Domain(kiln_types::Diagnostic::new(code, field, message))
 }
 
-pub(crate) fn infrastructure(code: &str, message: &str) -> kiln_provider_api::PortFailure {
-    kiln_provider_api::PortFailure::Infrastructure(kiln_provider_api::InfrastructureFailure {
+fn infra_failure(code: &str, message: &str) -> kiln_provider_api::InfrastructureFailure {
+    kiln_provider_api::InfrastructureFailure {
         code: code.to_owned(),
         message: message.to_owned(),
-    })
+    }
+}
+
+pub(crate) fn infrastructure(code: &str, message: &str) -> kiln_provider_api::PortFailure {
+    kiln_provider_api::PortFailure::Infrastructure(infra_failure(code, message))
 }
 
 pub(crate) fn unknown(code: &str, message: &str) -> kiln_provider_api::PortFailure {
-    kiln_provider_api::PortFailure::Unknown(kiln_provider_api::InfrastructureFailure {
-        code: code.to_owned(),
-        message: message.to_owned(),
-    })
+    kiln_provider_api::PortFailure::Unknown(infra_failure(code, message))
 }
 
 pub(crate) fn timed_out(code: &str, message: &str) -> kiln_provider_api::PortFailure {
-    kiln_provider_api::PortFailure::TimedOut(kiln_provider_api::InfrastructureFailure {
-        code: code.to_owned(),
-        message: message.to_owned(),
-    })
+    kiln_provider_api::PortFailure::TimedOut(infra_failure(code, message))
 }
 
 /// Validate a Linear team key (`[A-Z][A-Z0-9]{0,15}`).

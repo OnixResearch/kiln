@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::time::Duration;
 
-use kiln_forge_shell::webhook::{valid_branch_reference, valid_repository_name};
+use kiln_forge_shell::webhook::valid_branch_reference;
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
 use kiln_review_core::merge_train::{MAX_PATH_BYTES, MAX_TOUCHED_PATHS_PER_ENTRY};
 use serde::{Deserialize, Serialize};
@@ -1134,21 +1134,11 @@ const MERGE_TRAIN_HTTP_DIAGNOSTICS: crate::http_util::HttpClientDiagnostics =
     };
 
 fn admit_repo_coords(owner: &str, repo: &str) -> PortResult<()> {
-    let owner_valid = !owner.is_empty()
-        && owner.len() <= 100
-        && !matches!(owner, "." | "..")
-        && !owner.starts_with('-')
-        && !owner.ends_with('-')
-        && owner
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte));
-    if !owner_valid || !valid_repository_name(repo) {
-        return Err(domain(
-            "gitea_merge_train_repo",
-            "repository",
-            "Gitea repository owner or name is invalid",
-        ));
-    }
+    let _ = crate::merge_train_driver::admit_owner_repo(
+        owner,
+        repo,
+        "Gitea repository owner or name is invalid",
+    )?;
     Ok(())
 }
 

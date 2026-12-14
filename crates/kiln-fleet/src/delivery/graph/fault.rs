@@ -13,32 +13,28 @@ pub enum CairnDagError {
 }
 
 impl CairnDagError {
+    const fn status_and_code(&self) -> (u16, &'static str) {
+        match self {
+            Self::InvalidInput { code, .. } => (400, code),
+            Self::Forbidden { code, .. } => (403, code),
+            Self::NotFound { code, .. } => (404, code),
+            Self::Conflict { code, .. } => (409, code),
+            Self::NotConfigured { code, .. } => (501, code),
+            Self::Unavailable { code, .. } => (502, code),
+            Self::Internal { code, .. } => (500, code),
+        }
+    }
+
     /// Canonical stable error code string.
     #[must_use]
     pub const fn code(&self) -> &'static str {
-        match self {
-            Self::InvalidInput { code, .. }
-            | Self::Forbidden { code, .. }
-            | Self::NotFound { code, .. }
-            | Self::Conflict { code, .. }
-            | Self::NotConfigured { code, .. }
-            | Self::Unavailable { code, .. }
-            | Self::Internal { code, .. } => code,
-        }
+        self.status_and_code().1
     }
 
     /// HTTP status code corresponding to this error variant.
     #[must_use]
     pub const fn status(&self) -> u16 {
-        match self {
-            Self::InvalidInput { .. } => 400,
-            Self::Forbidden { .. } => 403,
-            Self::NotFound { .. } => 404,
-            Self::Conflict { .. } => 409,
-            Self::NotConfigured { .. } => 501,
-            Self::Unavailable { .. } => 502,
-            Self::Internal { .. } => 500,
-        }
+        self.status_and_code().0
     }
 
     /// Human-readable error diagnostic.

@@ -225,14 +225,7 @@ pub fn agent_name(attempt: &ContentId) -> Result<String, String> {
 /// herdr's agent-name grammar `[a-z][a-z0-9_-]{0,31}`.
 #[must_use]
 pub fn valid_agent_name(value: &str) -> bool {
-    value.len() <= MAX_AGENT_NAME_BYTES
-        && value
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_lowercase())
-        && value.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'
-        })
+    kiln_types::is_valid_lowercase_token(value, MAX_AGENT_NAME_BYTES, false, b"_-")
 }
 
 /// Whether a live agent name is one this adapter creates.

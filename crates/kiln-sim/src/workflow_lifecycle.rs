@@ -503,40 +503,32 @@ impl Default for WorkflowFaultConfig {
 }
 
 impl WorkflowFaultConfig {
+    const fn uniform(enabled: bool) -> Self {
+        Self {
+            lease_expiry: enabled,
+            stale_fence_injection: enabled,
+            target_drift: enabled,
+            pr_force_push_sync: enabled,
+            mechanical_conflict: enabled,
+            logic_conflict: enabled,
+            ci_failure_and_interacting_pair: enabled,
+            replayed_duplicate_trigger: enabled,
+            operator_pause_resume: enabled,
+            finalizer_stall_and_force_clear: enabled,
+            forbidden_main_target_attempt: enabled,
+        }
+    }
+
     /// Enable every adversarial fault-injection mode.
     #[must_use]
     pub const fn all() -> Self {
-        Self {
-            lease_expiry: true,
-            stale_fence_injection: true,
-            target_drift: true,
-            pr_force_push_sync: true,
-            mechanical_conflict: true,
-            logic_conflict: true,
-            ci_failure_and_interacting_pair: true,
-            replayed_duplicate_trigger: true,
-            operator_pause_resume: true,
-            finalizer_stall_and_force_clear: true,
-            forbidden_main_target_attempt: true,
-        }
+        Self::uniform(true)
     }
 
     /// Disable every fault-injection mode (nominal happy-path execution only).
     #[must_use]
     pub const fn none() -> Self {
-        Self {
-            lease_expiry: false,
-            stale_fence_injection: false,
-            target_drift: false,
-            pr_force_push_sync: false,
-            mechanical_conflict: false,
-            logic_conflict: false,
-            ci_failure_and_interacting_pair: false,
-            replayed_duplicate_trigger: false,
-            operator_pause_resume: false,
-            finalizer_stall_and_force_clear: false,
-            forbidden_main_target_attempt: false,
-        }
+        Self::uniform(false)
     }
 }
 
@@ -3722,17 +3714,7 @@ pub fn compute_workflow_trace_digest_hex(trace: &[WorkflowTraceEntry]) -> String
     hasher.finalize().to_hex().to_string()
 }
 
-fn hash_json<T: Serialize>(hasher: &mut blake3::Hasher, value: &T) {
-    match serde_json::to_vec(value) {
-        Ok(bytes) => {
-            hasher.update(&(bytes.len() as u64).to_le_bytes());
-            hasher.update(&bytes);
-        }
-        Err(_) => {
-            hasher.update(&u64::MAX.to_le_bytes());
-        }
-    }
-}
+use crate::world::hash_json;
 
 #[cfg(test)]
 mod tests {

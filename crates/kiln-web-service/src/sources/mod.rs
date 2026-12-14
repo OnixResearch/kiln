@@ -64,14 +64,15 @@ pub struct Browser {
 }
 
 impl Browser {
-    pub fn new(profile: Option<Profile>) -> Result<Self, String> {
+    fn with_mode(profile: Option<Profile>, mode: BrowserMode) -> Result<Self, String> {
         if let Some(profile) = &profile {
             profile.admit()?;
         }
-        Ok(Self {
-            profile,
-            mode: BrowserMode::LocalUnrestricted,
-        })
+        Ok(Self { profile, mode })
+    }
+
+    pub fn new(profile: Option<Profile>) -> Result<Self, String> {
+        Self::with_mode(profile, BrowserMode::LocalUnrestricted)
     }
 
     /// Construct a restricted-projection browser. Un-scoped [`Self::response`]
@@ -79,13 +80,7 @@ impl Browser {
     /// callers must use [`Self::restricted_response`] with a live
     /// [`RestrictedSourceAccess`].
     pub fn restricted(profile: Option<Profile>) -> Result<Self, String> {
-        if let Some(profile) = &profile {
-            profile.admit()?;
-        }
-        Ok(Self {
-            profile,
-            mode: BrowserMode::RestrictedProjection,
-        })
+        Self::with_mode(profile, BrowserMode::RestrictedProjection)
     }
 
     #[must_use]

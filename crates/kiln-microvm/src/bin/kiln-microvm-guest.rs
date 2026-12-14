@@ -12,20 +12,17 @@
 //! the attempted connection is denied and 1 when it succeeds.
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use kiln_microvm::protocol::{
-    self, GuestMessage, GuestStep, HostMessage, StepReport, decode_host, encode, frame_length,
-    guest_frame,
+    self, GuestMessage, GuestStep, GuestStream, HostMessage, StepReport, connect_vsock_stream,
+    decode_host, encode, frame_length, guest_frame, read_frame_bytes, write_frame_bytes,
 };
 use kiln_microvm::{AGENT_PORT, GUEST_GID, GUEST_UID, GUEST_WORKSPACE, HOST_CID, debug_hold};
 use nix::sys::signal::{Signal, killpg};
-use nix::sys::socket::{AddressFamily, SockFlag, SockType, VsockAddr, connect, socket};
 use nix::unistd::Pid;
 
 /// Pause between connection attempts while the host listener is absent
@@ -63,21 +60,8 @@ fn usage() -> ExitCode {
     ExitCode::from(2)
 }
 
-fn vsock_stream(cid: u32, port: u32) -> Result<UnixStream, String> {
-    let fd = socket(
-        AddressFamily::Vsock,
-        SockType::Stream,
-        SockFlag::SOCK_CLOEXEC,
-        None,
-    )
-    .map_err(|e| e.to_string())?;
-    connect(fd.as_raw_fd(), &VsockAddr::new(cid, port)).map_err(|e| e.to_string())?;
-    // A connected stream socket; only byte-stream read/write is used.
-    Ok(UnixStream::from(fd))
-}
-
 fn probe_vsock(cid: u32, port: u32) -> ExitCode {
-    match vsock_stream(cid, port) {
+    match connect_vsock_stream(cid, port) {
         Ok(_) => {
             println!("connected vsock {cid}:{port}");
             ExitCode::from(1)
@@ -113,7 +97,7 @@ fn serve(source: &str, busybox: &str) -> ExitCode {
     let mut ran = false;
     let mut debuggable = false;
     loop {
-        match vsock_stream(HOST_CID, AGENT_PORT) {
+        match connect_vsock_stream(HOST_CID, AGENT_PORT) {
             Ok(stream) => {
                 if let Err(error) = session(stream, source, busybox, &mut ran, &mut debuggable) {
                     eprintln!("kiln guest session ended: {error}");
@@ -124,29 +108,19 @@ fn serve(source: &str, busybox: &str) -> ExitCode {
     }
 }
 
-fn read_frame(stream: &mut UnixStream) -> Result<Vec<u8>, String> {
-    let mut prefix = [0_u8; 4];
-    stream.read_exact(&mut prefix).map_err(|e| e.to_string())?;
-    let mut body = vec![0_u8; frame_length(prefix)?];
-    stream.read_exact(&mut body).map_err(|e| e.to_string())?;
-    Ok(body)
-}
-
-fn send(stream: &mut UnixStream, message: GuestMessage) -> Result<(), String> {
-    stream
-        .write_all(&encode(&guest_frame(message))?)
-        .map_err(|e| e.to_string())
+fn send(stream: &mut GuestStream, message: GuestMessage) -> Result<(), String> {
+    write_frame_bytes(stream, &encode(&guest_frame(message))?)
 }
 
 fn session(
-    mut stream: UnixStream,
+    mut stream: GuestStream,
     source: &str,
     busybox: &str,
     ran: &mut bool,
     debuggable: &mut bool,
 ) -> Result<(), String> {
     loop {
-        let frame = decode_host(&read_frame(&mut stream)?)?;
+        let frame = decode_host(&read_frame_bytes(&mut stream, frame_length)?)?;
         match frame.message {
             HostMessage::Ping { nonce } => send(&mut stream, GuestMessage::Pong { nonce })?,
             HostMessage::Run {

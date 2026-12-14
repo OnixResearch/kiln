@@ -5,25 +5,15 @@ const MAX_PANE_LEN: usize = 128;
 const MAX_FINALIZER_ID_LEN: usize = 128;
 
 /// Validate a 64-character lowercase hex identity.
-pub(super) fn hex_identity(value: &str, field: &str) -> Result<String, String> {
-    if value.len() == HEX_IDENTITY_LEN
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+pub(in crate::service::tools) fn hex_identity(value: &str, field: &str) -> Result<String, String> {
+    if kiln_types::is_lowercase_hex_len(value, HEX_IDENTITY_LEN) {
         Ok(value.to_owned())
     } else {
         Err(format!("{field} must be a 64-character lowercase hex id"))
     }
 }
 
-pub(super) fn valid_machine(value: &str) -> Result<String, String> {
-    if crate::config::machine_label(value) {
-        Ok(value.to_owned())
-    } else {
-        Err("machine must be a lowercase machine label [a-z0-9][a-z0-9-]*".to_owned())
-    }
-}
+pub(super) use crate::service::tools::host::codec::valid_machine_label as valid_machine;
 
 pub(super) fn valid_pane(value: &str) -> Result<String, String> {
     if !value.is_empty()
@@ -126,24 +116,15 @@ pub(super) fn require_str(
     req_str(arguments, name, key).map(|_| ())
 }
 
-pub(super) fn require_u64(
+pub(super) fn require_field<T>(
     arguments: &serde_json::Value,
     name: &str,
     key: &str,
+    expected: &str,
+    extract: fn(&serde_json::Value, &str) -> Option<T>,
 ) -> Result<(), String> {
-    if opt_u64(arguments, key).is_none() {
-        return Err(format!("{name} needs an integer {key}"));
-    }
-    Ok(())
-}
-
-pub(super) fn require_bool(
-    arguments: &serde_json::Value,
-    name: &str,
-    key: &str,
-) -> Result<(), String> {
-    if opt_bool(arguments, key).is_none() {
-        return Err(format!("{name} needs a boolean {key}"));
+    if extract(arguments, key).is_none() {
+        return Err(format!("{name} needs {expected} {key}"));
     }
     Ok(())
 }

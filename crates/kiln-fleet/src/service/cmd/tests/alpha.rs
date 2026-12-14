@@ -150,10 +150,10 @@ fn rejects_invalid_id_token_inputs() {
 #[test]
 fn parses_tokens_query() {
     assert_eq!(
-        super::super::decode::identity::parse_tokens(&super::args(&[
-            "--server",
-            "http://127.0.0.1:8095",
-        ])),
+        super::super::decode::parse_simple_get(
+            &super::args(&["--server", "http://127.0.0.1:8095"]),
+            "/v1/tokens",
+        ),
         Ok(super::super::args::ParsedRequest {
             server: Some("http://127.0.0.1:8095".to_owned()),
             method: "GET",
@@ -161,7 +161,10 @@ fn parses_tokens_query() {
             body: None,
         })
     );
-    assert!(super::super::decode::identity::parse_tokens(&super::args(&["--bogus", "1"])).is_err());
+    assert!(
+        super::super::decode::parse_simple_get(&super::args(&["--bogus", "1"]), "/v1/tokens")
+            .is_err()
+    );
 }
 
 #[test]

@@ -7,6 +7,23 @@ pub const DEFAULT_OPERATOR_ATTEMPT_BUDGET: u32 = 2;
 /// Reserved connection identifier for the shared fleet-wide `hc` connection.
 pub const HC_CONNECTION_ALL_ID: &str = "all";
 
+fn parse_bounded_decimal<N, T>(
+    raw: &str,
+    label: &str,
+    min: N,
+    max: N,
+    build: fn(N) -> Result<T, alloc::string::String>,
+) -> Result<T, alloc::string::String>
+where
+    N: core::str::FromStr + core::fmt::Display,
+{
+    let parsed = raw
+        .trim()
+        .parse::<N>()
+        .map_err(|_| alloc::format!("{label} must be an integer within {min}..={max}"))?;
+    build(parsed)
+}
+
 /// Bounded work queue priority (`1..=255`), backed by [`core::num::NonZeroU8`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct WorkPriority(core::num::NonZeroU8);
@@ -47,14 +64,13 @@ impl WorkPriority {
     /// # Errors
     /// Returns a diagnostic when `raw` is not an integer within `1..=255`.
     pub fn parse(raw: &str) -> Result<Self, alloc::string::String> {
-        let parsed = raw.trim().parse::<u16>().map_err(|_| {
-            alloc::format!(
-                "work priority must be an integer within {}..={}",
-                Self::MIN,
-                Self::MAX
-            )
-        })?;
-        Self::from_u16(parsed)
+        parse_bounded_decimal(
+            raw,
+            "work priority",
+            u16::from(Self::MIN),
+            u16::from(Self::MAX),
+            Self::from_u16,
+        )
     }
 
     /// Construct from a [`core::num::NonZeroU8`] without runtime failure.
@@ -178,14 +194,7 @@ impl AttemptBudget {
     /// # Errors
     /// Returns a diagnostic when `raw` is not an integer within `1..=10`.
     pub fn parse(raw: &str) -> Result<Self, alloc::string::String> {
-        let parsed = raw.trim().parse::<u32>().map_err(|_| {
-            alloc::format!(
-                "attempt budget must be an integer within {}..={}",
-                Self::MIN,
-                Self::MAX
-            )
-        })?;
-        Self::new(parsed)
+        parse_bounded_decimal(raw, "attempt budget", Self::MIN, Self::MAX, Self::new)
     }
 
     /// Default attempt budget (`2`) for operator-admitted work items.

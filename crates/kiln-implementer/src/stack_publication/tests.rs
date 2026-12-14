@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use kiln_review_core::change_review::{CiCheck, CiFact};
 use kiln_impl_core::{
     AcceptanceObligation, AttemptLedger, CANDIDATE_HANDOFF_SCHEMA, CandidateEvidence,
     CandidateHandoff, CandidateVerification, Enrollment, EvidenceKind, EvidenceOutcome,
@@ -13,6 +12,7 @@ use kiln_impl_core::{
     admit_candidate_verification, admit_layer_verification, branch_for, layer_branch,
     stack_identity,
 };
+use kiln_review_core::change_review::{CiCheck, CiFact};
 use kiln_types::{ContentId, ExternalRef};
 
 use super::*;

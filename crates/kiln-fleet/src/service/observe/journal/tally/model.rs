@@ -91,24 +91,13 @@ pub(super) struct MetricBucket {
     pub(super) overflow_gauge_value: i64,
 }
 
-pub(super) fn valid_metric_name(name: &str) -> bool {
+pub(super) fn valid_tally_name(name: &str, max_bytes: u32, extra: u8) -> bool {
     let Ok(name_len) = u32::try_from(name.len()) else {
         return false;
     };
     !name.is_empty()
-        && name_len <= super::super::policy::MAX_METRIC_NAME_BYTES
+        && name_len <= max_bytes
         && name
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':'))
-}
-
-pub(super) fn valid_label_name(name: &str) -> bool {
-    let Ok(name_len) = u32::try_from(name.len()) else {
-        return false;
-    };
-    !name.is_empty()
-        && name_len <= super::super::policy::MAX_LOG_NAME_BYTES
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == extra)
 }

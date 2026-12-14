@@ -13,21 +13,11 @@ const MAX_REFERENCE_BYTES: usize = 1024;
 const MAX_TARGET_BYTES: usize = 1280;
 
 pub fn valid_runbook_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= MAX_ID_BYTES
-        && id.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    kiln_types::is_valid_lowercase_token(id, MAX_ID_BYTES, false, b"-")
 }
 
 pub fn valid_param_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= MAX_ID_BYTES
-        && name.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    kiln_types::is_valid_lowercase_token(name, MAX_ID_BYTES, false, b"_")
 }
 
 pub fn valid_param_env_key(key: &str) -> bool {
@@ -87,15 +77,7 @@ pub(super) fn valid_lattice_label(value: &str) -> bool {
 }
 
 pub(super) fn valid_enum_token(token: &str) -> bool {
-    !token.is_empty()
-        && token.len() <= MAX_ID_BYTES
-        && token
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        && token.bytes().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
-        })
+    kiln_types::is_valid_lowercase_token(token, MAX_ID_BYTES, true, b"._-")
 }
 
 pub(super) fn valid_principal(principal: &str) -> bool {

@@ -641,20 +641,23 @@ impl MoltenAspenPlacementFence {
         Ok(token)
     }
 
-    #[must_use]
-    pub fn current_raft_term(&self) -> u64 {
+    fn active_leader_progress(&self) -> (u64, u64) {
         self.active_leader
             .as_ref()
             .and_then(|id| self.replicas.get(id))
-            .map_or(0, |replica| replica.current_term)
+            .map_or((0, 0), |replica| {
+                (replica.current_term, replica.commit_index)
+            })
+    }
+
+    #[must_use]
+    pub fn current_raft_term(&self) -> u64 {
+        self.active_leader_progress().0
     }
 
     #[must_use]
     pub fn current_commit_index(&self) -> u64 {
-        self.active_leader
-            .as_ref()
-            .and_then(|id| self.replicas.get(id))
-            .map_or(0, |replica| replica.commit_index)
+        self.active_leader_progress().1
     }
 
     #[must_use]

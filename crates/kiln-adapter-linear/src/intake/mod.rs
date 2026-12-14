@@ -5,7 +5,7 @@ pub(crate) mod decode;
 mod fetch;
 mod mapping;
 mod verify;
-mod wire;
+pub(crate) mod wire;
 
 #[cfg(test)]
 mod tests;

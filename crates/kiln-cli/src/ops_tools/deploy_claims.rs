@@ -32,7 +32,10 @@ pub fn build_claim_payload(
 ) -> Value {
     let now = now_secs.unwrap_or_else(now_utc_secs);
     let eta = format_utc_iso8601(now.saturating_add(lease_minutes.saturating_mul(60)));
-    let purpose = sanitize_single_line(&format!("onix-deploy {host} (eta: {eta})"), MAX_PURPOSE_BYTES);
+    let purpose = sanitize_single_line(
+        &format!("onix-deploy {host} (eta: {eta})"),
+        MAX_PURPOSE_BYTES,
+    );
     json!({
         "scope": format!("{host} system"),
         "tool": "onix-deploy",
@@ -139,9 +142,7 @@ pub fn validate_fence_for_host(
         && (reason == "conflict" || reason == "expired")
     {
         return Err(DeployError::new(
-            format!(
-                "--require-fence: claim renewer stopped ({reason}) for {expected_scope}"
-            ),
+            format!("--require-fence: claim renewer stopped ({reason}) for {expected_scope}"),
             1,
         ));
     }
@@ -151,11 +152,7 @@ pub fn validate_fence_for_host(
 /// Check an HTTP(S) SLO endpoint and require HTTP 200.
 pub fn check_slo_url(url: &str, timeout: Duration) -> Result<u16, DeployError> {
     let agent = ureq::AgentBuilder::new().timeout(timeout).build();
-    match agent
-        .get(url)
-        .set("Accept", "application/json, */*")
-        .call()
-    {
+    match agent.get(url).set("Accept", "application/json, */*").call() {
         Ok(resp) => {
             let status = resp.status();
             if status != 200 {
@@ -315,7 +312,11 @@ impl ClaimsClient {
         })
     }
 
-    pub fn renew(&self, handle: &ClaimHandle, lease_minutes: i64) -> Result<ClaimHandle, DeployError> {
+    pub fn renew(
+        &self,
+        handle: &ClaimHandle,
+        lease_minutes: i64,
+    ) -> Result<ClaimHandle, DeployError> {
         let (status, data) = self.post_json(
             &format!("/v1/claims/{}/renew", handle.identity),
             &json!({"fence": handle.fence, "lease_minutes": lease_minutes}),
@@ -413,8 +414,10 @@ impl ClaimsClient {
         if clean_reason.is_empty() {
             clean_reason = String::from("onix-deploy");
         }
-        let (status, data) =
-            self.post_json(&format!("/v1/machines/{host}/pause"), &json!({"reason": clean_reason}))?;
+        let (status, data) = self.post_json(
+            &format!("/v1/machines/{host}/pause"),
+            &json!({"reason": clean_reason}),
+        )?;
         if status == 404 {
             return Ok(false);
         }
@@ -538,8 +541,8 @@ impl ClaimRenewer {
         retry_delay_seconds: Option<f64>,
         lease_duration_seconds: Option<f64>,
     ) -> Result<Self, String> {
-        let interval = renew_interval_seconds
-            .unwrap_or_else(|| compute_renew_interval_seconds(lease_minutes));
+        let interval =
+            renew_interval_seconds.unwrap_or_else(|| compute_renew_interval_seconds(lease_minutes));
         if interval <= 0.0 || !interval.is_finite() {
             return Err(format!(
                 "renew_interval_seconds must be > 0, got {interval}"
@@ -599,20 +602,12 @@ impl ClaimRenewer {
 
     #[must_use]
     pub fn current_handle(&self) -> ClaimHandle {
-        let (lock, _) = &*self.shared;
-        match lock.lock() {
-            Ok(guard) => guard.handle.clone(),
-            Err(poisoned) => poisoned.into_inner().handle.clone(),
-        }
+        lock_shared(&self.shared).handle.clone()
     }
 
     #[must_use]
     pub fn stopped_reason(&self) -> Option<String> {
-        let (lock, _) = &*self.shared;
-        match lock.lock() {
-            Ok(guard) => guard.stopped_reason.clone(),
-            Err(poisoned) => poisoned.into_inner().stopped_reason.clone(),
-        }
+        lock_shared(&self.shared).stopped_reason.clone()
     }
 
     /// Stop the background renewer cleanly, wait for any in-flight renewal to finish,
@@ -665,22 +660,26 @@ impl Drop for ClaimRenewer {
     }
 }
 
+fn lock_shared(
+    shared: &(Mutex<RenewerShared>, Condvar),
+) -> std::sync::MutexGuard<'_, RenewerShared> {
+    shared
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn set_stopped_reason(shared: &(Mutex<RenewerShared>, Condvar), reason: &str) {
-    let mut guard = match shared.0.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
+    let mut guard = lock_shared(shared);
     if guard.stopped_reason.is_none() {
         guard.stopped_reason = Some(reason.to_owned());
     }
 }
 
 fn append_err_log(shared: &(Mutex<RenewerShared>, Condvar), msg: &str) {
-    let mut guard = match shared.0.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    guard.err_log.extend_from_slice(msg.as_bytes());
+    lock_shared(shared)
+        .err_log
+        .extend_from_slice(msg.as_bytes());
 }
 
 fn run_renewer_loop(
@@ -771,9 +770,7 @@ fn run_renewer_loop(
                         set_stopped_reason(shared, "expired");
                         return;
                     }
-                    let remaining = lease_deadline
-                        .saturating_duration_since(now)
-                        .as_secs_f64();
+                    let remaining = lease_deadline.saturating_duration_since(now).as_secs_f64();
                     wait_secs = retry_delay_secs.min(interval_secs).min(remaining);
                     append_err_log(
                         shared,

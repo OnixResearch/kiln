@@ -61,18 +61,20 @@ impl crate::gateway::core::Service {
         })
     }
 
-    fn step_finalizer_endpoint(
+    fn step_finalizer_json<B: serde::de::DeserializeOwned>(
         &self,
         machine: &str,
         id: &str,
+        body: &[u8],
         route: &str,
-        command: kiln_fleet_core::finalizers::FinalizerCommand,
         now_ms: u64,
+        build: impl FnOnce(B) -> kiln_fleet_core::finalizers::FinalizerCommand,
     ) -> crate::gateway::core::Handled {
+        let parsed: B = crate::gateway::core::diag::parse_body(body)?;
         self.operator(machine)?;
         let mut pool = self.open(route)?;
         let (state, effects, rv) = crate::gateway::core::checked_out_mut(&mut pool)?
-            .fleet_step_finalizer(id, command, now_ms)
+            .fleet_step_finalizer(id, build(parsed), now_ms)
             .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
         Ok(crate::http::Response::new(
             200,
@@ -87,16 +89,18 @@ impl crate::gateway::core::Service {
         body: &[u8],
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
-        let body: ConfirmFinalizerBody = crate::gateway::core::diag::parse_body(body)?;
-        self.step_finalizer_endpoint(
+        self.step_finalizer_json(
             machine,
             id,
+            body,
             "POST /v1/finalizers/{id}/confirm",
-            kiln_fleet_core::finalizers::FinalizerCommand::Complete {
-                key: body.key,
-                now_ms,
-            },
             now_ms,
+            |parsed: ConfirmFinalizerBody| {
+                kiln_fleet_core::finalizers::FinalizerCommand::Complete {
+                    key: parsed.key,
+                    now_ms,
+                }
+            },
         )
     }
 
@@ -107,18 +111,20 @@ impl crate::gateway::core::Service {
         body: &[u8],
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
-        let body: ForceClearFinalizerBody = crate::gateway::core::diag::parse_body(body)?;
-        self.step_finalizer_endpoint(
+        self.step_finalizer_json(
             machine,
             id,
+            body,
             "POST /v1/finalizers/{id}/force-clear",
-            kiln_fleet_core::finalizers::FinalizerCommand::OperatorForceClear {
-                key: body.key,
-                operator: machine.to_owned(),
-                reason: body.reason,
-                now_ms,
-            },
             now_ms,
+            |parsed: ForceClearFinalizerBody| {
+                kiln_fleet_core::finalizers::FinalizerCommand::OperatorForceClear {
+                    key: parsed.key,
+                    operator: machine.to_owned(),
+                    reason: parsed.reason,
+                    now_ms,
+                }
+            },
         )
     }
 

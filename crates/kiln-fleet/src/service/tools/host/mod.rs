@@ -6,7 +6,7 @@
 mod actions;
 mod cadence;
 mod catalog;
-mod codec;
+pub(in crate::service) mod codec;
 mod session;
 
 #[cfg(test)]

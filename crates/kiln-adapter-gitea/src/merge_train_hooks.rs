@@ -108,11 +108,15 @@ pub struct MergeTrainHookConfig {
     pub failure_mode: HookFailureMode,
 }
 
+fn event_filter_matches(events: &BTreeSet<MergeTrainEventKind>, kind: MergeTrainEventKind) -> bool {
+    events.is_empty() || events.contains(&kind)
+}
+
 impl MergeTrainHookConfig {
     /// Returns `true` when this hook subscribes to `kind` (empty set = wildcard).
     #[must_use]
     pub fn matches(&self, kind: MergeTrainEventKind) -> bool {
-        self.events.is_empty() || self.events.contains(&kind)
+        event_filter_matches(&self.events, kind)
     }
 }
 
@@ -189,16 +193,19 @@ pub fn admit_hook_configs(configs: &[MergeTrainHookConfig]) -> PortResult<()> {
     Ok(())
 }
 
-fn admit_hook_id(id: &str) -> PortResult<()> {
-    let valid = !id.is_empty()
-        && id.len() <= MAX_HOOK_ID_BYTES
-        && !matches!(id, "." | "..")
-        && !id.starts_with('-')
-        && !id.ends_with('-')
-        && id
+fn valid_hook_token(value: &str, max_bytes: usize, reject_dot_names: bool) -> bool {
+    !value.is_empty()
+        && value.len() <= max_bytes
+        && (!reject_dot_names || !matches!(value, "." | ".."))
+        && !value.starts_with('-')
+        && !value.ends_with('-')
+        && value
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    if !valid {
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn admit_hook_id(id: &str) -> PortResult<()> {
+    if !valid_hook_token(id, MAX_HOOK_ID_BYTES, true) {
         return Err(domain(
             "merge_train_hook_id",
             "hooks.id",
@@ -240,14 +247,7 @@ fn admit_command_target(program: &Path, args: &[String]) -> PortResult<()> {
 }
 
 fn admit_secret_header_name(name: &str) -> PortResult<()> {
-    let valid_chars = !name.is_empty()
-        && name.len() <= MAX_HOOK_HEADER_NAME_BYTES
-        && !name.starts_with('-')
-        && !name.ends_with('-')
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
-    if !valid_chars
+    if !valid_hook_token(name, MAX_HOOK_HEADER_NAME_BYTES, false)
         || FORBIDDEN_SECRET_HEADERS
             .iter()
             .any(|forbidden| name.eq_ignore_ascii_case(forbidden))
@@ -365,12 +365,6 @@ struct RuntimeHook {
     timeout_ms: u64,
     failure_mode: HookFailureMode,
     target: RuntimeHookTarget,
-}
-
-impl RuntimeHook {
-    fn matches(&self, kind: MergeTrainEventKind) -> bool {
-        self.events.is_empty() || self.events.contains(&kind)
-    }
 }
 
 /// Thin imperative dispatcher executing operator-configured command and webhook hooks.
@@ -570,7 +564,7 @@ impl MergeTrainHookSink for MergeTrainHookDispatcher {
 
         let mut reports = Vec::new();
         for hook in &self.hooks {
-            if !hook.matches(event.kind) {
+            if !event_filter_matches(&hook.events, event.kind) {
                 continue;
             }
             let outcome = match &hook.target {

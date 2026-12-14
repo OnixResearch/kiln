@@ -111,12 +111,12 @@ fn cmd_poll(flags: &std::collections::BTreeMap<String, String>) -> Result<(), ()
         let endpoint = flags
             .get("--endpoint")
             .map_or(kiln_adapter_linear::DEFAULT_LINEAR_ENDPOINT, String::as_str);
-        let max_pages = optional_u32(
+        let max_pages = optional_uint(
             flags,
             "--max-pages",
             kiln_adapter_linear::intake::MAX_POLL_PAGES,
         )?;
-        let timeout_ms = optional_u64(
+        let timeout_ms = optional_uint(
             flags,
             "--timeout-ms",
             kiln_adapter_linear::http::DEFAULT_CLIENT_TIMEOUT_MS,
@@ -175,27 +175,14 @@ fn required_u64(
         .map_err(|_| format!("{key} must be a non-negative integer"))
 }
 
-fn optional_u32(
+fn optional_uint<T: std::str::FromStr>(
     flags: &std::collections::BTreeMap<String, String>,
     key: &str,
-    default_value: u32,
-) -> Result<u32, String> {
+    default_value: T,
+) -> Result<T, String> {
     match flags.get(key) {
         Some(raw) => raw
-            .parse::<u32>()
-            .map_err(|_| format!("{key} must be a positive integer")),
-        None => Ok(default_value),
-    }
-}
-
-fn optional_u64(
-    flags: &std::collections::BTreeMap<String, String>,
-    key: &str,
-    default_value: u64,
-) -> Result<u64, String> {
-    match flags.get(key) {
-        Some(raw) => raw
-            .parse::<u64>()
+            .parse::<T>()
             .map_err(|_| format!("{key} must be a positive integer")),
         None => Ok(default_value),
     }

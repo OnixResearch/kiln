@@ -86,7 +86,7 @@ pub fn owned_file(path: &std::path::Path) -> Result<std::fs::File, String> {
     Ok(file)
 }
 
-fn publish_retained_with_sync(
+pub(crate) fn publish_retained_with_sync(
     directory: &std::path::Path,
     id: &str,
     bytes: &[u8],
@@ -134,18 +134,6 @@ pub(crate) fn publish_retained(
     bytes: &[u8],
 ) -> Result<(), String> {
     publish_retained_with_sync(directory, id, bytes, true)
-}
-
-/// Publish one immutable owned blob exactly like [`publish_retained`] but defer
-/// durability: the blob is visible and complete for readers immediately, and
-/// the caller owns issuing [`sync_retained_directory`] before any database row
-/// that references the blob is committed (group commit).
-pub(crate) fn publish_retained_unsynced(
-    directory: &std::path::Path,
-    id: &str,
-    bytes: &[u8],
-) -> Result<(), String> {
-    publish_retained_with_sync(directory, id, bytes, false)
 }
 
 /// Make every blob and directory entry published into `directory`'s filesystem

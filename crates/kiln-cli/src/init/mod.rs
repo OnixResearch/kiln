@@ -82,10 +82,13 @@ pub(crate) fn parse_args(arguments: impl Iterator<Item = String>) -> Result<Acti
     Ok(Action::Create { repo, out, project })
 }
 
-fn next_flag_value(iter: &mut impl Iterator<Item = String>) -> Result<String, Error> {
+pub(crate) fn next_non_flag_value(iter: &mut impl Iterator<Item = String>) -> Option<String> {
     iter.next()
         .filter(|value| !value.is_empty() && !value.starts_with("--"))
-        .ok_or_else(|| Error::Usage(USAGE.to_owned()))
+}
+
+fn next_flag_value(iter: &mut impl Iterator<Item = String>) -> Result<String, Error> {
+    next_non_flag_value(iter).ok_or_else(|| Error::Usage(USAGE.to_owned()))
 }
 
 /// Imperative shell entry point for `kiln init`.

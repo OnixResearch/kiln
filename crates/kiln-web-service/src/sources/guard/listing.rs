@@ -77,7 +77,8 @@ fn collect_visible_origins<'a>(
             now_unix_s,
             &entry.handle,
             kiln_review_core::projection::authority::SourceViewOperation::Discover,
-        ) && let kiln_review_core::projection::EntryOrigin::Native { path, .. } = &manifest_entry.origin
+        ) && let kiln_review_core::projection::EntryOrigin::Native { path, .. } =
+            &manifest_entry.origin
         {
             visible_origins.insert(path.as_str());
             if entry.readable {

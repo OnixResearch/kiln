@@ -6,7 +6,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use kiln_ci_core::nix_ci::{
     KILN_ROOT_LINK_PREFIX, NIX_STORE_PREFIX, ReconcileRootEntry, ReconciliationPlan,
@@ -78,7 +77,14 @@ pub trait RetentionPointerStorePort {
     fn cas_commit(
         &mut self,
         tx: RootSwapTransaction,
-    ) -> Result<(RetentionRegistry, RootSwapTransaction, RootSwapCommitOutcome), String>;
+    ) -> Result<
+        (
+            RetentionRegistry,
+            RootSwapTransaction,
+            RootSwapCommitOutcome,
+        ),
+        String,
+    >;
 }
 
 /// SQLite-backed durable pointer store using immediate transactions for CAS ordering.
@@ -100,11 +106,8 @@ impl SqliteRetentionPointerStore {
     /// # Errors
     /// Returns a diagnostic string if SQLite cannot open or initialize the schema.
     pub fn open(path: &Path) -> Result<Self, String> {
-        let connection = Connection::open(path).map_err(text)?;
-        connection
-            .busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
-            .map_err(text)?;
-        connection.execute_batch(RETENTION_SCHEMA).map_err(text)?;
+        let connection =
+            crate::ledger_access::open_sqlite_with_schema(path, BUSY_TIMEOUT_MS, RETENTION_SCHEMA)?;
         Ok(Self { connection })
     }
 
@@ -132,7 +135,14 @@ impl RetentionPointerStorePort for SqliteRetentionPointerStore {
     fn cas_commit(
         &mut self,
         tx: RootSwapTransaction,
-    ) -> Result<(RetentionRegistry, RootSwapTransaction, RootSwapCommitOutcome), String> {
+    ) -> Result<
+        (
+            RetentionRegistry,
+            RootSwapTransaction,
+            RootSwapCommitOutcome,
+        ),
+        String,
+    > {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -176,7 +186,14 @@ impl RetentionPointerStorePort for InMemoryRetentionPointerStore {
     fn cas_commit(
         &mut self,
         tx: RootSwapTransaction,
-    ) -> Result<(RetentionRegistry, RootSwapTransaction, RootSwapCommitOutcome), String> {
+    ) -> Result<
+        (
+            RetentionRegistry,
+            RootSwapTransaction,
+            RootSwapCommitOutcome,
+        ),
+        String,
+    > {
         let (next, updated_tx, outcome) =
             commit_root_swap(&self.registry, tx).map_err(diagnostic)?;
         if matches!(outcome, RootSwapCommitOutcome::Committed { .. }) {
@@ -360,8 +377,10 @@ impl GcRootStorePort for InMemoryGcRootStore {
     }
 
     fn verify_root(&self, link_name: &str, expected_target: &str) -> Result<bool, String> {
-        Ok(self.roots.get(link_name).map(String::as_str) == Some(expected_target)
-            && self.store_objects.contains(expected_target))
+        Ok(
+            self.roots.get(link_name).map(String::as_str) == Some(expected_target)
+                && self.store_objects.contains(expected_target),
+        )
     }
 
     fn unlink_root(&mut self, link_name: &str) -> Result<(), String> {
@@ -547,9 +566,8 @@ impl<S: GcRootStorePort, P: RetentionPointerStorePort> GcRootManager<S, P> {
         temporary_handoff_links: &[String],
     ) -> Result<RetentionApplyOutcome, String> {
         let current = self.pointers.load_registry()?;
-        let begin =
-            begin_root_swap(&current, key.clone(), slot, generation, artifacts.clone())
-                .map_err(diagnostic)?;
+        let begin = begin_root_swap(&current, key.clone(), slot, generation, artifacts.clone())
+            .map_err(diagnostic)?;
 
         if let RootSwapBeginOutcome::RejectedStaleGeneration {
             current_generation,
@@ -802,8 +820,12 @@ mod tests {
         assert!(manager.store().has_store_object(fail_sib));
 
         // 3. Commit pointer CAS, then SIMULATE CRASH before releasing superseded gen 1 link!
-        let Ok((_tx3_committed, RootSwapCommitOutcome::Committed { release_superseded_links })) =
-            manager.commit_verified(tx3_verified)
+        let Ok((
+            _tx3_committed,
+            RootSwapCommitOutcome::Committed {
+                release_superseded_links,
+            },
+        )) = manager.commit_verified(tx3_verified)
         else {
             unreachable!("expected gen 3 commit");
         };
@@ -911,7 +933,7 @@ mod tests {
             RetainedArtifactSet::RealizedOutputs {
                 drv_path: None,
                 output_paths: vec![
-                    "/nix/store/ffffffffffffffffffffffffffffffff-missing".to_string()
+                    "/nix/store/ffffffffffffffffffffffffffffffff-missing".to_string(),
                 ],
                 log_ref: None,
             },

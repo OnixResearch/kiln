@@ -112,9 +112,7 @@ pub fn admit_linear_into_implementer(
                 Ok(kiln_impl_core::AdmissionDecision::Superseded { .. }) => {
                     summary.superseded += 1;
                 }
-                Ok(kiln_impl_core::AdmissionDecision::Stale { .. }) => {
-                    summary.stale += 1
-                }
+                Ok(kiln_impl_core::AdmissionDecision::Stale { .. }) => summary.stale += 1,
                 Err(error) => {
                     return Err(crate::infrastructure(
                         "linear_ledger_admit",

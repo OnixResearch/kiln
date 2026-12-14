@@ -41,10 +41,6 @@ fn label(value: &str) -> bool {
     kiln_types::is_valid_ascii_identifier_with_extra(value, 128, b"._-:/")
 }
 
-fn revision(value: &str) -> bool {
-    kiln_types::is_hex40(value) || kiln_types::is_hex64(value)
-}
-
 /// Pure projection of raw export bytes into the versioned delivery-environments JSON view.
 pub(crate) fn project(input: &[u8], now_ms: u64) -> Result<serde_json::Value, &'static str> {
     let export: Export =
@@ -64,7 +60,7 @@ pub(crate) fn project(input: &[u8], now_ms: u64) -> Result<serde_json::Value, &'
                 ]
                 .into_iter()
                 .flatten()
-                .any(|id| !revision(id))
+                .any(|id| !kiln_types::is_lowercase_commit_hex(id))
                 || row.blocker.as_ref().is_some_and(|value| {
                     value.is_empty() || value.len() > 512 || value.chars().any(char::is_control)
                 })

@@ -51,12 +51,20 @@ pub(crate) fn run(options: &QualifyOptions<'_>) -> Result<String, String> {
         &review,
     )?;
 
-    let branch = execute_branch_stage(
+    let branch = execute_native_git_stage(
         &mut engine,
         options,
         &request,
         (&work, &plan_id),
-        (&repository, &credential),
+        kiln_implementer::native_publication::NativeGitEffectKind::BranchPublication,
+        |mode, plan| {
+            super::steps::dispatch_branch_effect(
+                mode,
+                plan,
+                &request.remote,
+                (&repository, &credential),
+            )
+        },
     )?;
     if !matches!(
         branch.observed,
@@ -65,12 +73,20 @@ pub(crate) fn run(options: &QualifyOptions<'_>) -> Result<String, String> {
         return serialize_result("branch_pending_or_blocked", branch, None, None);
     }
 
-    let mut integration = execute_target_stage(
+    let mut integration = execute_native_git_stage(
         &mut engine,
         options,
         &request,
         (&work, &plan_id),
-        (&repository, &credential),
+        kiln_implementer::native_publication::NativeGitEffectKind::TargetIntegration,
+        |mode, plan| {
+            super::steps::dispatch_target_effect(
+                mode,
+                plan,
+                &request.remote,
+                (&repository, &credential),
+            )
+        },
     )?;
     let receipt = super::steps::verify_final_refs(
         &repository,
@@ -186,45 +202,5 @@ fn execute_native_git_stage(
             )
         },
         dispatch,
-    )
-}
-
-fn execute_branch_stage(
-    engine: &mut kiln_implementer::Implementer,
-    options: &QualifyOptions<'_>,
-    request: &QualificationRequest,
-    work_plan: (&kiln_impl_core::ImplementationWork, &kiln_types::ContentId),
-    git: (
-        &git2::Repository,
-        &impl Fn(&str, Option<&str>, git2::CredentialType) -> Result<git2::Cred, git2::Error>,
-    ),
-) -> Result<kiln_implementer::native_publication::NativeGitEffectReservation, String> {
-    execute_native_git_stage(
-        engine,
-        options,
-        request,
-        work_plan,
-        kiln_implementer::native_publication::NativeGitEffectKind::BranchPublication,
-        |mode, plan| super::steps::dispatch_branch_effect(mode, plan, &request.remote, git),
-    )
-}
-
-fn execute_target_stage(
-    engine: &mut kiln_implementer::Implementer,
-    options: &QualifyOptions<'_>,
-    request: &QualificationRequest,
-    work_plan: (&kiln_impl_core::ImplementationWork, &kiln_types::ContentId),
-    git: (
-        &git2::Repository,
-        &impl Fn(&str, Option<&str>, git2::CredentialType) -> Result<git2::Cred, git2::Error>,
-    ),
-) -> Result<kiln_implementer::native_publication::NativeGitEffectReservation, String> {
-    execute_native_git_stage(
-        engine,
-        options,
-        request,
-        work_plan,
-        kiln_implementer::native_publication::NativeGitEffectKind::TargetIntegration,
-        |mode, plan| super::steps::dispatch_target_effect(mode, plan, &request.remote, git),
     )
 }

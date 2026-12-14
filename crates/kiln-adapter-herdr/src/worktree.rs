@@ -465,15 +465,20 @@ fn owned_args(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|part| (*part).to_owned()).collect()
 }
 
+fn validate_slug_or_reject(slug: &str, message: &str) -> Result<(), HerdrFailure> {
+    if !valid_worktree_slug(slug) {
+        return Err(HerdrFailure::rejected(message));
+    }
+    Ok(())
+}
+
 /// Build pure argv for `jj --repository <checkout> workspace forget <slug>`.
 ///
 /// # Errors
 /// Returns `FailureClass::Rejected` if `checkout` or `slug` is invalid.
 pub fn jj_workspace_forget_args(checkout: &str, slug: &str) -> Result<Vec<String>, HerdrFailure> {
     validate_checkout_path(checkout)?;
-    if !valid_worktree_slug(slug) {
-        return Err(HerdrFailure::rejected("worktree slug is invalid"));
-    }
+    validate_slug_or_reject(slug, "worktree slug is invalid")?;
     Ok(owned_args(&[
         "--repository",
         checkout,
@@ -980,9 +985,7 @@ pub fn branchfs_compose_args(
 /// Returns `FailureClass::Rejected` if `socket` or `branch` fails validation.
 pub fn branchfs_abort_args(socket: &str, branch: &str) -> Result<Vec<String>, HerdrFailure> {
     validate_worktree_path(socket, None)?;
-    if !valid_worktree_slug(branch) {
-        return Err(HerdrFailure::rejected("branchfs branch slug is invalid"));
-    }
+    validate_slug_or_reject(branch, "branchfs branch slug is invalid")?;
     Ok(owned_args(&[
         "abort", "--socket", socket, "--branch", branch,
     ]))

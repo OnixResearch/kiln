@@ -2,15 +2,7 @@
 
 /// Path identities are exactly 64 lowercase hex characters.
 pub(super) fn identity(value: &str) -> Result<String, String> {
-    if value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        Ok(value.to_owned())
-    } else {
-        Err("identity must be a 64-character lowercase hex id".to_owned())
-    }
+    crate::service::tools::addon::check::hex_identity(value, "identity")
 }
 
 /// Swarm member names match `[a-z0-9][a-z0-9-]*` within 64 bytes.
@@ -69,7 +61,7 @@ pub fn tool_for_client(name: &str) -> String {
     }
 }
 
-pub(super) fn valid_machine_label(value: &str) -> Result<String, String> {
+pub(in crate::service::tools) fn valid_machine_label(value: &str) -> Result<String, String> {
     if crate::config::machine_label(value) {
         Ok(value.to_owned())
     } else {
@@ -77,7 +69,7 @@ pub(super) fn valid_machine_label(value: &str) -> Result<String, String> {
     }
 }
 
-pub(super) fn valid_path_id(value: &str, field: &str) -> Result<String, String> {
+pub(in crate::service) fn valid_path_id(value: &str, field: &str) -> Result<String, String> {
     if kiln_types::is_valid_segment(value, 128) {
         Ok(value.to_owned())
     } else {

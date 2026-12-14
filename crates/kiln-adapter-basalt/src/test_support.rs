@@ -28,6 +28,40 @@ use ucan::{
     TokenSigner, TokenTimeBounds, VerificationLimits, issue_token_with_signer, proof_reference,
 };
 
+fn shared_fixture_keys() -> KeyResolutionContext {
+    crate::compose::static_keys(
+        &[
+            ROOT_SEED,
+            DELEGATE_SEED,
+            COORDINATOR_SEED,
+            VERIFIER_SEED,
+            PUBLISHER_SEED,
+            UNTRUSTED_ROOT_SEED,
+        ]
+        .map(|byte| (did(byte), public_key(byte))),
+    )
+    .unwrap_or_else(|error| unreachable!("{error}"))
+}
+
+fn shared_fixture_services(
+    proofs: &[String],
+    revocations: &MemoryRevocations,
+    replay: &MemoryReplay,
+) -> AuthorityServices {
+    AuthorityServices {
+        key_resolver: Box::new(shared_fixture_keys()),
+        proof_store: Box::new(
+            crate::compose::proof_store(proofs).unwrap_or_else(|error| unreachable!("{error}")),
+        ),
+        revocations: Box::new(revocations.clone()),
+        caveat_policies: Box::new(DenyUnknownCaveats),
+        replay: Box::new(replay.clone()),
+        replay_retention_ms: REPLAY_RETENTION_MS,
+        verification_limits: VerificationLimits::default(),
+        holder_limits: HolderInvocationLimits::default(),
+    }
+}
+
 use crate::signer::NonceSource;
 use crate::{
     AuthorityServices, BasaltAuthority, BasaltSourceAuthority, HolderKey, REPLAY_DIGEST_BYTES,
@@ -408,36 +442,13 @@ impl Fixture {
     /// Static keys for every fixture participant.
     #[must_use]
     pub fn keys(&self) -> KeyResolutionContext {
-        crate::compose::static_keys(
-            &[
-                ROOT_SEED,
-                DELEGATE_SEED,
-                COORDINATOR_SEED,
-                VERIFIER_SEED,
-                PUBLISHER_SEED,
-                UNTRUSTED_ROOT_SEED,
-            ]
-            .map(|byte| (did(byte), public_key(byte))),
-        )
-        .unwrap_or_else(|error| unreachable!("{error}"))
+        shared_fixture_keys()
     }
 
     /// Services sharing this fixture's replay and revocation state.
     #[must_use]
     pub fn services(&self) -> AuthorityServices {
-        AuthorityServices {
-            key_resolver: Box::new(self.keys()),
-            proof_store: Box::new(
-                crate::compose::proof_store(&self.proofs)
-                    .unwrap_or_else(|error| unreachable!("{error}")),
-            ),
-            revocations: Box::new(self.revocations.clone()),
-            caveat_policies: Box::new(DenyUnknownCaveats),
-            replay: Box::new(self.replay.clone()),
-            replay_retention_ms: REPLAY_RETENTION_MS,
-            verification_limits: VerificationLimits::default(),
-            holder_limits: HolderInvocationLimits::default(),
-        }
+        shared_fixture_services(&self.proofs, &self.revocations, &self.replay)
     }
 
     /// Verified adapter over this fixture.
@@ -697,36 +708,13 @@ impl SourceFixture {
     /// Static keys for every fixture participant.
     #[must_use]
     pub fn keys(&self) -> KeyResolutionContext {
-        crate::compose::static_keys(
-            &[
-                ROOT_SEED,
-                DELEGATE_SEED,
-                COORDINATOR_SEED,
-                VERIFIER_SEED,
-                PUBLISHER_SEED,
-                UNTRUSTED_ROOT_SEED,
-            ]
-            .map(|byte| (did(byte), public_key(byte))),
-        )
-        .unwrap_or_else(|error| unreachable!("{error}"))
+        shared_fixture_keys()
     }
 
     /// Services sharing this fixture's replay and revocation state.
     #[must_use]
     pub fn services(&self) -> AuthorityServices {
-        AuthorityServices {
-            key_resolver: Box::new(self.keys()),
-            proof_store: Box::new(
-                crate::compose::proof_store(&self.proofs)
-                    .unwrap_or_else(|error| unreachable!("{error}")),
-            ),
-            revocations: Box::new(self.revocations.clone()),
-            caveat_policies: Box::new(DenyUnknownCaveats),
-            replay: Box::new(self.replay.clone()),
-            replay_retention_ms: REPLAY_RETENTION_MS,
-            verification_limits: VerificationLimits::default(),
-            holder_limits: HolderInvocationLimits::default(),
-        }
+        shared_fixture_services(&self.proofs, &self.revocations, &self.replay)
     }
 
     /// Verified source-authority adapter over this fixture.

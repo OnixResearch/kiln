@@ -1,8 +1,8 @@
 use std::path::Path;
 
-use kiln_types::{Diagnostic, RunId};
 use kiln_ci_core::workflow::{WorkflowEffectPlan, WorkflowObservation};
 use kiln_provider_api::{PortFailure, PortResult, TriggerRequest, TriggerRun};
+use kiln_types::RunId;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -236,9 +236,7 @@ fn infrastructure(code: &str) -> PortFailure {
     })
 }
 
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
-}
+use crate::source::error::domain;
 
 #[cfg(test)]
 mod tests {

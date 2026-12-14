@@ -3,65 +3,74 @@
 #[test]
 fn rejects_remediate_plan_source_conflicts() {
     assert!(
-        super::super::decode::review::parse_remediate_plan(&super::args(&[
-            "--repo",
-            "OnixResearch/kiln",
-            "--branch",
-            "main",
-            "--rev",
-            "abc123",
-            "--candidate",
-            "cand-12",
-            "--summary",
-            "conflict",
-            "--attr",
-            "pkgs.foo",
-            "--host",
-            "aspen1",
-            "--failed-check",
-            "health",
-        ]))
+        super::super::decode::review::parse_remediate_request(
+            &super::args(&[
+                "--repo",
+                "OnixResearch/kiln",
+                "--branch",
+                "main",
+                "--rev",
+                "abc123",
+                "--candidate",
+                "cand-12",
+                "--summary",
+                "conflict",
+                "--attr",
+                "pkgs.foo",
+                "--host",
+                "aspen1",
+                "--failed-check",
+                "health",
+            ]),
+            "/v1/remediate/plan",
+        )
         .is_err()
     );
     assert!(
-        super::super::decode::review::parse_remediate_plan(&super::args(&[
-            "--repo",
-            "OnixResearch/kiln",
-            "--branch",
-            "main",
-            "--rev",
-            "abc123",
-            "--candidate",
-            "cand-13",
-            "--summary",
-            "missing check",
-            "--host",
-            "aspen1",
-        ]))
+        super::super::decode::review::parse_remediate_request(
+            &super::args(&[
+                "--repo",
+                "OnixResearch/kiln",
+                "--branch",
+                "main",
+                "--rev",
+                "abc123",
+                "--candidate",
+                "cand-13",
+                "--summary",
+                "missing check",
+                "--host",
+                "aspen1",
+            ]),
+            "/v1/remediate/plan",
+        )
         .is_err()
     );
 }
 
 #[test]
 fn parses_remediate_apply_with_same_flags_as_plan() {
-    let applied = super::super::decode::review::parse_remediate_apply(&super::args(&[
-        "--repo",
-        "OnixResearch/kiln",
-        "--branch",
-        "main",
-        "--rev",
-        "abc123",
-        "--candidate",
-        "cand-apply-1",
-        "--summary",
-        "cargo clippy failed",
-        "--gate",
-        "clippy",
-        "--log-tail",
-        "warning: unused",
-        "--server",
-        "http://127.0.0.1:8095",
-    ]));
+    let applied = super::super::decode::review::parse_remediate_request(
+        &super::args(&[
+            "--repo",
+            "OnixResearch/kiln",
+            "--branch",
+            "main",
+            "--rev",
+            "abc123",
+            "--candidate",
+            "cand-apply-1",
+            "--summary",
+            "cargo clippy failed",
+            "--gate",
+            "clippy",
+            "--log-tail",
+            "warning: unused",
+            "--server",
+            "http://127.0.0.1:8095",
+        ]),
+        "/v1/remediate/apply",
+    );
     assert_eq!(
         applied,
         Ok(super::super::args::ParsedRequest {
@@ -85,10 +94,10 @@ fn parses_remediate_apply_with_same_flags_as_plan() {
         })
     );
     assert!(
-        super::super::decode::review::parse_remediate_apply(&super::args(&[
-            "--repo",
-            "OnixResearch/kiln",
-        ]))
+        super::super::decode::review::parse_remediate_request(
+            &super::args(&["--repo", "OnixResearch/kiln"]),
+            "/v1/remediate/apply",
+        )
         .is_err()
     );
 }

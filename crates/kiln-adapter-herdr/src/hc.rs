@@ -64,18 +64,22 @@ fn hc_target_arg(
     ]
 }
 
-fn hc_run_prefix(machine: &HerdrMachine, cwd: &str, name: &str) -> Vec<String> {
-    let mut args = vec!["run".to_owned(), "--bg".to_owned()];
+fn hc_machine_args(prefix: &[&str], machine: &HerdrMachine, tail: &[&str]) -> Vec<String> {
+    let mut args: Vec<String> = prefix.iter().map(|s| (*s).to_owned()).collect();
     if let Some(alias) = &machine.herdr_machine {
         args.push("--on".to_owned());
         args.push(alias.clone());
     }
-    args.push("--cwd".to_owned());
-    args.push(cwd.to_owned());
-    args.push("--name".to_owned());
-    args.push(name.to_owned());
-    args.push("--".to_owned());
+    args.extend(tail.iter().map(|s| (*s).to_owned()));
     args
+}
+
+fn hc_run_prefix(machine: &HerdrMachine, cwd: &str, name: &str) -> Vec<String> {
+    hc_machine_args(
+        &["run", "--bg"],
+        machine,
+        &["--cwd", cwd, "--name", name, "--"],
+    )
 }
 
 /// Build `hc get <addr> --json` arguments.
@@ -204,21 +208,19 @@ pub fn hc_kill_args(machine: &HerdrMachine, target: &str) -> Vec<String> {
 /// Build `hc exec [--on <alias>] -- git -C <checkout> worktree list --porcelain` arguments.
 #[must_use]
 pub fn hc_worktree_list_args(machine: &HerdrMachine, checkout: &str) -> Vec<String> {
-    let mut args = vec!["exec".to_owned()];
-    if let Some(alias) = &machine.herdr_machine {
-        args.push("--on".to_owned());
-        args.push(alias.clone());
-    }
-    args.extend([
-        "--".to_owned(),
-        "git".to_owned(),
-        "-C".to_owned(),
-        checkout.to_owned(),
-        "worktree".to_owned(),
-        "list".to_owned(),
-        "--porcelain".to_owned(),
-    ]);
-    args
+    hc_machine_args(
+        &["exec"],
+        machine,
+        &[
+            "--",
+            "git",
+            "-C",
+            checkout,
+            "worktree",
+            "list",
+            "--porcelain",
+        ],
+    )
 }
 
 /// Build `hc exec [--on <alias>] -- git -C <checkout> worktree add -B <branch> <path> <base>` arguments.
@@ -230,24 +232,13 @@ pub fn hc_worktree_add_args(
     path: &str,
     base: &str,
 ) -> Vec<String> {
-    let mut args = vec!["exec".to_owned()];
-    if let Some(alias) = &machine.herdr_machine {
-        args.push("--on".to_owned());
-        args.push(alias.clone());
-    }
-    args.extend([
-        "--".to_owned(),
-        "git".to_owned(),
-        "-C".to_owned(),
-        checkout.to_owned(),
-        "worktree".to_owned(),
-        "add".to_owned(),
-        "-B".to_owned(),
-        branch.to_owned(),
-        path.to_owned(),
-        base.to_owned(),
-    ]);
-    args
+    hc_machine_args(
+        &["exec"],
+        machine,
+        &[
+            "--", "git", "-C", checkout, "worktree", "add", "-B", branch, path, base,
+        ],
+    )
 }
 
 /// Parse `git worktree list --porcelain` output into bounded [`WorktreeEntry`] records.

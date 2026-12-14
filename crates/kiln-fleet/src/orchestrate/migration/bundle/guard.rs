@@ -13,25 +13,12 @@ pub(in crate::orchestrate::migration) fn validate_clean_root_path(
     path: &std::path::Path,
     label: &str,
 ) -> Result<(), String> {
-    if path.as_os_str().is_empty() {
-        return Err(format!("guest_move_path: {label} path must not be empty"));
-    }
-    let text = path
-        .to_str()
-        .ok_or_else(|| format!("guest_move_path: {label} path must be valid UTF-8"))?;
-    if text.chars().any(char::is_control) {
-        return Err(format!(
-            "guest_move_path: {label} path must not contain control characters"
-        ));
-    }
-    for component in path.components() {
-        if matches!(component, std::path::Component::ParentDir) {
-            return Err(format!(
-                "guest_move_path: {label} path traversal component '..' is forbidden"
-            ));
-        }
-    }
-    Ok(())
+    crate::base::validate_clean_root_path(
+        path,
+        "guest_move_path",
+        &format!("{label} path"),
+        "traversal component '..' is forbidden",
+    )
 }
 
 pub(in crate::orchestrate::migration) fn safe_move_subdir(

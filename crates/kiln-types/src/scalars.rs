@@ -208,6 +208,26 @@ pub fn is_valid_ascii_identifier_with_extra(
             .all(|byte| byte.is_ascii_alphanumeric() || extra_bytes.contains(&byte))
 }
 
+/// Return `true` when `value` is non-empty, within `max_bytes`, starts with an
+/// ASCII lowercase letter (or ASCII digit when `allow_leading_digit` is `true`),
+/// and consists solely of lowercase ASCII letters, ASCII digits, and bytes in `extra_bytes`.
+#[must_use]
+pub fn is_valid_lowercase_token(
+    value: &str,
+    max_bytes: impl ByteBound,
+    allow_leading_digit: bool,
+    extra_bytes: &[u8],
+) -> bool {
+    !value.is_empty()
+        && max_bytes.within_len(value.len())
+        && value.bytes().next().is_some_and(|byte| {
+            byte.is_ascii_lowercase() || (allow_leading_digit && byte.is_ascii_digit())
+        })
+        && value.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || extra_bytes.contains(&byte)
+        })
+}
+
 /// Return `true` when `value` is non-empty, within `max_bytes`, and composed solely
 /// of ASCII alphanumerics plus `-`, `_`, and `.`.
 #[must_use]
@@ -307,6 +327,12 @@ pub fn is_hex64(value: &str) -> bool {
 #[must_use]
 pub fn is_hex40(value: &str) -> bool {
     is_lowercase_hex_len(value, 40)
+}
+
+/// Return `true` when `value` is a 40- or 64-character lowercase hexadecimal commit OID string.
+#[must_use]
+pub fn is_lowercase_commit_hex(value: &str) -> bool {
+    is_hex40(value) || is_hex64(value)
 }
 
 /// Return `true` when `value` is a 64-character hexadecimal BLAKE3 digest string.

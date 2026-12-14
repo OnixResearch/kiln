@@ -101,25 +101,23 @@ pub(crate) fn port_code(failure: &PortFailure) -> &str {
     }
 }
 
-pub(crate) fn infrastructure(code: &str, message: &str) -> PortFailure {
-    PortFailure::Infrastructure(kiln_provider_api::InfrastructureFailure {
+fn infra_failure(code: &str, message: &str) -> kiln_provider_api::InfrastructureFailure {
+    kiln_provider_api::InfrastructureFailure {
         code: code.to_string(),
         message: message.to_string(),
-    })
+    }
+}
+
+pub(crate) fn infrastructure(code: &str, message: &str) -> PortFailure {
+    PortFailure::Infrastructure(infra_failure(code, message))
 }
 
 pub(crate) fn unknown(code: &str, message: &str) -> PortFailure {
-    PortFailure::Unknown(kiln_provider_api::InfrastructureFailure {
-        code: code.to_string(),
-        message: message.to_string(),
-    })
+    PortFailure::Unknown(infra_failure(code, message))
 }
 
 pub(crate) fn retryable(code: &str, message: &str) -> PortFailure {
-    PortFailure::Retryable(kiln_provider_api::InfrastructureFailure {
-        code: code.to_string(),
-        message: message.to_string(),
-    })
+    PortFailure::Retryable(infra_failure(code, message))
 }
 
 pub(crate) fn domain(code: &str, field: &str, message: &str) -> PortFailure {

@@ -45,18 +45,18 @@ fn retained_intent_resume_matches_only_the_same_operation_scope() {
 }
 
 use crate::admission::AdmissionCommand;
-use kiln_review_core::change_review::{
-    self, AgentVotes, CiCheck, CiFact, Command as ReviewCommand, Facts, OwnershipPolicy,
-    Policy as ReviewPolicy, ReviewState, ReviewerRole, Revision, SourceFact, VoteValue,
-};
 use kiln_ci_core::fair_admission::AdmissionPolicy;
+use kiln_ci_core::operations::FairnessStrategy;
 use kiln_impl_core::{
     AcceptanceObligation, CANDIDATE_HANDOFF_SCHEMA, CandidateEvidence, CandidateHandoff,
     CandidateVerification, Enrollment, EvidenceKind, EvidenceOutcome, IMPLEMENTATION_WORK_SCHEMA,
     ImplementationWork, SourceRef, TerminalPolicy, VERIFICATION_SCHEMA, WorkBudget, WorkSourceKind,
     acceptance_digest,
 };
-use kiln_ci_core::operations::FairnessStrategy;
+use kiln_review_core::change_review::{
+    self, AgentVotes, CiCheck, CiFact, Command as ReviewCommand, Facts, OwnershipPolicy,
+    Policy as ReviewPolicy, ReviewState, ReviewerRole, Revision, SourceFact, VoteValue,
+};
 use kiln_types::{Alias, ExternalRef, ProviderProfileId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -453,9 +453,8 @@ impl NativeFixture {
         engine
             .begin_verification(&claim.identity, claim.fence, 4)
             .unwrap_or_else(|error| unreachable!("verification start failed: {error}"));
-        let handoff_id =
-            kiln_impl_core::admit_candidate_handoff(&work, &claim, &handoff)
-                .unwrap_or_else(|_| unreachable!());
+        let handoff_id = kiln_impl_core::admit_candidate_handoff(&work, &claim, &handoff)
+            .unwrap_or_else(|_| unreachable!());
         let verification = CandidateVerification {
             schema: VERIFICATION_SCHEMA.into(),
             handoff: handoff_id,
@@ -501,20 +500,15 @@ impl NativeFixture {
             .attempt(&claim.identity)
             .unwrap_or_else(|_| unreachable!())
             .unwrap_or_else(|| unreachable!());
-        let handoff_id =
-            kiln_impl_core::admit_candidate_handoff(&work, &attempt, &handoff)
+        let handoff_id = kiln_impl_core::admit_candidate_handoff(&work, &attempt, &handoff)
+            .unwrap_or_else(|error| {
+                unreachable!("retained handoff identity failed: {}", error.message)
+            });
+        let verification_id =
+            kiln_impl_core::admit_candidate_verification(&work, &attempt, &handoff, &verification)
                 .unwrap_or_else(|error| {
-                    unreachable!("retained handoff identity failed: {}", error.message)
+                    unreachable!("retained verification identity failed: {}", error.message)
                 });
-        let verification_id = kiln_impl_core::admit_candidate_verification(
-            &work,
-            &attempt,
-            &handoff,
-            &verification,
-        )
-        .unwrap_or_else(|error| {
-            unreachable!("retained verification identity failed: {}", error.message)
-        });
         let review = review_authority(&candidate, &base);
         let mut plan = NativeGitPlan {
             schema: kiln_impl_core::NATIVE_GIT_SCHEMA.into(),

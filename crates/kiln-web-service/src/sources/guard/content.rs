@@ -57,7 +57,8 @@ fn resolve_origin(
     values: &std::collections::BTreeMap<String, String>,
     access: &mut super::super::model::RestrictedSourceAccess<'_>,
 ) -> Result<(String, String), crate::engine::ApiResponse> {
-    let ceiling = kiln_review_core::projection::disclosure::ViewCeiling::from_definition(repo.definition);
+    let ceiling =
+        kiln_review_core::projection::disclosure::ViewCeiling::from_definition(repo.definition);
     if let Some(handle_hex) = values.get("handle") {
         resolve_by_handle(repo, handle_hex, &ceiling, access)
     } else {
@@ -72,7 +73,8 @@ fn resolve_by_handle(
     ceiling: &kiln_review_core::projection::disclosure::ViewCeiling,
     access: &mut super::super::model::RestrictedSourceAccess<'_>,
 ) -> Result<(String, String), crate::engine::ApiResponse> {
-    let Some(handle) = kiln_review_core::projection::disclosure::OpaqueHandle::from_hex(handle_hex) else {
+    let Some(handle) = kiln_review_core::projection::disclosure::OpaqueHandle::from_hex(handle_hex)
+    else {
         return Err(super::super::util::public_unavailable());
     };
     let Some((disc_scope, view, trusted)) =
@@ -143,7 +145,8 @@ fn verify_readable_origin(
             access.now_unix_s,
             &candidate.handle,
             read_op,
-        ) && let kiln_review_core::projection::EntryOrigin::Native { path, .. } = &resolved.origin
+        ) && let kiln_review_core::projection::EntryOrigin::Native { path, .. } =
+            &resolved.origin
             && path == target_origin
         {
             return Ok(path.clone());
@@ -161,7 +164,8 @@ fn resolve_by_path(
     if super::super::util::components(path).is_err() || path.is_empty() {
         return Err(super::super::util::public_unavailable());
     }
-    let Some(exact_scope) = kiln_review_core::projection::authority::PathScope::from_path(path, false)
+    let Some(exact_scope) =
+        kiln_review_core::projection::authority::PathScope::from_path(path, false)
     else {
         return Err(super::super::util::public_unavailable());
     };
@@ -184,9 +188,9 @@ fn resolve_by_path(
     else {
         return Err(super::super::util::public_unavailable());
     };
-    let Ok(joined) =
-        kiln_review_core::projection::authority::EffectiveSourceScope::join(&[disc_scope, read_scope])
-    else {
+    let Ok(joined) = kiln_review_core::projection::authority::EffectiveSourceScope::join(&[
+        disc_scope, read_scope,
+    ]) else {
         return Err(super::super::util::public_unavailable());
     };
     let Some((partial, view)) = super::check::build_restricted_view(repo, &joined, ceiling, access)
@@ -211,7 +215,9 @@ fn resolve_by_path(
         return Err(super::super::util::public_unavailable());
     };
     match &manifest_entry.origin {
-        kiln_review_core::projection::EntryOrigin::Native { path, .. } => Ok((path.clone(), display_name)),
+        kiln_review_core::projection::EntryOrigin::Native { path, .. } => {
+            Ok((path.clone(), display_name))
+        }
         kiln_review_core::projection::EntryOrigin::Generated { .. } => {
             Err(super::super::util::public_unavailable())
         }

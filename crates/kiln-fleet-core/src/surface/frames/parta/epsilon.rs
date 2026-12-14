@@ -90,10 +90,3 @@ impl serde::Serialize for HcConnectionId {
         serializer.serialize_str(&self.0)
     }
 }
-
-impl<'de> serde::Deserialize<'de> for HcConnectionId {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = <alloc::string::String as serde::Deserialize>::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
-    }
-}

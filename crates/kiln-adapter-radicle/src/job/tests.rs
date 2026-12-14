@@ -1,8 +1,5 @@
-use std::collections::BTreeSet;
-use std::path::PathBuf;
-
 use kiln_provider_api::{PortFailure, PortResult};
-use kiln_types::{CoreResult, Diagnostic, ExternalRef, RunId};
+use kiln_types::{CoreResult, Diagnostic, RunId};
 
 use super::plan::{
     DEFAULT_MAX_JOB_PAYLOAD_BYTES, DEFAULT_MAX_LOG_URL_BYTES, JobPlan, JobState, admit_job_plan,
@@ -10,11 +7,7 @@ use super::plan::{
 };
 use super::profile::{PINNED_JOB_PROFILE_ID, RadicleJobProfile};
 use super::reducer::{JobAction, JobReason, JobRun};
-use crate::status::ResolvedSigner;
-use crate::status::profile::{
-    PINNED_SECRETSPEC_EXECUTABLE_BLAKE3, PINNED_SECRETSPEC_EXECUTABLE_PATH,
-    PINNED_SECRETSPEC_VERSION, PinnedSecretSpecExecutable, SecretSpecDeclaration,
-};
+use crate::status::tests::{external, fixture_profile_inputs};
 
 const ALLOWED_RID: &str = "rad:zFixtureRepository";
 const FOREIGN_RID: &str = "rad:zForeignRepository";
@@ -22,35 +15,9 @@ const SEED: &str = "010101010101010101010101010101010101010101010101010101010101
 const UUID: &str = "00000000-0000-0000-0000-000000000000";
 const LOG: &str = "https://ci.example.invalid/runs/1";
 
-fn external(provider: &str, kind: &str, id: &str) -> ExternalRef {
-    ExternalRef::new(provider, kind, id).unwrap_or_else(|_| unreachable!())
-}
-
-fn declaration() -> SecretSpecDeclaration {
-    crate::status::profile::fixture_declaration()
-}
-
-fn executable() -> PinnedSecretSpecExecutable {
-    PinnedSecretSpecExecutable {
-        path: PathBuf::from(PINNED_SECRETSPEC_EXECUTABLE_PATH),
-        blake3: PINNED_SECRETSPEC_EXECUTABLE_BLAKE3.to_string(),
-        version: PINNED_SECRETSPEC_VERSION.to_string(),
-    }
-}
-
 fn profile() -> RadicleJobProfile {
-    RadicleJobProfile::pinned(
-        BTreeSet::from([ALLOWED_RID.to_string()]),
-        external(
-            "radicle",
-            "node",
-            ResolvedSigner::from_resolved_secret(SEED)
-                .unwrap_or_else(|_| unreachable!())
-                .public_key(),
-        ),
-        declaration(),
-        executable(),
-    )
+    let (rids, node, decl, exec) = fixture_profile_inputs(ALLOWED_RID, SEED);
+    RadicleJobProfile::pinned(rids, node, decl, exec)
 }
 
 fn plan(repository: &str) -> JobPlan {

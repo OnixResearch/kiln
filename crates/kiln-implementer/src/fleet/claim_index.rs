@@ -47,7 +47,7 @@ use super::normalized_sync::{
     upsert_resource_lease_row,
 };
 use super::txn::begin;
-use super::watch_log::{encode_watch_kind, encode_watch_resource, record_claim_watch_events};
+use super::watch_log::record_claim_watch_events;
 use super::{
     Access, DualWriteMode, FLEET_STATE_SCHEMA, MAX_DURABLE_WATCH_LOG_ROWS, META_KEY_HEAD_RV,
     META_KEY_NEXT_FENCE, META_KEY_NORMALIZATION_VERSION, META_KEY_OLDEST_RETAINED_RV,
@@ -565,8 +565,8 @@ fn insert_watch_row(transaction: &Transaction<'_>, event: &WatchEvent) -> Result
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             rusqlite::params![
                 u64_to_i64(event.rv)?,
-                encode_watch_kind(event.kind)?,
-                encode_watch_resource(event.resource)?,
+                crate::ledger_access::encode_enum_tag(event.kind, "watch kind")?,
+                crate::ledger_access::encode_enum_tag(event.resource, "watch resource")?,
                 event.key,
                 u64_to_i64(event.observed_ms)?,
                 event.payload_json,

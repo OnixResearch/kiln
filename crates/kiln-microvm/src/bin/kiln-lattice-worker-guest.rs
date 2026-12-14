@@ -12,22 +12,19 @@
 //! `environment-identity FILE` prints the identity of an environment record; the
 //! image build uses it so build and admission compute one identity.
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
-use kiln_types::ContentId;
 use kiln_microvm::lattice_worker::{
     self, AdmittedWorkflow, AttemptRequest, EffectRequirements, GuestEnvironment, GuestMessage,
     HostMessage, LATTICE_WORKER_PORT, Report, ReportOutcome, RunSummary, WORKSPACE_PROBE_BYTES,
 };
 use kiln_microvm::{GUEST_GID, GUEST_UID, HOST_CID, protocol};
+use kiln_types::ContentId;
 use nix::sys::signal::{Signal, killpg};
-use nix::sys::socket::{AddressFamily, SockFlag, SockType, VsockAddr, connect, socket};
 use nix::unistd::Pid;
 
 const ENVIRONMENT_PATH: &str = "/etc/kiln/lattice-worker-environment.json";
@@ -92,30 +89,8 @@ fn load_environment(path: &Path) -> Result<(GuestEnvironment, ContentId), String
     Ok((environment, identity))
 }
 
-fn vsock_stream(cid: u32, port: u32) -> Result<UnixStream, String> {
-    let fd = socket(
-        AddressFamily::Vsock,
-        SockType::Stream,
-        SockFlag::SOCK_CLOEXEC,
-        None,
-    )
-    .map_err(|e| e.to_string())?;
-    connect(fd.as_raw_fd(), &VsockAddr::new(cid, port)).map_err(|e| e.to_string())?;
-    Ok(UnixStream::from(fd))
-}
-
-fn send(stream: &mut UnixStream, message: GuestMessage) -> Result<(), String> {
-    stream
-        .write_all(&lattice_worker::encode(message)?)
-        .map_err(|e| e.to_string())
-}
-
-fn read_frame(stream: &mut UnixStream) -> Result<HostMessage, String> {
-    let mut prefix = [0_u8; 4];
-    stream.read_exact(&mut prefix).map_err(|e| e.to_string())?;
-    let mut body = vec![0_u8; lattice_worker::frame_length(prefix)?];
-    stream.read_exact(&mut body).map_err(|e| e.to_string())?;
-    lattice_worker::decode(&body)
+fn send(stream: &mut protocol::GuestStream, message: GuestMessage) -> Result<(), String> {
+    protocol::write_frame_bytes(stream, &lattice_worker::encode(message)?)
 }
 
 struct Incarnation {
@@ -144,7 +119,7 @@ fn serve() -> ExitCode {
         dispatched: None,
     };
     loop {
-        match vsock_stream(HOST_CID, LATTICE_WORKER_PORT) {
+        match protocol::connect_vsock_stream(HOST_CID, LATTICE_WORKER_PORT) {
             Ok(stream) => {
                 if let Err(error) = session(stream, &mut incarnation) {
                     eprintln!("kiln lattice worker session ended: {error}");
@@ -155,7 +130,7 @@ fn serve() -> ExitCode {
     }
 }
 
-fn session(mut stream: UnixStream, incarnation: &mut Incarnation) -> Result<(), String> {
+fn session(mut stream: protocol::GuestStream, incarnation: &mut Incarnation) -> Result<(), String> {
     send(
         &mut stream,
         GuestMessage::Hello {
@@ -167,7 +142,8 @@ fn session(mut stream: UnixStream, incarnation: &mut Incarnation) -> Result<(), 
         },
     )?;
     loop {
-        match read_frame(&mut stream)? {
+        let body = protocol::read_frame_bytes(&mut stream, lattice_worker::frame_length)?;
+        match lattice_worker::decode::<HostMessage>(&body)? {
             HostMessage::Ping { nonce } => send(
                 &mut stream,
                 GuestMessage::Pong {

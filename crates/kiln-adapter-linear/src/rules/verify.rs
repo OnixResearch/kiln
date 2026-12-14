@@ -52,10 +52,8 @@ fn validate_team_and_base(policy: &super::LinearIntakePolicy) -> kiln_provider_a
 }
 
 fn validate_core_bounds(policy: &super::LinearIntakePolicy) -> kiln_provider_api::PortResult<()> {
-    if !bounded_identifier(
-        &policy.repository,
-        kiln_impl_core::MAX_REPOSITORY_BYTES,
-    ) || !bounded_identifier(&policy.project, 100)
+    if !bounded_identifier(&policy.repository, kiln_impl_core::MAX_REPOSITORY_BYTES)
+        || !bounded_identifier(&policy.project, 100)
         || !bounded_identifier(&policy.actor, kiln_impl_core::MAX_ACTOR_BYTES)
         || policy.requested_outcome.trim().is_empty()
         || policy.requested_outcome.len() > kiln_impl_core::MAX_OUTCOME_BYTES

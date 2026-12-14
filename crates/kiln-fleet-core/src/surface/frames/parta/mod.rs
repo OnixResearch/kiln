@@ -17,6 +17,33 @@ pub use epsilon::HcConnectionId;
 pub use gamma::{MachineLabel, PaneHandle};
 pub use slurm_id::SlurmJobId;
 
+macro_rules! impl_deserialize_parse_str {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl<'de> serde::Deserialize<'de> for $ty {
+                fn deserialize<D: serde::Deserializer<'de>>(
+                    deserializer: D,
+                ) -> Result<Self, D::Error> {
+                    let raw =
+                        <alloc::string::String as serde::Deserialize>::deserialize(deserializer)?;
+                    Self::parse(&raw).map_err(serde::de::Error::custom)
+                }
+            }
+        )*
+    };
+}
+
+impl_deserialize_parse_str!(
+    RepoSlug,
+    CairnChangeId,
+    HexIdentity,
+    TenantId,
+    HcConnectionId,
+    PaneHandle,
+    MachineLabel,
+    SlurmJobId,
+);
+
 pub(super) struct SlugIdSpec {
     pub field: &'static str,
     pub max_bytes: usize,

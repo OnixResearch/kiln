@@ -55,26 +55,41 @@ impl Clock {
         }
     }
 
-    #[must_use]
-    pub fn wall_ms(&self) -> u64 {
+    fn sample_ms(&self, is_wall: bool) -> u64 {
         match &self.source {
-            ClockSource::System { wall_ms, .. } => wall_ms(),
-            ClockSource::Fixed { wall_ms, .. } => *wall_ms,
+            ClockSource::System { wall_ms, mono_ms } => {
+                if is_wall {
+                    wall_ms()
+                } else {
+                    mono_ms()
+                }
+            }
+            ClockSource::Fixed { wall_ms, mono_ms } => {
+                if is_wall {
+                    *wall_ms
+                } else {
+                    *mono_ms
+                }
+            }
             ClockSource::Stepped {
-                wall_ms, step_ms, ..
-            } => wall_ms.fetch_add(*step_ms, std::sync::atomic::Ordering::Relaxed),
+                wall_ms,
+                mono_ms,
+                step_ms,
+            } => {
+                let counter = if is_wall { wall_ms } else { mono_ms };
+                counter.fetch_add(*step_ms, std::sync::atomic::Ordering::Relaxed)
+            }
         }
     }
 
     #[must_use]
+    pub fn wall_ms(&self) -> u64 {
+        self.sample_ms(true)
+    }
+
+    #[must_use]
     pub fn mono_ms(&self) -> u64 {
-        match &self.source {
-            ClockSource::System { mono_ms, .. } => mono_ms(),
-            ClockSource::Fixed { mono_ms, .. } => *mono_ms,
-            ClockSource::Stepped {
-                mono_ms, step_ms, ..
-            } => mono_ms.fetch_add(*step_ms, std::sync::atomic::Ordering::Relaxed),
-        }
+        self.sample_ms(false)
     }
 }
 

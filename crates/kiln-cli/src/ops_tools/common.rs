@@ -226,9 +226,7 @@ pub fn format_utc_iso8601(unix_secs: i64) -> String {
 /// Current UTC Unix timestamp in seconds.
 #[must_use]
 pub fn now_utc_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
+    now_utc_ms() / 1_000
 }
 
 /// Current UTC Unix timestamp in milliseconds.
@@ -247,7 +245,10 @@ pub fn shell_quote(s: &str) -> String {
     }
     let is_safe = s.bytes().all(|b| {
         b.is_ascii_alphanumeric()
-            || matches!(b, b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-')
+            || matches!(
+                b,
+                b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-'
+            )
     });
     if is_safe {
         return s.to_owned();

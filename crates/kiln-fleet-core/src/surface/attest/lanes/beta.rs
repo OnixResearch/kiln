@@ -40,10 +40,11 @@ pub fn prove_cairn_artifact_update(
             detail: "must be one of `proposal`, `design`, or `tasks`".to_string(),
         });
     }
-    let content = crate::surface::attest::primer::epsilon::validate_bounded_multiline(
+    let content = crate::surface::attest::primer::epsilon::validate_bounded_text(
         input.content,
         "content",
         crate::surface::attest::MAX_CAIRN_ARTIFACT_BYTES,
+        true,
     )?;
     Ok(crate::surface::attest::VerifiedAction::new(
         CairnArtifactUpdatePayload {

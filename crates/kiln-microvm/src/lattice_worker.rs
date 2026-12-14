@@ -56,39 +56,42 @@ fn refused(code: &str, field: &str, message: &str) -> Diagnostic {
     Diagnostic::new(code, field, message)
 }
 
-/// Text that is safe both as JSON and as a plain Nickel string literal.
-fn plain_text(value: &str, field: &str) -> Result<(), Diagnostic> {
-    let admitted = !value.is_empty()
-        && value.len() <= MAX_TEXT_BYTES
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'/' | b'.' | b'_' | b'-'));
-    if admitted {
+fn admit_bounded_ascii(
+    value: &str,
+    max_bytes: usize,
+    predicate: impl Fn(u8) -> bool,
+    code: &str,
+    field: &str,
+    message: &str,
+) -> Result<(), Diagnostic> {
+    if !value.is_empty() && value.len() <= max_bytes && value.bytes().all(predicate) {
         Ok(())
     } else {
-        Err(refused(
-            "lattice_worker_text",
-            field,
-            "value must be bounded plain ASCII without quoting or interpolation",
-        ))
+        Err(refused(code, field, message))
     }
 }
 
+/// Text that is safe both as JSON and as a plain Nickel string literal.
+fn plain_text(value: &str, field: &str) -> Result<(), Diagnostic> {
+    admit_bounded_ascii(
+        value,
+        MAX_TEXT_BYTES,
+        |b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'/' | b'.' | b'_' | b'-'),
+        "lattice_worker_text",
+        field,
+        "value must be bounded plain ASCII without quoting or interpolation",
+    )
+}
+
 fn workflow_name(value: &str) -> Result<(), Diagnostic> {
-    let admitted = !value.is_empty()
-        && value.len() <= MAX_NAME_BYTES
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    if admitted {
-        Ok(())
-    } else {
-        Err(refused(
-            "lattice_worker_workflow_name",
-            "workflow",
-            "workflow name must be lowercase ASCII, digits and hyphens",
-        ))
-    }
+    admit_bounded_ascii(
+        value,
+        MAX_NAME_BYTES,
+        |b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-',
+        "lattice_worker_workflow_name",
+        "workflow",
+        "workflow name must be lowercase ASCII, digits and hyphens",
+    )
 }
 
 fn content(value: &ContentId, field: &str) -> Result<(), Diagnostic> {
@@ -755,11 +758,11 @@ pub fn encode<T: Serialize>(message: T) -> Result<Vec<u8>, String> {
 }
 
 pub fn frame_length(prefix: [u8; 4]) -> Result<usize, String> {
-    let length = usize::try_from(u32::from_be_bytes(prefix)).map_err(|_| "frame length")?;
-    if length == 0 || length > MAX_FRAME_BYTES {
-        return Err("Lattice worker frame length outside bound".into());
-    }
-    Ok(length)
+    crate::protocol::bounded_frame_length(
+        prefix,
+        MAX_FRAME_BYTES,
+        "Lattice worker frame length outside bound",
+    )
 }
 
 pub fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, String> {

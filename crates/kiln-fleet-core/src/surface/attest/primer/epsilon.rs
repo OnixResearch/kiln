@@ -11,7 +11,7 @@ pub(in crate::surface::attest) fn validate_machine_label(
         .map_err(|_| super::ActionBlock::InvalidMachineLabel)
 }
 
-fn validate_bounded_text(
+pub(in crate::surface::attest) fn validate_bounded_text(
     raw: &str,
     field: &'static str,
     max_bytes: usize,
@@ -56,14 +56,6 @@ pub(in crate::surface::attest) fn validate_bounded_single_line(
     max_bytes: usize,
 ) -> Result<alloc::string::String, super::ActionBlock> {
     validate_bounded_text(raw, field, max_bytes, false)
-}
-
-pub(in crate::surface::attest) fn validate_bounded_multiline(
-    raw: &str,
-    field: &'static str,
-    max_bytes: usize,
-) -> Result<alloc::string::String, super::ActionBlock> {
-    validate_bounded_text(raw, field, max_bytes, true)
 }
 
 pub(in crate::surface::attest) fn validate_non_anonymous_actor(
@@ -175,14 +167,6 @@ pub(in crate::surface::attest) fn parse_cairn_change_id(
         .map_err(|detail| super::ActionBlock::InvalidInput { field, detail })
 }
 
-pub(in crate::surface::attest) fn parse_hex_identity(
-    raw: &str,
-    field: &'static str,
-) -> Result<crate::wire_types::HexIdentity, super::ActionBlock> {
-    crate::wire_types::HexIdentity::parse(raw.trim())
-        .map_err(|detail| super::ActionBlock::InvalidInput { field, detail })
-}
-
 pub(in crate::surface::attest) fn parse_work_priority(
     priority: u16,
 ) -> Result<crate::wire_types::WorkPriority, super::ActionBlock> {
@@ -261,7 +245,12 @@ pub(in crate::surface::attest) fn prove_work_target(
     repository: &str,
 ) -> Result<(crate::wire_types::RepoSlug, crate::wire_types::HexIdentity), super::ActionBlock> {
     let repo = authorize_repo_action(auth, crate::tokens::ApiTokenAction::WorkMutate, repository)?;
-    let work_id = parse_hex_identity(work_id, "work_id")?;
+    let work_id = crate::wire_types::HexIdentity::parse(work_id.trim()).map_err(|detail| {
+        super::ActionBlock::InvalidInput {
+            field: "work_id",
+            detail,
+        }
+    })?;
     Ok((repo, work_id))
 }
 

@@ -160,26 +160,29 @@ fn is_valid_agent_token(value: &str) -> bool {
             .any(|c| c.is_whitespace() || is_control_char(c))
 }
 
-pub fn validate_host(host: &str) -> Result<String, DeployError> {
-    if !is_valid_agent_token(host) || host.contains('/') || host.contains("..") {
-        return Err(DeployError::new(
-            format!("invalid target host: {host:?}"),
-            2,
-        ));
+fn admit_agent_token(
+    value: &str,
+    extra_ok: bool,
+    err_msg: impl FnOnce() -> String,
+) -> Result<String, DeployError> {
+    if !is_valid_agent_token(value) || !extra_ok {
+        return Err(DeployError::new(err_msg(), 2));
     }
-    Ok(host.to_owned())
+    Ok(value.to_owned())
+}
+
+pub fn validate_host(host: &str) -> Result<String, DeployError> {
+    admit_agent_token(host, !host.contains('/') && !host.contains(".."), || {
+        format!("invalid target host: {host:?}")
+    })
 }
 
 pub fn validate_session(session: &str) -> Result<String, DeployError> {
-    if !is_valid_agent_token(session) {
-        return Err(DeployError::new(
-            format!(
-                "invalid --session {session:?}: must be 1..={MAX_AGENT_FIELD_BYTES} ASCII non-whitespace chars"
-            ),
-            2,
-        ));
-    }
-    Ok(session.to_owned())
+    admit_agent_token(session, true, || {
+        format!(
+            "invalid --session {session:?}: must be 1..={MAX_AGENT_FIELD_BYTES} ASCII non-whitespace chars"
+        )
+    })
 }
 
 pub fn validate_lease_minutes(lease_minutes: i64) -> Result<i64, DeployError> {
