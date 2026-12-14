@@ -195,7 +195,9 @@ pub fn verify_fence_for_action(
         return deny(
             attestation.action,
             FenceDenialReason::InvalidClaimIdentity,
-            format!("claim_id must be exactly {FENCE_HEX_DIGEST_LEN} ASCII hex characters"),
+            format!(
+                "claim_id must be exactly {FENCE_HEX_DIGEST_LEN} lowercase ASCII hex characters"
+            ),
         );
     }
 
@@ -215,7 +217,7 @@ pub fn verify_fence_for_action(
             attestation.action,
             FenceDenialReason::InvalidPayloadDigest,
             format!(
-                "payload_digest_hex must be exactly {FENCE_HEX_DIGEST_LEN} ASCII hex characters"
+                "payload_digest_hex must be exactly {FENCE_HEX_DIGEST_LEN} lowercase ASCII hex characters"
             ),
         );
     }
@@ -297,7 +299,7 @@ fn deny(action: FencedActionKind, reason: FenceDenialReason, message: String) ->
 use kiln_ci_core::preview::update_len_prefixed_le as update_framed;
 
 fn is_valid_hex_digest(value: &str) -> bool {
-    kiln_types::is_ascii_hex_len(value, FENCE_HEX_DIGEST_LEN)
+    kiln_types::is_lowercase_hex_len(value, FENCE_HEX_DIGEST_LEN)
 }
 
 fn is_valid_target(value: &str) -> bool {
@@ -562,5 +564,43 @@ mod tests {
             derive_attestation_digest(&a3)
         );
         assert_eq!(derive_attestation_digest(&a1).len(), FENCE_HEX_DIGEST_LEN);
+    }
+
+    #[test]
+    fn rejects_uppercase_hex_claim_id_and_payload_digest() {
+        let upper = "A".repeat(FENCE_HEX_DIGEST_LEN);
+        let base_snapshot = active_snapshot(vec!["crates/kiln-workspace-branchfs"]);
+        let base_attestation = FenceAttestation {
+            claim_id: CLAIM_A.to_string(),
+            fence_epoch: 10,
+            action: FencedActionKind::BranchfsExport,
+            target: "crates/kiln-workspace-branchfs/src/lib.rs".to_string(),
+            payload_digest_hex: Some(PAYLOAD_HEX.to_string()),
+        };
+
+        let mut upper_claim = base_attestation.clone();
+        upper_claim.claim_id = upper.clone();
+        assert_eq!(
+            verify_fence_for_action(&upper_claim, &base_snapshot, 1_000).denial_reason(),
+            Some(FenceDenialReason::InvalidClaimIdentity)
+        );
+
+        let mut upper_snapshot = base_snapshot.clone();
+        upper_snapshot.claim_id = upper.clone();
+        assert_eq!(
+            verify_fence_for_action(&base_attestation, &upper_snapshot, 1_000).denial_reason(),
+            Some(FenceDenialReason::InvalidClaimIdentity)
+        );
+        assert_eq!(
+            verify_fence_for_action(&upper_claim, &upper_snapshot, 1_000).denial_reason(),
+            Some(FenceDenialReason::InvalidClaimIdentity)
+        );
+
+        let mut upper_payload = base_attestation;
+        upper_payload.payload_digest_hex = Some(upper);
+        assert_eq!(
+            verify_fence_for_action(&upper_payload, &base_snapshot, 1_000).denial_reason(),
+            Some(FenceDenialReason::InvalidPayloadDigest)
+        );
     }
 }

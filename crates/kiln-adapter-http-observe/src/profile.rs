@@ -183,7 +183,7 @@ impl AuthProfile {
 }
 
 fn is_blake3_hex(value: &str) -> bool {
-    kiln_types::is_valid_blake3_hex(value)
+    kiln_types::is_valid_lowercase_blake3_hex(value)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

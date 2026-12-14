@@ -1118,6 +1118,16 @@ fn ucan_profile_admission_rejects_drift_and_missing_nonclaims() {
     );
 }
 
+#[test]
+fn ucan_profile_rejects_uppercase_hex_revocation_reference() {
+    let mut invalid = ucan_profile();
+    invalid.auth.revoked_proof_references = vec!["A".repeat(64)];
+    assert_eq!(
+        invalid.admit().err().map(|error| error.code),
+        Some("invalid_revocation_reference")
+    );
+}
+
 // r[verify kiln.observe.http.ucan_replay.scenario.bound]
 #[test]
 fn ucan_replay_cache_bound_denies_new_nonce() {
