@@ -10,7 +10,10 @@ fn test_credentials(
     proxy: Option<super::TokenVerifier>,
     access: crate::access::AccessProfile,
 ) -> super::Credentials {
-    let seed = blake3::derive_key(super::WORKER_AUTHORITY_KEY_CONTEXT, legacy_worker.as_bytes());
+    let seed = blake3::derive_key(
+        super::WORKER_AUTHORITY_KEY_CONTEXT,
+        legacy_worker.as_bytes(),
+    );
     let worker_authority = WorkerCapabilityAuthority::from_seed(seed, "https://localhost:9443")
         .unwrap_or_else(|error| unreachable!("fixture authority failed: {error}"));
     super::Credentials {
@@ -604,7 +607,11 @@ fn worker_ucan_revocation_immediately_denies_context_delegation_principal_and_ke
             .err(),
         Some(CapabilityAuthError::Revoked)
     );
-    assert!(credentials.authenticate_at(Some(&header_a), 20_000).is_none());
+    assert!(
+        credentials
+            .authenticate_at(Some(&header_a), 20_000)
+            .is_none()
+    );
     assert!(
         credentials
             .authenticate_worker_capability(Some(&header_b), &scope_b, 20_000)
@@ -926,4 +933,48 @@ fn stateless_worker_ucan_admits_run_lookup_heartbeat_and_snapshot_routes() {
     }
     // Stateless minting does not grow active_grants on the authority.
     assert_eq!(credentials.worker_authority().active_grant_count(), 0);
+}
+
+#[test]
+fn bearer_and_proxy_tokens_reject_uppercase_hex() {
+    let lower = "a".repeat(64);
+    let upper = "A".repeat(64);
+    let mixed = format!("{}A", "a".repeat(63));
+    let short = "a".repeat(63);
+
+    assert!(super::token(&lower));
+    assert!(!super::token(&upper));
+    assert!(!super::token(&mixed));
+    assert!(!super::token(&short));
+
+    // Even if a verifier holds uppercase bytes, `token()` rejects non-canonical
+    // uppercase hex fail-closed for bearer and proxy credentials.
+    let upper_proxy = "C".repeat(64);
+    let credentials = test_credentials(
+        &upper,
+        &"b".repeat(64),
+        Vec::new(),
+        Some(
+            super::TokenVerifier::new(upper_proxy.as_bytes())
+                .unwrap_or_else(|error| unreachable!("fixture proxy failed: {error}")),
+        ),
+        crate::access::AccessProfile::default(),
+    );
+    assert!(
+        credentials
+            .authenticate(Some(&format!("Bearer {upper}")))
+            .is_none()
+    );
+    assert!(matches!(
+        credentials.authenticate_http_target(
+            Some(&format!("Bearer {upper}")),
+            None,
+            None,
+            "GET",
+            "/api/runs",
+            10_000,
+        ),
+        super::HttpAuthDecision::Unauthenticated
+    ));
+    assert!(!credentials.proxy_matches(&upper_proxy));
 }

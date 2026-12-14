@@ -68,7 +68,7 @@ fn feed_target(target: &str) -> Option<(&str, Option<&str>)> {
 }
 
 fn is_feed_token(value: &str) -> bool {
-    kiln_types::is_ascii_hex_len(value, 64)
+    kiln_types::is_lowercase_hex_len(value, 64)
 }
 
 // r[impl kiln.web.feeds.subscriptions.scenario.viewer]
@@ -135,4 +135,30 @@ pub(crate) fn feed_api(
         return write::feed_api_add(request, context, principal, profile, now);
     }
     write::feed_api_item_action(request, context, principal, path, now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{feed_target, is_feed_token};
+
+    #[test]
+    fn feed_token_enforces_canonical_lowercase_hex64() {
+        let lower = "a".repeat(64);
+        let upper = "A".repeat(64);
+        let mixed = format!("{}A", "a".repeat(63));
+        let short = "a".repeat(63);
+
+        assert!(is_feed_token(&lower));
+        assert!(!is_feed_token(&upper));
+        assert!(!is_feed_token(&mixed));
+        assert!(!is_feed_token(&short));
+
+        assert_eq!(
+            feed_target(&format!("/feeds.xml?token={lower}")),
+            Some(("/feeds.xml", Some(lower.as_str())))
+        );
+        assert_eq!(feed_target(&format!("/feeds.xml?token={upper}")), None);
+        assert_eq!(feed_target(&format!("/feeds.xml?token={mixed}")), None);
+        assert_eq!(feed_target(&format!("/feeds.xml?token={short}")), None);
+    }
 }

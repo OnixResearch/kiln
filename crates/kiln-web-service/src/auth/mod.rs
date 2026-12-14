@@ -312,9 +312,7 @@ impl Credentials {
         let Some(candidate) = authorization.and_then(|value| value.strip_prefix("Bearer ")) else {
             return HttpAuthDecision::Unauthenticated;
         };
-        let path = target
-            .split_once('?')
-            .map_or(target, |(prefix, _)| prefix);
+        let path = target.split_once('?').map_or(target, |(prefix, _)| prefix);
         if candidate.starts_with(capability::WORKER_UCAN_PREFIX) {
             return self.authenticate_worker_ucan_http(candidate, method, target, path, now_ms);
         }
@@ -441,5 +439,5 @@ fn non_worker_route_denial(path: &str) -> (u16, &'static str) {
 }
 
 fn token(candidate: &str) -> bool {
-    kiln_types::is_ascii_hex_len(candidate, 64)
+    kiln_types::is_lowercase_hex_len(candidate, 64)
 }
