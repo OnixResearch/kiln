@@ -5,9 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use kiln_ci_core::build::{BuildEffectPlan, BuildEvaluationOutcome};
 use kiln_provider_api::{BuildPort, PortFailure, PortResult};
-use kiln_types::{
-    Alias, AttemptId, CandidateId, ContentId, EffectId, PipelineRevisionId, ProviderProfileId,
-};
+use kiln_types::{CandidateId, ContentId};
 
 use crate::{MantleAdapter, MantleProcessOutput, MantleProfile, MantleRuntime, ProcessInvocation};
 
@@ -26,21 +24,18 @@ fn fault_profile(max_in_flight: usize) -> MantleProfile {
 }
 
 fn fault_plan(effect_id: &str) -> BuildEffectPlan {
-    BuildEffectPlan {
-        effect_id: EffectId::new(effect_id).unwrap_or_else(|_| unreachable!()),
-        attempt_id: AttemptId::new("attempt-fault-1").unwrap_or_else(|_| unreachable!()),
-        idempotency_key: cid('1'),
-        candidate_id: CandidateId::new("candidate-fault").unwrap_or_else(|_| unreachable!()),
-        pipeline_revision: PipelineRevisionId::new("pipeline-fault")
-            .unwrap_or_else(|_| unreachable!()),
-        plan_identity: cid('2'),
-        policy_identity: cid('3'),
-        provider_profile: ProviderProfileId::new("mantle-fault-v1")
-            .unwrap_or_else(|_| unreachable!()),
-        platform: Alias::new("x86_64-linux").unwrap_or_else(|_| unreachable!()),
-        required_products: vec![Alias::new("binary").unwrap_or_else(|_| unreachable!())],
-        constraints: None,
-    }
+    kiln_provider_api::fixture_build_effect_plan(kiln_provider_api::FixtureBuildPlanSpec {
+        effect_id,
+        attempt_id: "attempt-fault-1",
+        idempotency_char: '1',
+        candidate_id: "candidate-fault",
+        pipeline_revision: "pipeline-fault",
+        plan_char: '2',
+        policy_char: '3',
+        provider_profile: "mantle-fault-v1",
+        required_product: "binary",
+    })
+    .unwrap_or_else(|_| unreachable!())
 }
 
 fn valid_success_stdout() -> Vec<u8> {

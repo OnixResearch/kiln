@@ -51,6 +51,16 @@ pub struct ReviewError {
 
 pub type ReviewResult<T> = Result<T, ReviewError>;
 
+impl ReviewError {
+    #[must_use]
+    pub fn unsupported(message: impl Into<String>) -> Self {
+        Self {
+            kind: ReviewErrorKind::Unsupported,
+            message: message.into(),
+        }
+    }
+}
+
 impl core::fmt::Display for ReviewError {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(formatter, "{:?}: {}", self.kind, self.message)

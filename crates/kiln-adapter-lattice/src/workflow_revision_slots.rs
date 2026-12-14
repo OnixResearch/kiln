@@ -368,10 +368,7 @@ fn slots_fact(
     }
 }
 
-fn hash_str(hasher: &mut blake3::Hasher, value: &str) {
-    hasher.update(&(value.len() as u64).to_be_bytes());
-    hasher.update(value.as_bytes());
-}
+use kiln_ci_core::provider::update_be_len_prefixed_str as hash_str;
 
 fn hash_entry(hasher: &mut blake3::Hasher, entry: &EntryDto) {
     hash_str(hasher, &entry.revision);

@@ -1039,13 +1039,13 @@ fn metric(name: &str, value: u64) -> PortResult<MetricObservation> {
 }
 
 fn label(value: &str, field: &str) -> PortResult<Label> {
-    Label::new(value.to_string()).map_err(|_| {
-        domain(
-            "mantle_label",
-            field,
-            "Mantle label does not fit the pinned contract",
-        )
-    })
+    kiln_provider_api::parse_contract_label(
+        value,
+        Label::new,
+        "mantle_label",
+        field,
+        "Mantle label does not fit the pinned contract",
+    )
 }
 
 fn identity_from_content(content: &ContentId) -> PortResult<Identity> {

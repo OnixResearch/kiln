@@ -396,33 +396,16 @@ pub(crate) fn machine_label(value: &str) -> bool {
 }
 
 fn session_name(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_SESSION_BYTES
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-        && !value.starts_with('-')
+    !value.starts_with('-') && kiln_types::is_valid_slug_id(value, MAX_SESSION_BYTES)
 }
 
 pub(crate) fn repository_name(value: &str) -> bool {
-    let mut parts = value.split('/');
-    let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
-    };
-    value.len() <= MAX_REPOSITORY_BYTES
-        && [owner, name].into_iter().all(|part| {
-            !part.is_empty()
-                && part != "."
-                && part != ".."
-                && part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-        })
+    kiln_types::is_valid_repository_slug(value, MAX_REPOSITORY_BYTES)
 }
 
 /// Printable ASCII without whitespace.
 pub(crate) fn token(value: &str, maximum: usize) -> bool {
-    !value.is_empty() && value.len() <= maximum && value.bytes().all(|byte| byte.is_ascii_graphic())
+    kiln_types::bounded_ascii_token(value, maximum)
 }
 
 /// Printable ASCII; spaces allowed, controls refused.

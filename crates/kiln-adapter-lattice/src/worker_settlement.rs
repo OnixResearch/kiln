@@ -63,25 +63,38 @@ pub enum CredentialRefusal {
 }
 
 impl CredentialRefusal {
-    #[must_use]
-    pub const fn code(self) -> &'static str {
+    const fn descriptor(self) -> (&'static str, &'static str) {
         match self {
-            Self::Malformed => "worker_credential_malformed",
-            Self::UnsupportedProvider => "worker_credential_unsupported_provider",
-            Self::MalformedKey => "worker_credential_malformed_key",
-            Self::ReservedName => "worker_credential_reserved_name",
-            Self::Missing => "worker_credential_missing",
+            Self::Malformed => (
+                "worker_credential_malformed",
+                "the model broker credential is not an admitted reference",
+            ),
+            Self::UnsupportedProvider => (
+                "worker_credential_unsupported_provider",
+                "the model broker credential provider is not env",
+            ),
+            Self::MalformedKey => (
+                "worker_credential_malformed_key",
+                "the credential variable name is malformed",
+            ),
+            Self::ReservedName => (
+                "worker_credential_reserved_name",
+                "the credential variable name is reserved",
+            ),
+            Self::Missing => (
+                "worker_credential_missing",
+                "the credential variable is absent or empty",
+            ),
         }
     }
 
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        self.descriptor().0
+    }
+
     const fn message(self) -> &'static str {
-        match self {
-            Self::Malformed => "the model broker credential is not an admitted reference",
-            Self::UnsupportedProvider => "the model broker credential provider is not env",
-            Self::MalformedKey => "the credential variable name is malformed",
-            Self::ReservedName => "the credential variable name is reserved",
-            Self::Missing => "the credential variable is absent or empty",
-        }
+        self.descriptor().1
     }
 }
 

@@ -1548,21 +1548,27 @@ fn hash_len(hasher: &mut blake3::Hasher, len: usize) {
     hasher.update(&len_u64.to_le_bytes());
 }
 
-fn hash_tagged_str(hasher: &mut blake3::Hasher, tag: &[u8], value: &str) {
+fn hash_tag_prefix(hasher: &mut blake3::Hasher, tag: &[u8]) {
     hasher.update(tag);
     hasher.update(&[MANTLE_FIELD_SEPARATOR]);
+}
+
+fn hash_len_str(hasher: &mut blake3::Hasher, value: &str) {
     hash_len(hasher, value.len());
     hasher.update(value.as_bytes());
 }
 
+fn hash_tagged_str(hasher: &mut blake3::Hasher, tag: &[u8], value: &str) {
+    hash_tag_prefix(hasher, tag);
+    hash_len_str(hasher, value);
+}
+
 fn hash_tagged_opt_str(hasher: &mut blake3::Hasher, tag: &[u8], value: Option<&str>) {
-    hasher.update(tag);
-    hasher.update(&[MANTLE_FIELD_SEPARATOR]);
+    hash_tag_prefix(hasher, tag);
     match value {
         Some(text) => {
             hasher.update(&[1]);
-            hash_len(hasher, text.len());
-            hasher.update(text.as_bytes());
+            hash_len_str(hasher, text);
         }
         None => {
             hasher.update(&[0]);
@@ -1571,18 +1577,15 @@ fn hash_tagged_opt_str(hasher: &mut blake3::Hasher, tag: &[u8], value: Option<&s
 }
 
 fn hash_tagged_u64(hasher: &mut blake3::Hasher, tag: &[u8], value: u64) {
-    hasher.update(tag);
-    hasher.update(&[MANTLE_FIELD_SEPARATOR]);
+    hash_tag_prefix(hasher, tag);
     hasher.update(&value.to_le_bytes());
 }
 
 fn hash_tagged_str_slice(hasher: &mut blake3::Hasher, tag: &[u8], values: &[String]) {
-    hasher.update(tag);
-    hasher.update(&[MANTLE_FIELD_SEPARATOR]);
+    hash_tag_prefix(hasher, tag);
     hash_len(hasher, values.len());
     for value in values {
-        hash_len(hasher, value.len());
-        hasher.update(value.as_bytes());
+        hash_len_str(hasher, value);
     }
 }
 

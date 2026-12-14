@@ -4,9 +4,9 @@ use kiln_ci_core::domain::Outcome;
 use kiln_ci_core::provider::{
     CapabilityProfile, Operation, OperationRequest, ProviderLimits, ProviderRole, admit_operation,
 };
-use kiln_types::{CONTRACT_VERSION_V1, Diagnostic, ExternalRef, ProviderProfileId};
 use kiln_ci_core::workflow::WorkflowBounds;
 use kiln_provider_api::{PortFailure, PortResult, role_matches_port};
+use kiln_types::{CONTRACT_VERSION_V1, Diagnostic, ExternalRef, ProviderProfileId};
 use lattice_workflow_contract::{
     CapabilityProfile as LatticeCapabilityProfile, ContractLimits, ControlCapabilities,
     EffectClass, GRAPH_SCHEMA, Label, PROFILE_SCHEMA, REQUIRED_NON_CLAIMS, profile_identity,
@@ -206,33 +206,31 @@ fn required_outcomes() -> BTreeSet<Outcome> {
 }
 
 fn label(value: &str) -> PortResult<Label> {
-    Label::new(value.to_string()).map_err(|_| {
-        domain(
-            "lattice_label",
-            "lattice.profile",
-            "Lattice profile label is not canonical",
-        )
-    })
+    kiln_provider_api::parse_contract_label(
+        value,
+        Label::new,
+        "lattice_label",
+        "lattice.profile",
+        "Lattice profile label is not canonical",
+    )
 }
 
-fn to_u32(value: usize, field: &'static str) -> PortResult<u32> {
-    u32::try_from(value).map_err(|_| {
-        domain(
-            "lattice_limit",
-            field,
-            "Lattice count does not fit the contract",
-        )
-    })
+pub(crate) fn to_u32(value: usize, field: &'static str) -> PortResult<u32> {
+    kiln_provider_api::try_contract_int(
+        value,
+        "lattice_limit",
+        field,
+        "Lattice count does not fit the contract",
+    )
 }
 
-fn to_u64(value: usize, field: &'static str) -> PortResult<u64> {
-    u64::try_from(value).map_err(|_| {
-        domain(
-            "lattice_limit",
-            field,
-            "Lattice byte bound does not fit the contract",
-        )
-    })
+pub(crate) fn to_u64(value: usize, field: &'static str) -> PortResult<u64> {
+    kiln_provider_api::try_contract_int(
+        value,
+        "lattice_limit",
+        field,
+        "Lattice byte bound does not fit the contract",
+    )
 }
 
 fn contract_error(error: lattice_workflow_contract::ContractError) -> PortFailure {

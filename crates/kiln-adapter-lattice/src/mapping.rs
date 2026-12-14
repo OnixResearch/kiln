@@ -1,12 +1,12 @@
-use kiln_codec::identity_from_bytes;
 use kiln_ci_core::domain::Outcome;
-use kiln_types::{Alias, ContentId, Diagnostic};
 use kiln_ci_core::workflow::{
     WorkflowEffectClass, WorkflowEffectPlan, WorkflowLogReference, WorkflowLogStream,
     WorkflowNodeObservation, WorkflowNodeState, WorkflowObservation, WorkflowState,
     admit_workflow_observation, validate_workflow_plan,
 };
+use kiln_codec::identity_from_bytes;
 use kiln_provider_api::{PortFailure, PortResult};
+use kiln_types::{Alias, ContentId, Diagnostic};
 use lattice_workflow_contract::{
     ExecutionObservation, ExecutionState, GRAPH_SCHEMA, Identity, KilnLinkage, Label, LogReference,
     LogStream, NodeObservation, NodeState, ObservationPolicy, REQUEST_SCHEMA, RequestedControls,
@@ -368,39 +368,20 @@ fn source_value(value: &str) -> PortResult<SourceValue> {
 }
 
 fn label(value: &str) -> PortResult<Label> {
-    Label::new(value.to_string()).map_err(|_| {
-        domain(
-            "lattice_label",
-            "lattice.graph",
-            "Kiln graph label is not supported by the Lattice contract",
-        )
-    })
+    kiln_provider_api::parse_contract_label(
+        value,
+        Label::new,
+        "lattice_label",
+        "lattice.graph",
+        "Kiln graph label is not supported by the Lattice contract",
+    )
 }
 
 fn external(kind: &str, identity: &Identity) -> PortResult<kiln_types::ExternalRef> {
-    kiln_types::ExternalRef::new("lattice", kind, identity.as_str())
-        .map_err(PortFailure::Domain)
+    kiln_types::ExternalRef::new("lattice", kind, identity.as_str()).map_err(PortFailure::Domain)
 }
 
-fn to_u32(value: usize, field: &'static str) -> PortResult<u32> {
-    u32::try_from(value).map_err(|_| {
-        domain(
-            "lattice_limit",
-            field,
-            "Lattice count does not fit the contract",
-        )
-    })
-}
-
-fn to_u64(value: usize, field: &'static str) -> PortResult<u64> {
-    u64::try_from(value).map_err(|_| {
-        domain(
-            "lattice_limit",
-            field,
-            "Lattice byte bound does not fit the contract",
-        )
-    })
-}
+use crate::profile::{to_u32, to_u64};
 
 fn contract_error(error: lattice_workflow_contract::ContractError) -> PortFailure {
     domain(

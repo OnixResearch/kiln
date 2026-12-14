@@ -3,12 +3,16 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
+use kiln_ci_core::build::BuildEffectPlan;
 use kiln_ci_core::domain::Outcome;
 use kiln_ci_core::provider::{
     Blake3ContentHasher, CapabilityProfile, Operation, OperationRequest, ProviderLimits,
     ProviderRole, admit_operation,
 };
-use kiln_types::{CONTRACT_VERSION_V1, ContentId, EffectId};
+use kiln_types::{
+    Alias, AttemptId, CONTRACT_VERSION_V1, CandidateId, ContentId, EffectId, PipelineRevisionId,
+    ProviderProfileId,
+};
 
 use crate::{InfrastructureFailure, PortFailure, PortResult, role_matches_port};
 
@@ -119,7 +123,34 @@ pub fn parse_b3_identity<T, E>(
     field: &str,
     message: &str,
 ) -> PortResult<T> {
-    parse(format!("b3:{}", content.as_str())).map_err(|_| PortFailure::domain(code, field, message))
+    parse_contract_label(
+        &format!("b3:{}", content.as_str()),
+        parse,
+        code,
+        field,
+        message,
+    )
+}
+
+/// Parse a contract string label using `parse`, mapping any failure to a domain diagnostic.
+pub fn parse_contract_label<T, E>(
+    value: &str,
+    parse: impl FnOnce(String) -> Result<T, E>,
+    code: &str,
+    field: &str,
+    message: &str,
+) -> PortResult<T> {
+    parse(value.to_string()).map_err(|_| PortFailure::domain(code, field, message))
+}
+
+/// Narrow a `usize` contract limit into `T`, returning a domain diagnostic on overflow.
+pub fn try_contract_int<T: TryFrom<usize>>(
+    value: usize,
+    code: &str,
+    field: &str,
+    message: &str,
+) -> PortResult<T> {
+    T::try_from(value).map_err(|_| PortFailure::domain(code, field, message))
 }
 
 /// Strip the canonical `b3:` prefix from a contract identity string and parse a [`ContentId`].
@@ -161,6 +192,54 @@ pub fn pop_fixture_output<T>(
             code: "fixture_output_missing".to_string(),
             message: message.to_string(),
         })
+    })
+}
+
+/// Record a test runtime invocation and pop the next scripted output from `outputs`.
+pub fn record_and_pop_fixture_output<I: Clone, O>(
+    invocations: &mut Vec<I>,
+    invocation: &I,
+    runs: &mut usize,
+    outputs: &mut VecDeque<O>,
+    message: &str,
+) -> PortResult<O> {
+    invocations.push(invocation.clone());
+    pop_fixture_output(runs, outputs, message)
+}
+
+/// Parameters for constructing a deterministic [`BuildEffectPlan`] test fixture.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct FixtureBuildPlanSpec<'a> {
+    pub effect_id: &'a str,
+    pub attempt_id: &'a str,
+    pub idempotency_char: char,
+    pub candidate_id: &'a str,
+    pub pipeline_revision: &'a str,
+    pub plan_char: char,
+    pub policy_char: char,
+    pub provider_profile: &'a str,
+    pub required_product: &'a str,
+}
+
+/// Construct a deterministic [`BuildEffectPlan`] test fixture from `spec`.
+#[doc(hidden)]
+pub fn fixture_build_effect_plan(
+    spec: FixtureBuildPlanSpec<'_>,
+) -> kiln_types::CoreResult<BuildEffectPlan> {
+    let cid = |ch: char| ContentId::from_blake3_hex(ch.to_string().repeat(64));
+    Ok(BuildEffectPlan {
+        effect_id: EffectId::new(spec.effect_id)?,
+        attempt_id: AttemptId::new(spec.attempt_id)?,
+        idempotency_key: cid(spec.idempotency_char)?,
+        candidate_id: CandidateId::new(spec.candidate_id)?,
+        pipeline_revision: PipelineRevisionId::new(spec.pipeline_revision)?,
+        plan_identity: cid(spec.plan_char)?,
+        policy_identity: cid(spec.policy_char)?,
+        provider_profile: ProviderProfileId::new(spec.provider_profile)?,
+        platform: Alias::new("x86_64-linux")?,
+        required_products: vec![Alias::new(spec.required_product)?],
+        constraints: None,
     })
 }
 
@@ -517,5 +596,19 @@ macro_rules! standard_test_build_limits {
             teardown_timeout_milliseconds: 1_000,
             $($extra_field: $extra_value,)*
         }
+    }};
+}
+
+/// Construct a deterministic test `StoreObjectFacts` fixture when `enabled` is true.
+#[macro_export]
+macro_rules! fixture_store_object_facts {
+    ($enabled:expr, $ch:expr, $size:expr) => {{
+        Ok(($enabled).then(|| ::kiln_nix_store::nar::StoreObjectFacts {
+            nar_sha256: $ch.repeat(64),
+            nar_size: $size,
+            references: Vec::new(),
+            matches: Vec::new(),
+            complete: true,
+        }))
     }};
 }

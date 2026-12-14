@@ -3,18 +3,22 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use kiln_codec::identity_from_bytes;
 use kiln_ci_core::domain::{Event, State};
 use kiln_ci_core::operations::{
-    JournalRecord, LeaseState, OutboxRecord, RecoveryAction, classify_recovery, replay,
+    JournalRecord, LeaseState, OutboxRecord, RecoveryAction, admit_journal_record_identity, replay,
+};
+use kiln_codec::identity_from_bytes;
+use kiln_provider_api::{
+    EventAppendBounds, EventAppendRequest, EventStorePort, EventStoreSnapshot,
+    InfrastructureFailure, PortFailure, admit_event_append_batch, durable_lease_recovery_action,
+    plan_durable_lease_claim, plan_schema_migration,
 };
 use kiln_types::{
     CONTRACT_VERSION_V1, ContentId, CoreResult, Diagnostic, EffectId, ExternalRef,
     ProviderProfileId,
 };
-use kiln_provider_api::{
-    EventAppendRequest, EventStorePort, EventStoreSnapshot, InfrastructureFailure, PortFailure,
-};
+
+pub use kiln_provider_api::{DurableLease, MigrationPlan};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
@@ -189,133 +193,26 @@ pub fn admit_append_batch(
     request: &EventAppendRequest,
 ) -> CoreResult<AppendPlan> {
     admit_profile(profile)?;
-    request.stream.validate()?;
-    if request.expected_revision != current_revision {
-        return Err(Diagnostic::new(
-            "sqlite_stale_revision",
-            "sqlite.expected_revision",
-            "event append expected revision differs from the committed stream revision",
-        ));
-    }
-    if request.records.is_empty() || request.records.len() > profile.max_events_per_append {
-        return Err(Diagnostic::new(
-            "sqlite_append_bound",
-            "sqlite.records",
-            "event append is empty or exceeds its named bound",
-        ));
-    }
-    if request.outbox.len() > profile.max_outbox_records {
-        return Err(Diagnostic::new(
-            "sqlite_outbox_bound",
-            "sqlite.outbox",
-            "outbox batch exceeds its named bound",
-        ));
-    }
-    let mut identities = existing_identities.clone();
-    for (offset, record) in request.records.iter().enumerate() {
-        let offset = u64::try_from(offset).map_err(|_| {
-            Diagnostic::new(
-                "sqlite_revision_overflow",
-                "sqlite.records",
-                "event offset cannot be represented",
-            )
-        })?;
-        let expected = current_revision.checked_add(offset).ok_or(Diagnostic::new(
-            "sqlite_revision_overflow",
-            "sqlite.records",
-            "event revision overflowed",
-        ))?;
-        if record.stream != request.stream || record.expected_revision != expected {
-            return Err(Diagnostic::new(
-                "sqlite_event_sequence",
-                "sqlite.records",
-                "event stream or expected revision is not contiguous",
-            ));
-        }
-        admit_record_identity(profile, record)?;
-        if !identities.insert(record.event_identity.clone()) {
-            return Err(Diagnostic::new(
-                "sqlite_duplicate_event",
-                "sqlite.event_identity",
-                "event identity is already committed or duplicated in the append batch",
-            ));
-        }
-    }
-    let mut effects = BTreeSet::new();
-    let mut idempotency_keys = BTreeSet::new();
-    for record in &request.outbox {
-        if !effects.insert(record.effect_id.clone())
-            || !idempotency_keys.insert(record.idempotency_key.clone())
-        {
-            return Err(Diagnostic::new(
-                "sqlite_duplicate_outbox",
-                "sqlite.outbox",
-                "outbox effect or idempotency identity is duplicated",
-            ));
-        }
-        record.idempotency_key.validate()?;
-    }
-    let event_count = u64::try_from(request.records.len()).map_err(|_| {
-        Diagnostic::new(
-            "sqlite_revision_overflow",
-            "sqlite.records",
-            "event count cannot be represented",
-        )
-    })?;
-    let next_revision = current_revision
-        .checked_add(event_count)
-        .ok_or(Diagnostic::new(
-            "sqlite_revision_overflow",
-            "sqlite.records",
-            "event revision overflowed",
-        ))?;
+    let admission = admit_event_append_batch(
+        EventAppendBounds {
+            max_events_per_append: profile.max_events_per_append,
+            max_outbox_records: profile.max_outbox_records,
+            max_event_bytes: profile.max_event_bytes,
+        },
+        "sqlite",
+        current_revision,
+        existing_identities,
+        request,
+    )?;
     Ok(AppendPlan {
-        next_revision,
-        event_count: request.records.len(),
-        outbox_count: request.outbox.len(),
+        next_revision: admission.next_revision,
+        event_count: admission.event_count,
+        outbox_count: admission.outbox_count,
     })
 }
 
 fn admit_record_identity(profile: &SqliteProfile, record: &JournalRecord) -> CoreResult<()> {
-    if record.schema_version != CONTRACT_VERSION_V1 {
-        return Err(Diagnostic::new(
-            "sqlite_event_version",
-            "sqlite.event.schema_version",
-            "event schema version is unsupported",
-        ));
-    }
-    let bytes = serde_json::to_vec(&record.event).map_err(|_| {
-        Diagnostic::new(
-            "sqlite_event_encoding",
-            "sqlite.event",
-            "event canonical JSON encoding failed",
-        )
-    })?;
-    if bytes.len() > profile.max_event_bytes {
-        return Err(Diagnostic::new(
-            "sqlite_event_bound",
-            "sqlite.event",
-            "event bytes exceed their named bound",
-        ));
-    }
-    let identity = identity_from_bytes(&bytes).map_err(|_| {
-        Diagnostic::new(
-            "sqlite_event_identity",
-            "sqlite.event",
-            "event BLAKE3 identity failed",
-        )
-    })?;
-    if record.event_identity.provider_namespace.as_str() != "kiln"
-        || record.event_identity.native_kind.as_str() != "event-blake3"
-        || record.event_identity.native_id.as_str() != identity.as_str()
-    {
-        return Err(Diagnostic::new(
-            "sqlite_event_identity_mismatch",
-            "sqlite.event_identity",
-            "event bytes do not match their BLAKE3 identity",
-        ));
-    }
-    Ok(())
+    admit_journal_record_identity(record, profile.max_event_bytes, "sqlite")
 }
 
 // r[impl kiln.sqlite.replay]
@@ -337,16 +234,6 @@ pub fn replay_checked(
     replay(initial, records)
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DurableLease {
-    pub effect_id: EffectId,
-    pub provider_profile: ProviderProfileId,
-    pub state: LeaseState,
-    pub owner: Option<ExternalRef>,
-    pub lease_until: Option<u64>,
-    pub attempts: u32,
-}
-
 // r[impl kiln.sqlite.leases]
 pub fn plan_lease_claim(
     current: &DurableLease,
@@ -354,49 +241,12 @@ pub fn plan_lease_claim(
     now: u64,
     lease_ticks: u64,
 ) -> CoreResult<DurableLease> {
-    owner.validate()?;
-    if current.state != LeaseState::Unclaimed || lease_ticks == 0 {
-        return Err(Diagnostic::new(
-            "sqlite_lease_claim",
-            "sqlite.lease",
-            "only an unclaimed effect can receive a positive lease",
-        ));
-    }
-    let lease_until = now.checked_add(lease_ticks).ok_or(Diagnostic::new(
-        "sqlite_lease_overflow",
-        "sqlite.lease_until",
-        "lease bound overflowed",
-    ))?;
-    let attempts = current.attempts.checked_add(1).ok_or(Diagnostic::new(
-        "sqlite_attempt_overflow",
-        "sqlite.lease.attempts",
-        "lease attempt count overflowed",
-    ))?;
-    Ok(DurableLease {
-        effect_id: current.effect_id.clone(),
-        provider_profile: current.provider_profile.clone(),
-        state: LeaseState::Leased,
-        owner: Some(owner),
-        lease_until: Some(lease_until),
-        attempts,
-    })
+    plan_durable_lease_claim(current, owner, now, lease_ticks, "sqlite")
 }
 
 #[must_use]
 pub fn lease_recovery_action(lease: &DurableLease, now: u64) -> RecoveryAction {
-    if lease.state == LeaseState::Leased
-        && lease
-            .lease_until
-            .is_some_and(|lease_until| lease_until <= now)
-    {
-        return RecoveryAction::Reconcile;
-    }
-    classify_recovery(lease.state)
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MigrationPlan {
-    pub steps: Vec<(u16, u16)>,
+    durable_lease_recovery_action(lease, now)
 }
 
 // r[impl kiln.sqlite.migrations]
@@ -406,39 +256,14 @@ pub fn plan_migration(
     admitted_edges: &[(u16, u16)],
     max_steps: usize,
 ) -> CoreResult<MigrationPlan> {
-    if current == target {
-        return Ok(MigrationPlan { steps: Vec::new() });
-    }
-    let mut version = current;
-    let mut steps = Vec::new();
-    let mut visited = BTreeSet::from([current]);
-    while version != target {
-        if steps.len() >= max_steps {
-            return Err(Diagnostic::new(
-                "sqlite_migration_bound",
-                "sqlite.migrations",
-                "migration plan exceeds its named step bound",
-            ));
-        }
-        let next = admitted_edges
-            .iter()
-            .find_map(|(from, to)| (*from == version).then_some(*to))
-            .ok_or(Diagnostic::new(
-                "sqlite_migration_unknown",
-                "sqlite.schema_version",
-                "database schema version has no admitted migration edge",
-            ))?;
-        if !visited.insert(next) {
-            return Err(Diagnostic::new(
-                "sqlite_migration_cycle",
-                "sqlite.migrations",
-                "database migration plan contains a cycle",
-            ));
-        }
-        steps.push((version, next));
-        version = next;
-    }
-    Ok(MigrationPlan { steps })
+    plan_schema_migration(
+        current,
+        target,
+        admitted_edges,
+        max_steps,
+        "sqlite",
+        "database",
+    )
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1177,9 +1002,7 @@ fn existing_event_identities_for_batch(
         return Ok(BTreeSet::new());
     }
     let mut statement = transaction
-        .prepare(
-            "SELECT 1 FROM events WHERE event_identity_json = ?1 AND stream_key = ?2 LIMIT 1",
-        )
+        .prepare("SELECT 1 FROM events WHERE event_identity_json = ?1 AND stream_key = ?2 LIMIT 1")
         .map_err(infrastructure)?;
     let mut identities = BTreeSet::new();
     for record in candidates {

@@ -626,6 +626,25 @@ impl HerdrClient {
         Ok(enrich_pane_from_hc_get(pane, &detail))
     }
 
+    fn execute_hc_window_mutation(
+        &self,
+        machine: &str,
+        pane_id: &str,
+        unsupported_message: &'static str,
+        validate: impl FnOnce() -> Result<(), HerdrFailure>,
+        build_args: impl FnOnce(&HerdrMachine, &str) -> Vec<String>,
+    ) -> Result<(), HerdrFailure> {
+        if self.inventory.effective_backend() != HerdrBackend::Hc {
+            return Err(HerdrFailure::rejected(unsupported_message));
+        }
+        validate()?;
+        let (machine, pane) = self.observed_pane_handle(machine, pane_id)?;
+        let args = build_args(machine, &pane.pane_id);
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let _stdout = self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())?;
+        Ok(())
+    }
+
     /// Verify `pane_id` is currently observed in the host's live `hc` inventory
     /// and send literal text to it via `hc send <addr> <text>`.
     ///
@@ -638,17 +657,13 @@ impl HerdrClient {
         pane_id: &str,
         text: &str,
     ) -> Result<(), HerdrFailure> {
-        if self.inventory.effective_backend() != HerdrBackend::Hc {
-            return Err(HerdrFailure::rejected(
-                "interactive window send requires the hc backend",
-            ));
-        }
-        validate_window_text(text)?;
-        let (machine, pane) = self.observed_pane_handle(machine, pane_id)?;
-        let args = hc_send_args(machine, &pane.pane_id, text);
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let _stdout = self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())?;
-        Ok(())
+        self.execute_hc_window_mutation(
+            machine,
+            pane_id,
+            "interactive window send requires the hc backend",
+            || validate_window_text(text),
+            |m, addr| hc_send_args(m, addr, text),
+        )
     }
 
     /// Verify `pane_id` is currently observed in the host's live `hc` inventory
@@ -663,17 +678,13 @@ impl HerdrClient {
         pane_id: &str,
         keys: &[String],
     ) -> Result<(), HerdrFailure> {
-        if self.inventory.effective_backend() != HerdrBackend::Hc {
-            return Err(HerdrFailure::rejected(
-                "interactive window keys require the hc backend",
-            ));
-        }
-        validate_window_keys(keys)?;
-        let (machine, pane) = self.observed_pane_handle(machine, pane_id)?;
-        let args = hc_keys_args(machine, &pane.pane_id, keys);
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let _stdout = self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())?;
-        Ok(())
+        self.execute_hc_window_mutation(
+            machine,
+            pane_id,
+            "interactive window keys require the hc backend",
+            || validate_window_keys(keys),
+            |m, addr| hc_keys_args(m, addr, keys),
+        )
     }
 
     /// Verify `pane_id` is currently observed in the host's live `hc` inventory
@@ -683,16 +694,13 @@ impl HerdrClient {
     /// Returns `FailureClass::Rejected` on legacy `herdr` backends, invalid
     /// machine/pane IDs, or unobserved panes. Provider failures propagate.
     pub fn interrupt_window(&self, machine: &str, pane_id: &str) -> Result<(), HerdrFailure> {
-        if self.inventory.effective_backend() != HerdrBackend::Hc {
-            return Err(HerdrFailure::rejected(
-                "interactive window interrupt requires the hc backend",
-            ));
-        }
-        let (machine, pane) = self.observed_pane_handle(machine, pane_id)?;
-        let args = hc_interrupt_args(machine, &pane.pane_id);
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let _stdout = self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())?;
-        Ok(())
+        self.execute_hc_window_mutation(
+            machine,
+            pane_id,
+            "interactive window interrupt requires the hc backend",
+            || Ok(()),
+            hc_interrupt_args,
+        )
     }
 
     fn observed_pane(
@@ -822,7 +830,8 @@ impl HerdrClient {
                 let stdout = self.execute(machine, &args, Effect::Mutation, self.timeout())?;
                 let created: WorktreeCreated =
                     decode(&stdout, "worktree_created", Effect::Mutation)?;
-                if created.worktree.path != path || created.worktree.branch.as_deref() != Some(branch)
+                if created.worktree.path != path
+                    || created.worktree.branch.as_deref() != Some(branch)
                 {
                     return Err(HerdrFailure::new(
                         FailureClass::Unknown,
@@ -912,19 +921,16 @@ impl HerdrClient {
     /// Refuses unknown or remote machines, unknown repositories, invalid slugs,
     /// non-absolute `jj` executables, or paths under `/tmp`, `/var/tmp`, or
     /// canonical repository checkouts before running `jj`.
-    pub fn provision_jj_workspace(
-        &self,
+    fn local_jj_checkout<'a>(
+        &'a self,
         machine: &str,
         repository: &str,
-        slug: &str,
-        base_revision: Option<&str>,
         jj_executable: &Path,
-    ) -> Result<String, HerdrFailure> {
+        remote_error: &'static str,
+    ) -> Result<(&'a HerdrMachine, &'a str), HerdrFailure> {
         let machine = self.machine(machine)?;
         if machine.herdr_machine.is_some() {
-            return Err(HerdrFailure::rejected(
-                "local jj workspace provisioning requires a local machine entry",
-            ));
+            return Err(HerdrFailure::rejected(remote_error));
         }
         if !jj_executable.is_absolute() {
             return Err(HerdrFailure::rejected(
@@ -938,6 +944,29 @@ impl HerdrClient {
                 machine.label
             ))
         })?;
+        Ok((machine, checkout))
+    }
+
+    /// Provision an ephemeral Jujutsu workspace under `<worktree_root>/<org>/<repo>/<slug>`.
+    ///
+    /// # Errors
+    /// Refuses unknown or remote machines, unknown repositories, invalid slugs,
+    /// non-absolute `jj` executables, or paths under `/tmp`, `/var/tmp`, or
+    /// canonical repository checkouts before running `jj`.
+    pub fn provision_jj_workspace(
+        &self,
+        machine: &str,
+        repository: &str,
+        slug: &str,
+        base_revision: Option<&str>,
+        jj_executable: &Path,
+    ) -> Result<String, HerdrFailure> {
+        let (machine, checkout) = self.local_jj_checkout(
+            machine,
+            repository,
+            jj_executable,
+            "local jj workspace provisioning requires a local machine entry",
+        )?;
         let path =
             worktree_path_under_root(&machine.worktree_root, repository, slug, Some(checkout))?;
         let args = jj_workspace_add_args(checkout, slug, &path, base_revision)?;
@@ -958,24 +987,12 @@ impl HerdrClient {
         slug: &str,
         jj_executable: &Path,
     ) -> Result<(), HerdrFailure> {
-        let machine = self.machine(machine)?;
-        if machine.herdr_machine.is_some() {
-            return Err(HerdrFailure::rejected(
-                "local jj workspace forget requires a local machine entry",
-            ));
-        }
-        if !jj_executable.is_absolute() {
-            return Err(HerdrFailure::rejected(
-                "jj executable must be an absolute path",
-            ));
-        }
-        let checkout = machine.checkout(repository).ok_or_else(|| {
-            HerdrFailure::rejected(format!(
-                "repository {} is not configured on machine {}",
-                bounded(repository),
-                machine.label
-            ))
-        })?;
+        let (_machine, checkout) = self.local_jj_checkout(
+            machine,
+            repository,
+            jj_executable,
+            "local jj workspace forget requires a local machine entry",
+        )?;
         let args = jj_workspace_forget_args(checkout, slug)?;
         let _stdout =
             self.execute_program(jj_executable, &args, Effect::Mutation, self.timeout())?;
@@ -1440,6 +1457,26 @@ impl HerdrClient {
         }
     }
 
+    fn execute_backend_mutation(
+        &self,
+        machine: &HerdrMachine,
+        herdr_args: &[&str],
+        hc_args: impl FnOnce() -> Vec<String>,
+    ) -> Result<(), HerdrFailure> {
+        match self.inventory.effective_backend() {
+            HerdrBackend::Herdr => {
+                let stdout = self.execute(machine, herdr_args, Effect::Mutation, self.timeout())?;
+                decode::<Empty>(&stdout, "ok", Effect::Mutation).map(|_| ())
+            }
+            HerdrBackend::Hc => {
+                let args = hc_args();
+                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                let _stdout = self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())?;
+                Ok(())
+            }
+        }
+    }
+
     /// Send `ctrl+c` to one agent.
     ///
     /// # Errors
@@ -1448,19 +1485,11 @@ impl HerdrClient {
     pub fn interrupt(&self, machine: &str, agent: &str) -> Result<(), HerdrFailure> {
         let machine = self.machine(machine)?;
         agent_target(agent)?;
-        match self.inventory.effective_backend() {
-            HerdrBackend::Herdr => {
-                let args = ["agent", "send-keys", agent, INTERRUPT_KEY];
-                let stdout = self.execute(machine, &args, Effect::Mutation, self.timeout())?;
-                decode::<Empty>(&stdout, "ok", Effect::Mutation).map(|_| ())
-            }
-            HerdrBackend::Hc => {
-                let args = hc_interrupt_args(machine, agent);
-                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                let _stdout = self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())?;
-                Ok(())
-            }
-        }
+        self.execute_backend_mutation(
+            machine,
+            &["agent", "send-keys", agent, INTERRUPT_KEY],
+            || hc_interrupt_args(machine, agent),
+        )
     }
 
     /// Stop one live agent (maps to `hc kill <addr>` under `Hc`, or closing
@@ -1498,19 +1527,9 @@ impl HerdrClient {
         if !handle(workspace) {
             return Err(HerdrFailure::rejected("workspace id is invalid"));
         }
-        match self.inventory.effective_backend() {
-            HerdrBackend::Herdr => {
-                let args = ["workspace", "close", workspace];
-                let stdout = self.execute(machine, &args, Effect::Mutation, self.timeout())?;
-                decode::<Empty>(&stdout, "ok", Effect::Mutation).map(|_| ())
-            }
-            HerdrBackend::Hc => {
-                let args = hc_kill_args(machine, workspace);
-                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                let _stdout = self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())?;
-                Ok(())
-            }
-        }
+        self.execute_backend_mutation(machine, &["workspace", "close", workspace], || {
+            hc_kill_args(machine, workspace)
+        })
     }
 
     fn agent_get(&self, machine: &HerdrMachine, agent: &str) -> Result<HerdrAgent, HerdrFailure> {
@@ -1942,12 +1961,8 @@ fn pane_size(layout: &WireLayout, pane_id: &str) -> Result<Option<PaneSize>, Her
 
 /// herdr workspace, tab and pane handles: `w1`, `w1:t1`, `w1:p1`.
 fn handle(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_HANDLE_BYTES
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b":_-".contains(&byte))
-        && !value.starts_with('-')
+    !value.starts_with('-')
+        && kiln_types::is_valid_ascii_identifier_with_extra(value, MAX_HANDLE_BYTES, b":_-")
 }
 
 /// Path-safe native handle syntax; inventory membership, not syntax, admits a read.

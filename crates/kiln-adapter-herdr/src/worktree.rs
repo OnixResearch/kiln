@@ -231,21 +231,21 @@ pub struct WorktreeCommand {
     pub args: Vec<String>,
 }
 
+fn valid_bounded_alnum_segment(value: &str, max_bytes: usize, extra_bytes: &[u8]) -> bool {
+    value
+        .bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && !value.ends_with('.')
+        && !value.contains("..")
+        && kiln_types::is_valid_ascii_identifier_with_extra(value, max_bytes, extra_bytes)
+}
+
 /// Validate an ephemeral worktree/workspace slug:
 /// `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, no `..`, no trailing `.`.
 #[must_use]
 pub fn valid_worktree_slug(slug: &str) -> bool {
-    !slug.is_empty()
-        && slug.len() <= MAX_WORKTREE_SLUG_BYTES
-        && slug
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_alphanumeric())
-        && !slug.ends_with('.')
-        && !slug.contains("..")
-        && slug.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'.'
-        })
+    valid_bounded_alnum_segment(slug, MAX_WORKTREE_SLUG_BYTES, b"-_.")
 }
 
 fn valid_jj_revision(rev: &str) -> bool {
@@ -343,6 +343,17 @@ pub fn validate_worktree_path(
     Ok(())
 }
 
+fn canonical_state_root(home: &str, subdir: &str) -> Result<String, HerdrFailure> {
+    let trimmed_home = home.trim_end_matches('/');
+    if trimmed_home.is_empty()
+        || !absolute_path(trimmed_home)
+        || !token(trimmed_home, MAX_PATH_BYTES)
+    {
+        return Err(HerdrFailure::rejected("home directory path is invalid"));
+    }
+    Ok(format!("{trimmed_home}/{subdir}"))
+}
+
 /// Construct and validate a canonical ephemeral worktree path:
 /// `<home>/.local/state/worktrees/<org>/<repo>/<slug>`.
 ///
@@ -354,14 +365,7 @@ pub fn canonical_worktree_path(
     repository: &str,
     slug: &str,
 ) -> Result<String, HerdrFailure> {
-    let trimmed_home = home.trim_end_matches('/');
-    if trimmed_home.is_empty()
-        || !absolute_path(trimmed_home)
-        || !token(trimmed_home, MAX_PATH_BYTES)
-    {
-        return Err(HerdrFailure::rejected("home directory path is invalid"));
-    }
-    let root = format!("{trimmed_home}/{DEFAULT_WORKTREE_STATE_SUBDIR}");
+    let root = canonical_state_root(home, DEFAULT_WORKTREE_STATE_SUBDIR)?;
     worktree_path_under_root(&root, repository, slug, None)
 }
 
@@ -432,24 +436,51 @@ pub fn jj_workspace_add_args(
     Ok(args)
 }
 
+fn validate_checkout_path(checkout: &str) -> Result<(), HerdrFailure> {
+    if !absolute_path(checkout) || !token(checkout, MAX_PATH_BYTES) {
+        return Err(HerdrFailure::rejected("checkout path is invalid"));
+    }
+    Ok(())
+}
+
+fn validate_git_worktree_create(
+    checkout: &str,
+    branch: &str,
+    base: &str,
+    path: &str,
+) -> Result<(), HerdrFailure> {
+    validate_checkout_path(checkout)?;
+    if !branch_name(branch) {
+        return Err(HerdrFailure::rejected("worktree branch is invalid"));
+    }
+    if !commit_hex(base) {
+        return Err(HerdrFailure::rejected(
+            "worktree base must be a full commit id",
+        ));
+    }
+    validate_worktree_path(path, Some(checkout))
+}
+
+fn owned_args(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|part| (*part).to_owned()).collect()
+}
+
 /// Build pure argv for `jj --repository <checkout> workspace forget <slug>`.
 ///
 /// # Errors
 /// Returns `FailureClass::Rejected` if `checkout` or `slug` is invalid.
 pub fn jj_workspace_forget_args(checkout: &str, slug: &str) -> Result<Vec<String>, HerdrFailure> {
-    if !absolute_path(checkout) || !token(checkout, MAX_PATH_BYTES) {
-        return Err(HerdrFailure::rejected("checkout path is invalid"));
-    }
+    validate_checkout_path(checkout)?;
     if !valid_worktree_slug(slug) {
         return Err(HerdrFailure::rejected("worktree slug is invalid"));
     }
-    Ok(vec![
-        "--repository".to_owned(),
-        checkout.to_owned(),
-        "workspace".to_owned(),
-        "forget".to_owned(),
-        slug.to_owned(),
-    ])
+    Ok(owned_args(&[
+        "--repository",
+        checkout,
+        "workspace",
+        "forget",
+        slug,
+    ]))
 }
 
 /// Build pure argv for `git -C <checkout> worktree add -b <branch> <path> <base>`.
@@ -462,28 +493,10 @@ pub fn git_worktree_add_args(
     base: &str,
     path: &str,
 ) -> Result<Vec<String>, HerdrFailure> {
-    if !absolute_path(checkout) || !token(checkout, MAX_PATH_BYTES) {
-        return Err(HerdrFailure::rejected("checkout path is invalid"));
-    }
-    if !branch_name(branch) {
-        return Err(HerdrFailure::rejected("worktree branch is invalid"));
-    }
-    if !commit_hex(base) {
-        return Err(HerdrFailure::rejected(
-            "worktree base must be a full commit id",
-        ));
-    }
-    validate_worktree_path(path, Some(checkout))?;
-    Ok(vec![
-        "-C".to_owned(),
-        checkout.to_owned(),
-        "worktree".to_owned(),
-        "add".to_owned(),
-        "-b".to_owned(),
-        branch.to_owned(),
-        path.to_owned(),
-        base.to_owned(),
-    ])
+    validate_git_worktree_create(checkout, branch, base, path)?;
+    Ok(owned_args(&[
+        "-C", checkout, "worktree", "add", "-b", branch, path, base,
+    ]))
 }
 
 /// Build pure argv for `git -C <checkout> worktree remove --force <path>`.
@@ -491,18 +504,11 @@ pub fn git_worktree_add_args(
 /// # Errors
 /// Returns `FailureClass::Rejected` if `checkout` or `path` fails validation or hygiene.
 pub fn git_worktree_remove_args(checkout: &str, path: &str) -> Result<Vec<String>, HerdrFailure> {
-    if !absolute_path(checkout) || !token(checkout, MAX_PATH_BYTES) {
-        return Err(HerdrFailure::rejected("checkout path is invalid"));
-    }
+    validate_checkout_path(checkout)?;
     validate_worktree_path(path, Some(checkout))?;
-    Ok(vec![
-        "-C".to_owned(),
-        checkout.to_owned(),
-        "worktree".to_owned(),
-        "remove".to_owned(),
-        "--force".to_owned(),
-        path.to_owned(),
-    ])
+    Ok(owned_args(&[
+        "-C", checkout, "worktree", "remove", "--force", path,
+    ]))
 }
 
 /// Build backward-compatible legacy `herdr worktree create` argv while enforcing
@@ -517,36 +523,25 @@ pub fn herdr_git_worktree_create_args(
     path: &str,
     label: &str,
 ) -> Result<Vec<String>, HerdrFailure> {
-    if !absolute_path(checkout) || !token(checkout, MAX_PATH_BYTES) {
-        return Err(HerdrFailure::rejected("checkout path is invalid"));
-    }
-    if !branch_name(branch) {
-        return Err(HerdrFailure::rejected("worktree branch is invalid"));
-    }
-    if !commit_hex(base) {
-        return Err(HerdrFailure::rejected(
-            "worktree base must be a full commit id",
-        ));
-    }
-    validate_worktree_path(path, Some(checkout))?;
+    validate_git_worktree_create(checkout, branch, base, path)?;
     if !token(label, MAX_HANDLE_BYTES) || label.starts_with('-') {
         return Err(HerdrFailure::rejected("worktree label is invalid"));
     }
-    Ok(vec![
-        "worktree".to_owned(),
-        "create".to_owned(),
-        "--cwd".to_owned(),
-        checkout.to_owned(),
-        "--branch".to_owned(),
-        branch.to_owned(),
-        "--base".to_owned(),
-        base.to_owned(),
-        "--path".to_owned(),
-        path.to_owned(),
-        "--label".to_owned(),
-        label.to_owned(),
-        "--no-focus".to_owned(),
-    ])
+    Ok(owned_args(&[
+        "worktree",
+        "create",
+        "--cwd",
+        checkout,
+        "--branch",
+        branch,
+        "--base",
+        base,
+        "--path",
+        path,
+        "--label",
+        label,
+        "--no-focus",
+    ]))
 }
 
 /// Canonical BranchFS + Pijul state layout derived under
@@ -656,14 +651,7 @@ pub fn canonical_branchfs_layout(
     repository: &str,
     branch: &str,
 ) -> Result<BranchFsWorkspaceLayout, HerdrFailure> {
-    let trimmed_home = home.trim_end_matches('/');
-    if trimmed_home.is_empty()
-        || !absolute_path(trimmed_home)
-        || !token(trimmed_home, MAX_PATH_BYTES)
-    {
-        return Err(HerdrFailure::rejected("home directory path is invalid"));
-    }
-    let state_root = format!("{trimmed_home}/{DEFAULT_BRANCHFS_STATE_SUBDIR}");
+    let state_root = canonical_state_root(home, DEFAULT_BRANCHFS_STATE_SUBDIR)?;
     branchfs_layout_under_root(&state_root, repository, branch, None)
 }
 
@@ -782,32 +770,13 @@ pub fn validate_branchfs_allow_prefix(prefix: &str) -> Result<(), HerdrFailure> 
 }
 
 fn valid_branchfs_channel(channel: &str) -> bool {
-    !channel.is_empty()
-        && channel.len() <= MAX_BRANCHFS_CHANNEL_BYTES
-        && channel
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_alphanumeric())
-        && !channel.ends_with('/')
-        && !channel.ends_with('.')
-        && !channel.contains("..")
+    !channel.ends_with('/')
         && !channel.contains("//")
-        && channel.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || byte == b'-'
-                || byte == b'_'
-                || byte == b'.'
-                || byte == b'/'
-        })
+        && valid_bounded_alnum_segment(channel, MAX_BRANCHFS_CHANNEL_BYTES, b"-_./")
 }
 
 fn valid_branchfs_change_hash(hash: &str) -> bool {
-    !hash.is_empty()
-        && hash.len() <= MAX_BRANCHFS_CHANGE_HASH_BYTES
-        && !hash.starts_with('-')
-        && hash
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    !hash.starts_with('-') && kiln_types::is_valid_slug_id(hash, MAX_BRANCHFS_CHANGE_HASH_BYTES)
 }
 
 /// Build pure argv for:
@@ -1014,13 +983,9 @@ pub fn branchfs_abort_args(socket: &str, branch: &str) -> Result<Vec<String>, He
     if !valid_worktree_slug(branch) {
         return Err(HerdrFailure::rejected("branchfs branch slug is invalid"));
     }
-    Ok(vec![
-        "abort".to_owned(),
-        "--socket".to_owned(),
-        socket.to_owned(),
-        "--branch".to_owned(),
-        branch.to_owned(),
-    ])
+    Ok(owned_args(&[
+        "abort", "--socket", socket, "--branch", branch,
+    ]))
 }
 
 /// Build a typed [`WorktreeCommand`] for `kiln-branchfs-fuse mount ...`.

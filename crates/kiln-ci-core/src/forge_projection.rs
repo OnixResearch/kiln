@@ -395,9 +395,7 @@ impl From<StatusContext> for String {
 fn admit_attribute(attribute: &str) -> Result<(), ProjectionError> {
     if attribute.is_empty()
         || attribute.len() > MAX_ATTRIBUTE_BYTES
-        || attribute
-            .bytes()
-            .any(|byte| !byte.is_ascii_graphic())
+        || attribute.bytes().any(|byte| !byte.is_ascii_graphic())
     {
         return Err(ProjectionError::InvalidAttribute);
     }
@@ -1178,15 +1176,21 @@ pub enum LaneAdvance {
 pub enum DeliveryResult {
     Delivered,
     /// HTTP 429 or a forge secondary rate limit; applies forge-wide.
-    RateLimited { retry_after_ms: Option<u64> },
+    RateLimited {
+        retry_after_ms: Option<u64>,
+    },
     /// HTTP 408 or 5xx; retry this entry with backoff.
-    ServerError { status: u16 },
+    ServerError {
+        status: u16,
+    },
     /// Transport failure, timeout or ambiguous write outcome without a usable
     /// HTTP status; retry this entry with backoff (status writes are
     /// last-writer-wins per context, so a repeated write is safe).
     Transient,
     /// Any other 4xx; permanent for this version.
-    Rejected { status: u16 },
+    Rejected {
+        status: u16,
+    },
     /// Refused before or after transport by local admission (binding,
     /// credential or plan mismatch); permanent for this version.
     Refused,
@@ -1209,7 +1213,9 @@ pub fn classify_http_status(status: u16, retry_after_ms: Option<u64>) -> Deliver
 #[must_use]
 pub enum DeliveryRecord {
     Delivered,
-    Retrying { next_attempt_at_ms: u64 },
+    Retrying {
+        next_attempt_at_ms: u64,
+    },
     Abandoned,
     /// The attempt carried an older version than the entry now holds; the
     /// newer version stays ready and the old result is ignored.
@@ -1522,7 +1528,10 @@ impl StatusOutbox {
     /// # Errors
     /// Rejects foreign schemas, duplicate keys or lanes, entries newer than
     /// their lane head, and snapshots exceeding the configured bound.
-    pub fn restore(snapshot: OutboxSnapshot, limits: OutboxLimits) -> Result<Self, ProjectionError> {
+    pub fn restore(
+        snapshot: OutboxSnapshot,
+        limits: OutboxLimits,
+    ) -> Result<Self, ProjectionError> {
         let mut outbox = Self::new(limits)?;
         if snapshot.schema != OUTBOX_SNAPSHOT_SCHEMA || snapshot.entries.len() > limits.max_entries
         {
@@ -1792,27 +1801,25 @@ pub enum BadgeStatus {
 }
 
 impl BadgeStatus {
+    const fn descriptor(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Passing => ("passing", "#4c1"),
+            Self::Failing => ("failing", "#e05d44"),
+            Self::Pending => ("pending", "#dfb317"),
+            Self::Running => ("running", "#007ec6"),
+            Self::Unknown => ("unknown", "#9f9f9f"),
+        }
+    }
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Passing => "passing",
-            Self::Failing => "failing",
-            Self::Pending => "pending",
-            Self::Running => "running",
-            Self::Unknown => "unknown",
-        }
+        self.descriptor().0
     }
 
     /// Flat Shields-style fill colour.
     #[must_use]
     pub const fn color(self) -> &'static str {
-        match self {
-            Self::Passing => "#4c1",
-            Self::Failing => "#e05d44",
-            Self::Pending => "#dfb317",
-            Self::Running => "#007ec6",
-            Self::Unknown => "#9f9f9f",
-        }
+        self.descriptor().1
     }
 
     /// Badge status for an aggregate decision.
@@ -1925,8 +1932,15 @@ mod tests {
     }
 
     fn hint(forge: ForgeKind, revision: &str, reference: &str, pr: Option<u64>) -> SourceHint {
-        SourceHint::new(forge, "onixresearch/kiln", revision, Some(reference), pr, "d-1")
-            .unwrap_or_else(|_| unreachable!())
+        SourceHint::new(
+            forge,
+            "onixresearch/kiln",
+            revision,
+            Some(reference),
+            pr,
+            "d-1",
+        )
+        .unwrap_or_else(|_| unreachable!())
     }
 
     fn bind(hint: &SourceHint, admitted: &[AdmittedCandidate]) -> CandidateBinding {
@@ -1977,12 +1991,23 @@ mod tests {
         assert!(RevisionSha::parse(SHA_A).is_ok());
         assert!(RevisionSha::parse(&"a".repeat(64)).is_ok());
         let zero = "0".repeat(40);
-        for bad in ["", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", zero.as_str(), "abc"] {
-            assert_eq!(RevisionSha::parse(bad), Err(ProjectionError::InvalidRevision));
+        for bad in [
+            "",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            zero.as_str(),
+            "abc",
+        ] {
+            assert_eq!(
+                RevisionSha::parse(bad),
+                Err(ProjectionError::InvalidRevision)
+            );
         }
         assert_eq!(repo().as_str(), "onixresearch/kiln");
         for bad in ["kiln", "a/b/c", "/kiln", "a/..", "a b/c", ""] {
-            assert_eq!(RepositoryKey::parse(bad), Err(ProjectionError::InvalidRepository));
+            assert_eq!(
+                RepositoryKey::parse(bad),
+                Err(ProjectionError::InvalidRepository)
+            );
         }
         assert!(StatusContext::parse(" kiln").is_err());
         assert!(StatusContext::parse(&"x".repeat(MAX_CONTEXT_BYTES + 1)).is_err());
@@ -1991,8 +2016,8 @@ mod tests {
         let shortened = StatusContext::for_attribute(&long).unwrap_or_else(|_| unreachable!());
         assert_eq!(shortened.as_str().len(), MAX_CONTEXT_BYTES);
         assert_eq!(shortened.kind(), ContextKind::Attribute);
-        let other = StatusContext::for_attribute(&format!("{long}x"))
-            .unwrap_or_else(|_| unreachable!());
+        let other =
+            StatusContext::for_attribute(&format!("{long}x")).unwrap_or_else(|_| unreachable!());
         assert_ne!(shortened, other);
         assert!(StatusContext::for_attribute("has space").is_err());
     }
@@ -2026,45 +2051,80 @@ mod tests {
             candidate(
                 ForgeKind::GitHub,
                 SHA_B,
-                ProjectedRevisionKind::MergeTrainSynthesized { train_generation: 3 },
+                ProjectedRevisionKind::MergeTrainSynthesized {
+                    train_generation: 3,
+                },
                 3,
             ),
         ];
         // A push hint claiming the default branch still binds the admitted kind.
-        let binding = bind(&hint(ForgeKind::GitHub, SHA_A, "refs/heads/main", None), &admitted);
-        assert_eq!(binding.kind, ProjectedRevisionKind::PullRequestHead { number: 7 });
+        let binding = bind(
+            &hint(ForgeKind::GitHub, SHA_A, "refs/heads/main", None),
+            &admitted,
+        );
+        assert_eq!(
+            binding.kind,
+            ProjectedRevisionKind::PullRequestHead { number: 7 }
+        );
         assert_eq!(binding.lane, Lane::PullRequest(7));
         // Unadmitted SHA, foreign forge, and contradictory PR claims never bind.
         assert_eq!(
-            bind_hint(&hint(ForgeKind::GitHub, SHA_C, "refs/heads/main", None), &admitted),
+            bind_hint(
+                &hint(ForgeKind::GitHub, SHA_C, "refs/heads/main", None),
+                &admitted
+            ),
             Err(BindingRefusal::Unadmitted)
         );
         assert_eq!(
-            bind_hint(&hint(ForgeKind::Gitea, SHA_A, "refs/heads/x", Some(7)), &admitted),
+            bind_hint(
+                &hint(ForgeKind::Gitea, SHA_A, "refs/heads/x", Some(7)),
+                &admitted
+            ),
             Err(BindingRefusal::Unadmitted)
         );
         assert_eq!(
-            bind_hint(&hint(ForgeKind::GitHub, SHA_B, "refs/pull/9/head", Some(9)), &admitted),
+            bind_hint(
+                &hint(ForgeKind::GitHub, SHA_B, "refs/pull/9/head", Some(9)),
+                &admitted
+            ),
             Err(BindingRefusal::KindConflict)
         );
         assert_eq!(
-            bind_hint(&hint(ForgeKind::GitHub, SHA_A, "refs/pull/8/head", Some(8)), &admitted),
+            bind_hint(
+                &hint(ForgeKind::GitHub, SHA_A, "refs/pull/8/head", Some(8)),
+                &admitted
+            ),
             Err(BindingRefusal::KindConflict)
         );
         // Synthesized candidates keep their kind and lane.
-        let train = bind(&hint(ForgeKind::GitHub, SHA_B, "refs/heads/train", None), &admitted);
+        let train = bind(
+            &hint(ForgeKind::GitHub, SHA_B, "refs/heads/train", None),
+            &admitted,
+        );
         assert_eq!(train.lane, Lane::MergeTrain);
         // Same SHA admitted twice needs a PR claim to disambiguate.
         let doubled = [
             admitted.first().cloned().unwrap_or_else(|| unreachable!()),
-            candidate(ForgeKind::GitHub, SHA_A, ProjectedRevisionKind::DefaultBranch, 4),
+            candidate(
+                ForgeKind::GitHub,
+                SHA_A,
+                ProjectedRevisionKind::DefaultBranch,
+                4,
+            ),
         ];
         assert_eq!(
-            bind_hint(&hint(ForgeKind::GitHub, SHA_A, "refs/heads/main", None), &doubled),
+            bind_hint(
+                &hint(ForgeKind::GitHub, SHA_A, "refs/heads/main", None),
+                &doubled
+            ),
             Err(BindingRefusal::Ambiguous)
         );
         assert_eq!(
-            bind(&hint(ForgeKind::GitHub, SHA_A, "refs/pull/7/head", Some(7)), &doubled).kind,
+            bind(
+                &hint(ForgeKind::GitHub, SHA_A, "refs/pull/7/head", Some(7)),
+                &doubled
+            )
+            .kind,
             ProjectedRevisionKind::PullRequestHead { number: 7 }
         );
         assert!(SourceHint::new(ForgeKind::GitHub, "a/b", SHA_A, None, Some(0), "d").is_err());
@@ -2110,7 +2170,10 @@ mod tests {
             ProjectedRevisionKind::PullRequestHead { number: 7 },
             1,
         )];
-        let binding = bind(&hint(ForgeKind::GitHub, SHA_A, "refs/pull/7/head", Some(7)), &admitted);
+        let binding = bind(
+            &hint(ForgeKind::GitHub, SHA_A, "refs/pull/7/head", Some(7)),
+            &admitted,
+        );
         let mut outbox = outbox();
         let pending = update(&binding, AGGREGATE_CONTEXT, 1, CommitState::Pending);
         assert_eq!(outbox.enqueue(pending.clone()), EnqueueOutcome::Accepted);
@@ -2127,7 +2190,10 @@ mod tests {
         assert_eq!(outbox.enqueue(pending.clone()), EnqueueOutcome::Stale);
         let due = outbox.due(0, 8);
         assert_eq!(due.len(), 1);
-        assert_eq!(due.first().map(|request| request.state), Some(CommitState::Success));
+        assert_eq!(
+            due.first().map(|request| request.state),
+            Some(CommitState::Success)
+        );
         assert_eq!(
             due.first().map(|request| request.channel),
             Some(DeliveryChannel::CommitStatus)
@@ -2163,14 +2229,29 @@ mod tests {
             ProjectedRevisionKind::PullRequestHead { number: 3 },
             2,
         )];
-        let old_binding = bind(&hint(ForgeKind::Gitea, SHA_A, "refs/pull/3/head", Some(3)), &old);
-        let new_binding = bind(&hint(ForgeKind::Gitea, SHA_B, "refs/pull/3/head", Some(3)), &new);
+        let old_binding = bind(
+            &hint(ForgeKind::Gitea, SHA_A, "refs/pull/3/head", Some(3)),
+            &old,
+        );
+        let new_binding = bind(
+            &hint(ForgeKind::Gitea, SHA_B, "refs/pull/3/head", Some(3)),
+            &new,
+        );
         let mut outbox = outbox();
         let old_pending = update(&old_binding, AGGREGATE_CONTEXT, 1, CommitState::Pending);
-        assert_eq!(outbox.enqueue(old_pending.clone()), EnqueueOutcome::Accepted);
+        assert_eq!(
+            outbox.enqueue(old_pending.clone()),
+            EnqueueOutcome::Accepted
+        );
         // Force push: the new head drops the undelivered old entry.
         assert_eq!(
-            outbox.advance_lane(ForgeKind::Gitea, &repo(), Lane::PullRequest(3), &sha(SHA_B), 2),
+            outbox.advance_lane(
+                ForgeKind::Gitea,
+                &repo(),
+                Lane::PullRequest(3),
+                &sha(SHA_B),
+                2
+            ),
             LaneAdvance::Advanced { dropped: 1 }
         );
         assert!(outbox.entry(&old_pending.key).is_none());
@@ -2178,14 +2259,23 @@ mod tests {
         let old_done = update(&old_binding, AGGREGATE_CONTEXT, 5, CommitState::Success);
         assert_eq!(outbox.enqueue(old_done), EnqueueOutcome::Superseded);
         assert_eq!(
-            outbox.advance_lane(ForgeKind::Gitea, &repo(), Lane::PullRequest(3), &sha(SHA_A), 2),
+            outbox.advance_lane(
+                ForgeKind::Gitea,
+                &repo(),
+                Lane::PullRequest(3),
+                &sha(SHA_A),
+                2
+            ),
             LaneAdvance::Stale
         );
         let new_done = update(&new_binding, AGGREGATE_CONTEXT, 1, CommitState::Success);
         assert_eq!(outbox.enqueue(new_done.clone()), EnqueueOutcome::Accepted);
         let due = outbox.due(0, 8);
         assert_eq!(due.len(), 1);
-        assert_eq!(due.first().map(|request| &request.key.revision_sha), Some(&sha(SHA_B)));
+        assert_eq!(
+            due.first().map(|request| &request.key.revision_sha),
+            Some(&sha(SHA_B))
+        );
         assert_eq!(
             outbox.lane_head(ForgeKind::Gitea, &repo(), Lane::PullRequest(3)),
             Some((&sha(SHA_B), 2))
@@ -2194,8 +2284,16 @@ mod tests {
 
     #[test]
     fn rate_limits_back_off_forge_wide_coalesce_and_bound_retries() {
-        let admitted = [candidate(ForgeKind::GitHub, SHA_A, ProjectedRevisionKind::DefaultBranch, 1)];
-        let binding = bind(&hint(ForgeKind::GitHub, SHA_A, "refs/heads/main", None), &admitted);
+        let admitted = [candidate(
+            ForgeKind::GitHub,
+            SHA_A,
+            ProjectedRevisionKind::DefaultBranch,
+            1,
+        )];
+        let binding = bind(
+            &hint(ForgeKind::GitHub, SHA_A, "refs/heads/main", None),
+            &admitted,
+        );
         let mut outbox = outbox();
         let first = update(&binding, AGGREGATE_CONTEXT, 1, CommitState::Pending);
         let attr = update(&binding, "kiln/ci/checks.test", 1, CommitState::Pending);
@@ -2214,19 +2312,34 @@ mod tests {
         );
         // The 429 pauses the whole forge, including the other entry.
         assert!(outbox.due(1_200, 8).is_empty());
-        assert_eq!(outbox.rate_limited_until(ForgeKind::GitHub, 1_200), Some(1_500));
+        assert_eq!(
+            outbox.rate_limited_until(ForgeKind::GitHub, 1_200),
+            Some(1_500)
+        );
         // Newer versions coalesce during the window without resetting backoff.
         let second = update(&binding, AGGREGATE_CONTEXT, 2, CommitState::Pending);
         let third = update(&binding, AGGREGATE_CONTEXT, 3, CommitState::Success);
-        assert!(matches!(outbox.enqueue(second), EnqueueOutcome::Coalesced { .. }));
-        assert!(matches!(outbox.enqueue(third.clone()), EnqueueOutcome::Coalesced { .. }));
-        assert_eq!(outbox.entry(&third.key).map(|entry| entry.attempts), Some(1));
+        assert!(matches!(
+            outbox.enqueue(second),
+            EnqueueOutcome::Coalesced { .. }
+        ));
+        assert!(matches!(
+            outbox.enqueue(third.clone()),
+            EnqueueOutcome::Coalesced { .. }
+        ));
+        assert_eq!(
+            outbox.entry(&third.key).map(|entry| entry.attempts),
+            Some(1)
+        );
         let due = outbox.due(1_500, 8);
         assert_eq!(due.len(), 2);
         let aggregate = due
             .iter()
             .find(|request| request.key.context.kind() == ContextKind::Aggregate);
-        assert_eq!(aggregate.map(|request| request.version), Some(third.version));
+        assert_eq!(
+            aggregate.map(|request| request.version),
+            Some(third.version)
+        );
         assert_eq!(
             due.iter()
                 .find(|request| request.key.context.kind() == ContextKind::Attribute)
@@ -2235,28 +2348,59 @@ mod tests {
         );
         // 5xx retries are bounded; the budget exhausts into Abandoned.
         assert!(matches!(
-            outbox.record_delivery(&attr.key, attr.version, classify_http_status(502, None), 1_500),
+            outbox.record_delivery(
+                &attr.key,
+                attr.version,
+                classify_http_status(502, None),
+                1_500
+            ),
             DeliveryRecord::Retrying { .. }
         ));
         assert!(matches!(
-            outbox.record_delivery(&attr.key, attr.version, classify_http_status(503, None), 1_700),
+            outbox.record_delivery(
+                &attr.key,
+                attr.version,
+                classify_http_status(503, None),
+                1_700
+            ),
             DeliveryRecord::Retrying { .. }
         ));
         assert_eq!(
-            outbox.record_delivery(&attr.key, attr.version, classify_http_status(500, None), 2_200),
+            outbox.record_delivery(
+                &attr.key,
+                attr.version,
+                classify_http_status(500, None),
+                2_200
+            ),
             DeliveryRecord::Abandoned
         );
         // Permanent 4xx abandons immediately; a newer version reopens it.
         assert_eq!(
-            outbox.record_delivery(&third.key, third.version, classify_http_status(422, None), 1_600),
+            outbox.record_delivery(
+                &third.key,
+                third.version,
+                classify_http_status(422, None),
+                1_600
+            ),
             DeliveryRecord::Abandoned
         );
         let fourth = update(&binding, AGGREGATE_CONTEXT, 4, CommitState::Success);
         assert_eq!(outbox.enqueue(fourth), EnqueueOutcome::Accepted);
-        assert_eq!(classify_http_status(403, Some(10)), DeliveryResult::RateLimited { retry_after_ms: Some(10) });
-        assert_eq!(classify_http_status(403, None), DeliveryResult::Rejected { status: 403 });
+        assert_eq!(
+            classify_http_status(403, Some(10)),
+            DeliveryResult::RateLimited {
+                retry_after_ms: Some(10)
+            }
+        );
+        assert_eq!(
+            classify_http_status(403, None),
+            DeliveryResult::Rejected { status: 403 }
+        );
         assert_eq!(classify_http_status(201, None), DeliveryResult::Delivered);
-        assert_eq!(classify_http_status(408, None), DeliveryResult::ServerError { status: 408 });
+        assert_eq!(
+            classify_http_status(408, None),
+            DeliveryResult::ServerError { status: 408 }
+        );
     }
 
     #[test]
@@ -2272,24 +2416,66 @@ mod tests {
         assert_eq!(policy.delay_ms(60, None), 1_000);
         assert_eq!(policy.delay_ms(1, Some(u64::MAX)), 1_000);
         for invalid in [
-            OutboxLimits { max_entries: 0, retry: policy },
-            OutboxLimits { max_entries: MAX_OUTBOX_ENTRIES + 1, retry: policy },
-            OutboxLimits { max_entries: 1, retry: RetryPolicy { base_delay_ms: 0, ..policy } },
-            OutboxLimits { max_entries: 1, retry: RetryPolicy { max_delay_ms: 50, ..policy } },
-            OutboxLimits { max_entries: 1, retry: RetryPolicy { max_attempts: 0, ..policy } },
+            OutboxLimits {
+                max_entries: 0,
+                retry: policy,
+            },
+            OutboxLimits {
+                max_entries: MAX_OUTBOX_ENTRIES + 1,
+                retry: policy,
+            },
+            OutboxLimits {
+                max_entries: 1,
+                retry: RetryPolicy {
+                    base_delay_ms: 0,
+                    ..policy
+                },
+            },
+            OutboxLimits {
+                max_entries: 1,
+                retry: RetryPolicy {
+                    max_delay_ms: 50,
+                    ..policy
+                },
+            },
+            OutboxLimits {
+                max_entries: 1,
+                retry: RetryPolicy {
+                    max_attempts: 0,
+                    ..policy
+                },
+            },
         ] {
-            assert_eq!(StatusOutbox::new(invalid).err(), Some(ProjectionError::InvalidLimits));
+            assert_eq!(
+                StatusOutbox::new(invalid).err(),
+                Some(ProjectionError::InvalidLimits)
+            );
         }
         assert!(StatusOutbox::new(OutboxLimits::reviewed()).is_ok());
     }
 
     #[test]
     fn outbox_is_bounded_evicts_only_delivered_and_round_trips_snapshots() {
-        let admitted = [candidate(ForgeKind::GitHub, SHA_A, ProjectedRevisionKind::DefaultBranch, 1)];
-        let binding = bind(&hint(ForgeKind::GitHub, SHA_A, "refs/heads/main", None), &admitted);
+        let admitted = [candidate(
+            ForgeKind::GitHub,
+            SHA_A,
+            ProjectedRevisionKind::DefaultBranch,
+            1,
+        )];
+        let binding = bind(
+            &hint(ForgeKind::GitHub, SHA_A, "refs/heads/main", None),
+            &admitted,
+        );
         let mut outbox = outbox();
         let updates: Vec<StatusUpdate> = (0..4)
-            .map(|index| update(&binding, &format!("kiln/ci/a{index}"), 1, CommitState::Pending))
+            .map(|index| {
+                update(
+                    &binding,
+                    &format!("kiln/ci/a{index}"),
+                    1,
+                    CommitState::Pending,
+                )
+            })
             .collect();
         for item in &updates {
             assert_eq!(outbox.enqueue(item.clone()), EnqueueOutcome::Accepted);
@@ -2337,10 +2523,15 @@ mod tests {
             ("b", Succeeded),
             ("e", Succeeded),
         ]);
-        let request = MatrixPageRequest::new(Some(2), None, None).unwrap_or_else(|_| unreachable!());
+        let request =
+            MatrixPageRequest::new(Some(2), None, None).unwrap_or_else(|_| unreachable!());
         let first = paginate_matrix(&matrix, &request, false);
         assert_eq!(
-            first.rows.iter().map(|row| row.attribute.as_str()).collect::<Vec<_>>(),
+            first
+                .rows
+                .iter()
+                .map(|row| row.attribute.as_str())
+                .collect::<Vec<_>>(),
             vec!["a", "b"]
         );
         assert_eq!(first.next_cursor.as_deref(), Some("b"));
@@ -2351,12 +2542,13 @@ mod tests {
             .unwrap_or_else(|_| unreachable!());
         let second = paginate_matrix(&matrix, &second_request, false);
         assert_eq!(second.next_cursor.as_deref(), Some("d"));
-        let last_request = MatrixPageRequest::new(Some(2), Some("d"), None)
-            .unwrap_or_else(|_| unreachable!());
+        let last_request =
+            MatrixPageRequest::new(Some(2), Some("d"), None).unwrap_or_else(|_| unreachable!());
         let last = paginate_matrix(&matrix, &last_request, false);
         assert_eq!(last.rows.len(), 1);
         assert_eq!(last.next_cursor, None);
-        let failed = MatrixPageRequest::new(None, None, Some(Failed)).unwrap_or_else(|_| unreachable!());
+        let failed =
+            MatrixPageRequest::new(None, None, Some(Failed)).unwrap_or_else(|_| unreachable!());
         let filtered = paginate_matrix(&matrix, &failed, true);
         assert_eq!(filtered.matched_rows, 1);
         assert_eq!(filtered.limit, DEFAULT_MATRIX_PAGE_SIZE);
@@ -2381,7 +2573,10 @@ mod tests {
         let page = paginate_matrix(&large, &max, true);
         assert_eq!(page.rows.len(), MAX_MATRIX_PAGE_SIZE);
         assert_eq!(page.aggregate, CommitState::Success);
-        assert_eq!(AttributeStatus::parse("dependency_failed"), Some(DependencyFailed));
+        assert_eq!(
+            AttributeStatus::parse("dependency_failed"),
+            Some(DependencyFailed)
+        );
         assert_eq!(AttributeStatus::parse("bogus"), None);
     }
 
@@ -2391,7 +2586,10 @@ mod tests {
         let anonymous_private = decide_badge_access(Some(Private), ViewerAccess::Anonymous);
         assert_eq!(anonymous_private, BadgeAuthDecision::NotFound);
         assert_eq!(anonymous_private.http_status(), 404);
-        assert_eq!(anonymous_private.cache_control(), BADGE_DENIED_CACHE_CONTROL);
+        assert_eq!(
+            anonymous_private.cache_control(),
+            BADGE_DENIED_CACHE_CONTROL
+        );
         // Unknown and private repositories are indistinguishable.
         assert_eq!(
             decide_badge_access(None, ViewerAccess::Anonymous),
@@ -2415,8 +2613,12 @@ mod tests {
         assert!(escaped.contains("&lt;script&gt;&amp;&apos;&quot;: failing"));
         assert!(!escaped.contains("<script>"));
         let long = "x".repeat(MAX_BADGE_LABEL_CHARS + 10);
-        assert!(render_badge_svg(&long, BadgeStatus::Passing)
-            .contains(&format!("<title>{}: passing</title>", "x".repeat(MAX_BADGE_LABEL_CHARS))));
+        assert!(
+            render_badge_svg(&long, BadgeStatus::Passing).contains(&format!(
+                "<title>{}: passing</title>",
+                "x".repeat(MAX_BADGE_LABEL_CHARS)
+            ))
+        );
         for status in [
             BadgeStatus::Passing,
             BadgeStatus::Failing,
@@ -2424,7 +2626,10 @@ mod tests {
             BadgeStatus::Running,
             BadgeStatus::Unknown,
         ] {
-            assert_eq!(render_badge_svg("a/b", status), render_badge_svg("a/b", status));
+            assert_eq!(
+                render_badge_svg("a/b", status),
+                render_badge_svg("a/b", status)
+            );
             assert!(render_badge_svg("a/b", status).contains(status.color()));
         }
         let running = summarize(&rows(&[("a", AttributeStatus::Running)]));
@@ -2466,7 +2671,8 @@ mod shadow_mode_tests {
         .unwrap_or_else(|_| unreachable!());
         let admitted = AdmittedCandidate {
             forge: ForgeKind::GitHub,
-            repository: RepositoryKey::parse("onixresearch/kiln").unwrap_or_else(|_| unreachable!()),
+            repository: RepositoryKey::parse("onixresearch/kiln")
+                .unwrap_or_else(|_| unreachable!()),
             revision: RevisionSha::parse(SHA).unwrap_or_else(|_| unreachable!()),
             candidate_id: "candidate-a".to_owned(),
             kind: ProjectedRevisionKind::DefaultBranch,

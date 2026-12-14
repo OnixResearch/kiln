@@ -108,17 +108,13 @@ const NEGATIVE: [(&str, &[u8]); 15] = [
 ];
 
 fn source() -> SourceObservation {
-    SourceObservation {
-        source: "aspen-compute".into(),
-        producer: "aspen".into(),
-        scope: "tenant-pilot".into(),
-        generation: 1,
-        observed_at_ms: 1_795_200_620_000,
-        valid_until_ms: 1_795_200_680_000,
-        complete: true,
-        next_page: None,
-        unavailable_reason: None,
-    }
+    SourceObservation::complete_generation_one(
+        "aspen-compute",
+        "aspen",
+        "tenant-pilot",
+        1_795_200_620_000,
+        1_795_200_680_000,
+    )
 }
 
 fn reference(id: &str) -> FactRef {
@@ -132,16 +128,7 @@ fn map(documents: &[&[u8]]) -> Result<InventoryFragment, &'static str> {
     map_compute_observations(&source(), None, documents)
 }
 
-fn edit(bytes: &[u8], edits: &[(&str, Value)]) -> TestResult<Vec<u8>> {
-    let mut value: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-    for (pointer, replacement) in edits {
-        let slot = value
-            .pointer_mut(pointer)
-            .ok_or_else(|| format!("missing {pointer}"))?;
-        *slot = replacement.clone();
-    }
-    serde_json::to_vec(&value).map_err(|e| e.to_string())
-}
+use kiln_ci_core::inventory::patch_json_pointers as edit;
 
 fn pool_allocations(fragment: &InventoryFragment, pool: &str) -> Vec<(String, u64)> {
     fragment

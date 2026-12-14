@@ -238,8 +238,9 @@ impl MantleRuntime for FakeRuntime {
     }
 
     fn run(&mut self, invocation: &ProcessInvocation) -> PortResult<MantleProcessOutput> {
-        self.invocations.push(invocation.clone());
-        kiln_provider_api::pop_fixture_output(
+        kiln_provider_api::record_and_pop_fixture_output(
+            &mut self.invocations,
+            invocation,
             &mut self.runs,
             &mut self.outputs,
             "fixture has no Mantle process output",
@@ -261,13 +262,7 @@ impl MantleRuntime for FakeRuntime {
         _candidates_complete: bool,
         _bounds: NarBounds,
     ) -> PortResult<Option<StoreObjectFacts>> {
-        Ok(self.store_facts.then(|| StoreObjectFacts {
-            nar_sha256: "e".repeat(64),
-            nar_size: 9,
-            references: Vec::new(),
-            matches: Vec::new(),
-            complete: true,
-        }))
+        kiln_provider_api::fixture_store_object_facts!(self.store_facts, "e", 9)
     }
 
     fn read_log(

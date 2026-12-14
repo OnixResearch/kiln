@@ -21,17 +21,13 @@ const STATES: &[u8] =
 const CURRENT_TICK: u64 = 120;
 
 fn source() -> SourceObservation {
-    SourceObservation {
-        source: "animus-serving".into(),
-        producer: "animus".into(),
-        scope: "tenant-pilot".into(),
-        generation: 1,
-        observed_at_ms: 1_795_200_620_000,
-        valid_until_ms: 1_795_200_680_000,
-        complete: true,
-        next_page: None,
-        unavailable_reason: None,
-    }
+    SourceObservation::complete_generation_one(
+        "animus-serving",
+        "animus",
+        "tenant-pilot",
+        1_795_200_620_000,
+        1_795_200_680_000,
+    )
 }
 
 fn joins() -> InventoryJoins {
@@ -58,16 +54,7 @@ fn unknown(model: &ModelService, field: &str) -> bool {
     model.meta.unknown_fields.iter().any(|f| f == field)
 }
 
-fn edit(bytes: &[u8], edits: &[(&str, Value)]) -> TestResult<Vec<u8>> {
-    let mut value: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-    for (pointer, replacement) in edits {
-        let slot = value
-            .pointer_mut(pointer)
-            .ok_or_else(|| format!("missing {pointer}"))?;
-        *slot = replacement.clone();
-    }
-    serde_json::to_vec(&value).map_err(|e| e.to_string())
-}
+use kiln_ci_core::inventory::patch_json_pointers as edit;
 
 #[test]
 fn serving_states_capacity_and_placement_stay_distinct() -> TestResult {

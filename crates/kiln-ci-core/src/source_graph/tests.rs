@@ -1,7 +1,7 @@
 //! Positive and negative fixtures for the optional graph source.
 
 use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -9,10 +9,7 @@ use super::*;
 use crate::component_version::ComponentVersion;
 use crate::types::{ContentId, Diagnostic, ExternalRef};
 
-fn id(seed: &str) -> ContentId {
-    ContentId::from_blake3_hex(blake3::hash(seed.as_bytes()).to_hex().to_string())
-        .unwrap_or_else(|_| unreachable!())
-}
+use crate::test_content_id as id;
 
 fn external(kind: &str, seed: &str) -> ExternalRef {
     ExternalRef::new("git", kind, blake3::hash(seed.as_bytes()).to_hex().as_str())

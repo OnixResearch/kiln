@@ -15,10 +15,7 @@ use kiln_ci_core::build::{
 use kiln_nix_store::derivation::ReferenceCandidate;
 use kiln_nix_store::nar::{NarBounds, StoreObjectFacts};
 use kiln_provider_api::{BuildPort, InfrastructureFailure, PortFailure, PortResult};
-use kiln_types::{
-    Alias, AttemptId, CandidateId, ContentId, Diagnostic, EffectId, PipelineRevisionId,
-    ProviderProfileId,
-};
+use kiln_types::{Alias, ContentId, Diagnostic, EffectId, ProviderProfileId};
 
 use super::*;
 use crate::adapter::physical_store_path;
@@ -103,19 +100,18 @@ fn profile() -> NixBuildProfile {
 }
 
 fn plan() -> BuildEffectPlan {
-    BuildEffectPlan {
-        effect_id: EffectId::new("build-effect-a").unwrap_or_else(|_| unreachable!()),
-        attempt_id: AttemptId::new("attempt-a").unwrap_or_else(|_| unreachable!()),
-        idempotency_key: content('1'),
-        candidate_id: CandidateId::new("candidate-a").unwrap_or_else(|_| unreachable!()),
-        pipeline_revision: PipelineRevisionId::new("pipeline-a").unwrap_or_else(|_| unreachable!()),
-        plan_identity: content('3'),
-        policy_identity: content('4'),
-        provider_profile: ProviderProfileId::new("nix-build-v1").unwrap_or_else(|_| unreachable!()),
-        platform: alias("x86_64-linux"),
-        required_products: vec![alias("out")],
-        constraints: None,
-    }
+    kiln_provider_api::fixture_build_effect_plan(kiln_provider_api::FixtureBuildPlanSpec {
+        effect_id: "build-effect-a",
+        attempt_id: "attempt-a",
+        idempotency_char: '1',
+        candidate_id: "candidate-a",
+        pipeline_revision: "pipeline-a",
+        plan_char: '3',
+        policy_char: '4',
+        provider_profile: "nix-build-v1",
+        required_product: "out",
+    })
+    .unwrap_or_else(|_| unreachable!())
 }
 
 fn exited(process_status: Option<i32>, stdout: Vec<u8>, stderr: Vec<u8>) -> NixBuildProcessOutput {
@@ -231,13 +227,7 @@ impl NixBuildRuntime for FakeRuntime {
         _candidates_complete: bool,
         _bounds: NarBounds,
     ) -> PortResult<Option<StoreObjectFacts>> {
-        Ok(self.store_facts.then(|| StoreObjectFacts {
-            nar_sha256: "a".repeat(64),
-            nar_size: 7,
-            references: Vec::new(),
-            matches: Vec::new(),
-            complete: true,
-        }))
+        kiln_provider_api::fixture_store_object_facts!(self.store_facts, "a", 7)
     }
 
     fn input_facts(

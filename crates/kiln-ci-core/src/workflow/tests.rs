@@ -1,20 +1,13 @@
-use alloc::string::ToString;
 use alloc::vec;
 
 use super::*;
 
-const IDENTITY_HEX_BYTES: usize = 64;
 const MAX_NODES: usize = 8;
 const MAX_EDGES: usize = 16;
 const MAX_LOG_REFERENCES: usize = 8;
 const MAX_LOG_READ_BYTES: usize = 4096;
 const MAX_TOTAL_LOG_BYTES: usize = 16384;
 const TERMINAL_SEQUENCE: u64 = 4;
-
-fn content(character: char) -> ContentId {
-    ContentId::from_blake3_hex(character.to_string().repeat(IDENTITY_HEX_BYTES))
-        .unwrap_or_else(|_| unreachable!())
-}
 
 fn alias(value: &str) -> Alias {
     Alias::new(value).unwrap_or_else(|_| unreachable!())
@@ -25,50 +18,22 @@ fn external(kind: &str, value: &str) -> ExternalRef {
 }
 
 fn plan() -> WorkflowEffectPlan {
-    WorkflowEffectPlan {
-        effect_id: EffectId::new("effect").unwrap_or_else(|_| unreachable!()),
-        attempt_id: AttemptId::new("attempt").unwrap_or_else(|_| unreachable!()),
-        candidate_id: CandidateId::new("candidate").unwrap_or_else(|_| unreachable!()),
-        pipeline_revision_id: PipelineRevisionId::new("pipeline")
-            .unwrap_or_else(|_| unreachable!()),
-        workflow_policy_id: PolicyId::new("workflow-policy").unwrap_or_else(|_| unreachable!()),
-        provider_profile: ProviderProfileId::new("lattice-v1").unwrap_or_else(|_| unreachable!()),
-        idempotency_key: content('0'),
-        platform: alias("linux-x86_64"),
-        source: None,
-        nodes: vec![
-            WorkflowNode {
-                id: alias("build"),
-                kind: alias("build"),
-                effect_class: WorkflowEffectClass::Build,
-                adapter_kind: alias("local"),
-                operation_identity: content('1'),
-            },
-            WorkflowNode {
-                id: alias("test"),
-                kind: alias("test"),
-                effect_class: WorkflowEffectClass::Test,
-                adapter_kind: alias("remote"),
-                operation_identity: content('2'),
-            },
-        ],
-        edges: vec![WorkflowEdge {
-            source: alias("build"),
-            target: alias("test"),
-        }],
-        controls: WorkflowControls {
+    WorkflowEffectPlan::sample_build_test(
+        "linux-x86_64",
+        WorkflowControls {
             cancel: true,
             pause: true,
             resume: true,
         },
-        bounds: WorkflowBounds {
+        WorkflowBounds {
             max_nodes: MAX_NODES,
             max_edges: MAX_EDGES,
             max_log_references: MAX_LOG_REFERENCES,
             max_log_read_bytes: MAX_LOG_READ_BYTES,
             max_total_log_bytes: MAX_TOTAL_LOG_BYTES,
         },
-    }
+    )
+    .unwrap_or_else(|_| unreachable!())
 }
 
 fn completed(plan: &WorkflowEffectPlan) -> WorkflowObservation {

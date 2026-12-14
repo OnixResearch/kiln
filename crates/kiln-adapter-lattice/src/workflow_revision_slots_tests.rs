@@ -60,17 +60,13 @@ const SECOND_PLAN: &str = "b3:03fd9ac7a53f8013f14693619725203eb9dab4ab4f4fc16ba4
 const ZERO_DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 fn source() -> SourceObservation {
-    SourceObservation {
-        source: "lattice-workflows".into(),
-        producer: "lattice".into(),
-        scope: "tenant-pilot".into(),
-        generation: 1,
-        observed_at_ms: COLLECTED_AT_MS,
-        valid_until_ms: VALID_UNTIL_MS,
-        complete: true,
-        next_page: None,
-        unavailable_reason: None,
-    }
+    SourceObservation::complete_generation_one(
+        "lattice-workflows",
+        "lattice",
+        "tenant-pilot",
+        COLLECTED_AT_MS,
+        VALID_UNTIL_MS,
+    )
 }
 
 fn joins() -> InventoryJoins {

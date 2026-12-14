@@ -8,8 +8,8 @@ use kiln_ci_core::fair_admission::ClaimRef;
 use kiln_impl_core::{
     Enrollment, FrozenRequest, ImplementationDispatchPlan, TransportLaunch, TransportStart,
 };
-use kiln_types::{ContentId, ExternalRef};
 use kiln_implementer::Implementer;
+use kiln_types::{ContentId, ExternalRef};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -87,13 +87,25 @@ pub struct WorkerTransportProfile {
     pub state_directory: PathBuf,
     pub output_directory: PathBuf,
 }
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
+pub(crate) fn read_bounded_ordinary_file(
+    path: &Path,
+    max_bytes: u64,
+    bound_error: &str,
+) -> Result<Vec<u8>, String> {
     let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-    if !metadata.is_file() || metadata.len() > MAX_REQUEST_BYTES {
-        return Err("transport input is not a bounded ordinary file".into());
+    if !metadata.is_file() || metadata.len() > max_bytes {
+        return Err(bound_error.into());
     }
-    serde_json::from_slice(&std::fs::read(path).map_err(|error| error.to_string())?)
-        .map_err(|error| error.to_string())
+    std::fs::read(path).map_err(|error| error.to_string())
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
+    let bytes = read_bounded_ordinary_file(
+        path,
+        MAX_REQUEST_BYTES,
+        "transport input is not a bounded ordinary file",
+    )?;
+    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
 }
 fn required(flags: &BTreeMap<String, String>, key: &str) -> Result<PathBuf, String> {
     flags
@@ -476,11 +488,7 @@ pub fn launch_request(
 
 /// One ordinary file of at most [`MAX_REQUEST_BYTES`].
 fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-    if !metadata.is_file() || metadata.len() > MAX_REQUEST_BYTES {
-        return Err("not a bounded ordinary file".into());
-    }
-    std::fs::read(path).map_err(|error| error.to_string())
+    read_bounded_ordinary_file(path, MAX_REQUEST_BYTES, "not a bounded ordinary file")
 }
 
 /// Prepare every launch file before any owner grant is consumed: the private
@@ -660,8 +668,7 @@ pub fn run_invocation(invocation: &WorkerInvocation) -> Result<String, String> {
 /// coordinator operations only. The verifier and publisher seeds are never
 /// opened.
 #[must_use]
-pub fn worker_holder_roles()
--> std::collections::BTreeSet<kiln_impl_core::grant::GrantRole> {
+pub fn worker_holder_roles() -> std::collections::BTreeSet<kiln_impl_core::grant::GrantRole> {
     std::collections::BTreeSet::from([kiln_impl_core::grant::GrantRole::Coding])
 }
 
@@ -741,12 +748,13 @@ fn run_with(
             },
             attempt: kiln_impl_core::authority::AttemptCurrentness::Current,
         };
-        let sign_request = |req: &kiln_review_core::projection::authority::SourceAuthorityRequest| {
-            source_signer
-                .sign(req)
-                .map(kiln_impl_core::authority::AuthorityProfile::VerifiedUcan)
-                .map_err(|error| format!("{}: {}", error.code, error.message))
-        };
+        let sign_request =
+            |req: &kiln_review_core::projection::authority::SourceAuthorityRequest| {
+                source_signer
+                    .sign(req)
+                    .map(kiln_impl_core::authority::AuthorityProfile::VerifiedUcan)
+                    .map_err(|error| format!("{}: {}", error.code, error.message))
+            };
         let mut dispatch_source = crate::projected_workspace::SourceDispatchAuthority {
             authority: &mut source_auth,
             sign_request: &sign_request,
@@ -861,8 +869,7 @@ fn run_with(
         .get("allow_unchanged")
         .and_then(serde_json::Value::as_bool)
         == Some(true)
-        && work.terminal_policy
-            != kiln_impl_core::TerminalPolicy::VerifiedOrAlreadySatisfied
+        && work.terminal_policy != kiln_impl_core::TerminalPolicy::VerifiedOrAlreadySatisfied
     {
         return Err("work does not admit an unchanged proposal".into());
     }
@@ -1352,11 +1359,11 @@ mod credential_ordering_tests {
         Enrollment, IMPLEMENTATION_WORK_SCHEMA, ImplementationDispatchPlan, ImplementationWork,
         SourceRef, TerminalPolicy, WorkBudget, WorkSourceKind, WorkspaceIsolation,
     };
+    use kiln_implementer::Implementer;
     use kiln_review_core::projection::materialization::{
         WORKSPACE_PIN_SCHEMA, WorkspacePin, overlay_identity,
     };
     use kiln_types::{ContentId, ExternalRef, ProviderProfileId};
-    use kiln_implementer::Implementer;
     use std::cell::Cell;
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsString;
@@ -1853,7 +1860,9 @@ mod credential_ordering_tests {
     fn pinned_projected_route_requires_kiln_source_ucan_grant_before_credential_read() {
         use kiln_adapter_basalt::issue_source_grant;
         use kiln_adapter_basalt::test_support;
-        use kiln_review_core::projection::authority::{AttemptFence, PathScope, SourceViewOperation};
+        use kiln_review_core::projection::authority::{
+            AttemptFence, PathScope, SourceViewOperation,
+        };
         use kiln_review_core::projection::materialization::{
             MATERIALIZER_PROFILE_SCHEMA, MaterializerKind, MaterializerProfile, RouteRequest,
             plan as plan_materialization, route as derive_route,

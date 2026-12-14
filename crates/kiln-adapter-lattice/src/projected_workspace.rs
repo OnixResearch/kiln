@@ -14,6 +14,7 @@ use std::path::Path;
 
 use kiln_impl_core::ImplementationDispatchPlan;
 use kiln_impl_core::authority::{AuthorityDenialReason, AuthorityProfile};
+use kiln_implementer::authority_config::{ImplementationAuthorityConfig, ProfileConfig};
 use kiln_review_core::projection::EntryOrigin;
 use kiln_review_core::projection::authority::{
     AttemptFence, OriginScope, PathScope, SnapshotRule, SourceAuthority, SourceAuthorityRequest,
@@ -22,7 +23,6 @@ use kiln_review_core::projection::authority::{
 use kiln_review_core::projection::materialization::{
     ProjectedWorkspaceRoute, RUNTIME_MOUNTED_ROOTS, store_outside_runtime_mounts,
 };
-use kiln_implementer::authority_config::{ImplementationAuthorityConfig, ProfileConfig};
 
 /// Source-authority enforcement inputs required for every pinned projected
 /// workspace dispatch (`ProjectionEnabled` alone is insufficient).
@@ -424,12 +424,12 @@ fn resolve_mount_roots(roots: &[&str]) -> Result<Vec<String>, String> {
 }
 
 fn read_route(path: &Path) -> Result<ProjectedWorkspaceRoute, String> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-    if !metadata.is_file() || metadata.len() > MAX_ROUTE_BYTES {
-        return Err("the projected workspace route is not a bounded ordinary file".into());
-    }
-    serde_json::from_slice(&std::fs::read(path).map_err(|error| error.to_string())?)
-        .map_err(|_| "the projected workspace route is malformed".into())
+    let bytes = crate::worker::read_bounded_ordinary_file(
+        path,
+        MAX_ROUTE_BYTES,
+        "the projected workspace route is not a bounded ordinary file",
+    )?;
+    serde_json::from_slice(&bytes).map_err(|_| "the projected workspace route is malformed".into())
 }
 
 #[cfg(test)]

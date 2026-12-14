@@ -1,4 +1,6 @@
 use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use serde::{Deserialize, Serialize};
@@ -51,6 +53,54 @@ pub const fn classify_recovery(state: LeaseState) -> RecoveryAction {
         LeaseState::Expired | LeaseState::Ambiguous => RecoveryAction::Reconcile,
         LeaseState::Completed => RecoveryAction::None,
     }
+}
+
+/// Verify a [`JournalRecord`]'s schema version, canonical JSON size bound, and BLAKE3 identity.
+pub fn admit_journal_record_identity(
+    record: &JournalRecord,
+    max_event_bytes: usize,
+    prefix: &str,
+) -> CoreResult<()> {
+    if record.schema_version != CONTRACT_VERSION_V1 {
+        return Err(Diagnostic::new(
+            &format!("{prefix}_event_version"),
+            &format!("{prefix}.event.schema_version"),
+            "event schema version is unsupported",
+        ));
+    }
+    let bytes = serde_json::to_vec(&record.event).map_err(|_| {
+        Diagnostic::new(
+            &format!("{prefix}_event_encoding"),
+            &format!("{prefix}.event"),
+            "event canonical JSON encoding failed",
+        )
+    })?;
+    if bytes.len() > max_event_bytes {
+        return Err(Diagnostic::new(
+            &format!("{prefix}_event_bound"),
+            &format!("{prefix}.event"),
+            "event bytes exceed their named bound",
+        ));
+    }
+    let identity =
+        ContentId::from_blake3_hex(blake3::hash(&bytes).to_hex().to_string()).map_err(|_| {
+            Diagnostic::new(
+                &format!("{prefix}_event_identity"),
+                &format!("{prefix}.event"),
+                "event BLAKE3 identity failed",
+            )
+        })?;
+    if record.event_identity.provider_namespace.as_str() != "kiln"
+        || record.event_identity.native_kind.as_str() != "event-blake3"
+        || record.event_identity.native_id.as_str() != identity.as_str()
+    {
+        return Err(Diagnostic::new(
+            &format!("{prefix}_event_identity_mismatch"),
+            &format!("{prefix}.event_identity"),
+            "event bytes do not match their BLAKE3 identity",
+        ));
+    }
+    Ok(())
 }
 
 pub fn replay(initial: &State, records: &[JournalRecord]) -> CoreResult<State> {

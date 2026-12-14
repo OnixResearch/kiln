@@ -60,14 +60,14 @@ impl ChannelRef {
     /// Returns [`crate::PortFailure::Domain`] when `name` is empty, oversized, or
     /// contains control characters.
     pub fn channel(name: impl Into<String>) -> crate::PortResult<Self> {
-        let bounded = bounded_single_line(
+        bounded_single_line(
             name,
             MAX_CHANNEL_NAME_BYTES,
             "invalid_channel",
             "channel.name",
             "channel name must be non-empty single-line text",
-        )?;
-        Ok(Self::Channel { name: bounded })
+        )
+        .map(|name| Self::Channel { name })
     }
 
     /// Construct a validated direct-message destination.
@@ -130,14 +130,14 @@ impl ThreadKey {
     /// # Errors
     /// Returns [`crate::PortFailure::Domain`] when empty, oversized, or containing control chars.
     pub fn new(value: impl Into<String>) -> crate::PortResult<Self> {
-        let bounded = bounded_single_line(
+        bounded_single_line(
             value,
             MAX_THREAD_KEY_BYTES,
             "invalid_thread_key",
             "thread",
             "thread key must be non-empty single-line text",
-        )?;
-        Ok(Self(bounded))
+        )
+        .map(Self)
     }
 
     #[must_use]

@@ -68,17 +68,13 @@ const NEXT_REF: &str = "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 const FAMILY: &str = "rust-implementation";
 
 fn source(id: &str) -> SourceObservation {
-    SourceObservation {
-        source: id.into(),
-        producer: "lattice".into(),
-        scope: "tenant-pilot".into(),
-        generation: 1,
-        observed_at_ms: COLLECTED_AT_MS,
-        valid_until_ms: VALID_UNTIL_MS,
-        complete: true,
-        next_page: None,
-        unavailable_reason: None,
-    }
+    SourceObservation::complete_generation_one(
+        id,
+        "lattice",
+        "tenant-pilot",
+        COLLECTED_AT_MS,
+        VALID_UNTIL_MS,
+    )
 }
 
 fn joins() -> InventoryJoins {
@@ -110,16 +106,7 @@ fn reason_json(code: &str, field: &str, owner: &str) -> Value {
     json!({ "code": code, "subject": { "kind": "fact", "field": field }, "owner": owner })
 }
 
-fn edits(bytes: &[u8], changes: &[(&str, Value)]) -> TestResult<Vec<u8>> {
-    let mut value: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-    for (pointer, replacement) in changes {
-        let slot = value
-            .pointer_mut(pointer)
-            .ok_or_else(|| format!("missing {pointer}"))?;
-        *slot = replacement.clone();
-    }
-    serde_json::to_vec(&value).map_err(|e| e.to_string())
-}
+use kiln_ci_core::inventory::patch_json_pointers as edits;
 
 fn edit(bytes: &[u8], pointer: &str, replacement: Value) -> TestResult<Vec<u8>> {
     edits(bytes, &[(pointer, replacement)])
@@ -133,30 +120,29 @@ fn field(bytes: &[u8], pointer: &str) -> TestResult<Value> {
         .ok_or_else(|| format!("missing {pointer}"))
 }
 
+fn map_kind(
+    kind: InventoryKind,
+    source_id: &str,
+    documents: &[&[u8]],
+) -> Result<InventoryFragment, &'static str> {
+    map_worker_inventory(kind, &source(source_id), &joins(), documents)
+}
+
 fn agents(documents: &[&[u8]]) -> Result<InventoryFragment, &'static str> {
-    map_worker_inventory(
-        InventoryKind::Agents,
-        &source("lattice-agents"),
-        &joins(),
-        documents,
-    )
+    map_kind(InventoryKind::Agents, "lattice-agents", documents)
 }
 
 fn workers(documents: &[&[u8]]) -> Result<InventoryFragment, &'static str> {
-    map_worker_inventory(
-        InventoryKind::Workers,
-        &source("lattice-workers"),
-        &joins(),
-        documents,
-    )
+    map_kind(InventoryKind::Workers, "lattice-workers", documents)
 }
 
 fn definition<'a>(fragment: &'a InventoryFragment, id: &str) -> TestResult<&'a AgentDefinition> {
-    fragment
-        .agents
-        .iter()
-        .find(|a| a.meta.reference.id == id)
-        .ok_or_else(|| format!("missing definition {id}"))
+    for agent in &fragment.agents {
+        if agent.meta.reference.id == id {
+            return Ok(agent);
+        }
+    }
+    Err(format!("missing definition {id}"))
 }
 
 fn only_definition(documents: &[&[u8]]) -> TestResult<AgentDefinition> {

@@ -968,12 +968,11 @@ impl StepLogBook {
             .ok_or(StepLogError::UnknownStep)
     }
 
-    /// Redact and append raw builder output. Never consults reader state.
-    pub fn append(
+    fn commit_redacted(
         &mut self,
         key: &StepLogKey,
         channel: LogChannel,
-        raw: &[u8],
+        produce: impl FnOnce(&mut ChannelLog, &SecretRedactor) -> Result<RedactedPayload, StepLogError>,
     ) -> Result<AppendReceipt, StepLogError> {
         let bounds = self.bounds;
         let step = self.steps.get_mut(key).ok_or(StepLogError::UnknownStep)?;
@@ -982,9 +981,19 @@ impl StepLogBook {
         }
         let secrets = step.secrets.clone();
         let log = step.channels.entry(channel).or_default();
-        let payload = log.redactor.push(&secrets, raw)?;
+        let payload = produce(log, &secrets)?;
         let chunks = step.persist(&bounds, channel, &payload);
         Ok(Self::receipt(step, channel, &payload, chunks))
+    }
+
+    /// Redact and append raw builder output. Never consults reader state.
+    pub fn append(
+        &mut self,
+        key: &StepLogKey,
+        channel: LogChannel,
+        raw: &[u8],
+    ) -> Result<AppendReceipt, StepLogError> {
+        self.commit_redacted(key, channel, |log, secrets| log.redactor.push(secrets, raw))
     }
 
     /// Release a channel's buffered partial line (e.g. on an idle timer).
@@ -993,16 +1002,9 @@ impl StepLogBook {
         key: &StepLogKey,
         channel: LogChannel,
     ) -> Result<AppendReceipt, StepLogError> {
-        let bounds = self.bounds;
-        let step = self.steps.get_mut(key).ok_or(StepLogError::UnknownStep)?;
-        if step.complete {
-            return Err(StepLogError::StepComplete);
-        }
-        let secrets = step.secrets.clone();
-        let log = step.channels.entry(channel).or_default();
-        let payload = log.redactor.finish(&secrets);
-        let chunks = step.persist(&bounds, channel, &payload);
-        Ok(Self::receipt(step, channel, &payload, chunks))
+        self.commit_redacted(key, channel, |log, secrets| {
+            Ok(log.redactor.finish(secrets))
+        })
     }
 
     /// Flush every channel and seal the step against further appends.

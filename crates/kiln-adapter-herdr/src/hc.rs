@@ -51,14 +51,37 @@ pub fn hc_ls_args() -> Vec<String> {
     vec!["ls".to_owned(), "--json".to_owned()]
 }
 
+fn hc_target_arg(
+    subcommand: &str,
+    machine: &HerdrMachine,
+    target: &str,
+    trailing: &str,
+) -> Vec<String> {
+    vec![
+        subcommand.to_owned(),
+        hc_address(machine, target),
+        trailing.to_owned(),
+    ]
+}
+
+fn hc_run_prefix(machine: &HerdrMachine, cwd: &str, name: &str) -> Vec<String> {
+    let mut args = vec!["run".to_owned(), "--bg".to_owned()];
+    if let Some(alias) = &machine.herdr_machine {
+        args.push("--on".to_owned());
+        args.push(alias.clone());
+    }
+    args.push("--cwd".to_owned());
+    args.push(cwd.to_owned());
+    args.push("--name".to_owned());
+    args.push(name.to_owned());
+    args.push("--".to_owned());
+    args
+}
+
 /// Build `hc get <addr> --json` arguments.
 #[must_use]
 pub fn hc_get_args(machine: &HerdrMachine, target: &str) -> Vec<String> {
-    vec![
-        "get".to_owned(),
-        hc_address(machine, target),
-        "--json".to_owned(),
-    ]
+    hc_target_arg("get", machine, target, "--json")
 }
 
 /// Build `hc read <addr> --lines <N> --json` arguments.
@@ -82,16 +105,7 @@ pub fn hc_run_args(
     kind: AgentKind,
     extra_args: &[String],
 ) -> Vec<String> {
-    let mut args = vec!["run".to_owned(), "--bg".to_owned()];
-    if let Some(alias) = &machine.herdr_machine {
-        args.push("--on".to_owned());
-        args.push(alias.clone());
-    }
-    args.push("--cwd".to_owned());
-    args.push(cwd.to_owned());
-    args.push("--name".to_owned());
-    args.push(name.to_owned());
-    args.push("--".to_owned());
+    let mut args = hc_run_prefix(machine, cwd, name);
     args.push(kind.as_str().to_owned());
     args.extend(extra_args.iter().cloned());
     args
@@ -116,16 +130,7 @@ pub fn hc_run_args_with_dev_shell(
     inner.push(kind.as_str().to_owned());
     inner.extend(extra_args.iter().cloned());
     let wrapped = wrap_dev_shell_command(dev_shell, &inner)?;
-    let mut args = vec!["run".to_owned(), "--bg".to_owned()];
-    if let Some(alias) = &machine.herdr_machine {
-        args.push("--on".to_owned());
-        args.push(alias.clone());
-    }
-    args.push("--cwd".to_owned());
-    args.push(cwd.to_owned());
-    args.push("--name".to_owned());
-    args.push(name.to_owned());
-    args.push("--".to_owned());
+    let mut args = hc_run_prefix(machine, cwd, name);
     args.extend(wrapped);
     Ok(args)
 }
@@ -133,11 +138,7 @@ pub fn hc_run_args_with_dev_shell(
 /// Build `hc send <addr> <text>` arguments.
 #[must_use]
 pub fn hc_send_args(machine: &HerdrMachine, target: &str, text: &str) -> Vec<String> {
-    vec![
-        "send".to_owned(),
-        hc_address(machine, target),
-        text.to_owned(),
-    ]
+    hc_target_arg("send", machine, target, text)
 }
 
 /// Build `hc keys <addr> <keys...>` arguments.
@@ -347,32 +348,28 @@ impl HcStatusField {
         }
     }
 
-    pub(crate) fn app_str(&self) -> Option<&str> {
+    const fn object(&self) -> Option<&HcStatusObject> {
         match self {
             Self::Text(_) => None,
-            Self::Object(obj) => obj.app.as_deref(),
+            Self::Object(obj) => Some(obj),
         }
+    }
+
+    pub(crate) fn app_str(&self) -> Option<&str> {
+        self.object().and_then(|obj| obj.app.as_deref())
     }
 
     pub(crate) fn kind_str(&self) -> Option<&str> {
-        match self {
-            Self::Text(_) => None,
-            Self::Object(obj) => obj.kind.as_deref(),
-        }
+        self.object().and_then(|obj| obj.kind.as_deref())
     }
 
     pub(crate) fn msg_str(&self) -> Option<&str> {
-        match self {
-            Self::Text(_) => None,
-            Self::Object(obj) => obj.msg.as_deref(),
-        }
+        self.object().and_then(|obj| obj.msg.as_deref())
     }
 
     pub(crate) fn progress_pct(&self) -> Option<u8> {
-        match self {
-            Self::Text(_) => None,
-            Self::Object(obj) => obj.progress.map(|p| p.min(100)),
-        }
+        self.object()
+            .and_then(|obj| obj.progress.map(|p| p.min(100)))
     }
 }
 

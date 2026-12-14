@@ -172,10 +172,9 @@ pub trait ChangeReviewReadExtensions {
         _head: &str,
         _limit: usize,
     ) -> crate::spi::patch::ReviewResult<RevisionCommits> {
-        Err(crate::spi::patch::ReviewError {
-            kind: crate::spi::patch::ReviewErrorKind::Unsupported,
-            message: "provider does not list revision commits".into(),
-        })
+        Err(crate::spi::patch::ReviewError::unsupported(
+            "provider does not list revision commits",
+        ))
     }
 
     /// Optional read-only local pointer observation, never session-body evidence.
@@ -184,18 +183,16 @@ pub trait ChangeReviewReadExtensions {
         _commit: &str,
     ) -> crate::spi::patch::ReviewResult<kiln_review_core::change_review::RevisionSessionTraces>
     {
-        Err(crate::spi::patch::ReviewError {
-            kind: crate::spi::patch::ReviewErrorKind::Unsupported,
-            message: "provider does not read session trace pointers".into(),
-        })
+        Err(crate::spi::patch::ReviewError::unsupported(
+            "provider does not read session trace pointers",
+        ))
     }
 
     /// Exact blob bytes, or `None` when the blob exceeds `max_bytes`.
     fn blob(&self, _id: &str, _max_bytes: u32) -> crate::spi::patch::ReviewResult<Option<Vec<u8>>> {
-        Err(crate::spi::patch::ReviewError {
-            kind: crate::spi::patch::ReviewErrorKind::Unsupported,
-            message: "provider does not read blobs".into(),
-        })
+        Err(crate::spi::patch::ReviewError::unsupported(
+            "provider does not read blobs",
+        ))
     }
 }
 

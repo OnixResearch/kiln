@@ -22,19 +22,25 @@ pub const REQUIRED_NON_CLAIMS: [&str; 6] = [
     "build observation does not establish release readiness",
 ];
 
+macro_rules! impl_validated_string_deserialize {
+    ($ty:ident, $message:literal) => {
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                let value = String::deserialize(deserializer)?;
+                Self::new(value).map_err(|_| serde::de::Error::custom($message))
+            }
+        }
+    };
+}
+
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct Identity(String);
 
-impl<'de> Deserialize<'de> for Identity {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        Self::new(value).map_err(|_| serde::de::Error::custom("invalid canonical BLAKE3 identity"))
-    }
-}
+impl_validated_string_deserialize!(Identity, "invalid canonical BLAKE3 identity");
 
 impl Identity {
     pub fn new(value: String) -> Result<Self, ContractError> {
@@ -66,15 +72,7 @@ impl Identity {
 #[serde(transparent)]
 pub struct Label(String);
 
-impl<'de> Deserialize<'de> for Label {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        Self::new(value).map_err(|_| serde::de::Error::custom("invalid canonical bounded label"))
-    }
-}
+impl_validated_string_deserialize!(Label, "invalid canonical bounded label");
 
 impl Label {
     pub fn new(value: String) -> Result<Self, ContractError> {

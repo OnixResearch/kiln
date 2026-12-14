@@ -52,3 +52,10 @@ pub mod workspace_pin;
 
 #[doc(hidden)]
 pub use kiln_types as types;
+
+#[cfg(test)]
+pub(crate) fn test_content_id(seed: &str) -> crate::types::ContentId {
+    use alloc::string::ToString;
+    crate::types::ContentId::from_blake3_hex(blake3::hash(seed.as_bytes()).to_hex().to_string())
+        .unwrap_or_else(|_| unreachable!())
+}

@@ -702,10 +702,7 @@ fn digest(hasher: blake3::Hasher) -> CoreResult<ContentId> {
     ContentId::from_blake3_hex(hasher.finalize().to_hex().as_str())
 }
 
-fn update_str(hasher: &mut blake3::Hasher, value: &str) {
-    hasher.update(&(value.len() as u64).to_be_bytes());
-    hasher.update(value.as_bytes());
-}
+use crate::provider::update_be_len_prefixed_str as update_str;
 
 fn update_usize(hasher: &mut blake3::Hasher, value: usize) {
     hasher.update(&(value as u64).to_be_bytes());

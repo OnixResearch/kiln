@@ -9,6 +9,7 @@
 
 mod defaults;
 mod engine;
+mod event_store_admission;
 mod fusion;
 mod overlay;
 mod runtime_helpers;
@@ -16,6 +17,7 @@ mod sink;
 mod spi;
 
 pub use crate::engine::*;
+pub use crate::event_store_admission::*;
 pub use crate::runtime_helpers::*;
 pub use crate::sink::*;
 

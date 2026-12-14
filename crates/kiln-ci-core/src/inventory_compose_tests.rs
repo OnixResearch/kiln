@@ -24,17 +24,7 @@ fn meta(source: &str, id: &str) -> FactMeta {
 }
 
 fn source(id: &str) -> SourceObservation {
-    SourceObservation {
-        source: id.into(),
-        producer: "producer".into(),
-        scope: "scope".into(),
-        generation: 1,
-        observed_at_ms: 10,
-        valid_until_ms: 20,
-        complete: true,
-        next_page: None,
-        unavailable_reason: None,
-    }
+    SourceObservation::complete_generation_one(id, "producer", "scope", 10, 20)
 }
 
 fn device(id: &str, pools: &[&str]) -> ComputeDevice {

@@ -95,6 +95,28 @@ pub struct HttpResponse {
 }
 
 impl HttpResponse {
+    const fn with_inline(
+        status: u16,
+        html: Option<String>,
+        text: Option<String>,
+        sse: Option<String>,
+        location: Option<String>,
+        etag: Option<String>,
+    ) -> Self {
+        Self {
+            status,
+            body: Value::Null,
+            raw_json: None,
+            raw_body: None,
+            html,
+            text,
+            sse,
+            location,
+            etag,
+            extra_headers: None,
+        }
+    }
+
     #[must_use]
     pub const fn json(status: u16, body: Value) -> Self {
         Self {
@@ -113,50 +135,21 @@ impl HttpResponse {
 
     #[must_use]
     pub fn raw_json(status: u16, bytes: Vec<u8>) -> Self {
-        Self {
-            status,
-            body: Value::Null,
-            raw_json: Some(Box::new(bytes)),
-            raw_body: None,
-            html: None,
-            text: None,
-            sse: None,
-            location: None,
-            etag: None,
-            extra_headers: None,
-        }
+        let mut response = Self::with_inline(status, None, None, None, None, None);
+        response.raw_json = Some(Box::new(bytes));
+        response
     }
 
     #[must_use]
     pub fn raw_body(status: u16, content_type: impl Into<String>, bytes: Vec<u8>) -> Self {
-        Self {
-            status,
-            body: Value::Null,
-            raw_json: None,
-            raw_body: Some(Box::new((content_type.into(), bytes))),
-            html: None,
-            text: None,
-            sse: None,
-            location: None,
-            etag: None,
-            extra_headers: None,
-        }
+        let mut response = Self::with_inline(status, None, None, None, None, None);
+        response.raw_body = Some(Box::new((content_type.into(), bytes)));
+        response
     }
 
     #[must_use]
     pub const fn not_modified(etag: String) -> Self {
-        Self {
-            status: 304,
-            body: Value::Null,
-            raw_json: None,
-            raw_body: None,
-            html: None,
-            text: None,
-            sse: None,
-            location: None,
-            etag: Some(etag),
-            extra_headers: None,
-        }
+        Self::with_inline(304, None, None, None, None, Some(etag))
     }
 
     #[must_use]
@@ -190,66 +183,22 @@ impl HttpResponse {
 
     #[must_use]
     pub const fn html(status: u16, document: String) -> Self {
-        Self {
-            status,
-            body: Value::Null,
-            raw_json: None,
-            raw_body: None,
-            html: Some(document),
-            text: None,
-            sse: None,
-            location: None,
-            etag: None,
-            extra_headers: None,
-        }
+        Self::with_inline(status, Some(document), None, None, None, None)
     }
 
     #[must_use]
     pub const fn redirect(location: String, document: String) -> Self {
-        Self {
-            status: 303,
-            body: Value::Null,
-            raw_json: None,
-            raw_body: None,
-            html: Some(document),
-            text: None,
-            sse: None,
-            location: Some(location),
-            etag: None,
-            extra_headers: None,
-        }
+        Self::with_inline(303, Some(document), None, None, Some(location), None)
     }
 
     #[must_use]
     pub const fn text(status: u16, body: String) -> Self {
-        Self {
-            status,
-            body: Value::Null,
-            raw_json: None,
-            raw_body: None,
-            html: None,
-            text: Some(body),
-            sse: None,
-            location: None,
-            etag: None,
-            extra_headers: None,
-        }
+        Self::with_inline(status, None, Some(body), None, None, None)
     }
 
     #[must_use]
     pub const fn sse(body: String) -> Self {
-        Self {
-            status: 200,
-            body: Value::Null,
-            raw_json: None,
-            raw_body: None,
-            html: None,
-            text: None,
-            sse: Some(body),
-            location: None,
-            etag: None,
-            extra_headers: None,
-        }
+        Self::with_inline(200, None, None, Some(body), None, None)
     }
 
     #[must_use]
@@ -505,7 +454,9 @@ pub fn write_response(
     let mut extra_block = String::new();
     for (name, value) in extra_headers {
         if name.is_empty()
-            || name.bytes().any(|byte| !byte.is_ascii_graphic() || byte == b':')
+            || name
+                .bytes()
+                .any(|byte| !byte.is_ascii_graphic() || byte == b':')
             || value.bytes().any(|byte| byte.is_ascii_control())
         {
             return Err(std::io::Error::new(
@@ -642,10 +593,16 @@ pub fn serve_connection<S: Read + Write>(
 
 #[must_use]
 pub const fn reason_phrase(status: u16) -> &'static str {
+    reason_phrase_or(status, "Internal Server Error")
+}
+
+#[must_use]
+pub const fn reason_phrase_or(status: u16, fallback: &'static str) -> &'static str {
     match status {
         200 => "OK",
         201 => "Created",
         202 => "Accepted",
+        204 => "No Content",
         302 => "Found",
         303 => "See Other",
         304 => "Not Modified",
@@ -659,11 +616,12 @@ pub const fn reason_phrase(status: u16) -> &'static str {
         410 => "Gone",
         411 => "Length Required",
         413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
-        _ => "Internal Server Error",
+        _ => fallback,
     }
 }
 
@@ -848,6 +806,9 @@ mod tests {
         let mut wire = Vec::new();
         write_response(&mut wire, &resp, false).unwrap_or_else(|e| unreachable!("{e:?}"));
         let wire_text = String::from_utf8(wire).unwrap_or_else(|e| unreachable!("{e:?}"));
-        assert!(wire_text.ends_with("{  \"z\": 1, \"a\": 2 }"), "{wire_text}");
+        assert!(
+            wire_text.ends_with("{  \"z\": 1, \"a\": 2 }"),
+            "{wire_text}"
+        );
     }
 }

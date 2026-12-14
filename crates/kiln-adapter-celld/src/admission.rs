@@ -1,14 +1,21 @@
 use std::collections::BTreeSet;
 
 use kiln_ci_core::domain::State;
-use kiln_ci_core::operations::{JournalRecord, LeaseState, RecoveryAction, classify_recovery, replay};
-use kiln_types::{
-    CONTRACT_VERSION_V1, ContentId, CoreResult, Diagnostic, EffectId, ExternalRef,
-    ProviderProfileId,
+use kiln_ci_core::operations::{
+    JournalRecord, LeaseState, RecoveryAction, admit_journal_record_identity, replay,
 };
-use kiln_provider_api::EventAppendRequest;
+use kiln_provider_api::{
+    EventAppendBounds, EventAppendRequest, admit_event_append_batch, durable_lease_recovery_action,
+    plan_durable_lease_claim, plan_schema_migration,
+};
+use kiln_types::{ContentId, CoreResult, Diagnostic, ExternalRef};
 
 use crate::profile::CelldProfile;
+
+// r[impl kiln.celld.leases]
+pub use kiln_provider_api::DurableLease;
+// r[impl kiln.celld.migrations]
+pub use kiln_provider_api::MigrationPlan;
 
 // r[impl kiln.celld.atomic_append] r[impl kiln.celld.ambiguity]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -27,131 +34,30 @@ pub fn admit_append_batch(
     request: &EventAppendRequest,
 ) -> CoreResult<AppendPlan> {
     crate::profile::admit_profile(profile)?;
-    request.stream.validate()?;
-    if request.expected_revision != current_revision {
-        return Err(Diagnostic::new(
-            "celld_stale_revision",
-            "celld.expected_revision",
-            "event append expected revision differs from the committed stream revision",
-        ));
-    }
-    if request.records.is_empty() || request.records.len() > profile.bounds.max_events_per_append {
-        return Err(Diagnostic::new(
-            "celld_append_bound",
-            "celld.records",
-            "event append is empty or exceeds its named bound",
-        ));
-    }
-    if request.outbox.len() > profile.bounds.max_outbox_records {
-        return Err(Diagnostic::new(
-            "celld_outbox_bound",
-            "celld.outbox",
-            "outbox batch exceeds its named bound",
-        ));
-    }
-    let mut identities = existing_identities.clone();
-    for (offset, record) in request.records.iter().enumerate() {
-        let offset = u64::try_from(offset).map_err(|_| {
-            Diagnostic::new(
-                "celld_revision_overflow",
-                "celld.records",
-                "event offset cannot be represented",
-            )
-        })?;
-        let expected = current_revision.checked_add(offset).ok_or(Diagnostic::new(
-            "celld_revision_overflow",
-            "celld.records",
-            "event revision overflowed",
-        ))?;
-        if record.stream != request.stream || record.expected_revision != expected {
-            return Err(Diagnostic::new(
-                "celld_event_sequence",
-                "celld.records",
-                "event stream or expected revision is not contiguous",
-            ));
-        }
-        admit_event_identity(profile, record)?;
-        if !identities.insert(record.event_identity.clone()) {
-            return Err(Diagnostic::new(
-                "celld_duplicate_event",
-                "celld.event_identity",
-                "event identity is already committed or duplicated within the append batch",
-            ));
-        }
-    }
-    let mut effects = BTreeSet::new();
-    let mut idempotency_keys = BTreeSet::new();
-    for record in &request.outbox {
-        if !effects.insert(record.effect_id.clone())
-            || !idempotency_keys.insert(record.idempotency_key.clone())
-        {
-            return Err(Diagnostic::new(
-                "celld_duplicate_outbox",
-                "celld.outbox",
-                "outbox effect or idempotency identity is duplicated",
-            ));
-        }
-        record.idempotency_key.validate()?;
-    }
+    let admission = admit_event_append_batch(
+        EventAppendBounds {
+            max_events_per_append: profile.bounds.max_events_per_append,
+            max_outbox_records: profile.bounds.max_outbox_records,
+            max_event_bytes: profile.bounds.max_event_bytes,
+        },
+        "celld",
+        current_revision,
+        existing_identities,
+        request,
+    )?;
     let (encoded_payload, payload_identity) =
         crate::protocol::encode_append_payload(profile, request)?;
-    let event_count = u64::try_from(request.records.len()).map_err(|_| {
-        Diagnostic::new(
-            "celld_revision_overflow",
-            "celld.records",
-            "event count cannot be represented",
-        )
-    })?;
-    let next_revision = current_revision
-        .checked_add(event_count)
-        .ok_or(Diagnostic::new(
-            "celld_revision_overflow",
-            "celld.records",
-            "event revision overflowed",
-        ))?;
     Ok(AppendPlan {
-        next_revision,
-        event_count: request.records.len(),
-        outbox_count: request.outbox.len(),
+        next_revision: admission.next_revision,
+        event_count: admission.event_count,
+        outbox_count: admission.outbox_count,
         payload_identity,
         encoded_payload,
     })
 }
 
 pub fn admit_event_identity(profile: &CelldProfile, record: &JournalRecord) -> CoreResult<()> {
-    if record.schema_version != CONTRACT_VERSION_V1 {
-        return Err(Diagnostic::new(
-            "celld_event_version",
-            "celld.event.schema_version",
-            "event schema version is unsupported",
-        ));
-    }
-    let bytes = serde_json::to_vec(&record.event).map_err(|_| {
-        Diagnostic::new(
-            "celld_event_encoding",
-            "celld.event",
-            "event canonical JSON encoding failed",
-        )
-    })?;
-    if bytes.len() > profile.bounds.max_event_bytes {
-        return Err(Diagnostic::new(
-            "celld_event_bound",
-            "celld.event",
-            "event bytes exceed their named bound",
-        ));
-    }
-    let identity = crate::protocol::identity_from_event(&record.event)?;
-    if record.event_identity.provider_namespace.as_str() != "kiln"
-        || record.event_identity.native_kind.as_str() != "event-blake3"
-        || record.event_identity.native_id.as_str() != identity.as_str()
-    {
-        return Err(Diagnostic::new(
-            "celld_event_identity_mismatch",
-            "celld.event_identity",
-            "event bytes do not match their BLAKE3 identity",
-        ));
-    }
-    Ok(())
+    admit_journal_record_identity(record, profile.bounds.max_event_bytes, "celld")
 }
 
 // r[impl kiln.celld.replay]
@@ -164,17 +70,6 @@ pub fn replay_checked(
         admit_event_identity(profile, record)?;
     }
     replay(initial, records)
-}
-
-// r[impl kiln.celld.leases]
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct DurableLease {
-    pub effect_id: EffectId,
-    pub provider_profile: ProviderProfileId,
-    pub state: LeaseState,
-    pub owner: Option<ExternalRef>,
-    pub lease_until: Option<u64>,
-    pub attempts: u32,
 }
 
 /// Signed one-object lease state, including evidence which must survive reopen.
@@ -205,32 +100,7 @@ pub fn plan_lease_claim(
     now: u64,
     lease_ticks: u64,
 ) -> CoreResult<DurableLease> {
-    owner.validate()?;
-    if current.state != LeaseState::Unclaimed || lease_ticks == 0 {
-        return Err(Diagnostic::new(
-            "celld_lease_claim",
-            "celld.lease",
-            "only an unclaimed effect can receive a positive lease",
-        ));
-    }
-    let lease_until = now.checked_add(lease_ticks).ok_or(Diagnostic::new(
-        "celld_lease_overflow",
-        "celld.lease_until",
-        "lease bound overflowed",
-    ))?;
-    let attempts = current.attempts.checked_add(1).ok_or(Diagnostic::new(
-        "celld_attempt_overflow",
-        "celld.lease.attempts",
-        "lease attempt count overflowed",
-    ))?;
-    Ok(DurableLease {
-        effect_id: current.effect_id.clone(),
-        provider_profile: current.provider_profile.clone(),
-        state: LeaseState::Leased,
-        owner: Some(owner),
-        lease_until: Some(lease_until),
-        attempts,
-    })
+    plan_durable_lease_claim(current, owner, now, lease_ticks, "celld")
 }
 
 /// Persist an externally observed terminal result after the shell reconciles
@@ -264,20 +134,7 @@ pub fn plan_lease_reconciled_completion(
 
 #[must_use]
 pub fn lease_recovery_action(lease: &DurableLease, now: u64) -> RecoveryAction {
-    if lease.state == LeaseState::Leased
-        && lease
-            .lease_until
-            .is_some_and(|lease_until| lease_until <= now)
-    {
-        return RecoveryAction::Reconcile;
-    }
-    classify_recovery(lease.state)
-}
-
-// r[impl kiln.celld.migrations]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MigrationPlan {
-    pub steps: Vec<(u16, u16)>,
+    durable_lease_recovery_action(lease, now)
 }
 
 pub fn plan_migration(
@@ -286,39 +143,7 @@ pub fn plan_migration(
     admitted_edges: &[(u16, u16)],
     max_steps: usize,
 ) -> CoreResult<MigrationPlan> {
-    if current == target {
-        return Ok(MigrationPlan { steps: Vec::new() });
-    }
-    let mut version = current;
-    let mut steps = Vec::new();
-    let mut visited = BTreeSet::from([current]);
-    while version != target {
-        if steps.len() >= max_steps {
-            return Err(Diagnostic::new(
-                "celld_migration_bound",
-                "celld.migrations",
-                "migration plan exceeds its named step bound",
-            ));
-        }
-        let next = admitted_edges
-            .iter()
-            .find_map(|(from, to)| (*from == version).then_some(*to))
-            .ok_or(Diagnostic::new(
-                "celld_migration_unknown",
-                "celld.schema_version",
-                "celld schema version has no admitted migration edge",
-            ))?;
-        if !visited.insert(next) {
-            return Err(Diagnostic::new(
-                "celld_migration_cycle",
-                "celld.migrations",
-                "celld migration plan contains a cycle",
-            ));
-        }
-        steps.push((version, next));
-        version = next;
-    }
-    Ok(MigrationPlan { steps })
+    plan_schema_migration(current, target, admitted_edges, max_steps, "celld", "celld")
 }
 
 pub fn parse_lease_state(value: &str) -> CoreResult<LeaseState> {
@@ -392,6 +217,8 @@ pub fn plan_replay_page(
 
 #[cfg(test)]
 mod tests {
+    use kiln_types::{CONTRACT_VERSION_V1, EffectId, ProviderProfileId};
+
     use super::*;
     use crate::profile::profile_fixture;
     use crate::protocol::identity_from_event;
@@ -405,8 +232,7 @@ mod tests {
         kiln_ci_core::domain::Event::RunStarted {
             command_id: kiln_types::CommandId::new("kiln-command-1")
                 .unwrap_or_else(|_| unreachable!("builds")),
-            run_id: kiln_types::RunId::new("kiln-run-1")
-                .unwrap_or_else(|_| unreachable!("builds")),
+            run_id: kiln_types::RunId::new("kiln-run-1").unwrap_or_else(|_| unreachable!("builds")),
             attempt_id: kiln_types::AttemptId::new("kiln-attempt-1")
                 .unwrap_or_else(|_| unreachable!("builds")),
             provider_profile: ProviderProfileId::new("nix")

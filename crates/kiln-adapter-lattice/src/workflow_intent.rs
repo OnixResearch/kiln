@@ -159,11 +159,7 @@ fn prefixed(id: &ContentId) -> String {
 }
 
 fn identifier(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_INTENT_IDENTIFIER_BYTES
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._-:/".contains(&byte))
+    kiln_types::is_valid_ascii_identifier_with_extra(value, MAX_INTENT_IDENTIFIER_BYTES, b"._-:/")
 }
 
 /// Normalize the admitted snapshot's contributing obligations. Coverage is

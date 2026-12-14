@@ -76,6 +76,55 @@ pub struct WorkflowEffectPlan {
     pub bounds: WorkflowBounds,
 }
 
+impl WorkflowEffectPlan {
+    /// Deterministic two-node (`build -> test`) fixture plan for workflow tests.
+    #[doc(hidden)]
+    pub fn sample_build_test(
+        platform: &str,
+        controls: WorkflowControls,
+        bounds: WorkflowBounds,
+    ) -> crate::types::CoreResult<Self> {
+        let repeat_id = |ch: char| -> crate::types::CoreResult<ContentId> {
+            ContentId::from_blake3_hex(
+                core::iter::repeat_n(ch, 64).collect::<alloc::string::String>(),
+            )
+        };
+        Ok(Self {
+            effect_id: EffectId::new("effect")?,
+            attempt_id: AttemptId::new("attempt")?,
+            candidate_id: CandidateId::new("candidate")?,
+            pipeline_revision_id: PipelineRevisionId::new("pipeline")?,
+            workflow_policy_id: PolicyId::new("workflow-policy")?,
+            provider_profile: ProviderProfileId::new("lattice-v1")?,
+            idempotency_key: repeat_id('0')?,
+            platform: Alias::new(platform)?,
+            source: None,
+            nodes: alloc::vec![
+                WorkflowNode {
+                    id: Alias::new("build")?,
+                    kind: Alias::new("build")?,
+                    effect_class: WorkflowEffectClass::Build,
+                    adapter_kind: Alias::new("local")?,
+                    operation_identity: repeat_id('1')?,
+                },
+                WorkflowNode {
+                    id: Alias::new("test")?,
+                    kind: Alias::new("test")?,
+                    effect_class: WorkflowEffectClass::Test,
+                    adapter_kind: Alias::new("remote")?,
+                    operation_identity: repeat_id('2')?,
+                },
+            ],
+            edges: alloc::vec![WorkflowEdge {
+                source: Alias::new("build")?,
+                target: Alias::new("test")?,
+            }],
+            controls,
+            bounds,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum WorkflowState {
     Accepted,

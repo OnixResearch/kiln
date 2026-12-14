@@ -225,6 +225,35 @@ pub fn revocation_feed_key(feed: &Path) -> Result<String, String> {
     Ok(key)
 }
 
+fn open_read_only_connection(path: &Path) -> Result<Option<Connection>, String> {
+    use std::io::Read;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let mut header = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(SQLITE_HEADER_BYTES).read_to_end(&mut header))
+        .map_err(text)?;
+    if sqlite_header_names_wal(&header) {
+        return Err(
+            "the authority database is in WAL mode, which a read-only open may change; it is refused"
+                .into(),
+        );
+    }
+    let connection = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(text)?;
+    connection
+        .busy_timeout(Duration::from_millis(AUTHORITY_BUSY_TIMEOUT_MS))
+        .map_err(text)?;
+    connection
+        .pragma_update(None, "query_only", true)
+        .map_err(text)?;
+    Ok(Some(connection))
+}
+
 fn open(path: &Path) -> Result<Connection, String> {
     let connection = Connection::open(path).map_err(text)?;
     connection
@@ -306,32 +335,7 @@ impl SqliteAuthorityState {
     /// # Errors
     /// Returns a message when the existing file is unreadable or in WAL mode.
     pub fn open_read_only(path: &Path) -> Result<Option<Self>, String> {
-        use std::io::Read;
-        if !path.exists() {
-            return Ok(None);
-        }
-        let mut header = Vec::new();
-        std::fs::File::open(path)
-            .and_then(|file| file.take(SQLITE_HEADER_BYTES).read_to_end(&mut header))
-            .map_err(text)?;
-        if sqlite_header_names_wal(&header) {
-            return Err(
-                "the authority database is in WAL mode, which a read-only open may change; it is refused"
-                    .into(),
-            );
-        }
-        let connection = Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(text)?;
-        connection
-            .busy_timeout(Duration::from_millis(AUTHORITY_BUSY_TIMEOUT_MS))
-            .map_err(text)?;
-        connection
-            .pragma_update(None, "query_only", true)
-            .map_err(text)?;
-        Ok(Some(Self {
+        Ok(open_read_only_connection(path)?.map(|connection| Self {
             connection: RefCell::new(connection),
         }))
     }
@@ -1009,32 +1013,7 @@ impl SqliteReplayLedger {
     /// # Errors
     /// Returns a message when the existing file is unreadable or in WAL mode.
     pub fn open_read_only(path: &Path) -> Result<Option<Self>, String> {
-        use std::io::Read;
-        if !path.exists() {
-            return Ok(None);
-        }
-        let mut header = Vec::new();
-        std::fs::File::open(path)
-            .and_then(|file| file.take(SQLITE_HEADER_BYTES).read_to_end(&mut header))
-            .map_err(text)?;
-        if sqlite_header_names_wal(&header) {
-            return Err(
-                "the authority database is in WAL mode, which a read-only open may change; it is refused"
-                    .into(),
-            );
-        }
-        let connection = Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(text)?;
-        connection
-            .busy_timeout(Duration::from_millis(AUTHORITY_BUSY_TIMEOUT_MS))
-            .map_err(text)?;
-        connection
-            .pragma_update(None, "query_only", true)
-            .map_err(text)?;
-        Ok(Some(Self {
+        Ok(open_read_only_connection(path)?.map(|connection| Self {
             connection: RefCell::new(connection),
         }))
     }

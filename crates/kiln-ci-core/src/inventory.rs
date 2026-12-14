@@ -71,6 +71,47 @@ pub struct SourceObservation {
     pub unavailable_reason: Option<String>,
 }
 
+impl SourceObservation {
+    /// Construct a complete, generation-1 source observation with no pagination or error.
+    #[must_use]
+    pub fn complete_generation_one(
+        source: &str,
+        producer: &str,
+        scope: &str,
+        observed_at_ms: u64,
+        valid_until_ms: u64,
+    ) -> Self {
+        Self {
+            source: source.into(),
+            producer: producer.into(),
+            scope: scope.into(),
+            generation: 1,
+            observed_at_ms,
+            valid_until_ms,
+            complete: true,
+            next_page: None,
+            unavailable_reason: None,
+        }
+    }
+}
+
+/// Apply JSON pointer replacements to a serialized JSON document.
+#[doc(hidden)]
+pub fn patch_json_pointers(
+    bytes: &[u8],
+    edits: &[(&str, serde_json::Value)],
+) -> Result<Vec<u8>, String> {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|err| err.to_string())?;
+    for (pointer, replacement) in edits {
+        let slot = value
+            .pointer_mut(pointer)
+            .ok_or_else(|| alloc::format!("missing {pointer}"))?;
+        *slot = replacement.clone();
+    }
+    serde_json::to_vec(&value).map_err(|err| err.to_string())
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FactMeta {
@@ -2308,21 +2349,24 @@ mod grant_authority_tests {
         assert!(explained.blockers.iter().any(|b| {
             b.code == "grant_authority_blocked" && b.constraint == "stale_generation"
         }));
-        assert!(explained
-            .blockers
-            .iter()
-            .any(|b| b.code == "grant_unknown_termination_pending"));
-        assert!(explained
-            .blockers
-            .iter()
-            .any(|b| b.code == "grant_child_concurrency_full"));
+        assert!(
+            explained
+                .blockers
+                .iter()
+                .any(|b| b.code == "grant_unknown_termination_pending")
+        );
+        assert!(
+            explained
+                .blockers
+                .iter()
+                .any(|b| b.code == "grant_child_concurrency_full")
+        );
 
         // When include_evidence is false, digests/intent/parent_binding are redacted out.
         let mut redacted_profile = fixture.profile.clone();
         redacted_profile.include_evidence = false;
-        let projected =
-            project_inventory(&redacted_profile, &fixture.snapshot, Some(&needs), 2000)
-                .unwrap_or_else(|e| unreachable!("{e:?}"));
+        let projected = project_inventory(&redacted_profile, &fixture.snapshot, Some(&needs), 2000)
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
         let projected_grant = projected
             .explanation
             .as_ref()
@@ -2331,7 +2375,10 @@ mod grant_authority_tests {
         assert_eq!(projected_grant.grant_ref_digest, None);
         assert_eq!(projected_grant.intent, None);
         assert_eq!(projected_grant.parent_binding, None);
-        assert_eq!(projected_grant.denial_reason.as_deref(), Some("stale_generation"));
+        assert_eq!(
+            projected_grant.denial_reason.as_deref(),
+            Some("stale_generation")
+        );
 
         // Secret/path-like denial reason is rejected at snapshot admission.
         let mut bad_snapshot = fixture.snapshot.clone();

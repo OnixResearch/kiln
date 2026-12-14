@@ -253,6 +253,13 @@ pub fn is_valid_lowercase_identifier(value: &str, max_bytes: usize) -> bool {
         })
 }
 
+/// Feed a big-endian `u64` length-prefixed UTF-8 string into a BLAKE3 hasher.
+pub fn update_be_len_prefixed_str(hasher: &mut blake3::Hasher, value: &str) {
+    let len = u64::try_from(value.len()).unwrap_or(u64::MAX);
+    hasher.update(&len.to_be_bytes());
+    hasher.update(value.as_bytes());
+}
+
 /// Streaming pure-core BLAKE3 hasher for deterministic content identities.
 #[derive(Clone, Debug, Default)]
 pub struct Blake3ContentHasher {

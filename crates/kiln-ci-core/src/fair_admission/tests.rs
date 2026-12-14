@@ -5,10 +5,7 @@ use alloc::vec;
 
 mod serving_lineage;
 
-fn id(s: &str) -> ContentId {
-    ContentId::from_blake3_hex(blake3::hash(s.as_bytes()).to_hex().to_string())
-        .unwrap_or_else(|_| unreachable!())
-}
+use crate::test_content_id as id;
 fn alias(s: &str) -> Alias {
     Alias::new(s).unwrap_or_else(|_| unreachable!())
 }

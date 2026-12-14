@@ -1,20 +1,17 @@
 use std::collections::BTreeMap;
 
-use kiln_codec::identity_from_bytes;
 use kiln_ci_core::domain::Outcome;
-use kiln_types::{
-    Alias, AttemptId, CandidateId, ContentId, EffectId, ExternalRef, PipelineRevisionId, PolicyId,
-    ProviderProfileId,
-};
 use kiln_ci_core::workflow::{
-    WorkflowBounds, WorkflowControlAction, WorkflowControlRequest, WorkflowControls, WorkflowEdge,
-    WorkflowEffectClass, WorkflowEffectPlan, WorkflowLogReadRequest, WorkflowLogStream,
-    WorkflowNode, WorkflowSourceContext, WorkflowState,
+    WorkflowBounds, WorkflowControlAction, WorkflowControlRequest, WorkflowControls,
+    WorkflowEffectPlan, WorkflowLogReadRequest, WorkflowLogStream, WorkflowSourceContext,
+    WorkflowState,
 };
+use kiln_codec::identity_from_bytes;
 use kiln_provider_api::{
     InfrastructureFailure, PortFailure, PortResult, WorkflowExchangeOperation,
     WorkflowExchangePort, WorkflowExchangeRequest, WorkflowExchangeResponse, WorkflowPort,
 };
+use kiln_types::{Alias, ExternalRef, ProviderProfileId};
 use lattice_workflow_contract::{
     ACCEPTED_SCHEMA, ExecutionObservation, ExecutionState, Identity, LogReference, LogStream,
     NodeObservation, NodeState, OBSERVATION_SCHEMA, WorkflowAccepted, WorkflowRequest,
@@ -166,11 +163,6 @@ fn identity(character: char) -> Identity {
     .unwrap_or_else(|_| unreachable!())
 }
 
-fn content(character: char) -> ContentId {
-    ContentId::from_blake3_hex(character.to_string().repeat(IDENTITY_HEX_BYTES))
-        .unwrap_or_else(|_| unreachable!())
-}
-
 fn alias(value: &str) -> Alias {
     Alias::new(value).unwrap_or_else(|_| unreachable!())
 }
@@ -199,44 +191,16 @@ fn profile() -> LatticeProfile {
 }
 
 fn plan() -> WorkflowEffectPlan {
-    WorkflowEffectPlan {
-        effect_id: EffectId::new("effect").unwrap_or_else(|_| unreachable!()),
-        attempt_id: AttemptId::new("attempt").unwrap_or_else(|_| unreachable!()),
-        candidate_id: CandidateId::new("candidate").unwrap_or_else(|_| unreachable!()),
-        pipeline_revision_id: PipelineRevisionId::new("pipeline")
-            .unwrap_or_else(|_| unreachable!()),
-        workflow_policy_id: PolicyId::new("workflow-policy").unwrap_or_else(|_| unreachable!()),
-        provider_profile: ProviderProfileId::new("lattice-v1").unwrap_or_else(|_| unreachable!()),
-        idempotency_key: content('0'),
-        platform: alias(PINNED_LATTICE_PLATFORM),
-        source: None,
-        nodes: vec![
-            WorkflowNode {
-                id: alias("build"),
-                kind: alias("build"),
-                effect_class: WorkflowEffectClass::Build,
-                adapter_kind: alias("local"),
-                operation_identity: content('1'),
-            },
-            WorkflowNode {
-                id: alias("test"),
-                kind: alias("test"),
-                effect_class: WorkflowEffectClass::Test,
-                adapter_kind: alias("remote"),
-                operation_identity: content('2'),
-            },
-        ],
-        edges: vec![WorkflowEdge {
-            source: alias("build"),
-            target: alias("test"),
-        }],
-        controls: WorkflowControls {
+    WorkflowEffectPlan::sample_build_test(
+        PINNED_LATTICE_PLATFORM,
+        WorkflowControls {
             cancel: true,
             pause: false,
             resume: false,
         },
-        bounds: limits().workflow,
-    }
+        limits().workflow,
+    )
+    .unwrap_or_else(|_| unreachable!())
 }
 
 fn accepted(request: &WorkflowRequest) -> WorkflowAccepted {

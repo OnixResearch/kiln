@@ -114,9 +114,7 @@ pub fn bounded_text(value: &str, max_bytes: impl ByteBound) -> bool {
 /// and is free of control characters.
 #[must_use]
 pub fn bounded_nonblank_text(value: &str, max_bytes: impl ByteBound) -> bool {
-    !value.trim().is_empty()
-        && max_bytes.within_len(value.len())
-        && !value.chars().any(char::is_control)
+    !value.trim().is_empty() && bounded_text(value, max_bytes)
 }
 
 /// Return `true` when `value` is non-empty, within `max_bytes`, trimmed of leading
@@ -126,11 +124,13 @@ pub fn bounded_line(value: &str, max_bytes: impl ByteBound) -> bool {
     bounded_text(value, max_bytes) && value.trim() == value
 }
 
-/// Validate that `value` satisfies [`bounded_line`], returning a structured [`crate::Diagnostic`] on failure.
-pub fn validate_bounded_line(
+fn validate_bounded_with(
     value: &str,
     max_bytes: impl ByteBound,
     field: &'static str,
+    valid: bool,
+    invalid_code: &'static str,
+    invalid_message: &'static str,
 ) -> crate::CoreResult<()> {
     if value.is_empty() {
         return Err(crate::Diagnostic::new(
@@ -146,14 +146,26 @@ pub fn validate_bounded_line(
             "value exceeds its named byte bound",
         ));
     }
-    if value.trim() != value || value.chars().any(char::is_control) {
-        return Err(crate::Diagnostic::new(
-            "invalid_line",
-            field,
-            "value must not contain control characters or surrounding whitespace",
-        ));
+    if !valid {
+        return Err(crate::Diagnostic::new(invalid_code, field, invalid_message));
     }
     Ok(())
+}
+
+/// Validate that `value` satisfies [`bounded_line`], returning a structured [`crate::Diagnostic`] on failure.
+pub fn validate_bounded_line(
+    value: &str,
+    max_bytes: impl ByteBound,
+    field: &'static str,
+) -> crate::CoreResult<()> {
+    validate_bounded_with(
+        value,
+        max_bytes,
+        field,
+        value.trim() == value && !value.chars().any(char::is_control),
+        "invalid_line",
+        "value must not contain control characters or surrounding whitespace",
+    )
 }
 
 /// Return `true` when `value` is non-empty, within `max_bytes`, and composed solely
@@ -171,28 +183,14 @@ pub fn validate_bounded_ascii_token(
     max_bytes: impl ByteBound,
     field: &'static str,
 ) -> crate::CoreResult<()> {
-    if value.is_empty() {
-        return Err(crate::Diagnostic::new(
-            "empty",
-            field,
-            "value must not be empty",
-        ));
-    }
-    if !max_bytes.within_len(value.len()) {
-        return Err(crate::Diagnostic::new(
-            "bound_exceeded",
-            field,
-            "value exceeds its named byte bound",
-        ));
-    }
-    if !value.bytes().all(|byte| byte.is_ascii_graphic()) {
-        return Err(crate::Diagnostic::new(
-            "invalid_ascii_token",
-            field,
-            "value must contain only printable non-whitespace ASCII characters",
-        ));
-    }
-    Ok(())
+    validate_bounded_with(
+        value,
+        max_bytes,
+        field,
+        value.bytes().all(|byte| byte.is_ascii_graphic()),
+        "invalid_ascii_token",
+        "value must contain only printable non-whitespace ASCII characters",
+    )
 }
 
 /// Return `true` when `value` is non-empty, within `max_bytes`, and every byte is
@@ -248,38 +246,32 @@ pub fn validate_repository_slug(
     max_bytes: impl ByteBound,
     field: &'static str,
 ) -> crate::CoreResult<()> {
-    if value.is_empty() {
-        return Err(crate::Diagnostic::new(
-            "empty",
-            field,
-            "value must not be empty",
-        ));
-    }
-    if !max_bytes.within_len(value.len()) {
-        return Err(crate::Diagnostic::new(
-            "bound_exceeded",
-            field,
-            "value exceeds its named byte bound",
-        ));
-    }
-    if !is_valid_repository_slug(value, max_bytes) {
-        return Err(crate::Diagnostic::new(
-            "invalid_repository_slug",
-            field,
-            "repository must be a valid `owner/repo` ASCII slug",
-        ));
-    }
-    Ok(())
+    validate_bounded_with(
+        value,
+        max_bytes,
+        field,
+        is_valid_repository_slug(value, max_bytes),
+        "invalid_repository_slug",
+        "repository must be a valid `owner/repo` ASCII slug",
+    )
+}
+
+fn is_bytes_in_range(
+    value: &str,
+    min_len: usize,
+    max_len: usize,
+    predicate: impl Fn(u8) -> bool,
+) -> bool {
+    (min_len..=max_len).contains(&value.len()) && value.bytes().all(predicate)
 }
 
 /// Return `true` when `value` has byte length within `min_len..=max_len` and
 /// consists solely of lowercase ASCII hexadecimal characters (`0`..=`9`, `a`..=`f`).
 #[must_use]
 pub fn is_lowercase_hex_in_range(value: &str, min_len: usize, max_len: usize) -> bool {
-    (min_len..=max_len).contains(&value.len())
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    is_bytes_in_range(value, min_len, max_len, |byte| {
+        decode_lowercase_hex_nibble(byte).is_some()
+    })
 }
 
 /// Return `true` when `value` has exact byte length `len` and consists solely
@@ -293,7 +285,9 @@ pub fn is_lowercase_hex_len(value: &str, len: usize) -> bool {
 /// consists solely of ASCII hexadecimal characters (`0`..=`9`, `a`..=`f`, `A`..=`F`).
 #[must_use]
 pub fn is_ascii_hex_in_range(value: &str, min_len: usize, max_len: usize) -> bool {
-    (min_len..=max_len).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    is_bytes_in_range(value, min_len, max_len, |byte| {
+        decode_hex_nibble(byte).is_some()
+    })
 }
 
 /// Return `true` when `value` has exact byte length `len` and consists solely

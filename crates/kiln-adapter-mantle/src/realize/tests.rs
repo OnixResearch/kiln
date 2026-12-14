@@ -193,8 +193,9 @@ impl MantleRuntime for FakeRealizeRuntime {
     }
 
     fn run(&mut self, invocation: &ProcessInvocation) -> PortResult<MantleProcessOutput> {
-        self.invocations.push(invocation.clone());
-        kiln_provider_api::pop_fixture_output(
+        kiln_provider_api::record_and_pop_fixture_output(
+            &mut self.invocations,
+            invocation,
             &mut self.runs,
             &mut self.outputs,
             "fixture has no Mantle process output",
