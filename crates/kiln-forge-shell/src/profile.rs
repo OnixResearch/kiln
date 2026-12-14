@@ -245,3 +245,176 @@ pub fn load_bounded_json_profile<T: DeserializeOwned>(
         )
     })
 }
+
+/// Define shared forge profile workflow types (`ConfigNode`, `WorkflowConfig`),
+/// the sealed `Admitted*Config` wrapper, and Lattice/transport admission wiring.
+#[macro_export]
+macro_rules! define_forge_profile_support {
+    (
+        schema: $schema:expr,
+        config_ty: $config_ty:ty,
+        $(#[$admitted_meta:meta])*
+        admitted_ty: $admitted_ty:ident,
+        admit_event_policy: $admit_event_policy:path,
+        admit_status_config: $admit_status_config:path,
+        admit_secret_reference: $admit_secret_reference:path,
+        workflow_plan: $workflow_plan:path,
+        extra_rejected: |$cfg_var:ident| $extra_rejected:expr $(,)?
+    ) => {
+        #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct ConfigNode {
+            pub id: String,
+            pub kind: String,
+            pub effect_class: ConfigEffectClass,
+            pub adapter_kind: String,
+            pub operation_identity: String,
+        }
+
+        #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct WorkflowConfig {
+            pub socket_path: std::path::PathBuf,
+            pub allowed_user_ids: Vec<u32>,
+            pub transport_limits: lattice_workflow_transport::TransportLimits,
+            pub adapter_limits: kiln_ci_core::forge_adapter::AdapterLimits,
+            pub policy_id: String,
+            pub provider_profile_id: String,
+            pub platform: String,
+            pub nodes: Vec<ConfigNode>,
+            pub edges: Vec<kiln_ci_core::forge_adapter::ConfigEdge>,
+            pub controls: kiln_ci_core::workflow::WorkflowControls,
+            pub bounds: kiln_ci_core::workflow::WorkflowBounds,
+        }
+
+        $(#[$admitted_meta])*
+        #[derive(Debug)]
+        pub struct $admitted_ty {
+            pub(crate) config: $config_ty,
+            pub(crate) identity: kiln_types::ContentId,
+            pub(crate) pipeline_identity: kiln_types::ContentId,
+            pub(crate) lattice: kiln_adapter_lattice::LatticeProfile,
+            pub(crate) transport: lattice_workflow_transport::TransportProfile,
+        }
+
+        impl $admitted_ty {
+            /// Reviewed service configuration.
+            #[must_use]
+            pub fn config(&self) -> &$config_ty {
+                &self.config
+            }
+
+            /// Effective adapter identity.
+            #[must_use]
+            pub fn identity(&self) -> &kiln_types::ContentId {
+                &self.identity
+            }
+
+            /// Pipeline identity.
+            #[must_use]
+            pub fn pipeline_identity(&self) -> &kiln_types::ContentId {
+                &self.pipeline_identity
+            }
+
+            /// Reviewed Lattice profile.
+            #[must_use]
+            pub fn lattice(&self) -> &kiln_adapter_lattice::LatticeProfile {
+                &self.lattice
+            }
+
+            /// Reviewed transport profile.
+            #[must_use]
+            pub fn transport(&self) -> &lattice_workflow_transport::TransportProfile {
+                &self.transport
+            }
+        }
+
+        pub fn admit_config(config: $config_ty) -> kiln_provider_api::PortResult<$admitted_ty> {
+            $admit_event_policy(&config.event_policy)?;
+            $crate::profile::admit_deny_untrusted(
+                &$schema,
+                config.event_policy.untrusted_pull_requests.is_deny(),
+            )?;
+            $admit_status_config(&config.status)?;
+            $admit_secret_reference(&config.webhook_secret)?;
+            $admit_secret_reference(&config.status_secret)?;
+            let extra_rejected: bool = {
+                let $cfg_var = &config;
+                $extra_rejected
+            };
+            let (identity, pipeline_identity) = $crate::profile::admit_common_profile(
+                &$schema,
+                &$crate::profile::CommonProfileFields {
+                    schema: &config.schema,
+                    event_owner: &config.event_policy.owner,
+                    event_repository: &config.event_policy.repository,
+                    status_owner: &config.status.owner,
+                    status_repository: &config.status.repository,
+                    listen_address: config.listen_address,
+                    webhook_path: &config.webhook_path,
+                    replay_database_path: &config.replay_database_path,
+                    workflow_socket_path: &config.workflow.socket_path,
+                    maximum_run_records: config.maximum_run_records,
+                    maximum_delivery_records: config.maximum_delivery_records,
+                    maximum_record_bytes: config.maximum_record_bytes,
+                    maximum_body_bytes: config.maximum_body_bytes,
+                    maximum_header_bytes: config.maximum_header_bytes,
+                    read_timeout_ms: config.read_timeout_ms,
+                    write_timeout_ms: config.write_timeout_ms,
+                    maximum_connections: config.maximum_connections,
+                    worker_poll_interval_ms: config.worker_poll_interval_ms,
+                    maximum_workflow_polls: config.maximum_workflow_polls,
+                    maximum_active_runs: config.maximum_active_runs,
+                    workflow_pause: config.workflow.controls.pause,
+                    workflow_resume: config.workflow.controls.resume,
+                    non_claims: &config.non_claims,
+                },
+                extra_rejected,
+                &config,
+                &config.workflow,
+            )?;
+            let lattice = kiln_adapter_lattice::LatticeProfile::pinned(
+                kiln_types::ProviderProfileId::new(config.workflow.provider_profile_id.clone())?,
+                kiln_adapter_lattice::LatticeAdapterLimits {
+                    workflow: config.workflow.bounds,
+                    max_request_bytes: config.workflow.adapter_limits.maximum_request_bytes,
+                    max_response_bytes: config.workflow.adapter_limits.maximum_response_bytes,
+                    max_in_flight: config.maximum_run_records,
+                },
+            )?;
+            let transport = lattice_workflow_transport::TransportProfile {
+                schema: lattice_workflow_transport::TRANSPORT_PROFILE_SCHEMA.to_string(),
+                limits: config.workflow.transport_limits,
+                peers: lattice_workflow_transport::PeerPolicy {
+                    allowed_user_ids: config.workflow.allowed_user_ids.clone(),
+                },
+                non_claims: lattice_workflow_transport::REQUIRED_NON_CLAIMS
+                    .map(str::to_string)
+                    .to_vec(),
+            };
+            lattice_workflow_transport::validate_transport_profile(&transport)
+                .map_err(|_| $schema.transport_profile_error())?;
+            kiln_types::PolicyId::new(config.workflow.policy_id.clone())?;
+            kiln_types::Alias::new(config.workflow.platform.clone())?;
+            let validation_plan = $workflow_plan(
+                &config.workflow,
+                &identity,
+                &pipeline_identity,
+                &identity,
+                None,
+            )?;
+            kiln_adapter_lattice::lower_request(&lattice, &validation_plan)?;
+            Ok($admitted_ty {
+                config,
+                identity,
+                pipeline_identity,
+                lattice,
+                transport,
+            })
+        }
+
+        pub fn load_config(path: &std::path::Path) -> kiln_provider_api::PortResult<$admitted_ty> {
+            admit_config($crate::profile::load_bounded_json_profile(&$schema, path)?)
+        }
+    };
+}

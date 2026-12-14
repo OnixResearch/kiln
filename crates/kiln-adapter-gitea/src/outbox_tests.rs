@@ -10,15 +10,13 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hmac::{Hmac, Mac};
 use kiln_ci_core::forge_projection::{
     AdmittedCandidate, BindingRefusal, CommitState, DeliveryChannel, EnqueueOutcome, ForgeKind,
-    LaneAdvance, OutboxLimits, ProjectedRevisionKind, RepositoryKey, RetryPolicy, RevisionSha,
-    StatusContext, StatusOutbox, StatusUpdate,
+    LaneAdvance, OutboxLimits, ProjectedRevisionKind, RepositoryKey, StatusOutbox, StatusUpdate,
 };
+use kiln_forge_shell::test_suites::fixtures as fx;
+use kiln_provider_api::{PortFailure, PortResult};
 use kiln_types::ContentId;
-use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
-use sha2::Sha256;
 
 use crate::events::{DeliveryHeaders, EventPolicy, VerifiedEvent, admit_event};
 use crate::outbox::{
@@ -36,41 +34,19 @@ const RUN: &str = "ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
 const API_BASE: &str = "https://git.example.com/api/v1";
 
 fn policy() -> EventPolicy {
-    EventPolicy {
-        owner: "octocat".into(),
-        repository: "hello-world".into(),
-        repository_id: 1296269,
-        allow_fork_pull_requests: false,
-        untrusted_pull_requests: Default::default(),
-    }
+    fx::octocat_event_policy()
 }
 
 fn push_body(revision: char, reference: &str) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({
-        "repository": {"id": 1296269, "name": "Hello-World", "full_name": "octocat/Hello-World", "owner": {"login": "octocat"}},
-        "ref": reference,
-        "after": revision.to_string().repeat(40),
-        "deleted": false
-    }))
-    .unwrap_or_default()
+    fx::octocat_push_body(revision, reference)
 }
 
 fn signature(body: &[u8], secret: &[u8]) -> String {
-    let mut mac = Hmac::<Sha256>::new_from_slice(secret).unwrap_or_else(|_| unreachable!());
-    mac.update(body);
-    mac.finalize()
-        .into_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    fx::hmac_sha256_hex(body, secret, false)
 }
 
 fn headers(signature: String, delivery: u64) -> DeliveryHeaders {
-    DeliveryHeaders {
-        delivery: format!("00000000-0000-4000-8000-{delivery:012x}"),
-        event: "push".into(),
-        signature,
-    }
+    fx::push_headers_with_signature(signature, delivery)
 }
 
 fn verified(revision: char, reference: &str, delivery: u64) -> VerifiedEvent {
@@ -84,37 +60,19 @@ fn verified(revision: char, reference: &str, delivery: u64) -> VerifiedEvent {
 }
 
 fn repository() -> RepositoryKey {
-    RepositoryKey::parse("octocat/hello-world").unwrap_or_else(|_| unreachable!())
-}
-
-fn revision(character: char) -> RevisionSha {
-    RevisionSha::parse(&character.to_string().repeat(40)).unwrap_or_else(|_| unreachable!())
+    fx::octocat_repository_key()
 }
 
 fn admitted(character: char, kind: ProjectedRevisionKind, generation: u64) -> AdmittedCandidate {
-    AdmittedCandidate {
-        forge: ForgeKind::Gitea,
-        repository: repository(),
-        revision: revision(character),
-        candidate_id: format!("candidate-{character}"),
-        kind,
-        generation,
-    }
+    fx::admitted_candidate(ForgeKind::Gitea, character, kind, generation)
 }
 
 fn limits() -> OutboxLimits {
-    OutboxLimits {
-        max_entries: 16,
-        retry: RetryPolicy {
-            base_delay_ms: 1_000,
-            max_delay_ms: 8_000,
-            max_attempts: 3,
-        },
-    }
+    fx::default_outbox_limits()
 }
 
 fn outbox() -> StatusOutbox {
-    StatusOutbox::new(limits()).unwrap_or_else(|_| unreachable!())
+    fx::default_status_outbox()
 }
 
 fn status_update(
@@ -123,22 +81,11 @@ fn status_update(
     sequence: u64,
     state: CommitState,
 ) -> StatusUpdate {
-    StatusUpdate::for_binding(
-        binding,
-        StatusContext::parse(context).unwrap_or_else(|_| unreachable!()),
-        sequence,
-        state,
-        "Kiln exact revision",
-        RUN,
-    )
-    .unwrap_or_else(|_| unreachable!())
+    fx::make_status_update(binding, context, sequence, state, RUN)
 }
 
 fn retryable(code: &str) -> PortFailure {
-    PortFailure::Retryable(InfrastructureFailure {
-        code: code.into(),
-        message: "scripted".into(),
-    })
+    fx::scripted_retryable(code)
 }
 
 #[derive(Debug, Default)]
@@ -173,7 +120,13 @@ fn gitea_webhook_hmac_is_authenticated_on_its_own_terms() {
     let body = push_body('a', "refs/heads/main");
     // Bare hex (Gitea's native form) and the `sha256=` form both verify.
     assert!(matches!(
-        admit_event(&policy(), &headers(signature(&body, SECRET), 1), &body, SECRET, 65_536),
+        admit_event(
+            &policy(),
+            &headers(signature(&body, SECRET), 1),
+            &body,
+            SECRET,
+            65_536
+        ),
         Ok(Some(_))
     ));
     assert!(matches!(
@@ -187,26 +140,53 @@ fn gitea_webhook_hmac_is_authenticated_on_its_own_terms() {
         Ok(Some(_))
     ));
     // Foreign secrets, SHA-1 signatures and tampered bodies are refused.
-    assert!(admit_event(&policy(), &headers(signature(&body, b"other"), 3), &body, SECRET, 65_536).is_err());
-    assert!(admit_event(
-        &policy(),
-        &headers(format!("sha1={}", signature(&body, SECRET)), 4),
-        &body,
-        SECRET,
-        65_536
-    )
-    .is_err());
+    assert!(
+        admit_event(
+            &policy(),
+            &headers(signature(&body, b"other"), 3),
+            &body,
+            SECRET,
+            65_536
+        )
+        .is_err()
+    );
+    assert!(
+        admit_event(
+            &policy(),
+            &headers(format!("sha1={}", signature(&body, SECRET)), 4),
+            &body,
+            SECRET,
+            65_536
+        )
+        .is_err()
+    );
     let tampered = push_body('b', "refs/heads/main");
-    assert!(admit_event(&policy(), &headers(signature(&body, SECRET), 5), &tampered, SECRET, 65_536).is_err());
+    assert!(
+        admit_event(
+            &policy(),
+            &headers(signature(&body, SECRET), 5),
+            &tampered,
+            SECRET,
+            65_536
+        )
+        .is_err()
+    );
 }
 
 #[test]
 fn gitea_hints_bind_only_admitted_candidates_without_branch_trust() {
     let event = verified('a', "refs/heads/main", 1);
-    let candidates = [admitted('a', ProjectedRevisionKind::PullRequestHead { number: 4 }, 1)];
+    let candidates = [admitted(
+        'a',
+        ProjectedRevisionKind::PullRequestHead { number: 4 },
+        1,
+    )];
     let binding = bind_event(&event, &candidates).unwrap_or_else(|_| unreachable!());
     assert_eq!(binding.forge, ForgeKind::Gitea);
-    assert_eq!(binding.kind, ProjectedRevisionKind::PullRequestHead { number: 4 });
+    assert_eq!(
+        binding.kind,
+        ProjectedRevisionKind::PullRequestHead { number: 4 }
+    );
     assert_eq!(
         bind_event(&verified('c', "refs/heads/main", 2), &candidates),
         Err(BindError::Refused(BindingRefusal::Unadmitted))
@@ -224,8 +204,16 @@ fn gitea_hints_bind_only_admitted_candidates_without_branch_trust() {
 
 #[test]
 fn gitea_replay_force_push_and_429_converge_to_exact_status() {
-    let old = [admitted('a', ProjectedRevisionKind::PullRequestHead { number: 4 }, 1)];
-    let new = [admitted('b', ProjectedRevisionKind::PullRequestHead { number: 4 }, 2)];
+    let old = [admitted(
+        'a',
+        ProjectedRevisionKind::PullRequestHead { number: 4 },
+        1,
+    )];
+    let new = [admitted(
+        'b',
+        ProjectedRevisionKind::PullRequestHead { number: 4 },
+        2,
+    )];
     let mut outbox = outbox();
     let mut port = ScriptedPort::default();
     port.failures.push(retryable("gitea_status_rate_limit"));
@@ -236,16 +224,22 @@ fn gitea_replay_force_push_and_429_converge_to_exact_status() {
         let binding = bind_event(&verified('a', "refs/heads/topic", 9), &old)
             .unwrap_or_else(|_| unreachable!());
         let outcome = outbox.enqueue(status_update(&binding, "kiln/ci", 1, CommitState::Pending));
-        assert!(matches!(outcome, EnqueueOutcome::Accepted | EnqueueOutcome::Duplicate));
+        assert!(matches!(
+            outcome,
+            EnqueueOutcome::Accepted | EnqueueOutcome::Duplicate
+        ));
     }
     // 429 on the first attempt opens a forge-wide window.
     let first = drain(&mut outbox, &mut sink, 5_000, 8);
     assert_eq!((first.attempted, first.retrying), (1, 1));
-    assert_eq!(outbox.rate_limited_until(ForgeKind::Gitea, 5_000), Some(6_000));
+    assert_eq!(
+        outbox.rate_limited_until(ForgeKind::Gitea, 5_000),
+        Some(6_000)
+    );
 
     // Force push while rate limited: the old pending entry is dropped.
-    let new_binding = bind_event(&verified('b', "refs/heads/topic", 10), &new)
-        .unwrap_or_else(|_| unreachable!());
+    let new_binding =
+        bind_event(&verified('b', "refs/heads/topic", 10), &new).unwrap_or_else(|_| unreachable!());
     assert_eq!(
         outbox.advance_lane(
             ForgeKind::Gitea,
@@ -256,15 +250,30 @@ fn gitea_replay_force_push_and_429_converge_to_exact_status() {
         ),
         LaneAdvance::Advanced { dropped: 1 }
     );
-    let old_binding = bind_event(&verified('a', "refs/heads/topic", 9), &old)
-        .unwrap_or_else(|_| unreachable!());
+    let old_binding =
+        bind_event(&verified('a', "refs/heads/topic", 9), &old).unwrap_or_else(|_| unreachable!());
     assert_eq!(
-        outbox.enqueue(status_update(&old_binding, "kiln/ci", 7, CommitState::Success)),
+        outbox.enqueue(status_update(
+            &old_binding,
+            "kiln/ci",
+            7,
+            CommitState::Success
+        )),
         EnqueueOutcome::Superseded
     );
-    let _pending = outbox.enqueue(status_update(&new_binding, "kiln/ci", 1, CommitState::Pending));
+    let _pending = outbox.enqueue(status_update(
+        &new_binding,
+        "kiln/ci",
+        1,
+        CommitState::Pending,
+    ));
     assert!(matches!(
-        outbox.enqueue(status_update(&new_binding, "kiln/ci", 2, CommitState::Success)),
+        outbox.enqueue(status_update(
+            &new_binding,
+            "kiln/ci",
+            2,
+            CommitState::Success
+        )),
         EnqueueOutcome::Coalesced { .. }
     ));
     assert_eq!(drain(&mut outbox, &mut sink, 5_500, 8).attempted, 0);
@@ -436,11 +445,23 @@ fn real_gitea_client_429_is_retried_after_backoff_and_converges() {
     assert_eq!(drain(&mut outbox, &mut sink, 500, 8).attempted, 0);
     assert_eq!(drain(&mut outbox, &mut sink, 1_000, 8).delivered, 1);
     assert!(server.join().is_ok());
-    let requests = requests.lock().map(|guard| guard.clone()).unwrap_or_default();
+    let requests = requests
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
     assert_eq!(requests.len(), 2);
-    assert!(requests.iter().all(|request| request.starts_with(
-        &format!("POST /repos/octocat/hello-world/statuses/{} ", "a".repeat(40))
-    )));
-    assert!(requests.last().is_some_and(|request| request.contains("\"state\":\"success\"")));
-    assert!(requests.iter().all(|request| request.contains("Authorization: token fixture-token")));
+    assert!(requests.iter().all(|request| request.starts_with(&format!(
+        "POST /repos/octocat/hello-world/statuses/{} ",
+        "a".repeat(40)
+    ))));
+    assert!(
+        requests
+            .last()
+            .is_some_and(|request| request.contains("\"state\":\"success\""))
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.contains("Authorization: token fixture-token"))
+    );
 }

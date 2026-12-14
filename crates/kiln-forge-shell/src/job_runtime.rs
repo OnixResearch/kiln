@@ -906,6 +906,295 @@ pub fn fixture_argument<'a>(
     }
 }
 
+/// Define the forge-adapter Git source acquisition, bounded checkout
+/// materialization, supervised job entry points, and signal-aware CLI runner.
+///
+/// The caller provides the platform-specific [`SupervisorTransport`] and
+/// file-permission setter so `kiln-forge-shell` stays portable and free of
+/// Unix-only imports.
+#[macro_export]
+macro_rules! define_forge_job_git_runtime {
+    (
+        schema: $schema:expr,
+        profile_ty: $profile_ty:ty,
+        provider_id: $provider_id:literal,
+        transport: $transport:expr,
+        remote_url: |$url_profile:ident| $remote_url:block,
+        set_file_mode: |$mode_file:ident, $is_exec:ident| $set_mode:block $(,)?
+    ) => {
+        pub fn admit_job_profile(profile: &$profile_ty) -> kiln_provider_api::PortResult<()> {
+            $crate::job_runtime::admit_job_profile(profile)
+        }
+
+        pub fn admit_source_context(
+            profile: &$profile_ty,
+            provider: &str,
+            repository: &str,
+            revision: &str,
+        ) -> kiln_provider_api::PortResult<kiln_ci_core::forge_adapter::SourceContext> {
+            $crate::job_runtime::admit_source_context(profile, provider, repository, revision)
+        }
+
+        // The digest covers the original bounded bytes, not a JSON reserialization.
+        pub fn load_job_profile(
+            path: &std::path::Path,
+            identity: &str,
+        ) -> kiln_provider_api::PortResult<$profile_ty> {
+            $crate::job_runtime::load_job_profile(path, identity)
+        }
+
+        fn job_io() -> kiln_provider_api::PortFailure {
+            $crate::job_runtime::job_io(&$schema)
+        }
+
+        fn source_failure() -> kiln_provider_api::PortFailure {
+            $crate::job_runtime::source_failure(&$schema)
+        }
+
+        // This child is the only network owner. Its parent can enforce a hard deadline
+        // even while libgit2 is blocked in DNS, TLS, or a remote read.
+        fn acquire_source(
+            profile: &$profile_ty,
+            revision: &str,
+            root: &std::path::Path,
+            fixture: Option<&std::path::Path>,
+            secret: Option<$crate::ResolvedSecret>,
+        ) -> kiln_provider_api::PortResult<kiln_types::ContentId> {
+            let url: String = {
+                let $url_profile = profile;
+                $remote_url
+            };
+            let mut init = git2::RepositoryInitOptions::new();
+            init.bare(true).external_template(false);
+            let repository = git2::Repository::init_opts(root.join("objects"), &init)
+                .map_err(|_| source_failure())?;
+            // A newly created repository needs no external configuration. Fail closed
+            // rather than honor system URL rewrites, helpers, proxies or TLS overrides.
+            let config = repository.config().map_err(|_| source_failure())?;
+            let mut entries = config.entries(None).map_err(|_| source_failure())?;
+            while let Some(entry) = entries.next() {
+                let entry = entry.map_err(|_| source_failure())?;
+                if entry.level() != git2::ConfigLevel::Local
+                    || !matches!(
+                        entry.name(),
+                        Ok("core.repositoryformatversion"
+                            | "core.filemode"
+                            | "core.bare"
+                            | "core.logallrefupdates")
+                    )
+                {
+                    return Err(source_failure());
+                }
+            }
+            drop(entries);
+            drop(config);
+            let mut callbacks = git2::RemoteCallbacks::new();
+            callbacks.transfer_progress(|progress| {
+                progress.received_bytes() <= profile.maximum_transfer_bytes
+            });
+            callbacks.credentials(|requested_url, _, allowed| {
+                if requested_url != url
+                    || !allowed.contains(git2::CredentialType::USER_PASS_PLAINTEXT)
+                {
+                    return Err(git2::Error::from_str("source authentication denied"));
+                }
+                match secret.as_ref() {
+                    Some(token) => git2::Cred::userpass_plaintext(
+                        "x-access-token",
+                        token
+                            .as_str_for($schema.prefix)
+                            .map_err(|_| git2::Error::from_str("source authentication denied"))?,
+                    ),
+                    None => Err(git2::Error::from_str("source authentication unavailable")),
+                }
+            });
+            let mut options = git2::FetchOptions::new();
+            options.remote_callbacks(callbacks);
+            options.follow_redirects(git2::RemoteRedirect::None);
+            options.download_tags(git2::AutotagOption::None);
+            if fixture.is_none() {
+                options.depth(1);
+            }
+            let fixture_url = fixture.and_then(std::path::Path::to_str);
+            let selected_url = fixture_url.unwrap_or(&url);
+            let mut remote = repository
+                .remote_anonymous(selected_url)
+                .map_err(|_| source_failure())?;
+            remote
+                .fetch(&[revision], Some(&mut options), None)
+                .map_err(|_| source_failure())?;
+            drop(remote);
+            drop(options);
+            drop(secret);
+            // No remote is saved and credentials never reach the checkout or command.
+            prepare_checkout(profile, revision, &repository, &root.join("checkout"))
+        }
+
+        fn prepare_checkout(
+            profile: &$profile_ty,
+            revision: &str,
+            repository: &git2::Repository,
+            checkout: &std::path::Path,
+        ) -> kiln_provider_api::PortResult<kiln_types::ContentId> {
+            let oid = git2::Oid::from_str(revision).map_err(|_| source_failure())?;
+            let commit = repository.find_commit(oid).map_err(|_| source_failure())?;
+            if commit.id().to_string() != revision {
+                return Err(source_failure());
+            }
+            let provider = kiln_types::ProviderProfileId::new($provider_id)?;
+            let adapter = kiln_adapter_git::LocalGitAdapter::new(
+                repository.path().to_path_buf(),
+                revision.to_owned(),
+                kiln_adapter_git::GitSourceProfile::pinned_local(
+                    provider.clone(),
+                    profile.snapshot_limits.clone(),
+                ),
+            )?;
+            let resolution = kiln_adapter_git::resolve_and_acquire(&adapter, provider)
+                .map_err(|_| source_failure())?;
+            // Verify all filesystem-specific restrictions before writing any source.
+            let tree = commit.tree().map_err(|_| source_failure())?;
+            validate_checkout_tree(repository, &tree, 0, profile.snapshot_limits.max_path_bytes)?;
+            std::fs::create_dir(checkout).map_err(|_| job_io())?;
+            materialize_tree(repository, &tree, checkout)?;
+            Ok(resolution.canonical_tree)
+        }
+
+        fn validate_checkout_tree(
+            repository: &git2::Repository,
+            tree: &git2::Tree<'_>,
+            prefix_bytes: usize,
+            maximum_path_bytes: usize,
+        ) -> kiln_provider_api::PortResult<()> {
+            for entry in tree {
+                let name = entry.name().map_err(|_| source_failure())?;
+                let path_bytes = prefix_bytes
+                    .checked_add(name.len())
+                    .ok_or_else(source_failure)?;
+                if path_bytes > maximum_path_bytes
+                    || name.eq_ignore_ascii_case(".git")
+                    || name.is_empty()
+                    || name == "."
+                    || name == ".."
+                    || name.contains(['/', '\\', '\0'])
+                {
+                    return Err(source_failure());
+                }
+                match entry.filemode() {
+                    0o040_000 => {
+                        let child = repository
+                            .find_tree(entry.id())
+                            .map_err(|_| source_failure())?;
+                        validate_checkout_tree(
+                            repository,
+                            &child,
+                            path_bytes.checked_add(1).ok_or_else(source_failure)?,
+                            maximum_path_bytes,
+                        )?;
+                    }
+                    0o100_644 | 0o100_755 => {}
+                    // Symlinks and gitlinks are not materialized: they could escape the
+                    // owned checkout or require a second, unadmitted source acquisition.
+                    _ => return Err(source_failure()),
+                }
+            }
+            Ok(())
+        }
+
+        fn materialize_tree(
+            repository: &git2::Repository,
+            tree: &git2::Tree<'_>,
+            destination: &std::path::Path,
+        ) -> kiln_provider_api::PortResult<()> {
+            use std::io::Write as _;
+            for entry in tree {
+                let path = destination.join(entry.name().map_err(|_| source_failure())?);
+                if entry.filemode() == 0o040_000 {
+                    std::fs::create_dir(&path).map_err(|_| job_io())?;
+                    let child = repository
+                        .find_tree(entry.id())
+                        .map_err(|_| source_failure())?;
+                    materialize_tree(repository, &child, &path)?;
+                } else {
+                    let blob = repository
+                        .find_blob(entry.id())
+                        .map_err(|_| source_failure())?;
+                    let mut file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)
+                        .map_err(|_| job_io())?;
+                    file.write_all(blob.content()).map_err(|_| job_io())?;
+                    let is_executable = entry.filemode() == 0o100_755;
+                    let mode_result: std::io::Result<()> = {
+                        let $mode_file = &file;
+                        let $is_exec = is_executable;
+                        $set_mode
+                    };
+                    mode_result.map_err(|_| job_io())?;
+                }
+            }
+            Ok(())
+        }
+
+        pub fn run_job(
+            profile: &$profile_ty,
+            context: &kiln_ci_core::forge_adapter::SourceContext,
+        ) -> kiln_provider_api::PortResult<kiln_ci_core::forge_adapter::JobOutcome> {
+            $crate::job_runtime::supervised_job(
+                &$transport,
+                profile,
+                context,
+                None,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+        }
+
+        pub fn run_job_with_cancellation(
+            profile: &$profile_ty,
+            context: &kiln_ci_core::forge_adapter::SourceContext,
+            cancellation: &std::sync::atomic::AtomicBool,
+        ) -> kiln_provider_api::PortResult<kiln_ci_core::forge_adapter::JobOutcome> {
+            $crate::job_runtime::supervised_job(&$transport, profile, context, None, cancellation)
+        }
+
+        // Fixed diagnostics only: neither Git/library errors nor process output is logged.
+        pub fn cli_main() -> i32 {
+            let cancellation = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut registrations = Vec::new();
+            for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+                match signal_hook::flag::register(signal, cancellation.clone()) {
+                    Ok(id) => registrations.push(id),
+                    Err(_) => {
+                        for id in registrations {
+                            signal_hook::low_level::unregister(id);
+                        }
+                        eprintln!("{} job failed", $schema.display_name);
+                        return 1;
+                    }
+                }
+            }
+            let result = $crate::job_runtime::cli(
+                &$transport,
+                std::env::args_os().skip(1).collect(),
+                cfg!(feature = "protocol-fixtures"),
+                &cancellation,
+                acquire_source,
+            );
+            for id in registrations {
+                signal_hook::low_level::unregister(id);
+            }
+            match result {
+                Ok(code) => code,
+                Err(_) => {
+                    eprintln!("{} job failed", $schema.display_name);
+                    1
+                }
+            }
+        }
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use serde::{Deserialize, Serialize};

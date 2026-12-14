@@ -7,21 +7,20 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use hmac::{Hmac, Mac};
+use hmac::Mac;
 use kiln_ci_core::domain::Outcome;
+use kiln_ci_core::workflow::WorkflowEffectClass;
+use kiln_forge_shell::test_suites::fixtures as fx;
 use kiln_impl_core::{AcceptanceObligation, Enrollment, TerminalPolicy, WorkBudget};
-use kiln_ci_core::provider::CapabilityProfile;
-use kiln_types::{ContentId, EffectId, ExternalRef};
-use kiln_ci_core::workflow::*;
 use kiln_implementer::{DeliveryQueue, Implementer};
-use kiln_provider_api::{PortResult, WorkflowPort};
-use sha2::Sha256;
+use kiln_provider_api::PortResult;
+use kiln_types::ContentId;
 use tempfile::TempDir;
 
 use crate::events::{DeliveryHeaders, EventPolicy, VerifiedEvent, admit_event};
 use crate::implementation::ImplementationIssuePolicy;
 use crate::profile::*;
-use crate::secret::{ResolvedSecret, SecretReference};
+use crate::secret::ResolvedSecret;
 use crate::server::open_store;
 use crate::service::{GithubService, RunPhase, plan_event};
 use crate::status::*;
@@ -126,27 +125,14 @@ pub(crate) fn read_http_request(stream: &mut TcpStream) -> String {
 }
 
 fn hash(character: char) -> ContentId {
-    ContentId::from_blake3_hex(character.to_string().repeat(64)).unwrap_or_else(|_| unreachable!())
+    fx::repeat_content_id(character)
 }
 
 fn config(root: &TempDir) -> GithubConfig {
-    let secret = SecretReference {
-        program_path: "/bin/sh".into(),
-        program_blake3: "a".repeat(64),
-        project_root: root.path().to_path_buf(),
-        profile: "tests".to_string(),
-        provider: None,
-        secret_key: "WEBHOOK_SECRET".to_string(),
-    };
+    let secret = fx::fixture_secret_reference(root.path());
     GithubConfig {
         schema: GITHUB_PROFILE_SCHEMA.to_string(),
-        event_policy: EventPolicy {
-            owner: "octocat".into(),
-            repository: "hello-world".into(),
-            repository_id: 1296269,
-            allow_fork_pull_requests: false,
-            untrusted_pull_requests: Default::default(),
-        },
+        event_policy: fx::octocat_event_policy(),
         listen_address: "127.0.0.1:19091".parse().unwrap_or_else(|_| unreachable!()),
         webhook_path: "/github/webhook".into(),
         replay_database_path: root.path().join("github.sqlite"),
@@ -184,10 +170,7 @@ fn config(root: &TempDir) -> GithubConfig {
                 read_deadline_milliseconds: 500,
                 write_deadline_milliseconds: 500,
             },
-            adapter_limits: AdapterLimits {
-                maximum_request_bytes: 65536,
-                maximum_response_bytes: 65536,
-            },
+            adapter_limits: fx::fixture_adapter_limits(),
             policy_id: "github-ci-v1".into(),
             provider_profile_id: "lattice-v1".into(),
             platform: "linux-x86_64".into(),
@@ -199,41 +182,19 @@ fn config(root: &TempDir) -> GithubConfig {
                 operation_identity: hash('b').as_str().into(),
             }],
             edges: Vec::new(),
-            controls: WorkflowControls {
-                cancel: true,
-                pause: false,
-                resume: false,
-            },
-            bounds: WorkflowBounds {
-                max_nodes: 4,
-                max_edges: 4,
-                max_log_references: 4,
-                max_log_read_bytes: 1024,
-                max_total_log_bytes: 4096,
-            },
+            controls: fx::fixture_workflow_controls(),
+            bounds: fx::fixture_workflow_bounds(),
         },
         non_claims: REQUIRED_NON_CLAIMS.map(str::to_string).to_vec(),
     }
 }
 
 fn body(revision: char) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({"repository":{"id":1296269,"name":"Hello-World","full_name":"octocat/Hello-World","owner":{"login":"octocat"}},"ref":"refs/heads/main","after":revision.to_string().repeat(40),"deleted":false})).unwrap_or_else(|_| unreachable!())
+    fx::octocat_push_body(revision, "refs/heads/main")
 }
 
 fn headers(bytes: &[u8], delivery: u64) -> DeliveryHeaders {
-    let mut mac = Hmac::<Sha256>::new_from_slice(SECRET).unwrap_or_else(|_| unreachable!());
-    mac.update(bytes);
-    let signature = mac
-        .finalize()
-        .into_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    DeliveryHeaders {
-        delivery: format!("00000000-0000-4000-8000-{delivery:012x}"),
-        event: "push".into(),
-        signature: format!("sha256={signature}"),
-    }
+    fx::signed_push_headers(bytes, SECRET, delivery, true)
 }
 
 fn event(admitted: &AdmittedGithubConfig, revision: char, delivery: u64) -> VerifiedEvent {
@@ -252,157 +213,11 @@ fn event(admitted: &AdmittedGithubConfig, revision: char, delivery: u64) -> Veri
     }
 }
 
-#[derive(Debug, Default)]
-struct Remote {
-    dispatches: usize,
-    recoveries: usize,
-    plan: Option<WorkflowEffectPlan>,
-}
-
-#[derive(Debug)]
-struct Workflow {
-    profile: CapabilityProfile,
-    remote: Arc<Mutex<Remote>>,
-    ambiguous: bool,
-    stale: bool,
-    unavailable: bool,
-}
-
-fn observation(plan: &WorkflowEffectPlan, completed: bool, sequence: u64) -> WorkflowObservation {
-    let reference = |kind: &str| {
-        ExternalRef::new("lattice", kind, "fixture").unwrap_or_else(|_| unreachable!())
-    };
-    WorkflowObservation {
-        effect_id: plan.effect_id.clone(),
-        attempt_id: plan.attempt_id.clone(),
-        candidate_id: plan.candidate_id.clone(),
-        pipeline_revision_id: plan.pipeline_revision_id.clone(),
-        workflow_policy_id: plan.workflow_policy_id.clone(),
-        provider_profile: plan.provider_profile.clone(),
-        idempotency_key: plan.idempotency_key.clone(),
-        workflow: reference("workflow"),
-        execution: reference("execution"),
-        sequence,
-        state: if completed {
-            WorkflowState::Completed
-        } else {
-            WorkflowState::Accepted
-        },
-        terminal: completed,
-        successful: completed,
-        outcome: if completed {
-            Outcome::Success
-        } else {
-            Outcome::Pending
-        },
-        nodes: plan
-            .nodes
-            .iter()
-            .map(|node| WorkflowNodeObservation {
-                node_id: node.id.clone(),
-                state: if completed {
-                    WorkflowNodeState::Completed
-                } else {
-                    WorkflowNodeState::Pending
-                },
-                terminal: completed,
-                successful: completed,
-                adapter: reference("adapter"),
-                receipt: completed.then(|| reference("receipt")),
-            })
-            .collect(),
-        logs: Vec::new(),
-        receipt: completed.then(|| reference("receipt")),
-    }
-}
-
-impl WorkflowPort for Workflow {
-    fn profile(&self) -> &CapabilityProfile {
-        &self.profile
-    }
-    fn dispatch(&mut self, plan: &WorkflowEffectPlan) -> PortResult<WorkflowObservation> {
-        let mut remote = self.remote.lock().unwrap_or_else(|_| unreachable!());
-        remote.dispatches += 1;
-        remote.plan = Some(plan.clone());
-        if self.ambiguous {
-            return Err(crate::infrastructure(
-                "fixture_recovery_unavailable",
-                "Immediate recovery failed after an accepted dispatch",
-            ));
-        }
-        Ok(observation(plan, false, if self.stale { 10 } else { 0 }))
-    }
-    fn recover_dispatch(&mut self, plan: &WorkflowEffectPlan) -> PortResult<WorkflowObservation> {
-        let mut remote = self.remote.lock().unwrap_or_else(|_| unreachable!());
-        remote.recoveries += 1;
-        if self.unavailable || remote.plan.is_none() {
-            return Err(crate::infrastructure(
-                "fixture_recovery_unavailable",
-                "Recovery is unavailable",
-            ));
-        }
-        Ok(observation(plan, false, 0))
-    }
-    fn observe(&mut self, _: &EffectId) -> PortResult<WorkflowObservation> {
-        let remote = self.remote.lock().unwrap_or_else(|_| unreachable!());
-        let plan = remote.plan.as_ref().unwrap_or_else(|| unreachable!());
-        Ok(observation(plan, true, if self.stale { 9 } else { 1 }))
-    }
-    fn reconcile(&mut self, effect: &EffectId) -> PortResult<WorkflowObservation> {
-        self.observe(effect)
-    }
-    fn control(&mut self, _: &WorkflowControlRequest) -> PortResult<WorkflowObservation> {
-        Err(crate::domain(
-            "fixture_control",
-            "test",
-            "Not selected by this fixture",
-        ))
-    }
-    fn read_log(&mut self, _: &WorkflowLogReadRequest) -> PortResult<WorkflowLogChunk> {
-        Err(crate::domain(
-            "fixture_log",
-            "test",
-            "Not selected by this fixture",
-        ))
-    }
-}
-
-#[derive(Debug, Default)]
-struct Publisher {
-    plans: Vec<StatusPlan>,
-    lose_response: bool,
-    posts: usize,
-    reads: usize,
-}
-impl StatusPort for Publisher {
-    fn publish(&mut self, plan: &StatusPlan) -> PortResult<Publication> {
-        self.posts += 1;
-        self.plans.push(plan.clone());
-        if self.lose_response {
-            return Err(kiln_provider_api::PortFailure::Unknown(
-                kiln_provider_api::InfrastructureFailure {
-                    code: "fixture_lost_response".into(),
-                    message: "Status response was lost".into(),
-                },
-            ));
-        }
-        Ok(Publication {
-            status_id: self.posts as u64,
-            request_identity: request_identity(plan)?,
-        })
-    }
-    fn reconcile(&mut self, plan: &StatusPlan) -> PortResult<Option<Publication>> {
-        self.reads += 1;
-        Ok(self
-            .plans
-            .iter()
-            .position(|written| written == plan)
-            .map(|index| Publication {
-                status_id: (index + 1) as u64,
-                request_identity: request_identity(plan).unwrap_or_else(|_| unreachable!()),
-            }))
-    }
-}
+kiln_forge_shell::define_forge_test_doubles!(
+    status_plan: StatusPlan,
+    status_port: StatusPort,
+    request_identity: request_identity,
+);
 
 fn service(
     admitted: &AdmittedGithubConfig,
@@ -1806,7 +1621,9 @@ fn service_outbox_backs_off_on_429_coalesces_pending_to_success_and_persists_acr
 #[test]
 // r[verify kiln.ci.forge.outbox]
 fn service_outbox_suppresses_stale_generation_and_exhausts_5xx_retry_budget() {
-    use kiln_ci_core::forge_projection::{Lane, LaneAdvance, OutboxLimits, RetryPolicy, RevisionSha};
+    use kiln_ci_core::forge_projection::{
+        Lane, LaneAdvance, OutboxLimits, RetryPolicy, RevisionSha,
+    };
     use kiln_provider_api::{InfrastructureFailure, PortFailure};
 
     let root = tempfile::tempdir().unwrap_or_else(|_| unreachable!());

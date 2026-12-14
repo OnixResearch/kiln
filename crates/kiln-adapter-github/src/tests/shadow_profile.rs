@@ -79,12 +79,18 @@ fn production_context_never_carries_a_shadow_policy() {
         shadow_isolation: Some(ShadowIsolationPolicy::reviewed_default()),
         ..production_status()
     };
-    assert_eq!(code(admit_status_config(&mixed)), "github_status_shadow_mixed");
+    assert_eq!(
+        code(admit_status_config(&mixed)),
+        "github_status_shadow_mixed"
+    );
     let other = StatusConfig {
         context: "kiln".into(),
         ..mixed
     };
-    assert_eq!(code(admit_status_config(&other)), "github_status_shadow_mixed");
+    assert_eq!(
+        code(admit_status_config(&other)),
+        "github_status_shadow_mixed"
+    );
 }
 
 #[test]
@@ -136,8 +142,13 @@ fn unisolated_policies_are_rejected_fail_closed() {
 fn status_planning_and_the_client_refuse_unisolated_shadow_configs() {
     let run = ContentId::from_blake3_hex("b".repeat(64)).unwrap_or_else(|_| unreachable!());
     let revision = "a".repeat(40);
-    let plan = plan_status(&shadow_status(), &revision, run.clone(), StatusState::Pending)
-        .unwrap_or_else(|_| unreachable!());
+    let plan = plan_status(
+        &shadow_status(),
+        &revision,
+        run.clone(),
+        StatusState::Pending,
+    )
+    .unwrap_or_else(|_| unreachable!());
     assert_eq!(plan.context, SHADOW);
     assert!(admit_plan_for_config(&shadow_status(), &plan).is_ok());
 
@@ -378,8 +389,8 @@ fn nickel_profile_exports_the_isolated_shadow_profile_and_rust_admits_it() {
     );
     assert!(admit_status_config(&config.status).is_ok());
 
-    let production = export(directory.path(), "production", "")
-        .unwrap_or_else(|error| unreachable!("{error}"));
+    let production =
+        export(directory.path(), "production", "").unwrap_or_else(|error| unreachable!("{error}"));
     let config: GithubConfig =
         serde_json::from_value(production).unwrap_or_else(|error| unreachable!("{error}"));
     assert_eq!(config.status.context, "kiln/ci");
@@ -395,9 +406,7 @@ fn nickel_profile_rejects_unisolated_shadow_profiles() {
     }
     let directory = TempDir::new().unwrap_or_else(|_| unreachable!());
     let shadow = "status_context = \"kiln/ci-shadow\"";
-    let isolated = |change: &str| {
-        format!("{shadow}, shadow_isolation = policy & {{ {change} }}")
-    };
+    let isolated = |change: &str| format!("{shadow}, shadow_isolation = policy & {{ {change} }}");
     let cases: [(&str, String); 9] = [
         ("shadow context without isolation", shadow.to_owned()),
         (

@@ -13,6 +13,7 @@
     )
 )]
 
+pub mod events_runtime;
 pub mod export_store;
 pub mod job_runtime;
 pub mod outbox_store;
@@ -21,6 +22,7 @@ pub mod replay_store;
 pub mod server_runtime;
 pub mod service_runtime;
 pub mod status_runtime;
+pub mod test_suites;
 
 use std::ffi::OsString;
 use std::path::PathBuf;

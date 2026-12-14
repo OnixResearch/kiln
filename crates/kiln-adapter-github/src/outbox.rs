@@ -39,7 +39,7 @@ use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
 
 use crate::domain;
-use crate::events::{EventSelector, VerifiedEvent};
+use crate::events::VerifiedEvent;
 use crate::profile::DATABASE_BUSY_TIMEOUT_MS;
 use crate::status::{StatusPlan, StatusPort};
 
@@ -62,22 +62,7 @@ pub(crate) const OUTBOX_SCHEMA: OutboxStoreSchema = kiln_forge_shell::outbox_sto
 /// # Errors
 /// Rejects events whose identities exceed the core's bounds.
 pub fn source_hint(event: &VerifiedEvent) -> Result<SourceHint, ProjectionError> {
-    let (reference, pull_request) = match event.selector() {
-        EventSelector::Push { reference } => (reference.as_str(), None),
-        EventSelector::PullRequest {
-            number,
-            head_reference,
-            ..
-        } => (head_reference.as_str(), Some(*number)),
-    };
-    SourceHint::new(
-        FORGE,
-        event.repository(),
-        event.revision(),
-        Some(reference),
-        pull_request,
-        event.delivery_id(),
-    )
+    event.core().source_hint(FORGE)
 }
 
 /// Bind an authenticated event to exactly one admitted candidate.
