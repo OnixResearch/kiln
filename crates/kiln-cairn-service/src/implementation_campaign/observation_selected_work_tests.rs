@@ -9,8 +9,8 @@ use kiln_impl_core::selected_work::{
     AdmittedSelectedWork, IntakeProfile, SelectedWorkObservation, SurfaceObservation,
     TransitionKind, bind_attempt,
 };
-use kiln_types::ContentId;
 use kiln_implementer::campaign::{CampaignObservation, CampaignStore};
+use kiln_types::ContentId;
 
 use super::worker_surface;
 
@@ -28,8 +28,22 @@ fn snapshot(name: &str) -> AdmittedSelectedWork {
         .unwrap_or_else(|_| unreachable!())
 }
 
-fn contract() -> CampaignContract {
-    CampaignContract {
+fn inspect(path: &std::path::Path) -> (CampaignState, u64) {
+    CampaignObservation::open(path)
+        .unwrap_or_else(|_| unreachable!())
+        .inspect("selected-work")
+        .unwrap_or_else(|_| unreachable!())
+        .unwrap_or_else(|| unreachable!())
+}
+
+#[test]
+// r[verify kiln.selected_work.completion.scenario.surfaces]
+// r[verify kiln.selected_work.attempts]
+fn worker_inspection_and_ui_carry_one_obligation_projection() {
+    let directory = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let path = directory.path().join("campaign.db");
+    let mut store = CampaignStore::open(&path).unwrap_or_else(|_| unreachable!());
+    let contract = CampaignContract {
         schema: CAMPAIGN_SCHEMA.into(),
         campaign_id: "selected-work".into(),
         revision: 1,
@@ -55,12 +69,21 @@ fn contract() -> CampaignContract {
         parent_budget_id: id('a'),
         agent_definition: id('a'),
         require_one_writer_per_repository: true,
-    }
-}
-
-fn executing(member: &str) -> MemberObservation {
-    MemberObservation {
-        member: member.into(),
+    };
+    let state = store.start(contract).unwrap_or_else(|_| unreachable!());
+    let member = state
+        .contract
+        .members
+        .first()
+        .map(|binding| selector_key(&binding.selector))
+        .unwrap_or_else(|| unreachable!());
+    let version = store
+        .version("selected-work")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let executing = MemberObservation {
+        member: member.clone(),
         stage: MemberStage::Executing,
         enumeration: EnumerationState::Complete,
         source_identity: Some(id('a')),
@@ -92,38 +115,9 @@ fn executing(member: &str) -> MemberObservation {
         reserved_budget: 0,
         unknown_budget: 0,
         cancelled: false,
-    }
-}
-
-fn inspect(path: &std::path::Path) -> (CampaignState, u64) {
-    CampaignObservation::open(path)
-        .unwrap_or_else(|_| unreachable!())
-        .inspect("selected-work")
-        .unwrap_or_else(|_| unreachable!())
-        .unwrap_or_else(|| unreachable!())
-}
-
-#[test]
-// r[verify kiln.selected_work.completion.scenario.surfaces]
-// r[verify kiln.selected_work.attempts]
-fn worker_inspection_and_ui_carry_one_obligation_projection() {
-    let directory = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
-    let path = directory.path().join("campaign.db");
-    let mut store = CampaignStore::open(&path).unwrap_or_else(|_| unreachable!());
-    let state = store.start(contract()).unwrap_or_else(|_| unreachable!());
-    let member = state
-        .contract
-        .members
-        .first()
-        .map(|binding| selector_key(&binding.selector))
-        .unwrap_or_else(|| unreachable!());
-    let version = store
-        .version("selected-work")
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    };
     store
-        .observe("selected-work", version, executing(&member))
+        .observe("selected-work", version, executing)
         .unwrap_or_else(|error| unreachable!("{error}"));
     let planning = snapshot("planning");
     let version = store

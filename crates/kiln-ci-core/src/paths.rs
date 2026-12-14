@@ -5,15 +5,35 @@
 //! whole `**` segment spanning zero or more segments. Matching performs no
 //! allocation and consults no filesystem state or locale rules.
 
+fn has_valid_relative_segments(path: &str, allow_dot: bool) -> bool {
+    !path.is_empty()
+        && !path.contains('\\')
+        && !path.chars().any(char::is_control)
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != ".." && (allow_dot || part != "."))
+}
+
 /// A canonical repository-relative path: non-empty, `/`-separated, without empty,
 /// `.` or `..` segments, backslashes or control characters (including NUL).
 /// A leading `/` yields an empty first segment, so absolute paths are rejected.
 #[must_use]
 pub fn canonical(path: &str) -> bool {
-    !path.is_empty()
-        && !path.contains('\\')
-        && !path.chars().any(char::is_control)
-        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+    has_valid_relative_segments(path, false)
+}
+
+/// A repository-relative directory path: non-empty, `/`-separated, allowing `.`
+/// segments while rejecting empty or `..` segments, leading `/`, backslashes,
+/// and control characters.
+#[must_use]
+pub fn canonical_dir(path: &str) -> bool {
+    has_valid_relative_segments(path, true)
+}
+
+/// A canonical repository-relative path whose byte length is at most `max_bytes`.
+#[must_use]
+pub fn canonical_bounded(path: &str, max_bytes: usize) -> bool {
+    path.len() <= max_bytes && canonical(path)
 }
 
 /// A canonical path usable as a glob: no character classes or alternations, and

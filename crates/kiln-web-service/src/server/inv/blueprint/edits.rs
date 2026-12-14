@@ -101,46 +101,38 @@ pub(super) fn build_feedback_command(
     }
 }
 
-fn map_plan_feedback_error(err: &str) -> crate::engine::ApiResponse {
-    let mapping = [
-        (
-            "implementation_plan_reviewer",
-            403,
-            "implementation_plan_reviewer",
-        ),
-        (
-            "implementation_plan_annotation",
-            400,
-            "plan_feedback_invalid",
-        ),
-        (
-            "implementation_plan_resolution",
-            400,
-            "plan_feedback_invalid",
-        ),
-        (
-            "implementation_plan_review_disabled",
-            409,
-            "implementation_plan_review_disabled",
-        ),
-        (
-            "implementation_plan_revision",
-            409,
-            "implementation_plan_revision",
-        ),
-        (
-            "implementation_plan_missing",
-            409,
-            "implementation_plan_missing",
-        ),
-    ];
-    for (needle, status, code) in mapping {
-        if err.contains(needle) {
-            return crate::server::error_response(status, code);
-        }
-    }
-    crate::server::error_response(503, "implementation_work_unavailable")
-}
+const PLAN_FEEDBACK_ERROR_MAPPING: &[(&str, u16, &str)] = &[
+    (
+        "implementation_plan_reviewer",
+        403,
+        "implementation_plan_reviewer",
+    ),
+    (
+        "implementation_plan_annotation",
+        400,
+        "plan_feedback_invalid",
+    ),
+    (
+        "implementation_plan_resolution",
+        400,
+        "plan_feedback_invalid",
+    ),
+    (
+        "implementation_plan_review_disabled",
+        409,
+        "implementation_plan_review_disabled",
+    ),
+    (
+        "implementation_plan_revision",
+        409,
+        "implementation_plan_revision",
+    ),
+    (
+        "implementation_plan_missing",
+        409,
+        "implementation_plan_missing",
+    ),
+];
 
 pub(super) fn apply_plan_feedback(
     database: &std::path::Path,
@@ -159,7 +151,11 @@ pub(super) fn apply_plan_feedback(
         Err(_) => return crate::server::error_response(503, "implementation_work_unavailable"),
     };
     if let Err(err) = implementer.plan_review(command) {
-        return map_plan_feedback_error(&err);
+        return super::super::map_error_response(
+            &err,
+            PLAN_FEEDBACK_ERROR_MAPPING,
+            (503, "implementation_work_unavailable"),
+        );
     }
     let Ok(feedback) = implementer.plan_feedback(&body.work_id) else {
         return crate::server::error_response(503, "implementation_work_unavailable");

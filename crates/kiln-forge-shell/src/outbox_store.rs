@@ -393,9 +393,10 @@ impl ForgeSqliteOutboxStore {
 }
 
 fn outbox_domain(schema: &OutboxStoreSchema, code_suffix: &str, message: &str) -> PortFailure {
-    domain_err(
-        &format!("{}_outbox_{code_suffix}", schema.prefix),
-        &format!("{}.outbox", schema.prefix),
+    crate::scoped_domain_err(
+        schema.prefix,
+        "outbox",
+        &format!("outbox_{code_suffix}"),
         message,
     )
 }

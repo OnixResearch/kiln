@@ -223,19 +223,33 @@ impl LatticeGuestReconnectPort for MockPorts {
     }
 }
 
+impl MockPorts {
+    fn run_step(&self, step: GuestMoveStepKind) -> Result<StepReply<ContentId>, String> {
+        let (call, lost_cause, confirm) = match step {
+            GuestMoveStepKind::Pause => ("pause", "pause reply lost", '1'),
+            GuestMoveStepKind::Checkpoint => ("checkpoint", "checkpoint reply lost", '2'),
+            GuestMoveStepKind::Transfer => ("transfer", "transfer reply lost", '3'),
+            GuestMoveStepKind::Restore => ("restore", "restore reply lost", '4'),
+            GuestMoveStepKind::RetireSource => ("retire_source", "retire reply lost", '5'),
+            GuestMoveStepKind::Reconnect => ("reconnect", "reconnect reply lost", '6'),
+        };
+        self.calls.borrow_mut().push(call.into());
+        if self.lost_on_step == Some(step) {
+            return Ok(StepReply::LostReply {
+                cause: lost_cause.into(),
+            });
+        }
+        Ok(StepReply::Confirmed(id(confirm)))
+    }
+}
+
 impl GuestRuntimePort for MockPorts {
     fn pause_source(
         &mut self,
         _effect: &GuestMoveEffect,
         _plan: &GuestMovePlan,
     ) -> Result<StepReply<ContentId>, String> {
-        self.calls.borrow_mut().push("pause".into());
-        if self.lost_on_step == Some(GuestMoveStepKind::Pause) {
-            return Ok(StepReply::LostReply {
-                cause: "pause reply lost".into(),
-            });
-        }
-        Ok(StepReply::Confirmed(id('1')))
+        self.run_step(GuestMoveStepKind::Pause)
     }
 
     fn capture_checkpoint(
@@ -243,13 +257,7 @@ impl GuestRuntimePort for MockPorts {
         _effect: &GuestMoveEffect,
         _plan: &GuestMovePlan,
     ) -> Result<StepReply<ContentId>, String> {
-        self.calls.borrow_mut().push("checkpoint".into());
-        if self.lost_on_step == Some(GuestMoveStepKind::Checkpoint) {
-            return Ok(StepReply::LostReply {
-                cause: "checkpoint reply lost".into(),
-            });
-        }
-        Ok(StepReply::Confirmed(id('2')))
+        self.run_step(GuestMoveStepKind::Checkpoint)
     }
 
     fn transfer_checkpoint(
@@ -258,13 +266,7 @@ impl GuestRuntimePort for MockPorts {
         _plan: &GuestMovePlan,
         _checkpoint: &ContentId,
     ) -> Result<StepReply<ContentId>, String> {
-        self.calls.borrow_mut().push("transfer".into());
-        if self.lost_on_step == Some(GuestMoveStepKind::Transfer) {
-            return Ok(StepReply::LostReply {
-                cause: "transfer reply lost".into(),
-            });
-        }
-        Ok(StepReply::Confirmed(id('3')))
+        self.run_step(GuestMoveStepKind::Transfer)
     }
 
     fn restore_destination(
@@ -273,18 +275,13 @@ impl GuestRuntimePort for MockPorts {
         _plan: &GuestMovePlan,
         _grant: &DestinationPlacementGrant,
     ) -> Result<StepReply<ContentId>, String> {
-        self.calls.borrow_mut().push("restore".into());
         if self.fail_restore {
+            self.calls.borrow_mut().push("restore".into());
             return Ok(StepReply::Failed {
                 cause: "destination restore failed".into(),
             });
         }
-        if self.lost_on_step == Some(GuestMoveStepKind::Restore) {
-            return Ok(StepReply::LostReply {
-                cause: "restore reply lost".into(),
-            });
-        }
-        Ok(StepReply::Confirmed(id('4')))
+        self.run_step(GuestMoveStepKind::Restore)
     }
 
     fn retire_source(
@@ -294,13 +291,7 @@ impl GuestRuntimePort for MockPorts {
         _grant: &DestinationPlacementGrant,
         _reconnect: &ReconnectConfirmation,
     ) -> Result<StepReply<ContentId>, String> {
-        self.calls.borrow_mut().push("retire_source".into());
-        if self.lost_on_step == Some(GuestMoveStepKind::RetireSource) {
-            return Ok(StepReply::LostReply {
-                cause: "retire reply lost".into(),
-            });
-        }
-        Ok(StepReply::Confirmed(id('5')))
+        self.run_step(GuestMoveStepKind::RetireSource)
     }
 
     fn read_native_step(

@@ -171,13 +171,7 @@ fn valid_repository(repository: &str) -> bool {
 }
 
 fn valid_relative_dir(path: &str) -> bool {
-    !path.is_empty()
-        && !path.starts_with('/')
-        && !path.contains('\\')
-        && !path.chars().any(char::is_control)
-        && path
-            .split('/')
-            .all(|segment| !segment.is_empty() && segment != "..")
+    paths::canonical_dir(path)
 }
 
 fn valid_relative_file(path: &str) -> bool {

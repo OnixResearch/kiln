@@ -100,24 +100,15 @@ fn observation(member: &str, stage: MemberStage, dependencies: Vec<String>) -> M
 }
 
 fn review() -> HumanDecisionRequest {
-    HumanDecisionRequest {
-        identity: id('e'),
-        kind: DecisionKind::RequiredReview,
-        member: A.into(),
-        work_identity: Some(id('a')),
-        decision_revision: None,
-        policy_identity: id('a'),
-        candidate_identity: Some(id('c')),
-        state: DecisionRequestState::Outstanding,
-        created_ms: 1,
-        question: "review the verified candidate".into(),
-        options: vec!["approve".into(), "reject".into()],
-        recommendation: None,
-        priority: 1,
-        pending_reason: None,
-        resolved_answer: None,
-        active_effort_ms: None,
-    }
+    super::owner_scope_tests::test_decision(
+        id('e'),
+        DecisionKind::RequiredReview,
+        A,
+        Some(id('c')),
+        "review the verified candidate",
+        &["approve", "reject"],
+        None,
+    )
 }
 
 fn current(store: &CampaignStore) -> u64 {

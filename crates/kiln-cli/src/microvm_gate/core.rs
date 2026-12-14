@@ -123,69 +123,74 @@ impl ClosureBootSpec {
     }
 }
 
-/// Validate a NixOS closure store path against prefix, traversal, whitespace,
-/// control-character, and shell-metacharacter invariants.
-pub(crate) fn validate_closure_store_path(path: &str) -> Result<(), BootGateVerdict> {
+/// Shared store-path validator enforcing length, ASCII, allowed prefix,
+/// metacharacter, whitespace/control-byte, and canonical segment invariants.
+pub(crate) fn validate_prefixed_store_path(
+    path: &str,
+    label: &str,
+    max_bytes: usize,
+    allowed_prefixes: &[&str],
+    prefix_requirement: &str,
+    entry_requirement: &str,
+) -> Result<(), String> {
     if path.is_empty() {
-        return Err(BootGateVerdict::InvalidClosurePath {
-            path: path.to_owned(),
-            reason: "closure store path must not be empty".to_owned(),
-        });
+        return Err(format!("{label} must not be empty"));
     }
-    if path.len() > MAX_CLOSURE_PATH_BYTES {
-        return Err(BootGateVerdict::InvalidClosurePath {
-            path: path.to_owned(),
-            reason: format!(
-                "closure store path exceeds maximum length of {MAX_CLOSURE_PATH_BYTES} bytes"
-            ),
-        });
+    if path.len() > max_bytes {
+        return Err(format!(
+            "{label} exceeds maximum length of {max_bytes} bytes"
+        ));
     }
     if !path.is_ascii() {
-        return Err(BootGateVerdict::InvalidClosurePath {
-            path: path.to_owned(),
-            reason: "closure store path must be ASCII".to_owned(),
-        });
+        return Err(format!("{label} must be ASCII"));
     }
-    let Some(remainder) = path.strip_prefix(NIX_STORE_PREFIX) else {
-        return Err(BootGateVerdict::InvalidClosurePath {
-            path: path.to_owned(),
-            reason: format!("closure store path must start with {NIX_STORE_PREFIX}"),
-        });
+    let Some(remainder) = allowed_prefixes
+        .iter()
+        .find_map(|prefix| path.strip_prefix(prefix))
+    else {
+        return Err(format!("{label} {prefix_requirement}"));
     };
     if remainder.is_empty() || remainder.starts_with('/') {
-        return Err(BootGateVerdict::InvalidClosurePath {
-            path: path.to_owned(),
-            reason: "closure store path must name a store entry under /nix/store/".to_owned(),
-        });
+        return Err(format!("{label} {entry_requirement}"));
     }
     for byte in path.bytes() {
         if byte.is_ascii_control() || byte.is_ascii_whitespace() {
-            return Err(BootGateVerdict::InvalidClosurePath {
-                path: path.to_owned(),
-                reason: "closure store path must not contain whitespace or control characters"
-                    .to_owned(),
-            });
+            return Err(format!(
+                "{label} must not contain whitespace or control characters"
+            ));
         }
         if FORBIDDEN_PATH_METACHARS.contains(&byte) {
-            return Err(BootGateVerdict::InvalidClosurePath {
-                path: path.to_owned(),
-                reason: format!(
-                    "closure store path contains forbidden metacharacter '{}'",
-                    char::from(byte)
-                ),
-            });
+            return Err(format!(
+                "{label} contains forbidden metacharacter '{}'",
+                char::from(byte)
+            ));
         }
     }
     for segment in remainder.split('/') {
         if segment.is_empty() || segment == "." || segment == ".." {
-            return Err(BootGateVerdict::InvalidClosurePath {
-                path: path.to_owned(),
-                reason: "closure store path must not contain empty or traversal segments"
-                    .to_owned(),
-            });
+            return Err(format!(
+                "{label} must not contain empty or traversal segments"
+            ));
         }
     }
     Ok(())
+}
+
+/// Validate a NixOS closure store path against prefix, traversal, whitespace,
+/// control-character, and shell-metacharacter invariants.
+pub(crate) fn validate_closure_store_path(path: &str) -> Result<(), BootGateVerdict> {
+    validate_prefixed_store_path(
+        path,
+        "closure store path",
+        MAX_CLOSURE_PATH_BYTES,
+        &[NIX_STORE_PREFIX],
+        &format!("must start with {NIX_STORE_PREFIX}"),
+        "must name a store entry under /nix/store/",
+    )
+    .map_err(|reason| BootGateVerdict::InvalidClosurePath {
+        path: path.to_owned(),
+        reason,
+    })
 }
 
 /// Typed systemd service state observed inside the verification microVM.
@@ -224,19 +229,16 @@ pub(crate) struct SystemdUnitAudit {
 }
 
 impl SystemdUnitAudit {
-    /// Return a sorted, deduplicated list of all failed units across both
-    /// `failed_units` and `observed_units`.
-    #[must_use]
-    pub(crate) fn all_failed_units(&self) -> Vec<String> {
+    fn collect_units(&self, explicit: &[String], target_state: SystemdUnitState) -> Vec<String> {
         let mut units = BTreeSet::new();
-        for name in &self.failed_units {
+        for name in explicit {
             let trimmed = name.trim();
             if !trimmed.is_empty() {
                 units.insert(trimmed.to_owned());
             }
         }
         for unit in &self.observed_units {
-            if matches!(unit.state, SystemdUnitState::Failed) {
+            if unit.state == target_state {
                 let trimmed = unit.name.trim();
                 if !trimmed.is_empty() {
                     units.insert(trimmed.to_owned());
@@ -246,26 +248,18 @@ impl SystemdUnitAudit {
         units.into_iter().collect()
     }
 
+    /// Return a sorted, deduplicated list of all failed units across both
+    /// `failed_units` and `observed_units`.
+    #[must_use]
+    pub(crate) fn all_failed_units(&self) -> Vec<String> {
+        self.collect_units(&self.failed_units, SystemdUnitState::Failed)
+    }
+
     /// Return a sorted, deduplicated list of all `auto-restart` units across
     /// both `auto_restart_units` and `observed_units`.
     #[must_use]
     pub(crate) fn all_auto_restart_units(&self) -> Vec<String> {
-        let mut units = BTreeSet::new();
-        for name in &self.auto_restart_units {
-            let trimmed = name.trim();
-            if !trimmed.is_empty() {
-                units.insert(trimmed.to_owned());
-            }
-        }
-        for unit in &self.observed_units {
-            if matches!(unit.state, SystemdUnitState::AutoRestart) {
-                let trimmed = unit.name.trim();
-                if !trimmed.is_empty() {
-                    units.insert(trimmed.to_owned());
-                }
-            }
-        }
-        units.into_iter().collect()
+        self.collect_units(&self.auto_restart_units, SystemdUnitState::AutoRestart)
     }
 
     /// True iff `unit_name` was observed in `SystemdUnitState::Active`.

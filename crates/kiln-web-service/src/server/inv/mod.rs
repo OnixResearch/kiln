@@ -17,92 +17,27 @@ pub(super) const MAX_REASON_BYTES: usize = 1024;
 
 pub(super) type AdmissionFailure = (u16, &'static str);
 
-pub(super) fn attention_response(
-    request: &crate::server::Request,
-    context: &crate::server::Context<'_>,
-    principal: &crate::access::Principal,
-) -> crate::engine::ApiResponse {
-    self::triage::http::attention_response(request, context, principal)
-}
+pub(super) use self::blueprint::notes::plan_feedback_response;
+pub(super) use self::blueprint::verdict::plan_review_response;
+pub(super) use self::ops::gate::lifecycle_action_response;
+pub(super) use self::ops::settle::reconcile_termination_response;
+pub(super) use self::quota::mutate::admission_policy_response;
+pub(super) use self::quota::report::admission_response;
+pub(super) use self::rollout::db::campaign_response;
+pub(super) use self::rollout::signal::campaign_wake_response;
+pub(super) use self::triage::http::{attention_response, attention_summary_for_event};
 
-pub(super) fn attention_summary_for_event(
-    now_ms: u64,
-    ci_runs: Vec<crate::engine::model::RunView>,
-    ci_repositories: Vec<String>,
-    implementation_work: Option<&std::path::Path>,
-    fleet_cached: Option<&crate::server::CachedFleetData>,
-) -> Option<(String, Vec<u8>)> {
-    self::triage::http::attention_summary_for_event(
-        now_ms,
-        ci_runs,
-        ci_repositories,
-        implementation_work,
-        fleet_cached,
-    )
-}
-
-pub(super) fn reconcile_termination_response(
-    request: &crate::server::Request,
-    context: &crate::server::Context<'_>,
-    principal: &crate::access::Principal,
+pub(super) fn map_error_response(
+    err: &str,
+    mapping: &[(&str, u16, &str)],
+    fallback: AdmissionFailure,
 ) -> crate::engine::ApiResponse {
-    self::ops::settle::reconcile_termination_response(request, context, principal)
-}
-
-pub(super) fn plan_review_response(
-    request: &crate::server::Request,
-    context: &crate::server::Context<'_>,
-    principal: &crate::access::Principal,
-) -> crate::engine::ApiResponse {
-    self::blueprint::verdict::plan_review_response(request, context, principal)
-}
-
-pub(super) fn plan_feedback_response(
-    request: &crate::server::Request,
-    context: &crate::server::Context<'_>,
-    principal: &crate::access::Principal,
-) -> crate::engine::ApiResponse {
-    self::blueprint::notes::plan_feedback_response(request, context, principal)
-}
-
-pub(super) fn admission_response(
-    request: &crate::server::Request,
-    context: &crate::server::Context<'_>,
-    principal: &crate::access::Principal,
-) -> crate::engine::ApiResponse {
-    self::quota::report::admission_response(request, context, principal)
-}
-
-pub(super) fn admission_policy_response(
-    request: &crate::server::Request,
-    context: &crate::server::Context<'_>,
-    principal: &crate::access::Principal,
-) -> crate::engine::ApiResponse {
-    self::quota::mutate::admission_policy_response(request, context, principal)
-}
-
-pub(super) fn lifecycle_action_response(
-    request: &crate::server::Request,
-    context: &crate::server::Context<'_>,
-    principal: &crate::access::Principal,
-) -> crate::engine::ApiResponse {
-    self::ops::gate::lifecycle_action_response(request, context, principal)
-}
-
-pub(super) fn campaign_wake_response(
-    request: &crate::server::Request,
-    context: &crate::server::Context<'_>,
-    principal: &crate::access::Principal,
-) -> crate::engine::ApiResponse {
-    self::rollout::signal::campaign_wake_response(request, context, principal)
-}
-
-pub(super) fn campaign_response(
-    request: &crate::server::Request,
-    context: &crate::server::Context<'_>,
-    principal: &crate::access::Principal,
-) -> crate::engine::ApiResponse {
-    self::rollout::db::campaign_response(request, context, principal)
+    for &(needle, status, code) in mapping {
+        if err.contains(needle) {
+            return crate::server::error_response(status, code);
+        }
+    }
+    crate::server::error_response(fallback.0, fallback.1)
 }
 
 pub(super) const fn no_value<T>() -> Option<T> {

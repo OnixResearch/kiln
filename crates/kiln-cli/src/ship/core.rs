@@ -189,32 +189,45 @@ pub(crate) enum ShipStep {
 }
 
 impl ShipStep {
-    #[must_use]
-    pub(crate) const fn as_str(self) -> &'static str {
+    const fn metadata(self) -> (&'static str, &'static str) {
         match self {
-            Self::VerifyDigest => "verify_digest",
-            Self::VerifyFence => "verify_fence",
-            Self::PushToCasPeers => "push_to_cas_peers",
-            Self::StageBundle => "stage_bundle",
-            Self::AtomicSwap => "atomic_swap",
-            Self::VerifySlo => "verify_slo",
-            Self::EmitReceipt => "emit_receipt",
-            Self::RollbackOnFailure => "rollback_on_failure",
+            Self::VerifyDigest => ("verify_digest", "verify Mantle store bundle BLAKE3 digest"),
+            Self::VerifyFence => (
+                "verify_fence",
+                "verify Kiln claim fence token is active and non-zero",
+            ),
+            Self::PushToCasPeers => (
+                "push_to_cas_peers",
+                "replicate Mantle bundle to configured CAS peers",
+            ),
+            Self::StageBundle => (
+                "stage_bundle",
+                "stage verified bundle into target host staging slot",
+            ),
+            Self::AtomicSwap => (
+                "atomic_swap",
+                "atomically swap live service symlink to staged bundle",
+            ),
+            Self::VerifySlo => ("verify_slo", "probe post-swap service SLO endpoint"),
+            Self::EmitReceipt => (
+                "emit_receipt",
+                "emit deterministic kiln.ship-receipt.v1 JSON receipt",
+            ),
+            Self::RollbackOnFailure => (
+                "rollback_on_failure",
+                "restore previous service generation on any step failure",
+            ),
         }
     }
 
     #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        self.metadata().0
+    }
+
+    #[must_use]
     pub(crate) const fn description(self) -> &'static str {
-        match self {
-            Self::VerifyDigest => "verify Mantle store bundle BLAKE3 digest",
-            Self::VerifyFence => "verify Kiln claim fence token is active and non-zero",
-            Self::PushToCasPeers => "replicate Mantle bundle to configured CAS peers",
-            Self::StageBundle => "stage verified bundle into target host staging slot",
-            Self::AtomicSwap => "atomically swap live service symlink to staged bundle",
-            Self::VerifySlo => "probe post-swap service SLO endpoint",
-            Self::EmitReceipt => "emit deterministic kiln.ship-receipt.v1 JSON receipt",
-            Self::RollbackOnFailure => "restore previous service generation on any step failure",
-        }
+        self.metadata().1
     }
 }
 
@@ -693,74 +706,28 @@ pub(crate) fn validate_args(args: &ShipArgs) -> Result<(), ValidationError> {
 /// or `/var/lib/kiln-mantle/store/`, and forbid traversal, whitespace, control
 /// bytes, and shell metacharacters.
 pub(crate) fn validate_mantle_store_path(path: &str) -> Result<(), ValidationError> {
-    if path.is_empty() {
-        return Err(ValidationError::InvalidStorePath {
-            path: path.to_owned(),
-            reason: "store path must not be empty".to_owned(),
-        });
-    }
-    if path.len() > MAX_STORE_PATH_BYTES {
-        return Err(ValidationError::InvalidStorePath {
-            path: path.to_owned(),
-            reason: format!("store path exceeds maximum length of {MAX_STORE_PATH_BYTES} bytes"),
-        });
-    }
-    if !path.is_ascii() {
-        return Err(ValidationError::InvalidStorePath {
-            path: path.to_owned(),
-            reason: "store path must be ASCII".to_owned(),
-        });
-    }
-    if path.starts_with(NIX_STORE_PREFIX) || path == "/nix/store" {
+    if path.len() <= MAX_STORE_PATH_BYTES
+        && path.is_ascii()
+        && (path.starts_with(NIX_STORE_PREFIX) || path == "/nix/store")
+    {
         return Err(ValidationError::NixStorePathForbidden {
             path: path.to_owned(),
             reason: "kiln ship is Nix-free and forbids /nix/store/ paths; use /mantle/store/ or /var/lib/kiln-mantle/store/"
                 .to_owned(),
         });
     }
-    let Some(remainder) = path
-        .strip_prefix(MANTLE_STORE_PREFIX)
-        .or_else(|| path.strip_prefix(KILN_MANTLE_STORE_PREFIX))
-    else {
-        return Err(ValidationError::InvalidStorePath {
-            path: path.to_owned(),
-            reason: format!(
-                "store path must start with {MANTLE_STORE_PREFIX} or {KILN_MANTLE_STORE_PREFIX}"
-            ),
-        });
-    };
-    if remainder.is_empty() || remainder.starts_with('/') {
-        return Err(ValidationError::InvalidStorePath {
-            path: path.to_owned(),
-            reason: "store path must name a bundle entry under /mantle/store/ or /var/lib/kiln-mantle/store/".to_owned(),
-        });
-    }
-    for byte in path.bytes() {
-        if byte.is_ascii_control() || byte.is_ascii_whitespace() {
-            return Err(ValidationError::InvalidStorePath {
-                path: path.to_owned(),
-                reason: "store path must not contain whitespace or control characters".to_owned(),
-            });
-        }
-        if FORBIDDEN_METACHARS.contains(&byte) {
-            return Err(ValidationError::InvalidStorePath {
-                path: path.to_owned(),
-                reason: format!(
-                    "store path contains forbidden metacharacter '{}'",
-                    char::from(byte)
-                ),
-            });
-        }
-    }
-    for segment in remainder.split('/') {
-        if segment.is_empty() || segment == "." || segment == ".." {
-            return Err(ValidationError::InvalidStorePath {
-                path: path.to_owned(),
-                reason: "store path must not contain empty or traversal segments".to_owned(),
-            });
-        }
-    }
-    Ok(())
+    crate::microvm_gate::core::validate_prefixed_store_path(
+        path,
+        "store path",
+        MAX_STORE_PATH_BYTES,
+        &[MANTLE_STORE_PREFIX, KILN_MANTLE_STORE_PREFIX],
+        &format!("must start with {MANTLE_STORE_PREFIX} or {KILN_MANTLE_STORE_PREFIX}"),
+        "must name a bundle entry under /mantle/store/ or /var/lib/kiln-mantle/store/",
+    )
+    .map_err(|reason| ValidationError::InvalidStorePath {
+        path: path.to_owned(),
+        reason,
+    })
 }
 
 /// Validate a 64-character hex BLAKE3 digest.
@@ -783,67 +750,47 @@ pub(crate) fn validate_binary_blake3(digest: &str) -> Result<(), ValidationError
     Ok(())
 }
 
-fn validate_service_name(service: &str) -> Result<(), ValidationError> {
-    if service.is_empty() {
-        return Err(ValidationError::InvalidService {
-            service: service.to_owned(),
-            reason: "service name must not be empty".to_owned(),
-        });
+fn validate_safe_ascii_name(value: &str, max_bytes: usize, label: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("{label} must not be empty"));
     }
-    if service.len() > MAX_SERVICE_BYTES {
-        return Err(ValidationError::InvalidService {
-            service: service.to_owned(),
-            reason: format!("service name exceeds maximum length of {MAX_SERVICE_BYTES} bytes"),
-        });
+    if value.len() > max_bytes {
+        return Err(format!(
+            "{label} exceeds maximum length of {max_bytes} bytes"
+        ));
     }
-    if !service.is_ascii()
-        || service.bytes().any(|byte| {
+    if !value.is_ascii()
+        || value.bytes().any(|byte| {
             byte.is_ascii_control()
                 || byte.is_ascii_whitespace()
                 || FORBIDDEN_METACHARS.contains(&byte)
         })
-        || service.contains('/')
-        || service.contains("..")
+        || value.contains('/')
+        || value.contains("..")
     {
-        return Err(ValidationError::InvalidService {
-            service: service.to_owned(),
-            reason:
-                "service name must be safe ASCII without '/', '..', whitespace, or metacharacters"
-                    .to_owned(),
-        });
+        return Err(format!(
+            "{label} must be safe ASCII without '/', '..', whitespace, or metacharacters"
+        ));
     }
     Ok(())
 }
 
+fn validate_service_name(service: &str) -> Result<(), ValidationError> {
+    validate_safe_ascii_name(service, MAX_SERVICE_BYTES, "service name").map_err(|reason| {
+        ValidationError::InvalidService {
+            service: service.to_owned(),
+            reason,
+        }
+    })
+}
+
 fn validate_host_name(host: &str) -> Result<(), ValidationError> {
-    if host.is_empty() {
-        return Err(ValidationError::InvalidHost {
+    validate_safe_ascii_name(host, MAX_HOST_BYTES, "host").map_err(|reason| {
+        ValidationError::InvalidHost {
             host: host.to_owned(),
-            reason: "host must not be empty".to_owned(),
-        });
-    }
-    if host.len() > MAX_HOST_BYTES {
-        return Err(ValidationError::InvalidHost {
-            host: host.to_owned(),
-            reason: format!("host exceeds maximum length of {MAX_HOST_BYTES} bytes"),
-        });
-    }
-    if !host.is_ascii()
-        || host.bytes().any(|byte| {
-            byte.is_ascii_control()
-                || byte.is_ascii_whitespace()
-                || FORBIDDEN_METACHARS.contains(&byte)
-        })
-        || host.contains('/')
-        || host.contains("..")
-    {
-        return Err(ValidationError::InvalidHost {
-            host: host.to_owned(),
-            reason: "host must be safe ASCII without '/', '..', whitespace, or metacharacters"
-                .to_owned(),
-        });
-    }
-    Ok(())
+            reason,
+        }
+    })
 }
 
 fn validate_slo_url(url: &str) -> Result<(), ValidationError> {
@@ -1373,62 +1320,15 @@ pub(crate) fn compute_receipt_digest(receipt: &ShipReceipt) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-/// Render a [`ValidationError`] into a [`ShipOutcome`] (exit code 1).
-#[must_use]
-pub(crate) fn render_validation_error(error: &ValidationError, is_json: bool) -> ShipOutcome {
+fn render_json_or_human<T: serde::Serialize>(
+    value: &T,
+    type_name: &str,
+    exit_code: i32,
+    is_json: bool,
+    human: impl FnOnce() -> ShipOutcome,
+) -> ShipOutcome {
     if is_json {
-        match serde_json::to_string_pretty(error) {
-            Ok(rendered) => ShipOutcome {
-                exit_code: 1,
-                stdout: Some(rendered),
-                stderr: None,
-            },
-            Err(serde_err) => ShipOutcome {
-                exit_code: 1,
-                stdout: None,
-                stderr: Some(format!("failed to serialize ValidationError: {serde_err}")),
-            },
-        }
-    } else {
-        ShipOutcome {
-            exit_code: 1,
-            stdout: None,
-            stderr: Some(error.summary()),
-        }
-    }
-}
-
-/// Render a [`ShipPlan`] (for `--dry-run`) as JSON or a human-readable table.
-#[must_use]
-pub(crate) fn render_plan(plan: &ShipPlan, is_json: bool) -> ShipOutcome {
-    if is_json {
-        match serde_json::to_string_pretty(plan) {
-            Ok(rendered) => ShipOutcome {
-                exit_code: 0,
-                stdout: Some(rendered),
-                stderr: None,
-            },
-            Err(error) => ShipOutcome {
-                exit_code: 1,
-                stdout: None,
-                stderr: Some(format!("failed to serialize ShipPlan: {error}")),
-            },
-        }
-    } else {
-        ShipOutcome {
-            exit_code: 0,
-            stdout: Some(format_plan_table(plan)),
-            stderr: None,
-        }
-    }
-}
-
-/// Render a [`ShipReceipt`] as JSON or a human-readable summary.
-#[must_use]
-pub(crate) fn render_receipt(receipt: &ShipReceipt, is_json: bool) -> ShipOutcome {
-    let exit_code = i32::from(!receipt.verdict.is_pass());
-    if is_json {
-        match serde_json::to_string_pretty(receipt) {
+        match serde_json::to_string_pretty(value) {
             Ok(rendered) => ShipOutcome {
                 exit_code,
                 stdout: Some(rendered),
@@ -1437,10 +1337,39 @@ pub(crate) fn render_receipt(receipt: &ShipReceipt, is_json: bool) -> ShipOutcom
             Err(error) => ShipOutcome {
                 exit_code: 1,
                 stdout: None,
-                stderr: Some(format!("failed to serialize ShipReceipt: {error}")),
+                stderr: Some(format!("failed to serialize {type_name}: {error}")),
             },
         }
     } else {
+        human()
+    }
+}
+
+/// Render a [`ValidationError`] into a [`ShipOutcome`] (exit code 1).
+#[must_use]
+pub(crate) fn render_validation_error(error: &ValidationError, is_json: bool) -> ShipOutcome {
+    render_json_or_human(error, "ValidationError", 1, is_json, || ShipOutcome {
+        exit_code: 1,
+        stdout: None,
+        stderr: Some(error.summary()),
+    })
+}
+
+/// Render a [`ShipPlan`] (for `--dry-run`) as JSON or a human-readable table.
+#[must_use]
+pub(crate) fn render_plan(plan: &ShipPlan, is_json: bool) -> ShipOutcome {
+    render_json_or_human(plan, "ShipPlan", 0, is_json, || ShipOutcome {
+        exit_code: 0,
+        stdout: Some(format_plan_table(plan)),
+        stderr: None,
+    })
+}
+
+/// Render a [`ShipReceipt`] as JSON or a human-readable summary.
+#[must_use]
+pub(crate) fn render_receipt(receipt: &ShipReceipt, is_json: bool) -> ShipOutcome {
+    let exit_code = i32::from(!receipt.verdict.is_pass());
+    render_json_or_human(receipt, "ShipReceipt", exit_code, is_json, || {
         let rendered = format_receipt_summary(receipt);
         if receipt.verdict.is_pass() {
             ShipOutcome {
@@ -1455,7 +1384,7 @@ pub(crate) fn render_receipt(receipt: &ShipReceipt, is_json: bool) -> ShipOutcom
                 stderr: Some(rendered),
             }
         }
-    }
+    })
 }
 
 #[must_use]

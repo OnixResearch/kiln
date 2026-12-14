@@ -190,7 +190,7 @@ pub fn matches_with_ci(record: &Record, filters: &BTreeMap<String, String>, ci: 
                     .to_lowercase()
                     .contains(&value.to_lowercase())
             }
-            "kind" => kind_name(record.kind) == value,
+            "kind" => record.kind.as_str() == value,
             "assignee" => fields.assignees.contains(value),
             "label" => fields.labels.contains(value),
             "status" => fields.status == *value,
@@ -230,20 +230,6 @@ pub fn listed_with_ci(
         return false;
     }
     matches_with_ci(record, filters, ci)
-}
-
-fn kind_name(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Issue => "issue",
-        Kind::Project => "project",
-        Kind::Milestone => "milestone",
-        Kind::Cycle => "cycle",
-        Kind::Initiative => "initiative",
-        Kind::Team => "team",
-        Kind::Request => "request",
-        Kind::View => "view",
-        Kind::Personal => "personal",
-    }
 }
 
 // r[impl kiln.work.kanban.columns]

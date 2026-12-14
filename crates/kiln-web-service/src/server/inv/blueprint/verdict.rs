@@ -98,22 +98,34 @@ pub(super) fn verify_latest_plan(
     Ok(latest.revision)
 }
 
-fn map_plan_review_error(err: &str) -> crate::engine::ApiResponse {
-    let mapping = [
-        ("implementation_plan_reviewer", 403),
-        ("implementation_plan_review_disabled", 409),
-        ("implementation_plan_work", 409),
-        ("implementation_plan_revision", 409),
-        ("implementation_plan_decision", 409),
-        ("implementation_plan_missing", 409),
-    ];
-    for (code, status) in mapping {
-        if err.contains(code) {
-            return crate::server::error_response(status, code);
-        }
-    }
-    crate::server::error_response(503, "implementation_work_unavailable")
-}
+const PLAN_REVIEW_ERROR_MAPPING: &[(&str, u16, &str)] = &[
+    (
+        "implementation_plan_reviewer",
+        403,
+        "implementation_plan_reviewer",
+    ),
+    (
+        "implementation_plan_review_disabled",
+        409,
+        "implementation_plan_review_disabled",
+    ),
+    ("implementation_plan_work", 409, "implementation_plan_work"),
+    (
+        "implementation_plan_revision",
+        409,
+        "implementation_plan_revision",
+    ),
+    (
+        "implementation_plan_decision",
+        409,
+        "implementation_plan_decision",
+    ),
+    (
+        "implementation_plan_missing",
+        409,
+        "implementation_plan_missing",
+    ),
+];
 
 fn apply_plan_review_decision(
     database: &std::path::Path,
@@ -146,7 +158,13 @@ fn apply_plan_review_decision(
             kiln_impl_core::PlanReviewResult::Configured
             | kiln_impl_core::PlanReviewResult::Proposed { .. },
         ) => return crate::server::error_response(503, "implementation_work_unavailable"),
-        Err(err) => return map_plan_review_error(&err),
+        Err(err) => {
+            return super::super::map_error_response(
+                &err,
+                PLAN_REVIEW_ERROR_MAPPING,
+                (503, "implementation_work_unavailable"),
+            );
+        }
     };
     let feedback = implementer.plan_feedback(&body.work_id).ok();
     let receipt_digest = plan_receipt_digest(&body.work_id, &body.plan_id, latest_revision, &gate);

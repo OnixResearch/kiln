@@ -6,8 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use kiln_ci_core::inventory::{
-    InventoryProfile, InventorySnapshot, ObservationState, WorkNeeds, explain_readiness,
-    project_inventory,
+    InventorySnapshot, ObservationState, WorkNeeds, explain_readiness, project_inventory,
 };
 use serde_json::{Value, json};
 
@@ -21,29 +20,9 @@ const SOURCE: &str = "lattice-workflows";
 const CAPTURE: &str = "lattice-workflows/workflow-4-second-revision.json";
 const DEFINITION: &str = "blake3:176820ae10f42401cfc32aa5e9cdd755cd55a5e9c1255bee5acd5d75b0aaa842";
 
-fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/inventory/producers")
-}
-
-fn profile() -> TestResult<InventoryProfile> {
-    let path = fixtures().join("profile.json");
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
-}
-
-fn copy_tree(from: &Path, to: &Path) -> TestResult {
-    std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
-    for entry in std::fs::read_dir(from).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let target = to.join(entry.file_name());
-        if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-            copy_tree(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), target).map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
-}
+use crate::test_support::{
+    copy_tree, producer_fixtures_dir as fixtures, producer_profile as profile,
+};
 
 /// The pilot manifest collected from `base` with the workflow source naming `document`.
 fn collect_naming(base: &Path, document: &str) -> TestResult<InventorySnapshot> {
@@ -316,7 +295,10 @@ fn collect_input_isolates_slots_core_would_refuse() -> TestResult {
             .map_err(|e| e.to_string())?;
     write_json(
         &base.join("lattice-workflows/too-many-revisions.json"),
-        &distinct_revisions(&capture, kiln_ci_core::inventory::MAX_WORKFLOW_REVISIONS + 1)?,
+        &distinct_revisions(
+            &capture,
+            kiln_ci_core::inventory::MAX_WORKFLOW_REVISIONS + 1,
+        )?,
     )?;
     write_json(
         &base.join("lattice-workflows/inexact-generation.json"),

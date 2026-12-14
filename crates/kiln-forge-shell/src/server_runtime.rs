@@ -862,11 +862,7 @@ pub fn respond(
 /// Construct a forge HTTP domain failure (`{prefix}_{code_suffix}`, `{prefix}.http`).
 #[must_use]
 pub fn http_error(schema: &ServerSchema, code_suffix: &str, message: &str) -> PortFailure {
-    domain_err(
-        &format!("{}_{code_suffix}", schema.prefix),
-        &format!("{}.http", schema.prefix),
-        message,
-    )
+    crate::scoped_domain_err(schema.prefix, "http", code_suffix, message)
 }
 
 /// Construct a forge HTTP read-deadline domain failure.

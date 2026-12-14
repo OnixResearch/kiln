@@ -1,73 +1,12 @@
 //! Attention item builders for unknown attempt terminations and dispatch recovery.
 
-fn build_unknown_attempt_item(
-    attempt: &kiln_impl_core::ImplementationAttempt,
-    work: Option<&kiln_impl_core::ImplementationWork>,
-    campaigns: &[(kiln_impl_core::campaign::CampaignState, u64)],
-    now_ms: u64,
-) -> super::super::data::UnifiedAttentionItem {
-    let cairn_change = work.and_then(super::super::merge::cairn_change_for_work);
-    let campaign_id = super::super::merge::campaign_for_work(
-        campaigns,
-        &super::super::merge::WorkCampaignLookup {
-            work_id: &attempt.work_identity,
-            attempt_id: Some(&attempt.identity),
-            repository: work.map(|item| item.repository.as_str()),
-            cairn_change: cairn_change.as_deref(),
-        },
-    );
-    let mut actions = Vec::with_capacity(3);
-    actions.push("reconcile_termination");
-    actions.push("inspect");
-    if cairn_change.is_some() {
-        actions.push("open_cairn");
-    }
-    super::super::data::UnifiedAttentionItem {
-        id: format!(
-            "unknown_attempt:{}:{}",
-            attempt.identity.as_str(),
-            attempt.fence
-        ),
-        kind: super::super::data::AttentionKind::UnknownTerminationOrDispatch,
-        severity: super::super::data::AttentionSeverity::Critical,
-        title: format!(
-            "Reconcile unknown termination for attempt {}",
-            attempt
-                .identity
-                .as_str()
-                .get(..12)
-                .unwrap_or(attempt.identity.as_str())
-        ),
-        target: super::super::data::AttentionTarget {
-            campaign_id,
-            cairn_change,
-            work_id: Some(attempt.work_identity.as_str().to_owned()),
-            attempt_id: Some(attempt.identity.as_str().to_owned()),
-            fence: Some(attempt.fence),
-            ..super::super::data::AttentionTarget::empty()
-        },
-        context_preview: serde_json::json!({
-            "summary": format!(
-                "Attempt {} (fence {}) ended with Unknown failure; independent termination observation is required before another attempt.",
-                attempt.identity.as_str(),
-                attempt.fence
-            ),
-            "subkind": "implementation_attempt",
-            "phase": attempt.phase,
-            "cause": attempt.cause,
-            "work_title": work.map(|item| item.title.as_str()),
-            "recovery_status": "unreconciled",
-        }),
-        age_ms: attempt
-            .ended_at_ms
-            .or(Some(attempt.claimed_at_ms))
-            .map(|ts| now_ms.saturating_sub(ts)),
-        ttl_remaining_ms: None,
-        allowed_actions: actions,
-    }
+enum AttemptAttentionMode {
+    UnknownTermination,
+    DispatchRecovery,
 }
 
-fn build_dispatch_recovery_item(
+fn build_attempt_item(
+    mode: AttemptAttentionMode,
     attempt: &kiln_impl_core::ImplementationAttempt,
     work: Option<&kiln_impl_core::ImplementationWork>,
     campaigns: &[(kiln_impl_core::campaign::CampaignState, u64)],
@@ -83,28 +22,73 @@ fn build_dispatch_recovery_item(
             cairn_change: cairn_change.as_deref(),
         },
     );
+    let short_id = attempt
+        .identity
+        .as_str()
+        .get(..12)
+        .unwrap_or(attempt.identity.as_str());
+    let work_title = work.map(|item| item.title.as_str());
+    let (primary_action, id_prefix, severity, title, context_preview, age_ms, ttl_remaining_ms) =
+        match mode {
+            AttemptAttentionMode::UnknownTermination => (
+                "reconcile_termination",
+                "unknown_attempt",
+                super::super::data::AttentionSeverity::Critical,
+                format!("Reconcile unknown termination for attempt {short_id}"),
+                serde_json::json!({
+                    "summary": format!(
+                        "Attempt {} (fence {}) ended with Unknown failure; independent termination observation is required before another attempt.",
+                        attempt.identity.as_str(),
+                        attempt.fence
+                    ),
+                    "subkind": "implementation_attempt",
+                    "phase": attempt.phase,
+                    "cause": attempt.cause,
+                    "work_title": work_title,
+                    "recovery_status": "unreconciled",
+                }),
+                attempt
+                    .ended_at_ms
+                    .or(Some(attempt.claimed_at_ms))
+                    .map(|ts| now_ms.saturating_sub(ts)),
+                None,
+            ),
+            AttemptAttentionMode::DispatchRecovery => (
+                "dispatch_recovery",
+                "dispatch_recovery",
+                super::super::data::AttentionSeverity::High,
+                format!("Recover started dispatch for attempt {short_id}"),
+                serde_json::json!({
+                    "summary": format!(
+                        "Attempt {} (fence {}) recorded transport intent with no observed workflow execution.",
+                        attempt.identity.as_str(),
+                        attempt.fence
+                    ),
+                    "subkind": "dispatch_recovery",
+                    "phase": attempt.phase,
+                    "dispatch": "transport_started",
+                    "recovery_status": "retained_transport_intent",
+                    "work_title": work_title,
+                }),
+                Some(now_ms.saturating_sub(attempt.claimed_at_ms)),
+                attempt.lease_until_ms.checked_sub(now_ms),
+            ),
+        };
     let mut actions = Vec::with_capacity(3);
-    actions.push("dispatch_recovery");
+    actions.push(primary_action);
     actions.push("inspect");
     if cairn_change.is_some() {
         actions.push("open_cairn");
     }
     super::super::data::UnifiedAttentionItem {
         id: format!(
-            "dispatch_recovery:{}:{}",
+            "{id_prefix}:{}:{}",
             attempt.identity.as_str(),
             attempt.fence
         ),
         kind: super::super::data::AttentionKind::UnknownTerminationOrDispatch,
-        severity: super::super::data::AttentionSeverity::High,
-        title: format!(
-            "Recover started dispatch for attempt {}",
-            attempt
-                .identity
-                .as_str()
-                .get(..12)
-                .unwrap_or(attempt.identity.as_str())
-        ),
+        severity,
+        title,
         target: super::super::data::AttentionTarget {
             campaign_id,
             cairn_change,
@@ -113,20 +97,9 @@ fn build_dispatch_recovery_item(
             fence: Some(attempt.fence),
             ..super::super::data::AttentionTarget::empty()
         },
-        context_preview: serde_json::json!({
-            "summary": format!(
-                "Attempt {} (fence {}) recorded transport intent with no observed workflow execution.",
-                attempt.identity.as_str(),
-                attempt.fence
-            ),
-            "subkind": "dispatch_recovery",
-            "phase": attempt.phase,
-            "dispatch": "transport_started",
-            "recovery_status": "retained_transport_intent",
-            "work_title": work.map(|item| item.title.as_str()),
-        }),
-        age_ms: Some(now_ms.saturating_sub(attempt.claimed_at_ms)),
-        ttl_remaining_ms: attempt.lease_until_ms.checked_sub(now_ms),
+        context_preview,
+        age_ms,
+        ttl_remaining_ms,
         allowed_actions: actions,
     }
 }
@@ -143,7 +116,13 @@ pub(super) fn append_attempt_items(
             break;
         }
         let work = work_by_id.get(attempt.work_identity.as_str()).copied();
-        sink.push(build_unknown_attempt_item(attempt, work, campaigns, now_ms));
+        sink.push(build_attempt_item(
+            AttemptAttentionMode::UnknownTermination,
+            attempt,
+            work,
+            campaigns,
+            now_ms,
+        ));
     }
     for attempt in ledger.attempts() {
         if sink.is_full() {
@@ -156,8 +135,12 @@ pub(super) fn append_attempt_items(
             continue;
         }
         let work = work_by_id.get(attempt.work_identity.as_str()).copied();
-        sink.push(build_dispatch_recovery_item(
-            attempt, work, campaigns, now_ms,
+        sink.push(build_attempt_item(
+            AttemptAttentionMode::DispatchRecovery,
+            attempt,
+            work,
+            campaigns,
+            now_ms,
         ));
     }
 }

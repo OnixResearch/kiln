@@ -51,7 +51,9 @@ impl crate::gateway::core::Service {
         let effective_limit = if options.slim {
             options.limit.unwrap_or(0)
         } else {
-            options.limit.unwrap_or(crate::gateway::core::MAX_LISTED_WORK)
+            options
+                .limit
+                .unwrap_or(crate::gateway::core::MAX_LISTED_WORK)
         }
         .min(crate::gateway::core::MAX_LISTED_WORK);
 
@@ -66,8 +68,13 @@ impl crate::gateway::core::Service {
 
         let (total_ranked, ranked) =
             self.project_ranked_work(&inputs, 0, effective_limit, options.slim);
+        let blocked_mode = if options.slim {
+            BlockedWorkRowMode::Slim
+        } else {
+            BlockedWorkRowMode::Full
+        };
         let (total_blocked, blocked_rows) =
-            self.project_blocked_work(ledger, filter, 0, effective_limit, options.slim);
+            self.project_blocked_work_rows(ledger, filter, 0, effective_limit, blocked_mode);
         let work_total = total_ranked.saturating_add(total_blocked);
         let is_truncated = total_ranked > effective_limit || total_blocked > effective_limit;
 
@@ -120,8 +127,13 @@ impl crate::gateway::core::Service {
         let blocked_take = blocked_end.saturating_sub(blocked_skip);
 
         let (_, ranked) = self.project_ranked_work(inputs, ranked_skip, ranked_take, false);
-        let (_, blocked_rows) =
-            self.project_blocked_work(inputs.ledger, inputs.filter, blocked_skip, blocked_take, false);
+        let (_, blocked_rows) = self.project_blocked_work_rows(
+            inputs.ledger,
+            inputs.filter,
+            blocked_skip,
+            blocked_take,
+            BlockedWorkRowMode::Full,
+        );
         let next_cursor = (end < work_total).then(|| end.to_string());
         let is_truncated = offset > 0 || end < work_total;
 
@@ -199,25 +211,30 @@ impl crate::gateway::core::Service {
         );
         let total_ranked = ranked_scan.total_matched;
         let blocked_all_count = self.count_matching_blocked(inputs.ledger, inputs.filter);
+        let blocked_mode = if query.compact {
+            BlockedWorkRowMode::Compact
+        } else {
+            BlockedWorkRowMode::Full
+        };
         let (total_blocked, blocked_rows) = if query.actionable_only {
             (0, Vec::new())
         } else if is_paginated {
             let blocked_skip = offset.saturating_sub(total_ranked);
             let remaining = effective_limit.saturating_sub(ranked_scan.rows.len());
-            self.project_blocked_work_compact(
+            self.project_blocked_work_rows(
                 inputs.ledger,
                 inputs.filter,
                 blocked_skip,
                 remaining,
-                query.compact,
+                blocked_mode,
             )
         } else {
-            self.project_blocked_work_compact(
+            self.project_blocked_work_rows(
                 inputs.ledger,
                 inputs.filter,
                 0,
                 effective_limit,
-                query.compact,
+                blocked_mode,
             )
         };
 
@@ -292,8 +309,11 @@ impl crate::gateway::core::Service {
             let Some(work) = inputs.ledger.get(&row.canonical_key) else {
                 continue;
             };
-            let (owner, tenant) =
-                self.resolve_work_owner_tenant(row.identity.as_str(), &work.repository, &work.actor);
+            let (owner, tenant) = self.resolve_work_owner_tenant(
+                row.identity.as_str(),
+                &work.repository,
+                &work.actor,
+            );
             if let Some(active_filter) = inputs.filter
                 && !super::index::work_matches_filter(
                     active_filter,
@@ -322,9 +342,8 @@ impl crate::gateway::core::Service {
                         "work does not permit interactive_agent; left for Lattice".to_owned()
                     })
                 });
-            let is_actionable = deferral_reason.is_none()
-                && !is_exhausted
-                && !work.permitted_paths.is_empty();
+            let is_actionable =
+                deferral_reason.is_none() && !is_exhausted && !work.permitted_paths.is_empty();
             if is_actionable {
                 actionable_total = actionable_total.saturating_add(1);
             } else {
@@ -379,62 +398,6 @@ impl crate::gateway::core::Service {
             deferred_ranked_total,
             rows,
         }
-    }
-
-    fn project_blocked_work_compact(
-        &self,
-        ledger: &kiln_impl_core::WorkLedger,
-        filter: Option<&crate::gateway::core::WorkFilter>,
-        skip: usize,
-        limit: usize,
-        compact: bool,
-    ) -> (usize, Vec<serde_json::Value>) {
-        if !compact {
-            return self.project_blocked_work(ledger, filter, skip, limit, false);
-        }
-        let mut total_blocked = 0_usize;
-        let mut blocked_rows = Vec::with_capacity(limit.min(32));
-        for work in ledger.current() {
-            let Some(key) = work.canonical_key().ok() else {
-                continue;
-            };
-            let Some(kiln_impl_core::Eligibility::Blocked { reasons }) = ledger.eligibility_of(&key)
-            else {
-                continue;
-            };
-            let Some(identity) = work.identity().ok() else {
-                continue;
-            };
-            let (owner, tenant) = self.resolve_work_owner_tenant(
-                identity.as_str(),
-                &work.repository,
-                &work.actor,
-            );
-            if let Some(active_filter) = filter
-                && !super::index::work_matches_filter(
-                    active_filter,
-                    &work.repository,
-                    &owner,
-                    &work.actor,
-                    &tenant,
-                )
-            {
-                continue;
-            }
-            let current_idx = total_blocked;
-            total_blocked = total_blocked.saturating_add(1);
-            if current_idx >= skip && blocked_rows.len() < limit {
-                blocked_rows.push(serde_json::json!({
-                    "identity": identity,
-                    "repository": work.repository,
-                    "title": work.title,
-                    "priority": work.priority,
-                    "permitted_paths": work.permitted_paths,
-                    "reasons": reasons,
-                }));
-            }
-        }
-        (total_blocked, blocked_rows)
     }
 
     fn resolve_work_owner_tenant(
@@ -649,13 +612,13 @@ impl crate::gateway::core::Service {
         })))
     }
 
-    fn project_blocked_work(
+    fn project_blocked_work_rows(
         &self,
         ledger: &kiln_impl_core::WorkLedger,
         filter: Option<&crate::gateway::core::WorkFilter>,
         skip: usize,
         limit: usize,
-        slim: bool,
+        mode: BlockedWorkRowMode,
     ) -> (usize, Vec<serde_json::Value>) {
         let mut total_blocked = 0_usize;
         let mut blocked_rows = Vec::with_capacity(limit.min(32));
@@ -663,18 +626,16 @@ impl crate::gateway::core::Service {
             let Some(key) = work.canonical_key().ok() else {
                 continue;
             };
-            let Some(kiln_impl_core::Eligibility::Blocked { reasons }) = ledger.eligibility_of(&key)
+            let Some(kiln_impl_core::Eligibility::Blocked { reasons }) =
+                ledger.eligibility_of(&key)
             else {
                 continue;
             };
             let Some(identity) = work.identity().ok() else {
                 continue;
             };
-            let (owner, tenant) = self.resolve_work_owner_tenant(
-                identity.as_str(),
-                &work.repository,
-                &work.actor,
-            );
+            let (owner, tenant) =
+                self.resolve_work_owner_tenant(identity.as_str(), &work.repository, &work.actor);
             if let Some(active_filter) = filter
                 && !super::index::work_matches_filter(
                     active_filter,
@@ -689,35 +650,52 @@ impl crate::gateway::core::Service {
             let current_idx = total_blocked;
             total_blocked = total_blocked.saturating_add(1);
             if current_idx >= skip && blocked_rows.len() < limit {
-                if slim {
-                    blocked_rows.push(serde_json::json!({
+                let row = match mode {
+                    BlockedWorkRowMode::Compact => serde_json::json!({
                         "identity": identity,
-                        "priority": work.priority,
                         "repository": work.repository,
                         "title": work.title,
-                        "reasons": reasons,
-                    }));
-                } else {
-                    let source_kind = work.aliases.first().map(|alias| alias.kind.as_str());
-                    blocked_rows.push(serde_json::json!({
-                        "identity": identity,
                         "priority": work.priority,
-                        "repository": work.repository,
-                        "title": work.title,
-                        "requested_outcome": work.requested_outcome,
-                        "revision": work.revision,
                         "permitted_paths": work.permitted_paths,
-                        "source_kind": source_kind,
-                        "sources": work.aliases,
                         "reasons": reasons,
-                        "tenant": tenant,
-                        "owner": owner,
-                    }));
-                }
+                    }),
+                    BlockedWorkRowMode::Slim => serde_json::json!({
+                        "identity": identity,
+                        "priority": work.priority,
+                        "repository": work.repository,
+                        "title": work.title,
+                        "reasons": reasons,
+                    }),
+                    BlockedWorkRowMode::Full => {
+                        let source_kind = work.aliases.first().map(|alias| alias.kind.as_str());
+                        serde_json::json!({
+                            "identity": identity,
+                            "priority": work.priority,
+                            "repository": work.repository,
+                            "title": work.title,
+                            "requested_outcome": work.requested_outcome,
+                            "revision": work.revision,
+                            "permitted_paths": work.permitted_paths,
+                            "source_kind": source_kind,
+                            "sources": work.aliases,
+                            "reasons": reasons,
+                            "tenant": tenant,
+                            "owner": owner,
+                        })
+                    }
+                };
+                blocked_rows.push(row);
             }
         }
         (total_blocked, blocked_rows)
     }
+}
+
+#[derive(Clone, Copy)]
+enum BlockedWorkRowMode {
+    Compact,
+    Slim,
+    Full,
 }
 
 fn collect_attempt_counts(
@@ -736,8 +714,7 @@ fn collect_attempt_counts(
 #[cfg(test)]
 mod tests {
     fn content(ch: char) -> Result<kiln_types::ContentId, String> {
-        kiln_types::ContentId::from_blake3_hex(ch.to_string().repeat(64))
-            .map_err(|err| err.message)
+        kiln_types::ContentId::from_blake3_hex(ch.to_string().repeat(64)).map_err(|err| err.message)
     }
 
     fn work_item(
@@ -888,7 +865,10 @@ mod tests {
                 store.admit(&work_item(title, priority, None, seed)?, None)?;
             }
             for (title, priority, seed) in [("b-1", 15, '4'), ("b-2", 5, '5')] {
-                store.admit(&work_item(title, priority, Some(content('d')?), seed)?, None)?;
+                store.admit(
+                    &work_item(title, priority, Some(content('d')?), seed)?,
+                    None,
+                )?;
             }
         }
 
@@ -906,7 +886,12 @@ mod tests {
             };
             let resp = service.route(
                 "britton-desktop",
-                &crate::http::Request::new("GET".into(), "/v1/work".into(), Some(query), Vec::new()),
+                &crate::http::Request::new(
+                    "GET".into(),
+                    "/v1/work".into(),
+                    Some(query),
+                    Vec::new(),
+                ),
                 5_000,
             );
             assert_eq!(resp.status, 200, "{}", resp.body);
@@ -917,21 +902,33 @@ mod tests {
             }
             prev_etag = resp.etag.clone();
 
-            if let Some(arr) = resp.body.get("ranked").and_then(serde_json::Value::as_array) {
+            if let Some(arr) = resp
+                .body
+                .get("ranked")
+                .and_then(serde_json::Value::as_array)
+            {
                 for item in arr {
                     if let Some(title) = item.get("title").and_then(serde_json::Value::as_str) {
                         collected_ranked.push(title.to_owned());
                     }
                 }
             }
-            if let Some(arr) = resp.body.get("blocked").and_then(serde_json::Value::as_array) {
+            if let Some(arr) = resp
+                .body
+                .get("blocked")
+                .and_then(serde_json::Value::as_array)
+            {
                 for item in arr {
                     if let Some(title) = item.get("title").and_then(serde_json::Value::as_str) {
                         collected_blocked.push(title.to_owned());
                     }
                 }
             }
-            match resp.body.get("next_cursor").and_then(serde_json::Value::as_str) {
+            match resp
+                .body
+                .get("next_cursor")
+                .and_then(serde_json::Value::as_str)
+            {
                 Some(next) => cursor = Some(next.to_owned()),
                 None => break,
             }

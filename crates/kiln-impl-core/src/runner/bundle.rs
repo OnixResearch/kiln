@@ -246,11 +246,7 @@ fn encode_handoff(handoff: &CandidateHandoff) -> crate::types::CoreResult<crate:
 }
 
 fn safe_relative(path: &str) -> bool {
-    !path.is_empty()
-        && !path.starts_with('/')
-        && !path.contains('\\')
-        && !path.chars().any(char::is_control)
-        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+    kiln_ci_core::paths::canonical(path)
 }
 
 fn under_path(path: &str, permitted: &str) -> bool {

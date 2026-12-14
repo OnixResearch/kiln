@@ -138,19 +138,23 @@ fn verify_attempt_for_reconcile(
     Ok(())
 }
 
-fn map_reconcile_error(err: &str) -> crate::engine::ApiResponse {
-    let mapping = [
-        ("implementation_reconciliation_conflict", 409),
-        ("implementation_reconciliation_binding", 409),
-        ("implementation_attempt_missing", 404),
-    ];
-    for (code, status) in mapping {
-        if err.contains(code) {
-            return crate::server::error_response(status, code);
-        }
-    }
-    crate::server::error_response(503, "implementation_work_unavailable")
-}
+const RECONCILE_ERROR_MAPPING: &[(&str, u16, &str)] = &[
+    (
+        "implementation_reconciliation_conflict",
+        409,
+        "implementation_reconciliation_conflict",
+    ),
+    (
+        "implementation_reconciliation_binding",
+        409,
+        "implementation_reconciliation_binding",
+    ),
+    (
+        "implementation_attempt_missing",
+        404,
+        "implementation_attempt_missing",
+    ),
+];
 
 fn resolve_termination_ref(
     body: &ReconcileTerminationBody,
@@ -213,7 +217,11 @@ pub(crate) fn reconcile_termination_response(
         Err(_) => return crate::server::error_response(503, "implementation_work_unavailable"),
     };
     if let Err(err) = implementer.reconcile_unknown(&body.attempt_id, body.fence, &termination) {
-        return map_reconcile_error(&err);
+        return super::super::map_error_response(
+            &err,
+            RECONCILE_ERROR_MAPPING,
+            (503, "implementation_work_unavailable"),
+        );
     }
     let was_campaign_woken = wake_reconciled_campaign(database, body.campaign_id.as_deref());
     if let Some(hub) = context.events {

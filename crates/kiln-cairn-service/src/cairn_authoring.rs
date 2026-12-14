@@ -368,11 +368,9 @@ impl Authoring {
         let complete_receipt = native.as_ref().is_some_and(|native| {
             if action.edge().is_some() {
                 native.matches_edge(root, action, &before.parsed.nodes, &expected, false)
-                    == preview
-                        .as_ref()
-                        .and_then(|p| {
-                            member(member(&p.envelope, "result"), "after_metadata").as_str()
-                        })
+                    == preview.as_ref().and_then(|p| {
+                        member(member(&p.envelope, "result"), "after_metadata").as_str()
+                    })
                     && after.as_ref().is_some_and(|after| {
                         native.matches_manifest(action, &before.tree, &after.tree)
                     })
@@ -544,72 +542,74 @@ fn hash_field(hash: &mut blake3::Hasher, bytes: &[u8]) {
     hash.update(bytes);
 }
 
+fn visit_tree(
+    root: &Path,
+    relative: &Path,
+    depth: usize,
+    tree: &mut Tree,
+    remaining: &mut usize,
+) -> io::Result<()> {
+    if tree.len() >= MAX_TREE_ENTRIES || depth > MAX_TREE_DEPTH {
+        return Err(io::Error::other(
+            "Cairn authoring tree exceeds its entry/depth limit",
+        ));
+    }
+    let path = root.join(relative);
+    let metadata = fs::symlink_metadata(&path)?;
+    let digest = if metadata.is_dir() {
+        TreeEntry::Directory
+    } else if metadata.is_file() {
+        // Native dependency writes use fs::write; do not permit a second
+        // path to alias the file outside its enrolled change directory.
+        #[cfg(unix)]
+        if std::os::unix::fs::MetadataExt::nlink(&metadata) != 1 {
+            return Err(io::Error::other("hard links are not admitted"));
+        }
+        let limit = (*remaining).min(MAX_FILE_BYTES);
+        if metadata.len() > limit as u64 {
+            return Err(io::Error::other(
+                "Cairn authoring tree exceeds its byte limit",
+            ));
+        }
+        let mut reader = File::open(&path)?.take(limit as u64 + 1);
+        let mut hash = blake3::Hasher::new();
+        let size = io::copy(&mut reader, &mut hash)? as usize;
+        if size > limit {
+            return Err(io::Error::other(
+                "Cairn authoring tree exceeds its byte limit",
+            ));
+        }
+        *remaining -= size;
+        TreeEntry::File(hash.finalize())
+    } else {
+        return Err(io::Error::other(
+            "special files and symlinks are not admitted",
+        ));
+    };
+    tree.insert(relative.as_os_str().to_owned(), digest);
+    if metadata.is_dir() && relative.parent() != Some(Path::new(".cairn/archive")) {
+        for entry in fs::read_dir(path)? {
+            visit_tree(
+                root,
+                &relative.join(entry?.file_name()),
+                depth + 1,
+                tree,
+                remaining,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 // Bounded content identity, not a VCS revision. Include byte-only edits that
 // Cairn's graph/show projections would miss. The provider reads only archive
 // entry names/types for its graph, not historical artifact trees.
 fn read_tree(root: &Path) -> Result<Tree, Refusal> {
     native_layout(root)?;
-    fn visit(
-        root: &Path,
-        relative: &Path,
-        depth: usize,
-        tree: &mut Tree,
-        remaining: &mut usize,
-    ) -> io::Result<()> {
-        if tree.len() >= MAX_TREE_ENTRIES || depth > MAX_TREE_DEPTH {
-            return Err(io::Error::other(
-                "Cairn authoring tree exceeds its entry/depth limit",
-            ));
-        }
-        let path = root.join(relative);
-        let metadata = fs::symlink_metadata(&path)?;
-        let digest = if metadata.is_dir() {
-            TreeEntry::Directory
-        } else if metadata.is_file() {
-            // Native dependency writes use fs::write; do not permit a second
-            // path to alias the file outside its enrolled change directory.
-            #[cfg(unix)]
-            if std::os::unix::fs::MetadataExt::nlink(&metadata) != 1 {
-                return Err(io::Error::other("hard links are not admitted"));
-            }
-            let limit = (*remaining).min(MAX_FILE_BYTES);
-            if metadata.len() > limit as u64 {
-                return Err(io::Error::other(
-                    "Cairn authoring tree exceeds its byte limit",
-                ));
-            }
-            let mut reader = File::open(&path)?.take(limit as u64 + 1);
-            let mut hash = blake3::Hasher::new();
-            let size = io::copy(&mut reader, &mut hash)? as usize;
-            if size > limit {
-                return Err(io::Error::other(
-                    "Cairn authoring tree exceeds its byte limit",
-                ));
-            }
-            *remaining -= size;
-            TreeEntry::File(hash.finalize())
-        } else {
-            return Err(io::Error::other(
-                "special files and symlinks are not admitted",
-            ));
-        };
-        tree.insert(relative.as_os_str().to_owned(), digest);
-        if metadata.is_dir() && relative.parent() != Some(Path::new(".cairn/archive")) {
-            for entry in fs::read_dir(path)? {
-                visit(
-                    root,
-                    &relative.join(entry?.file_name()),
-                    depth + 1,
-                    tree,
-                    remaining,
-                )?;
-            }
-        }
-        Ok(())
-    }
     let mut tree = Tree::new();
     let mut remaining = MAX_TREE_BYTES;
-    visit(root, Path::new(".cairn"), 0, &mut tree, &mut remaining).map_err(|_| ROOT_INVALID)?;
+    visit_tree(root, Path::new(".cairn"), 0, &mut tree, &mut remaining)
+        .map_err(|_| ROOT_INVALID)?;
     Ok(tree)
 }
 

@@ -213,12 +213,7 @@ fn display_name(value: &str) -> bool {
 }
 
 fn member_path(value: &str) -> bool {
-    value.len() <= MAX_PATH_BYTES
-        && !value.contains('\\')
-        && !value.chars().any(char::is_control)
-        && value
-            .split('/')
-            .all(|part| !matches!(part, "" | "." | ".."))
+    kiln_ci_core::paths::canonical_bounded(value, MAX_PATH_BYTES)
 }
 
 fn digest(value: &str) -> bool {

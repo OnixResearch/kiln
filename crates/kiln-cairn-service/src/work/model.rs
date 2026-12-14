@@ -42,6 +42,23 @@ pub enum Kind {
     Personal,
 }
 
+impl Kind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Issue => "issue",
+            Self::Project => "project",
+            Self::Milestone => "milestone",
+            Self::Cycle => "cycle",
+            Self::Initiative => "initiative",
+            Self::Team => "team",
+            Self::Request => "request",
+            Self::View => "view",
+            Self::Personal => "personal",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Fields {

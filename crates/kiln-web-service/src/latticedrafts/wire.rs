@@ -173,10 +173,7 @@ pub(super) fn identifier(s: &str) -> bool {
 }
 
 fn logical_member(s: &str) -> bool {
-    s.len() <= 512
-        && !s.contains('\\')
-        && !s.chars().any(char::is_control)
-        && s.split('/').all(|part| !matches!(part, "" | "." | ".."))
+    kiln_ci_core::paths::canonical_bounded(s, 512)
 }
 
 fn digest(s: &str) -> bool {

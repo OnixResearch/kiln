@@ -11,11 +11,12 @@ use bounded_exec::{
     CommandSpec, Disposition, EnvironmentMode, ExecutionLimits, Input, OutcomePolicy, RunRequest,
     TerminationScope, run,
 };
-use kiln_provider_api::PortResult;
+use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
 use kiln_types::ContentId;
+use serde::{Serialize, de::DeserializeOwned};
 
-use crate::domain_err;
-use crate::service_runtime::StatusState;
+use crate::service_runtime::{Publication, StatusState};
+use crate::{domain_err, infra_err};
 
 /// Maximum number of socket addresses accepted from a bounded DNS helper.
 pub const MAX_DNS_ADDRESSES: usize = 64;
@@ -253,6 +254,351 @@ pub fn hash_status_request_identity(fields: &[&str]) -> PortResult<ContentId> {
         hash.update(field.as_bytes());
     }
     ContentId::from_blake3_hex(hash.finalize().to_hex().to_string()).map_err(Into::into)
+}
+
+/// Owned handle to a pinned leaf DNS helper process.
+#[derive(Clone, Debug)]
+pub struct BoundedDnsResolver {
+    program: PathBuf,
+    args: Vec<OsString>,
+    destination: String,
+    port: u16,
+    timeout_ms: u64,
+}
+
+impl BoundedDnsResolver {
+    /// Construct a resolver directly (for test fixtures or custom helper paths).
+    #[must_use]
+    pub fn new(
+        program: PathBuf,
+        args: Vec<OsString>,
+        destination: String,
+        port: u16,
+        timeout_ms: u64,
+    ) -> Self {
+        Self {
+            program,
+            args,
+            destination,
+            port,
+            timeout_ms,
+        }
+    }
+
+    /// Construct a resolver re-running the current executable with `args`.
+    pub fn current_executable(
+        prefix: &str,
+        args: Vec<OsString>,
+        destination: String,
+        port: u16,
+        timeout_ms: u64,
+    ) -> PortResult<Self> {
+        let program = std::env::current_exe().map_err(|_| {
+            infra_err(
+                &format!("{prefix}_status_dns_executable"),
+                "Status DNS helper executable cannot be identified",
+            )
+        })?;
+        Ok(Self::new(program, args, destination, port, timeout_ms))
+    }
+
+    /// Resolve `netloc` through the bounded helper process.
+    pub fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
+        resolve_via_bounded_helper(
+            &BoundedDnsSpec {
+                program: &self.program,
+                args: &self.args,
+                expected_destination: &self.destination,
+                expected_port: self.port,
+                timeout_ms: self.timeout_ms,
+            },
+            netloc,
+        )
+    }
+}
+
+/// Return whether any error in `error`'s causal chain is an I/O timeout or `WouldBlock`.
+#[must_use]
+pub fn error_chain_timeout(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut next = Some(error);
+    while let Some(current) = next {
+        if current.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            )
+        }) {
+            return true;
+        }
+        next = current.source();
+    }
+    false
+}
+
+/// Compile-time forge schema driving shared status admission, identity hashing,
+/// and publish payload/response handling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StatusForgeSchema {
+    pub prefix: &'static str,
+    pub display_name: &'static str,
+    pub owner_rule: OwnerRule,
+    pub identity_domain: &'static str,
+}
+
+#[derive(Serialize)]
+struct WireStatusRequest<'a> {
+    state: StatusState,
+    context: &'a str,
+    description: &'a str,
+}
+
+/// Semantic fields for one commit status publication request.
+#[derive(Clone, Copy, Debug)]
+pub struct StatusPublishTarget<'a> {
+    pub owner: &'a str,
+    pub repository: &'a str,
+    pub revision: &'a str,
+    pub context: &'a str,
+    pub state: StatusState,
+    pub run_identity: &'a ContentId,
+}
+
+impl StatusForgeSchema {
+    /// Validate `(owner, repository, context)` under this forge's owner rule.
+    pub fn admit_binding(&self, owner: &str, repository: &str, context: &str) -> PortResult<()> {
+        admit_status_binding(
+            self.prefix,
+            self.display_name,
+            self.owner_rule,
+            owner,
+            repository,
+            context,
+        )
+    }
+
+    /// Validate commit revision and run identity for this forge.
+    pub fn admit_identities(&self, revision: &str, run_identity: &ContentId) -> PortResult<()> {
+        admit_status_identities(self.prefix, revision, run_identity)
+    }
+
+    /// Validate that `token_bytes` contain only visible ASCII header material.
+    pub fn admit_header_token(&self, token_bytes: &[u8]) -> PortResult<()> {
+        if !token_bytes.iter().all(|byte| (b'!'..=b'~').contains(byte)) {
+            return Err(domain_err(
+                &format!("{}_status_token", self.prefix),
+                "secret",
+                &format!("{} token is not valid header material", self.display_name),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Admit binding + identities and compute the length-delimited status
+    /// request identity with forge-specific prefix fields (such as API origin
+    /// or version).
+    pub fn request_identity(
+        &self,
+        prefix_fields: &[&str],
+        target: &StatusPublishTarget<'_>,
+    ) -> PortResult<ContentId> {
+        self.admit_binding(target.owner, target.repository, target.context)?;
+        self.admit_identities(target.revision, target.run_identity)?;
+        let mut fields = Vec::with_capacity(prefix_fields.len().saturating_add(7));
+        fields.push(self.identity_domain);
+        fields.extend_from_slice(prefix_fields);
+        fields.push(target.owner);
+        fields.push(target.repository);
+        fields.push(target.revision);
+        fields.push(target.context);
+        fields.push(target.run_identity.as_str());
+        fields.push(status_state_str(target.state));
+        hash_status_request_identity(&fields)
+    }
+
+    /// Encode a single commit status write, send it via `send_post`, decode the
+    /// forge-specific wire response, and verify exact semantic agreement.
+    pub fn publish_via<R, S, V>(
+        &self,
+        target: &StatusPublishTarget<'_>,
+        request_identity: ContentId,
+        send_post: S,
+        verify_remote: V,
+    ) -> PortResult<Publication>
+    where
+        R: DeserializeOwned,
+        S: FnOnce(&str, &[u8]) -> PortResult<Vec<u8>>,
+        V: FnOnce(&R, &str) -> Option<u64>,
+    {
+        let path = format!(
+            "/repos/{}/{}/statuses/{}",
+            target.owner, target.repository, target.revision
+        );
+        let description = status_description(target.state, target.run_identity);
+        let body = serde_json::to_vec(&WireStatusRequest {
+            state: target.state,
+            context: target.context,
+            description: &description,
+        })
+        .map_err(|_| {
+            infra_err(
+                &format!("{}_status_encode", self.prefix),
+                "Status request could not be encoded",
+            )
+        })?;
+        let response_bytes = send_post(&path, &body)?;
+        let remote: R = serde_json::from_slice(&response_bytes).map_err(|_| {
+            PortFailure::Unknown(InfrastructureFailure {
+                code: format!("{}_status_malformed_unknown", self.prefix),
+                message: "Status write response was malformed; reconciliation is required".into(),
+            })
+        })?;
+        let Some(status_id) = verify_remote(&remote, &description) else {
+            return Err(PortFailure::Unknown(InfrastructureFailure {
+                code: format!("{}_status_mismatch_unknown", self.prefix),
+                message: "Status write response did not match its plan; reconciliation is required"
+                    .into(),
+            }));
+        };
+        Ok(Publication {
+            status_id,
+            request_identity,
+        })
+    }
+}
+
+/// Parse a bare loopback HTTP fixture endpoint (`http://127.0.0.1:<port>` or
+/// `http://[::1]:<port>`), failing closed on any non-loopback host, zero port,
+/// scheme mismatch, or path suffix.
+pub fn parse_loopback_fixture_origin(prefix: &str, endpoint: &str) -> PortResult<(String, u16)> {
+    let code = format!("{prefix}_fixture_endpoint");
+    let authority = endpoint.strip_prefix("http://").ok_or_else(|| {
+        domain_err(
+            &code,
+            "status",
+            "Fixture endpoint must be a loopback HTTP origin",
+        )
+    })?;
+    let (host, port) = authority.rsplit_once(':').ok_or_else(|| {
+        domain_err(
+            &code,
+            "status",
+            "Fixture endpoint must declare a loopback port",
+        )
+    })?;
+    let port_number = port
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port != 0)
+        .ok_or_else(|| {
+            domain_err(
+                &code,
+                "status",
+                "Fixture endpoint must declare a loopback port",
+            )
+        })?;
+    if !matches!(host, "127.0.0.1" | "[::1]") {
+        return Err(domain_err(
+            &code,
+            "status",
+            "Fixture endpoint must be a loopback HTTP origin",
+        ));
+    }
+    Ok((format!("{host}:{port_number}"), port_number))
+}
+
+/// Build a hardened `ureq::Agent` (no redirects, no env proxies, no idle
+/// connection reuse, explicit connect/total timeouts, optional bounded DNS
+/// resolver) inside a forge adapter crate without coupling `kiln-forge-shell`
+/// to `ureq`.
+#[macro_export]
+macro_rules! build_bounded_ureq_agent {
+    (
+        https: $https:expr,
+        timeout_ms: $timeout_ms:expr,
+        resolver: $resolver:expr $(,)?
+    ) => {{
+        let timeout = ::std::time::Duration::from_millis($timeout_ms);
+        let mut builder = ::ureq::AgentBuilder::new()
+            .https_only($https)
+            .redirects(0)
+            .try_proxy_from_env(false)
+            .max_idle_connections(0)
+            .timeout(timeout)
+            .timeout_connect(timeout);
+        if let Some(resolver) = $resolver {
+            builder = builder.resolver(move |netloc: &str| resolver.resolve(netloc));
+        }
+        builder.build()
+    }};
+}
+
+/// Borrow a [`StatusPublishTarget`] view from any forge `StatusPlan` carrying
+/// `owner`, `repository`, `revision`, `context`, `state`, and `run_identity`.
+#[macro_export]
+macro_rules! status_publish_target {
+    ($plan:expr) => {
+        $crate::status_runtime::StatusPublishTarget {
+            owner: &$plan.owner,
+            repository: &$plan.repository,
+            revision: &$plan.revision,
+            context: &$plan.context,
+            state: $plan.state,
+            run_identity: &$plan.run_identity,
+        }
+    };
+}
+
+/// Execute one single-POST commit status write through `STATUS_SCHEMA.publish_via`
+/// on a `ureq`-backed status client (`admit`, `request`, `response`, `body`).
+#[macro_export]
+macro_rules! publish_ureq_status {
+    ($client:expr, $schema:expr, $plan:expr, $request_identity:path, $remote:ty) => {{
+        $client.admit($plan)?;
+        let identity = $request_identity($plan)?;
+        let target = $crate::status_publish_target!($plan);
+        $schema.publish_via::<$remote, _, _>(
+            &target,
+            identity,
+            |path, body| {
+                let response = $client.response(
+                    $client
+                        .request("POST", path)?
+                        .set("Content-Type", "application/json")
+                        .send_bytes(body),
+                    true,
+                    201,
+                )?;
+                $client.body(response, true)
+            },
+            |remote, description| remote.exact($plan, description).then_some(remote.id),
+        )
+    }};
+}
+
+/// Define a forge adapter's `pub fn plan_status(...)` function backed by its
+/// `admit_status_config` and `STATUS_SCHEMA`.
+#[macro_export]
+macro_rules! define_forge_plan_status {
+    ($schema:expr $(, extra_field: $extra:ident)* $(,)?) => {
+        pub fn plan_status(
+            config: &StatusConfig,
+            revision: &str,
+            run_identity: kiln_types::ContentId,
+            state: StatusState,
+        ) -> kiln_provider_api::PortResult<StatusPlan> {
+            admit_status_config(config)?;
+            $schema.admit_identities(revision, &run_identity)?;
+            Ok(StatusPlan {
+                $($extra: config.$extra.clone(),)*
+                owner: config.owner.clone(),
+                repository: config.repository.clone(),
+                context: config.context.clone(),
+                revision: revision.into(),
+                run_identity,
+                state,
+            })
+        }
+    };
 }
 
 #[cfg(test)]

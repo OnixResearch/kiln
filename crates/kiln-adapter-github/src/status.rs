@@ -1,16 +1,19 @@
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
+#[cfg(test)]
+use std::ffi::OsString;
 use std::io::Read;
 use std::net::{SocketAddr, ToSocketAddrs};
+#[cfg(test)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
 use std::time::Duration;
 
 use kiln_ci_core::forge_projection::StatusContext;
 use kiln_ci_core::parity_cutover::ShadowIsolationPolicy;
 use kiln_forge_shell::status_runtime::{
-    BoundedDnsSpec, MAX_DNS_ADDRESSES, MAX_DNS_BYTES, OwnerRule, admit_status_binding,
-    admit_status_identities, admits_commit_status_url, hash_status_request_identity,
-    resolve_via_bounded_helper, status_description, status_state_str,
+    BoundedDnsResolver, MAX_DNS_ADDRESSES, MAX_DNS_BYTES, OwnerRule, StatusForgeSchema,
+    admits_commit_status_url, error_chain_timeout, status_description,
 };
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
 use kiln_types::ContentId;
@@ -23,6 +26,13 @@ use crate::{domain, infrastructure};
 const API: &str = "https://api.github.com";
 const API_VERSION: &str = "2022-11-28";
 const PAGE_SIZE: usize = 100;
+
+const STATUS_SCHEMA: StatusForgeSchema = StatusForgeSchema {
+    prefix: "github",
+    display_name: "GitHub",
+    owner_rule: OwnerRule::GitHub,
+    identity_domain: "kiln.github.status.v1",
+};
 
 /// Reserved executable entry: exactly this argument followed by the calling PID.
 /// Hosts of this library dispatch it with [`run_internal_resolver_if_requested`].
@@ -116,11 +126,7 @@ fn run_dns_child(parent_pid: u32) -> Result<(), &'static str> {
     }
 }
 
-pub(crate) struct BoundedGithubResolver {
-    program: PathBuf,
-    args: Vec<OsString>,
-    timeout_ms: u64,
-}
+pub(crate) struct BoundedGithubResolver(BoundedDnsResolver);
 
 impl BoundedGithubResolver {
     pub(crate) fn current_executable(timeout_ms: u64) -> PortResult<Self> {
@@ -130,33 +136,21 @@ impl BoundedGithubResolver {
                 "this executable does not dispatch the GitHub DNS helper entry, so it is never re-run as one",
             ));
         }
-        let program = std::env::current_exe().map_err(|_| {
-            infrastructure(
-                "github_status_dns_executable",
-                "Status DNS helper executable cannot be identified",
-            )
-        })?;
-        Ok(Self {
-            program,
-            args: vec![
+        BoundedDnsResolver::current_executable(
+            "github",
+            vec![
                 DNS_CHILD_ARGUMENT.into(),
                 std::process::id().to_string().into(),
             ],
+            DNS_DESTINATION.to_owned(),
+            443,
             timeout_ms,
-        })
+        )
+        .map(Self)
     }
 
     pub(crate) fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
-        resolve_via_bounded_helper(
-            &BoundedDnsSpec {
-                program: &self.program,
-                args: &self.args,
-                expected_destination: DNS_DESTINATION,
-                expected_port: 443,
-                timeout_ms: self.timeout_ms,
-            },
-            netloc,
-        )
+        self.0.resolve(netloc)
     }
 }
 
@@ -219,7 +213,7 @@ pub trait StatusPort {
 
 // r[impl kiln.github.status]
 pub fn admit_status_config(config: &StatusConfig) -> PortResult<()> {
-    admit_binding(&config.owner, &config.repository, &config.context)?;
+    STATUS_SCHEMA.admit_binding(&config.owner, &config.repository, &config.context)?;
     admit_shadow_isolation(&config.context, config.shadow_isolation.as_ref())?;
     if !(1..=4_194_304).contains(&config.maximum_response_bytes)
         || !(1..=100).contains(&config.maximum_pages)
@@ -298,61 +292,16 @@ pub fn admit_plan_for_config(config: &StatusConfig, plan: &StatusPlan) -> PortRe
             "Status plan does not match the admitted configuration",
         ));
     }
-    admit_plan(plan)
+    STATUS_SCHEMA.admit_binding(&plan.owner, &plan.repository, &plan.context)?;
+    STATUS_SCHEMA.admit_identities(&plan.revision, &plan.run_identity)
 }
 
-fn admit_binding(owner: &str, repository: &str, context: &str) -> PortResult<()> {
-    admit_status_binding(
-        "github",
-        "GitHub",
-        OwnerRule::GitHub,
-        owner,
-        repository,
-        context,
-    )
-}
-
-fn admit_identities(revision: &str, run_identity: &ContentId) -> PortResult<()> {
-    admit_status_identities("github", revision, run_identity)
-}
-
-pub fn plan_status(
-    config: &StatusConfig,
-    revision: &str,
-    run_identity: ContentId,
-    state: StatusState,
-) -> PortResult<StatusPlan> {
-    admit_status_config(config)?;
-    admit_identities(revision, &run_identity)?;
-    Ok(StatusPlan {
-        owner: config.owner.clone(),
-        repository: config.repository.clone(),
-        context: config.context.clone(),
-        revision: revision.into(),
-        run_identity,
-        state,
-    })
-}
-
-fn admit_plan(plan: &StatusPlan) -> PortResult<()> {
-    admit_binding(&plan.owner, &plan.repository, &plan.context)?;
-    admit_identities(&plan.revision, &plan.run_identity)
-}
+kiln_forge_shell::define_forge_plan_status!(STATUS_SCHEMA);
 
 /// Length-delimited fields and a versioned domain bind all semantics independently of JSON formatting.
 pub fn request_identity(plan: &StatusPlan) -> PortResult<ContentId> {
-    admit_plan(plan)?;
-    hash_status_request_identity(&[
-        "kiln.github.status.v1",
-        API,
-        API_VERSION,
-        &plan.owner,
-        &plan.repository,
-        &plan.revision,
-        &plan.context,
-        plan.run_identity.as_str(),
-        status_state_str(plan.state),
-    ])
+    let target = kiln_forge_shell::status_publish_target!(plan);
+    STATUS_SCHEMA.request_identity(&[API, API_VERSION], &target)
 }
 
 /// Credentials never appear in Debug, serialization or ambient fallback.
@@ -386,29 +335,8 @@ impl GithubStatusClient {
         endpoint: &str,
     ) -> PortResult<Self> {
         // Parse only a bare loopback origin. No DNS, credentials, paths or TLS bypass in production.
-        let authority = endpoint.strip_prefix("http://").ok_or_else(|| {
-            domain(
-                "github_fixture_endpoint",
-                "status",
-                "Fixture endpoint must be a loopback HTTP origin",
-            )
-        })?;
-        let (host, port) = authority.rsplit_once(':').ok_or_else(|| {
-            domain(
-                "github_fixture_endpoint",
-                "status",
-                "Fixture endpoint must declare a loopback port",
-            )
-        })?;
-        if !matches!(host, "127.0.0.1" | "[::1]")
-            || port.parse::<u16>().ok().is_none_or(|port| port == 0)
-        {
-            return Err(domain(
-                "github_fixture_endpoint",
-                "status",
-                "Fixture endpoint must be a loopback HTTP origin",
-            ));
-        }
+        let _ =
+            kiln_forge_shell::status_runtime::parse_loopback_fixture_origin("github", endpoint)?;
         Self::build(config, token, endpoint.into(), false)
     }
 
@@ -419,28 +347,17 @@ impl GithubStatusClient {
         https: bool,
     ) -> PortResult<Self> {
         admit_status_config(&config)?;
-        if !token.as_bytes().iter().all(|b| (b'!'..=b'~').contains(b)) {
-            return Err(domain(
-                "github_status_token",
-                "secret",
-                "GitHub token is not valid header material",
-            ));
-        }
-        let timeout = Duration::from_millis(config.timeout_ms);
-        let mut builder = ureq::AgentBuilder::new()
-            .https_only(https)
-            .redirects(0)
-            .try_proxy_from_env(false)
-            .max_idle_connections(0)
-            .timeout(timeout)
-            .timeout_connect(timeout);
-        if https {
-            // libc DNS can block independently of ureq's deadline. Isolate that
-            // fixed-host lookup in a killed/reaped child, not a detached thread.
-            let resolver = BoundedGithubResolver::current_executable(config.timeout_ms)?;
-            builder = builder.resolver(move |netloc: &str| resolver.resolve(netloc));
-        }
-        let agent = builder.build();
+        STATUS_SCHEMA.admit_header_token(token.as_bytes())?;
+        // libc DNS can block independently of ureq's deadline. Isolate that
+        // fixed-host lookup in a killed/reaped child, not a detached thread.
+        let resolver = https
+            .then(|| BoundedGithubResolver::current_executable(config.timeout_ms))
+            .transpose()?;
+        let agent = kiln_forge_shell::build_bounded_ureq_agent!(
+            https: https,
+            timeout_ms: config.timeout_ms,
+            resolver: resolver,
+        );
         Ok(Self {
             config,
             token,
@@ -598,28 +515,6 @@ fn has_next_link(link: Option<&str>) -> PortResult<bool> {
 fn unknown(code: &str, message: &str) -> PortFailure {
     PortFailure::Unknown(failure(code, message))
 }
-fn error_chain_timeout(error: &(dyn std::error::Error + 'static)) -> bool {
-    let mut next = Some(error);
-    while let Some(error) = next {
-        if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-            matches!(
-                error.kind(),
-                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-            )
-        }) {
-            return true;
-        }
-        next = error.source();
-    }
-    false
-}
-
-#[derive(Serialize)]
-struct StatusRequest<'a> {
-    state: StatusState,
-    context: &'a str,
-    description: &'a str,
-}
 
 // GitHub adds provider-owned fields; only the exact semantic projection is decoded.
 #[derive(Deserialize)]
@@ -650,46 +545,15 @@ impl RemoteStatus {
 impl StatusPort for GithubStatusClient {
     // r[impl kiln.github.status]
     fn publish(&mut self, plan: &StatusPlan) -> PortResult<Publication> {
-        self.admit(plan)?;
-        let path = format!(
-            "/repos/{}/{}/statuses/{}",
-            plan.owner, plan.repository, plan.revision
-        );
-        let description = plan.description();
-        let body = serde_json::to_vec(&StatusRequest {
-            state: plan.state,
-            context: &plan.context,
-            description: &description,
-        })
-        .map_err(|_| {
-            infrastructure(
-                "github_status_encode",
-                "Status request could not be encoded",
-            )
-        })?;
         // One POST only. ureq does not retry non-idempotent methods or nonempty bodies;
         // the connection pool is also disabled. Caller owns durable write reservation.
-        let response = self.response(
-            self.request("POST", &path)?
-                .set("Content-Type", "application/json")
-                .send_bytes(&body),
-            true,
-            201,
-        )?;
-        let remote: RemoteStatus =
-            serde_json::from_slice(&self.body(response, true)?).map_err(|_| {
-                unknown(
-                    "github_status_malformed_unknown",
-                    "Status write response was malformed; reconciliation is required",
-                )
-            })?;
-        if !remote.exact(plan, &description) {
-            return Err(unknown(
-                "github_status_mismatch_unknown",
-                "Status write response did not match its plan; reconciliation is required",
-            ));
-        }
-        remote.publication(plan)
+        kiln_forge_shell::publish_ureq_status!(
+            self,
+            STATUS_SCHEMA,
+            plan,
+            request_identity,
+            RemoteStatus
+        )
     }
 
     // r[impl kiln.github.status]
@@ -1520,11 +1384,13 @@ mod dns_tests {
             leader.display(),
             descendant.display()
         );
-        let resolver = BoundedGithubResolver {
-            program: PathBuf::from("/bin/sh"),
-            args: vec![OsString::from("-c"), OsString::from(script)],
-            timeout_ms: 500,
-        };
+        let resolver = BoundedGithubResolver(BoundedDnsResolver::new(
+            PathBuf::from("/bin/sh"),
+            vec![OsString::from("-c"), OsString::from(script)],
+            DNS_DESTINATION.to_owned(),
+            443,
+            500,
+        ));
         let started = Instant::now();
         let error = resolver
             .resolve(DNS_DESTINATION)
@@ -1547,15 +1413,19 @@ mod dns_tests {
     // r[verify kiln.github.status]
     #[test]
     fn dns_protocol_admits_only_bounded_fixed_port_addresses_and_fixed_destination() {
-        let resolver = |output: &str| BoundedGithubResolver {
-            program: PathBuf::from("/bin/sh"),
-            args: vec![
-                OsString::from("-c"),
-                OsString::from("printf '%s' \"$1\""),
-                OsString::from("dns-fixture"),
-                OsString::from(output),
-            ],
-            timeout_ms: 500,
+        let resolver = |output: &str| {
+            BoundedGithubResolver(BoundedDnsResolver::new(
+                PathBuf::from("/bin/sh"),
+                vec![
+                    OsString::from("-c"),
+                    OsString::from("printf '%s' \"$1\""),
+                    OsString::from("dns-fixture"),
+                    OsString::from(output),
+                ],
+                DNS_DESTINATION.to_owned(),
+                443,
+                500,
+            ))
         };
         let addresses = resolver("140.82.114.5:443\n[2606:50c0:8000::154]:443\n140.82.114.5:443\n")
             .resolve(DNS_DESTINATION)

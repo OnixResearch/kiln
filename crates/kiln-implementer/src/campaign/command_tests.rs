@@ -1,8 +1,7 @@
 //! Operator commands over the real SQLite campaign store.
 use super::*;
 use kiln_impl_core::campaign::{
-    CAMPAIGN_SCHEMA, CompletionGoal, DecisionKind, EnumerationState, Freshness, MemberBinding,
-    MemberSelector, WorkflowProfile,
+    CompletionGoal, DecisionKind, EnumerationState, Freshness, MemberSelector, WorkflowProfile,
 };
 
 const CAMPAIGN: &str = "operator-commands";
@@ -13,32 +12,15 @@ fn id(byte: char) -> ContentId {
 }
 
 fn contract() -> CampaignContract {
-    CampaignContract {
-        schema: CAMPAIGN_SCHEMA.into(),
-        campaign_id: CAMPAIGN.into(),
-        revision: 1,
-        repository: "repo".into(),
-        members: vec![MemberBinding {
-            selector: MemberSelector::WholeChange {
-                change: "change-a".into(),
-            },
-            profile: WorkflowProfile::SpecDriven,
-            profile_version: id('a'),
-            repository_instructions: id('a'),
-            policy: id('a'),
-            required_checks: Vec::new(),
-            required_reviews: vec!["maintainer".into()],
-            integration_policy: id('a'),
-            goal: CompletionGoal::VerifiedPullRequest,
-            prerequisite_inclusion: false,
-            context: Vec::new(),
-        }],
-        max_concurrency: 1,
-        max_outstanding_decisions: 1,
-        parent_budget_id: id('a'),
-        agent_definition: id('a'),
-        require_one_writer_per_repository: true,
-    }
+    super::owner_scope_tests::single_member_contract(
+        CAMPAIGN,
+        MemberSelector::WholeChange {
+            change: "change-a".into(),
+        },
+        WorkflowProfile::SpecDriven,
+        vec!["maintainer".into()],
+        CompletionGoal::VerifiedPullRequest,
+    )
 }
 
 /// A verified candidate `c` awaiting review.
@@ -80,24 +62,15 @@ fn verified(evidence: char) -> MemberObservation {
 }
 
 fn decision(identity: char, kind: DecisionKind) -> HumanDecisionRequest {
-    HumanDecisionRequest {
-        identity: id(identity),
+    super::owner_scope_tests::test_decision(
+        id(identity),
         kind,
-        member: MEMBER.into(),
-        work_identity: Some(id('a')),
-        decision_revision: None,
-        policy_identity: id('a'),
-        candidate_identity: Some(id('c')),
-        state: DecisionRequestState::Outstanding,
-        created_ms: 1,
-        question: "review the verified candidate".into(),
-        options: vec!["approve".into(), "reject".into()],
-        recommendation: Some("approve".into()),
-        priority: 1,
-        pending_reason: None,
-        resolved_answer: None,
-        active_effort_ms: None,
-    }
+        MEMBER,
+        Some(id('c')),
+        "review the verified candidate",
+        &["approve", "reject"],
+        Some("approve"),
+    )
 }
 
 fn command(request_id: &str, intent: OperatorIntent) -> OperatorCommand {

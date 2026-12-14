@@ -44,9 +44,9 @@ fn resolve_plan_fields(
         false,
         "lifecycle_branch_invalid",
         || {
-            existing.map(|plan| plan.branch.clone()).unwrap_or_else(|| {
-                kiln_impl_core::branch_for(&body.work_id, &body.attempt_id)
-            })
+            existing
+                .map(|plan| plan.branch.clone())
+                .unwrap_or_else(|| kiln_impl_core::branch_for(&body.work_id, &body.attempt_id))
         },
     )?;
     let base_branch = parse_optional_field(
@@ -113,12 +113,9 @@ fn build_publication_plan<'a>(
     let Some(base) = handoff.base.clone() else {
         return Err((409, "lifecycle_handoff_base_missing"));
     };
-    let handoff_id = kiln_impl_core::admit_candidate_handoff(
-        &resolved.work,
-        &resolved.attempt,
-        handoff,
-    )
-    .map_err(|_| (409, "lifecycle_publication_unverified"))?;
+    let handoff_id =
+        kiln_impl_core::admit_candidate_handoff(&resolved.work, &resolved.attempt, handoff)
+            .map_err(|_| (409, "lifecycle_publication_unverified"))?;
     let verification_id = kiln_impl_core::admit_candidate_verification(
         &resolved.work,
         &resolved.attempt,
@@ -147,23 +144,15 @@ fn build_publication_plan<'a>(
     Ok((handoff, verification, plan))
 }
 
-fn map_prepare_publication_error(err: &str) -> crate::engine::ApiResponse {
-    let mapping = [
-        ("authority:", 403, "lifecycle_authority_absent"),
-        (
-            "implementation_publication_conflict",
-            409,
-            "lifecycle_publication_conflict",
-        ),
-        ("implementation_", 409, "lifecycle_publication_unverified"),
-    ];
-    for (needle, status, code) in mapping {
-        if err.contains(needle) {
-            return crate::server::error_response(status, code);
-        }
-    }
-    crate::server::error_response(503, "implementation_work_unavailable")
-}
+const PREPARE_PUBLICATION_ERROR_MAPPING: &[(&str, u16, &str)] = &[
+    ("authority:", 403, "lifecycle_authority_absent"),
+    (
+        "implementation_publication_conflict",
+        409,
+        "lifecycle_publication_conflict",
+    ),
+    ("implementation_", 409, "lifecycle_publication_unverified"),
+];
 
 pub(super) fn prepare_publication_action(
     input: &PreparePublicationInput<'_>,
@@ -199,7 +188,13 @@ pub(super) fn prepare_publication_action(
         &plan,
     ) {
         Ok(digest) => digest,
-        Err(err) => return map_prepare_publication_error(&err),
+        Err(err) => {
+            return super::super::map_error_response(
+                &err,
+                PREPARE_PUBLICATION_ERROR_MAPPING,
+                (503, "implementation_work_unavailable"),
+            );
+        }
     };
     let publication = implementer
         .publication_record(&input.body.attempt_id)

@@ -279,12 +279,16 @@ impl AuthorityProvenance {
 pub struct AuthoritySessionId(pub u64);
 
 #[must_use]
-pub fn valid_authority_text(value: &str) -> bool {
+pub fn valid_bounded_trimmed_text(value: &str, max_bytes: usize) -> bool {
     !value.is_empty()
-        && value.len() <= MAX_AUTHORITY_FIELD_BYTES
-        && value.is_ascii()
+        && value.len() <= max_bytes
         && value.trim() == value
         && !value.bytes().any(|byte| byte.is_ascii_control())
+}
+
+#[must_use]
+pub fn valid_authority_text(value: &str) -> bool {
+    value.is_ascii() && valid_bounded_trimmed_text(value, MAX_AUTHORITY_FIELD_BYTES)
 }
 
 /// Separated authority roles. A delegated child holds exactly one role, and no
@@ -525,11 +529,7 @@ pub fn sanitize_redacted_denial_code(raw: &str) -> String {
         }
         return "authority_denied".to_string();
     }
-    let prefix = trimmed
-        .split([':', ' '])
-        .next()
-        .unwrap_or_default()
-        .trim();
+    let prefix = trimmed.split([':', ' ']).next().unwrap_or_default().trim();
     if is_redacted_token(prefix) {
         prefix.to_string()
     } else {

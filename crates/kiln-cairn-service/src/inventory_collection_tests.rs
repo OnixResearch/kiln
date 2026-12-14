@@ -122,19 +122,7 @@ fn source_state(projection: &InventoryProjection, source: &str) -> Option<Observ
         .map(|s| s.state)
 }
 
-fn copy_tree(from: &Path, to: &Path) -> TestResult {
-    std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
-    for entry in std::fs::read_dir(from).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let target = to.join(entry.file_name());
-        if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-            copy_tree(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), target).map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
-}
+use crate::test_support::copy_tree;
 
 fn edit_file(path: &Path, edits: &[(&str, Value)]) -> TestResult<Vec<u8>> {
     let mut value: Value = read_json(path)?;

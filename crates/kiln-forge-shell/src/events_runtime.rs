@@ -778,10 +778,7 @@ fn admit_pull_request_labels(
 /// Validate a bounded, trimmed, control-character-free pull-request label name.
 #[must_use]
 pub fn valid_label_name(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_LABEL_NAME_BYTES
-        && value.trim() == value
-        && !value.bytes().any(|byte| byte.is_ascii_control())
+    kiln_ci_core::authority_types::valid_bounded_trimmed_text(value, MAX_LABEL_NAME_BYTES)
 }
 
 fn compute_candidate_identity(

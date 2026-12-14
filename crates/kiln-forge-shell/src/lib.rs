@@ -114,6 +114,19 @@ pub(crate) fn domain_err(code: &str, field: &str, message: &str) -> PortFailure 
     PortFailure::Domain(Diagnostic::new(code, field, message))
 }
 
+pub(crate) fn scoped_domain_err(
+    prefix: &str,
+    field_suffix: &str,
+    code_suffix: &str,
+    message: &str,
+) -> PortFailure {
+    domain_err(
+        &format!("{prefix}_{code_suffix}"),
+        &format!("{prefix}.{field_suffix}"),
+        message,
+    )
+}
+
 pub(crate) fn prefixed_domain_err(
     prefix: &str,
     display_name: &str,
@@ -121,9 +134,10 @@ pub(crate) fn prefixed_domain_err(
     field_suffix: &str,
     message_suffix: &str,
 ) -> PortFailure {
-    domain_err(
-        &format!("{prefix}_{code_suffix}"),
-        &format!("{prefix}.{field_suffix}"),
+    scoped_domain_err(
+        prefix,
+        field_suffix,
+        code_suffix,
         &format!("{display_name} {message_suffix}"),
     )
 }

@@ -3,7 +3,6 @@
 //! by the inventory projection, as the detail route reads them. Deterministic
 //! fixture evidence only.
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
 
 use kiln_ci_core::inventory::{
     EvidenceProvenance, FactRef, InventoryProfile, InventorySnapshot, ObservationState, PinStatus,
@@ -29,15 +28,7 @@ const QUALIFICATION_REF: &str =
     "blake3:f87cdbc0556abfd2bcf7bdd9d26e89b722a57bf5b6b1a81d0ea73fc5c1c41fcc";
 const PILOT: &str = "pilot.collection.json";
 
-fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/inventory/producers")
-}
-
-fn profile() -> TestResult<InventoryProfile> {
-    let path = fixtures().join("profile.json");
-    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
-}
+use crate::test_support::{producer_fixtures_dir as fixtures, producer_profile as profile};
 
 /// The pilot manifest, with its Lattice sources replaced when documents are named.
 fn snapshot(agents: &[&str], workers: &[&str]) -> TestResult<InventorySnapshot> {

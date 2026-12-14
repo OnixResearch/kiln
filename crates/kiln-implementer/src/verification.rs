@@ -909,6 +909,22 @@ pub fn command(check: &VerificationCheck) -> Vec<String> {
         .collect()
 }
 
+fn persist_egglog_receipt(
+    receipt: kiln_adapter_egglog::EgglogProofReceipt,
+    evidence_dir: Option<&Path>,
+    file_name: &str,
+) -> Result<kiln_adapter_egglog::EgglogProofReceipt, String> {
+    if let Some(dir) = evidence_dir {
+        fs::create_dir_all(dir).map_err(text)?;
+        fs::write(
+            dir.join(file_name),
+            serde_json::to_vec_pretty(&receipt).map_err(text)?,
+        )
+        .map_err(text)?;
+    }
+    Ok(receipt)
+}
+
 /// Run bounded Egglog workflow/Nickel refactor equivalence verification and
 /// optionally persist the deterministic BLAKE3 receipt into `evidence_dir`.
 ///
@@ -919,20 +935,15 @@ pub fn verify_egglog_workflow_equivalence(
     new_workflow: &serde_json::Value,
     evidence_dir: Option<&Path>,
 ) -> Result<kiln_adapter_egglog::EgglogProofReceipt, String> {
-    let receipt = kiln_adapter_egglog::check_workflow_equivalence(
-        old_workflow,
-        new_workflow,
-        kiln_adapter_egglog::SaturationBounds::default(),
-    );
-    if let Some(dir) = evidence_dir {
-        fs::create_dir_all(dir).map_err(text)?;
-        fs::write(
-            dir.join("egglog-workflow-equivalence-receipt.json"),
-            serde_json::to_vec_pretty(&receipt).map_err(text)?,
-        )
-        .map_err(text)?;
-    }
-    Ok(receipt)
+    persist_egglog_receipt(
+        kiln_adapter_egglog::check_workflow_equivalence(
+            old_workflow,
+            new_workflow,
+            kiln_adapter_egglog::SaturationBounds::default(),
+        ),
+        evidence_dir,
+        "egglog-workflow-equivalence-receipt.json",
+    )
 }
 
 /// Run bounded Egglog four-version `(O, A, B, M)` semantic-merge verification
@@ -947,22 +958,17 @@ pub fn verify_egglog_semantic_merge(
     candidate: &serde_json::Value,
     evidence_dir: Option<&Path>,
 ) -> Result<kiln_adapter_egglog::EgglogProofReceipt, String> {
-    let receipt = kiln_adapter_egglog::check_json_semantic_merge(
-        base,
-        variant_a,
-        variant_b,
-        candidate,
-        kiln_adapter_egglog::SaturationBounds::default(),
-    );
-    if let Some(dir) = evidence_dir {
-        fs::create_dir_all(dir).map_err(text)?;
-        fs::write(
-            dir.join("egglog-semantic-merge-receipt.json"),
-            serde_json::to_vec_pretty(&receipt).map_err(text)?,
-        )
-        .map_err(text)?;
-    }
-    Ok(receipt)
+    persist_egglog_receipt(
+        kiln_adapter_egglog::check_json_semantic_merge(
+            base,
+            variant_a,
+            variant_b,
+            candidate,
+            kiln_adapter_egglog::SaturationBounds::default(),
+        ),
+        evidence_dir,
+        "egglog-semantic-merge-receipt.json",
+    )
 }
 
 const EGGLOG_WORKFLOW_CHECK_PATH: &str = ".kiln/egglog-workflow-check.json";
@@ -1106,14 +1112,8 @@ fn safe_label(value: &str) -> bool {
     kiln_types::is_valid_slug_id(value, 128)
 }
 fn safe_relative(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 512
-        && !value.starts_with('/')
-        && !value.contains('\\')
-        && !value.chars().any(char::is_control)
-        && value
-            .split('/')
-            .all(|part| !matches!(part, "" | "." | ".." | ".git"))
+    kiln_ci_core::paths::canonical_bounded(value, 512)
+        && value.split('/').all(|part| part != ".git")
 }
 
 #[cfg(test)]

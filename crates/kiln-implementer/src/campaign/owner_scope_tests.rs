@@ -8,24 +8,28 @@ fn id(byte: char) -> ContentId {
     ContentId::from_blake3_hex(byte.to_string().repeat(64)).unwrap_or_else(|_| unreachable!())
 }
 
-fn contract() -> CampaignContract {
+pub(super) fn single_member_contract(
+    campaign_id: &str,
+    selector: MemberSelector,
+    profile: WorkflowProfile,
+    required_reviews: Vec<String>,
+    goal: CompletionGoal,
+) -> CampaignContract {
     CampaignContract {
         schema: CAMPAIGN_SCHEMA.into(),
-        campaign_id: "owner-scope".into(),
+        campaign_id: campaign_id.into(),
         revision: 1,
         repository: "repo".into(),
         members: vec![MemberBinding {
-            selector: MemberSelector::WholeChange {
-                change: "change".into(),
-            },
-            profile: WorkflowProfile::NoSpecDelta,
+            selector,
+            profile,
             profile_version: id('a'),
             repository_instructions: id('a'),
             policy: id('a'),
             required_checks: Vec::new(),
-            required_reviews: Vec::new(),
+            required_reviews,
             integration_policy: id('a'),
-            goal: CompletionGoal::VerifiedCandidate,
+            goal,
             prerequisite_inclusion: false,
             context: Vec::new(),
         }],
@@ -35,6 +39,18 @@ fn contract() -> CampaignContract {
         agent_definition: id('a'),
         require_one_writer_per_repository: true,
     }
+}
+
+fn contract() -> CampaignContract {
+    single_member_contract(
+        "owner-scope",
+        MemberSelector::WholeChange {
+            change: "change".into(),
+        },
+        WorkflowProfile::NoSpecDelta,
+        Vec::new(),
+        CompletionGoal::VerifiedCandidate,
+    )
 }
 
 fn observation() -> MemberObservation {
@@ -100,25 +116,45 @@ fn retain_intent(store: &mut CampaignStore) -> PendingEffect {
         .unwrap_or_else(|_| unreachable!())
 }
 
-fn decision(identity: ContentId) -> HumanDecisionRequest {
+pub(super) fn test_decision(
+    identity: ContentId,
+    kind: DecisionKind,
+    member: &str,
+    candidate_identity: Option<ContentId>,
+    question: &str,
+    options: &[&str],
+    recommendation: Option<&str>,
+) -> HumanDecisionRequest {
     HumanDecisionRequest {
         identity,
-        kind: DecisionKind::Preference,
-        member: "change/*".into(),
+        kind,
+        member: member.into(),
         work_identity: Some(id('a')),
         decision_revision: None,
         policy_identity: id('a'),
-        candidate_identity: None,
+        candidate_identity,
         state: DecisionRequestState::Outstanding,
         created_ms: 1,
-        question: "select a bounded option".into(),
-        options: vec!["continue".into(), "wait".into()],
-        recommendation: None,
+        question: question.into(),
+        options: options.iter().map(|opt| (*opt).into()).collect(),
+        recommendation: recommendation.map(Into::into),
         priority: 1,
         pending_reason: None,
         resolved_answer: None,
         active_effort_ms: None,
     }
+}
+
+fn decision(identity: ContentId) -> HumanDecisionRequest {
+    test_decision(
+        identity,
+        DecisionKind::Preference,
+        "change/*",
+        None,
+        "select a bounded option",
+        &["continue", "wait"],
+        None,
+    )
 }
 
 #[test]

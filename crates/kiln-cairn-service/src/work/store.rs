@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::Profile;
-use super::model::{self, Command, Kind, Operation, Record};
+use super::model::{self, Command, Operation, Record};
 
 const TYPES: [&str; 9] = [
     "issue",
@@ -113,7 +113,8 @@ struct Opened {
 fn open(profile: &Profile) -> Result<Opened> {
     use nix::fcntl::{OFlag, openat};
     use nix::sys::stat::Mode;
-    let directory = kiln_review_service::files::directory(&profile.git_directory).map_err(unavailable)?;
+    let directory =
+        kiln_review_service::files::directory(&profile.git_directory).map_err(unavailable)?;
     let directory_metadata = nix::sys::stat::fstat(&directory).map_err(unavailable)?;
     if directory_metadata.st_uid != nix::unistd::geteuid().as_raw()
         || directory_metadata.st_mode & 0o022 != 0
@@ -224,18 +225,7 @@ fn supported(name: &str) -> bool {
 }
 
 fn native_type(record: &Record) -> Result<TypeName> {
-    TypeName::from_str(match record.kind {
-        Kind::Issue => "xyz.onixresearch.work.issue",
-        Kind::Project => "xyz.onixresearch.work.project",
-        Kind::Milestone => "xyz.onixresearch.work.milestone",
-        Kind::Cycle => "xyz.onixresearch.work.cycle",
-        Kind::Initiative => "xyz.onixresearch.work.initiative",
-        Kind::Team => "xyz.onixresearch.work.team",
-        Kind::Request => "xyz.onixresearch.work.request",
-        Kind::View => "xyz.onixresearch.work.view",
-        Kind::Personal => "xyz.onixresearch.work.personal",
-    })
-    .map_err(unavailable)
+    TypeName::from_str(&format!("{TYPE_PREFIX}{}", record.kind.as_str())).map_err(unavailable)
 }
 
 fn scan(repository: &Repository, namespace: &PublicKey) -> Result<Vec<(String, String, Oid)>> {

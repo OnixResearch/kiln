@@ -3,7 +3,7 @@
 //! own reader and admitted by the inventory projection, as the detail route
 //! reads them. Deterministic fixture evidence only.
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use kiln_ci_core::inventory::{
     InventoryKind, InventoryProfile, InventorySnapshot, PinStatus, SelectionKind, project_inventory,
@@ -30,15 +30,9 @@ const SECOND_QUALIFICATION: &str =
     "blake3:b2dea48d667b2821a9bcf69eded39a2458a1d8165ca7fcac64c3557b69a7ea08";
 const SECOND_PLAN: &str = "b3:03fd9ac7a53f8013f14693619725203eb9dab4ab4f4fc16ba4c140ea07d1f40b";
 
-fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/inventory/producers")
-}
-
-fn profile() -> TestResult<InventoryProfile> {
-    let path = fixtures().join("profile.json");
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
-}
+use crate::test_support::{
+    copy_tree, producer_fixtures_dir as fixtures, producer_profile as profile,
+};
 
 /// The pilot manifest with the named documents replacing a source's, and the
 /// workflow source dropped for `None`.
@@ -351,20 +345,6 @@ fn workflow_sessions_names_and_restricted_identities_never_appear() -> TestResul
         "grant",
     ] {
         assert!(!text.contains(withheld), "{withheld} leaked");
-    }
-    Ok(())
-}
-
-fn copy_tree(from: &Path, to: &Path) -> TestResult {
-    std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
-    for entry in std::fs::read_dir(from).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let target = to.join(entry.file_name());
-        if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-            copy_tree(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), target).map_err(|e| e.to_string())?;
-        }
     }
     Ok(())
 }
