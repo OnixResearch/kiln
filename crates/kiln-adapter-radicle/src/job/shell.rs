@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use kiln_types::{Diagnostic, ExternalRef};
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
+use kiln_types::{Diagnostic, ExternalRef};
 use nonempty::NonEmpty;
 use onix_radicle_cob_git_store::{GitCobStore, GitCobStoreError};
 use radicle_cob::change::Storage as _;
@@ -66,33 +66,29 @@ enum JobTarget {
 }
 
 impl RadicleJobShell {
+    fn build(
+        storage_root: PathBuf,
+        profile: RadicleJobProfile,
+        allowed_rids: BTreeSet<String>,
+    ) -> Self {
+        let resolver = SignerResolver::from_pinned(&profile.signer, &profile.executable);
+        Self {
+            storage_root,
+            profile,
+            allowed_rids,
+            resolver,
+        }
+    }
+
     pub fn new(storage_root: PathBuf, profile: RadicleJobProfile) -> PortResult<Self> {
         let allowed_rids = profile.admit()?;
-        Ok(Self {
-            resolver: SignerResolver::new(
-                profile.signer.clone(),
-                profile.executable.path.clone(),
-                profile.executable.blake3.clone(),
-            ),
-            allowed_rids,
-            profile,
-            storage_root,
-        })
+        Ok(Self::build(storage_root, profile, allowed_rids))
     }
 
     #[cfg(feature = "status-native-fixtures")]
     pub fn new_fixture(storage_root: PathBuf, profile: RadicleJobProfile) -> PortResult<Self> {
         let allowed_rids = profile.admit_fixture()?;
-        Ok(Self {
-            resolver: SignerResolver::new(
-                profile.signer.clone(),
-                profile.executable.path.clone(),
-                profile.executable.blake3.clone(),
-            ),
-            allowed_rids,
-            profile,
-            storage_root,
-        })
+        Ok(Self::build(storage_root, profile, allowed_rids))
     }
 
     #[must_use]
@@ -696,23 +692,7 @@ fn public_key_of(signer: &ResolvedSigner) -> PortResult<PublicKey> {
 }
 
 fn storage_failure(error: GitCobStoreError) -> PortFailure {
-    let code = match &error {
-        GitCobStoreError::ZeroObjectScanBound
-        | GitCobStoreError::ObjectScanBoundExceeded { .. } => "radicle_object_scan_bound",
-        GitCobStoreError::NonUtf8Reference | GitCobStoreError::RefFormat(_) => {
-            "radicle_ref_name_invalid"
-        }
-        GitCobStoreError::InvalidCobReference { .. } => "radicle_ref_unparsable",
-        GitCobStoreError::Git(_)
-        | GitCobStoreError::Reference(_)
-        | GitCobStoreError::InvalidCobChange { .. }
-        | GitCobStoreError::ReferenceDrift { .. } => "radicle_refs_unreadable",
-    };
-    PortFailure::Domain(Diagnostic::new(
-        code,
-        "radicle_job.refs",
-        &error.to_string(),
-    ))
+    crate::status::shell::cob_storage_failure(error, "radicle_job.refs")
 }
 
 fn create_failure(error: collaboration::error::Create) -> PortFailure {

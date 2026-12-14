@@ -103,9 +103,8 @@ impl CampaignStore {
         expected_version: u64,
         observation: MemberObservation,
     ) -> Result<CampaignState, String> {
-        self.mutate(campaign_id, expected_version, |mut state| {
-            state.observe(observation)?;
-            Ok(state)
+        self.mutate_in_place(campaign_id, expected_version, |state| {
+            state.observe(observation)
         })
     }
     pub fn observe_successor(
@@ -115,9 +114,8 @@ impl CampaignStore {
         observation: MemberObservation,
         integration_effect: &ContentId,
     ) -> Result<CampaignState, String> {
-        self.mutate(campaign_id, expected_version, |mut state| {
-            state.observe_successor(observation, integration_effect)?;
-            Ok(state)
+        self.mutate_in_place(campaign_id, expected_version, |state| {
+            state.observe_successor(observation, integration_effect)
         })
     }
     pub fn observe_budget(
@@ -126,9 +124,8 @@ impl CampaignStore {
         expected_version: u64,
         budget: kiln_impl_core::campaign::CampaignBudgetObservation,
     ) -> Result<CampaignState, String> {
-        self.mutate(campaign_id, expected_version, |mut state| {
-            state.observe_budget(budget)?;
-            Ok(state)
+        self.mutate_in_place(campaign_id, expected_version, |state| {
+            state.observe_budget(budget)
         })
     }
     /// Retain exact decision projections in one atomic attempt-context update.
@@ -246,10 +243,7 @@ impl CampaignStore {
         campaign_id: &str,
         expected_version: u64,
     ) -> Result<CampaignState, String> {
-        self.mutate(campaign_id, expected_version, |mut state| {
-            state.cancel();
-            Ok(state)
-        })
+        self.mutate_unit(campaign_id, expected_version, CampaignState::cancel)
     }
     pub fn continue_admission(
         &mut self,
@@ -271,10 +265,7 @@ impl CampaignStore {
         campaign_id: &str,
         expected_version: u64,
     ) -> Result<CampaignState, String> {
-        self.mutate(campaign_id, expected_version, |mut state| {
-            state.pause();
-            Ok(state)
-        })
+        self.mutate_unit(campaign_id, expected_version, CampaignState::pause)
     }
     /// The returned decision is pure; no provider call is performed.
     pub fn decide(&self, campaign_id: &str) -> Result<CampaignDecision, String> {
@@ -564,6 +555,28 @@ impl CampaignStore {
         apply: impl FnOnce(CampaignState) -> Result<CampaignState, kiln_types::Diagnostic>,
     ) -> Result<CampaignState, String> {
         self.mutate_hinted(campaign_id, expected_version, None, apply)
+    }
+    fn mutate_in_place(
+        &mut self,
+        campaign_id: &str,
+        expected_version: u64,
+        apply: impl FnOnce(&mut CampaignState) -> Result<(), kiln_types::Diagnostic>,
+    ) -> Result<CampaignState, String> {
+        self.mutate(campaign_id, expected_version, |mut state| {
+            apply(&mut state)?;
+            Ok(state)
+        })
+    }
+    fn mutate_unit(
+        &mut self,
+        campaign_id: &str,
+        expected_version: u64,
+        apply: impl FnOnce(&mut CampaignState),
+    ) -> Result<CampaignState, String> {
+        self.mutate_in_place(campaign_id, expected_version, |state| {
+            apply(state);
+            Ok(())
+        })
     }
     /// Apply one transition and, in the same transaction, coalesce a wake hint
     /// for the version it produced, so a committed transition never loses it.

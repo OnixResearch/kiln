@@ -6,11 +6,13 @@ pub(super) mod syntax;
 
 impl super::spec::RunbookRegistry {
     pub fn load(path: &std::path::Path) -> Result<Self, String> {
-        let bytes = crate::worker::files::regular(path, super::spec::MAX_PROFILE_BYTES, false)?;
-        let registry: Self =
-            serde_json::from_slice(&bytes).map_err(|_| "runbook registry JSON invalid")?;
-        registry.admit()?;
-        Ok(registry)
+        crate::load_admitted_json(
+            path,
+            super::spec::MAX_PROFILE_BYTES,
+            std::convert::identity,
+            "runbook registry JSON invalid".into(),
+            Self::admit,
+        )
     }
 
     pub fn admit(&self) -> Result<(), String> {

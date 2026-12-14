@@ -104,11 +104,8 @@ fn validate_profile(profile: &RecoveryProfile) -> Result<(), String> {
     if profile.transport_profile.limits.maximum_frame_bytes < 4 * 1024 * 1024 {
         return Err("recovery transport cannot carry the adapter response bound".into());
     }
-    kiln_impl_core::authority::LocalOperatorAuthority::new(
-        profile.local_operator.clone(),
-        false,
-    )
-    .map_err(|_| "recovery local operator is invalid")?;
+    kiln_impl_core::authority::LocalOperatorAuthority::new(profile.local_operator.clone(), false)
+        .map_err(|_| "recovery local operator is invalid")?;
     kiln_adapter_lattice::UnixWorkflowExchange::new(
         profile.socket_path.clone(),
         profile.transport_profile.clone(),
@@ -156,11 +153,5 @@ pub(super) fn error(status: u16, code: &'static str) -> crate::engine::ApiRespon
 }
 
 pub(super) fn json_response(status: u16, value: serde_json::Value) -> crate::engine::ApiResponse {
-    crate::engine::ApiResponse {
-        status,
-        content_type: "application/json",
-        body: value.to_string().into_bytes(),
-        download_name: None,
-        headers: Vec::new(),
-    }
+    crate::json_value_response(status, value)
 }

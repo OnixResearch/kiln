@@ -109,14 +109,13 @@ impl std::fmt::Debug for GithubPublicationClient {
 
 impl GithubPublicationClient {
     pub fn new(token: ResolvedSecret, timeout_ms: u64) -> PortResult<Self> {
-        Ok(Self {
-            http: GithubHttpClient::new_or_fixture_env(
-                token,
-                timeout_ms,
-                &HTTP_CLIENT_SPEC,
-                "KILN_GITHUB_FIXTURE_PUBLICATION_ENDPOINT",
-            )?,
-        })
+        GithubHttpClient::new_or_fixture_env(
+            token,
+            timeout_ms,
+            &HTTP_CLIENT_SPEC,
+            "KILN_GITHUB_FIXTURE_PUBLICATION_ENDPOINT",
+        )
+        .map(|http| Self { http })
     }
 
     #[cfg(test)]

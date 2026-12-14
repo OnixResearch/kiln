@@ -57,33 +57,68 @@ pub fn repository_atom(
     )
 }
 
+fn render_xml_document(
+    capacity: usize,
+    open: &str,
+    close: &str,
+    body: impl FnOnce(&mut String),
+) -> String {
+    let mut output = String::with_capacity(capacity);
+    output.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    output.push_str(open);
+    body(&mut output);
+    output.push_str(close);
+    output
+}
+
+fn push_escaped_fragments(output: &mut String, fragments: &[(&str, Option<&str>)]) {
+    for &(literal, escaped) in fragments {
+        output.push_str(literal);
+        if let Some(value) = escaped {
+            output.push_str(&escape(value));
+        }
+    }
+}
+
 /// Render a bounded RSS 2.0 document.
 #[must_use]
 pub fn render_rss(title: &str, link: &str, description: &str, items: &[super::AtomItem]) -> String {
-    let mut output = String::with_capacity(512 + items.len() * 512);
-    output.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    output.push_str("<rss version=\"2.0\"><channel><title>");
-    output.push_str(&escape(title));
-    output.push_str("</title><link>");
-    output.push_str(&escape(link));
-    output.push_str("</link><description>");
-    output.push_str(&escape(description));
-    output.push_str("</description>");
-    for item in items {
-        output.push_str("<item><title>");
-        output.push_str(&escape(&item.title));
-        output.push_str("</title><link>");
-        output.push_str(&escape(&item.link));
-        output.push_str("</link><guid isPermaLink=\"false\">");
-        output.push_str(&escape(&item.id));
-        output.push_str("</guid><pubDate>");
-        output.push_str(&rfc2822(item.updated_ms));
-        output.push_str("</pubDate><description>");
-        output.push_str(&escape(&item.summary));
-        output.push_str("</description></item>");
-    }
-    output.push_str("</channel></rss>\n");
-    output
+    render_xml_document(
+        512 + items.len() * 512,
+        "<rss version=\"2.0\"><channel>",
+        "</channel></rss>\n",
+        |output| {
+            push_escaped_fragments(
+                output,
+                &[
+                    ("<title>", Some(title)),
+                    ("</title><link>", Some(link)),
+                    ("</link><description>", Some(description)),
+                    ("</description>", None),
+                ],
+            );
+            for item in items {
+                let pub_date = rfc2822(item.updated_ms);
+                push_escaped_fragments(
+                    output,
+                    &[
+                        ("<item><title>", Some(&item.title)),
+                        ("</title><link>", Some(&item.link)),
+                        ("</link><guid isPermaLink=\"false\">", Some(&item.id)),
+                        ("</guid><pubDate>", None),
+                    ],
+                );
+                output.push_str(&pub_date);
+                push_escaped_fragments(
+                    output,
+                    &[
+                        ("</pubDate><description>", Some(&item.summary)),
+                        ("</description></item>", None),
+                    ],
+                );
+            }
+        },
+    )
 }
 
 /// RFC 2822 UTC timestamp for an epoch millisecond value.
@@ -162,33 +197,50 @@ pub fn render_atom(
     updated_ms: u64,
     items: &[super::AtomItem],
 ) -> String {
-    let mut output = String::with_capacity(512 + items.len() * 512);
-    output.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    output.push_str("<feed xmlns=\"http://www.w3.org/2005/Atom\">\n");
-    output.push_str("<id>");
-    output.push_str(&escape(feed_id));
-    output.push_str("</id>\n<title type=\"text\">");
-    output.push_str(&escape(title));
-    output.push_str("</title>\n<updated>");
-    output.push_str(&rfc3339(updated_ms));
-    output.push_str("</updated>\n<link rel=\"self\" href=\"");
-    output.push_str(&escape(self_link));
-    output.push_str("\"/>\n<author><name>Kiln</name></author>\n");
-    for item in items {
-        output.push_str("<entry><id>");
-        output.push_str(&escape(&item.id));
-        output.push_str("</id><title type=\"text\">");
-        output.push_str(&escape(&item.title));
-        output.push_str("</title><link rel=\"alternate\" href=\"");
-        output.push_str(&escape(&item.link));
-        output.push_str("\"/><updated>");
-        output.push_str(&rfc3339(item.updated_ms));
-        output.push_str("</updated><summary type=\"text\">");
-        output.push_str(&escape(&item.summary));
-        output.push_str("</summary></entry>\n");
-    }
-    output.push_str("</feed>\n");
-    output
+    let updated = rfc3339(updated_ms);
+    render_xml_document(
+        512 + items.len() * 512,
+        "<feed xmlns=\"http://www.w3.org/2005/Atom\">\n",
+        "</feed>\n",
+        |output| {
+            push_escaped_fragments(
+                output,
+                &[
+                    ("<id>", Some(feed_id)),
+                    ("</id>\n<title type=\"text\">", Some(title)),
+                    ("</title>\n<updated>", None),
+                ],
+            );
+            output.push_str(&updated);
+            push_escaped_fragments(
+                output,
+                &[
+                    ("</updated>\n<link rel=\"self\" href=\"", Some(self_link)),
+                    ("\"/>\n<author><name>Kiln</name></author>\n", None),
+                ],
+            );
+            for item in items {
+                let item_updated = rfc3339(item.updated_ms);
+                push_escaped_fragments(
+                    output,
+                    &[
+                        ("<entry><id>", Some(&item.id)),
+                        ("</id><title type=\"text\">", Some(&item.title)),
+                        ("</title><link rel=\"alternate\" href=\"", Some(&item.link)),
+                        ("\"/><updated>", None),
+                    ],
+                );
+                output.push_str(&item_updated);
+                push_escaped_fragments(
+                    output,
+                    &[
+                        ("</updated><summary type=\"text\">", Some(&item.summary)),
+                        ("</summary></entry>\n", None),
+                    ],
+                );
+            }
+        },
+    )
 }
 
 fn escape(text: &str) -> String {

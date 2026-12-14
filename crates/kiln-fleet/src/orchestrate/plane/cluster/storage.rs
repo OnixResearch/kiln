@@ -104,9 +104,14 @@ impl SnapshotImage {
     }
 
     /// Decode and verify a binary snapshot produced by [`Self::to_bytes`].
-    pub(super) fn from_bytes(raw: &[u8], max_sqlite_bytes: usize) -> Result<Self, RaftClusterError> {
+    pub(super) fn from_bytes(
+        raw: &[u8],
+        max_sqlite_bytes: usize,
+    ) -> Result<Self, RaftClusterError> {
         let Some((len_slice, rest)) = raw.split_at_checked(META_LEN_BYTES) else {
-            return Err(RaftClusterError::Codec("truncated snapshot header".to_owned()));
+            return Err(RaftClusterError::Codec(
+                "truncated snapshot header".to_owned(),
+            ));
         };
         let len_arr: [u8; META_LEN_BYTES] = len_slice
             .try_into()
@@ -114,7 +119,9 @@ impl SnapshotImage {
         let meta_len = usize::try_from(u32::from_be_bytes(len_arr))
             .map_err(|_| RaftClusterError::Codec("snapshot meta length overflow".to_owned()))?;
         let Some((meta_slice, attachment)) = rest.split_at_checked(meta_len) else {
-            return Err(RaftClusterError::Codec("truncated snapshot meta json".to_owned()));
+            return Err(RaftClusterError::Codec(
+                "truncated snapshot meta json".to_owned(),
+            ));
         };
         let meta: SnapshotImageMeta = serde_json::from_slice(meta_slice)
             .map_err(|err| RaftClusterError::Codec(format!("decode snapshot meta: {err}")))?;
@@ -161,9 +168,9 @@ impl SnapshotImage {
     ) -> Result<Self, RaftClusterError> {
         let mut offset = 0usize;
         let mut take_slice = |len: usize, label: &str| -> Result<Vec<u8>, RaftClusterError> {
-            let end = offset
-                .checked_add(len)
-                .ok_or_else(|| RaftClusterError::Codec(format!("snapshot {label} length overflow")))?;
+            let end = offset.checked_add(len).ok_or_else(|| {
+                RaftClusterError::Codec(format!("snapshot {label} length overflow"))
+            })?;
             let slice = raw.get(offset..end).ok_or_else(|| {
                 RaftClusterError::Codec(format!("snapshot {label} truncated in binary attachment"))
             })?;
@@ -316,11 +323,7 @@ impl SnapshotImage {
     }
 }
 
-fn hash_slice(hasher: &mut blake3::Hasher, bytes: &[u8]) {
-    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    hasher.update(&len.to_le_bytes());
-    hasher.update(bytes);
-}
+use kiln_ci_core::preview::update_len_prefixed_le as hash_slice;
 
 fn hash_opt_slice(hasher: &mut blake3::Hasher, bytes: Option<&[u8]>) {
     match bytes {

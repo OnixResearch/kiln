@@ -247,14 +247,11 @@ const fn is_true(value: &bool) -> bool {
 }
 
 fn safe_absolute_path(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_BUILD_FACT_TEXT_BYTES
-        && value.starts_with('/')
+    value.len() <= MAX_BUILD_FACT_TEXT_BYTES
         && !value.contains('\0')
         && value
-            .split('/')
-            .skip(1)
-            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+            .strip_prefix('/')
+            .is_some_and(crate::paths::has_clean_segments)
 }
 
 fn nar_sha256(value: &str) -> bool {
@@ -722,10 +719,22 @@ mod fact_tests {
         assert!(validate_build_effect_plan(&bad, 8).is_err());
 
         for (outcome, receipt_identity) in [
-            (BuildEvaluationOutcome::Failed, Some(super::tests::content('f'))),
-            (BuildEvaluationOutcome::Cancelled, Some(super::tests::content('f'))),
-            (BuildEvaluationOutcome::TimedOut, Some(super::tests::content('f'))),
-            (BuildEvaluationOutcome::ProviderError, Some(super::tests::content('f'))),
+            (
+                BuildEvaluationOutcome::Failed,
+                Some(super::tests::content('f')),
+            ),
+            (
+                BuildEvaluationOutcome::Cancelled,
+                Some(super::tests::content('f')),
+            ),
+            (
+                BuildEvaluationOutcome::TimedOut,
+                Some(super::tests::content('f')),
+            ),
+            (
+                BuildEvaluationOutcome::ProviderError,
+                Some(super::tests::content('f')),
+            ),
             (BuildEvaluationOutcome::Unknown, None),
         ] {
             let mut bad_outcome = observation.clone();

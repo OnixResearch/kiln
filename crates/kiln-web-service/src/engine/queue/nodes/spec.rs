@@ -40,11 +40,13 @@ fn is_hex_digest(value: &str) -> bool {
 
 impl WorkerStatusProfile {
     pub fn load(path: &std::path::Path) -> Result<Self, String> {
-        let bytes = crate::worker::files::regular(path, MAX_PROFILE_BYTES, false)?;
-        let profile: Self =
-            serde_json::from_slice(&bytes).map_err(|_| "worker status profile JSON invalid")?;
-        profile.admit()?;
-        Ok(profile)
+        crate::load_admitted_json(
+            path,
+            MAX_PROFILE_BYTES,
+            std::convert::identity,
+            "worker status profile JSON invalid".into(),
+            Self::admit,
+        )
     }
 
     pub fn admit(&self) -> Result<(), String> {

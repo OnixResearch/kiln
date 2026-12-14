@@ -1,6 +1,6 @@
 mod access;
 mod basic;
 mod guards;
-mod harness;
+pub(in crate::jobrunner) mod harness;
 mod layered;
 mod policy;

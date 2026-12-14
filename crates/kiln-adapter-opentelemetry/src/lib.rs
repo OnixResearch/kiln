@@ -9,10 +9,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kiln_codec::identity_from_bytes;
 use kiln_ci_core::domain::{Metric, Outcome};
 use kiln_ci_core::interchange::{RebuildableProjection, validate_rebuildable_projection};
 use kiln_ci_core::task_ops::safe_diagnostic;
+use kiln_codec::identity_from_bytes;
 use kiln_types::{
     AttemptId, ContentId, CoreResult, Diagnostic, ExternalRef, ProviderProfileId, RunId, TaskId,
 };
@@ -643,16 +643,7 @@ fn required_attribute_keys() -> BTreeSet<String> {
 }
 
 const fn outcome_name(outcome: Outcome) -> &'static str {
-    match outcome {
-        Outcome::Pending => "pending",
-        Outcome::Success => "success",
-        Outcome::DomainFailure => "domain_failure",
-        Outcome::Denied => "denied",
-        Outcome::Cancelled => "cancelled",
-        Outcome::TimedOut => "timed_out",
-        Outcome::ProviderError => "provider_error",
-        Outcome::Unknown => "unknown",
-    }
+    outcome.as_str()
 }
 
 // r[impl kiln.otel.conformance]

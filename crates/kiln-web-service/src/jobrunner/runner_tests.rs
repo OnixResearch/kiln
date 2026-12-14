@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::io::{BufRead, Read, Write};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,13 +29,12 @@ impl ConcurrentMockServer {
         match rustls::crypto::ring::default_provider().install_default() {
             Ok(()) | Err(_) => {}
         }
-        let certificates = rustls_pemfile::certs(&mut std::io::Cursor::new(include_bytes!(
-            concat!(
+        let certificates =
+            rustls_pemfile::certs(&mut std::io::Cursor::new(include_bytes!(concat!(
                 env!("KILN_WORKSPACE_ROOT"),
                 "/fixtures/http-observation/tls/cert.pem"
-            )
-        )))
-        .collect::<Result<Vec<_>, _>>()?;
+            ))))
+            .collect::<Result<Vec<_>, _>>()?;
         let key = rustls_pemfile::private_key(&mut std::io::Cursor::new(include_bytes!(concat!(
             env!("KILN_WORKSPACE_ROOT"),
             "/fixtures/http-observation/tls/key.pem"
@@ -75,7 +74,9 @@ impl ConcurrentMockServer {
                 }
             }
             for handle in workers {
-                handle.join().map_err(|_| "mock worker panicked".to_owned())??;
+                handle
+                    .join()
+                    .map_err(|_| "mock worker panicked".to_owned())??;
             }
             Ok(())
         });
@@ -117,8 +118,8 @@ fn handle_mock_connection(
     socket
         .set_write_timeout(Some(std::time::Duration::from_secs(5)))
         .map_err(|err| format!("write timeout failed: {err}"))?;
-    let connection =
-        rustls::ServerConnection::new(config.clone()).map_err(|err| format!("TLS failed: {err}"))?;
+    let connection = rustls::ServerConnection::new(config.clone())
+        .map_err(|err| format!("TLS failed: {err}"))?;
     let mut stream = rustls::StreamOwned::new(connection, socket);
     let (request_line, request_body) = read_http_request(&mut stream)?;
 
@@ -126,10 +127,7 @@ fn handle_mock_connection(
         guard.push((request_line.clone(), request_body.clone()));
     }
 
-    let target = request_line
-        .split_whitespace()
-        .nth(1)
-        .unwrap_or("/");
+    let target = request_line.split_whitespace().nth(1).unwrap_or("/");
     let reply = if target.starts_with("/api/runs?") || target == "/api/runs" {
         serde_json::json!({ "runs": [binding_json] })
     } else if target.ends_with("/logs") {
@@ -169,33 +167,7 @@ fn handle_mock_connection(
 fn read_http_request(
     stream: &mut rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>,
 ) -> Result<(String, Vec<u8>), String> {
-    let mut reader = std::io::BufReader::new(stream);
-    let mut request_line = String::new();
-    reader
-        .read_line(&mut request_line)
-        .map_err(|err| format!("read request line: {err}"))?;
-    let mut line = String::new();
-    let mut length = 0usize;
-    for _ in 0..64 {
-        line.clear();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|err| format!("read header: {err}"))?;
-        if read == 0 || line == "\r\n" {
-            break;
-        }
-        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-            length = value
-                .trim()
-                .parse::<usize>()
-                .map_err(|err| format!("parse content-length: {err}"))?;
-        }
-    }
-    let mut request_body = vec![0u8; length];
-    reader
-        .read_exact(&mut request_body)
-        .map_err(|err| format!("read body: {err}"))?;
-    Ok((request_line, request_body))
+    crate::jobrunner::rpc::suite::tls::read_http_request_bounded(stream, 64, false)
 }
 
 struct TestFixture {
@@ -207,7 +179,11 @@ struct TestFixture {
     sync_dir: PathBuf,
 }
 
-fn make_step(node_id: &str, script: &str, depends_on: Vec<&str>) -> crate::jobrunner::exec::cfg::Step {
+fn make_step(
+    node_id: &str,
+    script: &str,
+    depends_on: Vec<&str>,
+) -> crate::jobrunner::exec::cfg::Step {
     crate::jobrunner::exec::cfg::Step {
         node_id: node_id.to_owned(),
         program: PathBuf::from("/bin/sh"),
@@ -333,8 +309,8 @@ fn setup_fixture(
         )),
     )?;
 
-    let provider = kiln_types::ProviderProfileId::new("test-git")
-        .map_err(|err| format!("{err:?}"))?;
+    let provider =
+        kiln_types::ProviderProfileId::new("test-git").map_err(|err| format!("{err:?}"))?;
     let adapter = kiln_adapter_git::LocalGitAdapter::new(
         repo_path,
         commit.to_string(),
@@ -450,7 +426,8 @@ fn affected_slice_skips_unaffected_steps_and_root_change_runs_full_rebuild() -> 
     let server = ConcurrentMockServer::start(fix.binding.clone())?;
     fix.profile.service_origin = server.origin.clone();
 
-    let slice = super::slice_and_triage::resolve_job_slice_plan(&fix.profile, &fix.context, &[], None)?;
+    let slice =
+        super::slice_and_triage::resolve_job_slice_plan(&fix.profile, &fix.context, &[], None)?;
     assert!(matches!(
         slice,
         Some(JobSlicePlan::Scoped { ref targets, .. })
@@ -471,7 +448,8 @@ fn affected_slice_skips_unaffected_steps_and_root_change_runs_full_rebuild() -> 
 
     // Root invalidator triggers FullRebuild across all steps.
     fix.profile.changed_paths = vec!["Cargo.lock".into()];
-    let full_slice = super::slice_and_triage::resolve_job_slice_plan(&fix.profile, &fix.context, &[], None)?;
+    let full_slice =
+        super::slice_and_triage::resolve_job_slice_plan(&fix.profile, &fix.context, &[], None)?;
     assert!(matches!(full_slice, Some(JobSlicePlan::FullRebuild { .. })));
     let server_full = ConcurrentMockServer::start(fix.binding.clone())?;
     fix.profile.service_origin = server_full.origin.clone();
@@ -498,8 +476,8 @@ fn base_revision_git_diff_discovers_cargo_graph_and_rejects_escaping_paths() -> 
     let (base_rev, head_rev) = init_cargo_workspace_repo(&cargo_repo)?;
     let sync = fix.sync_dir.display().to_string();
 
-    let provider = kiln_types::ProviderProfileId::new("cargo-git")
-        .map_err(|err| format!("{err:?}"))?;
+    let provider =
+        kiln_types::ProviderProfileId::new("cargo-git").map_err(|err| format!("{err:?}"))?;
     let adapter = kiln_adapter_git::LocalGitAdapter::new(
         cargo_repo.clone(),
         head_rev.clone(),
@@ -624,7 +602,10 @@ fn independent_dag_steps_execute_in_parallel_while_dependents_wait() -> TestResu
     assert!(!fix.sync_dir.join("d.done").exists());
     assert_eq!(report.skipped_steps, vec!["step-d".to_owned()]);
     assert_eq!(report.executed_steps.len(), 3);
-    assert_eq!(report.executed_steps.last().map(String::as_str), Some("step-c"));
+    assert_eq!(
+        report.executed_steps.last().map(String::as_str),
+        Some("step-c")
+    );
     Ok(())
 }
 
@@ -688,7 +669,8 @@ fn transient_infra_flake_triggers_bounded_auto_retry_and_persists_history() -> T
     let server = ConcurrentMockServer::start(fix.binding.clone())?;
     fix.profile.service_origin = server.origin.clone();
 
-    let report = super::runner::run_job_detailed(&fix.profile, &fix.context, &AtomicBool::new(false), None)?;
+    let report =
+        super::runner::run_job_detailed(&fix.profile, &fix.context, &AtomicBool::new(false), None)?;
     let _requests = server.finish()?;
 
     assert_eq!(report.exit_code, 0);
@@ -696,11 +678,7 @@ fn transient_infra_flake_triggers_bounded_auto_retry_and_persists_history() -> T
     assert!(report.handoffs.is_empty());
     assert_eq!(report.executed_steps, vec!["build".to_owned()]);
 
-    let state_dir = fix
-        .profile
-        .state_dir
-        .as_ref()
-        .ok_or("state_dir missing")?;
+    let state_dir = fix.profile.state_dir.as_ref().ok_or("state_dir missing")?;
     let ledger_raw = std::fs::read_to_string(state_dir.join("retry-history.json"))?;
     let ledger: serde_json::Value = serde_json::from_str(&ledger_raw)?;
     let entries = ledger
@@ -803,7 +781,8 @@ fn deterministic_failure_invokes_mneme_recall_and_submits_fleet_handoff() -> Tes
     fix.profile.service_origin = job_server.origin.clone();
     fix.profile.fleet_origin = Some(fleet_server.origin.clone());
 
-    let report = super::runner::run_job_detailed(&fix.profile, &fix.context, &AtomicBool::new(false), None)?;
+    let report =
+        super::runner::run_job_detailed(&fix.profile, &fix.context, &AtomicBool::new(false), None)?;
     let _job_reqs = job_server.finish()?;
     let fleet_reqs = fleet_server.finish()?;
 
@@ -848,11 +827,7 @@ fn deterministic_failure_invokes_mneme_recall_and_submits_fleet_handoff() -> Tes
                 && text.contains("Fix arithmetic bound in build step"))
     );
 
-    let state_dir = fix
-        .profile
-        .state_dir
-        .as_ref()
-        .ok_or("state_dir missing")?;
+    let state_dir = fix.profile.state_dir.as_ref().ok_or("state_dir missing")?;
     let persisted_path = state_dir
         .join("repair-handoffs")
         .join(format!("{}.json", dispatch_digest.as_str()));

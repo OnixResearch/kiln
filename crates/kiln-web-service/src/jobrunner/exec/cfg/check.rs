@@ -22,13 +22,7 @@ fn environment_name(name: &str) -> bool {
 }
 
 fn has_clean_absolute_path(path: &std::path::Path) -> bool {
-    path.is_absolute()
-        && !path.components().any(|part| {
-            matches!(
-                part,
-                std::path::Component::ParentDir | std::path::Component::CurDir
-            )
-        })
+    crate::jobrunner::is_clean_absolute_path(path)
 }
 
 impl super::model::WorkerProfile {

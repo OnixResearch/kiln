@@ -16,20 +16,12 @@ struct Upload {
 }
 
 fn is_active_binding(run: &crate::engine::model::RunRecord, upload: &Upload) -> bool {
-    run.plan.attempt_id == upload.attempt_id
-        && run.source.exact_revision.native_id.as_str() == upload.source_revision
-        && run.phase == "active"
-        && run.error_code.is_none()
-        && run.observation.as_ref().is_some_and(|observation| {
-            observation.execution == upload.execution
-                && !observation.terminal
-                && observation.state != kiln_ci_core::workflow::WorkflowState::Unknown
-        })
-        && run
-            .plan
-            .nodes
-            .iter()
-            .any(|node| node.id.as_str() == upload.node_id)
+    run.is_active_execution_node(
+        &upload.attempt_id,
+        &upload.source_revision,
+        &upload.execution,
+        &upload.node_id,
+    )
 }
 
 /// Validate metadata independently of storage, both before persistence and on recovery/read.

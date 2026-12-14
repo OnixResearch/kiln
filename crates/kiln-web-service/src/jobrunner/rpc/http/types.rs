@@ -48,13 +48,7 @@ fn is_valid_origin(url: &reqwest::Url, raw: &str) -> bool {
 }
 
 fn is_safe_absolute_path(path: &std::path::Path) -> bool {
-    path.is_absolute()
-        && !path.components().any(|part| {
-            matches!(
-                part,
-                std::path::Component::ParentDir | std::path::Component::CurDir
-            )
-        })
+    crate::jobrunner::is_clean_absolute_path(path)
 }
 
 /// Read-only projection of the persisted Web execution authority.

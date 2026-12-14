@@ -185,3 +185,28 @@ pub struct RunView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fanout_run_id: Option<String>,
 }
+
+impl RunRecord {
+    pub(crate) fn is_active_execution_node(
+        &self,
+        attempt_id: &kiln_types::AttemptId,
+        source_revision: &str,
+        execution: &kiln_types::ExternalRef,
+        node_id: &str,
+    ) -> bool {
+        self.plan.attempt_id == *attempt_id
+            && self.source.exact_revision.native_id.as_str() == source_revision
+            && self.phase == "active"
+            && self.error_code.is_none()
+            && self.observation.as_ref().is_some_and(|obs| {
+                obs.execution == *execution
+                    && !obs.terminal
+                    && obs.state != kiln_ci_core::workflow::WorkflowState::Unknown
+            })
+            && self
+                .plan
+                .nodes
+                .iter()
+                .any(|node| node.id.as_str() == node_id)
+    }
+}

@@ -31,6 +31,17 @@ pub use slice_and_triage::{
 };
 pub use triage_store::{FleetSubmissionStatus, JobFailureHandoffRecord};
 
+/// Return `true` when `path` is absolute and contains no `.` or `..` components.
+pub(in crate::jobrunner) fn is_clean_absolute_path(path: &std::path::Path) -> bool {
+    path.is_absolute()
+        && !path.components().any(|part| {
+            matches!(
+                part,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+}
+
 /// Entry point for the worker heartbeat CLI subcommand.
 pub fn heartbeat_cli_main(arguments: impl Iterator<Item = String>) -> i32 {
     rpc::beat::cli_main(arguments)
@@ -59,8 +70,8 @@ pub fn load_profile(path: &std::path::Path, identity: &str) -> Result<WorkerProf
     if blake3::hash(&bytes).to_hex().as_str() != identity {
         return Err("worker original profile identity mismatch".into());
     }
-    let profile: WorkerProfile = serde_json::from_slice(&bytes)
-        .map_err(|error| describe_profile_json_error(&error))?;
+    let profile: WorkerProfile =
+        serde_json::from_slice(&bytes).map_err(|error| describe_profile_json_error(&error))?;
     profile.admit()?;
     Ok(profile)
 }
@@ -86,9 +97,11 @@ fn describe_profile_json_error(error: &serde_json::Error) -> String {
     }
     match error.classify() {
         serde_json::error::Category::Data => {
-            let shape = text.split_once(", expected ").map_or("a valid value", |(_, rest)| {
-                rest.rsplit_once(" at line ").map_or(rest, |(head, _)| head)
-            });
+            let shape = text
+                .split_once(", expected ")
+                .map_or("a valid value", |(_, rest)| {
+                    rest.rsplit_once(" at line ").map_or(rest, |(head, _)| head)
+                });
             format!("worker profile JSON invalid: expected {shape} ({position})")
         }
         serde_json::error::Category::Eof => {

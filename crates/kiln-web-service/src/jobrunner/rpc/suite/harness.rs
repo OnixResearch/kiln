@@ -23,8 +23,8 @@ fn init_fixture_repo(
         &git2::Time::new(1_700_000_000, 0),
     )?;
     let commit = repository.commit(Some("HEAD"), &signature, &signature, "source", &tree, &[])?;
-    let provider = kiln_types::ProviderProfileId::new("deadline-git")
-        .map_err(|error| format!("{error:?}"))?;
+    let provider =
+        kiln_types::ProviderProfileId::new("deadline-git").map_err(|error| format!("{error:?}"))?;
     let adapter = kiln_adapter_git::LocalGitAdapter::new(
         repository_path.to_path_buf(),
         commit.to_string(),
@@ -70,44 +70,60 @@ pub(super) fn fixture() -> TestResult<FixtureData> {
     })
 }
 
-fn build_run_binding(
-    profile: &crate::jobrunner::exec::cfg::WorkerProfile,
+pub(in crate::jobrunner) fn build_test_run_binding(
+    project_id: &str,
+    repository: &kiln_types::ExternalRef,
     source: &kiln_ci_core::source::SourceResolution,
+    run_id: &str,
+    attempt_id: &str,
+    execution_id: &str,
+    log_bounds: crate::jobrunner::rpc::LogBounds,
 ) -> TestResult<crate::jobrunner::rpc::http::RunBinding> {
-    let execution =
-        kiln_types::ExternalRef::new("lattice", "execution", "deadline-execution")
-            .map_err(|error| format!("{error:?}"))?;
+    let execution = kiln_types::ExternalRef::new("lattice", "execution", execution_id)
+        .map_err(|error| format!("{error:?}"))?;
     Ok(crate::jobrunner::rpc::http::RunBinding {
-        id: "deadline-run".into(),
-        project_id: profile.project_id.clone(),
-        repository: serde_json::to_value(&source.repository)?,
+        id: run_id.into(),
+        project_id: project_id.into(),
+        repository: serde_json::to_value(repository)?,
         source_revision: source.exact_revision.native_id.as_str().into(),
         canonical_tree: source.canonical_tree.as_str().into(),
-        attempt_id: "deadline-attempt".into(),
+        attempt_id: attempt_id.into(),
         execution: serde_json::to_value(execution)?,
         outcome: "Pending".into(),
         nodes: vec![crate::jobrunner::rpc::http::Node { id: "build".into() }],
-        log_bounds: crate::jobrunner::rpc::LogBounds {
-            maximum_chunk_bytes: 1024,
-            maximum_total_bytes: 4096,
-            maximum_chunks: 4,
-        },
+        log_bounds,
         project_root: None,
         untrusted: None,
         runbook: None,
     })
 }
 
+fn build_run_binding(
+    profile: &crate::jobrunner::exec::cfg::WorkerProfile,
+    source: &kiln_ci_core::source::SourceResolution,
+) -> TestResult<crate::jobrunner::rpc::http::RunBinding> {
+    build_test_run_binding(
+        &profile.project_id,
+        &source.repository,
+        source,
+        "deadline-run",
+        "deadline-attempt",
+        "deadline-execution",
+        crate::jobrunner::rpc::LogBounds {
+            maximum_chunk_bytes: 1024,
+            maximum_total_bytes: 4096,
+            maximum_chunks: 4,
+        },
+    )
+}
+
 pub(super) fn execution_fixture(
     source: &kiln_ci_core::source::SourceResolution,
     run: &crate::jobrunner::rpc::http::RunBinding,
 ) -> TestResult<crate::jobrunner::rpc::ExecutionBinding> {
-    let revision = kiln_types::ExternalRef::new(
-        "git",
-        "revision",
-        source.exact_revision.native_id.as_str(),
-    )
-    .map_err(|error| format!("{error:?}"))?;
+    let revision =
+        kiln_types::ExternalRef::new("git", "revision", source.exact_revision.native_id.as_str())
+            .map_err(|error| format!("{error:?}"))?;
     let plan = serde_json::from_value(serde_json::json!({
         "effect_id": "effect",
         "attempt_id": run.attempt_id,

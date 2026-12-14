@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::str::FromStr as _;
 
-use kiln_types::{Alias, Diagnostic, ExternalRef, ProviderProfileId};
 use kiln_provider_api::PortResult;
+use kiln_types::{Alias, Diagnostic, ExternalRef, ProviderProfileId};
 use serde::{Deserialize, Serialize};
 
 pub const PINNED_PROFILE_ID: &str = "radicle-status-v2";
@@ -194,25 +194,50 @@ const REQUIRED_NON_CLAIMS: [&str; 7] = [
     "passing conformance does not prove node availability",
 ];
 
-fn declaration_is_admitted(declaration: &SecretSpecDeclaration) -> bool {
+#[cfg(test)]
+pub(crate) fn fixture_declaration() -> SecretSpecDeclaration {
+    SecretSpecDeclaration {
+        project_root: PathBuf::from("/var/lib/kiln/secrets"),
+        project: "kiln".to_string(),
+        profile: "production".to_string(),
+        secret_key: "RADICLE_SIGNER_SEED".to_string(),
+        provider: Some("keyring".to_string()),
+    }
+}
+
+pub(crate) fn declaration_admitted_with_bounds(
+    declaration: &SecretSpecDeclaration,
+    max_provider_bytes: usize,
+    max_name_bytes: usize,
+    max_secret_key_bytes: usize,
+) -> bool {
     let provider_admitted = declaration.provider.as_ref().is_none_or(|provider| {
         !provider.is_empty()
-            && provider.len() <= ABSOLUTE_MAX_PROVIDER_BYTES
+            && provider.len() <= max_provider_bytes
             && provider
                 .chars()
                 .all(|character| character.is_ascii_alphanumeric() || character == '-')
     });
     declaration.project_root.is_absolute()
         && !declaration.project.is_empty()
-        && declaration.project.len() <= ABSOLUTE_MAX_DECLARATION_NAME_BYTES
+        && declaration.project.len() <= max_name_bytes
         && !declaration.profile.is_empty()
-        && declaration.profile.len() <= ABSOLUTE_MAX_DECLARATION_NAME_BYTES
+        && declaration.profile.len() <= max_name_bytes
         && !declaration.secret_key.is_empty()
-        && declaration.secret_key.len() <= ABSOLUTE_MAX_SECRET_KEY_BYTES
+        && declaration.secret_key.len() <= max_secret_key_bytes
         && declaration.secret_key.chars().all(|character| {
             character.is_ascii_alphanumeric() || character == '_' || character == '-'
         })
         && provider_admitted
+}
+
+fn declaration_is_admitted(declaration: &SecretSpecDeclaration) -> bool {
+    declaration_admitted_with_bounds(
+        declaration,
+        ABSOLUTE_MAX_PROVIDER_BYTES,
+        ABSOLUTE_MAX_DECLARATION_NAME_BYTES,
+        ABSOLUTE_MAX_SECRET_KEY_BYTES,
+    )
 }
 
 fn executable_is_admitted(executable: &PinnedSecretSpecExecutable) -> bool {

@@ -23,9 +23,10 @@ pub use crate::scalars::{
     decode_lowercase_hex_nibble, is_ascii_hex_in_range, is_ascii_hex_len, is_hex40, is_hex64,
     is_lowercase_hex_in_range, is_lowercase_hex_len, is_nonzero_bound,
     is_valid_ascii_identifier_with_extra, is_valid_blake3_hex, is_valid_lowercase_blake3_hex,
-    is_valid_repository_slug, is_valid_safe_id, is_valid_segment, is_valid_slug_id, short_id,
-    slice_get, slice_get_mut, truncate_utf8, truncate_utf8_str, validate_bounded_ascii_token,
-    validate_bounded_line, validate_repository_slug,
+    is_valid_repository_slug, is_valid_safe_id, is_valid_segment, is_valid_slug_id,
+    percent_encode_unreserved, short_id, slice_get, slice_get_mut, truncate_utf8,
+    truncate_utf8_str, validate_bounded_ascii_token, validate_bounded_line,
+    validate_repository_slug,
 };
 
 pub const CONTRACT_VERSION_V1: u16 = 1;

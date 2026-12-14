@@ -6,7 +6,7 @@ use kiln_ci_core::workflow::{
 };
 use kiln_codec::identity_from_bytes;
 use kiln_provider_api::{PortFailure, PortResult};
-use kiln_types::{Alias, ContentId, Diagnostic};
+use kiln_types::{Alias, ContentId};
 use lattice_workflow_contract::{
     ExecutionObservation, ExecutionState, GRAPH_SCHEMA, Identity, KilnLinkage, Label, LogReference,
     LogStream, NodeObservation, NodeState, ObservationPolicy, REQUEST_SCHEMA, RequestedControls,
@@ -392,12 +392,9 @@ fn contract_error(error: lattice_workflow_contract::ContractError) -> PortFailur
 }
 
 fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
+    PortFailure::domain(code, field, message)
 }
 
 fn infrastructure(code: &str, message: &str) -> PortFailure {
-    PortFailure::Infrastructure(kiln_provider_api::InfrastructureFailure {
-        code: code.to_string(),
-        message: message.to_string(),
-    })
+    PortFailure::infrastructure(code, message)
 }

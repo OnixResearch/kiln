@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 
-use kiln_types::Diagnostic;
 use kiln_forge_shell::{SecretReference, resolve_secret};
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
+use kiln_types::Diagnostic;
 
-use super::profile::SecretSpecDeclaration;
+use super::profile::{PinnedSecretSpecExecutable, SecretSpecDeclaration};
 use super::secret::ResolvedSigner;
 
 const SECRET_PREFIX: &str = "radicle_status";
@@ -34,6 +34,17 @@ impl std::fmt::Debug for SignerResolver {
 }
 
 impl SignerResolver {
+    pub(crate) fn from_pinned(
+        declaration: &SecretSpecDeclaration,
+        executable: &PinnedSecretSpecExecutable,
+    ) -> Self {
+        Self::new(
+            declaration.clone(),
+            executable.path.clone(),
+            executable.blake3.clone(),
+        )
+    }
+
     pub fn new(
         declaration: SecretSpecDeclaration,
         executable: PathBuf,

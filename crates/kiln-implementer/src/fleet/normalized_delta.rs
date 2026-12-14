@@ -361,33 +361,51 @@ pub(super) fn sync_swarms_delta(
     Ok(changed)
 }
 
+fn sync_ordinal_delta<T: PartialEq + serde::Serialize>(
+    transaction: &Transaction<'_>,
+    delete_sql: &str,
+    before: &[T],
+    after: &[T],
+    forced_ordinals: Option<&BTreeSet<usize>>,
+    mut upsert: impl FnMut(&Transaction<'_>, i64, &T, String) -> Result<(), String>,
+) -> Result<bool, String> {
+    let mut changed = false;
+    if after.len() < before.len() {
+        let cutoff = i64::try_from(after.len()).map_err(text)?;
+        let deleted = transaction
+            .execute(delete_sql, rusqlite::params![cutoff])
+            .map_err(text)?;
+        if deleted > 0 {
+            changed = true;
+        }
+    }
+    for (ordinal, item) in after.iter().enumerate() {
+        let forced = forced_ordinals.is_some_and(|set| set.contains(&ordinal));
+        if !forced && before.get(ordinal) == Some(item) {
+            continue;
+        }
+        let payload_json = serde_json::to_string(item).map_err(text)?;
+        let ordinal_i64 = i64::try_from(ordinal).map_err(text)?;
+        upsert(transaction, ordinal_i64, item, payload_json)?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
 pub(super) fn sync_disruption_budgets_delta(
     transaction: &Transaction<'_>,
     before: &[FleetDisruptionBudget],
     after: &[FleetDisruptionBudget],
     forced_ordinals: Option<&BTreeSet<usize>>,
 ) -> Result<bool, String> {
-    let mut changed = false;
-    if after.len() < before.len() {
-        let cutoff = i64::try_from(after.len()).map_err(text)?;
-        let deleted = transaction
-            .execute(
-                "DELETE FROM fleet_disruption_budgets WHERE ordinal >= ?1",
-                rusqlite::params![cutoff],
-            )
-            .map_err(text)?;
-        if deleted > 0 {
-            changed = true;
-        }
-    }
-    for (ordinal, budget) in after.iter().enumerate() {
-        let forced = forced_ordinals.is_some_and(|set| set.contains(&ordinal));
-        if !forced && before.get(ordinal) == Some(budget) {
-            continue;
-        }
-        let payload_json = serde_json::to_string(budget).map_err(text)?;
-        transaction
-            .execute(
+    sync_ordinal_delta(
+        transaction,
+        "DELETE FROM fleet_disruption_budgets WHERE ordinal >= ?1",
+        before,
+        after,
+        forced_ordinals,
+        |tx, ordinal, budget, payload_json| {
+            tx.execute(
                 "INSERT INTO fleet_disruption_budgets (
                     ordinal, budget_name, max_unavailable, payload_json
                  ) VALUES (?1, ?2, ?3, ?4)
@@ -396,16 +414,16 @@ pub(super) fn sync_disruption_budgets_delta(
                     max_unavailable = excluded.max_unavailable,
                     payload_json = excluded.payload_json",
                 rusqlite::params![
-                    i64::try_from(ordinal).map_err(text)?,
+                    ordinal,
                     budget.name,
                     i64::try_from(budget.max_unavailable).map_err(text)?,
                     payload_json,
                 ],
             )
             .map_err(text)?;
-        changed = true;
-    }
-    Ok(changed)
+            Ok(())
+        },
+    )
 }
 
 pub(super) fn sync_claim_waiters_delta(
@@ -414,27 +432,14 @@ pub(super) fn sync_claim_waiters_delta(
     after: &[ClaimWaiter],
     forced_ordinals: Option<&BTreeSet<usize>>,
 ) -> Result<bool, String> {
-    let mut changed = false;
-    if after.len() < before.len() {
-        let cutoff = i64::try_from(after.len()).map_err(text)?;
-        let deleted = transaction
-            .execute(
-                "DELETE FROM fleet_claim_waiters WHERE ordinal >= ?1",
-                rusqlite::params![cutoff],
-            )
-            .map_err(text)?;
-        if deleted > 0 {
-            changed = true;
-        }
-    }
-    for (ordinal, waiter) in after.iter().enumerate() {
-        let forced = forced_ordinals.is_some_and(|set| set.contains(&ordinal));
-        if !forced && before.get(ordinal) == Some(waiter) {
-            continue;
-        }
-        let payload_json = serde_json::to_string(waiter).map_err(text)?;
-        transaction
-            .execute(
+    sync_ordinal_delta(
+        transaction,
+        "DELETE FROM fleet_claim_waiters WHERE ordinal >= ?1",
+        before,
+        after,
+        forced_ordinals,
+        |tx, ordinal, waiter, payload_json| {
+            tx.execute(
                 "INSERT INTO fleet_claim_waiters (
                     ordinal, waiter_id, claim_id, requested_at_ms, auto_carve_at_ms, payload_json
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -445,7 +450,7 @@ pub(super) fn sync_claim_waiters_delta(
                     auto_carve_at_ms = excluded.auto_carve_at_ms,
                     payload_json = excluded.payload_json",
                 rusqlite::params![
-                    i64::try_from(ordinal).map_err(text)?,
+                    ordinal,
                     waiter.id.as_str(),
                     waiter.claim_identity.as_str(),
                     u64_to_i64(waiter.requested_at_ms)?,
@@ -454,7 +459,7 @@ pub(super) fn sync_claim_waiters_delta(
                 ],
             )
             .map_err(text)?;
-        changed = true;
-    }
-    Ok(changed)
+            Ok(())
+        },
+    )
 }

@@ -252,11 +252,7 @@ pub fn evaluate_policy_admission(
     }
 }
 
-fn update_framed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
-    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    hasher.update(&len.to_le_bytes());
-    hasher.update(bytes);
-}
+use kiln_ci_core::preview::update_len_prefixed_le as update_framed;
 
 #[cfg(test)]
 mod tests {
@@ -532,7 +528,10 @@ mod tests {
             PolicyCapability::ReadCandidateMetadata.as_tag(),
             "read_candidate_metadata"
         );
-        assert_eq!(PolicyCapability::ReadClaimScope.as_tag(), "read_claim_scope");
+        assert_eq!(
+            PolicyCapability::ReadClaimScope.as_tag(),
+            "read_claim_scope"
+        );
         assert_eq!(
             PolicyCapability::ReadMantleReceipt.as_tag(),
             "read_mantle_receipt"

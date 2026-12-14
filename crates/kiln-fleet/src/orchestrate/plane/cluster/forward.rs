@@ -141,11 +141,7 @@ impl ForwardReplayCache {
     }
 }
 
-fn update_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
-    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    hasher.update(&len.to_be_bytes());
-    hasher.update(bytes);
-}
+use kiln_ci_core::preview::update_len_prefixed_be as update_len_prefixed;
 
 fn update_opt_len_prefixed(hasher: &mut blake3::Hasher, value: Option<&str>) {
     match value {

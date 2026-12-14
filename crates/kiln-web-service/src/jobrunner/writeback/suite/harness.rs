@@ -40,19 +40,18 @@ pub(super) fn repository_identity() -> kiln_review_core::projection::AdmittedRep
         repository_id: "fixture".into(),
         binding: kiln_review_core::projection::ProviderBinding {
             source_provider: ok(kiln_types::ProviderProfileId::new("git-source-v1")),
-            native_repository: ok(kiln_types::ExternalRef::new(
-                "git",
-                "repository",
-                "fixture",
-            )),
+            native_repository: ok(kiln_types::ExternalRef::new("git", "repository", "fixture")),
         },
         locators: vec![kiln_review_core::projection::RepositoryLocator::LocalPath {
             path: "/srv/fixture".into(),
         }],
     }];
-    ok(kiln_review_core::projection::admit_repositories(&enrolled, &[]))
-        .pop()
-        .unwrap_or_else(|| unreachable!("one admitted repository"))
+    ok(kiln_review_core::projection::admit_repositories(
+        &enrolled,
+        &[],
+    ))
+    .pop()
+    .unwrap_or_else(|| unreachable!("one admitted repository"))
 }
 
 /// Facts of one commit, read from its tree.
@@ -116,7 +115,9 @@ pub(super) fn definition(
             },
         ],
         dependencies: Vec::new(),
-        creation_destinations: if profile == kiln_review_core::projection::ProjectionProfile::Writable {
+        creation_destinations: if profile
+            == kiln_review_core::projection::ProjectionProfile::Writable
+        {
             vec!["projects/alpha/src".into()]
         } else {
             Vec::new()
@@ -138,34 +139,18 @@ pub(super) fn local_auth_for(
     kiln_impl_core::authority::AuthorityProfile,
     kiln_review_core::projection::authority::SourceCurrentness,
 ) {
-    let authority = ok(kiln_review_core::projection::authority::LocalSourceAuthority::new(
+    use kiln_review_core::projection::authority::SourceViewOperation as Op;
+    crate::jobrunner::materialize::suite::harness::local_auth_with_ops(
+        plan,
         "writeback-test",
-        kiln_review_core::projection::authority::LocalSourceGrant {
-            repositories: std::collections::BTreeSet::from([plan.repository().clone()]),
-            operations: std::collections::BTreeSet::from([
-                kiln_review_core::projection::authority::SourceViewOperation::PrepareWorkspace,
-                kiln_review_core::projection::authority::SourceViewOperation::RetrieveResult,
-                kiln_review_core::projection::authority::SourceViewOperation::ModifySource,
-                kiln_review_core::projection::authority::SourceViewOperation::CreateSource,
-                kiln_review_core::projection::authority::SourceViewOperation::ReadContent,
-            ]),
-        },
-    ));
-    let profile = kiln_impl_core::authority::AuthorityProfile::LocalOperator {
-        operator: "writeback-test".into(),
-    };
-    let current = kiln_review_core::projection::authority::SourceCurrentness {
-        generation: 0,
-        revocation_generation: 0,
-        snapshot: kiln_review_core::projection::authority::SnapshotObservation {
-            revision: plan.source().clone(),
-            ref_name: None,
-            previous: None,
-            fast_forward: false,
-        },
-        attempt: kiln_impl_core::authority::AttemptCurrentness::Current,
-    };
-    (authority, profile, current)
+        &[
+            Op::PrepareWorkspace,
+            Op::RetrieveResult,
+            Op::ModifySource,
+            Op::CreateSource,
+            Op::ReadContent,
+        ],
+    )
 }
 
 /// Path to (object, mode) of every blob in a commit's tree.

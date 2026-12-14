@@ -266,15 +266,7 @@ pub(crate) fn has_next_link(
 }
 
 pub(crate) fn percent_encode(value: &str) -> String {
-    let mut encoded = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            encoded.push(char::from(byte));
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    encoded
+    kiln_types::percent_encode_unreserved(value)
 }
 
 pub(crate) fn format_rfc3339_utc(ms: u64, code: &str, field: &str) -> PortResult<String> {

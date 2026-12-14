@@ -18,36 +18,48 @@ impl LocalFixtureOwner {
             serving_bounds: request.serving_bounds.clone(),
         }
     }
+
+    fn committed(
+        request: &kiln_ci_core::fair_admission::OwnerReservation,
+    ) -> Result<
+        kiln_ci_core::fair_admission::OwnerReply,
+        kiln_implementer::admission::OwnerPortFailure,
+    > {
+        Ok(Self::reply(
+            request,
+            kiln_ci_core::fair_admission::ReservationState::Committed,
+        ))
+    }
 }
 
 impl kiln_implementer::admission::AdmissionOwnerPortV1 for LocalFixtureOwner {
     fn reserve(
         &mut self,
         request: &kiln_ci_core::fair_admission::OwnerReservation,
-    ) -> Result<kiln_ci_core::fair_admission::OwnerReply, kiln_implementer::admission::OwnerPortFailure>
-    {
-        Ok(Self::reply(
-            request,
-            kiln_ci_core::fair_admission::ReservationState::Committed,
-        ))
+    ) -> Result<
+        kiln_ci_core::fair_admission::OwnerReply,
+        kiln_implementer::admission::OwnerPortFailure,
+    > {
+        Self::committed(request)
     }
 
     fn reconcile(
         &mut self,
         request: &kiln_ci_core::fair_admission::OwnerReservation,
-    ) -> Result<kiln_ci_core::fair_admission::OwnerReply, kiln_implementer::admission::OwnerPortFailure>
-    {
-        Ok(Self::reply(
-            request,
-            kiln_ci_core::fair_admission::ReservationState::Committed,
-        ))
+    ) -> Result<
+        kiln_ci_core::fair_admission::OwnerReply,
+        kiln_implementer::admission::OwnerPortFailure,
+    > {
+        Self::committed(request)
     }
 
     fn cancel(
         &mut self,
         _request: &kiln_ci_core::fair_admission::OwnerReservation,
-    ) -> Result<kiln_ci_core::fair_admission::OwnerReply, kiln_implementer::admission::OwnerPortFailure>
-    {
+    ) -> Result<
+        kiln_ci_core::fair_admission::OwnerReply,
+        kiln_implementer::admission::OwnerPortFailure,
+    > {
         Err(kiln_implementer::admission::OwnerPortFailure::CancellationObserved)
     }
 }

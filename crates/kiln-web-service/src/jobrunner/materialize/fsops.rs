@@ -56,17 +56,25 @@ pub(super) fn make_writable(root: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// A planned destination as a relative path of normal components.
-pub(super) fn relative(destination: &str) -> Result<std::path::PathBuf, String> {
+/// Validate a destination as a relative path of normal components.
+pub(in crate::jobrunner) fn relative_normal(
+    destination: &str,
+    label: &str,
+) -> Result<std::path::PathBuf, String> {
     let path = std::path::Path::new(destination);
     if destination.is_empty()
         || !path
             .components()
             .all(|component| matches!(component, std::path::Component::Normal(_)))
     {
-        return Err(format!("unsafe planned destination {destination:?}"));
+        return Err(format!("unsafe {label} destination {destination:?}"));
     }
     Ok(path.to_path_buf())
+}
+
+/// A planned destination as a relative path of normal components.
+pub(super) fn relative(destination: &str) -> Result<std::path::PathBuf, String> {
+    relative_normal(destination, "planned")
 }
 
 /// Write every planned entry with create-new, in writable modes.
@@ -257,7 +265,7 @@ pub(super) fn list_files(root: &std::path::Path) -> Result<Vec<String>, String> 
 }
 
 /// Read a regular file without following a final symbolic link.
-pub(super) fn read_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
+pub(in crate::jobrunner) fn read_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)

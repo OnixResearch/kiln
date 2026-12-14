@@ -39,12 +39,7 @@ pub struct FleetProfile {
 
 impl FleetProfile {
     pub fn load(path: &std::path::Path) -> Result<Self, String> {
-        let bytes = crate::worker::files::regular(path, MAX_FLEET_PROFILE_BYTES, false)
-            .map_err(|_| "fleet profile unavailable or unsafe")?;
-        let profile: Self =
-            serde_json::from_slice(&bytes).map_err(|_| "fleet profile malformed")?;
-        profile.admit()?;
-        Ok(profile)
+        crate::load_named_json(path, MAX_FLEET_PROFILE_BYTES, "fleet profile", Self::admit)
     }
 
     pub fn admit(&self) -> Result<(), String> {

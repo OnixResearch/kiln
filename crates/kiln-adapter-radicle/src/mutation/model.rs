@@ -305,24 +305,12 @@ pub fn admit_mutation_plan<'a>(
 }
 
 fn signer_declaration_admitted(declaration: &SecretSpecDeclaration) -> bool {
-    let provider_admitted = declaration.provider.as_ref().is_none_or(|provider| {
-        !provider.is_empty()
-            && provider.len() <= MAX_PROVIDER_BYTES
-            && provider
-                .chars()
-                .all(|character| character.is_ascii_alphanumeric() || character == '-')
-    });
-    declaration.project_root.is_absolute()
-        && !declaration.project.is_empty()
-        && declaration.project.len() <= MAX_DECLARATION_NAME_BYTES
-        && !declaration.profile.is_empty()
-        && declaration.profile.len() <= MAX_DECLARATION_NAME_BYTES
-        && !declaration.secret_key.is_empty()
-        && declaration.secret_key.len() <= MAX_SECRET_NAME_BYTES
-        && declaration.secret_key.chars().all(|character| {
-            character.is_ascii_alphanumeric() || character == '_' || character == '-'
-        })
-        && provider_admitted
+    crate::status::profile::declaration_admitted_with_bounds(
+        declaration,
+        MAX_PROVIDER_BYTES,
+        MAX_DECLARATION_NAME_BYTES,
+        MAX_SECRET_NAME_BYTES,
+    )
 }
 
 fn admit_patch_review(action: &PatchReviewAction) -> CoreResult<()> {

@@ -150,6 +150,50 @@ impl crate::engine::Engine {
         crate::engine::api::json_response(200, serde_json::json!({"subscription": candidate}))
     }
 
+    fn mutate_feed<Req: serde::de::DeserializeOwned, V>(
+        &mut self,
+        id: &str,
+        body: &[u8],
+        audit: &super::schema::AuditCall<'_>,
+        parse_error: &'static str,
+        validate: impl FnOnce(Req) -> Result<V, (u16, &'static str)>,
+        apply: impl FnOnce(V, &mut crate::feeds::FeedSubscription),
+    ) -> Result<crate::engine::ApiResponse, String> {
+        self.append_audit(
+            audit.method,
+            audit.target,
+            Some(audit.principal),
+            "admitted",
+            0,
+        )?;
+        let request: Req = serde_json::from_slice(body).map_err(|_| parse_error)?;
+        let validated = match validate(request) {
+            Ok(value) => value,
+            Err((status, code)) => {
+                self.append_audit(
+                    audit.method,
+                    audit.target,
+                    Some(audit.principal),
+                    "denied",
+                    status,
+                )?;
+                return crate::engine::api::error(status, code);
+            }
+        };
+        let Some(mut candidate) = self.state.feeds.subscriptions.get(id).cloned() else {
+            self.append_audit(
+                audit.method,
+                audit.target,
+                Some(audit.principal),
+                "denied",
+                404,
+            )?;
+            return crate::engine::api::error(404, "feed_missing");
+        };
+        apply(validated, &mut candidate);
+        self.commit_subscription(id, candidate, 200, audit)
+    }
+
     // r[impl kiln.web.feeds.subscriptions.scenario.pause]
     pub(crate) fn set_feed_enabled(
         &mut self,
@@ -164,15 +208,14 @@ impl crate::engine::Engine {
             target,
             principal,
         };
-        self.append_audit(method, target, Some(principal), "admitted", 0)?;
-        let request: super::schema::ToggleFeed =
-            serde_json::from_slice(body).map_err(|_| "feed toggle request is malformed")?;
-        let Some(mut candidate) = self.state.feeds.subscriptions.get(id).cloned() else {
-            self.append_audit(method, target, Some(principal), "denied", 404)?;
-            return crate::engine::api::error(404, "feed_missing");
-        };
-        candidate.enabled = request.is_enabled;
-        self.commit_subscription(id, candidate, 200, &audit)
+        self.mutate_feed::<super::schema::ToggleFeed, _>(
+            id,
+            body,
+            &audit,
+            "feed toggle request is malformed",
+            |request| Ok(request.is_enabled),
+            |is_enabled, candidate| candidate.enabled = is_enabled,
+        )
     }
 
     // r[impl kiln.web.feeds.subscriptions.scenario.rename]
@@ -189,20 +232,21 @@ impl crate::engine::Engine {
             target,
             principal,
         };
-        self.append_audit(method, target, Some(principal), "admitted", 0)?;
-        let request: super::schema::RenameFeed =
-            serde_json::from_slice(body).map_err(|_| "feed label request is malformed")?;
-        let label = request.label.trim().to_string();
-        if label.is_empty() || label.len() > 128 || label.chars().any(char::is_control) {
-            self.append_audit(method, target, Some(principal), "denied", 400)?;
-            return crate::engine::api::error(400, "feed_label_invalid");
-        }
-        let Some(mut candidate) = self.state.feeds.subscriptions.get(id).cloned() else {
-            self.append_audit(method, target, Some(principal), "denied", 404)?;
-            return crate::engine::api::error(404, "feed_missing");
-        };
-        candidate.label = label;
-        self.commit_subscription(id, candidate, 200, &audit)
+        self.mutate_feed::<super::schema::RenameFeed, _>(
+            id,
+            body,
+            &audit,
+            "feed label request is malformed",
+            |request| {
+                let label = request.label.trim().to_string();
+                if label.is_empty() || label.len() > 128 || label.chars().any(char::is_control) {
+                    Err((400, "feed_label_invalid"))
+                } else {
+                    Ok(label)
+                }
+            },
+            |label, candidate| candidate.label = label,
+        )
     }
 
     pub(crate) fn remove_feed(

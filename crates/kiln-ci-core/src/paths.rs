@@ -5,13 +5,26 @@
 //! whole `**` segment spanning zero or more segments. Matching performs no
 //! allocation and consults no filesystem state or locale rules.
 
+/// Return `true` when `path` is non-empty and every `/`-separated segment is
+/// non-empty and neither `.` nor `..` (which also rejects leading/trailing `/`
+/// and `//`).
+#[must_use]
+pub fn has_clean_segments(path: &str) -> bool {
+    !path.is_empty()
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
 fn has_valid_relative_segments(path: &str, allow_dot: bool) -> bool {
     !path.is_empty()
         && !path.contains('\\')
         && !path.chars().any(char::is_control)
-        && path
-            .split('/')
-            .all(|part| !part.is_empty() && part != ".." && (allow_dot || part != "."))
+        && if allow_dot {
+            path.split('/').all(|part| !part.is_empty() && part != "..")
+        } else {
+            has_clean_segments(path)
+        }
 }
 
 /// A canonical repository-relative path: non-empty, `/`-separated, without empty,

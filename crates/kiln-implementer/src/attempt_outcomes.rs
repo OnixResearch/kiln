@@ -193,13 +193,19 @@ impl Implementer {
         })
     }
 
+    pub(crate) fn read_attempt_cloned<T: Clone>(
+        &mut self,
+        identity: &ContentId,
+        select: for<'a> fn(&'a AttemptLedger, &ContentId) -> Option<&'a T>,
+    ) -> Result<Option<T>, String> {
+        self.with_attempt_ledger_read(|attempts| Ok(select(attempts, identity).cloned()))
+    }
+
     pub fn integration_receipt(
         &mut self,
         identity: &ContentId,
     ) -> Result<Option<IntegrationReceipt>, String> {
-        self.with_attempt_ledger_read(|attempts| {
-            Ok(attempts.integration_receipt(identity).cloned())
-        })
+        self.read_attempt_cloned(identity, AttemptLedger::integration_receipt)
     }
 
     pub fn record_source_status(
@@ -211,6 +217,39 @@ impl Implementer {
         plan: &SourceStatusPlan,
         receipt: &SourceStatusReceipt,
     ) -> Result<ContentId, String> {
+        let observed = receipt.observed_revision.to_string();
+        self.authorize_and_record_publication(
+            identity,
+            fence,
+            now_ms,
+            (
+                plan.source.native_id.as_str(),
+                observed.as_str(),
+                &[
+                    plan.source.native_id.as_str(),
+                    receipt.state.as_str(),
+                    &observed,
+                ],
+            ),
+            |attempts| attempts.record_source_status(work, identity, fence, plan, receipt),
+        )
+    }
+
+    pub fn source_status_receipt(
+        &mut self,
+        identity: &ContentId,
+    ) -> Result<Option<SourceStatusReceipt>, String> {
+        self.read_attempt_cloned(identity, AttemptLedger::source_status_receipt)
+    }
+
+    fn authorize_and_record_publication<T>(
+        &mut self,
+        identity: &ContentId,
+        fence: u64,
+        now_ms: u64,
+        (subject, target, evidence): (&str, &str, &[&str]),
+        record: impl FnOnce(&mut AttemptLedger) -> Result<T, kiln_types::Diagnostic>,
+    ) -> Result<T, String> {
         let facts = self.authority_facts(identity, fence)?;
         let candidate = facts
             .attempt
@@ -218,32 +257,16 @@ impl Implementer {
             .as_ref()
             .map(|publication| &publication.plan.candidate)
             .or(facts.attempt.candidate.as_ref());
-        let observed = receipt.observed_revision.to_string();
         let request = facts.request(
             ProtectedOperation::PublicationPublish,
-            plan.source.native_id.as_str(),
-            &observed,
-            &[
-                plan.source.native_id.as_str(),
-                receipt.state.as_str(),
-                &observed,
-            ],
+            subject,
+            target,
+            evidence,
             candidate,
         )?;
         let currentness = self.attempt_currentness(identity, fence, now_ms);
         self.authorize_and_revalidate(&request, currentness, now_ms)?;
-        self.with_attempt_ledger(|attempts| {
-            attempts.record_source_status(work, identity, fence, plan, receipt)
-        })
-    }
-
-    pub fn source_status_receipt(
-        &mut self,
-        identity: &ContentId,
-    ) -> Result<Option<SourceStatusReceipt>, String> {
-        self.with_attempt_ledger_read(|attempts| {
-            Ok(attempts.source_status_receipt(identity).cloned())
-        })
+        self.with_attempt_ledger(record)
     }
 
     pub fn record_branch_published(
@@ -253,29 +276,21 @@ impl Implementer {
         now_ms: u64,
         remote_head: &kiln_types::ExternalRef,
     ) -> Result<(), String> {
-        let facts = self.authority_facts(identity, fence)?;
-        let candidate = facts
-            .attempt
-            .publication
-            .as_ref()
-            .map(|publication| &publication.plan.candidate)
-            .or(facts.attempt.candidate.as_ref());
-        let request = facts.request(
-            ProtectedOperation::PublicationPublish,
-            identity.as_str(),
-            remote_head.native_id.as_str(),
-            &[
-                remote_head.provider_namespace.as_str(),
-                remote_head.native_kind.as_str(),
+        self.authorize_and_record_publication(
+            identity,
+            fence,
+            now_ms,
+            (
+                identity.as_str(),
                 remote_head.native_id.as_str(),
-            ],
-            candidate,
-        )?;
-        let currentness = self.attempt_currentness(identity, fence, now_ms);
-        self.authorize_and_revalidate(&request, currentness, now_ms)?;
-        self.with_attempt_ledger(|attempts| {
-            attempts.record_branch_published(identity, fence, remote_head)
-        })
+                &[
+                    remote_head.provider_namespace.as_str(),
+                    remote_head.native_kind.as_str(),
+                    remote_head.native_id.as_str(),
+                ],
+            ),
+            |attempts| attempts.record_branch_published(identity, fence, remote_head),
+        )
     }
 
     pub fn record_pull_request_published(
@@ -286,29 +301,21 @@ impl Implementer {
         pull_request: &kiln_types::ExternalRef,
         head: &kiln_types::ExternalRef,
     ) -> Result<(), String> {
-        let facts = self.authority_facts(identity, fence)?;
-        let candidate = facts
-            .attempt
-            .publication
-            .as_ref()
-            .map(|publication| &publication.plan.candidate)
-            .or(facts.attempt.candidate.as_ref());
-        let request = facts.request(
-            ProtectedOperation::PublicationPublish,
-            pull_request.native_id.as_str(),
-            head.native_id.as_str(),
-            &[
-                pull_request.provider_namespace.as_str(),
+        self.authorize_and_record_publication(
+            identity,
+            fence,
+            now_ms,
+            (
                 pull_request.native_id.as_str(),
                 head.native_id.as_str(),
-            ],
-            candidate,
-        )?;
-        let currentness = self.attempt_currentness(identity, fence, now_ms);
-        self.authorize_and_revalidate(&request, currentness, now_ms)?;
-        self.with_attempt_ledger(|attempts| {
-            attempts.record_pull_request_published(identity, fence, pull_request, head)
-        })
+                &[
+                    pull_request.provider_namespace.as_str(),
+                    pull_request.native_id.as_str(),
+                    head.native_id.as_str(),
+                ],
+            ),
+            |attempts| attempts.record_pull_request_published(identity, fence, pull_request, head),
+        )
     }
 
     pub fn record_verification(
@@ -357,16 +364,14 @@ impl Implementer {
         &mut self,
         identity: &ContentId,
     ) -> Result<Option<CandidateVerification>, String> {
-        self.with_attempt_ledger_read(|attempts| {
-            Ok(attempts.verification_receipt(identity).cloned())
-        })
+        self.read_attempt_cloned(identity, AttemptLedger::verification_receipt)
     }
 
     pub fn candidate_handoff(
         &mut self,
         identity: &ContentId,
     ) -> Result<Option<CandidateHandoff>, String> {
-        self.with_attempt_ledger_read(|attempts| Ok(attempts.candidate_handoff(identity).cloned()))
+        self.read_attempt_cloned(identity, AttemptLedger::candidate_handoff)
     }
 
     pub fn produce_candidate(

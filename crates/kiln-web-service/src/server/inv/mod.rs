@@ -62,13 +62,7 @@ pub(super) fn json_error_with(
     status: u16,
     payload: serde_json::Value,
 ) -> crate::engine::ApiResponse {
-    crate::engine::ApiResponse {
-        status,
-        content_type: "application/json",
-        body: payload.to_string().into_bytes(),
-        download_name: None,
-        headers: Vec::new(),
-    }
+    crate::json_value_response(status, payload)
 }
 
 pub(super) fn json_ok(payload: serde_json::Value) -> crate::engine::ApiResponse {

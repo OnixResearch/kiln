@@ -381,6 +381,27 @@ pub fn short_id(value: &str, max_chars: impl ByteBound) -> &str {
     }
 }
 
+/// Percent-encode every byte outside RFC 3986 unreserved characters (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`).
+#[must_use]
+pub fn percent_encode_unreserved(value: &str) -> alloc::string::String {
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = alloc::string::String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            let hi = usize::from(byte >> 4);
+            let lo = usize::from(byte & 0x0F);
+            if let (Some(&hi_byte), Some(&lo_byte)) = (HEX_UPPER.get(hi), HEX_UPPER.get(lo)) {
+                encoded.push(char::from(hi_byte));
+                encoded.push(char::from(lo_byte));
+            }
+        }
+    }
+    encoded
+}
+
 pub(crate) fn into_owned_string(value: &str) -> alloc::string::String {
     value.to_string()
 }

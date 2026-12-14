@@ -101,10 +101,6 @@ impl Profile {
     }
 
     pub fn load(path: &std::path::Path) -> Result<Self, String> {
-        let bytes = crate::worker::files::regular(path, MAX_POLICY_BYTES, false)
-            .map_err(|_| "COB policy unavailable or unsafe")?;
-        let profile: Self = serde_json::from_slice(&bytes).map_err(|_| "COB policy malformed")?;
-        profile.admit()?;
-        Ok(profile)
+        crate::load_named_json(path, MAX_POLICY_BYTES, "COB policy", Self::admit)
     }
 }

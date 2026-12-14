@@ -587,9 +587,7 @@ impl Implementer {
         &mut self,
         identity: &ContentId,
     ) -> Result<Option<DispatchReservation>, String> {
-        self.with_attempt_ledger_read(|attempts| {
-            Ok(attempts.dispatch_reservation(identity).cloned())
-        })
+        self.read_attempt_cloned(identity, AttemptLedger::dispatch_reservation)
     }
 
     // r[impl kiln.implementation.authority.dispatch]

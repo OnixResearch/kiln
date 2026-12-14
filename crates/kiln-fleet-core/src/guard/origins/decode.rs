@@ -284,12 +284,7 @@ fn parse_positive_line(token: &str) -> Result<u32, super::GitAiNoteError> {
 }
 
 fn valid_relative_path(path: &str) -> bool {
-    !path.is_empty()
-        && path.len() <= super::MAX_GIT_AI_PATH_BYTES
-        && !path.starts_with('/')
-        && !path.ends_with('/')
+    path.len() <= super::MAX_GIT_AI_PATH_BYTES
         && !path.chars().any(char::is_control)
-        && path
-            .split('/')
-            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+        && kiln_ci_core::paths::has_clean_segments(path)
 }

@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use kiln_types::{CoreResult, Diagnostic, ExternalRef, RunId};
 use kiln_provider_api::{PortFailure, PortResult};
+use kiln_types::{CoreResult, Diagnostic, ExternalRef, RunId};
 
 use super::plan::{
     DEFAULT_MAX_JOB_PAYLOAD_BYTES, DEFAULT_MAX_LOG_URL_BYTES, JobPlan, JobState, admit_job_plan,
@@ -27,13 +27,7 @@ fn external(provider: &str, kind: &str, id: &str) -> ExternalRef {
 }
 
 fn declaration() -> SecretSpecDeclaration {
-    SecretSpecDeclaration {
-        project_root: PathBuf::from("/var/lib/kiln/secrets"),
-        project: "kiln".to_string(),
-        profile: "production".to_string(),
-        secret_key: "RADICLE_SIGNER_SEED".to_string(),
-        provider: Some("keyring".to_string()),
-    }
+    crate::status::profile::fixture_declaration()
 }
 
 fn executable() -> PinnedSecretSpecExecutable {
@@ -105,8 +99,8 @@ fn job_profile_is_pinned_to_job_semantics() {
 #[test]
 fn job_profile_rejects_status_identity_and_type() {
     let mut candidate = profile();
-    candidate.inner_mut().id = kiln_types::ProviderProfileId::new("radicle-status-v2")
-        .unwrap_or_else(|_| unreachable!());
+    candidate.inner_mut().id =
+        kiln_types::ProviderProfileId::new("radicle-status-v2").unwrap_or_else(|_| unreachable!());
     assert_eq!(
         domain_code(port_error(candidate.admit())),
         "radicle_status_profile"

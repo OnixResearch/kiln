@@ -27,8 +27,8 @@ use kiln_adapter_github::status::{
     GithubStatusClient, StatusConfig, StatusPort, StatusState, admit_status_config, plan_status,
 };
 use kiln_ci_core::forge_projection::{
-    AggregateMode, AttributeRow, CandidateBinding, CommitState, EnqueueOutcome, ForgeKind,
-    Lane, MAX_MATRIX_PAGE_SIZE, OutboxLimits, ProjectedRevisionKind, RepositoryKey, RevisionSha,
+    AggregateMode, AttributeRow, CandidateBinding, CommitState, EnqueueOutcome, ForgeKind, Lane,
+    MAX_MATRIX_PAGE_SIZE, OutboxLimits, ProjectedRevisionKind, RepositoryKey, RevisionSha,
     StatusOutbox, StatusUpdate,
 };
 use kiln_ci_core::parity_cutover::ShadowIsolationPolicy;
@@ -119,7 +119,9 @@ fn single<'a>(options: &'a Options<'_>, key: &str) -> Result<&'a str, String> {
 }
 
 /// Parse and admit `--project`, `--repo` and `--revision`.
-pub(in crate::devcli) fn parse_request(options: &Options<'_>) -> Result<ShadowStatusRequest, String> {
+pub(in crate::devcli) fn parse_request(
+    options: &Options<'_>,
+) -> Result<ShadowStatusRequest, String> {
     let project = single(options, "--project")?;
     identifier(project, "project")?;
     let repo = single(options, "--repo")?;
@@ -127,8 +129,8 @@ pub(in crate::devcli) fn parse_request(options: &Options<'_>) -> Result<ShadowSt
     let (owner, name) = repo
         .split_once('/')
         .ok_or("shadow-status repository invalid")?;
-    let revision =
-        RevisionSha::parse(single(options, "--revision")?).map_err(|_| "shadow-status revision invalid")?;
+    let revision = RevisionSha::parse(single(options, "--revision")?)
+        .map_err(|_| "shadow-status revision invalid")?;
     Ok(ShadowStatusRequest {
         project: project.to_owned(),
         repository,
@@ -139,15 +141,7 @@ pub(in crate::devcli) fn parse_request(options: &Options<'_>) -> Result<ShadowSt
 }
 
 pub(super) fn percent_encode(value: &str) -> String {
-    let mut encoded = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            encoded.push(char::from(byte));
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    encoded
+    kiln_types::percent_encode_unreserved(value)
 }
 
 fn matrix_path(request: &ShadowStatusRequest, after: Option<&str>) -> String {
@@ -335,7 +329,11 @@ fn external_id(request: &ShadowStatusRequest, snapshot: &MatrixSnapshot) -> Stri
 /// The admitted status client configuration for one request. The policy is the
 /// adapter's isolation proof: `admit_status_config` refuses the shadow context
 /// without it.
-fn status_config(request: &ShadowStatusRequest, policy: &ShadowIsolationPolicy, timeout_ms: u64) -> StatusConfig {
+fn status_config(
+    request: &ShadowStatusRequest,
+    policy: &ShadowIsolationPolicy,
+    timeout_ms: u64,
+) -> StatusConfig {
     StatusConfig {
         owner: request.owner.clone(),
         repository: request.name.clone(),
@@ -412,7 +410,8 @@ fn load_token(
             return Err("shadow-status token file must be an absolute path".into());
         }
         let bytes = Zeroizing::new(crate::worker::files::regular(path, MAX_TOKEN_BYTES, true)?);
-        let text = std::str::from_utf8(&bytes).map_err(|_| "shadow-status GitHub credential invalid")?;
+        let text =
+            std::str::from_utf8(&bytes).map_err(|_| "shadow-status GitHub credential invalid")?;
         return token_from(text);
     }
     let value = Zeroizing::new(
@@ -435,10 +434,10 @@ pub(in crate::devcli) fn publish_update<P: StatusPort + CheckRunPort>(
     policy: &ShadowIsolationPolicy,
     update: &StatusUpdate,
 ) -> Result<(), String> {
-    let mut sink =
-        GithubOutboxSink::new_shadow(port, &request.owner, &request.name, policy).map_err(describe)?;
-    let mut outbox =
-        StatusOutbox::new(OutboxLimits::reviewed()).map_err(|_| "shadow-status outbox unavailable")?;
+    let mut sink = GithubOutboxSink::new_shadow(port, &request.owner, &request.name, policy)
+        .map_err(describe)?;
+    let mut outbox = StatusOutbox::new(OutboxLimits::reviewed())
+        .map_err(|_| "shadow-status outbox unavailable")?;
     if outbox.enqueue(update.clone()) != EnqueueOutcome::Accepted {
         return Err("shadow-status outbox refused the update".into());
     }

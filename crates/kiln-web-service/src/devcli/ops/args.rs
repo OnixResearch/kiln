@@ -1,28 +1,7 @@
 //! Target parsing, typed runbook parameter coercion, and single dispatch body building.
 
 pub fn parse_dispatch_target(raw: &str) -> Result<(&str, &str), String> {
-    if raw.is_empty()
-        || raw.len() > 1280
-        || raw
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-    {
-        return Err("developer --target requires REPO@REF".into());
-    }
-    let Some((repo, reference)) = raw.split_once('@') else {
-        return Err("developer --target requires REPO@REF".into());
-    };
-    if repo.is_empty()
-        || repo.len() > 256
-        || reference.is_empty()
-        || reference.len() > 1024
-        || reference.contains('@')
-        || reference.starts_with('-')
-        || reference.contains("..")
-    {
-        return Err("developer --target requires REPO@REF".into());
-    }
-    Ok((repo, reference))
+    crate::runbooks::parse_target(raw).map_err(|_| "developer --target requires REPO@REF".into())
 }
 
 fn is_canonical_i64(raw: &str) -> bool {

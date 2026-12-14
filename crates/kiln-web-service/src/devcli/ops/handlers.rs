@@ -44,24 +44,45 @@ pub(in crate::devcli) fn run_preview(
     Ok(0)
 }
 
+type OptionMap<'a> = std::collections::BTreeMap<&'a str, Vec<String>>;
+type ParamKinds = std::collections::BTreeMap<String, String>;
+type PayloadBuilder = fn(
+    &OptionMap<'_>,
+    Option<&ParamKinds>,
+    bool,
+) -> Result<(String, String, serde_json::Value), String>;
+
+fn run_runbook_action(
+    client: &super::super::transport::Client,
+    options: &OptionMap<'_>,
+    live_action: &str,
+    build_payload: PayloadBuilder,
+    print_output: fn(&str, bool, &serde_json::Value) -> Result<(), String>,
+) -> Result<i32, String> {
+    let is_dry_run = options.contains_key("--dry-run");
+    let (runbook, output, fallback_body) = build_payload(options, None, is_dry_run)?;
+    let body = match fetch_param_kinds(client, options, &runbook) {
+        Some(kinds) => build_payload(options, Some(&kinds), is_dry_run)?.2,
+        None => fallback_body,
+    };
+    let action = if is_dry_run { "preview" } else { live_action };
+    let endpoint = format!("/api/runbooks/{runbook}/{action}");
+    let response = client.request(reqwest::Method::POST, &endpoint, Some(&body))?;
+    print_output(&output, is_dry_run, &response)?;
+    Ok(0)
+}
+
 pub(in crate::devcli) fn run_dispatch(
     client: &super::super::transport::Client,
     options: &std::collections::BTreeMap<&str, Vec<String>>,
 ) -> Result<i32, String> {
-    let is_dry_run = options.contains_key("--dry-run");
-    let (runbook, output, fallback_body) = build_dispatch_payload(options, None, is_dry_run)?;
-    let body = match fetch_param_kinds(client, options, &runbook) {
-        Some(kinds) => build_dispatch_payload(options, Some(&kinds), is_dry_run)?.2,
-        None => fallback_body,
-    };
-    let endpoint = if is_dry_run {
-        format!("/api/runbooks/{runbook}/preview")
-    } else {
-        format!("/api/runbooks/{runbook}/dispatch")
-    };
-    let response = client.request(reqwest::Method::POST, &endpoint, Some(&body))?;
-    print_dispatch_output(&output, is_dry_run, &response)?;
-    Ok(0)
+    run_runbook_action(
+        client,
+        options,
+        "dispatch",
+        build_dispatch_payload,
+        print_dispatch_output,
+    )
 }
 
 fn build_dispatch_payload(
@@ -80,10 +101,11 @@ fn build_dispatch_payload(
     }
 }
 
-fn print_dispatch_output(
+fn print_runbook_output(
     output: &str,
     is_dry_run: bool,
     response: &serde_json::Value,
+    format_live: fn(&serde_json::Value) -> Result<String, String>,
 ) -> Result<(), String> {
     if output != "text" {
         return super::super::transport::print_json(response);
@@ -91,10 +113,23 @@ fn print_dispatch_output(
     let rendered = if is_dry_run {
         super::render::format_preview_text(response)?
     } else {
-        super::render::format_dispatch_text(response)?
+        format_live(response)?
     };
     print!("{rendered}");
     Ok(())
+}
+
+fn print_dispatch_output(
+    output: &str,
+    is_dry_run: bool,
+    response: &serde_json::Value,
+) -> Result<(), String> {
+    print_runbook_output(
+        output,
+        is_dry_run,
+        response,
+        super::render::format_dispatch_text,
+    )
 }
 
 pub(in crate::devcli) fn run_dispatch_list(
@@ -132,20 +167,13 @@ pub(in crate::devcli) fn run_fanout(
     client: &super::super::transport::Client,
     options: &std::collections::BTreeMap<&str, Vec<String>>,
 ) -> Result<i32, String> {
-    let is_dry_run = options.contains_key("--dry-run");
-    let (runbook, output, fallback_body) = build_fanout_payload(options, None, is_dry_run)?;
-    let body = match fetch_param_kinds(client, options, &runbook) {
-        Some(kinds) => build_fanout_payload(options, Some(&kinds), is_dry_run)?.2,
-        None => fallback_body,
-    };
-    let endpoint = if is_dry_run {
-        format!("/api/runbooks/{runbook}/preview")
-    } else {
-        format!("/api/runbooks/{runbook}/fanout")
-    };
-    let response = client.request(reqwest::Method::POST, &endpoint, Some(&body))?;
-    print_fanout_output(&output, is_dry_run, &response)?;
-    Ok(0)
+    run_runbook_action(
+        client,
+        options,
+        "fanout",
+        build_fanout_payload,
+        print_fanout_output,
+    )
 }
 
 fn build_fanout_payload(
@@ -169,16 +197,12 @@ fn print_fanout_output(
     is_dry_run: bool,
     response: &serde_json::Value,
 ) -> Result<(), String> {
-    if output != "text" {
-        return super::super::transport::print_json(response);
-    }
-    let rendered = if is_dry_run {
-        super::render::format_preview_text(response)?
-    } else {
-        super::render::format_fanout_text(response)?
-    };
-    print!("{rendered}");
-    Ok(())
+    print_runbook_output(
+        output,
+        is_dry_run,
+        response,
+        super::render::format_fanout_text,
+    )
 }
 
 pub(in crate::devcli) fn run_fanout_list(

@@ -74,37 +74,82 @@ const SLURM_POLL_MS: u64 = 10;
 const SLURM_TEARDOWN_MS: u64 = 500;
 const SLURM_CACHE_TTL_MS: u64 = 15_000;
 
-#[derive(Debug, Default)]
-struct SwarmNewsCache {
+#[derive(Debug)]
+struct TimedCache<T> {
     fetched_mono_ms: Option<u64>,
-    items: Vec<core::SwarmNewsSummary>,
+    items: Vec<T>,
 }
 
-static SWARM_NEWS_CACHE: OnceLock<Mutex<SwarmNewsCache>> = OnceLock::new();
-
-#[derive(Debug, Default)]
-struct LatticeRunsCache {
-    fetched_mono_ms: Option<u64>,
-    items: Vec<core::LatticeRunSummary>,
+impl<T> Default for TimedCache<T> {
+    fn default() -> Self {
+        Self {
+            fetched_mono_ms: None,
+            items: Vec::new(),
+        }
+    }
 }
 
-static LATTICE_RUNS_CACHE: OnceLock<Mutex<LatticeRunsCache>> = OnceLock::new();
+static SWARM_NEWS_CACHE: OnceLock<Mutex<TimedCache<core::SwarmNewsSummary>>> = OnceLock::new();
+static LATTICE_RUNS_CACHE: OnceLock<Mutex<TimedCache<core::LatticeRunSummary>>> = OnceLock::new();
+static UNDERCLASS_CACHE: OnceLock<Mutex<TimedCache<core::AiSubscriptionSummary>>> = OnceLock::new();
+static SLURM_NODES_CACHE: OnceLock<Mutex<TimedCache<core::SlurmNodeRecord>>> = OnceLock::new();
 
-#[derive(Debug, Default)]
-struct UnderclassCache {
-    fetched_mono_ms: Option<u64>,
-    items: Vec<core::AiSubscriptionSummary>,
+fn collect_cached<T: Clone>(
+    disable_env: Option<&str>,
+    cell: &OnceLock<Mutex<TimedCache<T>>>,
+    ttl_ms: u64,
+    fetch: impl FnOnce() -> Vec<T>,
+) -> Vec<T> {
+    if let Some(env_key) = disable_env
+        && crate::host::env_var(env_key).as_deref() == Some("1")
+    {
+        return Vec::new();
+    }
+    let now_mono = crate::host::mono_ms();
+    let cache = cell.get_or_init(|| Mutex::new(TimedCache::default()));
+    if let Ok(guard) = cache.lock()
+        && let Some(fetched_at) = guard.fetched_mono_ms
+        && now_mono.saturating_sub(fetched_at) < ttl_ms
+    {
+        return guard.items.clone();
+    }
+    let fresh = fetch();
+    if let Ok(mut guard) = cache.lock() {
+        guard.fetched_mono_ms = Some(now_mono);
+        guard.items.clone_from(&fresh);
+    }
+    fresh
 }
 
-static UNDERCLASS_CACHE: OnceLock<Mutex<UnderclassCache>> = OnceLock::new();
-
-#[derive(Debug, Default)]
-struct SlurmNodesCache {
-    fetched_mono_ms: Option<u64>,
-    items: Vec<core::SlurmNodeRecord>,
+fn run_bounded_cli_stdout(
+    bin: &Path,
+    args: Vec<OsString>,
+    limits: ExecutionLimits,
+) -> Option<Vec<u8>> {
+    let outcome_policy = OutcomePolicy::new(vec![0], true, true).ok()?;
+    let request = RunRequest {
+        command: CommandSpec {
+            program: bin.to_path_buf(),
+            args,
+            current_dir: PathBuf::from("/"),
+            environment_mode: EnvironmentMode::Inherit,
+            environment: Vec::new(),
+            input: Input::Null,
+        },
+        limits,
+        termination_scope: TerminationScope::ProcessGroup,
+        outcome_policy,
+    };
+    let output = run_bounded(request).ok()?;
+    if !matches!(
+        output.disposition,
+        Disposition::Succeeded | Disposition::OutputLimitExceeded(_)
+    ) || output.exit_code != Some(0)
+    {
+        return None;
+    }
+    Some(output.stdout.bytes)
 }
-
-static SLURM_NODES_CACHE: OnceLock<Mutex<SlurmNodesCache>> = OnceLock::new();
 
 /// HTTP handler for `GET /api/cockpit/pulse`.
 pub(crate) fn pulse_response(
@@ -414,23 +459,12 @@ fn collect_lattice_runs() -> Vec<core::LatticeRunSummary> {
 }
 
 fn collect_lattice_runs_cli_cached() -> Vec<core::LatticeRunSummary> {
-    if crate::host::env_var("KILN_LATTICE_DISABLE").as_deref() == Some("1") {
-        return Vec::new();
-    }
-    let now_mono = crate::host::mono_ms();
-    let cache = LATTICE_RUNS_CACHE.get_or_init(|| Mutex::new(LatticeRunsCache::default()));
-    if let Ok(guard) = cache.lock()
-        && let Some(fetched_at) = guard.fetched_mono_ms
-        && now_mono.saturating_sub(fetched_at) < LATTICE_CACHE_TTL_MS
-    {
-        return guard.items.clone();
-    }
-    let fresh = fetch_lattice_runs_cli_bounded();
-    if let Ok(mut guard) = cache.lock() {
-        guard.fetched_mono_ms = Some(now_mono);
-        guard.items.clone_from(&fresh);
-    }
-    fresh
+    collect_cached(
+        Some("KILN_LATTICE_DISABLE"),
+        &LATTICE_RUNS_CACHE,
+        LATTICE_CACHE_TTL_MS,
+        fetch_lattice_runs_cli_bounded,
+    )
 }
 
 fn fetch_lattice_runs_cli_bounded() -> Vec<core::LatticeRunSummary> {
@@ -461,19 +495,10 @@ fn find_lattice_executable() -> Option<PathBuf> {
 }
 
 fn run_lattice_runs_list_cli(bin: &Path) -> Vec<core::LatticeRunSummary> {
-    let Ok(outcome_policy) = OutcomePolicy::new(vec![0], true, true) else {
-        return Vec::new();
-    };
-    let request = RunRequest {
-        command: CommandSpec {
-            program: bin.to_path_buf(),
-            args: vec![OsString::from("runs"), OsString::from("list")],
-            current_dir: PathBuf::from("/"),
-            environment_mode: EnvironmentMode::Inherit,
-            environment: Vec::new(),
-            input: Input::Null,
-        },
-        limits: ExecutionLimits {
+    let Some(stdout) = run_bounded_cli_stdout(
+        bin,
+        vec![OsString::from("runs"), OsString::from("list")],
+        ExecutionLimits {
             timeout_ms: LATTICE_TIMEOUT_MS,
             stdin_max_bytes: 1,
             stdout_max_bytes: MAX_LATTICE_OUTPUT_BYTES,
@@ -481,20 +506,10 @@ fn run_lattice_runs_list_cli(bin: &Path) -> Vec<core::LatticeRunSummary> {
             poll_interval_ms: LATTICE_POLL_MS,
             teardown_timeout_ms: LATTICE_TEARDOWN_MS,
         },
-        termination_scope: TerminationScope::ProcessGroup,
-        outcome_policy,
-    };
-    let Ok(output) = run_bounded(request) else {
+    ) else {
         return Vec::new();
     };
-    if !matches!(
-        output.disposition,
-        Disposition::Succeeded | Disposition::OutputLimitExceeded(_)
-    ) || output.exit_code != Some(0)
-    {
-        return Vec::new();
-    }
-    let text = String::from_utf8_lossy(&output.stdout.bytes);
+    let text = String::from_utf8_lossy(&stdout);
     let mut runs = core::parse_lattice_runs_list_output(&text);
     let mut titles_cache: BTreeMap<String, BTreeMap<u32, String>> = BTreeMap::new();
     for run in &mut runs {
@@ -546,24 +561,15 @@ fn resolve_workflow_dirs() -> Vec<PathBuf> {
 }
 
 fn collect_ai_subscriptions_cached(observed_at_ms: u64) -> Vec<core::AiSubscriptionSummary> {
-    if crate::host::env_var("KILN_UNDERCLASS_DISABLE").as_deref() == Some("1") {
-        return Vec::new();
-    }
-    let now_mono = crate::host::mono_ms();
-    let cache = UNDERCLASS_CACHE.get_or_init(|| Mutex::new(UnderclassCache::default()));
-    if let Ok(guard) = cache.lock()
-        && let Some(fetched_at) = guard.fetched_mono_ms
-        && now_mono.saturating_sub(fetched_at) < UNDERCLASS_CACHE_TTL_MS
-    {
-        return guard.items.clone();
-    }
-    let sock_path = resolve_underclass_sock_path();
-    let fresh = fetch_underclass_monitor_unix(&sock_path, observed_at_ms);
-    if let Ok(mut guard) = cache.lock() {
-        guard.fetched_mono_ms = Some(now_mono);
-        guard.items.clone_from(&fresh);
-    }
-    fresh
+    collect_cached(
+        Some("KILN_UNDERCLASS_DISABLE"),
+        &UNDERCLASS_CACHE,
+        UNDERCLASS_CACHE_TTL_MS,
+        || {
+            let sock_path = resolve_underclass_sock_path();
+            fetch_underclass_monitor_unix(&sock_path, observed_at_ms)
+        },
+    )
 }
 
 fn resolve_underclass_sock_path() -> PathBuf {
@@ -607,23 +613,12 @@ pub(crate) fn fetch_underclass_monitor_unix(
 }
 
 fn collect_slurm_nodes_cached() -> Vec<core::SlurmNodeRecord> {
-    if crate::host::env_var("KILN_SLURM_DISABLE").as_deref() == Some("1") {
-        return Vec::new();
-    }
-    let now_mono = crate::host::mono_ms();
-    let cache = SLURM_NODES_CACHE.get_or_init(|| Mutex::new(SlurmNodesCache::default()));
-    if let Ok(guard) = cache.lock()
-        && let Some(fetched_at) = guard.fetched_mono_ms
-        && now_mono.saturating_sub(fetched_at) < SLURM_CACHE_TTL_MS
-    {
-        return guard.items.clone();
-    }
-    let fresh = fetch_slurm_nodes_bounded();
-    if let Ok(mut guard) = cache.lock() {
-        guard.fetched_mono_ms = Some(now_mono);
-        guard.items.clone_from(&fresh);
-    }
-    fresh
+    collect_cached(
+        Some("KILN_SLURM_DISABLE"),
+        &SLURM_NODES_CACHE,
+        SLURM_CACHE_TTL_MS,
+        fetch_slurm_nodes_bounded,
+    )
 }
 
 fn fetch_slurm_nodes_bounded() -> Vec<core::SlurmNodeRecord> {
@@ -634,24 +629,15 @@ fn fetch_slurm_nodes_bounded() -> Vec<core::SlurmNodeRecord> {
 }
 
 fn run_sinfo_cli(bin: &Path) -> Vec<core::SlurmNodeRecord> {
-    let Ok(outcome_policy) = OutcomePolicy::new(vec![0], true, true) else {
-        return Vec::new();
-    };
-    let request = RunRequest {
-        command: CommandSpec {
-            program: bin.to_path_buf(),
-            args: vec![
-                OsString::from("-N"),
-                OsString::from("-h"),
-                OsString::from("-o"),
-                OsString::from("%N|%P|%C|%m|%G|%T"),
-            ],
-            current_dir: PathBuf::from("/"),
-            environment_mode: EnvironmentMode::Inherit,
-            environment: Vec::new(),
-            input: Input::Null,
-        },
-        limits: ExecutionLimits {
+    let Some(stdout) = run_bounded_cli_stdout(
+        bin,
+        vec![
+            OsString::from("-N"),
+            OsString::from("-h"),
+            OsString::from("-o"),
+            OsString::from("%N|%P|%C|%m|%G|%T"),
+        ],
+        ExecutionLimits {
             timeout_ms: SLURM_TIMEOUT_MS,
             stdin_max_bytes: 1,
             stdout_max_bytes: MAX_SLURM_OUTPUT_BYTES,
@@ -659,39 +645,22 @@ fn run_sinfo_cli(bin: &Path) -> Vec<core::SlurmNodeRecord> {
             poll_interval_ms: SLURM_POLL_MS,
             teardown_timeout_ms: SLURM_TEARDOWN_MS,
         },
-        termination_scope: TerminationScope::ProcessGroup,
-        outcome_policy,
-    };
-    let Ok(output) = run_bounded(request) else {
+    ) else {
         return Vec::new();
     };
-    if !matches!(
-        output.disposition,
-        Disposition::Succeeded | Disposition::OutputLimitExceeded(_)
-    ) || output.exit_code != Some(0)
-    {
-        return Vec::new();
-    }
-    let text = String::from_utf8_lossy(&output.stdout.bytes);
+    let text = String::from_utf8_lossy(&stdout);
     core::parse_sinfo_output(&text)
 }
 
 fn run_lattice_run_show_cli(bin: &Path, run_id: &str) -> Option<String> {
-    let outcome_policy = OutcomePolicy::new(vec![0], true, true).ok()?;
-    let request = RunRequest {
-        command: CommandSpec {
-            program: bin.to_path_buf(),
-            args: vec![
-                OsString::from("runs"),
-                OsString::from("show"),
-                OsString::from(run_id),
-            ],
-            current_dir: PathBuf::from("/"),
-            environment_mode: EnvironmentMode::Inherit,
-            environment: Vec::new(),
-            input: Input::Null,
-        },
-        limits: ExecutionLimits {
+    let stdout = run_bounded_cli_stdout(
+        bin,
+        vec![
+            OsString::from("runs"),
+            OsString::from("show"),
+            OsString::from(run_id),
+        ],
+        ExecutionLimits {
             timeout_ms: LATTICE_TIMEOUT_MS,
             stdin_max_bytes: 1,
             stdout_max_bytes: MAX_LATTICE_OUTPUT_BYTES,
@@ -699,18 +668,8 @@ fn run_lattice_run_show_cli(bin: &Path, run_id: &str) -> Option<String> {
             poll_interval_ms: LATTICE_POLL_MS,
             teardown_timeout_ms: LATTICE_TEARDOWN_MS,
         },
-        termination_scope: TerminationScope::ProcessGroup,
-        outcome_policy,
-    };
-    let output = run_bounded(request).ok()?;
-    if !matches!(
-        output.disposition,
-        Disposition::Succeeded | Disposition::OutputLimitExceeded(_)
-    ) || output.exit_code != Some(0)
-    {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&output.stdout.bytes).into_owned())
+    )?;
+    Some(String::from_utf8_lossy(&stdout).into_owned())
 }
 
 pub(crate) fn scan_lattice_runs_dir(dir: &Path) -> Vec<core::LatticeRunSummary> {
@@ -761,20 +720,12 @@ fn resolve_lattice_runs_dir() -> Option<PathBuf> {
 }
 
 fn collect_swarm_news_cached() -> Vec<core::SwarmNewsSummary> {
-    let now_mono = crate::host::mono_ms();
-    let cache = SWARM_NEWS_CACHE.get_or_init(|| Mutex::new(SwarmNewsCache::default()));
-    if let Ok(guard) = cache.lock()
-        && let Some(fetched_at) = guard.fetched_mono_ms
-        && now_mono.saturating_sub(fetched_at) < SWARM_NEWS_CACHE_TTL_MS
-    {
-        return guard.items.clone();
-    }
-    let fresh = fetch_swarm_news_bounded();
-    if let Ok(mut guard) = cache.lock() {
-        guard.fetched_mono_ms = Some(now_mono);
-        guard.items.clone_from(&fresh);
-    }
-    fresh
+    collect_cached(
+        None,
+        &SWARM_NEWS_CACHE,
+        SWARM_NEWS_CACHE_TTL_MS,
+        fetch_swarm_news_bounded,
+    )
 }
 
 fn fetch_swarm_news_bounded() -> Vec<core::SwarmNewsSummary> {
@@ -815,24 +766,15 @@ fn fetch_swarm_news_http(url: &str) -> Vec<core::SwarmNewsSummary> {
 }
 
 fn run_swarm_news_cli(bin: &Path) -> Vec<core::SwarmNewsSummary> {
-    let Ok(outcome_policy) = OutcomePolicy::new(vec![0], true, true) else {
-        return Vec::new();
-    };
-    let request = RunRequest {
-        command: CommandSpec {
-            program: bin.to_path_buf(),
-            args: vec![
-                OsString::from("read"),
-                OsString::from("--last"),
-                OsString::from(core::MAX_SWARM_NEWS.to_string()),
-                OsString::from(DEFAULT_SWARM_NEWS_GROUP),
-            ],
-            current_dir: PathBuf::from("/"),
-            environment_mode: EnvironmentMode::Inherit,
-            environment: Vec::new(),
-            input: Input::Null,
-        },
-        limits: ExecutionLimits {
+    let Some(stdout) = run_bounded_cli_stdout(
+        bin,
+        vec![
+            OsString::from("read"),
+            OsString::from("--last"),
+            OsString::from(core::MAX_SWARM_NEWS.to_string()),
+            OsString::from(DEFAULT_SWARM_NEWS_GROUP),
+        ],
+        ExecutionLimits {
             timeout_ms: SWARM_NEWS_TIMEOUT_MS,
             stdin_max_bytes: 1,
             stdout_max_bytes: MAX_SWARM_NEWS_BYTES,
@@ -840,20 +782,10 @@ fn run_swarm_news_cli(bin: &Path) -> Vec<core::SwarmNewsSummary> {
             poll_interval_ms: SWARM_NEWS_POLL_MS,
             teardown_timeout_ms: SWARM_NEWS_TEARDOWN_MS,
         },
-        termination_scope: TerminationScope::ProcessGroup,
-        outcome_policy,
-    };
-    let Ok(output) = run_bounded(request) else {
+    ) else {
         return Vec::new();
     };
-    if !matches!(
-        output.disposition,
-        Disposition::Succeeded | Disposition::OutputLimitExceeded(_)
-    ) || output.exit_code != Some(0)
-    {
-        return Vec::new();
-    }
-    core::parse_swarm_news_json(&output.stdout.bytes, DEFAULT_SWARM_NEWS_GROUP)
+    core::parse_swarm_news_json(&stdout, DEFAULT_SWARM_NEWS_GROUP)
 }
 
 fn find_executable(name: &str) -> Option<PathBuf> {

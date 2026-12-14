@@ -467,6 +467,27 @@ impl RunbookRoutingStore {
         Ok(())
     }
 
+    fn update_error_fields(
+        &mut self,
+        sql: &str,
+        source_key: &str,
+        error_code: &str,
+        now_ms: u64,
+        missing_error: &str,
+    ) -> Result<(), String> {
+        let updated = self
+            .connection
+            .execute(
+                sql,
+                params![source_key, error_code, i64::try_from(now_ms).map_err(text)?],
+            )
+            .map_err(text)?;
+        if updated != 1 {
+            return Err(missing_error.to_string());
+        }
+        Ok(())
+    }
+
     pub fn mark_dispatch_failed(
         &mut self,
         source_key: &str,
@@ -476,22 +497,18 @@ impl RunbookRoutingStore {
         if !valid_bounded_token(error_code, 128) {
             return Err("error code is invalid".to_string());
         }
-        let updated = self
-            .connection
-            .execute(
-                "UPDATE runbook_dispatches
-                 SET dispatch_phase = 'failed',
-                     reply_phase = 'skipped',
-                     error_code = ?2,
-                     updated_at_ms = ?3
-                 WHERE source_key = ?1",
-                params![source_key, error_code, i64::try_from(now_ms).map_err(text)?,],
-            )
-            .map_err(text)?;
-        if updated != 1 {
-            return Err("dispatch reservation not found".to_string());
-        }
-        Ok(())
+        self.update_error_fields(
+            "UPDATE runbook_dispatches
+             SET dispatch_phase = 'failed',
+                 reply_phase = 'skipped',
+                 error_code = ?2,
+                 updated_at_ms = ?3
+             WHERE source_key = ?1",
+            source_key,
+            error_code,
+            now_ms,
+            "dispatch reservation not found",
+        )
     }
 
     pub fn reserve_reply(
@@ -556,28 +573,35 @@ impl RunbookRoutingStore {
         Ok(())
     }
 
+    fn update_reply_error(
+        &mut self,
+        sql: &str,
+        source_key: &str,
+        error_code: &str,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let bounded = truncate_token(error_code, 128);
+        self.update_error_fields(
+            sql,
+            source_key,
+            &bounded,
+            now_ms,
+            "dispatch record not found",
+        )
+    }
+
     pub fn mark_reply_failed(
         &mut self,
         source_key: &str,
         error_code: &str,
         now_ms: u64,
     ) -> Result<(), String> {
-        let bounded = truncate_token(error_code, 128);
-        let updated = self
-            .connection
-            .execute(
-                "UPDATE runbook_dispatches
-                 SET reply_phase = 'failed',
-                     error_code = ?2,
-                     updated_at_ms = ?3
-                 WHERE source_key = ?1",
-                params![source_key, bounded, i64::try_from(now_ms).map_err(text)?,],
-            )
-            .map_err(text)?;
-        if updated != 1 {
-            return Err("dispatch record not found".to_string());
-        }
-        Ok(())
+        self.update_reply_error(
+            "UPDATE runbook_dispatches SET reply_phase = 'failed', error_code = ?2, updated_at_ms = ?3 WHERE source_key = ?1",
+            source_key,
+            error_code,
+            now_ms,
+        )
     }
 
     /// Record a diagnostic error during reply posting or reconciliation while
@@ -589,21 +613,12 @@ impl RunbookRoutingStore {
         error_code: &str,
         now_ms: u64,
     ) -> Result<(), String> {
-        let bounded = truncate_token(error_code, 128);
-        let updated = self
-            .connection
-            .execute(
-                "UPDATE runbook_dispatches
-                 SET error_code = ?2,
-                     updated_at_ms = ?3
-                 WHERE source_key = ?1",
-                params![source_key, bounded, i64::try_from(now_ms).map_err(text)?],
-            )
-            .map_err(text)?;
-        if updated != 1 {
-            return Err("dispatch record not found".to_string());
-        }
-        Ok(())
+        self.update_reply_error(
+            "UPDATE runbook_dispatches SET error_code = ?2, updated_at_ms = ?3 WHERE source_key = ?1",
+            source_key,
+            error_code,
+            now_ms,
+        )
     }
 
     pub fn record_audit(&mut self, entry: &NewAuditEntry) -> Result<(), String> {

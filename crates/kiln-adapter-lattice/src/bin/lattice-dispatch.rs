@@ -28,9 +28,7 @@
 use kiln_adapter_lattice::worker;
 
 #[cfg(target_os = "linux")]
-use std::collections::BTreeMap;
-#[cfg(target_os = "linux")]
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[cfg(target_os = "linux")]
 use kiln_adapter_lattice::{
@@ -40,9 +38,9 @@ use kiln_adapter_lattice::{
 #[cfg(target_os = "linux")]
 use kiln_impl_core::{AttemptPhase, Enrollment, ImplementationDispatchPlan};
 #[cfg(target_os = "linux")]
-use kiln_types::ExternalRef;
-#[cfg(target_os = "linux")]
 use kiln_implementer::Implementer;
+#[cfg(target_os = "linux")]
+use kiln_types::ExternalRef;
 #[cfg(target_os = "linux")]
 use lattice_workflow_contract::{CapabilityProfile, WorkflowRequest};
 #[cfg(target_os = "linux")]
@@ -309,42 +307,9 @@ fn run() -> Result<(), ()> {
 }
 
 #[cfg(target_os = "linux")]
-fn parse_flags(values: Vec<String>) -> Result<BTreeMap<String, String>, String> {
-    let mut flags = BTreeMap::new();
-    let mut values = values.into_iter();
-    while let Some(flag) = values.next() {
-        if !flag.starts_with("--") {
-            return Err(format!("unexpected argument {flag}"));
-        }
-        let value = values
-            .next()
-            .ok_or_else(|| format!("{flag} requires a value"))?;
-        if flags.insert(flag.clone(), value).is_some() {
-            return Err(format!("{flag} is repeated"));
-        }
-    }
-    Ok(flags)
-}
-
-#[cfg(target_os = "linux")]
-fn required_path(flags: &BTreeMap<String, String>, key: &str) -> Result<PathBuf, String> {
-    let value = flags.get(key).ok_or_else(|| format!("{key} is required"))?;
-    let path = PathBuf::from(value);
-    if !path.is_absolute() {
-        return Err(format!("{key} must be absolute"));
-    }
-    Ok(path)
-}
-
-#[cfg(target_os = "linux")]
-fn required_positive(flags: &BTreeMap<String, String>, key: &str) -> Result<usize, String> {
-    let value = flags.get(key).ok_or_else(|| format!("{key} is required"))?;
-    value
-        .parse::<usize>()
-        .ok()
-        .filter(|value| *value > 0)
-        .ok_or_else(|| format!("{key} must be positive"))
-}
+use kiln_implementer::cli_flags::{
+    parse_flags, required_absolute_path as required_path, required_positive,
+};
 
 #[cfg(target_os = "linux")]
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {

@@ -40,8 +40,13 @@ fn finish_path(base: &str, query: &[String]) -> String {
     }
 }
 
-pub fn fanout_list_path(
+fn runbook_list_path(
     options: &std::collections::BTreeMap<&str, Vec<String>>,
+    base: &str,
+    filter_flag: &str,
+    filter_param: &str,
+    is_valid: impl FnOnce(&str) -> bool,
+    invalid_message: &str,
 ) -> Result<String, String> {
     let mut query = Vec::new();
     if let Some(runbook) = super::super::actions::first_option(options, "--runbook") {
@@ -50,14 +55,27 @@ pub fn fanout_list_path(
         }
         query.push(format!("runbook_id={runbook}"));
     }
-    if let Some(admission) = super::super::actions::first_option(options, "--admission") {
-        if !matches!(admission, "open" | "paused" | "cancelled") {
-            return Err("developer --admission must be open, paused, or cancelled".into());
+    if let Some(value) = super::super::actions::first_option(options, filter_flag) {
+        if !is_valid(value) {
+            return Err(invalid_message.into());
         }
-        query.push(format!("admission={admission}"));
+        query.push(format!("{filter_param}={value}"));
     }
     append_pagination(&mut query, options)?;
-    Ok(finish_path("/api/runbooks/fanouts", &query))
+    Ok(finish_path(base, &query))
+}
+
+pub fn fanout_list_path(
+    options: &std::collections::BTreeMap<&str, Vec<String>>,
+) -> Result<String, String> {
+    runbook_list_path(
+        options,
+        "/api/runbooks/fanouts",
+        "--admission",
+        "admission",
+        |admission| matches!(admission, "open" | "paused" | "cancelled"),
+        "developer --admission must be open, paused, or cancelled",
+    )
 }
 
 fn is_valid_outcome(outcome: &str) -> bool {
@@ -88,21 +106,14 @@ fn is_valid_outcome(outcome: &str) -> bool {
 pub fn dispatch_list_path(
     options: &std::collections::BTreeMap<&str, Vec<String>>,
 ) -> Result<String, String> {
-    let mut query = Vec::new();
-    if let Some(runbook) = super::super::actions::first_option(options, "--runbook") {
-        if !crate::runbooks::valid_runbook_id(runbook) {
-            return Err("developer runbook identity invalid".into());
-        }
-        query.push(format!("runbook_id={runbook}"));
-    }
-    if let Some(outcome) = super::super::actions::first_option(options, "--outcome") {
-        if !is_valid_outcome(outcome) {
-            return Err("developer --outcome invalid".into());
-        }
-        query.push(format!("outcome={outcome}"));
-    }
-    append_pagination(&mut query, options)?;
-    Ok(finish_path("/api/runbooks/dispatches", &query))
+    runbook_list_path(
+        options,
+        "/api/runbooks/dispatches",
+        "--outcome",
+        "outcome",
+        is_valid_outcome,
+        "developer --outcome invalid",
+    )
 }
 
 pub fn rollup_path(

@@ -1,6 +1,3 @@
-use std::io::Read as _;
-use std::os::unix::fs::OpenOptionsExt as _;
-
 /// Git tree entry modes of the entry kinds a candidate can hold.
 const MODE_FILE: i32 = 0o100_644;
 const MODE_EXECUTABLE: i32 = 0o100_755;
@@ -55,7 +52,9 @@ pub(super) fn listing(
     Ok(entries)
 }
 
-pub(super) fn file_mode(kind: kiln_review_core::projection::EntryKind) -> Result<git2::FileMode, String> {
+pub(super) fn file_mode(
+    kind: kiln_review_core::projection::EntryKind,
+) -> Result<git2::FileMode, String> {
     match kind {
         kiln_review_core::projection::EntryKind::File => Ok(git2::FileMode::Blob),
         kiln_review_core::projection::EntryKind::Executable => Ok(git2::FileMode::BlobExecutable),
@@ -68,8 +67,7 @@ pub(super) fn file_mode(kind: kiln_review_core::projection::EntryKind) -> Result
 pub(super) fn blob_ref(bytes: &[u8]) -> Result<kiln_types::ExternalRef, String> {
     let oid =
         git2::Oid::hash_object(git2::ObjectType::Blob, bytes).map_err(|error| error.to_string())?;
-    kiln_types::ExternalRef::new("git", "blob", &oid.to_string())
-        .map_err(|error| error.message)
+    kiln_types::ExternalRef::new("git", "blob", &oid.to_string()).map_err(|error| error.message)
 }
 
 pub(super) fn git_oid(
@@ -85,28 +83,12 @@ pub(super) fn git_oid(
 
 /// An overlay destination as a relative path of normal components.
 pub(super) fn relative(destination: &str) -> Result<std::path::PathBuf, String> {
-    let path = std::path::Path::new(destination);
-    if destination.is_empty()
-        || !path
-            .components()
-            .all(|component| matches!(component, std::path::Component::Normal(_)))
-    {
-        return Err(format!("unsafe overlay destination {destination:?}"));
-    }
-    Ok(path.to_path_buf())
+    crate::jobrunner::materialize::fsops::relative_normal(destination, "overlay")
 }
 
 /// Read a regular file without following a final symbolic link.
 pub(super) fn read_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|error| error.to_string())?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
-    Ok(bytes)
+    crate::jobrunner::materialize::fsops::read_file(path)
 }
 
 pub(super) fn diagnostics(errors: Vec<kiln_types::Diagnostic>) -> String {

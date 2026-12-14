@@ -55,15 +55,7 @@ pub(super) fn valid_finalizer_id(value: &str) -> Result<String, String> {
 }
 
 pub(in crate::service::tools) fn encode_query_value(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for byte in raw.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
+    kiln_types::percent_encode_unreserved(raw)
 }
 
 pub(super) fn decode_percent(raw: &str) -> Result<String, String> {

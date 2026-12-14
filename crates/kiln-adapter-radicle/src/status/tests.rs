@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use kiln_ci_core::domain::Outcome;
-use kiln_types::{CoreResult, Diagnostic, ExternalRef, RunId};
 use kiln_provider_api::{PortFailure, PortResult};
+use kiln_types::{CoreResult, Diagnostic, ExternalRef, RunId};
 
 use super::plan::{
     HeadAuthor, ObservedHeads, StatusOutcome, StatusPlan, admit_expected_head,
@@ -28,13 +28,7 @@ fn external(provider: &str, kind: &str, id: &str) -> ExternalRef {
 }
 
 fn declaration() -> SecretSpecDeclaration {
-    SecretSpecDeclaration {
-        project_root: PathBuf::from("/var/lib/kiln/secrets"),
-        project: "kiln".to_string(),
-        profile: "production".to_string(),
-        secret_key: "RADICLE_SIGNER_SEED".to_string(),
-        provider: Some("keyring".to_string()),
-    }
+    super::profile::fixture_declaration()
 }
 
 fn executable() -> PinnedSecretSpecExecutable {
@@ -367,8 +361,8 @@ fn revision_is_mandatory_and_must_name_an_exact_radicle_commit() {
 #[test]
 fn legacy_status_profile_is_rejected() {
     let mut legacy = profile();
-    legacy.id = kiln_types::ProviderProfileId::new("radicle-status-v1")
-        .unwrap_or_else(|_| unreachable!());
+    legacy.id =
+        kiln_types::ProviderProfileId::new("radicle-status-v1").unwrap_or_else(|_| unreachable!());
     assert_eq!(
         domain_code(port_error(admit_profile(&legacy))),
         "radicle_status_profile"

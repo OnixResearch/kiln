@@ -18,8 +18,10 @@ impl WorkspaceSetup {
         let admitted = super::harness::admitted_repository();
         let rev = super::harness::external("git", "commit", &"a".repeat(40));
         let profile = kiln_review_core::projection::materialization::MaterializerProfile {
-            schema: kiln_review_core::projection::materialization::MATERIALIZER_PROFILE_SCHEMA.into(),
-            kind: kiln_review_core::projection::materialization::MaterializerKind::EagerLocalDirectory,
+            schema: kiln_review_core::projection::materialization::MATERIALIZER_PROFILE_SCHEMA
+                .into(),
+            kind:
+                kiln_review_core::projection::materialization::MaterializerKind::EagerLocalDirectory,
             materializer: super::harness::component_version("kiln-eager-local"),
             platform: kiln_review_core::projection::TargetProfile::POSIX,
         };
@@ -86,57 +88,19 @@ impl WorkspaceSetup {
         self.prepare_overlay_with_grant(store, plan, pin, &grants);
     }
 
-    fn prepare_overlay_with_grant(
+    fn with_signed_grants<T>(
         &self,
-        store: &std::path::Path,
         plan: &kiln_review_core::projection::materialization::MaterializationPlan,
         pin: &kiln_review_core::projection::materialization::WorkspacePin,
         grants: &[(
             kiln_review_core::projection::authority::PathScope,
             Vec<kiln_review_core::projection::authority::SourceViewOperation>,
         )],
-    ) {
+        action: impl FnOnce(&mut crate::worker::source_auth::SourceAuthorization<'_>) -> T,
+    ) -> T {
         let fence = kiln_review_core::projection::authority::AttemptFence {
             attempt: pin.attempt.clone(),
             fence: pin.fence,
-        };
-        let ov_fix = kiln_adapter_basalt::test_support::SourceFixture::direct(
-            kiln_adapter_basalt::test_support::COORDINATOR_SEED,
-            plan.repository(),
-            Some(&fence),
-            grants,
-            kiln_adapter_basalt::test_support::EXPIRES_S,
-        );
-        let ov_signer = ov_fix.signer();
-        let mut ov_auth = ov_fix.authority();
-        let sign_ov = |req: &kiln_review_core::projection::authority::SourceAuthorityRequest| {
-            ov_signer
-                .sign(req)
-                .map(kiln_impl_core::authority::AuthorityProfile::VerifiedUcan)
-                .map_err(|err| format!("{}: {}", err.code, err.message))
-        };
-        let mut ov_ctx = crate::worker::source_auth::SourceAuthorization {
-            authority: &mut ov_auth,
-            profile: crate::worker::source_auth::RequestProfile::Signer(&sign_ov),
-            current: &self.current,
-            now_unix_s: kiln_adapter_basalt::test_support::VERIFY_AT_S,
-        };
-        super::harness::ok(super::super::prepare_overlay(store, plan, pin, &mut ov_ctx));
-    }
-
-    pub(super) fn run_with_grants(
-        &self,
-        store: &std::path::Path,
-        plan: &kiln_review_core::projection::materialization::MaterializationPlan,
-        route: &kiln_review_core::projection::materialization::ProjectedWorkspaceRoute,
-        grants: &[(
-            kiln_review_core::projection::authority::PathScope,
-            Vec<kiln_review_core::projection::authority::SourceViewOperation>,
-        )],
-    ) -> Result<std::path::PathBuf, String> {
-        let fence = kiln_review_core::projection::authority::AttemptFence {
-            attempt: route.pin.attempt.clone(),
-            fence: route.pin.fence,
         };
         let fix = kiln_adapter_basalt::test_support::SourceFixture::direct(
             kiln_adapter_basalt::test_support::COORDINATOR_SEED,
@@ -159,33 +123,47 @@ impl WorkspaceSetup {
             current: &self.current,
             now_unix_s: kiln_adapter_basalt::test_support::VERIFY_AT_S,
         };
-        super::super::prepare_route(store, plan, route, &mut ctx)
+        action(&mut ctx)
+    }
+
+    fn prepare_overlay_with_grant(
+        &self,
+        store: &std::path::Path,
+        plan: &kiln_review_core::projection::materialization::MaterializationPlan,
+        pin: &kiln_review_core::projection::materialization::WorkspacePin,
+        grants: &[(
+            kiln_review_core::projection::authority::PathScope,
+            Vec<kiln_review_core::projection::authority::SourceViewOperation>,
+        )],
+    ) {
+        self.with_signed_grants(plan, pin, grants, |ctx| {
+            super::harness::ok(super::super::prepare_overlay(store, plan, pin, ctx));
+        });
+    }
+
+    pub(super) fn run_with_grants(
+        &self,
+        store: &std::path::Path,
+        plan: &kiln_review_core::projection::materialization::MaterializationPlan,
+        route: &kiln_review_core::projection::materialization::ProjectedWorkspaceRoute,
+        grants: &[(
+            kiln_review_core::projection::authority::PathScope,
+            Vec<kiln_review_core::projection::authority::SourceViewOperation>,
+        )],
+    ) -> Result<std::path::PathBuf, String> {
+        self.with_signed_grants(plan, &route.pin, grants, |ctx| {
+            super::super::prepare_route(store, plan, route, ctx)
+        })
     }
 }
 
 fn direct_mount_definition() -> kiln_review_core::projection::AdmittedDefinition {
-    super::harness::ok(kiln_review_core::projection::admit_definition(
-        &kiln_review_core::projection::ProjectionDefinition {
-            schema: kiln_review_core::projection::DEFINITION_SCHEMA.into(),
-            id: "exact-mount".into(),
-            profile: kiln_review_core::projection::ProjectionProfile::Writable,
-            selection: kiln_review_core::projection::Selection {
-                root: String::new(),
-                include: vec!["crates/app/**".into()],
-                exclude: Vec::new(),
-            },
-            mounts: vec![kiln_review_core::projection::Mount {
-                source_prefix: "crates/app".into(),
-                destination_prefix: "workspace_app".into(),
-            }],
-            dependencies: Vec::new(),
-            creation_destinations: vec!["workspace_app".into()],
-            required_capabilities: vec![kiln_review_core::projection::SourceCapability::ExactTree],
-            generated_inputs: kiln_review_core::projection::GeneratedInputs::Refused,
-            target: kiln_review_core::projection::TargetProfile::POSIX,
-            compatibility: None,
-        },
-    ))
+    super::harness::writable_mount_definition(
+        "exact-mount",
+        &["crates/app/**"],
+        &[("crates/app", "workspace_app")],
+        &["workspace_app"],
+    )
 }
 
 fn verify_direct_mount(
@@ -254,7 +232,8 @@ fn prepare_route_mapped_creation_probes_match_exact_prefix_empty_source_and_over
     let probes = super::super::mount::mapped_creation_probes(&route_empty_src, "workspace_app");
     assert_eq!(probes, vec!["_route_create"]);
     assert!(
-        kiln_review_core::projection::authority::PathScope::from_path("_route_create", false).is_some()
+        kiln_review_core::projection::authority::PathScope::from_path("_route_create", false)
+            .is_some()
     );
     super::harness::ok(super::super::fsops::make_writable(setup.root.path()));
 }

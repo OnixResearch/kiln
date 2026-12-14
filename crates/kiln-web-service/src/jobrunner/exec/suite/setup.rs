@@ -95,8 +95,8 @@ pub(super) fn fixture() -> TestResult<(
     std::fs::create_dir(&work_root)?;
     std::fs::set_permissions(&work_root, std::fs::Permissions::from_mode(0o700))?;
     let mut profile = base_profile(root.path(), repository_path, work_root);
-    let id = kiln_types::ProviderProfileId::new("fixture-git")
-        .map_err(|error| format!("{error:?}"))?;
+    let id =
+        kiln_types::ProviderProfileId::new("fixture-git").map_err(|error| format!("{error:?}"))?;
     let adapter = kiln_adapter_git::LocalGitAdapter::new(
         profile.repository_path.clone(),
         oid.to_string(),
@@ -137,28 +137,19 @@ pub(super) fn binding_fixture(
     profile: &crate::jobrunner::exec::cfg::WorkerProfile,
     source: &kiln_ci_core::source::SourceResolution,
 ) -> TestResult<crate::jobrunner::rpc::http::RunBinding> {
-    let repository =
-        kiln_types::ExternalRef::new("git", "repository", &profile.source_repository)
-            .map_err(|error| format!("{error:?}"))?;
-    let execution = kiln_types::ExternalRef::new("lattice", "execution", "native-1")
+    let repository = kiln_types::ExternalRef::new("git", "repository", &profile.source_repository)
         .map_err(|error| format!("{error:?}"))?;
-    Ok(crate::jobrunner::rpc::http::RunBinding {
-        id: "run-fixture".into(),
-        project_id: profile.project_id.clone(),
-        repository: serde_json::to_value(repository)?,
-        source_revision: source.exact_revision.native_id.as_str().into(),
-        canonical_tree: source.canonical_tree.as_str().into(),
-        attempt_id: "attempt-1".into(),
-        execution: serde_json::to_value(execution)?,
-        outcome: "Pending".into(),
-        nodes: vec![crate::jobrunner::rpc::http::Node { id: "build".into() }],
-        log_bounds: crate::jobrunner::rpc::LogBounds {
+    crate::jobrunner::rpc::suite::harness::build_test_run_binding(
+        &profile.project_id,
+        &repository,
+        source,
+        "run-fixture",
+        "attempt-1",
+        "native-1",
+        crate::jobrunner::rpc::LogBounds {
             maximum_chunk_bytes: 4,
             maximum_total_bytes: 4096,
             maximum_chunks: 128,
         },
-        project_root: None,
-        untrusted: None,
-        runbook: None,
-    })
+    )
 }

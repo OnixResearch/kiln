@@ -11,13 +11,13 @@
 //! verified again. Materializing grants no read, write or execution
 //! authority; callers admit those separately.
 
-mod fsops;
+pub(in crate::jobrunner) mod fsops;
 mod mount;
 mod record;
 mod stage;
 
 #[cfg(test)]
-mod suite;
+pub(in crate::jobrunner) mod suite;
 
 pub use self::mount::prepare_route;
 pub use self::stage::{prepare_input, prepare_overlay};

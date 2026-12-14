@@ -110,12 +110,7 @@ impl AccessProfile {
     }
 
     pub fn load(path: &std::path::Path) -> Result<Self, String> {
-        let bytes = crate::worker::files::regular(path, 262_144, false)
-            .map_err(|_| "access policy unavailable or unsafe")?;
-        let profile: Self =
-            serde_json::from_slice(&bytes).map_err(|_| "access policy malformed")?;
-        profile.admit()?;
-        Ok(profile)
+        crate::load_named_json(path, 262_144, "access policy", Self::admit)
     }
 
     pub fn admit(&self) -> Result<(), String> {

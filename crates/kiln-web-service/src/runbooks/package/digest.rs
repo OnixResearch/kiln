@@ -191,15 +191,9 @@ fn insert_pin(
 }
 
 fn safe_relative_path(path: &str) -> bool {
-    !path.is_empty()
-        && path.len() <= MAX_RELATIVE_PATH_BYTES
+    path.len() <= MAX_RELATIVE_PATH_BYTES
         && path.is_ascii()
-        && !path.starts_with('/')
-        && !path.ends_with('/')
-        && !path.contains("//")
         && !path.contains('\\')
         && !path.contains('\0')
-        && path
-            .split('/')
-            .all(|component| !component.is_empty() && component != "." && component != "..")
+        && kiln_ci_core::paths::has_clean_segments(path)
 }

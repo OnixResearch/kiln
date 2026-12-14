@@ -145,3 +145,50 @@ mod wsconfig;
 pub mod workspace_config {
     pub use crate::wsconfig::*;
 }
+
+pub(crate) fn json_value_response(
+    status: u16,
+    value: serde_json::Value,
+) -> crate::engine::ApiResponse {
+    crate::engine::ApiResponse {
+        status,
+        content_type: "application/json",
+        body: value.to_string().into_bytes(),
+        download_name: None,
+        headers: Vec::new(),
+    }
+}
+
+pub(crate) fn load_admitted_json<T, E>(
+    path: &std::path::Path,
+    max_bytes: usize,
+    map_read_err: impl FnOnce(String) -> E,
+    parse_error: E,
+    admit: impl FnOnce(&T) -> Result<(), E>,
+) -> Result<T, E>
+where
+    T: serde::de::DeserializeOwned,
+{
+    let bytes = crate::worker::files::regular(path, max_bytes, false).map_err(map_read_err)?;
+    let parsed: T = serde_json::from_slice(&bytes).map_err(|_| parse_error)?;
+    admit(&parsed)?;
+    Ok(parsed)
+}
+
+pub(crate) fn load_named_json<T>(
+    path: &std::path::Path,
+    max_bytes: usize,
+    label: &str,
+    admit: impl FnOnce(&T) -> Result<(), String>,
+) -> Result<T, String>
+where
+    T: serde::de::DeserializeOwned,
+{
+    load_admitted_json(
+        path,
+        max_bytes,
+        |_| format!("{label} unavailable or unsafe"),
+        format!("{label} malformed"),
+        admit,
+    )
+}

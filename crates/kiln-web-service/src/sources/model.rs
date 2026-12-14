@@ -51,12 +51,7 @@ impl Profile {
     }
 
     pub fn load(path: &std::path::Path) -> Result<Self, String> {
-        let bytes = crate::worker::files::regular(path, super::MAX_POLICY_BYTES, false)
-            .map_err(|_| "source policy unavailable or unsafe")?;
-        let profile: Self =
-            serde_json::from_slice(&bytes).map_err(|_| "source policy malformed")?;
-        profile.admit()?;
-        Ok(profile)
+        crate::load_named_json(path, super::MAX_POLICY_BYTES, "source policy", Self::admit)
     }
 }
 

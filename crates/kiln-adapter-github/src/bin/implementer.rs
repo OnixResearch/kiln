@@ -2667,42 +2667,9 @@ fn status(flags: &BTreeMap<String, String>) -> Result<(), ()> {
     Ok(())
 }
 
-fn parse_flags(values: Vec<String>) -> Result<BTreeMap<String, String>, String> {
-    let mut flags = BTreeMap::new();
-    let mut values = values.into_iter();
-    while let Some(flag) = values.next() {
-        if !flag.starts_with("--") {
-            return Err(format!("unexpected argument {flag}"));
-        }
-        let value = values
-            .next()
-            .ok_or_else(|| format!("{flag} requires a value"))?;
-        if flags.insert(flag.clone(), value).is_some() {
-            return Err(format!("{flag} is repeated"));
-        }
-    }
-    Ok(flags)
-}
-
-fn required_path(flags: &BTreeMap<String, String>, key: &str) -> Result<PathBuf, String> {
-    let value = flags.get(key).ok_or_else(|| format!("{key} is required"))?;
-    let path = PathBuf::from(value);
-    if !path.is_absolute() {
-        return Err(format!("{key} must be absolute"));
-    }
-    Ok(path)
-}
-
-fn optional_path(flags: &BTreeMap<String, String>, key: &str) -> Result<Option<PathBuf>, String> {
-    let Some(value) = flags.get(key) else {
-        return Ok(None);
-    };
-    let path = PathBuf::from(value);
-    if !path.is_absolute() {
-        return Err(format!("{key} must be absolute"));
-    }
-    Ok(Some(path))
-}
+use kiln_implementer::cli_flags::{
+    optional_absolute_path as optional_path, parse_flags, required_absolute_path as required_path,
+};
 
 fn required_value(flags: &BTreeMap<String, String>, key: &str) -> Result<String, String> {
     flags
@@ -2712,12 +2679,7 @@ fn required_value(flags: &BTreeMap<String, String>, key: &str) -> Result<String,
 }
 
 fn required_positive_u64(flags: &BTreeMap<String, String>, key: &str) -> Result<u64, String> {
-    let value = flags.get(key).ok_or_else(|| format!("{key} is required"))?;
-    value
-        .parse::<u64>()
-        .ok()
-        .filter(|value| *value > 0)
-        .ok_or_else(|| format!("{key} must be positive"))
+    kiln_implementer::cli_flags::required_positive(flags, key)
 }
 
 use kiln_forge_shell::service_runtime::wall_clock_ms;
@@ -2731,12 +2693,7 @@ fn bounded_interval(flags: &BTreeMap<String, String>, key: &str) -> Result<usize
 }
 
 fn required_positive(flags: &BTreeMap<String, String>, key: &str) -> Result<usize, String> {
-    let value = flags.get(key).ok_or_else(|| format!("{key} is required"))?;
-    value
-        .parse::<usize>()
-        .ok()
-        .filter(|value| *value > 0)
-        .ok_or_else(|| format!("{key} must be positive"))
+    kiln_implementer::cli_flags::required_positive(flags, key)
 }
 
 fn optional_positive(flags: &BTreeMap<String, String>, key: &str) -> Result<Option<usize>, String> {

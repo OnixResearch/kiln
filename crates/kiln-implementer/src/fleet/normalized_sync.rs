@@ -436,17 +436,26 @@ pub(super) fn sync_normalized_fleet_tables_with_corrupted(
     })
 }
 
+fn delete_row_by_id(
+    transaction: &Transaction<'_>,
+    sql: &str,
+    id: &ContentId,
+) -> Result<(), String> {
+    transaction
+        .execute(sql, rusqlite::params![id.as_str()])
+        .map_err(text)?;
+    Ok(())
+}
+
 pub(super) fn delete_claim_row(
     transaction: &Transaction<'_>,
     claim_id: &ContentId,
 ) -> Result<(), String> {
-    transaction
-        .execute(
-            "DELETE FROM fleet_claims WHERE claim_id = ?1",
-            rusqlite::params![claim_id.as_str()],
-        )
-        .map_err(text)?;
-    Ok(())
+    delete_row_by_id(
+        transaction,
+        "DELETE FROM fleet_claims WHERE claim_id = ?1",
+        claim_id,
+    )
 }
 
 pub(super) fn upsert_claim_row(
@@ -549,13 +558,11 @@ pub(super) fn delete_resource_lease_row(
     transaction: &Transaction<'_>,
     lease_id: &ContentId,
 ) -> Result<(), String> {
-    transaction
-        .execute(
-            "DELETE FROM fleet_resource_leases WHERE lease_id = ?1",
-            rusqlite::params![lease_id.as_str()],
-        )
-        .map_err(text)?;
-    Ok(())
+    delete_row_by_id(
+        transaction,
+        "DELETE FROM fleet_resource_leases WHERE lease_id = ?1",
+        lease_id,
+    )
 }
 
 pub(super) fn upsert_resource_lease_row(

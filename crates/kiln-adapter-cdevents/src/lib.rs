@@ -483,15 +483,10 @@ fn optional_text(
 }
 
 const fn outcome_name(outcome: Outcome) -> &'static str {
-    match outcome {
-        Outcome::Pending => "pending",
-        Outcome::Success => "success",
-        Outcome::DomainFailure => "failure",
-        Outcome::Denied => "denied",
-        Outcome::Cancelled => "cancelled",
-        Outcome::TimedOut => "timed_out",
-        Outcome::ProviderError => "provider_error",
-        Outcome::Unknown => "unknown",
+    if matches!(outcome, Outcome::DomainFailure) {
+        "failure"
+    } else {
+        outcome.as_str()
     }
 }
 

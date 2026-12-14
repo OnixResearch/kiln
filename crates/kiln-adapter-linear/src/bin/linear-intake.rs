@@ -151,22 +151,7 @@ fn emit_or_fail(result: Result<String, String>) -> Result<(), ()> {
     }
 }
 
-fn parse_flags(values: Vec<String>) -> Result<std::collections::BTreeMap<String, String>, String> {
-    let mut flags = std::collections::BTreeMap::new();
-    let mut iter = values.into_iter();
-    while let Some(flag) = iter.next() {
-        if !flag.starts_with("--") {
-            return Err(format!("unexpected positional argument {flag}"));
-        }
-        let value = iter
-            .next()
-            .ok_or_else(|| format!("{flag} requires a value"))?;
-        if flags.insert(flag.clone(), value).is_some() {
-            return Err(format!("{flag} is repeated"));
-        }
-    }
-    Ok(flags)
-}
+use kiln_implementer::cli_flags::{parse_flags, required_absolute_path as required_path};
 
 fn reject_unknown_flags(
     flags: &std::collections::BTreeMap<String, String>,
@@ -178,18 +163,6 @@ fn reject_unknown_flags(
         }
     }
     Ok(())
-}
-
-fn required_path(
-    flags: &std::collections::BTreeMap<String, String>,
-    key: &str,
-) -> Result<std::path::PathBuf, String> {
-    let value = flags.get(key).ok_or_else(|| format!("{key} is required"))?;
-    let path = std::path::PathBuf::from(value);
-    if !path.is_absolute() {
-        return Err(format!("{key} must be an absolute path"));
-    }
-    Ok(path)
 }
 
 fn required_u64(

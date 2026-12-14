@@ -110,12 +110,13 @@ impl Profile {
     }
 
     pub(super) fn load(path: &std::path::Path) -> Result<Self, &'static str> {
-        let bytes = crate::worker::files::regular(path, MAX_PROFILE_BYTES, false)
-            .map_err(|_| "campaign control profile unavailable or unsafe")?;
-        let profile: Self =
-            serde_json::from_slice(&bytes).map_err(|_| "campaign control profile malformed")?;
-        profile.admit()?;
-        Ok(profile)
+        crate::load_admitted_json(
+            path,
+            MAX_PROFILE_BYTES,
+            |_| "campaign control profile unavailable or unsafe",
+            "campaign control profile malformed",
+            Self::admit,
+        )
     }
 
     /// The caller's grant, if it is still current.

@@ -243,27 +243,40 @@ impl Implementer {
         Ok(eligible)
     }
 
+    fn fleet_plan_status<P, S>(
+        &mut self,
+        identity: &ContentId,
+        now_ms: u64,
+        row_key: &str,
+        project: impl FnOnce(P, &AttemptLedger, &FleetState, u64) -> S,
+    ) -> Result<Option<S>, String>
+    where
+        P: serde::de::DeserializeOwned,
+    {
+        identity.validate().map_err(diagnostic)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(text)?;
+        let (plan, _) = load::<Option<P>>(&transaction, row_key)?;
+        let result = if let Some(plan) = plan {
+            let (attempts, _) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
+            let (fleet, _) = load_fleet_with_mode(&transaction, self.dual_write_mode)?;
+            Some(project(plan, &attempts, &fleet, now_ms))
+        } else {
+            None
+        };
+        transaction.commit().map_err(text)?;
+        Ok(result)
+    }
+
     /// Read one immutable rebind receipt and its current provider observation.
     pub fn fleet_move_status(
         &mut self,
         identity: &ContentId,
         now_ms: u64,
     ) -> Result<Option<MoveStatus>, String> {
-        identity.validate().map_err(diagnostic)?;
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Deferred)
-            .map_err(text)?;
-        let (plan, _) = load::<Option<MovePlan>>(&tx, &move_row(identity))?;
-        let result = if let Some(plan) = plan {
-            let (attempts, _) = load::<AttemptLedger>(&tx, ATTEMPT_KIND)?;
-            let (fleet, _) = load_fleet_with_mode(&tx, self.dual_write_mode)?;
-            Some(move_status(plan, &attempts, &fleet, now_ms))
-        } else {
-            None
-        };
-        tx.commit().map_err(text)?;
-        Ok(result)
+        self.fleet_plan_status(identity, now_ms, &move_row(identity), move_status)
     }
 
     /// Compare the exact queued source, admit its replacement and persist the receipt
@@ -365,21 +378,7 @@ impl Implementer {
         identity: &ContentId,
         now_ms: u64,
     ) -> Result<Option<SplitStatus>, String> {
-        identity.validate().map_err(diagnostic)?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Deferred)
-            .map_err(text)?;
-        let (plan, _) = load::<Option<SplitPlan>>(&transaction, &row(identity))?;
-        let result = if let Some(plan) = plan {
-            let (attempts, _) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
-            let (fleet, _) = load_fleet_with_mode(&transaction, self.dual_write_mode)?;
-            Some(status(plan, &attempts, &fleet, now_ms))
-        } else {
-            None
-        };
-        transaction.commit().map_err(text)?;
-        Ok(result)
+        self.fleet_plan_status(identity, now_ms, &row(identity), status)
     }
 
     /// Revalidate explicit placement. `None` means standard dispatch;
@@ -458,10 +457,8 @@ impl Implementer {
             }
             ("kiln.fleet-move-herdr-launch.v1", &moved.identity)
         } else if let Some(split) = &split {
-            kiln_fleet_core::placement::check_split_dependencies(
-                &work, &attempts, record, attempt,
-            )
-            .map_err(diagnostic)?;
+            kiln_fleet_core::placement::check_split_dependencies(&work, &attempts, record, attempt)
+                .map_err(diagnostic)?;
             ("kiln.fleet-split-herdr-launch.v1", split)
         } else {
             return Err("fleet_placement_source: explicit placement lineage missing".into());

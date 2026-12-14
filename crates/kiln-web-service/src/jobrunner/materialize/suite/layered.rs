@@ -117,34 +117,12 @@ pub(super) fn verify_dual_mounts(
 }
 
 fn dual_mount_definition() -> kiln_review_core::projection::AdmittedDefinition {
-    super::harness::ok(kiln_review_core::projection::admit_definition(
-        &kiln_review_core::projection::ProjectionDefinition {
-            schema: kiln_review_core::projection::DEFINITION_SCHEMA.into(),
-            id: "shadow-mount".into(),
-            profile: kiln_review_core::projection::ProjectionProfile::Writable,
-            selection: kiln_review_core::projection::Selection {
-                root: String::new(),
-                include: vec!["shared/**".into()],
-                exclude: Vec::new(),
-            },
-            mounts: vec![
-                kiln_review_core::projection::Mount {
-                    source_prefix: String::new(),
-                    destination_prefix: String::new(),
-                },
-                kiln_review_core::projection::Mount {
-                    source_prefix: "shared".into(),
-                    destination_prefix: "vendor/shared".into(),
-                },
-            ],
-            dependencies: Vec::new(),
-            creation_destinations: vec!["vendor/shared/sub".into()],
-            required_capabilities: vec![kiln_review_core::projection::SourceCapability::ExactTree],
-            generated_inputs: kiln_review_core::projection::GeneratedInputs::Refused,
-            target: kiln_review_core::projection::TargetProfile::POSIX,
-            compatibility: None,
-        },
-    ))
+    super::harness::writable_mount_definition(
+        "shadow-mount",
+        &["shared/**"],
+        &[("", ""), ("shared", "vendor/shared")],
+        &["vendor/shared/sub"],
+    )
 }
 
 fn build_dual_plan(

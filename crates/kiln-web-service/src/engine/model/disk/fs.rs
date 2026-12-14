@@ -86,11 +86,11 @@ pub fn owned_file(path: &std::path::Path) -> Result<std::fs::File, String> {
     Ok(file)
 }
 
-/// Publish one immutable owned blob without replacing an existing identity.
-pub(crate) fn publish_retained(
+fn publish_retained_with_sync(
     directory: &std::path::Path,
     id: &str,
     bytes: &[u8],
+    sync_durably: bool,
 ) -> Result<(), String> {
     if !hex_identity(id) {
         return Err("retained identity invalid".into());
@@ -107,11 +107,16 @@ pub(crate) fn publish_retained(
         .map_err(|_| "retained publication reserved or unavailable")?;
     let result = (|| -> Result<(), std::io::Error> {
         file.write_all(bytes)?;
-        file.sync_all()?;
+        if sync_durably {
+            file.sync_all()?;
+        }
         // Linking is atomic and, unlike rename, cannot replace an admitted blob.
         std::fs::hard_link(&temporary, &path)?;
         std::fs::remove_file(&temporary)?;
-        std::fs::File::open(directory)?.sync_all()
+        if sync_durably {
+            std::fs::File::open(directory)?.sync_all()?;
+        }
+        Ok(())
     })();
     if result.is_err() {
         if let Err(cleanup_err) = std::fs::remove_file(&temporary) {
@@ -120,6 +125,15 @@ pub(crate) fn publish_retained(
         return Err("retained publication failed; restart requires recovery".into());
     }
     Ok(())
+}
+
+/// Publish one immutable owned blob without replacing an existing identity.
+pub(crate) fn publish_retained(
+    directory: &std::path::Path,
+    id: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    publish_retained_with_sync(directory, id, bytes, true)
 }
 
 /// Publish one immutable owned blob exactly like [`publish_retained`] but defer
@@ -131,32 +145,7 @@ pub(crate) fn publish_retained_unsynced(
     id: &str,
     bytes: &[u8],
 ) -> Result<(), String> {
-    if !hex_identity(id) {
-        return Err("retained identity invalid".into());
-    }
-    private_directory(directory)?;
-    let temporary = directory.join(format!("{id}.tmp"));
-    let path = directory.join(id);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&temporary)
-        .map_err(|_| "retained publication reserved or unavailable")?;
-    let result = (|| -> Result<(), std::io::Error> {
-        file.write_all(bytes)?;
-        // Linking is atomic and, unlike rename, cannot replace an admitted blob.
-        std::fs::hard_link(&temporary, &path)?;
-        std::fs::remove_file(&temporary)
-    })();
-    if result.is_err() {
-        if let Err(cleanup_err) = std::fs::remove_file(&temporary) {
-            eprintln!("kiln retained temp cleanup failed: {cleanup_err}");
-        }
-        return Err("retained publication failed; restart requires recovery".into());
-    }
-    Ok(())
+    publish_retained_with_sync(directory, id, bytes, false)
 }
 
 /// Make every blob and directory entry published into `directory`'s filesystem
@@ -177,8 +166,8 @@ pub(crate) fn verify_retained_metadata(
     if !hex_identity(id) || !hex_identity(digest) {
         return Err("retained metadata invalid".into());
     }
-    let meta = std::fs::symlink_metadata(directory.join(id))
-        .map_err(|_| "retained bytes unavailable")?;
+    let meta =
+        std::fs::symlink_metadata(directory.join(id)).map_err(|_| "retained bytes unavailable")?;
     let expected_len = u64::try_from(length).map_err(|_| "retained size invalid")?;
     if meta.file_type().is_symlink()
         || !meta.is_file()

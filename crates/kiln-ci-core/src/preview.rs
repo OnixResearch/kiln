@@ -384,11 +384,21 @@ pub fn admit_preview(
     descriptor_identity(descriptor)
 }
 
+fn update_framed_len(hasher: &mut blake3::Hasher, len_bytes: [u8; 8], bytes: &[u8]) {
+    hasher.update(&len_bytes);
+    hasher.update(bytes);
+}
+
 /// Feed a little-endian `u64`-length-prefixed byte slice into a BLAKE3 hasher.
 pub fn update_len_prefixed_le(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    hasher.update(&len.to_le_bytes());
-    hasher.update(bytes);
+    update_framed_len(hasher, len.to_le_bytes(), bytes);
+}
+
+/// Feed a big-endian `u64`-length-prefixed byte slice into a BLAKE3 hasher.
+pub fn update_len_prefixed_be(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    update_framed_len(hasher, len.to_be_bytes(), bytes);
 }
 
 /// BLAKE3 over a versioned, length-framed canonical field sequence. No serialized

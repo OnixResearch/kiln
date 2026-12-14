@@ -2,5 +2,5 @@ mod alpha;
 mod beta;
 mod delta;
 mod gamma;
-mod harness;
-mod tls;
+pub(in crate::jobrunner) mod harness;
+pub(in crate::jobrunner) mod tls;

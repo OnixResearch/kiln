@@ -59,68 +59,96 @@ fn sample_audit_params() -> Vec<super::ParamDeclaration> {
     ]
 }
 
-fn sample_audit_runbook() -> super::RunbookDefinition {
+struct SampleRunbookSpec {
+    id: &'static str,
+    display_name: &'static str,
+    description: &'static str,
+    mode: super::RunbookMode,
+    approval_gate: super::ApprovalGate,
+    bundle_id: Option<&'static str>,
+    identities: (&'static str, &'static str, &'static str),
+    node: (
+        &'static str,
+        &'static str,
+        kiln_adapter_github::profile::ConfigEffectClass,
+    ),
+    params: Vec<super::ParamDeclaration>,
+    project_id: &'static str,
+    allow_commit_sha: bool,
+}
+
+fn sample_runbook(spec: SampleRunbookSpec) -> super::RunbookDefinition {
+    let (bundle_ch, rev_ch, op_ch) = spec.identities;
+    let (node_id, node_kind, effect_class) = spec.node;
     super::RunbookDefinition {
-        id: "security-audit".into(),
-        display_name: "Security Audit".into(),
-        description: "Read-only audit".into(),
-        mode: super::RunbookMode::ReadOnly,
-        approval_gate: super::ApprovalGate::None,
+        id: spec.id.into(),
+        display_name: spec.display_name.into(),
+        description: spec.description.into(),
+        mode: spec.mode,
+        approval_gate: spec.approval_gate,
         lattice: super::RunbookLattice {
-            bundle_id: Some("security-audit".into()),
-            bundle_identity: "a".repeat(HEX_LEN),
-            workflow_name: "security-audit".into(),
-            workflow_revision: "b".repeat(HEX_LEN),
+            bundle_id: spec.bundle_id.map(str::to_owned),
+            bundle_identity: bundle_ch.repeat(HEX_LEN),
+            workflow_name: spec.id.into(),
+            workflow_revision: rev_ch.repeat(HEX_LEN),
             nodes: vec![kiln_adapter_github::profile::ConfigNode {
-                id: "audit".into(),
-                kind: "test".into(),
-                effect_class: kiln_adapter_github::profile::ConfigEffectClass::Test,
+                id: node_id.into(),
+                kind: node_kind.into(),
+                effect_class,
                 adapter_kind: "local".into(),
-                operation_identity: "c".repeat(HEX_LEN),
+                operation_identity: op_ch.repeat(HEX_LEN),
             }],
             edges: Vec::new(),
         },
-        params: sample_audit_params(),
+        params: spec.params,
         allowed_targets: vec![super::RunbookTarget {
             repository: "onixresearch/kiln".into(),
-            project_id: "kiln-audit".into(),
+            project_id: spec.project_id.into(),
             references: vec!["refs/heads/main".into()],
-            allow_commit_sha: false,
+            allow_commit_sha: spec.allow_commit_sha,
         }],
         fanout: None,
     }
 }
 
+fn sample_audit_runbook() -> super::RunbookDefinition {
+    sample_runbook(SampleRunbookSpec {
+        id: "security-audit",
+        display_name: "Security Audit",
+        description: "Read-only audit",
+        mode: super::RunbookMode::ReadOnly,
+        approval_gate: super::ApprovalGate::None,
+        bundle_id: Some("security-audit"),
+        identities: ("a", "b", "c"),
+        node: (
+            "audit",
+            "test",
+            kiln_adapter_github::profile::ConfigEffectClass::Test,
+        ),
+        params: sample_audit_params(),
+        project_id: "kiln-audit",
+        allow_commit_sha: false,
+    })
+}
+
 fn sample_flake_runbook() -> super::RunbookDefinition {
-    super::RunbookDefinition {
-        id: "flake-update".into(),
-        display_name: "Flake Update".into(),
-        description: "Mutating flake update".into(),
+    sample_runbook(SampleRunbookSpec {
+        id: "flake-update",
+        display_name: "Flake Update",
+        description: "Mutating flake update",
         mode: super::RunbookMode::Mutating,
         approval_gate: super::ApprovalGate::KilnPublication,
-        lattice: super::RunbookLattice {
-            bundle_id: None,
-            bundle_identity: "1".repeat(HEX_LEN),
-            workflow_name: "flake-update".into(),
-            workflow_revision: "2".repeat(HEX_LEN),
-            nodes: vec![kiln_adapter_github::profile::ConfigNode {
-                id: "job".into(),
-                kind: "build".into(),
-                effect_class: kiln_adapter_github::profile::ConfigEffectClass::Build,
-                adapter_kind: "local".into(),
-                operation_identity: "3".repeat(HEX_LEN),
-            }],
-            edges: Vec::new(),
-        },
+        bundle_id: None,
+        identities: ("1", "2", "3"),
+        node: (
+            "job",
+            "build",
+            kiln_adapter_github::profile::ConfigEffectClass::Build,
+        ),
         params: Vec::new(),
-        allowed_targets: vec![super::RunbookTarget {
-            repository: "onixresearch/kiln".into(),
-            project_id: "kiln-flake".into(),
-            references: vec!["refs/heads/main".into()],
-            allow_commit_sha: true,
-        }],
-        fanout: None,
-    }
+        project_id: "kiln-flake",
+        allow_commit_sha: true,
+    })
 }
 
 pub(super) fn sample_registry() -> super::RunbookRegistry {

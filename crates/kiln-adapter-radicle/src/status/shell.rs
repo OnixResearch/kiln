@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use kiln_types::{Diagnostic, ExternalRef};
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
+use kiln_types::{Diagnostic, ExternalRef};
 use onix_radicle_cob_git_store::{GitCobStore, GitCobStoreError};
 use radicle_cob::change::Storage as _;
 use radicle_cob::object::Storage as _;
@@ -143,33 +143,29 @@ enum TargetState {
 }
 
 impl RadicleStatusShell {
+    fn build(
+        storage_root: PathBuf,
+        profile: RadicleStatusProfile,
+        allowed_rids: BTreeSet<String>,
+    ) -> Self {
+        let resolver = SignerResolver::from_pinned(&profile.signer, &profile.executable);
+        Self {
+            storage_root,
+            profile,
+            allowed_rids,
+            resolver,
+        }
+    }
+
     pub fn new(storage_root: PathBuf, profile: RadicleStatusProfile) -> PortResult<Self> {
         let allowed_rids = admit_profile(&profile)?;
-        Ok(Self {
-            resolver: SignerResolver::new(
-                profile.signer.clone(),
-                profile.executable.path.clone(),
-                profile.executable.blake3.clone(),
-            ),
-            allowed_rids,
-            profile,
-            storage_root,
-        })
+        Ok(Self::build(storage_root, profile, allowed_rids))
     }
 
     #[cfg(feature = "status-native-fixtures")]
     pub fn new_fixture(storage_root: PathBuf, profile: RadicleStatusProfile) -> PortResult<Self> {
         let allowed_rids = admit_fixture_profile(&profile)?;
-        Ok(Self {
-            resolver: SignerResolver::new(
-                profile.signer.clone(),
-                profile.executable.path.clone(),
-                profile.executable.blake3.clone(),
-            ),
-            allowed_rids,
-            profile,
-            storage_root,
-        })
+        Ok(Self::build(storage_root, profile, allowed_rids))
     }
 
     #[must_use]
@@ -600,7 +596,7 @@ fn non_empty_payload(payload: Vec<u8>) -> PortResult<Contents> {
     Ok(NonEmpty::new(payload))
 }
 
-fn storage_failure(error: GitCobStoreError) -> PortFailure {
+pub(crate) fn cob_storage_failure(error: GitCobStoreError, field: &'static str) -> PortFailure {
     let code = match &error {
         GitCobStoreError::ZeroObjectScanBound
         | GitCobStoreError::ObjectScanBoundExceeded { .. } => "radicle_object_scan_bound",
@@ -613,11 +609,11 @@ fn storage_failure(error: GitCobStoreError) -> PortFailure {
         | GitCobStoreError::InvalidCobChange { .. }
         | GitCobStoreError::ReferenceDrift { .. } => "radicle_refs_unreadable",
     };
-    PortFailure::Domain(Diagnostic::new(
-        code,
-        "radicle_status.refs",
-        &error.to_string(),
-    ))
+    PortFailure::Domain(Diagnostic::new(code, field, &error.to_string()))
+}
+
+fn storage_failure(error: GitCobStoreError) -> PortFailure {
+    cob_storage_failure(error, "radicle_status.refs")
 }
 
 fn commit_config_failure(error: git2::Error) -> PortFailure {

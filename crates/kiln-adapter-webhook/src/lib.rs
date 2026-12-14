@@ -11,13 +11,13 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
 
-use kiln_codec::identity_from_bytes;
 use kiln_ci_core::domain::{NotificationIntent, Outcome};
-use kiln_types::{CoreResult, Diagnostic, EffectId, ExternalRef};
+use kiln_codec::identity_from_bytes;
 use kiln_provider_api::{
     InfrastructureFailure, NotificationObservation, NotificationOutcome, NotificationPort,
     NotificationRequest, PortFailure,
 };
+use kiln_types::{CoreResult, Diagnostic, EffectId, ExternalRef};
 use serde::{Deserialize, Serialize};
 
 pub const WEBHOOK_BODY_SCHEMA: &str = "kiln.webhook-notification.v1";
@@ -557,16 +557,7 @@ fn load_auth<R: WebhookRuntime>(
 }
 
 const fn outcome_name(outcome: Outcome) -> &'static str {
-    match outcome {
-        Outcome::Pending => "pending",
-        Outcome::Success => "success",
-        Outcome::DomainFailure => "domain_failure",
-        Outcome::Denied => "denied",
-        Outcome::Cancelled => "cancelled",
-        Outcome::TimedOut => "timed_out",
-        Outcome::ProviderError => "provider_error",
-        Outcome::Unknown => "unknown",
-    }
+    outcome.as_str()
 }
 
 // r[impl kiln.webhook.conformance]

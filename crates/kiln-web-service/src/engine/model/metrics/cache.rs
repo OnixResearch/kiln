@@ -19,20 +19,12 @@ struct Request {
 fn is_active(run: &crate::engine::model::RunRecord, request: &Request) -> bool {
     run.project_id == request.key.project_id
         && request.key.node_id == request.node_id
-        && run.plan.attempt_id == request.attempt_id
-        && run.source.exact_revision.native_id.as_str() == request.source_revision
-        && run.phase == "active"
-        && run.error_code.is_none()
-        && run.observation.as_ref().is_some_and(|obs| {
-            obs.execution == request.execution
-                && !obs.terminal
-                && obs.state != kiln_ci_core::workflow::WorkflowState::Unknown
-        })
-        && run
-            .plan
-            .nodes
-            .iter()
-            .any(|node| node.id.as_str() == request.node_id)
+        && run.is_active_execution_node(
+            &request.attempt_id,
+            &request.source_revision,
+            &request.execution,
+            &request.node_id,
+        )
 }
 
 impl crate::engine::Engine {

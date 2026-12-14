@@ -57,6 +57,20 @@ pub enum Outcome {
 
 impl Outcome {
     #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Success => "success",
+            Self::DomainFailure => "domain_failure",
+            Self::Denied => "denied",
+            Self::Cancelled => "cancelled",
+            Self::TimedOut => "timed_out",
+            Self::ProviderError => "provider_error",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    #[must_use]
     pub const fn is_terminal(self) -> bool {
         matches!(
             self,

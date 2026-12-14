@@ -63,9 +63,12 @@ pub(super) fn admitted_repository() -> kiln_review_core::projection::AdmittedRep
             path: "/srv/cache/kiln".into(),
         }],
     }];
-    ok(kiln_review_core::projection::admit_repositories(&enrolled, &[]))
-        .pop()
-        .unwrap_or_else(|| unreachable!("one admitted repository"))
+    ok(kiln_review_core::projection::admit_repositories(
+        &enrolled,
+        &[],
+    ))
+    .pop()
+    .unwrap_or_else(|| unreachable!("one admitted repository"))
 }
 
 pub(super) fn component_version(name: &str) -> kiln_review_core::projection::ComponentVersion {
@@ -92,11 +95,13 @@ pub(super) fn build_plan(
         coverage: kiln_review_core::projection::Coverage::Complete,
         entries: entries
             .iter()
-            .map(|(path, oid, kind)| kiln_review_core::projection::SourceEntry {
-                path: (*path).into(),
-                object: external("git", "blob", &oid.to_string()),
-                kind: *kind,
-            })
+            .map(
+                |(path, oid, kind)| kiln_review_core::projection::SourceEntry {
+                    path: (*path).into(),
+                    object: external("git", "blob", &oid.to_string()),
+                    kind: *kind,
+                },
+            )
             .collect(),
         dependencies: vec![kiln_review_core::projection::DependencyFact {
             name: "workspace-manifest".into(),
@@ -196,26 +201,59 @@ pub(super) fn derive_pin(
     ok(plan.pin(attempt, fence))
 }
 
-pub(super) fn local_prepare(
+pub(super) fn writable_mount_definition(
+    id: &str,
+    include: &[&str],
+    mounts: &[(&str, &str)],
+    creation_destinations: &[&str],
+) -> kiln_review_core::projection::AdmittedDefinition {
+    ok(kiln_review_core::projection::admit_definition(
+        &kiln_review_core::projection::ProjectionDefinition {
+            schema: kiln_review_core::projection::DEFINITION_SCHEMA.into(),
+            id: id.into(),
+            profile: kiln_review_core::projection::ProjectionProfile::Writable,
+            selection: kiln_review_core::projection::Selection {
+                root: String::new(),
+                include: include.iter().map(|s| (*s).into()).collect(),
+                exclude: Vec::new(),
+            },
+            mounts: mounts
+                .iter()
+                .map(|&(src, dst)| kiln_review_core::projection::Mount {
+                    source_prefix: src.into(),
+                    destination_prefix: dst.into(),
+                })
+                .collect(),
+            dependencies: Vec::new(),
+            creation_destinations: creation_destinations.iter().map(|s| (*s).into()).collect(),
+            required_capabilities: vec![kiln_review_core::projection::SourceCapability::ExactTree],
+            generated_inputs: kiln_review_core::projection::GeneratedInputs::Refused,
+            target: kiln_review_core::projection::TargetProfile::POSIX,
+            compatibility: None,
+        },
+    ))
+}
+
+pub(in crate::jobrunner) fn local_auth_with_ops(
     plan: &kiln_review_core::projection::materialization::MaterializationPlan,
+    operator: &str,
+    operations: &[kiln_review_core::projection::authority::SourceViewOperation],
 ) -> (
     kiln_review_core::projection::authority::LocalSourceAuthority,
     kiln_impl_core::authority::AuthorityProfile,
     kiln_review_core::projection::authority::SourceCurrentness,
 ) {
-    let authority = ok(kiln_review_core::projection::authority::LocalSourceAuthority::new(
-        "materialize-test",
-        kiln_review_core::projection::authority::LocalSourceGrant {
-            repositories: std::collections::BTreeSet::from([plan.repository().clone()]),
-            operations: std::collections::BTreeSet::from([
-                kiln_review_core::projection::authority::SourceViewOperation::PrepareWorkspace,
-                kiln_review_core::projection::authority::SourceViewOperation::ModifySource,
-                kiln_review_core::projection::authority::SourceViewOperation::CreateSource,
-            ]),
-        },
-    ));
+    let authority = ok(
+        kiln_review_core::projection::authority::LocalSourceAuthority::new(
+            operator,
+            kiln_review_core::projection::authority::LocalSourceGrant {
+                repositories: std::collections::BTreeSet::from([plan.repository().clone()]),
+                operations: operations.iter().copied().collect(),
+            },
+        ),
+    );
     let profile = kiln_impl_core::authority::AuthorityProfile::LocalOperator {
-        operator: "materialize-test".into(),
+        operator: operator.into(),
     };
     let current = kiln_review_core::projection::authority::SourceCurrentness {
         generation: 0,
@@ -229,6 +267,21 @@ pub(super) fn local_prepare(
         attempt: kiln_impl_core::authority::AttemptCurrentness::Current,
     };
     (authority, profile, current)
+}
+
+pub(super) fn local_prepare(
+    plan: &kiln_review_core::projection::materialization::MaterializationPlan,
+) -> (
+    kiln_review_core::projection::authority::LocalSourceAuthority,
+    kiln_impl_core::authority::AuthorityProfile,
+    kiln_review_core::projection::authority::SourceCurrentness,
+) {
+    use kiln_review_core::projection::authority::SourceViewOperation as Op;
+    local_auth_with_ops(
+        plan,
+        "materialize-test",
+        &[Op::PrepareWorkspace, Op::ModifySource, Op::CreateSource],
+    )
 }
 
 pub(super) fn prep_input(

@@ -163,12 +163,7 @@ fn parse_flags(values: Vec<String>) -> Result<ParsedArgs, String> {
 }
 
 fn required_path(flags: &BTreeMap<String, String>, key: &str) -> Result<PathBuf, String> {
-    let value = flags.get(key).ok_or_else(|| format!("{key} is required"))?;
-    let path = PathBuf::from(value);
-    if !path.is_absolute() {
-        return Err(format!("{key} must be absolute"));
-    }
-    Ok(path)
+    kiln_implementer::cli_flags::required_absolute_path(flags, key)
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Result<T, String> {

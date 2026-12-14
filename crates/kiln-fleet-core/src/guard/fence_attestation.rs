@@ -294,11 +294,7 @@ fn deny(action: FencedActionKind, reason: FenceDenialReason, message: String) ->
     }
 }
 
-fn update_framed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
-    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    hasher.update(&len.to_le_bytes());
-    hasher.update(bytes);
-}
+use kiln_ci_core::preview::update_len_prefixed_le as update_framed;
 
 fn is_valid_hex_digest(value: &str) -> bool {
     kiln_types::is_ascii_hex_len(value, FENCE_HEX_DIGEST_LEN)
@@ -553,9 +549,18 @@ mod tests {
         let mut a3 = a1.clone();
         a3.action = FencedActionKind::MantlePromote;
 
-        assert_eq!(derive_attestation_digest(&a1), derive_attestation_digest(&a1));
-        assert_ne!(derive_attestation_digest(&a1), derive_attestation_digest(&a2));
-        assert_ne!(derive_attestation_digest(&a1), derive_attestation_digest(&a3));
+        assert_eq!(
+            derive_attestation_digest(&a1),
+            derive_attestation_digest(&a1)
+        );
+        assert_ne!(
+            derive_attestation_digest(&a1),
+            derive_attestation_digest(&a2)
+        );
+        assert_ne!(
+            derive_attestation_digest(&a1),
+            derive_attestation_digest(&a3)
+        );
         assert_eq!(derive_attestation_digest(&a1).len(), FENCE_HEX_DIGEST_LEN);
     }
 }

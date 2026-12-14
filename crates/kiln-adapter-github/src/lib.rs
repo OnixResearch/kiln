@@ -19,18 +19,14 @@ pub mod service;
 pub mod source_status;
 pub mod status;
 
-use kiln_types::Diagnostic;
-use kiln_provider_api::{InfrastructureFailure, PortFailure};
+use kiln_provider_api::PortFailure;
 
 pub(crate) fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
+    PortFailure::domain(code, field, message)
 }
 
 pub(crate) fn infrastructure(code: &str, message: &str) -> PortFailure {
-    PortFailure::Infrastructure(InfrastructureFailure {
-        code: code.to_string(),
-        message: message.to_string(),
-    })
+    PortFailure::infrastructure(code, message)
 }
 
 #[cfg(test)]

@@ -125,8 +125,10 @@ fn serve_one(
     Ok(())
 }
 
-fn read_http_request(
+pub(in crate::jobrunner) fn read_http_request_bounded(
     stream: &mut rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>,
+    max_header_lines: usize,
+    fail_on_eof: bool,
 ) -> Result<(String, Vec<u8>), String> {
     let mut reader = std::io::BufReader::new(stream);
     let mut request_line = String::new();
@@ -135,13 +137,16 @@ fn read_http_request(
         .map_err(|error| format!("read request line: {error}"))?;
     let mut line = String::new();
     let mut length = 0usize;
-    for _ in 0..MAX_HEADER_LINES {
+    for _ in 0..max_header_lines {
         line.clear();
         let read = reader
             .read_line(&mut line)
             .map_err(|error| format!("read header: {error}"))?;
         if read == 0 {
-            return Err("request ended early".into());
+            if fail_on_eof {
+                return Err("request ended early".into());
+            }
+            break;
         }
         if line == "\r\n" {
             break;
@@ -158,6 +163,12 @@ fn read_http_request(
         .read_exact(&mut request_body)
         .map_err(|error| format!("read request body: {error}"))?;
     Ok((request_line, request_body))
+}
+
+fn read_http_request(
+    stream: &mut rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>,
+) -> Result<(String, Vec<u8>), String> {
+    read_http_request_bounded(stream, MAX_HEADER_LINES, true)
 }
 
 fn write_delayed_reply(
