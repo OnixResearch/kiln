@@ -111,19 +111,7 @@ fn revision(id: &str, number: u32, commit: &str, author: &str) -> Revision {
     }
 }
 
-fn send(
-    state: &mut ReviewState,
-    facts: &mut Facts,
-    actor: &str,
-    mut command: Command,
-) -> ReviewResult<()> {
-    facts.now_ms += 1;
-    facts.event_id = format!("event-{}", facts.now_ms);
-    if let Command::Create { revision, .. } | Command::Upload { revision, .. } = &mut command {
-        revision.created_ms = facts.now_ms;
-    }
-    apply(state, actor, command, facts)
-}
+use super::test_send as send;
 
 fn ok(result: ReviewResult<()>) {
     if let Err(error) = result {

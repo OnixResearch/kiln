@@ -20,9 +20,7 @@ pub fn resolve_home_dir() -> Option<PathBuf> {
     resolve_home_dir_from(std::env::var_os("HOME"))
 }
 
-fn resolve_home_dir_from(home: Option<std::ffi::OsString>) -> Option<PathBuf> {
-    home.filter(|v| !v.is_empty()).map(PathBuf::from)
-}
+use crate::gc_tools::util::resolve_home_dir_from;
 
 /// Resolve the default `onix-core` repository path via `ONIX_CORE_DIR`,
 /// `ONIX_CORE_REPO`, and `$HOME`-relative discovery (`$HOME/git/onix-core`).
@@ -153,27 +151,27 @@ pub fn encode_osc7501(state: &str, msg: Option<&str>, app: &str) -> Result<Strin
     Ok(seq)
 }
 
+fn is_valid_agent_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_AGENT_FIELD_BYTES
+        && value.is_ascii()
+        && !value
+            .chars()
+            .any(|c| c.is_whitespace() || is_control_char(c))
+}
+
 pub fn validate_host(host: &str) -> Result<String, DeployError> {
-    if host.is_empty()
-        || host.len() > MAX_AGENT_FIELD_BYTES
-        || !host.is_ascii()
-        || host.chars().any(|c| c.is_whitespace() || is_control_char(c))
-        || host.contains('/')
-        || host.contains("..")
-    {
-        return Err(DeployError::new(format!("invalid target host: {host:?}"), 2));
+    if !is_valid_agent_token(host) || host.contains('/') || host.contains("..") {
+        return Err(DeployError::new(
+            format!("invalid target host: {host:?}"),
+            2,
+        ));
     }
     Ok(host.to_owned())
 }
 
 pub fn validate_session(session: &str) -> Result<String, DeployError> {
-    if session.is_empty()
-        || session.len() > MAX_AGENT_FIELD_BYTES
-        || !session.is_ascii()
-        || session
-            .chars()
-            .any(|c| c.is_whitespace() || is_control_char(c))
-    {
+    if !is_valid_agent_token(session) {
         return Err(DeployError::new(
             format!(
                 "invalid --session {session:?}: must be 1..={MAX_AGENT_FIELD_BYTES} ASCII non-whitespace chars"
@@ -1212,11 +1210,7 @@ pub fn build_microvm_gate_cmd(
 }
 
 #[must_use]
-pub fn build_kiln_microvm_gate_cmd(
-    kiln_bin: &str,
-    host: &str,
-    closure_path: &str,
-) -> Vec<String> {
+pub fn build_kiln_microvm_gate_cmd(kiln_bin: &str, host: &str, closure_path: &str) -> Vec<String> {
     vec![
         kiln_bin.to_owned(),
         String::from("microvm-gate"),
@@ -1279,17 +1273,17 @@ pub fn build_deploy_receipt(input: &DeployReceiptInput<'_>) -> Value {
             .slo_url
             .map_or(Value::Null, |s| Value::String(s.to_owned())),
     );
-    payload.insert(String::from("smoke_passed"), Value::Bool(input.smoke_passed));
+    payload.insert(
+        String::from("smoke_passed"),
+        Value::Bool(input.smoke_passed),
+    );
     payload.insert(
         String::from("target_gen"),
         input
             .target_gen
             .map_or(Value::Null, |s| Value::String(s.to_owned())),
     );
-    payload.insert(
-        String::from("timestamp_utc"),
-        Value::String(timestamp_utc),
-    );
+    payload.insert(String::from("timestamp_utc"), Value::String(timestamp_utc));
 
     let canonical = serde_json::to_string(&Value::Object(payload.clone())).unwrap_or_default();
     let digest = sha256_hex(canonical.as_bytes());
@@ -1396,7 +1390,11 @@ pub fn compute_renew_interval_seconds(lease_minutes: i64) -> f64 {
 
 #[must_use]
 pub fn format_dry_run_plan(input: &DryRunPlanInput<'_>) -> String {
-    let repo = input.preflight.get("repo").map(String::as_str).unwrap_or("");
+    let repo = input
+        .preflight
+        .get("repo")
+        .map(String::as_str)
+        .unwrap_or("");
     let branch = input
         .preflight
         .get("branch")

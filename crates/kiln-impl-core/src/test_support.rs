@@ -7,6 +7,22 @@ pub(crate) fn content_id(character: char) -> crate::types::ContentId {
         .unwrap_or_else(|_| unreachable!())
 }
 
+pub(crate) fn sample_work_with_base(
+    title: &str,
+    issue: &str,
+    permitted_path: &str,
+) -> crate::ImplementationWork {
+    sample_work(
+        title,
+        issue,
+        permitted_path,
+        Some(
+            crate::types::ExternalRef::new("git", "commit", "base")
+                .unwrap_or_else(|_| unreachable!()),
+        ),
+    )
+}
+
 pub(crate) fn sample_work(
     title: &str,
     issue: &str,

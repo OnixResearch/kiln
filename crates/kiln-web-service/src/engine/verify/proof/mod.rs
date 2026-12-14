@@ -71,15 +71,7 @@ pub(crate) fn validate_stored_record(
     audit::check_stored(profile, project, run_id, run)
 }
 
-pub(crate) fn empty_domain_state() -> kiln_ci_core::domain::State {
-    kiln_ci_core::domain::State {
-        revision: 0,
-        runs: std::collections::BTreeMap::new(),
-        attempts: std::collections::BTreeMap::new(),
-        holds: std::collections::BTreeSet::new(),
-        seen_commands: std::collections::BTreeSet::new(),
-    }
-}
+pub(crate) use crate::engine::model::def::alpha::empty_state as empty_domain_state;
 
 pub(crate) fn debug_text(error: impl std::fmt::Debug) -> String {
     format!("{error:?}")

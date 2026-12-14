@@ -1,21 +1,14 @@
-use std::io::Read;
-
 const MAX_QUALIFICATION_INPUT_BYTES: usize = kiln_codec::DEFAULT_MAX_CANONICAL_BYTES;
 
 fn read_bounded(path: &std::path::Path) -> Result<Vec<u8>, String> {
-    let file = std::fs::File::open(path)
-        .map_err(|error| format!("qualification input open failed: {error}"))?;
-    let limit = u64::try_from(MAX_QUALIFICATION_INPUT_BYTES)
-        .map_err(|_| "qualification bound does not fit the host")?
-        + 1;
-    let mut bytes = Vec::new();
-    file.take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("qualification input read failed: {error}"))?;
-    if bytes.len() > MAX_QUALIFICATION_INPUT_BYTES {
-        return Err("qualification input exceeds the canonical byte bound".to_string());
-    }
-    Ok(bytes)
+    crate::nativegit::support::read_bounded_with(
+        path,
+        MAX_QUALIFICATION_INPUT_BYTES,
+        |error| format!("qualification input open failed: {error}"),
+        |error| format!("qualification input read failed: {error}"),
+        || "qualification bound does not fit the host".to_owned(),
+        || "qualification input exceeds the canonical byte bound".to_owned(),
+    )
 }
 
 // r[impl kiln.aspen_host.production_evidence]

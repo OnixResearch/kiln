@@ -159,6 +159,70 @@ pub(crate) fn json_value_response(
     }
 }
 
+/// Return `true` when `path` is absolute and contains only root and normal components.
+#[must_use]
+pub fn is_clean_absolute_path(path: &std::path::Path) -> bool {
+    path.is_absolute()
+        && path.components().all(|part| {
+            matches!(
+                part,
+                std::path::Component::RootDir | std::path::Component::Normal(_)
+            )
+        })
+}
+
+/// Return `true` when `path` is a clean absolute path other than `/`.
+#[must_use]
+pub fn is_clean_nonroot_absolute_path(path: &std::path::Path) -> bool {
+    path != std::path::Path::new("/") && is_clean_absolute_path(path)
+}
+
+pub(crate) fn parse_lower_hex64_content_id(raw: &str) -> Option<kiln_types::ContentId> {
+    if !kiln_types::is_hex64(raw) {
+        return None;
+    }
+    kiln_types::ContentId::from_blake3_hex(raw.to_owned()).ok()
+}
+
+pub(crate) fn is_failed_outcome(outcome: kiln_ci_core::domain::Outcome) -> bool {
+    matches!(
+        outcome,
+        kiln_ci_core::domain::Outcome::DomainFailure
+            | kiln_ci_core::domain::Outcome::Denied
+            | kiln_ci_core::domain::Outcome::TimedOut
+            | kiln_ci_core::domain::Outcome::ProviderError
+    )
+}
+
+pub(crate) fn encode_json_no_store_response<T: serde::Serialize>(
+    value: &T,
+    error_code: &'static str,
+) -> crate::engine::ApiResponse {
+    match serde_json::to_vec(value) {
+        Ok(body) => crate::engine::ApiResponse {
+            status: 200,
+            content_type: "application/json",
+            body,
+            download_name: None,
+            headers: vec![("Cache-Control", "no-store".to_owned())],
+        },
+        Err(_) => crate::server::wire::framing::error_response(500, error_code),
+    }
+}
+
+pub(crate) fn fetch_fleet_json(
+    fleet: Option<&crate::fleet::Client>,
+    path: &str,
+) -> Option<serde_json::Value> {
+    fleet.and_then(|client| {
+        client
+            .call("GET", path, None)
+            .ok()
+            .filter(|reply| (200..300).contains(&reply.status))
+            .and_then(|reply| serde_json::from_slice(&reply.body).ok())
+    })
+}
+
 pub(crate) fn load_admitted_json<T, E>(
     path: &std::path::Path,
     max_bytes: usize,

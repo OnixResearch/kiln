@@ -24,9 +24,7 @@ pub fn resolve_home_dir() -> Option<PathBuf> {
     resolve_home_dir_from(env::var_os("HOME"))
 }
 
-fn resolve_home_dir_from(home: Option<std::ffi::OsString>) -> Option<PathBuf> {
-    home.filter(|v| !v.is_empty()).map(PathBuf::from)
-}
+use crate::gc_tools::util::resolve_home_dir_from;
 
 /// Resolve canonical repository roots using `ONIX_CORE_DIR`, `ONIX_RESEARCH_DIR`,
 /// and `$HOME`-relative discovery (`$HOME/git/onix-core`, `$HOME/git/OnixResearch`).
@@ -633,8 +631,8 @@ pub fn fetch_open_claims(claims_url: &str) -> Result<BTreeMap<String, Vec<ClaimI
     let body = resp
         .into_string()
         .map_err(|err| format!("failed reading response from {claims_url}: {err}"))?;
-    let payload: Value =
-        serde_json::from_str(&body).map_err(|err| format!("invalid JSON from {claims_url}: {err}"))?;
+    let payload: Value = serde_json::from_str(&body)
+        .map_err(|err| format!("invalid JSON from {claims_url}: {err}"))?;
     parse_open_claim_repos(&payload)
 }
 
@@ -693,7 +691,8 @@ pub fn discover_roots(roots: &[PathBuf]) -> (Vec<PathBuf>, BTreeSet<PathBuf>, Ve
         let Ok(read_dir) = fs::read_dir(&resolved_root) else {
             continue;
         };
-        let mut children: Vec<PathBuf> = read_dir.filter_map(|e| e.ok().map(|x| x.path())).collect();
+        let mut children: Vec<PathBuf> =
+            read_dir.filter_map(|e| e.ok().map(|x| x.path())).collect();
         children.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
 
         for child in children {
@@ -762,7 +761,10 @@ fn is_head_ancestor_of_remote(
     if let Some(&cached) = cache.get(&key) {
         return cached;
     }
-    let res = run_git(repo_path, &["for-each-ref", "--contains", sha, "refs/remotes/"]);
+    let res = run_git(
+        repo_path,
+        &["for-each-ref", "--contains", sha, "refs/remotes/"],
+    );
     let pushed = res.code == 0 && !res.stdout.trim().is_empty();
     cache.insert(key, pushed);
     pushed
@@ -805,7 +807,11 @@ pub fn scan_and_maybe_apply(
 ) -> (i32, ScanReport) {
     let expanded_root_strings: Vec<String> = roots
         .iter()
-        .map(|r| expand_tilde(&r.to_string_lossy()).to_string_lossy().into_owned())
+        .map(|r| {
+            expand_tilde(&r.to_string_lossy())
+                .to_string_lossy()
+                .into_owned()
+        })
         .collect();
 
     let mut claims_by_repo: BTreeMap<String, Vec<ClaimInfo>> = BTreeMap::new();
@@ -920,8 +926,8 @@ pub fn scan_and_maybe_apply(
                 dirty_err.as_deref(),
             );
 
-            let stray_in_root =
-                stray_top_level_set.contains(&resolved_wt) || is_under_root_top_level(&wt_path, roots);
+            let stray_in_root = stray_top_level_set.contains(&resolved_wt)
+                || is_under_root_top_level(&wt_path, roots);
 
             let mut applied_action = None;
             let mut apply_error = None;
@@ -1096,7 +1102,11 @@ pub fn cmd_new(opts: &NewWorktreeArgs<'_>, out: &mut dyn Write, err: &mut dyn Wr
     let raw_wt_root = opts
         .worktree_root
         .map(ToOwned::to_owned)
-        .or_else(|| env::var("ONIX_WORKTREE_ROOT").ok().filter(|s| !s.is_empty()))
+        .or_else(|| {
+            env::var("ONIX_WORKTREE_ROOT")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| String::from(DEFAULT_WORKTREE_ROOT));
     let wt_root_expanded = expand_tilde(&raw_wt_root);
     let wt_root = if wt_root_expanded.exists() {
@@ -1123,7 +1133,10 @@ pub fn cmd_new(opts: &NewWorktreeArgs<'_>, out: &mut dyn Write, err: &mut dyn Wr
 
     let git_ref = opts.base_ref.unwrap_or("HEAD");
     let dest_str = dest.to_string_lossy().into_owned();
-    let res = run_git(&canonical, &["worktree", "add", "--detach", &dest_str, git_ref]);
+    let res = run_git(
+        &canonical,
+        &["worktree", "add", "--detach", &dest_str, git_ref],
+    );
     if res.code != 0 {
         let msg = if !res.stderr.trim().is_empty() {
             res.stderr.trim().to_owned()

@@ -62,3 +62,22 @@ fn fail<T>(code: &str, message: &str) -> ReviewResult<T> {
         message: message.into(),
     })
 }
+
+#[cfg(test)]
+fn test_send(
+    state: &mut ReviewState,
+    facts: &mut Facts,
+    actor: &str,
+    mut command: Command,
+) -> ReviewResult<()> {
+    facts.now_ms += 1;
+    facts.event_id = format!("event-{}", facts.now_ms);
+    match &mut command {
+        Command::Create { revision, .. } | Command::Upload { revision, .. } => {
+            revision.created_ms = facts.now_ms;
+        }
+        Command::RecordMaintenance { outcome, .. } => outcome.created_ms = facts.now_ms,
+        _ => {}
+    }
+    apply(state, actor, command, facts)
+}

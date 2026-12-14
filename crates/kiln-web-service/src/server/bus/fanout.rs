@@ -227,11 +227,7 @@ impl EventHub {
     }
 
     /// Publish an already shared CI snapshot without copying its bytes.
-    pub(crate) fn publish_ci_shared(
-        &self,
-        version: u64,
-        data: std::sync::Arc<Vec<u8>>,
-    ) -> bool {
+    pub(crate) fn publish_ci_shared(&self, version: u64, data: std::sync::Arc<Vec<u8>>) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.ci_snapshot.is_some() && state.ci_version == version {
             return false;
@@ -296,34 +292,43 @@ impl EventHub {
         true
     }
 
-    pub(crate) fn publish_cairn(&self, version: String, data: Vec<u8>) -> bool {
+    fn publish_deduped(
+        &self,
+        key: String,
+        data: Vec<u8>,
+        slot: impl FnOnce(
+            &mut EventHubState,
+        ) -> (&mut Option<String>, &mut Option<std::sync::Arc<Vec<u8>>>),
+        make_event: impl FnOnce(std::sync::Arc<Vec<u8>>) -> super::model::BroadcastEvent,
+    ) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.cairn_version.as_deref() == Some(version.as_str()) {
+        let (stored_key, stored_event) = slot(&mut state);
+        if stored_key.as_deref() == Some(key.as_str()) {
             return false;
         }
         let arc = std::sync::Arc::new(data);
-        state.cairn_version = Some(version);
-        state.cairn_event = Some(std::sync::Arc::clone(&arc));
-        self.dispatch_locked(
-            &mut state,
-            super::model::BroadcastEvent::Cairn { data: arc },
-        );
+        *stored_key = Some(key);
+        *stored_event = Some(std::sync::Arc::clone(&arc));
+        self.dispatch_locked(&mut state, make_event(arc));
         true
     }
 
+    pub(crate) fn publish_cairn(&self, version: String, data: Vec<u8>) -> bool {
+        self.publish_deduped(
+            version,
+            data,
+            |state| (&mut state.cairn_version, &mut state.cairn_event),
+            |data| super::model::BroadcastEvent::Cairn { data },
+        )
+    }
+
     pub(crate) fn publish_attention(&self, digest: String, data: Vec<u8>) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.attention_digest.as_deref() == Some(digest.as_str()) {
-            return false;
-        }
-        let arc = std::sync::Arc::new(data);
-        state.attention_digest = Some(digest);
-        state.attention_event = Some(std::sync::Arc::clone(&arc));
-        self.dispatch_locked(
-            &mut state,
-            super::model::BroadcastEvent::Attention { data: arc },
-        );
-        true
+        self.publish_deduped(
+            digest,
+            data,
+            |state| (&mut state.attention_digest, &mut state.attention_event),
+            |data| super::model::BroadcastEvent::Attention { data },
+        )
     }
 
     pub(crate) fn publish_repositories(&self, _version: String, data: Vec<u8>) {

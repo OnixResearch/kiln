@@ -335,42 +335,42 @@ fn scope_covers_action(action: FencedActionKind, target: &str, allowed_scopes: &
     }
 }
 
-fn path_scope_covers(raw_scope: &str, target: &str) -> bool {
+fn scope_covers_target(
+    raw_scope: &str,
+    target: &str,
+    allow_wildcard_dot: bool,
+    trim_trailing_slash: bool,
+    allow_space_separator: bool,
+) -> bool {
     let scope = raw_scope.trim();
     if scope.is_empty() || !is_valid_target(scope) {
         return false;
     }
     if scope == "." {
-        return true;
+        return allow_wildcard_dot;
     }
     if scope == target {
         return true;
     }
-    let normalized_scope = scope.trim_end_matches('/');
-    let normalized_target = target.trim_end_matches('/');
-    if normalized_scope == normalized_target {
+    let (norm_scope, norm_target) = if trim_trailing_slash {
+        (scope.trim_end_matches('/'), target.trim_end_matches('/'))
+    } else {
+        (scope, target)
+    };
+    if norm_scope == norm_target {
         return true;
     }
-    if let Some(rest) = normalized_target.strip_prefix(normalized_scope) {
-        rest.starts_with('/')
-    } else {
-        false
-    }
+    norm_target.strip_prefix(norm_scope).is_some_and(|rest| {
+        rest.starts_with('/') || (allow_space_separator && rest.starts_with(' '))
+    })
+}
+
+fn path_scope_covers(raw_scope: &str, target: &str) -> bool {
+    scope_covers_target(raw_scope, target, true, true, false)
 }
 
 fn host_scope_covers(raw_scope: &str, target: &str) -> bool {
-    let scope = raw_scope.trim();
-    if scope.is_empty() || scope == "." || !is_valid_target(scope) {
-        return false;
-    }
-    if scope == target {
-        return true;
-    }
-    if let Some(rest) = target.strip_prefix(scope) {
-        rest.starts_with(' ') || rest.starts_with('/')
-    } else {
-        false
-    }
+    scope_covers_target(raw_scope, target, false, false, true)
 }
 
 #[cfg(test)]

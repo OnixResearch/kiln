@@ -89,23 +89,7 @@ fn facts() -> Facts {
         agent_identities: BTreeMap::new(),
     }
 }
-fn send(
-    state: &mut ReviewState,
-    facts: &mut Facts,
-    actor: &str,
-    mut command: Command,
-) -> ReviewResult<()> {
-    facts.now_ms += 1;
-    facts.event_id = format!("event-{}", facts.now_ms);
-    match &mut command {
-        Command::Create { revision, .. } | Command::Upload { revision, .. } => {
-            revision.created_ms = facts.now_ms
-        }
-        Command::RecordMaintenance { outcome, .. } => outcome.created_ms = facts.now_ms,
-        _ => {}
-    }
-    apply(state, actor, command, facts)
-}
+use super::test_send as send;
 fn revision(id: &str, number: u32, commit: &str) -> Revision {
     Revision {
         id: id.into(),

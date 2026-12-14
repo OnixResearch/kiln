@@ -47,12 +47,12 @@ pub(super) fn valid_component(component: &ComponentVersion) -> bool {
     valid_text(&component.name, MAX_TEXT_BYTES) && valid_text(&component.version, MAX_TEXT_BYTES)
 }
 
-fn update_component(hasher: &mut blake3::Hasher, label: &str, component: &ComponentVersion) {
+pub fn update_component(hasher: &mut blake3::Hasher, label: &str, component: &ComponentVersion) {
     update_field(hasher, label, component.name.as_bytes());
     update_field(hasher, label, component.version.as_bytes());
 }
 
-fn update_external(hasher: &mut blake3::Hasher, label: &str, external: &ExternalRef) {
+pub fn update_external(hasher: &mut blake3::Hasher, label: &str, external: &ExternalRef) {
     update_usize(hasher, label, usize::from(external.contract_version));
     update_field(
         hasher,

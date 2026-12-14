@@ -17,17 +17,16 @@ pub fn decision_identity(
     question: &str,
     raised_ms: u64,
 ) -> crate::types::CoreResult<crate::types::ContentId> {
-    let mut bytes = alloc::vec::Vec::new();
-    crate::support::push_field(
-        &mut bytes,
-        super::FLEET_DECISION_SCHEMA,
+    crate::support::encode_timestamped_identity(
+        &[
+            super::FLEET_DECISION_SCHEMA,
+            session.as_str(),
+            attempt.as_str(),
+            question,
+        ],
+        raised_ms,
         "decision.identity",
-    )?;
-    crate::support::push_field(&mut bytes, session.as_str(), "decision.identity")?;
-    crate::support::push_field(&mut bytes, attempt.as_str(), "decision.identity")?;
-    crate::support::push_field(&mut bytes, question, "decision.identity")?;
-    bytes.extend_from_slice(&raised_ms.to_be_bytes());
-    crate::support::content_identity(&bytes)
+    )
 }
 
 // r[impl kiln.fleet.decisions]

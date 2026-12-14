@@ -30,14 +30,7 @@ pub const fn role_permits(role: super::TokenRole, action: super::ApiTokenAction)
     }
 }
 
-fn repository_part(part: &str) -> bool {
-    !part.is_empty()
-        && part != "."
-        && part != ".."
-        && part
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
-}
+use kiln_impl_core::is_repository_part as repository_part;
 
 pub(super) fn is_valid_repository(repository: &str) -> bool {
     !repository.is_empty()

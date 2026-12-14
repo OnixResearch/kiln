@@ -273,8 +273,7 @@ impl HostDrainStepKind {
         Self::VerifyEvacuation,
     ];
 
-    #[must_use]
-    pub const fn index(self) -> u32 {
+    const fn ordinal(self) -> u8 {
         match self {
             Self::CordonHost => 0,
             Self::TransferRaftLeader => 1,
@@ -286,16 +285,13 @@ impl HostDrainStepKind {
         }
     }
 
+    #[must_use]
+    pub const fn index(self) -> u32 {
+        self.ordinal() as u32
+    }
+
     pub(super) const fn slot(self) -> usize {
-        match self {
-            Self::CordonHost => 0,
-            Self::TransferRaftLeader => 1,
-            Self::DrainReservations => 2,
-            Self::EvacuateGuests => 3,
-            Self::MigrateAgents => 4,
-            Self::VerifyEvacuation => 5,
-            Self::ResumeAndRebalance => 6,
-        }
+        self.ordinal() as usize
     }
 
     #[must_use]

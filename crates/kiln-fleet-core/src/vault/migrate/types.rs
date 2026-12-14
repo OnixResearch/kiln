@@ -158,8 +158,7 @@ impl GuestMoveStepKind {
         Self::RetireSource,
     ];
 
-    #[must_use]
-    pub const fn index(self) -> u32 {
+    const fn ordinal(self) -> u8 {
         match self {
             Self::Pause => 0,
             Self::Checkpoint => 1,
@@ -170,15 +169,13 @@ impl GuestMoveStepKind {
         }
     }
 
+    #[must_use]
+    pub const fn index(self) -> u32 {
+        self.ordinal() as u32
+    }
+
     pub(super) const fn slot(self) -> usize {
-        match self {
-            Self::Pause => 0,
-            Self::Checkpoint => 1,
-            Self::Transfer => 2,
-            Self::Restore => 3,
-            Self::Reconnect => 4,
-            Self::RetireSource => 5,
-        }
+        self.ordinal() as usize
     }
 
     #[must_use]

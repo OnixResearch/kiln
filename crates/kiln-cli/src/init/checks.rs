@@ -85,12 +85,4 @@ pub(crate) fn validate_reference(reference: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn is_clean_absolute(path: &std::path::Path) -> bool {
-    path.is_absolute()
-        && path.components().all(|part| {
-            matches!(
-                part,
-                std::path::Component::RootDir | std::path::Component::Normal(_)
-            )
-        })
-}
+pub(crate) use kiln_web_service::is_clean_absolute_path as is_clean_absolute;

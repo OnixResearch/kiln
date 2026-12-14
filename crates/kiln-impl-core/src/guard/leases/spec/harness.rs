@@ -48,18 +48,19 @@ pub(super) fn lineage() -> crate::guard::leases::AttemptLineage {
     }
 }
 
-pub(super) fn root_budget() -> crate::guard::leases::GrantBudget {
+fn budget(parent: char, account: char) -> crate::guard::leases::GrantBudget {
     crate::guard::leases::GrantBudget {
-        parent_budget_identity: id('b'),
-        account: id('d'),
+        parent_budget_identity: id(parent),
+        account: id(account),
     }
 }
 
+pub(super) fn root_budget() -> crate::guard::leases::GrantBudget {
+    budget('b', 'd')
+}
+
 pub(super) fn disjoint_budget() -> crate::guard::leases::GrantBudget {
-    crate::guard::leases::GrantBudget {
-        parent_budget_identity: id('d'),
-        account: id('e'),
-    }
+    budget('d', 'e')
 }
 
 /// Owner facts the shell would read: clock, generations, revocation view and

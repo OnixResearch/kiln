@@ -173,17 +173,7 @@ pub(super) fn stale(message: &str) -> crate::types::Diagnostic {
     crate::support::refusal("fleet_claim_stale", "fence", message)
 }
 
-pub(super) fn path_contains(outer: &str, inner: &str) -> bool {
-    match inner.strip_prefix(outer) {
-        Some("") => true,
-        Some(rest) => outer.ends_with('/') || rest.starts_with('/'),
-        None => false,
-    }
-}
-
-pub(super) fn path_overlaps(left: &str, right: &str) -> bool {
-    path_contains(left, right) || path_contains(right, left)
-}
+pub(super) use kiln_impl_core::{path_contains, path_overlaps};
 
 pub(super) fn is_path_protected_by(
     entries: &[alloc::string::String],

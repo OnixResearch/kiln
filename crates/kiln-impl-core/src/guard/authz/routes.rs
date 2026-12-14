@@ -64,16 +64,20 @@ pub const IMPLEMENTER_CLI: &str = "crates/kiln-adapter-github/src/bin/implemente
 pub const FLEET_API: &str = "crates/kiln-fleet/src/api.rs";
 pub(super) const CONTROLS: &str = "crates/kiln-web-service/src/campaign_controls.rs";
 
+const fn entry_point(
+    path: &'static str,
+    item: &'static str,
+    class: super::catalog::EntryClass,
+) -> super::catalog::EntryPoint {
+    super::catalog::EntryPoint { path, item, class }
+}
+
 pub(super) const fn protected(
     path: &'static str,
     item: &'static str,
     operation: kiln_ci_core::authority_types::ProtectedOperation,
 ) -> super::catalog::EntryPoint {
-    super::catalog::EntryPoint {
-        path,
-        item,
-        class: super::catalog::EntryClass::Protected(operation),
-    }
+    entry_point(path, item, super::catalog::EntryClass::Protected(operation))
 }
 
 pub(super) const fn reconcile(
@@ -81,27 +85,15 @@ pub(super) const fn reconcile(
     item: &'static str,
     operation: kiln_ci_core::authority_types::ProtectedOperation,
 ) -> super::catalog::EntryPoint {
-    super::catalog::EntryPoint {
-        path,
-        item,
-        class: super::catalog::EntryClass::Reconcile(operation),
-    }
+    entry_point(path, item, super::catalog::EntryClass::Reconcile(operation))
 }
 
 pub(super) const fn observe(path: &'static str, item: &'static str) -> super::catalog::EntryPoint {
-    super::catalog::EntryPoint {
-        path,
-        item,
-        class: super::catalog::EntryClass::ObservationOnly,
-    }
+    entry_point(path, item, super::catalog::EntryClass::ObservationOnly)
 }
 
 pub(super) const fn operator(path: &'static str, item: &'static str) -> super::catalog::EntryPoint {
-    super::catalog::EntryPoint {
-        path,
-        item,
-        class: super::catalog::EntryClass::OperatorConfig,
-    }
+    entry_point(path, item, super::catalog::EntryClass::OperatorConfig)
 }
 
 const ENTRY_COUNT: usize =

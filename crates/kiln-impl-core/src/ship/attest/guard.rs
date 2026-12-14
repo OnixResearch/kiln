@@ -179,11 +179,11 @@ pub(super) fn refusal(
 
 /// Small shared helpers used by adapters while retaining Kiln BLAKE3 identity.
 pub fn valid_blake3(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    kiln_types::is_valid_blake3_hex(value)
 }
 
 pub fn valid_sha256(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    kiln_types::is_valid_blake3_hex(value)
 }
 
 pub fn identity_list_is_bounded(values: &[alloc::string::String]) -> bool {

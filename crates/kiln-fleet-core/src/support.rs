@@ -1,5 +1,3 @@
-use alloc::string::ToString;
-
 pub(crate) const fn none<T>() -> Option<T> {
     None
 }
@@ -59,8 +57,37 @@ pub(crate) fn push_field(
     )
 }
 
-pub(crate) fn content_identity(bytes: &[u8]) -> crate::types::CoreResult<crate::types::ContentId> {
-    crate::types::ContentId::from_blake3_hex(blake3::hash(bytes).to_hex().to_string())
+pub(crate) use kiln_impl_core::content_identity;
+
+pub(crate) fn encode_timestamped_identity(
+    fields: &[&str],
+    timestamp_ms: u64,
+    field: &str,
+) -> crate::types::CoreResult<crate::types::ContentId> {
+    let mut bytes = alloc::vec::Vec::new();
+    for value in fields {
+        push_field(&mut bytes, value, field)?;
+    }
+    bytes.extend_from_slice(&timestamp_ms.to_be_bytes());
+    content_identity(&bytes)
+}
+
+pub(crate) fn sanitize_control_bounded(trimmed: &str, max_bytes: usize) -> alloc::string::String {
+    let mut clean = alloc::string::String::new();
+    for ch in trimmed
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+    {
+        if clean.len().saturating_add(ch.len_utf8()) > max_bytes {
+            break;
+        }
+        clean.push(ch);
+    }
+    clean
+}
+
+pub(crate) fn is_lowercase_commit_hex(value: &str) -> bool {
+    kiln_types::is_hex40(value) || kiln_types::is_hex64(value)
 }
 
 /// Bounded single-line text: non-empty, within `maximum` bytes, no control

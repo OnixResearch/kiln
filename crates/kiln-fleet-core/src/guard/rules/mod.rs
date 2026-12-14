@@ -51,13 +51,21 @@ pub fn is_valid_rollout_checkout_path(path: &str) -> bool {
         && !path.split('/').any(|segment| segment == "..")
 }
 
-fn deserialize_optional_checkout<'de, D>(
+pub fn deserialize_optional_checkout<'de, D>(
     deserializer: D,
 ) -> Result<Option<Option<alloc::string::String>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[cfg(test)]
+fn test_slot_override(machine: &str, max_slots: u32) -> LiveMachineSlotOverride {
+    LiveMachineSlotOverride {
+        machine: alloc::string::String::from(machine),
+        max_slots,
+    }
 }
 
 /// Execution mode for speculative build work admission during autonomous rollout ticks.

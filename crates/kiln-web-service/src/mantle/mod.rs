@@ -28,10 +28,10 @@ use kiln_adapter_mantle::{
     MantleRuntimeBinding, PlacementError,
 };
 use kiln_ci_core::build::{BuildEffectPlan, BuildEvaluationObservation};
+use kiln_provider_api::BuildPort;
 use kiln_types::{
     Alias, AttemptId, CandidateId, ContentId, EffectId, PipelineRevisionId, ProviderProfileId,
 };
-use kiln_provider_api::BuildPort;
 
 pub const STATUS_ROUTE: &str = "/api/mantle/status";
 pub const CANARY_ROUTE: &str = "/api/mantle/canary";
@@ -416,13 +416,7 @@ pub(crate) fn probe_cas_peers_bounded(
 }
 
 fn fetch_fleet_machines_json(fleet: Option<&crate::fleet::Client>) -> Option<serde_json::Value> {
-    fleet.and_then(|client| {
-        client
-            .call("GET", "/v1/machines", None)
-            .ok()
-            .filter(|reply| (200..300).contains(&reply.status))
-            .and_then(|reply| serde_json::from_slice(&reply.body).ok())
-    })
+    crate::fetch_fleet_json(fleet, "/v1/machines")
 }
 
 /// HTTP handler for `GET /api/mantle/status`.
@@ -558,16 +552,7 @@ fn resolve_project_plan_path(
 }
 
 fn encode_status_response(snapshot: &core::MantleStatus) -> crate::engine::ApiResponse {
-    match serde_json::to_vec(snapshot) {
-        Ok(body) => crate::engine::ApiResponse {
-            status: 200,
-            content_type: "application/json",
-            body,
-            download_name: None,
-            headers: vec![("Cache-Control", "no-store".to_owned())],
-        },
-        Err(_) => crate::server::wire::framing::error_response(500, "mantle_status_encode_failed"),
-    }
+    crate::encode_json_no_store_response(snapshot, "mantle_status_encode_failed")
 }
 
 struct HostMantleConfig {

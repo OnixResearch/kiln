@@ -63,8 +63,58 @@ pub(crate) fn push_str(
     )
 }
 
-pub(crate) fn content_identity(bytes: &[u8]) -> crate::types::CoreResult<crate::types::ContentId> {
+pub fn content_identity(bytes: &[u8]) -> crate::types::CoreResult<crate::types::ContentId> {
     crate::hopper::backlog::content_identity(bytes)
+}
+
+/// Validate one owner or repository name segment in `<owner>/<repo>`.
+#[must_use]
+pub fn is_repository_part(part: &str) -> bool {
+    !part.is_empty()
+        && part != "."
+        && part != ".."
+        && part
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+}
+
+/// Return `true` when `outer` is equal to `inner` or is a directory prefix of `inner`.
+#[must_use]
+pub fn path_contains(outer: &str, inner: &str) -> bool {
+    match inner.strip_prefix(outer) {
+        Some("") => true,
+        Some(rest) => outer.ends_with('/') || rest.starts_with('/'),
+        None => false,
+    }
+}
+
+/// Return `true` when two normalized relative paths overlap on a directory boundary.
+#[must_use]
+pub fn path_overlaps(left: &str, right: &str) -> bool {
+    path_contains(left, right) || path_contains(right, left)
+}
+
+pub(crate) fn is_git_commit_ref(reference: &crate::types::ExternalRef) -> bool {
+    reference.provider_namespace.as_str() == "git"
+        && reference.native_kind.as_str() == "commit"
+        && matches!(reference.native_id.as_str().len(), 40 | 64)
+        && reference
+            .native_id
+            .as_str()
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub(crate) fn derived_branch_hash(
+    domain: &[u8],
+    work: &crate::types::ContentId,
+    attempt: &crate::types::ContentId,
+) -> alloc::string::String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(domain);
+    hash.update(work.as_str().as_bytes());
+    hash.update(attempt.as_str().as_bytes());
+    alloc::string::ToString::to_string(&hash.finalize().to_hex())
 }
 
 pub(crate) mod inventory {

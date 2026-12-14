@@ -508,12 +508,8 @@ fn count(hasher: &mut blake3::Hasher, value: usize) {
 }
 
 fn field(hasher: &mut blake3::Hasher, label: &str, value: &[u8]) {
-    let label_length = u64::try_from(label.len()).unwrap_or(u64::MAX);
-    let value_length = u64::try_from(value.len()).unwrap_or(u64::MAX);
-    hasher.update(&label_length.to_be_bytes());
-    hasher.update(label.as_bytes());
-    hasher.update(&value_length.to_be_bytes());
-    hasher.update(value);
+    kiln_ci_core::provider::update_be_len_prefixed_str(hasher, label);
+    kiln_ci_core::provider::update_be_len_prefixed_bytes(hasher, value);
 }
 
 fn finish(hasher: &blake3::Hasher) -> CoreResult<ContentId> {

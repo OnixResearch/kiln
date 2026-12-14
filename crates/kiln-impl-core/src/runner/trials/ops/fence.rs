@@ -101,21 +101,36 @@ impl super::super::AttemptLedger {
         Ok(attempt)
     }
 
+    fn require_phase_predicate(
+        &self,
+        identity: &crate::types::ContentId,
+        fence: u64,
+        now_ms: u64,
+        matches_phase: impl FnOnce(super::super::AttemptPhase) -> bool,
+        code: &'static str,
+        message: &'static str,
+    ) -> crate::types::CoreResult<()> {
+        let attempt = self.authorized(identity, fence, now_ms)?;
+        if !matches_phase(attempt.phase) {
+            return Err(super::refusal(code, "attempt.phase", message));
+        }
+        Ok(())
+    }
+
     pub(in super::super) fn require_active(
         &self,
         identity: &crate::types::ContentId,
         fence: u64,
         now_ms: u64,
     ) -> crate::types::CoreResult<()> {
-        let attempt = self.authorized(identity, fence, now_ms)?;
-        if !attempt.phase.is_active() {
-            return Err(super::refusal(
-                "implementation_attempt_terminal",
-                "attempt.phase",
-                "attempt is not active",
-            ));
-        }
-        Ok(())
+        self.require_phase_predicate(
+            identity,
+            fence,
+            now_ms,
+            super::super::AttemptPhase::is_active,
+            "implementation_attempt_terminal",
+            "attempt is not active",
+        )
     }
 
     pub(in super::super) fn require_phase(
@@ -125,15 +140,14 @@ impl super::super::AttemptLedger {
         now_ms: u64,
         allowed: &[super::super::AttemptPhase],
     ) -> crate::types::CoreResult<()> {
-        let attempt = self.authorized(identity, fence, now_ms)?;
-        if !allowed.contains(&attempt.phase) {
-            return Err(super::refusal(
-                "implementation_attempt_phase",
-                "attempt.phase",
-                "attempt phase does not admit this transition",
-            ));
-        }
-        Ok(())
+        self.require_phase_predicate(
+            identity,
+            fence,
+            now_ms,
+            |phase| allowed.contains(&phase),
+            "implementation_attempt_phase",
+            "attempt phase does not admit this transition",
+        )
     }
 
     pub(in super::super) fn attempt_mut(

@@ -1,6 +1,30 @@
 use alloc::string::ToString;
 
 impl super::AttemptLedger {
+    fn close_with_cause(
+        &mut self,
+        identity: &crate::types::ContentId,
+        fence: u64,
+        now_ms: u64,
+        phase: super::AttemptPhase,
+        failure: Option<super::FailureClass>,
+        cause: &str,
+    ) -> crate::types::CoreResult<()> {
+        self.require_active(identity, fence, now_ms)?;
+        let canonical_key = {
+            let attempt = self.attempt_mut(identity)?;
+            attempt.phase = phase;
+            attempt.ended_at_ms = Some(now_ms);
+            if let Some(class) = failure {
+                attempt.failure = Some(class);
+            }
+            attempt.cause = Some(super::ops::bounded_cause(cause)?);
+            attempt.canonical_key.clone()
+        };
+        self.clear_current(&canonical_key);
+        Ok(())
+    }
+
     /// Record a structured implementation or infrastructure failure.
     // r[impl kiln.implementation.attempt_states]
     pub fn fail(
@@ -11,17 +35,14 @@ impl super::AttemptLedger {
         class: super::FailureClass,
         cause: &str,
     ) -> crate::types::CoreResult<()> {
-        self.require_active(identity, fence, now_ms)?;
-        let canonical_key = {
-            let attempt = self.attempt_mut(identity)?;
-            attempt.phase = super::AttemptPhase::Failed;
-            attempt.ended_at_ms = Some(now_ms);
-            attempt.failure = Some(class);
-            attempt.cause = Some(super::ops::bounded_cause(cause)?);
-            attempt.canonical_key.clone()
-        };
-        self.clear_current(&canonical_key);
-        Ok(())
+        self.close_with_cause(
+            identity,
+            fence,
+            now_ms,
+            super::AttemptPhase::Failed,
+            Some(class),
+            cause,
+        )
     }
 
     /// Record a blocked disposition with a structured cause. A blocked attempt
@@ -34,16 +55,14 @@ impl super::AttemptLedger {
         now_ms: u64,
         cause: &str,
     ) -> crate::types::CoreResult<()> {
-        self.require_active(identity, fence, now_ms)?;
-        let canonical_key = {
-            let attempt = self.attempt_mut(identity)?;
-            attempt.phase = super::AttemptPhase::Blocked;
-            attempt.ended_at_ms = Some(now_ms);
-            attempt.cause = Some(super::ops::bounded_cause(cause)?);
-            attempt.canonical_key.clone()
-        };
-        self.clear_current(&canonical_key);
-        Ok(())
+        self.close_with_cause(
+            identity,
+            fence,
+            now_ms,
+            super::AttemptPhase::Blocked,
+            None,
+            cause,
+        )
     }
 
     /// Cancel the active attempt. The fence is revoked immediately.

@@ -1156,16 +1156,7 @@ fn sanitize_reason(raw: &str, fallback: &str) -> String {
     if bounded_line(trimmed, MAX_ROLLOUT_REASON_BYTES) {
         return String::from(trimmed);
     }
-    let mut clean = String::new();
-    for ch in trimmed
-        .chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
-    {
-        if clean.len().saturating_add(ch.len_utf8()) > MAX_ROLLOUT_REASON_BYTES {
-            break;
-        }
-        clean.push(ch);
-    }
+    let clean = crate::support::sanitize_control_bounded(trimmed, MAX_ROLLOUT_REASON_BYTES);
     if clean.trim().is_empty() {
         String::from(fallback)
     } else {

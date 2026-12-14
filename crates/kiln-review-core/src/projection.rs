@@ -117,36 +117,7 @@ const GLOB_CHARS: [char; 6] = ['*', '?', '[', ']', '{', '}'];
 /// projection id so selection faults are still reported.
 const SELECTION_PLACEHOLDER_ID: &str = "projection";
 
-/// Diagnostics collected by one admission, reported sorted and bounded.
-#[derive(Debug, Default)]
-struct Findings(Vec<Diagnostic>);
-
-impl Findings {
-    fn push(&mut self, code: &str, field: impl Into<String>, message: &str) {
-        self.0.push(Diagnostic {
-            code: code.to_string(),
-            field: field.into(),
-            message: message.to_string(),
-        });
-    }
-
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Sorted by code, field and message, so input order never changes them.
-    fn into_sorted(self) -> Vec<Diagnostic> {
-        kiln_types::sort_and_bound_diagnostics(self.0, MAX_DIAGNOSTICS)
-    }
-
-    fn finish<T>(self, value: T) -> Result<T, Vec<Diagnostic>> {
-        if self.is_empty() {
-            Ok(value)
-        } else {
-            Err(self.into_sorted())
-        }
-    }
-}
+use kiln_ci_core::source_graph::{Findings, update_component, update_external};
 
 /// Bounded, escaped rendering of untrusted text inside a diagnostic field.
 fn shown(value: &str) -> String {
@@ -175,17 +146,6 @@ fn literal_prefix(value: &str) -> bool {
 
 fn update_bool(hasher: &mut blake3::Hasher, label: &str, value: bool) {
     update_field(hasher, label, &[u8::from(value)]);
-}
-
-fn update_external(hasher: &mut blake3::Hasher, label: &str, external: &ExternalRef) {
-    update_usize(hasher, label, usize::from(external.contract_version));
-    update_field(
-        hasher,
-        label,
-        external.provider_namespace.as_str().as_bytes(),
-    );
-    update_field(hasher, label, external.native_kind.as_str().as_bytes());
-    update_field(hasher, label, external.native_id.as_str().as_bytes());
 }
 
 // ---------------------------------------------------------------------------
@@ -1228,11 +1188,6 @@ fn origin_identity(
     finish(hasher)
 }
 
-fn update_component(hasher: &mut blake3::Hasher, label: &str, component: &ComponentVersion) {
-    update_field(hasher, label, component.name.as_bytes());
-    update_field(hasher, label, component.version.as_bytes());
-}
-
 fn update_dependencies(hasher: &mut blake3::Hasher, dependencies: &[DependencyBinding]) {
     update_usize(hasher, "dependencies", dependencies.len());
     for dependency in dependencies {
@@ -2024,6 +1979,95 @@ pub mod materialization;
 pub mod sharing;
 pub mod verifier_projection;
 pub mod writeback;
+
+#[cfg(test)]
+mod test_support {
+    use super::*;
+
+    pub(crate) fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+        result.unwrap_or_else(|error| unreachable!("{error:?}"))
+    }
+
+    pub(crate) fn refused<T: core::fmt::Debug>(
+        result: Result<T, Vec<Diagnostic>>,
+    ) -> Vec<Diagnostic> {
+        match result {
+            Ok(value) => unreachable!("expected a refusal, got {value:?}"),
+            Err(diagnostics) => diagnostics,
+        }
+    }
+
+    pub(crate) fn refused_codes<T: core::fmt::Debug>(
+        result: Result<T, Vec<Diagnostic>>,
+    ) -> BTreeSet<String> {
+        refused(result)
+            .into_iter()
+            .map(|diagnostic| diagnostic.code)
+            .collect()
+    }
+
+    pub(crate) fn digest(label: &str) -> ContentId {
+        ok(ContentId::from_blake3_hex(
+            blake3::hash(label.as_bytes()).to_hex().to_string(),
+        ))
+    }
+
+    pub(crate) fn blob(label: &str) -> ExternalRef {
+        ok(ExternalRef::new("git", "blob", label))
+    }
+
+    pub(crate) fn fixture_repository() -> AdmittedRepository {
+        let enrolled = [RepositoryEnrollment {
+            repository_id: "fixture".into(),
+            binding: ProviderBinding {
+                source_provider: ok(ProviderProfileId::new("git-source-v1")),
+                native_repository: ok(ExternalRef::new("git", "repository", "fixture")),
+            },
+            locators: vec![RepositoryLocator::LocalPath {
+                path: "/srv/fixture".into(),
+            }],
+        }];
+        ok(admit_repositories(&enrolled, &[]))
+            .pop()
+            .unwrap_or_else(|| unreachable!("one admitted repository"))
+    }
+
+    pub(crate) fn writable_definition(
+        include: &[&str],
+        exclude: &[&str],
+        creation_destinations: &[&str],
+    ) -> ProjectionDefinition {
+        ProjectionDefinition {
+            schema: DEFINITION_SCHEMA.into(),
+            id: "alpha-write".into(),
+            profile: ProjectionProfile::Writable,
+            selection: Selection {
+                root: String::new(),
+                include: include.iter().map(|entry| (*entry).into()).collect(),
+                exclude: exclude.iter().map(|entry| (*entry).into()).collect(),
+            },
+            mounts: vec![
+                Mount {
+                    source_prefix: String::new(),
+                    destination_prefix: String::new(),
+                },
+                Mount {
+                    source_prefix: "shared".into(),
+                    destination_prefix: "vendor/shared".into(),
+                },
+            ],
+            dependencies: Vec::new(),
+            creation_destinations: creation_destinations
+                .iter()
+                .map(|entry| (*entry).into())
+                .collect(),
+            required_capabilities: vec![SourceCapability::ExactTree],
+            generated_inputs: GeneratedInputs::Refused,
+            target: TargetProfile::POSIX,
+            compatibility: None,
+        }
+    }
+}
 
 #[cfg(test)]
 mod restricted_corpus;

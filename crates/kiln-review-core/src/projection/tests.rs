@@ -1,3 +1,4 @@
+use super::test_support::{blob as object, digest, ok, refused};
 use super::*;
 use crate::monorepo::{ProjectScope, admit_scope};
 
@@ -8,17 +9,6 @@ const EXPORTED_DEFINITION: &str =
 type DefinitionChange = fn(&mut ProjectionDefinition);
 type FactsChange = fn(&mut ProjectionFacts);
 
-fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
-    result.unwrap_or_else(|error| unreachable!("{error:?}"))
-}
-
-fn refused<T: core::fmt::Debug>(result: Result<T, Vec<Diagnostic>>) -> Vec<Diagnostic> {
-    match result {
-        Ok(value) => unreachable!("unexpectedly admitted: {value:?}"),
-        Err(diagnostics) => diagnostics,
-    }
-}
-
 fn codes(diagnostics: &[Diagnostic]) -> Vec<&str> {
     diagnostics.iter().map(|d| d.code.as_str()).collect()
 }
@@ -27,12 +17,6 @@ fn has(diagnostics: &[Diagnostic], code: &str, field: &str) -> bool {
     diagnostics
         .iter()
         .any(|d| d.code == code && d.field == field)
-}
-
-fn digest(label: &str) -> ContentId {
-    ok(ContentId::from_blake3_hex(
-        blake3::hash(label.as_bytes()).to_hex().to_string(),
-    ))
 }
 
 fn external(namespace: &str, kind: &str, id: &str) -> ExternalRef {
@@ -106,10 +90,6 @@ fn navigation_docs() -> ProjectionDefinition {
         target: TargetProfile::POSIX,
         compatibility: None,
     }
-}
-
-fn object(blob: &str) -> ExternalRef {
-    external("git", "blob", blob)
 }
 
 fn entry(path: &str, blob: &str, kind: EntryKind) -> SourceEntry {

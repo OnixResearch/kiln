@@ -105,11 +105,13 @@ impl crate::waves::batch::model::FanoutChild {
 }
 
 impl crate::waves::batch::model::FanOutRun {
-    #[must_use]
-    pub fn active_count(&self) -> u32 {
+    fn count_children(
+        &self,
+        predicate: impl Fn(crate::waves::batch::model::FanoutChildStatus) -> bool,
+    ) -> u32 {
         let mut count = 0_u32;
         for child in &self.children {
-            if child.status.is_active() {
+            if predicate(child.status) {
                 count = count.saturating_add(1);
             }
         }
@@ -117,14 +119,13 @@ impl crate::waves::batch::model::FanOutRun {
     }
 
     #[must_use]
+    pub fn active_count(&self) -> u32 {
+        self.count_children(crate::waves::batch::model::FanoutChildStatus::is_active)
+    }
+
+    #[must_use]
     pub fn pending_count(&self) -> u32 {
-        let mut count = 0_u32;
-        for child in &self.children {
-            if child.status.is_pending() {
-                count = count.saturating_add(1);
-            }
-        }
-        count
+        self.count_children(crate::waves::batch::model::FanoutChildStatus::is_pending)
     }
 
     #[must_use]

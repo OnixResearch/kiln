@@ -116,15 +116,7 @@ fn validate_profile(profile: &RecoveryProfile) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn absolute(path: &std::path::Path) -> bool {
-    path.is_absolute()
-        && path.components().all(|part| {
-            matches!(
-                part,
-                std::path::Component::RootDir | std::path::Component::Normal(_)
-            )
-        })
-}
+pub(super) use crate::is_clean_absolute_path as absolute;
 
 pub(super) fn read_bounded(path: &std::path::Path, limit: u64) -> Result<Vec<u8>, String> {
     let mut file = std::fs::File::open(path).map_err(|_| "recovery input unavailable")?;

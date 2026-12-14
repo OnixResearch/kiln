@@ -7,7 +7,7 @@ mod cairn;
 mod delivery;
 mod runner;
 mod steps;
-mod support;
+pub(crate) mod support;
 
 const USAGE: &str = "usage: kiln native-git <qualify --request PATH --enrollment PATH --service-profile PATH --review-profile PATH --execute | lifecycle-receipt --request PATH --enrollment PATH --service-profile PATH --review-profile PATH --repository PATH --report PATH>";
 

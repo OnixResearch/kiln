@@ -58,10 +58,10 @@ pub const MAX_DIAGNOSTICS: usize = 64;
 
 /// Diagnostics collected by one admission, reported sorted and bounded.
 #[derive(Debug, Default)]
-struct Findings(Vec<Diagnostic>);
+pub struct Findings(Vec<Diagnostic>);
 
 impl Findings {
-    fn push(&mut self, code: &str, field: impl Into<String>, message: &str) {
+    pub fn push(&mut self, code: &str, field: impl Into<String>, message: &str) {
         self.0.push(Diagnostic {
             code: code.to_string(),
             field: field.into(),
@@ -69,16 +69,16 @@ impl Findings {
         });
     }
 
-    fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
     /// Sorted by code, field and message, so input order never changes them.
-    fn into_sorted(self) -> Vec<Diagnostic> {
+    pub fn into_sorted(self) -> Vec<Diagnostic> {
         kiln_types::sort_and_bound_diagnostics(self.0, MAX_DIAGNOSTICS)
     }
 
-    fn finish<T>(self, value: T) -> Result<T, Vec<Diagnostic>> {
+    pub fn finish<T>(self, value: T) -> Result<T, Vec<Diagnostic>> {
         if self.is_empty() {
             Ok(value)
         } else {

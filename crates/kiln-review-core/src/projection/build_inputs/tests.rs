@@ -1,38 +1,19 @@
-use alloc::string::ToString;
 use alloc::vec;
 
+use super::super::test_support::{digest, fixture_repository as repository, ok, refused};
 use super::super::{
-    AdmittedRepository, DEFINITION_SCHEMA, DependencyFact, EntryKind, GeneratedEntry,
-    GeneratedInputs, Mount, ProjectionDefinition, ProjectionProfile, ProviderBinding,
-    RepositoryEnrollment, RepositoryLocator, Selection, SourceCapability, SourceEntry,
-    TargetProfile, admit_definition, admit_repositories, resolve,
+    DEFINITION_SCHEMA, DependencyFact, EntryKind, GeneratedEntry, GeneratedInputs, Mount,
+    ProjectionDefinition, ProjectionProfile, Selection, SourceCapability, SourceEntry,
+    TargetProfile, admit_definition, resolve,
 };
 use super::*;
 use crate::monorepo::{BuildGraph, Package};
-use crate::types::ProviderProfileId;
-
-fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
-    result.unwrap_or_else(|error| unreachable!("{error:?}"))
-}
-
-fn refused<T: core::fmt::Debug>(result: Result<T, Vec<Diagnostic>>) -> Vec<Diagnostic> {
-    match result {
-        Ok(value) => unreachable!("expected a refusal, planned {value:?}"),
-        Err(diagnostics) => diagnostics,
-    }
-}
 
 fn codes(diagnostics: &[Diagnostic]) -> BTreeSet<&str> {
     diagnostics
         .iter()
         .map(|diagnostic| diagnostic.code.as_str())
         .collect()
-}
-
-fn digest(label: &str) -> ContentId {
-    ok(ContentId::from_blake3_hex(
-        blake3::hash(label.as_bytes()).to_hex().to_string(),
-    ))
 }
 
 fn external(namespace: &str, kind: &str, id: &str) -> ExternalRef {
@@ -44,22 +25,6 @@ fn component(name: &str, version: &str) -> ComponentVersion {
         name: name.into(),
         version: version.into(),
     }
-}
-
-fn repository() -> AdmittedRepository {
-    let enrolled = [RepositoryEnrollment {
-        repository_id: "fixture".into(),
-        binding: ProviderBinding {
-            source_provider: ok(ProviderProfileId::new("git-source-v1")),
-            native_repository: external("git", "repository", "fixture"),
-        },
-        locators: vec![RepositoryLocator::LocalPath {
-            path: "/srv/fixture".into(),
-        }],
-    }];
-    ok(admit_repositories(&enrolled, &[]))
-        .pop()
-        .unwrap_or_else(|| unreachable!("one admitted repository"))
 }
 
 /// A two-project Cargo workspace with a shared path dependency.

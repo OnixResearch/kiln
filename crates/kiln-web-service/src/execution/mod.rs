@@ -51,16 +51,7 @@ fn default_none<T>() -> Option<T> {
     None
 }
 
-pub(super) fn clean_path(path: &std::path::Path) -> bool {
-    path.is_absolute()
-        && path.components().all(|component| {
-            matches!(
-                component,
-                std::path::Component::RootDir | std::path::Component::Normal(_)
-            )
-        })
-        && path != std::path::Path::new("/")
-}
+pub(super) use crate::is_clean_nonroot_absolute_path as clean_path;
 
 pub(super) fn default_data_mount_roots() -> Vec<std::path::PathBuf> {
     DEFAULT_DATA_MOUNT_ROOTS

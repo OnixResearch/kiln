@@ -1,14 +1,6 @@
 /// Failed outcomes eligible for an automatic retry. Cancelled, pending and
 /// unknown outcomes are never retried, and success has nothing to retry.
-fn failed_outcome(outcome: kiln_ci_core::domain::Outcome) -> bool {
-    matches!(
-        outcome,
-        kiln_ci_core::domain::Outcome::DomainFailure
-            | kiln_ci_core::domain::Outcome::Denied
-            | kiln_ci_core::domain::Outcome::TimedOut
-            | kiln_ci_core::domain::Outcome::ProviderError
-    )
-}
+use crate::is_failed_outcome as failed_outcome;
 
 /// Exact failed/downstream node set for one prior run, mirroring manual
 /// `mode = "failed"` admission. Unknown node state is refused, never guessed.

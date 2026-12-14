@@ -186,7 +186,7 @@ fn identifier(value: &str, max: usize) -> bool {
 }
 
 fn hex(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    kiln_types::is_valid_blake3_hex(value)
 }
 
 use crate::refusal;

@@ -68,21 +68,14 @@ pub(crate) fn record_lifecycle(paths: &LifecyclePaths<'_>) -> Result<String, Str
 }
 
 fn load_lifecycle_request(path: &std::path::Path) -> Result<LifecycleRequest, String> {
-    let bytes = super::support::read_bounded(
+    super::support::load_native_git_request(
         path,
-        super::support::MAX_REQUEST_BYTES,
         "native Git lifecycle request",
-    )?;
-    let request: LifecycleRequest = serde_json::from_slice(&bytes).map_err(super::support::text)?;
-    if request.schema != kiln_implementer::native_publication::NATIVE_GIT_LIFECYCLE_REQUEST_SCHEMA {
-        return Err("unsupported native Git lifecycle request schema".into());
-    }
-    if request.remote.transport
-        == kiln_adapter_git::native_publication::NativeTransport::LocalBareFixture
-    {
-        return Err("local bare Git cannot qualify lifecycle completion".into());
-    }
-    Ok(request)
+        kiln_implementer::native_publication::NATIVE_GIT_LIFECYCLE_REQUEST_SCHEMA,
+        |request: &LifecycleRequest| &request.schema,
+        |request| request.remote.transport,
+        "local bare Git cannot qualify lifecycle completion",
+    )
 }
 
 fn open_verified_lifecycle_state(
@@ -96,14 +89,14 @@ fn open_verified_lifecycle_state(
     ),
     String,
 > {
-    let enrollment = super::support::load_enrollment(enrollment_path)?;
-    if !enrollment.actors.contains(&request.actor) {
-        return Err("lifecycle actor is not in trusted enrollment".into());
-    }
-    let mut engine = kiln_implementer::Implementer::open(&request.database, enrollment.clone())?;
-    if let Some(operator) = &request.local_operator {
-        engine.select_local_operator(operator.clone())?;
-    }
+    let (enrollment, mut engine) = super::support::open_enrolled_implementer(
+        enrollment_path,
+        &request.database,
+        &request.actor,
+        None,
+        request.local_operator.as_deref(),
+        "lifecycle actor is not in trusted enrollment",
+    )?;
     let ledger = engine.work()?;
     let work = ledger
         .current()

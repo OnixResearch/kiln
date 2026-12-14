@@ -164,12 +164,12 @@ impl HcConnectionStore {
     /// # Errors
     /// Returns a diagnostic if locking or encoding fails.
     pub fn snapshot_bytes(&self) -> Result<Vec<u8>, String> {
-        let guard = self
-            .state
-            .lock()
-            .map_err(|_| "hc connections lock is poisoned".to_owned())?;
-        serde_json::to_vec(&guard.file)
-            .map_err(|err| format!("cannot encode hc connections snapshot: {err}"))
+        crate::base::snapshot_locked_json(
+            &self.state,
+            "hc connections",
+            "hc connections",
+            |guard| &guard.file,
+        )
     }
 
     /// Atomically replace the dynamic `hc` connections file from a verified Raft snapshot.

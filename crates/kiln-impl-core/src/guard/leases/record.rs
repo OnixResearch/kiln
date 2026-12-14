@@ -70,6 +70,27 @@ pub struct AttemptAuthorityBinding {
     pub identity: crate::types::ContentId,
 }
 
+macro_rules! grant_fields {
+    ($record:expr) => {
+        super::shape::GrantFields {
+            schema: &$record.schema,
+            ceiling: &$record.ceiling,
+            root_policy_ref: &$record.root_policy_ref,
+            holder: &$record.holder,
+            incarnation: $record.incarnation.as_ref(),
+            campaign_revision: $record.campaign_revision.as_ref(),
+            work: &$record.work,
+            work_version: $record.work_version,
+            attempt: &$record.attempt,
+            fence: $record.fence,
+            budget: &$record.budget,
+            parent: $record.parent.as_ref(),
+            depth: $record.depth,
+            revocation_generation: $record.revocation_generation,
+        }
+    };
+}
+
 impl AttemptAuthorityBinding {
     /// Revalidate bounds, ceiling and identity of a binding that may have
     /// arrived through serde.
@@ -105,22 +126,7 @@ impl AttemptAuthorityBinding {
     }
 
     pub(super) fn fields(&self) -> super::shape::GrantFields<'_> {
-        super::shape::GrantFields {
-            schema: &self.schema,
-            ceiling: &self.ceiling,
-            root_policy_ref: &self.root_policy_ref,
-            holder: &self.holder,
-            incarnation: self.incarnation.as_ref(),
-            campaign_revision: self.campaign_revision.as_ref(),
-            work: &self.work,
-            work_version: self.work_version,
-            attempt: &self.attempt,
-            fence: self.fence,
-            budget: &self.budget,
-            parent: self.parent.as_ref(),
-            depth: self.depth,
-            revocation_generation: self.revocation_generation,
-        }
+        grant_fields!(self)
     }
 
     /// Refusal when this binding does not bind exactly `current`. Another
@@ -265,21 +271,6 @@ impl AdmittedGrant {
     }
 
     fn fields(&self) -> super::shape::GrantFields<'_> {
-        super::shape::GrantFields {
-            schema: &self.schema,
-            ceiling: &self.ceiling,
-            root_policy_ref: &self.root_policy_ref,
-            holder: &self.holder,
-            incarnation: self.incarnation.as_ref(),
-            campaign_revision: self.campaign_revision.as_ref(),
-            work: &self.work,
-            work_version: self.work_version,
-            attempt: &self.attempt,
-            fence: self.fence,
-            budget: &self.budget,
-            parent: self.parent.as_ref(),
-            depth: self.depth,
-            revocation_generation: self.revocation_generation,
-        }
+        grant_fields!(self)
     }
 }

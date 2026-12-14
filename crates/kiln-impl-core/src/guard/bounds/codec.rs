@@ -130,14 +130,7 @@ fn repository(target: &str) -> crate::types::CoreResult<alloc::string::String> {
     Ok(target.to_ascii_lowercase())
 }
 
-fn is_repository_part(part: &str) -> bool {
-    !part.is_empty()
-        && part != "."
-        && part != ".."
-        && part
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
-}
+use crate::is_repository_part;
 
 fn machine(target: &str) -> crate::types::CoreResult<alloc::string::String> {
     let mut bytes = target.bytes();

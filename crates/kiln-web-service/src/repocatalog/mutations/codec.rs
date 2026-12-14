@@ -1,16 +1,7 @@
 const MAX_REQUEST_LEDGER: usize = 512;
 pub(super) const MAX_REASON_BYTES: usize = 512;
 
-pub(super) fn parse_content_id(raw: &str) -> Option<kiln_types::ContentId> {
-    if raw.len() != blake3::OUT_LEN * 2
-        || !raw
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return None;
-    }
-    kiln_types::ContentId::from_blake3_hex(raw).ok()
-}
+pub(super) use crate::parse_lower_hex64_content_id as parse_content_id;
 
 pub(super) fn request_fingerprint<T: serde::Serialize>(value: &T) -> String {
     let encoded = serde_json::to_vec(value).unwrap_or_else(|_| Vec::new());

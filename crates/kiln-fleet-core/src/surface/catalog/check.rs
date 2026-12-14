@@ -124,17 +124,35 @@ fn validate_optional_surfaces(
     Ok(())
 }
 
-fn validate_id(id: &str) -> Result<(), alloc::string::String> {
-    if id.is_empty() || id.len() > super::model::MAX_RPC_ID_BYTES {
-        return Err(alloc::format!("invalid rpc id length for `{id}`"));
+fn validate_lower_ascii_field(
+    value: &str,
+    max_bytes: usize,
+    require_trimmed: bool,
+    allowed_extra: &[u8],
+    length_error: impl FnOnce() -> alloc::string::String,
+    charset_error: impl FnOnce() -> alloc::string::String,
+) -> Result<(), alloc::string::String> {
+    if value.is_empty() || value.len() > max_bytes || (require_trimmed && value.trim() != value) {
+        return Err(length_error());
     }
-    let is_valid = id
+    if !value
         .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'));
-    if !is_valid {
-        return Err(alloc::format!("invalid characters in rpc id `{id}`"));
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || allowed_extra.contains(&b))
+    {
+        return Err(charset_error());
     }
     Ok(())
+}
+
+fn validate_id(id: &str) -> Result<(), alloc::string::String> {
+    validate_lower_ascii_field(
+        id,
+        super::model::MAX_RPC_ID_BYTES,
+        false,
+        b"._-",
+        || alloc::format!("invalid rpc id length for `{id}`"),
+        || alloc::format!("invalid characters in rpc id `{id}`"),
+    )
 }
 
 fn validate_template_path(
@@ -211,23 +229,14 @@ fn validate_template_segment(
 }
 
 fn validate_cli_command(command: &str, id: &str) -> Result<(), alloc::string::String> {
-    if command.is_empty()
-        || command.len() > super::model::MAX_CLI_COMMAND_BYTES
-        || command.trim() != command
-    {
-        return Err(alloc::format!(
-            "rpc `{id}` has invalid cli_command `{command}`"
-        ));
-    }
-    if !command
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b' ' | b'-'))
-    {
-        return Err(alloc::format!(
-            "rpc `{id}` cli_command `{command}` contains invalid characters"
-        ));
-    }
-    Ok(())
+    validate_lower_ascii_field(
+        command,
+        super::model::MAX_CLI_COMMAND_BYTES,
+        true,
+        b" -",
+        || alloc::format!("rpc `{id}` has invalid cli_command `{command}`"),
+        || alloc::format!("rpc `{id}` cli_command `{command}` contains invalid characters"),
+    )
 }
 
 pub(super) fn is_valid_mcp_tool_chars(tool: &str) -> bool {

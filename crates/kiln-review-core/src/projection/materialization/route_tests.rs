@@ -1,53 +1,16 @@
 //! The projected workspace route (C9, `kiln.projected-workspace-route.v1`).
-use alloc::string::ToString;
 use alloc::vec;
 
+use super::super::test_support::{
+    digest, fixture_repository as repository, ok, refused_codes as codes, writable_definition,
+};
 use super::super::{
-    AdmittedDefinition, AdmittedRepository, Coverage, DEFINITION_SCHEMA, GeneratedInputs, Mount,
-    ProjectionDefinition, ProjectionFacts, ProjectionProfile, ProviderBinding,
-    RepositoryEnrollment, RepositoryLocator, Selection, SourceCapability, SourceEntry,
-    admit_definition, admit_repositories, resolve,
+    AdmittedDefinition, Coverage, GeneratedInputs, Mount, ProjectionDefinition, ProjectionFacts,
+    SourceCapability, SourceEntry, admit_definition, resolve,
 };
 use super::*;
-use crate::types::ProviderProfileId;
 
 const STORE: &str = "/var/lib/kiln/materialized";
-
-fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
-    result.unwrap_or_else(|error| unreachable!("{error:?}"))
-}
-
-fn codes<T: core::fmt::Debug>(result: Result<T, Vec<Diagnostic>>) -> BTreeSet<String> {
-    match result {
-        Ok(value) => unreachable!("expected a refusal, derived {value:?}"),
-        Err(diagnostics) => diagnostics
-            .into_iter()
-            .map(|diagnostic| diagnostic.code)
-            .collect(),
-    }
-}
-
-fn digest(label: &str) -> ContentId {
-    ok(ContentId::from_blake3_hex(
-        blake3::hash(label.as_bytes()).to_hex().to_string(),
-    ))
-}
-
-fn repository() -> AdmittedRepository {
-    let enrolled = [RepositoryEnrollment {
-        repository_id: "fixture".into(),
-        binding: ProviderBinding {
-            source_provider: ok(ProviderProfileId::new("git-source-v1")),
-            native_repository: ok(ExternalRef::new("git", "repository", "fixture")),
-        },
-        locators: vec![RepositoryLocator::LocalPath {
-            path: "/srv/fixture".into(),
-        }],
-    }];
-    ok(admit_repositories(&enrolled, &[]))
-        .pop()
-        .unwrap_or_else(|| unreachable!("one admitted repository"))
-}
 
 const SOURCE: [&str; 7] = [
     "Cargo.toml",
@@ -94,36 +57,11 @@ fn facts_of(paths: &[&str]) -> ProjectionFacts {
 /// Alpha and the root manifest, with the shared directory also mounted at
 /// `vendor/shared`, and two creation destinations.
 fn writable() -> ProjectionDefinition {
-    ProjectionDefinition {
-        schema: DEFINITION_SCHEMA.into(),
-        id: "alpha-write".into(),
-        profile: ProjectionProfile::Writable,
-        selection: Selection {
-            root: String::new(),
-            include: vec![
-                "Cargo.toml".into(),
-                "projects/alpha/**".into(),
-                "shared/**".into(),
-            ],
-            exclude: Vec::new(),
-        },
-        mounts: vec![
-            Mount {
-                source_prefix: String::new(),
-                destination_prefix: String::new(),
-            },
-            Mount {
-                source_prefix: "shared".into(),
-                destination_prefix: "vendor/shared".into(),
-            },
-        ],
-        dependencies: Vec::new(),
-        creation_destinations: vec!["projects/alpha/src/new".into(), "notes".into()],
-        required_capabilities: vec![SourceCapability::ExactTree],
-        generated_inputs: GeneratedInputs::Refused,
-        target: TargetProfile::POSIX,
-        compatibility: None,
-    }
+    writable_definition(
+        &["Cargo.toml", "projects/alpha/**", "shared/**"],
+        &[],
+        &["projects/alpha/src/new", "notes"],
+    )
 }
 
 struct View {

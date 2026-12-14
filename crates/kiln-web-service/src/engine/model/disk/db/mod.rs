@@ -6,11 +6,11 @@ mod sync;
 #[cfg(test)]
 mod tests;
 
+pub(super) use load::load_relational_state;
+pub(super) use migration::{rehydrate_legacy_media, table_exists};
 pub(crate) use schema::{
     GROUP_COMMIT_STATE_OPS, LOG_BATCH_COMMIT_CHUNKS, LOG_BATCH_FLUSH_INTERVAL, VERSION_LEASE,
 };
-pub(super) use load::load_relational_state;
-pub(super) use migration::{rehydrate_legacy_media, table_exists};
 
 use encode::{encode_state, i64_to_u64, u64_to_i64};
 use load::load_and_verify_state;
@@ -140,12 +140,7 @@ impl Store {
         let (lock, path) = prepare_writable_paths(profile)?;
         let mut connection = configure_wal_connection(&path)?;
         let profile_id = crate::engine::identity(profile)?;
-        initialize_or_check_schema(
-            &mut connection,
-            profile,
-            profile_id.as_str(),
-            is_initialize,
-        )?;
+        initialize_or_check_schema(&mut connection, profile, profile_id.as_str(), is_initialize)?;
         connection
             .execute_batch(VERSION_LEASE_DDL)
             .map_err(|_| "version lease schema unavailable")?;
@@ -182,24 +177,23 @@ impl Store {
         ))
     }
 
-    fn ensure_synchronous_full(&mut self) -> Result<(), String> {
-        if !self.sync_mode_full {
+    fn ensure_synchronous(&mut self, full: bool) -> Result<(), String> {
+        if self.sync_mode_full != full {
+            let mode = if full { "FULL" } else { "NORMAL" };
             self.connection
-                .pragma_update(None, "synchronous", "FULL")
-                .map_err(|_| "database FULL durability admission failed")?;
-            self.sync_mode_full = true;
+                .pragma_update(None, "synchronous", mode)
+                .map_err(|_| format!("database {mode} durability admission failed"))?;
+            self.sync_mode_full = full;
         }
         Ok(())
     }
 
+    fn ensure_synchronous_full(&mut self) -> Result<(), String> {
+        self.ensure_synchronous(true)
+    }
+
     fn ensure_synchronous_normal(&mut self) -> Result<(), String> {
-        if self.sync_mode_full {
-            self.connection
-                .pragma_update(None, "synchronous", "NORMAL")
-                .map_err(|_| "database NORMAL durability admission failed")?;
-            self.sync_mode_full = false;
-        }
-        Ok(())
+        self.ensure_synchronous(false)
     }
 
     /// Make `version` safe to announce: persist a version lease under
@@ -533,12 +527,7 @@ impl crate::engine::Engine {
                 )?;
             }
             for chunk in &run.logs {
-                super::fs::read_retained(
-                    &logs_dir,
-                    &chunk.id,
-                    chunk.bytes,
-                    &chunk.blake3,
-                )?;
+                super::fs::read_retained(&logs_dir, &chunk.id, chunk.bytes, &chunk.blake3)?;
             }
             crate::engine::api::rep::verify_retained(run, &artifacts_dir)?;
         }

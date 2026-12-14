@@ -103,26 +103,14 @@ fn serialize_result(
 }
 
 fn load_qualification_request(path: &std::path::Path) -> Result<QualificationRequest, String> {
-    let bytes = super::support::read_bounded(
+    let request: QualificationRequest = super::support::load_native_git_request(
         path,
-        super::support::MAX_REQUEST_BYTES,
         "native Git qualification request",
+        kiln_implementer::native_publication::NATIVE_GIT_QUALIFICATION_REQUEST_SCHEMA,
+        |request: &QualificationRequest| &request.schema,
+        |request| request.remote.transport,
+        "local bare Git is a test fixture only and cannot qualify native remote completion",
     )?;
-    let request: QualificationRequest =
-        serde_json::from_slice(&bytes).map_err(super::support::text)?;
-    if request.schema
-        != kiln_implementer::native_publication::NATIVE_GIT_QUALIFICATION_REQUEST_SCHEMA
-    {
-        return Err("unsupported native Git qualification request schema".into());
-    }
-    if request.remote.transport
-        == kiln_adapter_git::native_publication::NativeTransport::LocalBareFixture
-    {
-        return Err(
-            "local bare Git is a test fixture only and cannot qualify native remote completion"
-                .into(),
-        );
-    }
     let remote_id = kiln_adapter_git::native_publication::remote_identity(&request.remote)
         .map_err(super::support::text)?;
     if remote_id != request.plan.remote_identity {
@@ -143,16 +131,14 @@ fn open_qualification_state(
     ),
     String,
 > {
-    let enrollment = super::support::load_enrollment(enrollment_path)?;
-    if !enrollment.actors.contains(&request.actor)
-        || !enrollment.repositories.contains(&request.plan.repository)
-    {
-        return Err("qualification actor/repository is not in trusted enrollment".into());
-    }
-    let mut engine = kiln_implementer::Implementer::open(&request.database, enrollment)?;
-    if let Some(operator) = &request.local_operator {
-        engine.select_local_operator(operator.clone())?;
-    }
+    let (_enrollment, mut engine) = super::support::open_enrolled_implementer(
+        enrollment_path,
+        &request.database,
+        &request.actor,
+        Some(&request.plan.repository),
+        request.local_operator.as_deref(),
+        "qualification actor/repository is not in trusted enrollment",
+    )?;
     let ledger = engine.work()?;
     let work = ledger
         .current()
@@ -172,18 +158,16 @@ fn open_qualification_state(
     Ok((engine, work))
 }
 
-fn execute_branch_stage(
+fn execute_native_git_stage(
     engine: &mut kiln_implementer::Implementer,
     options: &QualifyOptions<'_>,
     request: &QualificationRequest,
-    work_plan: (
-        &kiln_impl_core::ImplementationWork,
-        &kiln_types::ContentId,
-    ),
-    git: (
-        &git2::Repository,
-        &impl Fn(&str, Option<&str>, git2::CredentialType) -> Result<git2::Cred, git2::Error>,
-    ),
+    work_plan: (&kiln_impl_core::ImplementationWork, &kiln_types::ContentId),
+    kind: kiln_implementer::native_publication::NativeGitEffectKind,
+    dispatch: impl FnOnce(
+        kiln_implementer::native_publication::NativeGitDispatch,
+        &kiln_impl_core::NativeGitPlan,
+    ) -> Result<Option<kiln_impl_core::NativeGitObservation>, String>,
 ) -> Result<kiln_implementer::native_publication::NativeGitEffectReservation, String> {
     engine.consume_native_git_effect_with_current_authority(
         kiln_implementer::native_publication::NativeGitEffectSelection {
@@ -191,7 +175,7 @@ fn execute_branch_stage(
             attempt: &request.attempt,
             fence: request.fence,
             plan_identity: work_plan.1,
-            kind: kiln_implementer::native_publication::NativeGitEffectKind::BranchPublication,
+            kind,
         },
         || {
             super::support::current_review(
@@ -201,6 +185,26 @@ fn execute_branch_stage(
                 &request.actor,
             )
         },
+        dispatch,
+    )
+}
+
+fn execute_branch_stage(
+    engine: &mut kiln_implementer::Implementer,
+    options: &QualifyOptions<'_>,
+    request: &QualificationRequest,
+    work_plan: (&kiln_impl_core::ImplementationWork, &kiln_types::ContentId),
+    git: (
+        &git2::Repository,
+        &impl Fn(&str, Option<&str>, git2::CredentialType) -> Result<git2::Cred, git2::Error>,
+    ),
+) -> Result<kiln_implementer::native_publication::NativeGitEffectReservation, String> {
+    execute_native_git_stage(
+        engine,
+        options,
+        request,
+        work_plan,
+        kiln_implementer::native_publication::NativeGitEffectKind::BranchPublication,
         |mode, plan| super::steps::dispatch_branch_effect(mode, plan, &request.remote, git),
     )
 }
@@ -209,31 +213,18 @@ fn execute_target_stage(
     engine: &mut kiln_implementer::Implementer,
     options: &QualifyOptions<'_>,
     request: &QualificationRequest,
-    work_plan: (
-        &kiln_impl_core::ImplementationWork,
-        &kiln_types::ContentId,
-    ),
+    work_plan: (&kiln_impl_core::ImplementationWork, &kiln_types::ContentId),
     git: (
         &git2::Repository,
         &impl Fn(&str, Option<&str>, git2::CredentialType) -> Result<git2::Cred, git2::Error>,
     ),
 ) -> Result<kiln_implementer::native_publication::NativeGitEffectReservation, String> {
-    engine.consume_native_git_effect_with_current_authority(
-        kiln_implementer::native_publication::NativeGitEffectSelection {
-            work: work_plan.0,
-            attempt: &request.attempt,
-            fence: request.fence,
-            plan_identity: work_plan.1,
-            kind: kiln_implementer::native_publication::NativeGitEffectKind::TargetIntegration,
-        },
-        || {
-            super::support::current_review(
-                options.service_profile,
-                options.review_profile,
-                &request.change_id,
-                &request.actor,
-            )
-        },
+    execute_native_git_stage(
+        engine,
+        options,
+        request,
+        work_plan,
+        kiln_implementer::native_publication::NativeGitEffectKind::TargetIntegration,
         |mode, plan| super::steps::dispatch_target_effect(mode, plan, &request.remote, git),
     )
 }

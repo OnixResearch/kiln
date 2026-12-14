@@ -193,9 +193,9 @@ pub struct GraphProjection {
 }
 
 impl GraphProjection {
-    pub(super) fn unavailable(reason: &'static str) -> Self {
+    fn empty(status: &'static str, reason: &'static str) -> Self {
         Self {
-            status: "unavailable",
+            status,
             reason: Some(reason),
             graph_identity: None,
             nodes: Vec::new(),
@@ -203,14 +203,12 @@ impl GraphProjection {
         }
     }
 
+    pub(super) fn unavailable(reason: &'static str) -> Self {
+        Self::empty("unavailable", reason)
+    }
+
     pub(super) fn unsupported(reason: &'static str) -> Self {
-        Self {
-            status: "unsupported",
-            reason: Some(reason),
-            graph_identity: None,
-            nodes: Vec::new(),
-            edges: Vec::new(),
-        }
+        Self::empty("unsupported", reason)
     }
 }
 

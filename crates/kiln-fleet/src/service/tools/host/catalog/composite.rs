@@ -2,18 +2,15 @@
 
 pub(super) fn entries() -> Vec<serde_json::Value> {
     let untrusted = super::super::UNTRUSTED;
-    vec![status_entry(untrusted), fence_entry(untrusted)]
+    vec![status_entry(), fence_entry(untrusted)]
 }
 
-fn status_entry(untrusted: &str) -> serde_json::Value {
-    serde_json::json!({
-        "name": "kiln_status",
-        "description": format!(
-            "One-shot compact operator/agent digest composing /v1/health, /v1/claims, /v1/machines, /v1/work?actionable_only=true&compact=true&limit=10, and /v1/decisions into a concise structured JSON summary, degrading gracefully with explicit error markers if any sub-call fails. {untrusted}"
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
+fn status_entry() -> serde_json::Value {
+    super::tool(
+        "kiln_status",
+        "One-shot compact operator/agent digest composing /v1/health, /v1/claims, /v1/machines, /v1/work?actionable_only=true&compact=true&limit=10, and /v1/decisions into a concise structured JSON summary, degrading gracefully with explicit error markers if any sub-call fails.",
+        super::obj_schema(
+            serde_json::json!({
                 "repo": {
                     "type": "string",
                     "description": "Optional repository `<owner>/<repo>` filter for the work digest"
@@ -24,10 +21,10 @@ fn status_entry(untrusted: &str) -> serde_json::Value {
                     "maximum": 50,
                     "description": "Maximum actionable work items to include (default: 10, max: 50)"
                 }
-            },
-            "additionalProperties": false
-        }
-    })
+            }),
+            &[],
+        ),
+    )
 }
 
 fn fence_entry(untrusted: &str) -> serde_json::Value {

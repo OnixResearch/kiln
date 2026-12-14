@@ -257,9 +257,9 @@ pub(super) fn change_class<'a>(ownership: &'a OwnershipPolicy, files: &[ChangedF
         .map_or("logic", |class| class.id.as_str())
 }
 
-pub(super) fn rule_matches(rule: &OwnershipRule, files: &[ChangedFile]) -> bool {
+fn patterns_match_files(patterns: &[String], files: &[ChangedFile]) -> bool {
     files.iter().any(|file| {
-        rule.paths.iter().any(|pattern| {
+        patterns.iter().any(|pattern| {
             paths::matches(pattern, &file.path)
                 || file
                     .old_path
@@ -267,6 +267,10 @@ pub(super) fn rule_matches(rule: &OwnershipRule, files: &[ChangedFile]) -> bool 
                     .is_some_and(|path| paths::matches(pattern, path))
         })
     })
+}
+
+pub(super) fn rule_matches(rule: &OwnershipRule, files: &[ChangedFile]) -> bool {
+    patterns_match_files(&rule.paths, files)
 }
 
 pub(super) fn interface_dependents<'a>(
@@ -286,15 +290,7 @@ pub(super) fn interface_dependents<'a>(
 }
 
 pub(super) fn interface_changed(rule: &OwnershipRule, files: &[ChangedFile]) -> bool {
-    rule.interface.iter().any(|pattern| {
-        files.iter().any(|file| {
-            paths::matches(pattern, &file.path)
-                || file
-                    .old_path
-                    .as_ref()
-                    .is_some_and(|path| paths::matches(pattern, path))
-        })
-    })
+    patterns_match_files(&rule.interface, files)
 }
 
 pub(super) fn automatic_reviewers(

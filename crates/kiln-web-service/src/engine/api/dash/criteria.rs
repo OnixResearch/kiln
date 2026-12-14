@@ -9,15 +9,7 @@ pub(super) struct RunListSpec<'a> {
     pub(super) needle: Option<String>,
 }
 
-pub(super) fn is_failed(outcome: kiln_ci_core::domain::Outcome) -> bool {
-    matches!(
-        outcome,
-        kiln_ci_core::domain::Outcome::DomainFailure
-            | kiln_ci_core::domain::Outcome::Denied
-            | kiln_ci_core::domain::Outcome::TimedOut
-            | kiln_ci_core::domain::Outcome::ProviderError
-    )
-}
+pub(super) use crate::is_failed_outcome as is_failed;
 
 fn parse_outcome_param(raw: Option<&String>) -> Result<Option<String>, ()> {
     let Some(value) = raw else {

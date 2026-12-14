@@ -141,17 +141,8 @@ fn build_git_child(
     working_dir: &std::path::Path,
     tools: &super::super::types::VcsTools,
 ) -> crate::exec::Child {
-    let mut child = crate::exec::Child::new(
-        git_bin,
-        working_dir,
-        super::super::types::VCS_INSPECT_TIMEOUT_MS,
-        super::super::types::MAX_VCS_OUTPUT_BYTES,
-    );
-    for (name, value) in &tools.environment {
-        child = child.env(name, value);
-    }
     // Strict read-only git flags: never write index.lock and never prompt.
-    child
+    super::readonly_vcs_child(git_bin, working_dir, tools)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")

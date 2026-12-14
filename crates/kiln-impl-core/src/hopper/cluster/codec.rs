@@ -183,6 +183,27 @@ pub fn admit_body(body: &str) -> Result<(), alloc::string::String> {
     reject_token_shaped_runs(body_to_scan)
 }
 
+fn finalize_fleet_body(
+    target: &str,
+    path: &str,
+    text: &str,
+    signature: &super::model::FleetSignature<'_>,
+    header_line: alloc::string::String,
+    lease_line: Option<alloc::string::String>,
+    fence: u64,
+) -> Result<alloc::string::String, alloc::string::String> {
+    admit_fleet_facts(target, path, text, signature)?;
+    let lease_suffix = lease_line.unwrap_or_default();
+    let body = alloc::format!(
+        "{header_line}\nholder: {} on {}\nfence: {fence}\n{lease_suffix}\n{}\n",
+        signature.tool,
+        signature.host,
+        fleet_signature_line(signature),
+    );
+    admit_body(&body)?;
+    Ok(body)
+}
+
 /// Render a redaction-checked fleet claim body with the signature line
 /// `— kiln on <coordinator> for <tool> on <host>, session <session>`.
 ///
@@ -195,20 +216,23 @@ pub fn format_fleet_claim_body(
     if facts.lease_minutes == 0 {
         return Err("swarm claim lease must be positive".to_string());
     }
-    admit_fleet_facts(facts.target, facts.path, facts.purpose, &facts.signature)?;
-    let body = alloc::format!(
-        "Claiming {} {} through the Kiln fleet.\npurpose: {}\nholder: {} on {}\nfence: {}\nexpected lease: {} minutes\n\n{}\n",
+    finalize_fleet_body(
         facts.target,
         facts.path,
         facts.purpose,
-        facts.signature.tool,
-        facts.signature.host,
+        &facts.signature,
+        alloc::format!(
+            "Claiming {} {} through the Kiln fleet.\npurpose: {}",
+            facts.target,
+            facts.path,
+            facts.purpose,
+        ),
+        Some(alloc::format!(
+            "expected lease: {} minutes\n",
+            facts.lease_minutes
+        )),
         facts.fence,
-        facts.lease_minutes,
-        fleet_signature_line(&facts.signature),
-    );
-    admit_body(&body)?;
-    Ok(body)
+    )
 }
 
 /// Render a redaction-checked fleet release body with the fleet signature line.
@@ -219,19 +243,20 @@ pub fn format_fleet_claim_body(
 pub fn format_fleet_release_body(
     facts: &super::model::FleetReleaseBodyFacts<'_>,
 ) -> Result<alloc::string::String, alloc::string::String> {
-    admit_fleet_facts(facts.target, facts.path, facts.reason, &facts.signature)?;
-    let body = alloc::format!(
-        "Releasing {} {} through the Kiln fleet: {}\nholder: {} on {}\nfence: {}\n\n{}\n",
+    finalize_fleet_body(
         facts.target,
         facts.path,
         facts.reason,
-        facts.signature.tool,
-        facts.signature.host,
+        &facts.signature,
+        alloc::format!(
+            "Releasing {} {} through the Kiln fleet: {}",
+            facts.target,
+            facts.path,
+            facts.reason,
+        ),
+        None,
         facts.fence,
-        fleet_signature_line(&facts.signature),
-    );
-    admit_body(&body)?;
-    Ok(body)
+    )
 }
 
 fn admit_fleet_facts(
@@ -455,14 +480,7 @@ fn is_admitted_header_target(target: &str) -> bool {
     !is_token_shaped(target) || (target.contains('-') && !is_uuid_like(target))
 }
 
-fn is_repository_part(part: &str) -> bool {
-    !part.is_empty()
-        && part != "."
-        && part != ".."
-        && part
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
-}
+use crate::is_repository_part;
 
 fn is_admitted_header_path(path: &str) -> bool {
     if !admit_scope_token(path, super::model::MAX_SCOPE_BYTES)

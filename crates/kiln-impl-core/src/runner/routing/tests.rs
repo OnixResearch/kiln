@@ -7,15 +7,7 @@ use alloc::string::ToString;
 pub(super) use crate::test_support::content_id as content;
 
 pub(super) fn work() -> crate::ImplementationWork {
-    crate::test_support::sample_work(
-        "Dispatch work",
-        "onix/kiln#45",
-        "crates/kiln-core",
-        Some(
-            crate::types::ExternalRef::new("git", "commit", "base")
-                .unwrap_or_else(|_| unreachable!()),
-        ),
-    )
+    crate::test_support::sample_work_with_base("Dispatch work", "onix/kiln#45", "crates/kiln-core")
 }
 
 pub(super) fn plan(

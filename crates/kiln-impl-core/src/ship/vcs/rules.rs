@@ -233,15 +233,5 @@ fn receipt_matches_plan(
         && is_commit_ref(&receipt.resulting_commit))
 }
 
-fn is_commit_ref(reference: &crate::types::ExternalRef) -> bool {
-    reference.provider_namespace.as_str() == "git"
-        && reference.native_kind.as_str() == "commit"
-        && matches!(reference.native_id.as_str().len(), 40 | 64)
-        && reference
-            .native_id
-            .as_str()
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit())
-}
-
+use crate::is_git_commit_ref as is_commit_ref;
 use crate::refusal;

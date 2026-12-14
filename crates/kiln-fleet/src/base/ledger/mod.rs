@@ -275,29 +275,46 @@ impl Store {
     ///
     /// # Errors
     /// Returns a diagnostic if opening or updating SQLite fails.
+    fn update_raft_cursor_pair(
+        &self,
+        op: &str,
+        index_label: &str,
+        token_label: &str,
+        index: u64,
+        token: u64,
+        body: impl FnOnce(&rusqlite::Transaction<'_>, i64, i64) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let idx = i64::try_from(index).map_err(|_| format!("raft {index_label} exceeds i64"))?;
+        let tok = i64::try_from(token).map_err(|_| format!("raft {token_label} exceeds i64"))?;
+        self.with_raft_cursor_tx(op, |tx| body(tx, idx, tok))
+    }
+
     pub fn begin_raft_apply_cursor(
         &self,
         pending_index: u64,
         pending_fencing_token: u64,
     ) -> Result<(), String> {
-        let p_idx = i64::try_from(pending_index)
-            .map_err(|_| "raft pending_index exceeds i64".to_owned())?;
-        let p_tok = i64::try_from(pending_fencing_token)
-            .map_err(|_| "raft pending_fencing_token exceeds i64".to_owned())?;
-        self.with_raft_cursor_tx("begin", |tx| {
-            let pre_sig = compute_sqlite_state_signature(tx)?;
-            tx.execute(
-                "INSERT INTO raft_applied_cursor (id, applied_index, applied_fencing_token, pending_index, pending_fencing_token, pending_state_sig)
-                 VALUES (1, 0, 0, ?1, ?2, ?3)
-                 ON CONFLICT(id) DO UPDATE SET
-                     pending_index = excluded.pending_index,
-                     pending_fencing_token = excluded.pending_fencing_token,
-                     pending_state_sig = excluded.pending_state_sig",
-                rusqlite::params![p_idx, p_tok, pre_sig],
-            )
-            .map_err(|err| format!("cannot upsert raft_applied_cursor intent: {err}"))?;
-            Ok(())
-        })
+        self.update_raft_cursor_pair(
+            "begin",
+            "pending_index",
+            "pending_fencing_token",
+            pending_index,
+            pending_fencing_token,
+            |tx, p_idx, p_tok| {
+                let pre_sig = compute_sqlite_state_signature(tx)?;
+                tx.execute(
+                    "INSERT INTO raft_applied_cursor (id, applied_index, applied_fencing_token, pending_index, pending_fencing_token, pending_state_sig)
+                     VALUES (1, 0, 0, ?1, ?2, ?3)
+                     ON CONFLICT(id) DO UPDATE SET
+                         pending_index = excluded.pending_index,
+                         pending_fencing_token = excluded.pending_fencing_token,
+                         pending_state_sig = excluded.pending_state_sig",
+                    rusqlite::params![p_idx, p_tok, pre_sig],
+                )
+                .map_err(|err| format!("cannot upsert raft_applied_cursor intent: {err}"))?;
+                Ok(())
+            },
+        )
     }
 
     /// Monotonically advance the durable `(applied_index, applied_fencing_token)`
@@ -311,25 +328,28 @@ impl Store {
         applied_index: u64,
         applied_fencing_token: u64,
     ) -> Result<(), String> {
-        let idx = i64::try_from(applied_index)
-            .map_err(|_| "raft applied_index exceeds i64".to_owned())?;
-        let tok = i64::try_from(applied_fencing_token)
-            .map_err(|_| "raft applied_fencing_token exceeds i64".to_owned())?;
-        self.with_raft_cursor_tx("write", |tx| {
-            tx.execute(
-                "INSERT INTO raft_applied_cursor (id, applied_index, applied_fencing_token, pending_index, pending_fencing_token, pending_state_sig)
-                 VALUES (1, ?1, ?2, NULL, NULL, NULL)
-                 ON CONFLICT(id) DO UPDATE SET
-                     applied_index = MAX(applied_index, excluded.applied_index),
-                     applied_fencing_token = MAX(applied_fencing_token, excluded.applied_fencing_token),
-                     pending_index = NULL,
-                     pending_fencing_token = NULL,
-                     pending_state_sig = NULL",
-                rusqlite::params![idx, tok],
-            )
-            .map_err(|err| format!("cannot upsert raft_applied_cursor: {err}"))?;
-            Ok(())
-        })
+        self.update_raft_cursor_pair(
+            "write",
+            "applied_index",
+            "applied_fencing_token",
+            applied_index,
+            applied_fencing_token,
+            |tx, idx, tok| {
+                tx.execute(
+                    "INSERT INTO raft_applied_cursor (id, applied_index, applied_fencing_token, pending_index, pending_fencing_token, pending_state_sig)
+                     VALUES (1, ?1, ?2, NULL, NULL, NULL)
+                     ON CONFLICT(id) DO UPDATE SET
+                         applied_index = MAX(applied_index, excluded.applied_index),
+                         applied_fencing_token = MAX(applied_fencing_token, excluded.applied_fencing_token),
+                         pending_index = NULL,
+                         pending_fencing_token = NULL,
+                         pending_state_sig = NULL",
+                    rusqlite::params![idx, tok],
+                )
+                .map_err(|err| format!("cannot upsert raft_applied_cursor: {err}"))?;
+                Ok(())
+            },
+        )
     }
 
     /// Reset `raft_applied_cursor` to `(0, 0)` during explicit `--cluster-bootstrap`

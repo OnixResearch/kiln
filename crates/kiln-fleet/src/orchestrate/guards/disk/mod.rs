@@ -85,12 +85,12 @@ impl ControlStore {
     /// # Errors
     /// Returns a diagnostic if locking or serialization fails.
     pub fn snapshot_bytes(&self) -> Result<Vec<u8>, String> {
-        let guard = self
-            .state
-            .lock()
-            .map_err(|_| "fleet controls state lock is poisoned".to_owned())?;
-        serde_json::to_vec(&*guard)
-            .map_err(|error| format!("cannot encode fleet controls snapshot: {error}"))
+        crate::base::snapshot_locked_json(
+            &self.state,
+            "fleet controls state",
+            "fleet controls",
+            |guard| guard,
+        )
     }
 
     /// Atomically replace persisted controls from a verified Raft snapshot.

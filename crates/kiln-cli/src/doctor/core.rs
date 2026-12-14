@@ -77,6 +77,22 @@ pub(crate) struct FactoryProbeFacts {
     pub(crate) fuse_device_present: bool,
 }
 
+fn resolve_path_candidates(overrides: &[Option<&Path>], defaults: &[&str]) -> Vec<PathBuf> {
+    let mut candidates = Vec::with_capacity(defaults.len() + overrides.len());
+    for raw in overrides.iter().copied().flatten() {
+        if !raw.as_os_str().is_empty() && !candidates.iter().any(|existing| existing == raw) {
+            candidates.push(raw.to_path_buf());
+        }
+    }
+    for default_path in defaults {
+        let candidate = PathBuf::from(default_path);
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    candidates
+}
+
 /// Purely build ordered, deduplicated Mantle store directory candidates from
 /// environment overrides (`KILN_MANTLE_STORE_DIR`, `KILN_MANTLE_STORE`) and
 /// standard host store paths (`/var/lib/kiln-mantle/store`, `/mantle/store`).
@@ -85,19 +101,7 @@ pub(crate) fn resolve_mantle_store_candidates(
     env_store_dir: Option<&Path>,
     env_store: Option<&Path>,
 ) -> Vec<PathBuf> {
-    let mut candidates = Vec::with_capacity(MANTLE_STORE_CANDIDATES.len() + 2);
-    for raw in [env_store_dir, env_store].into_iter().flatten() {
-        if !raw.as_os_str().is_empty() && !candidates.iter().any(|existing| existing == raw) {
-            candidates.push(raw.to_path_buf());
-        }
-    }
-    for default_path in MANTLE_STORE_CANDIDATES {
-        let candidate = PathBuf::from(default_path);
-        if !candidates.contains(&candidate) {
-            candidates.push(candidate);
-        }
-    }
-    candidates
+    resolve_path_candidates(&[env_store_dir, env_store], &MANTLE_STORE_CANDIDATES)
 }
 
 /// Purely select the active Mantle store prefix from ordered candidates using a
@@ -133,19 +137,10 @@ pub(crate) fn resolve_mantle_rust_cache_socket_candidates(
     env_socket: Option<&Path>,
     kiln_env_socket: Option<&Path>,
 ) -> Vec<PathBuf> {
-    let mut candidates = Vec::with_capacity(MANTLE_RUST_CACHE_SOCKET_CANDIDATES.len() + 2);
-    for raw in [env_socket, kiln_env_socket].into_iter().flatten() {
-        if !raw.as_os_str().is_empty() && !candidates.iter().any(|existing| existing == raw) {
-            candidates.push(raw.to_path_buf());
-        }
-    }
-    for default_path in MANTLE_RUST_CACHE_SOCKET_CANDIDATES {
-        let candidate = PathBuf::from(default_path);
-        if !candidates.contains(&candidate) {
-            candidates.push(candidate);
-        }
-    }
-    candidates
+    resolve_path_candidates(
+        &[env_socket, kiln_env_socket],
+        &MANTLE_RUST_CACHE_SOCKET_CANDIDATES,
+    )
 }
 
 /// Purely parse `kiln.mantle-cas-peers.v1` JSON and resolve candidate

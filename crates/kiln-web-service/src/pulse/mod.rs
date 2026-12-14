@@ -208,27 +208,10 @@ pub(crate) fn collect_pulse_snapshot(
 }
 
 fn encode_pulse_response(snapshot: &core::FleetPulseSnapshot) -> crate::engine::ApiResponse {
-    match serde_json::to_vec(snapshot) {
-        Ok(body) => crate::engine::ApiResponse {
-            status: 200,
-            content_type: "application/json",
-            body,
-            download_name: None,
-            headers: vec![("Cache-Control", "no-store".to_owned())],
-        },
-        Err(_) => crate::server::wire::framing::error_response(500, "cockpit_pulse_encode_failed"),
-    }
+    crate::encode_json_no_store_response(snapshot, "cockpit_pulse_encode_failed")
 }
 
-fn fetch_fleet_json(fleet: Option<&crate::fleet::Client>, path: &str) -> Option<serde_json::Value> {
-    fleet.and_then(|client| {
-        client
-            .call("GET", path, None)
-            .ok()
-            .filter(|reply| (200..300).contains(&reply.status))
-            .and_then(|reply| serde_json::from_slice(&reply.body).ok())
-    })
-}
+use crate::fetch_fleet_json;
 
 fn cas_online_map_from_mantle(
     mantle: &crate::mantle::core::MantleStatus,

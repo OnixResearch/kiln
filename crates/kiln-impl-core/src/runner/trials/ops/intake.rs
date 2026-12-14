@@ -54,6 +54,27 @@ impl super::super::AttemptLedger {
             .and_then(|attempt| attempt.handoff.as_ref())
     }
 
+    fn transition_single_phase(
+        &mut self,
+        identity: &crate::types::ContentId,
+        fence: u64,
+        now_ms: u64,
+        from: super::super::AttemptPhase,
+        to: super::super::AttemptPhase,
+        candidate: Option<&crate::types::ExternalRef>,
+    ) -> crate::types::CoreResult<()> {
+        self.require_phase(identity, fence, now_ms, &[from])?;
+        if let Some(candidate_ref) = candidate {
+            candidate_ref.validate()?;
+        }
+        let attempt = self.attempt_mut(identity)?;
+        if let Some(candidate_ref) = candidate {
+            attempt.candidate = Some(candidate_ref.clone());
+        }
+        attempt.phase = to;
+        Ok(())
+    }
+
     /// Record exactly one produced candidate.
     // r[impl kiln.implementation.attempt_states]
     pub fn produce_candidate(
@@ -63,17 +84,14 @@ impl super::super::AttemptLedger {
         now_ms: u64,
         candidate: &crate::types::ExternalRef,
     ) -> crate::types::CoreResult<()> {
-        self.require_phase(
+        self.transition_single_phase(
             identity,
             fence,
             now_ms,
-            &[super::super::AttemptPhase::Executing],
-        )?;
-        candidate.validate()?;
-        let attempt = self.attempt_mut(identity)?;
-        attempt.candidate = Some(candidate.clone());
-        attempt.phase = super::super::AttemptPhase::CandidateProduced;
-        Ok(())
+            super::super::AttemptPhase::Executing,
+            super::super::AttemptPhase::CandidateProduced,
+            Some(candidate),
+        )
     }
 
     /// Begin independent verification of the produced candidate.
@@ -84,15 +102,14 @@ impl super::super::AttemptLedger {
         fence: u64,
         now_ms: u64,
     ) -> crate::types::CoreResult<()> {
-        self.require_phase(
+        self.transition_single_phase(
             identity,
             fence,
             now_ms,
-            &[super::super::AttemptPhase::CandidateProduced],
-        )?;
-        let attempt = self.attempt_mut(identity)?;
-        attempt.phase = super::super::AttemptPhase::Verifying;
-        Ok(())
+            super::super::AttemptPhase::CandidateProduced,
+            super::super::AttemptPhase::Verifying,
+            None,
+        )
     }
 
     /// Record independent verification evidence and complete the attempt.

@@ -243,12 +243,12 @@ impl ProjectRegistry {
     /// # Errors
     /// Returns a diagnostic if locking or encoding fails.
     pub fn snapshot_overlay_bytes(&self) -> Result<Vec<u8>, String> {
-        let guard = self
-            .state
-            .lock()
-            .map_err(|_| "project registry lock is poisoned".to_owned())?;
-        serde_json::to_vec(&guard.overlay)
-            .map_err(|err| format!("cannot encode projects overlay snapshot: {err}"))
+        crate::base::snapshot_locked_json(
+            &self.state,
+            "project registry",
+            "projects overlay",
+            |guard| &guard.overlay,
+        )
     }
 
     /// Atomically replace the dynamic projects overlay from a verified Raft snapshot.

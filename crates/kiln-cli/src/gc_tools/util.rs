@@ -16,8 +16,20 @@ pub fn resolve_home_dir() -> Option<PathBuf> {
     resolve_home_dir_from(std::env::var_os("HOME"))
 }
 
-fn resolve_home_dir_from(home: Option<std::ffi::OsString>) -> Option<PathBuf> {
+pub(crate) fn resolve_home_dir_from(home: Option<std::ffi::OsString>) -> Option<PathBuf> {
     home.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+pub(crate) fn next_flag_value(
+    args: &[String],
+    i: &mut usize,
+    flag: &str,
+) -> Result<String, String> {
+    let Some(val) = args.get(i.saturating_add(1)) else {
+        return Err(format!("{flag} requires a value"));
+    };
+    *i = i.saturating_add(2);
+    Ok(val.clone())
 }
 
 /// Resolve the `vein` repository directory from explicit arg, `VEIN_DIR`,
@@ -60,15 +72,69 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Pure-Rust FIPS 180-4 SHA-256 returning lowercase 64-char hex.
 pub fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
-        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
-        0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
-        0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
-        0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
-        0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
-        0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
-        0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
-        0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
-        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
         0xc671_78f2,
     ];
 
@@ -214,7 +280,10 @@ pub fn verify_sha256_manifest(manifest_path: &Path, base_dir: Option<&Path>) -> 
         checked = checked.saturating_add(1);
     }
     if checked == 0 {
-        return Err(format!("empty sha256 manifest: {}", manifest_path.display()));
+        return Err(format!(
+            "empty sha256 manifest: {}",
+            manifest_path.display()
+        ));
     }
     Ok(())
 }
@@ -262,8 +331,7 @@ fn write_canonical_value(value: &Value, indent: usize, out: &mut String) {
                 out.push_str("{}");
                 return;
             }
-            let sorted: BTreeMap<&str, &Value> =
-                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            let sorted: BTreeMap<&str, &Value> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
             out.push_str("{\n");
             let child_indent = indent.saturating_add(2);
             let total = sorted.len();
@@ -293,7 +361,11 @@ fn push_spaces(out: &mut String, count: usize) {
     }
 }
 
-pub fn write_canonical_json_file(path: &Path, value: &Value, mode: Option<u32>) -> Result<(), String> {
+pub fn write_canonical_json_file(
+    path: &Path,
+    value: &Value,
+    mode: Option<u32>,
+) -> Result<(), String> {
     let encoded = canonical_json(value);
     match mode {
         Some(m) => write_file_with_mode(path, encoded.as_bytes(), m),
@@ -306,8 +378,7 @@ pub fn write_file_plain(path: &Path, content: &[u8]) -> Result<(), String> {
         fs::create_dir_all(parent)
             .map_err(|err| format!("failed to create parent dir for {}: {err}", path.display()))?;
     }
-    fs::write(path, content)
-        .map_err(|err| format!("failed to write {}: {err}", path.display()))
+    fs::write(path, content).map_err(|err| format!("failed to write {}: {err}", path.display()))
 }
 
 pub fn write_file_with_mode(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
@@ -327,9 +398,7 @@ pub fn write_file_with_mode(path: &Path, content: &[u8], mode: u32) -> Result<()
     file.write_all(content)
         .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
     let readonly = (mode & 0o222) == 0;
-    if readonly
-        && let Ok(meta) = fs::metadata(path)
-    {
+    if readonly && let Ok(meta) = fs::metadata(path) {
         let mut perms = meta.permissions();
         perms.set_readonly(true);
         fs::set_permissions(path, perms)
@@ -372,8 +441,12 @@ pub fn create_private_temp_dir(prefix: &str) -> Result<PathBuf, String> {
 
 /// Validate that a directory exists and is not a symlink, returning its canonical path.
 pub fn validate_owner_private_dir(path: &Path, _check_mode: bool) -> Result<PathBuf, String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|_| format!("invalid RUN_DIR (missing or unreadable): {}", path.display()))?;
+    let meta = fs::symlink_metadata(path).map_err(|_| {
+        format!(
+            "invalid RUN_DIR (missing or unreadable): {}",
+            path.display()
+        )
+    })?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(format!("invalid RUN_DIR: {}", path.display()));
     }
@@ -923,7 +996,10 @@ pub fn validate_vein_report_value(val: &Value, allow_empty_skip: bool) -> Result
 
 pub fn is_empty_vein_skip_object(obj: &Map<String, Value>) -> bool {
     obj.len() == 3
-        && obj.get("matches").and_then(Value::as_array).is_some_and(Vec::is_empty)
+        && obj
+            .get("matches")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
         && obj.get("scope").and_then(Value::as_str) == Some("no_touched_crates")
         && obj.get("skipped").and_then(Value::as_bool) == Some(true)
 }
@@ -951,7 +1027,10 @@ pub fn parse_cargo_test_summary(text: &str) -> CargoTestSummary {
         let Some(pos) = line.find(needle) else {
             continue;
         };
-        let rest = line.get(pos.saturating_add(needle.len())..).unwrap_or("").trim_start();
+        let rest = line
+            .get(pos.saturating_add(needle.len())..)
+            .unwrap_or("")
+            .trim_start();
         let (is_ok, after_status) = if let Some(r) = rest.strip_prefix("ok.") {
             (true, r)
         } else if let Some(r) = rest.strip_prefix("FAILED.") {
@@ -1128,7 +1207,10 @@ pub fn remove_allocated_worktree(
             } else {
                 String::from("git worktree remove failed")
             };
-            eprintln!("error: git worktree remove failed for {}: {msg}", rp.display());
+            eprintln!(
+                "error: git worktree remove failed for {}: {msg}",
+                rp.display()
+            );
             Some(format!("worktree_remove_failed:{wt_str}:{msg}"))
         }
         Err(err) => {
@@ -1171,8 +1253,7 @@ pub fn derive_affected_crates_from_paths(
 }
 
 pub fn copy_with_mode(src: &Path, dst: &Path, mode: u32) -> Result<(), String> {
-    let bytes =
-        fs::read(src).map_err(|err| format!("failed to read {}: {err}", src.display()))?;
+    let bytes = fs::read(src).map_err(|err| format!("failed to read {}: {err}", src.display()))?;
     write_file_with_mode(dst, &bytes, mode)
 }
 
@@ -1231,10 +1312,7 @@ pub fn resolve_jj_commit_id(repo: &Path, rev: &str) -> Result<String, String> {
         .map(str::trim)
         .filter(|s| !s.is_empty());
     if rc != 0 {
-        return Err(format!(
-            "failed to resolve {rev} via jj: {}",
-            stderr.trim()
-        ));
+        return Err(format!("failed to resolve {rev} via jj: {}", stderr.trim()));
     }
     first
         .map(str::to_owned)
@@ -1247,7 +1325,9 @@ pub fn tool_command(tool: &Path) -> Command {
     if let Ok(mut file) = fs::File::open(tool) {
         let mut head = [0u8; 32];
         if let Ok(n) = std::io::Read::read(&mut file, &mut head)
-            && head.get(..n).is_some_and(|s| s.starts_with(b"#!/usr/bin/env nu"))
+            && head
+                .get(..n)
+                .is_some_and(|s| s.starts_with(b"#!/usr/bin/env nu"))
         {
             let mut cmd = Command::new("nu");
             cmd.arg(tool);
@@ -1257,7 +1337,11 @@ pub fn tool_command(tool: &Path) -> Command {
     Command::new(tool)
 }
 
-pub fn run_cmd_capture(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<(i32, String, String), String> {
+pub fn run_cmd_capture(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+) -> Result<(i32, String, String), String> {
     let mut cmd = Command::new(program);
     cmd.args(args);
     if let Some(dir) = cwd {
@@ -1295,7 +1379,10 @@ mod tests {
     #[test]
     fn iso8601_validation_and_formatting() {
         assert_eq!(format_unix_secs_iso8601(0), "1970-01-01T00:00:00Z");
-        assert_eq!(format_unix_secs_iso8601(1_796_599_200), "2026-12-06T23:20:00Z");
+        assert_eq!(
+            format_unix_secs_iso8601(1_796_599_200),
+            "2026-12-06T23:20:00Z"
+        );
         assert!(is_valid_iso8601_utc("2026-12-06T00:00:00Z"));
         assert!(is_valid_iso8601_utc("2024-02-29T23:59:59.123456+00:00"));
         assert!(!is_valid_iso8601_utc("2026-02-29T00:00:00Z"));

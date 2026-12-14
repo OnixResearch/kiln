@@ -2,7 +2,7 @@
 //! byte-identical replay of documents written before hunk markers.
 use super::*;
 use alloc::string::ToString;
-use alloc::{format, vec};
+use alloc::vec;
 
 fn base_facts() -> Facts {
     Facts {
@@ -55,19 +55,7 @@ fn hunks(items: &[(&str, &str)]) -> Option<Vec<HunkFact>> {
     )
 }
 
-fn send(
-    state: &mut ReviewState,
-    facts: &mut Facts,
-    actor: &str,
-    mut command: Command,
-) -> ReviewResult<()> {
-    facts.now_ms += 1;
-    facts.event_id = format!("event-{}", facts.now_ms);
-    if let Command::Create { revision, .. } | Command::Upload { revision, .. } = &mut command {
-        revision.created_ms = facts.now_ms;
-    }
-    apply(state, actor, command, facts)
-}
+use super::test_send as send;
 
 fn revision(id: &str, number: u32, commit: &str, files: &[&str]) -> Revision {
     Revision {
@@ -118,6 +106,33 @@ fn change_state() -> ReviewResult<(ReviewState, Facts)> {
     Ok((state, facts))
 }
 
+fn mark_review_target(
+    state: &mut ReviewState,
+    facts: &mut Facts,
+    actor: &str,
+    revision: &str,
+    file: &str,
+    hunk_digest: Option<&str>,
+    reviewed: bool,
+) -> ReviewResult<()> {
+    let command = match hunk_digest {
+        Some(digest) => Command::MarkHunk {
+            change: "c".into(),
+            expected_revision: revision.into(),
+            file: file.into(),
+            hunk_digest: digest.into(),
+            reviewed,
+        },
+        None => Command::MarkReviewed {
+            change: "c".into(),
+            expected_revision: revision.into(),
+            file: file.into(),
+            reviewed,
+        },
+    };
+    send(state, facts, actor, command)
+}
+
 fn mark_file(
     state: &mut ReviewState,
     facts: &mut Facts,
@@ -126,17 +141,7 @@ fn mark_file(
     file: &str,
     reviewed: bool,
 ) -> ReviewResult<()> {
-    send(
-        state,
-        facts,
-        actor,
-        Command::MarkReviewed {
-            change: "c".into(),
-            expected_revision: revision.into(),
-            file: file.into(),
-            reviewed,
-        },
-    )
+    mark_review_target(state, facts, actor, revision, file, None, reviewed)
 }
 
 fn mark_hunk(
@@ -147,18 +152,7 @@ fn mark_hunk(
     digest: &str,
     reviewed: bool,
 ) -> ReviewResult<()> {
-    send(
-        state,
-        facts,
-        actor,
-        Command::MarkHunk {
-            change: "c".into(),
-            expected_revision: "c-r1".into(),
-            file: file.into(),
-            hunk_digest: digest.into(),
-            reviewed,
-        },
-    )
+    mark_review_target(state, facts, actor, "c-r1", file, Some(digest), reviewed)
 }
 
 fn viewed(state: &ReviewState, actor: &str) -> Vec<(String, String, String)> {

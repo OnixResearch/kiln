@@ -54,26 +54,42 @@ fn admit_source_status_plan_with(
     encode_source_status_plan(plan)
 }
 
-fn encode_source_status_plan(
-    plan: &super::model::SourceStatusPlan,
+fn encode_source_status(
+    fields: &[&str],
+    work_revision: u64,
+    fence: u64,
+    observed_revision: u64,
+    source: &crate::SourceRef,
 ) -> crate::types::CoreResult<crate::types::ContentId> {
     let mut bytes = alloc::vec::Vec::new();
     super::codec::push_str_into(&mut bytes, super::model::SOURCE_STATUS_SCHEMA)?;
-    for value in [
-        plan.work_identity.as_str(),
-        plan.attempt.as_str(),
-        plan.integration.as_str(),
-    ] {
+    for value in fields {
         super::codec::push_str_into(&mut bytes, value)?;
     }
-    bytes.extend_from_slice(&plan.work_revision.to_be_bytes());
-    bytes.extend_from_slice(&plan.fence.to_be_bytes());
-    bytes.extend_from_slice(&plan.expected_observed_revision.to_be_bytes());
-    super::codec::push_str_into(&mut bytes, plan.source.kind.as_str())?;
-    super::push_external(&mut bytes, &plan.source.source)?;
-    super::codec::push_str_into(&mut bytes, &plan.source.native_id)?;
-    super::codec::push_str_into(&mut bytes, plan.source.version.as_str())?;
+    bytes.extend_from_slice(&work_revision.to_be_bytes());
+    bytes.extend_from_slice(&fence.to_be_bytes());
+    bytes.extend_from_slice(&observed_revision.to_be_bytes());
+    super::codec::push_str_into(&mut bytes, source.kind.as_str())?;
+    super::push_external(&mut bytes, &source.source)?;
+    super::codec::push_str_into(&mut bytes, &source.native_id)?;
+    super::codec::push_str_into(&mut bytes, source.version.as_str())?;
     crate::content_identity(&bytes)
+}
+
+fn encode_source_status_plan(
+    plan: &super::model::SourceStatusPlan,
+) -> crate::types::CoreResult<crate::types::ContentId> {
+    encode_source_status(
+        &[
+            plan.work_identity.as_str(),
+            plan.attempt.as_str(),
+            plan.integration.as_str(),
+        ],
+        plan.work_revision,
+        plan.fence,
+        plan.expected_observed_revision,
+        &plan.source,
+    )
 }
 
 /// Admit the independently observed closed source state.
@@ -112,23 +128,17 @@ fn encode_source_status_receipt(
     plan_identity: &crate::types::ContentId,
     receipt: &super::model::SourceStatusReceipt,
 ) -> crate::types::CoreResult<crate::types::ContentId> {
-    let mut bytes = alloc::vec::Vec::new();
-    super::codec::push_str_into(&mut bytes, super::model::SOURCE_STATUS_SCHEMA)?;
-    for value in [
-        plan_identity.as_str(),
-        receipt.work_identity.as_str(),
-        receipt.attempt.as_str(),
-        receipt.integration.as_str(),
-        receipt.state.as_str(),
-    ] {
-        super::codec::push_str_into(&mut bytes, value)?;
-    }
-    bytes.extend_from_slice(&receipt.work_revision.to_be_bytes());
-    bytes.extend_from_slice(&receipt.fence.to_be_bytes());
-    bytes.extend_from_slice(&receipt.observed_revision.to_be_bytes());
-    super::codec::push_str_into(&mut bytes, receipt.source.kind.as_str())?;
-    super::push_external(&mut bytes, &receipt.source.source)?;
-    super::codec::push_str_into(&mut bytes, &receipt.source.native_id)?;
-    super::codec::push_str_into(&mut bytes, receipt.source.version.as_str())?;
-    crate::content_identity(&bytes)
+    encode_source_status(
+        &[
+            plan_identity.as_str(),
+            receipt.work_identity.as_str(),
+            receipt.attempt.as_str(),
+            receipt.integration.as_str(),
+            receipt.state.as_str(),
+        ],
+        receipt.work_revision,
+        receipt.fence,
+        receipt.observed_revision,
+        &receipt.source,
+    )
 }

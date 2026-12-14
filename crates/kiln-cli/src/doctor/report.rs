@@ -62,20 +62,4 @@ pub(crate) fn check_tool_availability(
     checks
 }
 
-fn find_sibling_or_path(
-    context: &crate::runtime::ProcessContext,
-    binary_name: &str,
-) -> Option<std::path::PathBuf> {
-    for candidate in
-        crate::dispatch::resolve_sibling_candidates(context.current_exe.as_deref(), binary_name)
-    {
-        if candidate.components().count() > 1 {
-            if crate::runtime::is_executable_file(&candidate) {
-                return Some(candidate);
-            }
-        } else if let Some(found) = context.find_executable_on_path(binary_name) {
-            return Some(found);
-        }
-    }
-    None
-}
+use super::find_tool as find_sibling_or_path;

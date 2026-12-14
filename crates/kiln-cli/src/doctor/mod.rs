@@ -368,7 +368,7 @@ fn probe_single_cas_http_target(
     core::parse_cas_health_response(&response)
 }
 
-fn find_tool(
+pub(super) fn find_tool(
     context: &crate::runtime::ProcessContext,
     binary_name: &str,
 ) -> Option<std::path::PathBuf> {

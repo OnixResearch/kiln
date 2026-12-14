@@ -85,22 +85,21 @@ pub(super) fn validated_window_capture_query(raw: &str) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("&"))
 }
 
-pub(super) fn validated_graph_query(raw: &str) -> Option<String> {
+fn validated_u64_query(raw: &str, expected_key: &str) -> Option<String> {
     let (key, value) = raw.split_once('=')?;
-    if key != "up_to_seq" || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+    if key != expected_key || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let parsed = value.parse::<u64>().ok()?;
-    Some(format!("up_to_seq={parsed}"))
+    Some(format!("{expected_key}={parsed}"))
+}
+
+pub(super) fn validated_graph_query(raw: &str) -> Option<String> {
+    validated_u64_query(raw, "up_to_seq")
 }
 
 pub(super) fn validated_rollout_status_query(raw: &str) -> Option<String> {
-    let (key, value) = raw.split_once('=')?;
-    if key != "since_seq" || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let parsed = value.parse::<u64>().ok()?;
-    Some(format!("since_seq={parsed}"))
+    validated_u64_query(raw, "since_seq")
 }
 
 pub(super) fn validated_board_query(raw: &str) -> Option<String> {

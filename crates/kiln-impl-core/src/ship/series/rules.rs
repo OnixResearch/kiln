@@ -89,11 +89,10 @@ pub fn layer_branch(
     attempt: &crate::types::ContentId,
     position: u32,
 ) -> alloc::string::String {
-    let mut hash = blake3::Hasher::new();
-    hash.update(super::model::BRANCH_DOMAIN);
-    hash.update(work.as_str().as_bytes());
-    hash.update(attempt.as_str().as_bytes());
-    alloc::format!("kiln/stack-{}-{position}", hash.finalize().to_hex())
+    alloc::format!(
+        "kiln/stack-{}-{position}",
+        crate::derived_branch_hash(super::model::BRANCH_DOMAIN, work, attempt)
+    )
 }
 
 /// Admit a stack plan for an exactly verified attempt: every layer, its

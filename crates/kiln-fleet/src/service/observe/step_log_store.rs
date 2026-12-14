@@ -381,17 +381,15 @@ impl StepLogStore {
         Ok(())
     }
 
-    /// Redact and append raw builder output; never waits on readers.
-    pub fn append(
+    fn mutate_and_publish(
         &self,
         key: &StepLogKey,
-        channel: LogChannel,
-        raw: &[u8],
+        op: impl FnOnce(&mut StepLogBook) -> Result<AppendReceipt, StepLogError>,
     ) -> Result<AppendReceipt, StepLogError> {
         let receipt = {
             let mut guard = self.lock();
             let prev_seq = guard.book.next_sequence(key)?;
-            let receipt = append_newline_aligned(&mut guard.book, key, channel, raw)?;
+            let receipt = op(&mut guard.book)?;
             if receipt.chunks > 0 {
                 persist_new_chunks(&mut guard, key, prev_seq)?;
             }
@@ -403,25 +401,23 @@ impl StepLogStore {
         Ok(receipt)
     }
 
+    /// Redact and append raw builder output; never waits on readers.
+    pub fn append(
+        &self,
+        key: &StepLogKey,
+        channel: LogChannel,
+        raw: &[u8],
+    ) -> Result<AppendReceipt, StepLogError> {
+        self.mutate_and_publish(key, |book| append_newline_aligned(book, key, channel, raw))
+    }
+
     /// Release a channel's buffered partial line.
     pub fn flush(
         &self,
         key: &StepLogKey,
         channel: LogChannel,
     ) -> Result<AppendReceipt, StepLogError> {
-        let receipt = {
-            let mut guard = self.lock();
-            let prev_seq = guard.book.next_sequence(key)?;
-            let receipt = guard.book.flush(key, channel)?;
-            if receipt.chunks > 0 {
-                persist_new_chunks(&mut guard, key, prev_seq)?;
-            }
-            receipt
-        };
-        if receipt.chunks > 0 {
-            self.publish();
-        }
-        Ok(receipt)
+        self.mutate_and_publish(key, |book| book.flush(key, channel))
     }
 
     /// Flush every channel and seal the step.

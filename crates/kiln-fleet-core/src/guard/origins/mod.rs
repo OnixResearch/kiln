@@ -25,8 +25,6 @@ pub const MAX_GIT_AI_ENTRIES_PER_FILE: usize = 1024;
 pub const MAX_GIT_AI_RANGES_PER_ENTRY: usize = 4096;
 pub const MAX_GIT_AI_PATH_BYTES: usize = 1024;
 pub const MAX_GIT_AI_HASH_BYTES: usize = 128;
-const GIT_SHA1_HEX_LEN: usize = 40;
-const GIT_SHA256_HEX_LEN: usize = 64;
 
 /// A single 1-based line number or inclusive line span (`start-end`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -110,9 +108,4 @@ impl GitAiNoteError {
     }
 }
 
-pub(super) fn is_commit_sha(value: &str) -> bool {
-    matches!(value.len(), GIT_SHA1_HEX_LEN | GIT_SHA256_HEX_LEN)
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
+pub(super) use crate::support::is_lowercase_commit_hex as is_commit_sha;

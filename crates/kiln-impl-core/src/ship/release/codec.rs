@@ -6,24 +6,12 @@ pub fn branch_for(
     work: &crate::types::ContentId,
     attempt: &crate::types::ContentId,
 ) -> alloc::string::String {
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"kiln.implementation-branch.v1\0");
-    hash.update(work.as_str().as_bytes());
-    hash.update(attempt.as_str().as_bytes());
-    alloc::format!("kiln/impl-{}", hash.finalize().to_hex())
+    alloc::format!(
+        "kiln/impl-{}",
+        crate::derived_branch_hash(b"kiln.implementation-branch.v1\0", work, attempt)
+    )
 }
 
+pub(super) use crate::is_git_commit_ref as is_commit_identity;
 pub(super) use crate::push_str as push_str_into;
-
-pub(super) fn is_commit_identity(reference: &crate::types::ExternalRef) -> bool {
-    reference.provider_namespace.as_str() == "git"
-        && reference.native_kind.as_str() == "commit"
-        && matches!(reference.native_id.as_str().len(), 40 | 64)
-        && reference
-            .native_id
-            .as_str()
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit())
-}
-
 pub(super) use crate::refusal;

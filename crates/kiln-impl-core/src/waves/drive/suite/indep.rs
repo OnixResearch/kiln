@@ -22,37 +22,37 @@ pub(super) fn assert_selected(
     assert_eq!(evaluation.decision.member.as_deref(), Some(member));
 }
 
+fn assert_wait_hold<'a>(
+    evaluation: &'a crate::waves::drive::schema::CampaignEvaluation,
+    member: &str,
+    expected_reason: &str,
+) -> &'a crate::waves::drive::schema::CampaignDecision {
+    let hold = hold_of(evaluation, member);
+    assert_eq!(
+        hold.operation,
+        crate::waves::drive::schema::CampaignOperation::Wait
+    );
+    assert!(hold.reason.contains(expected_reason), "{}", hold.reason);
+    hold
+}
+
 pub(super) fn assert_review_wait(
     evaluation: &crate::waves::drive::schema::CampaignEvaluation,
     member: &str,
 ) {
-    let review = hold_of(evaluation, member);
-    assert_eq!(
-        review.operation,
-        crate::waves::drive::schema::CampaignOperation::Wait
-    );
+    let review = assert_wait_hold(evaluation, member, "outstanding");
     assert_eq!(review.owner.as_deref(), Some("review-owner"));
     assert_eq!(
         review.effect_intent,
         Some(crate::waves::drive::suite::fixtures::digest('e'))
     );
-    assert!(review.reason.contains("outstanding"), "{}", review.reason);
 }
 
 pub(super) fn assert_dependency_wait(
     evaluation: &crate::waves::drive::schema::CampaignEvaluation,
     member: &str,
 ) {
-    let dependent = hold_of(evaluation, member);
-    assert_eq!(
-        dependent.operation,
-        crate::waves::drive::schema::CampaignOperation::Wait
-    );
-    assert!(
-        dependent.reason.contains("dependency"),
-        "{}",
-        dependent.reason
-    );
+    assert_wait_hold(evaluation, member, "dependency");
 }
 
 #[test]

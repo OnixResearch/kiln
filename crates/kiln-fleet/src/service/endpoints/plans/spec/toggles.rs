@@ -51,12 +51,28 @@ fn post_and_inspect_machine(
     (machines, snapshot)
 }
 
+fn assert_machine_pause_transition(
+    service: &crate::gateway::core::Service,
+    path: &str,
+    payload: serde_json::Value,
+    at_ms: u64,
+    expected_draining: bool,
+) -> (crate::http::Response, crate::http::Response) {
+    let (machines, snapshot) = post_and_inspect_machine(service, path, payload, at_ms);
+    assert_eq!(
+        machines.body.pointer("/machines/0/draining"),
+        Some(&serde_json::json!(expected_draining))
+    );
+    (machines, snapshot)
+}
+
 fn assert_paused_state(service: &crate::gateway::core::Service) {
-    let (m_paused, s_paused) = post_and_inspect_machine(
+    let (m_paused, s_paused) = assert_machine_pause_transition(
         service,
         "/v1/machines/britton-desktop/pause",
         serde_json::json!({ "reason": "kernel upgrade" }),
         2_000,
+        true,
     );
     assert_eq!(
         m_paused.body.pointer("/machines/0/pause/Paused/reason"),
@@ -70,27 +86,20 @@ fn assert_paused_state(service: &crate::gateway::core::Service) {
         s_paused.body.pointer("/machines/machines/0/pause"),
         s_paused.body.pointer("/scheduling/pauses/britton-desktop")
     );
-    assert_eq!(
-        m_paused.body.pointer("/machines/0/draining"),
-        Some(&serde_json::json!(true))
-    );
 }
 
 fn assert_resumed_state(service: &crate::gateway::core::Service) {
-    let (m_resumed, s_resumed) = post_and_inspect_machine(
+    let (m_resumed, s_resumed) = assert_machine_pause_transition(
         service,
         "/v1/machines/britton-desktop/resume",
         serde_json::json!({}),
         3_000,
+        false,
     );
     assert_eq!(m_resumed.body.pointer("/machines/0/pause"), None);
     assert_eq!(
         s_resumed.body.pointer("/scheduling/pauses/britton-desktop"),
         Some(&serde_json::json!("Active"))
-    );
-    assert_eq!(
-        m_resumed.body.pointer("/machines/0/draining"),
-        Some(&serde_json::json!(false))
     );
 }
 

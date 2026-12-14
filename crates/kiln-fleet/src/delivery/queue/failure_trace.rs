@@ -103,37 +103,53 @@ fn wrap_single_event_failure_trace(
     })
 }
 
+fn build_sanitized_single_event_trace<const N: usize>(
+    category: &str,
+    raw_repository: &str,
+    raw_host: &str,
+    at_ms: u64,
+    fields: [(&str, usize, &str); N],
+    build_kind: impl FnOnce(&[String; N]) -> serde_json::Value,
+) -> serde_json::Value {
+    let repository = sanitize_repository(raw_repository);
+    let host = sanitize_host(raw_host, "unknown-host");
+    let sanitized =
+        fields.map(|(value, max_len, fallback)| sanitize_text(value, max_len, fallback));
+    let kind = build_kind(&sanitized);
+    let key_refs: Vec<&str> = sanitized.iter().map(String::as_str).collect();
+    wrap_single_event_failure_trace(category, repository, host, &key_refs, at_ms, kind)
+}
+
 /// Build a bounded `kiln.failure-trace.v1` JSON record for a terminal claim conflict
 /// or orphan race observed during dispatch acquisition.
 #[must_use]
 pub fn build_claim_conflict_failure_trace(
     input: &ClaimConflictTraceInput<'_>,
 ) -> serde_json::Value {
-    let repository = sanitize_repository(input.repository);
-    let host = sanitize_host(input.host, "unknown-host");
-    let scope = sanitize_text(input.scope, MAX_FAILURE_TRACE_PATH_LEN, "unknown-scope");
-    let holder = sanitize_text(input.holder, MAX_FAILURE_TRACE_ID_LEN, "unknown-holder");
-    let competing_holder = sanitize_text(
-        input.competing_holder,
-        MAX_FAILURE_TRACE_ID_LEN,
-        "unknown-competitor",
-    );
-    let fence = input.fence.max(1);
-    let kind = serde_json::json!({
-        "type": "claim_conflict_orphan_race",
-        "scope": scope,
-        "holder": holder,
-        "competing_holder": competing_holder,
-        "fence": fence,
-        "orphaned": input.orphaned,
-    });
-    wrap_single_event_failure_trace(
+    build_sanitized_single_event_trace(
         "claim_conflict",
-        repository,
-        host,
-        &[&scope, &holder, &competing_holder],
+        input.repository,
+        input.host,
         input.at_ms,
-        kind,
+        [
+            (input.scope, MAX_FAILURE_TRACE_PATH_LEN, "unknown-scope"),
+            (input.holder, MAX_FAILURE_TRACE_ID_LEN, "unknown-holder"),
+            (
+                input.competing_holder,
+                MAX_FAILURE_TRACE_ID_LEN,
+                "unknown-competitor",
+            ),
+        ],
+        |[scope, holder, competing_holder]| {
+            serde_json::json!({
+                "type": "claim_conflict_orphan_race",
+                "scope": scope,
+                "holder": holder,
+                "competing_holder": competing_holder,
+                "fence": input.fence.max(1),
+                "orphaned": input.orphaned,
+            })
+        },
     )
 }
 
@@ -141,30 +157,29 @@ pub fn build_claim_conflict_failure_trace(
 /// dispatch failure / lease abandonment.
 #[must_use]
 pub fn build_attempt_failure_trace(input: &AttemptFailureTraceInput<'_>) -> serde_json::Value {
-    let repository = sanitize_repository(input.repository);
-    let host = sanitize_host(input.host, "unknown-host");
-    let attempt_id = sanitize_text(
-        input.attempt_id,
-        MAX_FAILURE_TRACE_ID_LEN,
-        "unknown-attempt",
-    );
-    let work_id = sanitize_text(input.work_id, MAX_FAILURE_TRACE_ID_LEN, "unknown-work");
-    let holder = sanitize_text(input.holder, MAX_FAILURE_TRACE_ID_LEN, "unknown-holder");
-    let lease_expired_by_ms = input.lease_expired_by_ms.max(1);
-    let kind = serde_json::json!({
-        "type": "attempt_lease_expiry",
-        "attempt_id": attempt_id,
-        "work_id": work_id,
-        "holder": holder,
-        "lease_expired_by_ms": lease_expired_by_ms,
-    });
-    wrap_single_event_failure_trace(
+    build_sanitized_single_event_trace(
         "attempt_failure",
-        repository,
-        host,
-        &[&attempt_id, &work_id, &holder],
+        input.repository,
+        input.host,
         input.at_ms,
-        kind,
+        [
+            (
+                input.attempt_id,
+                MAX_FAILURE_TRACE_ID_LEN,
+                "unknown-attempt",
+            ),
+            (input.work_id, MAX_FAILURE_TRACE_ID_LEN, "unknown-work"),
+            (input.holder, MAX_FAILURE_TRACE_ID_LEN, "unknown-holder"),
+        ],
+        |[attempt_id, work_id, holder]| {
+            serde_json::json!({
+                "type": "attempt_lease_expiry",
+                "attempt_id": attempt_id,
+                "work_id": work_id,
+                "holder": holder,
+                "lease_expired_by_ms": input.lease_expired_by_ms.max(1),
+            })
+        },
     )
 }
 

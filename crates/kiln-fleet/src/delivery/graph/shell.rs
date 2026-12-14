@@ -80,12 +80,13 @@ pub fn build_cairn_agent_command(
     checkout: &std::path::Path,
 ) -> Result<Vec<String>, super::fault::CairnDagError> {
     let kind_str = super::topo::validate_cairn_agent_kind(Some(agent_kind))?;
-    let kind = kiln_fleet_core::action_witnesses::CairnAgentKind::parse(kind_str).ok_or_else(
-        || super::fault::CairnDagError::InvalidInput {
-            code: "cairn_dag_agent_invalid",
-            message: format!("unsupported agent kind {kind_str:?}"),
-        },
-    )?;
+    let kind =
+        kiln_fleet_core::action_witnesses::CairnAgentKind::parse(kind_str).ok_or_else(|| {
+            super::fault::CairnDagError::InvalidInput {
+                code: "cairn_dag_agent_invalid",
+                message: format!("unsupported agent kind {kind_str:?}"),
+            }
+        })?;
     let canonical_repo = crate::projects::validate_repo_name(repository).map_err(|msg| {
         super::fault::CairnDagError::InvalidInput {
             code: "cairn_dag_repository_invalid",
@@ -135,6 +136,24 @@ pub fn build_cairn_agent_command(
 ///
 /// Rejects archived changes, proposal-only drafts, and changes whose task
 /// checklist is already 100% complete (`cairn_change_tasks_complete`).
+const fn to_wire_stage(
+    stage: crate::cairn_lifecycle::CairnStage,
+) -> kiln_fleet_core::wire_types::CairnStage {
+    match stage {
+        crate::cairn_lifecycle::CairnStage::Proposal => {
+            kiln_fleet_core::wire_types::CairnStage::Proposal
+        }
+        crate::cairn_lifecycle::CairnStage::Design => {
+            kiln_fleet_core::wire_types::CairnStage::Design
+        }
+        crate::cairn_lifecycle::CairnStage::Tasks => kiln_fleet_core::wire_types::CairnStage::Tasks,
+        crate::cairn_lifecycle::CairnStage::Ready => kiln_fleet_core::wire_types::CairnStage::Ready,
+        crate::cairn_lifecycle::CairnStage::Archived => {
+            kiln_fleet_core::wire_types::CairnStage::Archived
+        }
+    }
+}
+
 #[must_use]
 pub const fn is_cairn_change_eligible(
     stage: crate::cairn_lifecycle::CairnStage,
@@ -142,17 +161,12 @@ pub const fn is_cairn_change_eligible(
     task_total: u32,
     include_incomplete: bool,
 ) -> bool {
-    if kiln_fleet_core::cairn_dag::cairn_change_tasks_complete(task_done, task_total) {
-        return false;
-    }
-    match stage {
-        crate::cairn_lifecycle::CairnStage::Ready => true,
-        crate::cairn_lifecycle::CairnStage::Tasks | crate::cairn_lifecycle::CairnStage::Design => {
-            include_incomplete
-        }
-        crate::cairn_lifecycle::CairnStage::Proposal
-        | crate::cairn_lifecycle::CairnStage::Archived => false,
-    }
+    kiln_fleet_core::cairn_dag::is_cairn_change_eligible_for_import(
+        to_wire_stage(stage),
+        task_done,
+        task_total,
+        include_incomplete,
+    )
 }
 
 /// Convert [`crate::cairn_lifecycle::CairnStage`] to its canonical snake_case wire string.
@@ -246,9 +260,7 @@ pub fn select_canonical_checkout_rev(
     origin_main: Option<String>,
     head_is_ancestor_of_origin_main: bool,
 ) -> String {
-    if head_is_ancestor_of_origin_main
-        && let Some(rev) = origin_main
-    {
+    if head_is_ancestor_of_origin_main && let Some(rev) = origin_main {
         rev
     } else {
         head

@@ -50,13 +50,7 @@ fn read_all_stdin() -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-fn next_arg(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
-    let Some(val) = args.get(i.saturating_add(1)) else {
-        return Err(format!("{flag} requires a value"));
-    };
-    *i = i.saturating_add(2);
-    Ok(val.clone())
-}
+use super::util::next_flag_value as next_arg;
 
 fn parse_single_flag_opt(args: &[String], flag: &str) -> Result<Option<String>, String> {
     let eq_prefix = format!("{flag}=");
@@ -131,8 +125,7 @@ pub fn kv_extract_from_str(args: &[String], raw_stdin: &str) -> Result<String, S
     }
 
     if let Some(jf) = json_file {
-        let raw = fs::read_to_string(&jf)
-            .map_err(|err| format!("failed to read {jf}: {err}"))?;
+        let raw = fs::read_to_string(&jf).map_err(|err| format!("failed to read {jf}: {err}"))?;
         let doc: Value =
             serde_json::from_str(&raw).map_err(|err| format!("invalid JSON in {jf}: {err}"))?;
         let Some(obj) = doc.as_object() else {
@@ -176,7 +169,9 @@ pub fn kv_extract_from_str(args: &[String], raw_stdin: &str) -> Result<String, S
 
     let selected_texts: Vec<String> = if let Some(ref arm_name) = arm {
         let Some(ref arms_map) = parsed_arms else {
-            return Err(format!("expected merge JSON payload for --arm {arm_name:?}"));
+            return Err(format!(
+                "expected merge JSON payload for --arm {arm_name:?}"
+            ));
         };
         match arms_map.get(arm_name) {
             Some(v) => vec![v.clone()],
@@ -260,9 +255,9 @@ fn cmd_json_write(args: &[String]) -> i32 {
             out_path = Some(v.to_owned());
             i = i.saturating_add(1);
         } else if arg == "--mode" {
-            match next_arg(args, &mut i, "--mode")
-                .and_then(|s| u32::from_str_radix(&s, 8).map_err(|_| format!("invalid octal mode: {s}")))
-            {
+            match next_arg(args, &mut i, "--mode").and_then(|s| {
+                u32::from_str_radix(&s, 8).map_err(|_| format!("invalid octal mode: {s}"))
+            }) {
                 Ok(m) => mode = Some(m),
                 Err(err) => {
                     eprintln!("kiln-wf json-write: {err}");
@@ -600,11 +595,9 @@ pub fn run(args: &[String]) -> i32 {
             parse_single_flag_opt(rest, "--vein-bin"),
             parse_single_flag_opt(rest, "--vein-dir"),
         ) {
-            (Ok(vein), Ok(vein_dir)) => wf_vein_org::vein_org_scan(
-                vein.as_deref(),
-                vein_dir.as_deref(),
-                &read_all_stdin(),
-            ),
+            (Ok(vein), Ok(vein_dir)) => {
+                wf_vein_org::vein_org_scan(vein.as_deref(), vein_dir.as_deref(), &read_all_stdin())
+            }
             (Err(err), _) | (_, Err(err)) => {
                 eprintln!("kiln-wf vein-org-scan: {err}");
                 2
@@ -643,7 +636,12 @@ mod tests {
     #[test]
     fn kv_extract_handles_plain_kv_merge_json_and_json_file() -> Result<(), String> {
         let out = kv_extract_from_str(
-            &["--key".into(), "RUN_DIR".into(), "--key".into(), "VEIN_BIN".into()],
+            &[
+                "--key".into(),
+                "RUN_DIR".into(),
+                "--key".into(),
+                "VEIN_BIN".into(),
+            ],
             "RUN_DIR=/tmp/x\nVEIN_BIN=/usr/bin/vein\n",
         )?;
         assert_eq!(out, "/tmp/x\t/usr/bin/vein\n");
@@ -702,8 +700,11 @@ mod tests {
     fn toml_pkg_and_vein_validate_work() -> Result<(), String> {
         let tmp = create_private_temp_dir("kiln-wf-toml-test.")?;
         let cargo_toml = tmp.join("Cargo.toml");
-        fs::write(&cargo_toml, "[package]\nname = \"onix-kiln-cli\"\nversion = \"0.1.0\"\n")
-            .map_err(|e| e.to_string())?;
+        fs::write(
+            &cargo_toml,
+            "[package]\nname = \"onix-kiln-cli\"\nversion = \"0.1.0\"\n",
+        )
+        .map_err(|e| e.to_string())?;
         assert_eq!(extract_toml_pkg_name(&cargo_toml)?, "onix-kiln-cli");
 
         let ok_report = tmp.join("ok.json");
@@ -713,7 +714,10 @@ mod tests {
         )
         .map_err(|e| e.to_string())?;
         assert_eq!(
-            run(&["vein-validate".into(), ok_report.to_string_lossy().into_owned()]),
+            run(&[
+                "vein-validate".into(),
+                ok_report.to_string_lossy().into_owned()
+            ]),
             0
         );
 
@@ -724,7 +728,10 @@ mod tests {
         )
         .map_err(|e| e.to_string())?;
         assert_ne!(
-            run(&["vein-validate".into(), skip_report.to_string_lossy().into_owned()]),
+            run(&[
+                "vein-validate".into(),
+                skip_report.to_string_lossy().into_owned()
+            ]),
             0
         );
         assert_eq!(

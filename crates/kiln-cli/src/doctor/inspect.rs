@@ -1,5 +1,3 @@
-use std::io::Read;
-
 pub(crate) fn check_workspace(path: &std::path::Path) -> Vec<super::Check> {
     let raw = match read_bounded_text(path) {
         Ok(text) => text,
@@ -73,19 +71,13 @@ fn load_profile_check(profile_path: &std::path::Path) -> super::Check {
 }
 
 fn read_bounded_text(path: &std::path::Path) -> Result<String, String> {
-    let file = std::fs::File::open(path).map_err(|error| format!("cannot open config: {error}"))?;
-    let limit = u64::try_from(super::config::MAX_BYTES)
-        .map_err(|_| "config size bound does not fit host".to_owned())?
-        + 1;
-    let mut bytes = Vec::new();
-    file.take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read config: {error}"))?;
-    if bytes.len() > super::config::MAX_BYTES {
-        return Err(format!(
-            "config exceeds {} byte limit",
-            super::config::MAX_BYTES
-        ));
-    }
+    let bytes = crate::nativegit::support::read_bounded_with(
+        path,
+        super::config::MAX_BYTES,
+        |error| format!("cannot open config: {error}"),
+        |error| format!("cannot read config: {error}"),
+        || "config size bound does not fit host".to_owned(),
+        || format!("config exceeds {} byte limit", super::config::MAX_BYTES),
+    )?;
     String::from_utf8(bytes).map_err(|_| "config must be valid UTF-8".to_owned())
 }

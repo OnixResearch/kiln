@@ -5,6 +5,20 @@ pub(crate) mod proc;
 pub(crate) mod settings;
 pub(crate) mod wire;
 
+/// Lock a mutex-guarded state, project its serializable view, and encode as JSON snapshot bytes.
+pub(crate) fn snapshot_locked_json<S, T: serde::Serialize>(
+    state: &std::sync::Mutex<S>,
+    lock_label: &str,
+    snapshot_label: &str,
+    project: impl FnOnce(&S) -> &T,
+) -> Result<Vec<u8>, String> {
+    let guard = state
+        .lock()
+        .map_err(|_| format!("{lock_label} lock is poisoned"))?;
+    serde_json::to_vec(project(&guard))
+        .map_err(|err| format!("cannot encode {snapshot_label} snapshot: {err}"))
+}
+
 /// Decode a JSON snapshot payload and verify its expected schema version tag.
 pub(crate) fn decode_versioned_snapshot<T: serde::de::DeserializeOwned>(
     bytes: &[u8],

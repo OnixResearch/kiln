@@ -319,14 +319,4 @@ impl FleetClaim {
     }
 }
 
-fn path_contains(outer: &str, inner: &str) -> bool {
-    match inner.strip_prefix(outer) {
-        Some("") => true,
-        Some(rest) => outer.ends_with('/') || rest.starts_with('/'),
-        None => false,
-    }
-}
-
-fn path_overlaps(left: &str, right: &str) -> bool {
-    path_contains(left, right) || path_contains(right, left)
-}
+use crate::{path_contains, path_overlaps};

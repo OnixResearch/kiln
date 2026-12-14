@@ -1,56 +1,17 @@
-use alloc::string::ToString;
 use alloc::vec;
 
 use super::super::materialization::{
     MATERIALIZER_PROFILE_SCHEMA, MaterializerKind, MaterializerProfile, plan,
 };
+use super::super::test_support::{
+    blob, digest, fixture_repository as repository, ok, refused_codes, refused_codes as codes,
+    writable_definition,
+};
 use super::super::{
-    AdmittedRepository, ComponentVersion, DEFINITION_SCHEMA, GeneratedInputs, ProjectionDefinition,
-    ProjectionProfile, ProviderBinding, RepositoryEnrollment, RepositoryLocator, Selection,
-    SourceCapability, TargetProfile, admit_definition, admit_repositories, resolve,
+    ComponentVersion, ProjectionDefinition, SourceCapability, TargetProfile, admit_definition,
+    resolve,
 };
 use super::*;
-use crate::types::ProviderProfileId;
-
-fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
-    result.unwrap_or_else(|error| unreachable!("{error:?}"))
-}
-
-fn codes(result: Result<SealedCandidate, Vec<Diagnostic>>) -> BTreeSet<String> {
-    match result {
-        Ok(candidate) => unreachable!("expected a refusal, captured {candidate:?}"),
-        Err(diagnostics) => diagnostics
-            .into_iter()
-            .map(|diagnostic| diagnostic.code)
-            .collect(),
-    }
-}
-
-fn digest(label: &str) -> ContentId {
-    ok(ContentId::from_blake3_hex(
-        blake3::hash(label.as_bytes()).to_hex().to_string(),
-    ))
-}
-
-fn blob(label: &str) -> ExternalRef {
-    ok(ExternalRef::new("git", "blob", label))
-}
-
-fn repository() -> AdmittedRepository {
-    let enrolled = [RepositoryEnrollment {
-        repository_id: "fixture".into(),
-        binding: ProviderBinding {
-            source_provider: ok(ProviderProfileId::new("git-source-v1")),
-            native_repository: ok(ExternalRef::new("git", "repository", "fixture")),
-        },
-        locators: vec![RepositoryLocator::LocalPath {
-            path: "/srv/fixture".into(),
-        }],
-    }];
-    ok(admit_repositories(&enrolled, &[]))
-        .pop()
-        .unwrap_or_else(|| unreachable!("one admitted repository"))
-}
 
 /// Two projects with equal-byte licenses, a shared file and a file the
 /// writable view excludes.
@@ -94,36 +55,11 @@ fn facts(revision: &str) -> ProjectionFacts {
 
 /// Alpha and the shared directory, which also appears under `vendor/shared`.
 fn writable() -> ProjectionDefinition {
-    ProjectionDefinition {
-        schema: DEFINITION_SCHEMA.into(),
-        id: "alpha-write".into(),
-        profile: ProjectionProfile::Writable,
-        selection: Selection {
-            root: String::new(),
-            include: vec!["projects/alpha/**".into(), "shared/**".into()],
-            exclude: vec!["projects/alpha/src/hidden.rs".into()],
-        },
-        mounts: vec![
-            Mount {
-                source_prefix: String::new(),
-                destination_prefix: String::new(),
-            },
-            Mount {
-                source_prefix: "shared".into(),
-                destination_prefix: "vendor/shared".into(),
-            },
-        ],
-        dependencies: Vec::new(),
-        creation_destinations: vec![
-            "projects/alpha/src".into(),
-            "vendor/shared".into(),
-            "docs".into(),
-        ],
-        required_capabilities: vec![SourceCapability::ExactTree],
-        generated_inputs: GeneratedInputs::Refused,
-        target: TargetProfile::POSIX,
-        compatibility: None,
-    }
+    writable_definition(
+        &["projects/alpha/**", "shared/**"],
+        &["projects/alpha/src/hidden.rs"],
+        &["projects/alpha/src", "vendor/shared", "docs"],
+    )
 }
 
 struct View {
@@ -408,16 +344,6 @@ fn conflicted(result: Result<Captured, Vec<Diagnostic>>) -> WritebackConflict {
     match result {
         Ok(Captured::Conflict(conflict)) => conflict,
         other => unreachable!("expected a conflict, got {other:?}"),
-    }
-}
-
-fn refused_codes(result: Result<Captured, Vec<Diagnostic>>) -> BTreeSet<String> {
-    match result {
-        Ok(captured) => unreachable!("expected a refusal, got {captured:?}"),
-        Err(diagnostics) => diagnostics
-            .into_iter()
-            .map(|diagnostic| diagnostic.code)
-            .collect(),
     }
 }
 

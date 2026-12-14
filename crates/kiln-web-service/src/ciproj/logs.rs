@@ -796,22 +796,20 @@ fn channel_from_byte(byte: u8) -> Option<LogChannel> {
     }
 }
 
-fn read_le_u64(slice: &[u8], start: usize) -> Result<u64, StepLogDiskError> {
-    let end = start.saturating_add(8);
+fn read_le_array<const N: usize>(slice: &[u8], start: usize) -> Result<[u8; N], StepLogDiskError> {
+    let end = start.saturating_add(N);
     let raw = slice
         .get(start..end)
         .ok_or(StepLogDiskError::Corrupt("step_log_corrupt"))?;
-    let mut array = [0_u8; 8];
+    let mut array = [0_u8; N];
     array.copy_from_slice(raw);
-    Ok(u64::from_le_bytes(array))
+    Ok(array)
+}
+
+fn read_le_u64(slice: &[u8], start: usize) -> Result<u64, StepLogDiskError> {
+    Ok(u64::from_le_bytes(read_le_array(slice, start)?))
 }
 
 fn read_le_u32(slice: &[u8], start: usize) -> Result<u32, StepLogDiskError> {
-    let end = start.saturating_add(4);
-    let raw = slice
-        .get(start..end)
-        .ok_or(StepLogDiskError::Corrupt("step_log_corrupt"))?;
-    let mut array = [0_u8; 4];
-    array.copy_from_slice(raw);
-    Ok(u32::from_le_bytes(array))
+    Ok(u32::from_le_bytes(read_le_array(slice, start)?))
 }

@@ -85,8 +85,8 @@ fn truncate_valid_utf8(utf8_bytes: &[u8], limit: usize) -> String {
 }
 
 fn stream_read_bounded(path: &Path, max_read_bytes: usize) -> Result<(Vec<u8>, bool), String> {
-    let mut file = File::open(path)
-        .map_err(|err| format!("failed to open {}: {err}", path.display()))?;
+    let mut file =
+        File::open(path).map_err(|err| format!("failed to open {}: {err}", path.display()))?;
     let mut out = Vec::new();
     let mut remaining = max_read_bytes;
     let mut buf = vec![0u8; READ_CHUNK_BYTES];
@@ -181,7 +181,8 @@ pub fn bundle_inputs(
         }
 
         let avail = content_budget.saturating_sub(out_bytes.len());
-        let mut current_piece = Vec::with_capacity(header_utf8.len().saturating_add(body_utf8.len()));
+        let mut current_piece =
+            Vec::with_capacity(header_utf8.len().saturating_add(body_utf8.len()));
         current_piece.extend_from_slice(header_utf8);
         current_piece.extend_from_slice(body_utf8);
         let existing_str = String::from_utf8_lossy(&out_bytes);
@@ -209,7 +210,10 @@ pub fn model_matches(requested: &str, returned: Option<&str>) -> bool {
     if ret_base == req_base {
         return true;
     }
-    let Some(suffix) = ret_base.strip_prefix(req_base).and_then(|s| s.strip_prefix('-')) else {
+    let Some(suffix) = ret_base
+        .strip_prefix(req_base)
+        .and_then(|s| s.strip_prefix('-'))
+    else {
         return false;
     };
     let mut chars = suffix.chars();
@@ -233,10 +237,14 @@ pub fn extract_review_text(payload: &Value, expected_model: &str) -> Result<Stri
     }
 
     let Some(choices) = obj.get("choices").and_then(Value::as_array) else {
-        return Err(String::from("API response missing non-empty 'choices' array"));
+        return Err(String::from(
+            "API response missing non-empty 'choices' array",
+        ));
     };
     let Some(first) = choices.first().and_then(Value::as_object) else {
-        return Err(String::from("API response missing non-empty 'choices' array"));
+        return Err(String::from(
+            "API response missing non-empty 'choices' array",
+        ));
     };
 
     let finish_reason = first.get("finish_reason").and_then(Value::as_str);
@@ -248,7 +256,9 @@ pub fn extract_review_text(payload: &Value, expected_model: &str) -> Result<Stri
     }
 
     let Some(message) = first.get("message").and_then(Value::as_object) else {
-        return Err(String::from("API response choices[0] missing 'message' object"));
+        return Err(String::from(
+            "API response choices[0] missing 'message' object",
+        ));
     };
     let text = match message.get("content") {
         Some(Value::String(s)) => s.clone(),
@@ -333,13 +343,7 @@ fn read_response_bounded(
     Ok(out)
 }
 
-fn next_flag_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
-    let Some(val) = args.get(i.saturating_add(1)) else {
-        return Err(format!("{flag} requires a value"));
-    };
-    *i = i.saturating_add(2);
-    Ok(val.clone())
-}
+use super::util::next_flag_value;
 
 fn parse_args(args: &[String]) -> Result<ReviewArgs, String> {
     let mut parsed = ReviewArgs::default();
@@ -361,7 +365,9 @@ fn parse_args(args: &[String]) -> Result<ReviewArgs, String> {
             parsed.prompt_file = Some(v.to_owned());
             i = i.saturating_add(1);
         } else if arg == "--input" {
-            parsed.inputs.push(next_flag_value(args, &mut i, "--input")?);
+            parsed
+                .inputs
+                .push(next_flag_value(args, &mut i, "--input")?);
         } else if let Some(v) = arg.strip_prefix("--input=") {
             parsed.inputs.push(v.to_owned());
             i = i.saturating_add(1);
@@ -473,16 +479,18 @@ pub fn run(args: &[String]) -> i32 {
         .url
         .clone()
         .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("UNDERCLASS_URL").ok().filter(|s| !s.is_empty()))
+        .or_else(|| {
+            std::env::var("UNDERCLASS_URL")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| String::from(DEFAULT_URL));
 
     let prompt_file = parsed.prompt_file.as_deref().unwrap_or("");
     let system_prompt = match fs::read(prompt_file) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(err) => {
-            eprintln!(
-                "kiln-underclass-review: failed to read --prompt-file {prompt_file}: {err}"
-            );
+            eprintln!("kiln-underclass-review: failed to read --prompt-file {prompt_file}: {err}");
             return 1;
         }
     };
@@ -665,7 +673,8 @@ mod tests {
                 let mut content_len = 0usize;
                 loop {
                     let mut hline = String::new();
-                    if reader.read_line(&mut hline).is_err() || hline == "\r\n" || hline.is_empty() {
+                    if reader.read_line(&mut hline).is_err() || hline == "\r\n" || hline.is_empty()
+                    {
                         break;
                     }
                     if let Some((k, v)) = hline.split_once(':')
@@ -736,15 +745,16 @@ mod tests {
 
         let (url, state, port) = spawn_mock_server()?;
 
-        let set_reply = |status: u16, headers: Vec<(String, String)>, body: Value| -> Result<(), String> {
-            let mut guard = state.lock().map_err(|_| String::from("lock poisoned"))?;
-            guard.reply = Some(MockReply {
-                status,
-                headers,
-                body: body.to_string(),
-            });
-            Ok(())
-        };
+        let set_reply =
+            |status: u16, headers: Vec<(String, String)>, body: Value| -> Result<(), String> {
+                let mut guard = state.lock().map_err(|_| String::from("lock poisoned"))?;
+                guard.reply = Some(MockReply {
+                    status,
+                    headers,
+                    body: body.to_string(),
+                });
+                Ok(())
+            };
 
         // 1. Happy path: omits temperature, accepts underclass/<model>-<date> alias.
         set_reply(
@@ -846,7 +856,12 @@ mod tests {
         ]);
         assert_eq!(rc_exact, 0);
         let exact_txt = fs::read_to_string(&exact_out).map_err(|e| e.to_string())?;
-        assert_eq!(exact_txt.matches("reviewed by underclass/gpt-6.2-astra").count(), 1);
+        assert_eq!(
+            exact_txt
+                .matches("reviewed by underclass/gpt-6.2-astra")
+                .count(),
+            1
+        );
 
         // 3. Rejects finish_reason="length", non-string finish_reason, and mismatched models.
         set_reply(
@@ -872,7 +887,11 @@ mod tests {
             0
         );
 
-        for bad_model in ["claude-opus-5-5-high", "gpt-6.2-astra-mini", "openai/gpt-6.2-astra"] {
+        for bad_model in [
+            "claude-opus-5-5-high",
+            "gpt-6.2-astra-mini",
+            "openai/gpt-6.2-astra",
+        ] {
             assert!(!model_matches("gpt-6.2-astra", Some(bad_model)));
         }
 

@@ -77,10 +77,12 @@ impl HostDrainState {
                 .verification
                 .as_ref()
                 .is_some_and(EvacuationVerification::is_clean)
-            && HostDrainStepKind::EVACUATION_ORDERED.into_iter().all(|kind| {
-                self.step(kind)
-                    .is_some_and(|step| step.status == HostDrainStepStatus::Observed)
-            })
+            && HostDrainStepKind::EVACUATION_ORDERED
+                .into_iter()
+                .all(|kind| {
+                    self.step(kind)
+                        .is_some_and(|step| step.status == HostDrainStepStatus::Observed)
+                })
     }
 
     /// True ONLY when it is safe to retire/reboot/deploy the draining host.
@@ -141,7 +143,8 @@ impl HostDrainState {
             for step in &mut self.plan.steps {
                 if step.status == HostDrainStepStatus::Requested {
                     step.status = HostDrainStepStatus::Uncertain;
-                    step.diagnostic = Some(String::from("drain deadline exceeded while step in flight"));
+                    step.diagnostic =
+                        Some(String::from("drain deadline exceeded while step in flight"));
                 }
             }
             self.outcome = HostDrainOutcome::TimedOut;
@@ -253,10 +256,7 @@ impl HostDrainState {
         observation: HostDrainStepObservation,
     ) -> CoreResult<()> {
         self.check_not_halted()?;
-        if matches!(
-            observation,
-            HostDrainStepObservation::Confirmed { .. }
-        ) {
+        if matches!(observation, HostDrainStepObservation::Confirmed { .. }) {
             if kind == HostDrainStepKind::TransferRaftLeader && !self.plan.raft_transfers.is_empty()
             {
                 return Err(crate::support::refusal(
@@ -345,13 +345,12 @@ impl HostDrainState {
 
         let mut seen_groups = BTreeSet::new();
         for group in &receipt.groups {
-            if !crate::support::bounded_token(
-                &group.group_name,
-                super::MAX_HOST_DRAIN_TOKEN_BYTES,
-            ) || !crate::support::bounded_token(
-                &group.observed_leader,
-                super::MAX_HOST_DRAIN_TOKEN_BYTES,
-            ) || !seen_groups.insert(group.group_name.as_str())
+            if !crate::support::bounded_token(&group.group_name, super::MAX_HOST_DRAIN_TOKEN_BYTES)
+                || !crate::support::bounded_token(
+                    &group.observed_leader,
+                    super::MAX_HOST_DRAIN_TOKEN_BYTES,
+                )
+                || !seen_groups.insert(group.group_name.as_str())
             {
                 return Err(crate::support::refusal(
                     "host_drain_raft_receipt_invalid",
@@ -651,15 +650,8 @@ fn sanitize_diagnostic(cause: &str) -> CoreResult<String> {
             "diagnostic cause must not be empty",
         ));
     }
-    let mut clean = String::new();
-    for ch in trimmed
-        .chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
-    {
-        if clean.len().saturating_add(ch.len_utf8()) > super::MAX_HOST_DRAIN_DIAGNOSTIC_BYTES {
-            break;
-        }
-        clean.push(ch);
-    }
-    Ok(clean)
+    Ok(crate::support::sanitize_control_bounded(
+        trimmed,
+        super::MAX_HOST_DRAIN_DIAGNOSTIC_BYTES,
+    ))
 }

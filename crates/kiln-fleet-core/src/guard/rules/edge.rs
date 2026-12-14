@@ -1,9 +1,4 @@
-fn slot_override(machine: &str, max_slots: u32) -> super::LiveMachineSlotOverride {
-    super::LiveMachineSlotOverride {
-        machine: alloc::string::String::from(machine),
-        max_slots,
-    }
-}
+use super::test_slot_override as slot_override;
 
 #[test]
 fn rejects_invalid_machine_labels_duplicates_and_slot_caps() {

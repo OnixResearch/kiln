@@ -335,14 +335,7 @@ fn cause(prefix: &str, reason: &str) -> crate::types::CoreResult<alloc::string::
     Ok(text)
 }
 
-pub(super) fn is_commit_hex(value: &str) -> bool {
-    matches!(
-        value.len(),
-        super::GIT_SHA1_HEX_BYTES | super::GIT_SHA256_HEX_BYTES
-    ) && value
-        .bytes()
-        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
+pub(super) use crate::support::is_lowercase_commit_hex as is_commit_hex;
 
 fn transition(message: &str) -> crate::types::Diagnostic {
     crate::support::refusal("fleet_session_transition", "observation", message)

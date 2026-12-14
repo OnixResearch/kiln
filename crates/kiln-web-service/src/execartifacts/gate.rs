@@ -1,24 +1,5 @@
-pub(crate) fn clean_absolute_path(path: &std::path::Path) -> bool {
-    path.is_absolute()
-        && path != std::path::Path::new("/")
-        && path.components().all(|part| {
-            matches!(
-                part,
-                std::path::Component::RootDir | std::path::Component::Normal(_)
-            )
-        })
-}
-
-fn hex64_identity(value: &str) -> Option<kiln_types::ContentId> {
-    if value.len() != blake3::OUT_LEN * 2
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return None;
-    }
-    kiln_types::ContentId::from_blake3_hex(value.to_owned()).ok()
-}
+pub(crate) use crate::is_clean_nonroot_absolute_path as clean_absolute_path;
+use crate::parse_lower_hex64_content_id as hex64_identity;
 
 fn provider_token(value: &str) -> bool {
     kiln_types::is_valid_segment(value, super::MAX_PROVIDER_TOKEN_BYTES)

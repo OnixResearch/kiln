@@ -1,13 +1,6 @@
 //! Live policy reload and compute pool autoscaling endpoints.
 
-fn deserialize_optional_checkout<'de, D>(
-    deserializer: D,
-) -> Result<Option<Option<String>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    serde::Deserialize::deserialize(deserializer).map(Some)
-}
+use kiln_fleet_core::live_policy::deserialize_optional_checkout;
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]

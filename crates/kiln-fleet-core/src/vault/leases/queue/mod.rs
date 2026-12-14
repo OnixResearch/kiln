@@ -229,13 +229,17 @@ fn waiter_identity(
     requested_scope: &crate::scope::FleetScope,
     requested_at_ms: u64,
 ) -> crate::types::CoreResult<crate::types::ContentId> {
-    let mut bytes = alloc::vec::Vec::new();
-    crate::support::push_field(&mut bytes, WAITER_SCHEMA, "waiter.id")?;
-    crate::support::push_field(&mut bytes, claim_identity.as_str(), "waiter.id")?;
-    crate::support::push_field(&mut bytes, &waiter.tool, "waiter.id")?;
-    crate::support::push_field(&mut bytes, &waiter.host, "waiter.id")?;
-    crate::support::push_field(&mut bytes, &waiter.session, "waiter.id")?;
-    crate::support::push_field(&mut bytes, &requested_scope.text(), "waiter.id")?;
-    bytes.extend_from_slice(&requested_at_ms.to_be_bytes());
-    crate::support::content_identity(&bytes)
+    let scope_text = requested_scope.text();
+    crate::support::encode_timestamped_identity(
+        &[
+            WAITER_SCHEMA,
+            claim_identity.as_str(),
+            &waiter.tool,
+            &waiter.host,
+            &waiter.session,
+            &scope_text,
+        ],
+        requested_at_ms,
+        "waiter.id",
+    )
 }

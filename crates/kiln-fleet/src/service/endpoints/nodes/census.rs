@@ -238,13 +238,4 @@ fn attach_machine_pressure(
     );
 }
 
-const fn explicit_pressure_policy() -> kiln_adapter_herdr::PressurePolicy {
-    kiln_adapter_herdr::PressurePolicy {
-        max_cpu_permille: kiln_adapter_herdr::DEFAULT_MAX_CPU_PERMILLE,
-        max_memory_permille: kiln_adapter_herdr::DEFAULT_MAX_MEMORY_PERMILLE,
-        max_gpu_permille: kiln_adapter_herdr::DEFAULT_MAX_GPU_PERMILLE,
-        stale_after_ms: kiln_adapter_herdr::DEFAULT_PRESSURE_TTL_MS,
-        rebalance_margin: kiln_adapter_herdr::DEFAULT_REBALANCE_SCORE_MARGIN,
-        require_fresh_pressure: false,
-    }
-}
+use crate::orchestrate::runner::helpers::constants::default_pressure_policy as explicit_pressure_policy;
