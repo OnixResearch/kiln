@@ -185,11 +185,13 @@ pub fn prove_remediation_apply(
     auth: &crate::surface::attest::CallerAuthContext<'_>,
     target: &str,
 ) -> Result<VerifiedRemediationApply, crate::surface::attest::ActionBlock> {
-    auth.authorize_action(crate::tokens::ApiTokenAction::ManageEffects, None)?;
-    let target = crate::surface::attest::primer::epsilon::validate_bounded_single_line(
-        target, "target", 256,
-    )?;
-    Ok(crate::surface::attest::VerifiedAction::new(
-        RemediationApplyPayload { target },
-    ))
+    crate::surface::attest::primer::epsilon::prove_single_line_action(
+        auth,
+        crate::tokens::ApiTokenAction::ManageEffects,
+        target,
+        "target",
+        256,
+        None,
+        |target| RemediationApplyPayload { target },
+    )
 }

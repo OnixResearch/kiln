@@ -219,52 +219,42 @@ pub(super) fn pending_stale_answer<'a>(
     crate::decision::parse_stale_decision_action(&answer.text).map(|action| (decision, action))
 }
 
-pub(super) fn stale_observation_question(
+pub(super) enum SessionQuestion {
+    StaleObservation { age_ms: u64 },
+    Blocked { blocked_ms: u64 },
+    Idle,
+}
+
+pub(super) fn session_question(
     session: &super::FleetSession,
-    age_ms: u64,
+    kind: SessionQuestion,
 ) -> alloc::string::String {
-    bounded_question(alloc::format!(
-        "{} on {} (attempt {}, fence {}) has been unobserved for {} minutes. Answer with: keep waiting, cancel, or let the lease lapse.",
-        session.kind,
-        session.machine,
-        crate::support::short(&session.attempt, super::QUESTION_ATTEMPT_CHARS),
-        session.fence,
-        age_ms / super::MS_PER_MINUTE,
-    ))
-}
-
-pub(super) fn blocked_question(
-    session: &super::FleetSession,
-    blocked_ms: u64,
-) -> alloc::string::String {
-    bounded_question(alloc::format!(
-        "{} on {} is blocked on attempt {} (fence {}) for {} minutes. Read its pane and answer its question, or cancel the attempt.",
-        session.kind,
-        session.machine,
-        crate::support::short(&session.attempt, super::QUESTION_ATTEMPT_CHARS),
-        session.fence,
-        blocked_ms / super::MS_PER_MINUTE,
-    ))
-}
-
-pub(super) fn idle_question(session: &super::FleetSession) -> alloc::string::String {
-    bounded_question(alloc::format!(
-        "{} on {} is idle without a handoff on attempt {} (fence {}) after {} nudges. Answer with guidance, or cancel the attempt.",
-        session.kind,
-        session.machine,
-        crate::support::short(&session.attempt, super::QUESTION_ATTEMPT_CHARS),
-        session.fence,
-        session.nudges,
-    ))
-}
-
-fn bounded_question(mut question: alloc::string::String) -> alloc::string::String {
-    if question.len() > crate::decision::MAX_QUESTION_BYTES {
-        let mut end = crate::decision::MAX_QUESTION_BYTES;
-        while !question.is_char_boundary(end) {
-            end = end.saturating_sub(1);
-        }
-        question.truncate(end);
-    }
-    question
+    let short_attempt = crate::support::short(&session.attempt, super::QUESTION_ATTEMPT_CHARS);
+    let question = match kind {
+        SessionQuestion::StaleObservation { age_ms } => alloc::format!(
+            "{} on {} (attempt {}, fence {}) has been unobserved for {} minutes. Answer with: keep waiting, cancel, or let the lease lapse.",
+            session.kind,
+            session.machine,
+            short_attempt,
+            session.fence,
+            age_ms / super::MS_PER_MINUTE,
+        ),
+        SessionQuestion::Blocked { blocked_ms } => alloc::format!(
+            "{} on {} is blocked on attempt {} (fence {}) for {} minutes. Read its pane and answer its question, or cancel the attempt.",
+            session.kind,
+            session.machine,
+            short_attempt,
+            session.fence,
+            blocked_ms / super::MS_PER_MINUTE,
+        ),
+        SessionQuestion::Idle => alloc::format!(
+            "{} on {} is idle without a handoff on attempt {} (fence {}) after {} nudges. Answer with guidance, or cancel the attempt.",
+            session.kind,
+            session.machine,
+            short_attempt,
+            session.fence,
+            session.nudges,
+        ),
+    };
+    kiln_types::truncate_utf8(&question, crate::decision::MAX_QUESTION_BYTES)
 }

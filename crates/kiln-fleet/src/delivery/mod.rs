@@ -23,3 +23,25 @@ macro_rules! impl_coded_error_ctors {
     };
 }
 pub(crate) use impl_coded_error_ctors;
+
+/// Detect a Markdown fenced code block opener/closer (3+ backticks or tildes).
+pub(crate) fn detect_fence_marker(trimmed: &str) -> Option<(u8, usize)> {
+    let first = *trimmed.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let len = trimmed.bytes().take_while(|&byte| byte == first).count();
+    (len >= 3).then_some((first, len))
+}
+
+/// Strip trailing `:line` or `:start-end` numeric suffixes from a path token.
+pub(crate) fn strip_line_number_suffix(mut input: &str) -> &str {
+    while let Some((prefix, suffix)) = input.rsplit_once(':') {
+        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+            input = prefix;
+        } else {
+            break;
+        }
+    }
+    input
+}

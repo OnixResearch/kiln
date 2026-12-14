@@ -168,7 +168,7 @@ fn required_post_token_action(trimmed: &str) -> kiln_fleet_core::tokens::ApiToke
     if trimmed.starts_with("/v1/cairn/") {
         return kiln_fleet_core::tokens::ApiTokenAction::CairnWrite;
     }
-    if is_pane_control_post(trimmed) {
+    if kiln_fleet_core::action_witnesses::is_pane_control_path(trimmed) {
         return kiln_fleet_core::tokens::ApiTokenAction::PaneControl;
     }
     if matches!(
@@ -192,13 +192,4 @@ fn required_post_token_action(trimmed: &str) -> kiln_fleet_core::tokens::ApiToke
         return kiln_fleet_core::tokens::ApiTokenAction::AdminControl;
     }
     kiln_fleet_core::tokens::ApiTokenAction::AdminControl
-}
-
-fn is_pane_control_post(trimmed: &str) -> bool {
-    trimmed.starts_with("/v1/machines/")
-        && (trimmed.ends_with("/send")
-            || trimmed.ends_with("/keys")
-            || trimmed.ends_with("/interrupt")
-            || trimmed.ends_with("/control/acquire")
-            || trimmed.ends_with("/control/release"))
 }

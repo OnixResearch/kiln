@@ -12,7 +12,7 @@ pub use self::alpha::{
     MAX_SLURM_MEMORY_MB_LIMIT, MAX_SLURM_PARTITION_BYTES, MAX_SLURM_TIME_LIMIT_MINUTES,
     MAX_WORK_ATTEMPTS_BOUND, MIN_SLURM_MEMORY_MB, VerifiedAction,
 };
-pub use self::beta::{ActionBlock, required_token_action};
+pub use self::beta::{ActionBlock, is_pane_control_path, required_token_action};
 pub use self::epsilon::{
     normalize_cairn_agent_kind, parse_finalizer_key, slurm_job_state_is_terminal,
 };

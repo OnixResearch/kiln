@@ -93,24 +93,26 @@ pub(super) fn spawn_observer_thread(service: &std::sync::Arc<crate::api::Service
     }
 }
 
-pub(super) fn default_async_limits() -> kiln_http_shell::async_server::AsyncHttpLimits {
-    kiln_http_shell::async_server::AsyncHttpLimits {
-        max_header_bytes: kiln_http_shell::DEFAULT_MAX_HEADER_BYTES,
-        max_headers: kiln_http_shell::DEFAULT_MAX_HEADERS,
-        max_body_bytes: kiln_http_shell::DEFAULT_MAX_BODY_BYTES,
-        max_connections: kiln_http_shell::async_server::MAX_CONCURRENT_CONNECTIONS,
-        header_read_timeout: std::time::Duration::from_millis(
-            kiln_http_shell::async_server::HEADER_READ_TIMEOUT_MS,
-        ),
-        idle_timeout: std::time::Duration::from_millis(
-            kiln_http_shell::async_server::IDLE_KEEPALIVE_TIMEOUT_MS,
-        ),
-        request_timeout: std::time::Duration::from_millis(
-            kiln_http_shell::async_server::DEFAULT_REQUEST_TIMEOUT_MS,
-        ),
-        graceful_shutdown_timeout: std::time::Duration::from_millis(
-            kiln_http_shell::async_server::DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT_MS,
-        ),
+fn log_started_and_join_dispatch(
+    service: &crate::api::Service,
+    transport: &str,
+    bound: Option<Vec<String>>,
+    has_wal: bool,
+    dispatch: std::thread::JoinHandle<()>,
+) {
+    let mut fields = serde_json::json!({
+        "machine": service.config.machine,
+        "listen": service.config.listen,
+        "dispatch": service.config.dispatch.enabled,
+        "transport": transport,
+        "wal": has_wal,
+    });
+    if let (Some(addrs), Some(obj)) = (bound, fields.as_object_mut()) {
+        obj.insert("bound".to_owned(), serde_json::json!(addrs));
+    }
+    crate::log::info("service.started", fields);
+    if dispatch.join().is_err() {
+        crate::log::warn("dispatch.thread_panicked", serde_json::json!({}));
     }
 }
 
@@ -121,19 +123,7 @@ pub(super) fn run_legacy_listeners(
     has_wal: bool,
 ) -> Result<(), String> {
     let api = crate::server::spawn(listeners, service)?;
-    crate::log::info(
-        "service.started",
-        serde_json::json!({
-            "machine": service.config.machine,
-            "listen": service.config.listen,
-            "dispatch": service.config.dispatch.enabled,
-            "transport": "legacy_sync",
-            "wal": has_wal,
-        }),
-    );
-    if dispatch.join().is_err() {
-        crate::log::warn("dispatch.thread_panicked", serde_json::json!({}));
-    }
+    log_started_and_join_dispatch(service, "legacy_sync", None, has_wal, dispatch);
     for handle in api {
         if handle.join().is_err() {
             crate::log::warn("api.thread_panicked", serde_json::json!({}));
@@ -148,27 +138,15 @@ pub(super) fn run_async_listeners(
     dispatch: std::thread::JoinHandle<()>,
     has_wal: bool,
 ) -> Result<(), String> {
-    let limits = default_async_limits();
+    let limits = crate::base::default_async_limits();
     let runtime_handle =
         crate::server::spawn_async_listeners(addresses, std::sync::Arc::clone(service), limits)?;
-    crate::log::info(
-        "service.started",
-        serde_json::json!({
-            "machine": service.config.machine,
-            "listen": service.config.listen,
-            "bound": runtime_handle
-                .local_addrs()
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>(),
-            "dispatch": service.config.dispatch.enabled,
-            "transport": "async",
-            "wal": has_wal,
-        }),
-    );
-    if dispatch.join().is_err() {
-        crate::log::warn("dispatch.thread_panicked", serde_json::json!({}));
-    }
+    let bound = runtime_handle
+        .local_addrs()
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    log_started_and_join_dispatch(service, "async", Some(bound), has_wal, dispatch);
     if let Err(shutdown_error) = runtime_handle.shutdown() {
         crate::log::warn(
             "server.shutdown_failed",

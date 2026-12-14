@@ -256,14 +256,12 @@ impl ProjectRegistry {
     /// # Errors
     /// Returns a diagnostic if decoding, validation, or persistence fails.
     pub fn restore_overlay_bytes(&self, bytes: &[u8]) -> Result<(), String> {
-        let overlay: super::model::ProjectsOverlay = serde_json::from_slice(bytes)
-            .map_err(|err| format!("projects overlay snapshot is malformed: {err}"))?;
-        if overlay.schema != super::model::PROJECTS_OVERLAY_SCHEMA {
-            return Err(format!(
-                "projects overlay snapshot schema must be {}",
-                super::model::PROJECTS_OVERLAY_SCHEMA
-            ));
-        }
+        let overlay = crate::base::decode_versioned_snapshot::<super::model::ProjectsOverlay>(
+            bytes,
+            "projects overlay",
+            super::model::PROJECTS_OVERLAY_SCHEMA,
+            |overlay| &overlay.schema,
+        )?;
         let mut guard = self
             .state
             .lock()

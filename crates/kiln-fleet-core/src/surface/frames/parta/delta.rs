@@ -94,35 +94,22 @@ impl TenantId {
     /// Maximum byte length of a tenant identifier.
     pub const MAX_BYTES: usize = 96;
 
+    const SPEC: super::SlugIdSpec = super::SlugIdSpec {
+        field: "tenant_id",
+        max_bytes: Self::MAX_BYTES,
+        normalize_lowercase: true,
+        reject_path_separators: true,
+        extra_bytes: b"._@-",
+        pattern: "[a-z0-9][a-z0-9._@-]{0,95}",
+    };
+
     /// Validate and lowercase-normalize `raw` into a [`TenantId`].
     ///
     /// # Errors
     /// Returns a diagnostic when `raw` does not match `[a-z0-9][a-z0-9._@-]{0,95}`
     /// (after ASCII lowercasing) or contains `..`.
     pub fn parse(raw: &str) -> Result<Self, alloc::string::String> {
-        if raw.is_empty() || raw.len() > Self::MAX_BYTES {
-            return Err(alloc::format!(
-                "tenant_id must be 1..={} bytes",
-                Self::MAX_BYTES
-            ));
-        }
-        if raw.contains("..") || raw.contains('/') || raw.contains('\\') {
-            return Err("tenant_id must not contain path separators or `..`".to_string());
-        }
-        let normalized = raw.to_ascii_lowercase();
-        let is_first_ok = normalized
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
-        let is_rest_ok = normalized.bytes().all(|byte| {
-            byte.is_ascii_lowercase()
-                || byte.is_ascii_digit()
-                || matches!(byte, b'.' | b'_' | b'@' | b'-')
-        });
-        if !is_first_ok || !is_rest_ok {
-            return Err("tenant_id must match `[a-z0-9][a-z0-9._@-]{0,95}`".to_string());
-        }
-        Ok(Self(normalized))
+        super::parse_slug_id(raw, &Self::SPEC).map(Self)
     }
 
     /// Construct a validated [`TenantId`].

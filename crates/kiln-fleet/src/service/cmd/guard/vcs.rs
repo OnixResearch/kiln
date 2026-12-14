@@ -87,7 +87,8 @@ fn sanitize_task_path(raw: &str) -> Option<String> {
         return None;
     }
     let without_anchor = trimmed.split('#').next().unwrap_or(trimmed);
-    let stripped = strip_line_suffix(without_anchor).trim_end_matches(['.', ',', ';', ':']);
+    let stripped = crate::delivery::strip_line_number_suffix(without_anchor)
+        .trim_end_matches(['.', ',', ';', ':']);
     let normalized = super::units::normalize_rel_path(stripped);
     if normalized.is_empty()
         || normalized.contains("..")
@@ -109,17 +110,6 @@ fn sanitize_task_path(raw: &str) -> Option<String> {
         return None;
     }
     Some(normalized)
-}
-
-fn strip_line_suffix(mut input: &str) -> &str {
-    while let Some((prefix, suffix)) = input.rsplit_once(':') {
-        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
-            input = prefix;
-        } else {
-            break;
-        }
-    }
-    input
 }
 
 /// Walk up from `start` to locate a repository root containing `.git`, `.jj`, or `.cairn`.

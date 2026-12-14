@@ -1,22 +1,7 @@
 //! Unit tests for pure operator command parsing, authorization, and planning.
 
 fn sample_config() -> crate::settings::ZulipAdapterConfig {
-    crate::settings::ZulipAdapterConfig {
-        schema: crate::settings::ZULIP_CONFIG_SCHEMA.to_owned(),
-        enabled: true,
-        site_url: "https://chat.onix.dev".to_owned(),
-        allow_insecure_local_http: false,
-        bot_email: "kiln-bot@onix.dev".to_owned(),
-        api_key_file: std::path::PathBuf::from("/run/secrets/zulip"),
-        streams: crate::settings::StreamRoutingConfig::default(),
-        topics: crate::settings::TopicFormattingConfig::default(),
-        allowed_senders: std::collections::BTreeSet::from(["alice@onix.dev".to_owned()]),
-        admin_senders: std::collections::BTreeSet::from(["britton@onix.dev".to_owned()]),
-        command_prefix: crate::settings::DEFAULT_COMMAND_PREFIX.to_owned(),
-        mention_trigger: crate::settings::DEFAULT_MENTION_TRIGGER.to_owned(),
-        limits: crate::settings::LimitsConfig::default(),
-        retry: crate::settings::RetryPolicyConfig::default(),
-    }
+    crate::sample_test_config(true)
 }
 
 fn make_msg(sender: &str, content: &str) -> crate::protocol::ZulipMessage {

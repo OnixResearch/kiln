@@ -75,18 +75,47 @@ pub(super) fn resolve_request(
         "kiln_reconcile_plan" => Ok(json_get("/v1/reconcile/plan".to_owned())),
         "kiln_machine_pause" => self::compute::build_machine_pause(arguments),
         "kiln_machine_resume" => self::compute::build_machine_resume(arguments),
-        "kiln_machine_forget" => self::compute::build_machine_forget(arguments),
+        "kiln_machine_forget" => build_id_post(
+            arguments,
+            "kiln_machine_forget",
+            "machine",
+            super::codec::valid_machine_label,
+            |host| format!("/v1/machines/{host}/forget"),
+            serde_json::json!({}),
+        ),
         "kiln_id_token" => self::access::build_id_token(arguments),
         "kiln_tokens" => Ok(json_get("/v1/tokens".to_owned())),
         "kiln_token_create" => self::access::build_token_create(arguments),
-        "kiln_token_revoke" => self::access::build_token_revoke(arguments),
+        "kiln_token_revoke" => build_id_post(
+            arguments,
+            "kiln_token_revoke",
+            "token_id",
+            |raw| super::codec::valid_path_id(raw, "token_id"),
+            |token_id| format!("/v1/tokens/{token_id}/revoke"),
+            serde_json::json!({}),
+        ),
         "kiln_approvals" => Ok(json_get("/v1/approvals".to_owned())),
         "kiln_approve_pr" => self::access::build_approve_pr(arguments),
-        "kiln_remediate_plan" => self::compute::build_remediate_plan(arguments),
-        "kiln_config_reload" => self::policy::build_config_reload(arguments),
-        "kiln_remediate_apply" => self::compute::build_remediate_apply(arguments),
-        "kiln_scale_plan" => self::compute::build_scale_plan(arguments),
-        "kiln_scale_apply" => self::compute::build_scale_apply(arguments),
+        "kiln_remediate_plan" => Ok(json_post(
+            "/v1/remediate/plan".to_owned(),
+            self::compute::build_remediate_body("kiln_remediate_plan", arguments, true)?,
+        )),
+        "kiln_config_reload" => Ok(json_post(
+            "/v1/config/reload".to_owned(),
+            self::policy::build_reload_body(arguments)?,
+        )),
+        "kiln_remediate_apply" => Ok(json_post(
+            "/v1/remediate/apply".to_owned(),
+            self::compute::build_remediate_body("kiln_remediate_apply", arguments, false)?,
+        )),
+        "kiln_scale_plan" => Ok(json_post(
+            "/v1/compute/scale/plan".to_owned(),
+            self::compute::build_scale_body("kiln_scale_plan", arguments)?,
+        )),
+        "kiln_scale_apply" => Ok(json_post(
+            "/v1/compute/scale/apply".to_owned(),
+            self::compute::build_scale_body("kiln_scale_apply", arguments)?,
+        )),
         "kiln_speculative_plan" => self::compute::build_speculative_plan(arguments),
         "kiln_canary_plan" => self::compute::build_canary_plan(arguments),
         "kiln_watchdog_probe" => self::compute::build_watchdog_probe(arguments),
@@ -199,4 +228,28 @@ fn opt_u64(arguments: &serde_json::Value, key: &str) -> Option<u64> {
 
 fn opt_str<'a>(arguments: &'a serde_json::Value, key: &str) -> Option<&'a str> {
     arguments.get(key).and_then(serde_json::Value::as_str)
+}
+
+fn build_id_post(
+    arguments: &serde_json::Value,
+    tool: &str,
+    key: &str,
+    validate: impl FnOnce(&str) -> Result<String, String>,
+    path: impl FnOnce(&str) -> String,
+    body: serde_json::Value,
+) -> Result<PreparedRequest, String> {
+    let id = validate(&require_str(arguments, tool, key)?)?;
+    Ok(json_post(path(&id), body))
+}
+
+fn copy_opt_strs(
+    arguments: &serde_json::Value,
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) {
+    for &key in keys {
+        if let Some(value) = opt_str(arguments, key) {
+            object.insert(key.into(), serde_json::json!(value));
+        }
+    }
 }

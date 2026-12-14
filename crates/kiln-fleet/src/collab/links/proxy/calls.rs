@@ -48,33 +48,12 @@ impl super::ScopedHcExec {
         Ok((machine, pane))
     }
 
-    pub(super) fn read_observed_pane(
+    fn read_observed_pane_inner(
         &self,
         host: &str,
         pane_id: &str,
         lines: u32,
-    ) -> Result<(kiln_adapter_herdr::HerdrPane, String), kiln_adapter_herdr::HerdrFailure> {
-        if !(1..=kiln_adapter_herdr::client::MAX_READ_LINES).contains(&lines) {
-            return Err(kiln_adapter_herdr::HerdrFailure {
-                class: kiln_adapter_herdr::FailureClass::Rejected,
-                code: None,
-                detail: "pane line bound is invalid".to_owned(),
-            });
-        }
-        let (machine, pane) = self.observed_pane(host, pane_id)?;
-        let stdout = self.run_hc(
-            &kiln_adapter_herdr::hc::hc_read_args(&machine, &pane.pane_id, lines),
-            false,
-        )?;
-        let text = kiln_adapter_herdr::hc::decode_hc_read(&stdout)?;
-        Ok((pane, text))
-    }
-
-    pub(super) fn read_observed_pane_ansi(
-        &self,
-        host: &str,
-        pane_id: &str,
-        lines: u32,
+        include_size: bool,
     ) -> Result<
         (
             kiln_adapter_herdr::HerdrPane,
@@ -91,12 +70,16 @@ impl super::ScopedHcExec {
             });
         }
         let (machine, pane) = self.observed_pane(host, pane_id)?;
-        let size = match self.run_hc(
-            &kiln_adapter_herdr::hc::hc_get_args(&machine, &pane.pane_id),
-            false,
-        ) {
-            Ok(get_stdout) => parse_pane_get_detail(&get_stdout)?,
-            Err(_) => None,
+        let size = if include_size {
+            match self.run_hc(
+                &kiln_adapter_herdr::hc::hc_get_args(&machine, &pane.pane_id),
+                false,
+            ) {
+                Ok(get_stdout) => parse_pane_get_detail(&get_stdout)?,
+                Err(_) => None,
+            }
+        } else {
+            None
         };
         let stdout = self.run_hc(
             &kiln_adapter_herdr::hc::hc_read_args(&machine, &pane.pane_id, lines),
@@ -106,6 +89,43 @@ impl super::ScopedHcExec {
         Ok((pane, size, text))
     }
 
+    pub(super) fn read_observed_pane(
+        &self,
+        host: &str,
+        pane_id: &str,
+        lines: u32,
+    ) -> Result<(kiln_adapter_herdr::HerdrPane, String), kiln_adapter_herdr::HerdrFailure> {
+        let (pane, _, text) = self.read_observed_pane_inner(host, pane_id, lines, false)?;
+        Ok((pane, text))
+    }
+
+    pub(super) fn read_observed_pane_ansi(
+        &self,
+        host: &str,
+        pane_id: &str,
+        lines: u32,
+    ) -> Result<
+        (
+            kiln_adapter_herdr::HerdrPane,
+            Option<kiln_adapter_herdr::PaneSize>,
+            String,
+        ),
+        kiln_adapter_herdr::HerdrFailure,
+    > {
+        self.read_observed_pane_inner(host, pane_id, lines, true)
+    }
+
+    fn run_window_mutation(
+        &self,
+        host: &str,
+        pane_id: &str,
+        build_args: impl FnOnce(&kiln_adapter_herdr::HerdrMachine, &str) -> Vec<String>,
+    ) -> Result<(), kiln_adapter_herdr::HerdrFailure> {
+        let (machine, pane) = self.observed_pane(host, pane_id)?;
+        self.run_hc(&build_args(&machine, &pane.pane_id), true)
+            .map(|_| ())
+    }
+
     pub(super) fn send_window_text(
         &self,
         host: &str,
@@ -113,12 +133,9 @@ impl super::ScopedHcExec {
         text: &str,
     ) -> Result<(), kiln_adapter_herdr::HerdrFailure> {
         kiln_adapter_herdr::hc::validate_window_text(text)?;
-        let (machine, pane) = self.observed_pane(host, pane_id)?;
-        self.run_hc(
-            &kiln_adapter_herdr::hc::hc_send_args(&machine, &pane.pane_id, text),
-            true,
-        )
-        .map(|_| ())
+        self.run_window_mutation(host, pane_id, |machine, pane| {
+            kiln_adapter_herdr::hc::hc_send_args(machine, pane, text)
+        })
     }
 
     pub(super) fn send_window_keys(
@@ -128,12 +145,9 @@ impl super::ScopedHcExec {
         keys: &[String],
     ) -> Result<(), kiln_adapter_herdr::HerdrFailure> {
         kiln_adapter_herdr::hc::validate_window_keys(keys)?;
-        let (machine, pane) = self.observed_pane(host, pane_id)?;
-        self.run_hc(
-            &kiln_adapter_herdr::hc::hc_keys_args(&machine, &pane.pane_id, keys),
-            true,
-        )
-        .map(|_| ())
+        self.run_window_mutation(host, pane_id, |machine, pane| {
+            kiln_adapter_herdr::hc::hc_keys_args(machine, pane, keys)
+        })
     }
 
     pub(super) fn interrupt_window(
@@ -141,12 +155,7 @@ impl super::ScopedHcExec {
         host: &str,
         pane_id: &str,
     ) -> Result<(), kiln_adapter_herdr::HerdrFailure> {
-        let (machine, pane) = self.observed_pane(host, pane_id)?;
-        self.run_hc(
-            &kiln_adapter_herdr::hc::hc_interrupt_args(&machine, &pane.pane_id),
-            true,
-        )
-        .map(|_| ())
+        self.run_window_mutation(host, pane_id, kiln_adapter_herdr::hc::hc_interrupt_args)
     }
 }
 

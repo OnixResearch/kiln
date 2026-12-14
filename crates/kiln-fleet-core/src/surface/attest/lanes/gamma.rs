@@ -87,18 +87,15 @@ pub fn prove_cairn_archive(
     project_has_checkout: bool,
     archived: bool,
 ) -> Result<VerifiedCairnArchive, crate::surface::attest::ActionBlock> {
-    let (repository, change_id) =
-        crate::surface::attest::primer::epsilon::prove_active_cairn_change(
-            auth,
-            repository,
-            change_id,
-            project_has_checkout,
-            archived,
-        )?;
-    Ok(crate::surface::attest::VerifiedAction::new(
-        CairnArchivePayload {
+    crate::surface::attest::primer::epsilon::prove_active_cairn_action(
+        auth,
+        repository,
+        change_id,
+        project_has_checkout,
+        archived,
+        |repository, change_id| CairnArchivePayload {
             repository,
             change_id,
         },
-    ))
+    )
 }

@@ -143,7 +143,7 @@ fn spawn_stub_server(
     })
 }
 
-fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+pub(super) fn read_http_request(stream: &mut std::net::TcpStream) -> String {
     let mut data = Vec::new();
     let mut chunk = [0u8; 2048];
     let mut header_end: Option<usize> = None;

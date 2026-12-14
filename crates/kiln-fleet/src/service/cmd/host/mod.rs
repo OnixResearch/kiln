@@ -172,9 +172,10 @@ fn serve_with_console_url(
         .transpose()
         .map_err(|error| error.to_string())?;
     let service = std::sync::Arc::new(crate::api::Service::new_with_wal(config, has_wal)?);
-    if let Some(rex) =
-        kiln_adapter_rex::RexClient::discover_local(&service.config.machine, collect_rex_environment())
-    {
+    if let Some(rex) = kiln_adapter_rex::RexClient::discover_local(
+        &service.config.machine,
+        collect_rex_environment(),
+    ) {
         crate::log::info(
             "service.rex_attached",
             serde_json::json!({
@@ -191,7 +192,7 @@ fn serve_with_console_url(
         return crate::server::run_unified(crate::server::UnifiedPlan {
             service,
             addresses,
-            limits: servers::default_async_limits(),
+            limits: crate::base::default_async_limits(),
             has_wal,
             cluster,
         });

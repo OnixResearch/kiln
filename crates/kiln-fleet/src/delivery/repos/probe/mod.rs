@@ -4,6 +4,23 @@ mod jujutsu;
 mod native;
 mod patch;
 
+pub(super) fn readonly_vcs_child(
+    bin: &std::path::Path,
+    workspace: &std::path::Path,
+    tools: &super::types::VcsTools,
+) -> crate::exec::Child {
+    let mut child = crate::exec::Child::new(
+        bin,
+        workspace,
+        super::types::VCS_INSPECT_TIMEOUT_MS,
+        super::types::MAX_VCS_OUTPUT_BYTES,
+    );
+    for (name, value) in &tools.environment {
+        child = child.env(name, value);
+    }
+    child
+}
+
 pub(super) fn inspect_local_checkout(
     machine: &str,
     path: &std::path::Path,

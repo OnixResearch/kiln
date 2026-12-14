@@ -41,6 +41,21 @@ impl Capabilities {
     pub fn admits_arch(&self, arch: &str) -> bool {
         self.arch.contains(&arch)
     }
+
+    const fn x86_64_no_device(landlock: bool) -> Self {
+        Self {
+            network: NetworkCapability::NoDevice,
+            snapshot: true,
+            arch: &["x86_64"],
+            confinement: ConfinementKinds {
+                seccomp: true,
+                landlock,
+                no_new_privs: true,
+                cap_eff: true,
+            },
+            per_job: true,
+        }
+    }
 }
 
 /// Inputs that distinguish one VMM identity from another.
@@ -56,39 +71,6 @@ pub trait VmmBackend {
     fn kind(&self) -> &'static str;
     fn capabilities(&self) -> Capabilities;
     fn boot_args(&self) -> &'static str;
-    fn listener_path(&self, vsock: &str) -> String;
-    fn identity_inputs(
-        &self,
-        blake3: &'static str,
-        version: &'static str,
-    ) -> IdentityInputs<'static>;
-}
-
-/// The Firecracker reference backend.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Firecracker;
-
-impl VmmBackend for Firecracker {
-    fn kind(&self) -> &'static str {
-        "firecracker"
-    }
-    fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            network: NetworkCapability::NoDevice,
-            snapshot: true,
-            arch: &["x86_64"],
-            confinement: ConfinementKinds {
-                seccomp: true,
-                landlock: false,
-                no_new_privs: true,
-                cap_eff: true,
-            },
-            per_job: true,
-        }
-    }
-    fn boot_args(&self) -> &'static str {
-        BOOT_ARGS
-    }
     fn listener_path(&self, vsock: &str) -> String {
         format!("{vsock}_{AGENT_PORT}")
     }
@@ -102,6 +84,22 @@ impl VmmBackend for Firecracker {
             blake3,
             version,
         }
+    }
+}
+
+/// The Firecracker reference backend.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Firecracker;
+
+impl VmmBackend for Firecracker {
+    fn kind(&self) -> &'static str {
+        "firecracker"
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::x86_64_no_device(false)
+    }
+    fn boot_args(&self) -> &'static str {
+        BOOT_ARGS
     }
 }
 
@@ -116,35 +114,10 @@ impl VmmBackend for CloudHypervisor {
         "cloud-hypervisor"
     }
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            network: NetworkCapability::NoDevice,
-            snapshot: true,
-            arch: &["x86_64"],
-            confinement: ConfinementKinds {
-                seccomp: true,
-                landlock: true,
-                no_new_privs: true,
-                cap_eff: true,
-            },
-            per_job: true,
-        }
+        Capabilities::x86_64_no_device(true)
     }
     fn boot_args(&self) -> &'static str {
         "console=ttyS0 reboot=k panic=-1 quiet rdinit=/init i8042.nokbd i8042.noaux 8250.nr_uarts=1 tsc=reliable"
-    }
-    fn listener_path(&self, vsock: &str) -> String {
-        format!("{vsock}_{AGENT_PORT}")
-    }
-    fn identity_inputs(
-        &self,
-        blake3: &'static str,
-        version: &'static str,
-    ) -> IdentityInputs<'static> {
-        IdentityInputs {
-            kind: self.kind(),
-            blake3,
-            version,
-        }
     }
 }
 

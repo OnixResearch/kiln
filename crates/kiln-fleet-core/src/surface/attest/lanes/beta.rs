@@ -70,20 +70,17 @@ pub fn prove_cairn_validate(
     project_has_checkout: bool,
     archived: bool,
 ) -> Result<VerifiedCairnValidate, crate::surface::attest::ActionBlock> {
-    let (repository, change_id) =
-        crate::surface::attest::primer::epsilon::prove_active_cairn_change(
-            auth,
-            repository,
-            change_id,
-            project_has_checkout,
-            archived,
-        )?;
-    Ok(crate::surface::attest::VerifiedAction::new(
-        CairnValidatePayload {
+    crate::surface::attest::primer::epsilon::prove_active_cairn_action(
+        auth,
+        repository,
+        change_id,
+        project_has_checkout,
+        archived,
+        |repository, change_id| CairnValidatePayload {
             repository,
             change_id,
         },
-    ))
+    )
 }
 
 /// Input parameters for proving a Cairn dependency mutation.

@@ -5,6 +5,21 @@ pub(in crate::gateway) mod mappers;
 
 use serde::de::DeserializeOwned;
 
+pub(in crate::gateway) fn parse_bool_query(
+    key: &str,
+    value: &str,
+) -> Result<bool, crate::gateway::core::ReplyErr> {
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(crate::gateway::core::err_reply(
+            400,
+            "fleet_query",
+            format!("{key} must be true or false"),
+        )),
+    }
+}
+
 pub(in crate::gateway) fn decode_query_repo(
     raw: &str,
 ) -> Result<String, crate::gateway::core::ReplyErr> {

@@ -1,6 +1,7 @@
 //! Interactive terminal window control endpoints (text, keys, interrupt)
 //! routed to either Herdr (`kiln-adapter-herdr`) or Rex (`kiln-adapter-rex`).
 
+#[derive(Clone, Copy)]
 struct WindowInputContext<'a> {
     principal: &'a kiln_fleet_core::multi_user::PrincipalIdentity,
     host: &'a str,
@@ -138,6 +139,33 @@ impl crate::gateway::core::Service {
         Ok((connection_id, body))
     }
 
+    fn log_and_reply_window_input(
+        ctx: WindowInputContext<'_>,
+        connection_id: &str,
+        event: &str,
+        metric: (&str, usize),
+        reply: (&str, serde_json::Value),
+    ) -> crate::gateway::core::Handled {
+        crate::log::info(
+            event,
+            serde_json::json!({
+                "actor": ctx.principal.display_name(),
+                "connection": connection_id,
+                "machine": ctx.host,
+                "pane_id": ctx.pane_id,
+                metric.0: metric.1,
+            }),
+        );
+        Ok(crate::http::Response::new(
+            200,
+            serde_json::json!({
+                "machine": ctx.host,
+                "pane_id": ctx.pane_id,
+                reply.0: reply.1,
+            }),
+        ))
+    }
+
     pub(in crate::gateway) fn send_herdr_window(
         &self,
         principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
@@ -146,38 +174,28 @@ impl crate::gateway::core::Service {
         request: &crate::http::Request,
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
+        let ctx = WindowInputContext {
+            principal,
+            host,
+            pane_id,
+            request,
+            now_ms,
+        };
         let (connection_id, body) = self
             .execute_window_input::<kiln_fleet_core::wire_types::WindowSendTextRequest>(
-                WindowInputContext {
-                    principal,
-                    host,
-                    pane_id,
-                    request,
-                    now_ms,
-                },
+                ctx,
                 |body| kiln_adapter_herdr::hc::validate_window_text(&body.text),
                 |herdr, body| herdr.send_window_text(host, pane_id, &body.text),
                 |body| kiln_adapter_rex::validate_rex_text(&body.text),
                 |rex, body| rex.send_block_text(host, pane_id, &body.text),
             )?;
-        crate::log::info(
+        Self::log_and_reply_window_input(
+            ctx,
+            &connection_id,
             "api.herdr_window_sent",
-            serde_json::json!({
-                "actor": principal.display_name(),
-                "connection": connection_id,
-                "machine": host,
-                "pane_id": pane_id,
-                "bytes": body.text.len(),
-            }),
-        );
-        Ok(crate::http::Response::new(
-            200,
-            serde_json::json!({
-                "machine": host,
-                "pane_id": pane_id,
-                "sent": true,
-            }),
-        ))
+            ("bytes", body.text.len()),
+            ("sent", serde_json::json!(true)),
+        )
     }
 
     pub(in crate::gateway) fn keys_herdr_window(
@@ -188,38 +206,29 @@ impl crate::gateway::core::Service {
         request: &crate::http::Request,
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
+        let ctx = WindowInputContext {
+            principal,
+            host,
+            pane_id,
+            request,
+            now_ms,
+        };
         let (connection_id, body) = self
             .execute_window_input::<kiln_fleet_core::wire_types::WindowSendKeysRequest>(
-                WindowInputContext {
-                    principal,
-                    host,
-                    pane_id,
-                    request,
-                    now_ms,
-                },
+                ctx,
                 |body| kiln_adapter_herdr::hc::validate_window_keys(&body.keys),
                 |herdr, body| herdr.send_window_keys(host, pane_id, &body.keys),
                 |body| kiln_adapter_rex::validate_rex_keys(&body.keys),
                 |rex, body| rex.send_block_keys(host, pane_id, &body.keys),
             )?;
-        crate::log::info(
+        let count = body.keys.len();
+        Self::log_and_reply_window_input(
+            ctx,
+            &connection_id,
             "api.herdr_window_keys",
-            serde_json::json!({
-                "actor": principal.display_name(),
-                "connection": connection_id,
-                "machine": host,
-                "pane_id": pane_id,
-                "count": body.keys.len(),
-            }),
-        );
-        Ok(crate::http::Response::new(
-            200,
-            serde_json::json!({
-                "machine": host,
-                "pane_id": pane_id,
-                "keys": body.keys,
-            }),
-        ))
+            ("count", count),
+            ("keys", serde_json::json!(body.keys)),
+        )
     }
 
     pub(in crate::gateway) fn interrupt_herdr_window(

@@ -125,28 +125,21 @@ impl MachineLabel {
     /// Maximum byte length of a DNS/Tailscale-compatible machine label.
     pub const MAX_BYTES: usize = 63;
 
+    const SPEC: super::SlugIdSpec = super::SlugIdSpec {
+        field: "machine label",
+        max_bytes: Self::MAX_BYTES,
+        normalize_lowercase: false,
+        reject_path_separators: false,
+        extra_bytes: b"-",
+        pattern: "[a-z0-9][a-z0-9-]{0,62}",
+    };
+
     /// Validate `raw` as a [`MachineLabel`].
     ///
     /// # Errors
     /// Returns a diagnostic when `raw` does not match `[a-z0-9][a-z0-9-]{0,62}`.
     pub fn parse(raw: &str) -> Result<Self, alloc::string::String> {
-        if raw.is_empty() || raw.len() > Self::MAX_BYTES {
-            return Err(alloc::format!(
-                "machine label must be 1..={} bytes",
-                Self::MAX_BYTES
-            ));
-        }
-        let is_first_ok = raw
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
-        let is_rest_ok = raw
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
-        if !is_first_ok || !is_rest_ok {
-            return Err("machine label must match `[a-z0-9][a-z0-9-]{0,62}`".to_string());
-        }
-        Ok(Self(raw.to_string()))
+        super::parse_slug_id(raw, &Self::SPEC).map(Self)
     }
 
     /// Construct a validated [`MachineLabel`].

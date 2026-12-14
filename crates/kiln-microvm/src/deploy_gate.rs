@@ -31,16 +31,11 @@ pub const DEFAULT_VCPU_COUNT: u8 = 2;
 pub const DEFAULT_MEMORY_MIB: u32 = 2048;
 
 /// Services required to be `active` on every Factory fleet host.
-pub const BASE_REQUIRED_SERVICES: [&str; 2] = [
-    "mantle-rust-cache.service",
-    "herdr-kiln.service",
-];
+pub const BASE_REQUIRED_SERVICES: [&str; 2] = ["mantle-rust-cache.service", "herdr-kiln.service"];
 
 /// Additional services required to be `active` on coordinator hosts.
-pub const COORDINATOR_REQUIRED_SERVICES: [&str; 2] = [
-    "kiln-fleet.service",
-    "kiln-web-service.service",
-];
+pub const COORDINATOR_REQUIRED_SERVICES: [&str; 2] =
+    ["kiln-fleet.service", "kiln-web-service.service"];
 
 /// Shell metacharacters forbidden inside NixOS closure store paths.
 const FORBIDDEN_PATH_METACHARS: &[u8] = b";|&$`()<>\\'\"*?[]{}!~#=\0";
@@ -190,19 +185,16 @@ pub struct SystemdUnitAudit {
 }
 
 impl SystemdUnitAudit {
-    /// Return a sorted, deduplicated list of all failed units across both
-    /// `failed_units` and `observed_units`.
-    #[must_use]
-    pub fn all_failed_units(&self) -> Vec<String> {
+    fn collect_units(&self, explicit: &[String], target_state: SystemdUnitState) -> Vec<String> {
         let mut units = BTreeSet::new();
-        for name in &self.failed_units {
+        for name in explicit {
             let trimmed = name.trim();
             if !trimmed.is_empty() {
                 units.insert(trimmed.to_owned());
             }
         }
         for unit in &self.observed_units {
-            if matches!(unit.state, SystemdUnitState::Failed) {
+            if unit.state == target_state {
                 let trimmed = unit.name.trim();
                 if !trimmed.is_empty() {
                     units.insert(trimmed.to_owned());
@@ -212,26 +204,18 @@ impl SystemdUnitAudit {
         units.into_iter().collect()
     }
 
+    /// Return a sorted, deduplicated list of all failed units across both
+    /// `failed_units` and `observed_units`.
+    #[must_use]
+    pub fn all_failed_units(&self) -> Vec<String> {
+        self.collect_units(&self.failed_units, SystemdUnitState::Failed)
+    }
+
     /// Return a sorted, deduplicated list of all `auto-restart` units across
     /// both `auto_restart_units` and `observed_units`.
     #[must_use]
     pub fn all_auto_restart_units(&self) -> Vec<String> {
-        let mut units = BTreeSet::new();
-        for name in &self.auto_restart_units {
-            let trimmed = name.trim();
-            if !trimmed.is_empty() {
-                units.insert(trimmed.to_owned());
-            }
-        }
-        for unit in &self.observed_units {
-            if matches!(unit.state, SystemdUnitState::AutoRestart) {
-                let trimmed = unit.name.trim();
-                if !trimmed.is_empty() {
-                    units.insert(trimmed.to_owned());
-                }
-            }
-        }
-        units.into_iter().collect()
+        self.collect_units(&self.auto_restart_units, SystemdUnitState::AutoRestart)
     }
 
     /// True iff `unit_name` was observed in `SystemdUnitState::Active`.
@@ -300,7 +284,11 @@ impl MicroVmDeployGatePlan {
     #[must_use]
     pub fn with_required_service(mut self, service: impl Into<String>) -> Self {
         let name = service.into();
-        if !self.required_services.iter().any(|existing| existing == &name) {
+        if !self
+            .required_services
+            .iter()
+            .any(|existing| existing == &name)
+        {
             self.required_services.push(name);
         }
         self
@@ -403,16 +391,10 @@ impl BootGateVerdict {
                 format!("FAIL: failed systemd unit(s): {}", units.join(", "))
             }
             Self::AutoRestartUnits(units) => {
-                format!(
-                    "FAIL: auto-restart systemd unit(s): {}",
-                    units.join(", ")
-                )
+                format!("FAIL: auto-restart systemd unit(s): {}", units.join(", "))
             }
             Self::MissingRequiredService(units) => {
-                format!(
-                    "FAIL: required service(s) not active: {}",
-                    units.join(", ")
-                )
+                format!("FAIL: required service(s) not active: {}", units.join(", "))
             }
             Self::SmokeCheckFailed { exit_code, detail } => match exit_code {
                 Some(code) => format!("FAIL: smoke check failed (exit {code}): {detail}"),

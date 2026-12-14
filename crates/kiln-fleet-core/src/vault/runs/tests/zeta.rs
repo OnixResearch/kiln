@@ -77,9 +77,11 @@ fn stale_decision_cancel_and_let_lease_lapse() {
         &crate::decision::DecisionLedger::default(),
         &session,
         &super::content('1'),
-        &super::super::commit::stale_observation_question(
+        &super::super::commit::session_question(
             super::entry_of(&ledger, &session),
-            20 * super::MINUTE,
+            super::super::commit::SessionQuestion::StaleObservation {
+                age_ms: 20 * super::MINUTE,
+            },
         ),
         t1,
     )

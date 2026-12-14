@@ -321,18 +321,32 @@ pub(super) fn read_local_input(
     }
 }
 
-pub(in crate::service::cmd) fn run_placement_plan_local(
+pub(super) fn run_local_plan(
     arguments: &[String],
+    command: &str,
+    io_error_code: &str,
+    evaluate: impl FnOnce(&str) -> Result<serde_json::Value, serde_json::Value>,
 ) -> Result<i32, super::super::args::Usage> {
-    let raw = match read_local_input(arguments, "placement-plan", "fleet_placement_io")? {
+    let raw = match read_local_input(arguments, command, io_error_code)? {
         Ok(content) => content,
         Err(error) => return Ok(super::super::transport::refused(&error)),
     };
-    match evaluate_placement_plan_local(&raw) {
+    match evaluate(&raw) {
         Ok(plan) => {
             println!("{plan}");
             Ok(super::super::EXIT_OK)
         }
         Err(error) => Ok(super::super::transport::refused(&error)),
     }
+}
+
+pub(in crate::service::cmd) fn run_placement_plan_local(
+    arguments: &[String],
+) -> Result<i32, super::super::args::Usage> {
+    run_local_plan(
+        arguments,
+        "placement-plan",
+        "fleet_placement_io",
+        evaluate_placement_plan_local,
+    )
 }

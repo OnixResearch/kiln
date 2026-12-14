@@ -12,6 +12,16 @@ struct ResolvedWidenPayload {
     foreign: Vec<super::grant::WireForeignClaim>,
 }
 
+struct WidenExec<'a> {
+    machine: &'a str,
+    identity: kiln_types::ContentId,
+    fence: u64,
+    new_scope: kiln_fleet_core::FleetScope,
+    request_id: Option<&'a str>,
+    idemp_payload: &'a serde_json::Value,
+    now_ms: u64,
+}
+
 impl crate::gateway::core::Service {
     /// Resolve `POST /v1/claims/{id}/widen` on the leader (capturing live
     /// foreign claims and lease policy ONCE) before proposing to Raft.
@@ -49,6 +59,51 @@ impl crate::gateway::core::Service {
         })
     }
 
+    fn execute_widen(
+        &self,
+        exec: WidenExec<'_>,
+        resolve: impl FnOnce(
+            &kiln_fleet_core::FleetScope,
+        ) -> Result<
+            (u64, String, Vec<kiln_fleet_core::ForeignClaim>),
+            crate::gateway::core::ReplyErr,
+        >,
+    ) -> crate::gateway::core::Handled {
+        let idemp = self.check_idempotent(
+            "widen",
+            exec.identity.as_str(),
+            exec.request_id,
+            exec.idemp_payload,
+        )?;
+        if let Some((_, _, Some(cached))) = idemp {
+            return Ok(cached);
+        }
+        let (lease_ms, coordinator, foreign) = resolve(&exec.new_scope)?;
+        let mut pool = self.open("POST /v1/claims/{id}/widen")?;
+        let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
+        self.holder_check(implementer, exec.machine, &exec.identity)?;
+        let (outcome, _) = implementer
+            .fleet_claim(
+                kiln_fleet_core::ClaimCommand::Widen {
+                    identity: exec.identity,
+                    fence: exec.fence,
+                    new_scope: exec.new_scope,
+                    lease_ms,
+                },
+                exec.now_ms,
+                &coordinator,
+                &foreign,
+            )
+            .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
+        let response = enrich_conflict_response(
+            crate::gateway::core::diag::claim_response(outcome),
+            implementer,
+            exec.now_ms,
+        );
+        self.record_idempotent(idemp, &response.body)?;
+        Ok(response)
+    }
+
     /// Deterministic replica apply for a leader-resolved `POST /v1/claims/{id}/widen`
     /// entry: zero network reads.
     pub(in crate::gateway) fn apply_resolved_widen(
@@ -66,42 +121,25 @@ impl crate::gateway::core::Service {
         for item in payload.foreign {
             foreign.push(item.into_core()?);
         }
-        let idemp = self.check_idempotent(
-            "widen",
-            identity.as_str(),
-            payload.request_id.as_deref(),
-            &serde_json::json!({
-                "fence": payload.fence,
-                "scope": new_scope.text(),
-                "lease_ms": payload.lease_ms
-            }),
-        )?;
-        if let Some((_, _, Some(cached))) = idemp {
-            return Ok(cached);
-        }
-        let mut pool = self.open("POST /v1/claims/{id}/widen")?;
-        let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
-        self.holder_check(implementer, machine, &identity)?;
-        let (outcome, _) = implementer
-            .fleet_claim(
-                kiln_fleet_core::ClaimCommand::Widen {
-                    identity,
-                    fence: payload.fence,
-                    new_scope,
-                    lease_ms: payload.lease_ms,
-                },
+        let idemp_payload = serde_json::json!({
+            "fence": payload.fence,
+            "scope": new_scope.text(),
+            "lease_ms": payload.lease_ms
+        });
+        let lease_ms = payload.lease_ms;
+        let coordinator = payload.coordinator;
+        self.execute_widen(
+            WidenExec {
+                machine,
+                identity,
+                fence: payload.fence,
+                new_scope,
+                request_id: payload.request_id.as_deref(),
+                idemp_payload: &idemp_payload,
                 now_ms,
-                &payload.coordinator,
-                &foreign,
-            )
-            .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
-        let response = enrich_conflict_response(
-            crate::gateway::core::diag::claim_response(outcome),
-            implementer,
-            now_ms,
-        );
-        self.record_idempotent(idemp, &response.body)?;
-        Ok(response)
+            },
+            |_| Ok((lease_ms, coordinator, foreign)),
+        )
     }
 
     pub(in crate::gateway) fn release(
@@ -177,44 +215,30 @@ impl crate::gateway::core::Service {
             crate::gateway::core::diag::parse_body(body)?;
         let new_scope = kiln_fleet_core::parse_scope_text(&body.scope)
             .map_err(|error| crate::gateway::core::err_reply(400, &error.code, error.message))?;
-        let idemp = self.check_idempotent(
-            "widen",
-            identity.as_str(),
-            body.request_id.as_deref(),
-            &serde_json::json!({
-                "fence": body.fence,
-                "scope": new_scope.text(),
-                "lease_minutes": body.lease_minutes
-            }),
-        )?;
-        if let Some((_, _, Some(cached))) = idemp {
-            return Ok(cached);
-        }
-        let lease_ms = self.lease_ms_for(&new_scope, body.lease_minutes)?;
-        let foreign = self.foreign(now_ms)?;
-        let mut pool = self.open("POST /v1/claims/{id}/widen")?;
-        let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
-        self.holder_check(implementer, machine, &identity)?;
-        let (outcome, _) = implementer
-            .fleet_claim(
-                kiln_fleet_core::ClaimCommand::Widen {
-                    identity,
-                    fence: body.fence,
-                    new_scope,
-                    lease_ms,
-                },
+        let idemp_payload = serde_json::json!({
+            "fence": body.fence,
+            "scope": new_scope.text(),
+            "lease_minutes": body.lease_minutes
+        });
+        let lease_minutes = body.lease_minutes;
+        self.execute_widen(
+            WidenExec {
+                machine,
+                identity,
+                fence: body.fence,
+                new_scope,
+                request_id: body.request_id.as_deref(),
+                idemp_payload: &idemp_payload,
                 now_ms,
-                &self.config.machine,
-                &foreign,
-            )
-            .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
-        let response = enrich_conflict_response(
-            crate::gateway::core::diag::claim_response(outcome),
-            implementer,
-            now_ms,
-        );
-        self.record_idempotent(idemp, &response.body)?;
-        Ok(response)
+            },
+            |scope| {
+                Ok((
+                    self.lease_ms_for(scope, lease_minutes)?,
+                    self.config.machine.clone(),
+                    self.foreign(now_ms)?,
+                ))
+            },
+        )
     }
 
     pub(in crate::gateway) fn narrow(
@@ -287,7 +311,9 @@ fn enrich_conflict_response(
         .ok()
         .and_then(|state| state.claims.claims.get(&conflict_id).cloned())
         .filter(|claim| claim.is_live(now_ms));
-    let orphaned = held.as_ref().is_some_and(kiln_fleet_core::FleetClaim::is_orphaned);
+    let orphaned = held
+        .as_ref()
+        .is_some_and(kiln_fleet_core::FleetClaim::is_orphaned);
     let orphaned_since_ms = held.and_then(|claim| claim.orphaned_since_ms);
     if let Some(obj) = response.body.as_object_mut() {
         obj.insert("orphaned".to_owned(), serde_json::json!(orphaned));

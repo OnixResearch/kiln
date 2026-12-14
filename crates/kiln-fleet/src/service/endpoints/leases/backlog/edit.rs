@@ -50,10 +50,10 @@ impl crate::gateway::core::Service {
 
     fn mutate_work_item<Req>(
         &self,
+        route: &str,
         principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
         id: &str,
         body: &[u8],
-        pool: &mut crate::store::PooledImplementer,
         event: &str,
         mutate: impl FnOnce(
             &mut kiln_implementer::Implementer,
@@ -67,9 +67,10 @@ impl crate::gateway::core::Service {
     where
         Req: serde::de::DeserializeOwned,
     {
+        let mut pool = self.open(route)?;
         let work_id = crate::gateway::core::diag::path_identity(id)?;
         let parsed: Req = crate::gateway::core::diag::parse_body(body)?;
-        let implementer = crate::gateway::core::checked_out_mut(pool)?;
+        let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
         let repo = super::index::find_work_repository(implementer, &work_id)?;
         self.authorize_principal(
             principal,
@@ -89,12 +90,11 @@ impl crate::gateway::core::Service {
         body: &[u8],
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
-        let mut pool = self.open("POST /v1/work/{id}/priority")?;
         self.mutate_work_item(
+            "POST /v1/work/{id}/priority",
             principal,
             id,
             body,
-            &mut pool,
             "api.work_reprioritized",
             |implementer, work_id, parsed: kiln_fleet_core::wire_types::WorkPriorityRequest| {
                 if parsed.expected_rv.is_some() {
@@ -119,12 +119,11 @@ impl crate::gateway::core::Service {
         body: &[u8],
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
-        let mut pool = self.open("POST /v1/work/{id}/reset-budget")?;
         self.mutate_work_item(
+            "POST /v1/work/{id}/reset-budget",
             principal,
             id,
             body,
-            &mut pool,
             "api.work_budget_reset",
             |implementer, work_id, parsed: kiln_fleet_core::wire_types::WorkResetBudgetRequest| {
                 implementer
@@ -143,12 +142,11 @@ impl crate::gateway::core::Service {
         body: &[u8],
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
-        let mut pool = self.open("POST /v1/work/{id}/promote-fleet")?;
         self.mutate_work_item(
+            "POST /v1/work/{id}/promote-fleet",
             principal,
             id,
             body,
-            &mut pool,
             "api.work_promoted_fleet",
             |implementer, work_id, parsed: kiln_fleet_core::wire_types::WorkPromoteFleetRequest| {
                 implementer

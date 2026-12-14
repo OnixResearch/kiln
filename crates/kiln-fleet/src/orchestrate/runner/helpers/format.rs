@@ -1,16 +1,5 @@
 //! Bounded structured-log builders and status/location formatting helpers.
 
-fn truncate_log_text(raw: &str, max_bytes: usize) -> String {
-    if raw.len() <= max_bytes {
-        return raw.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !raw.is_char_boundary(end) {
-        end = end.saturating_sub(1);
-    }
-    raw.get(..end).unwrap_or_default().to_owned()
-}
-
 /// Pure bounded structured-log payload builder for `dispatch.deferred`.
 ///
 /// Guarantees every emitted JSON field stays strictly within
@@ -21,7 +10,7 @@ pub fn bounded_deferred_log_fields(deferred: &[(String, String)]) -> serde_json:
     let mut reason_counts: std::collections::BTreeMap<String, usize> =
         std::collections::BTreeMap::new();
     for (_, reason) in deferred {
-        let key = truncate_log_text(reason, super::constants::MAX_LOGGED_REASON_BYTES);
+        let key = kiln_types::truncate_utf8(reason, super::constants::MAX_LOGGED_REASON_BYTES);
         *reason_counts.entry(key).or_insert(0) += 1;
     }
     let reasons: std::collections::BTreeMap<String, usize> = reason_counts
@@ -35,7 +24,7 @@ pub fn bounded_deferred_log_fields(deferred: &[(String, String)]) -> serde_json:
             let short = work.get(..12).unwrap_or(work.as_str()).to_owned();
             [
                 short,
-                truncate_log_text(reason, super::constants::MAX_LOGGED_REASON_BYTES),
+                kiln_types::truncate_utf8(reason, super::constants::MAX_LOGGED_REASON_BYTES),
             ]
         })
         .collect();

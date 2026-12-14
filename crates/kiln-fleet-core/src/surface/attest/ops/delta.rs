@@ -9,13 +9,15 @@ pub fn prove_session_renew(
     auth: &crate::surface::attest::CallerAuthContext<'_>,
     session: &str,
 ) -> Result<VerifiedSessionRenew, crate::surface::attest::ActionBlock> {
-    auth.authorize_action(crate::tokens::ApiTokenAction::ManageClaims, None)?;
-    let session = crate::surface::attest::primer::epsilon::validate_bounded_single_line(
-        session, "session", 128,
-    )?;
-    Ok(crate::surface::attest::VerifiedAction::new(
-        SessionRenewPayload { session },
-    ))
+    crate::surface::attest::primer::epsilon::prove_single_line_action(
+        auth,
+        crate::tokens::ApiTokenAction::ManageClaims,
+        session,
+        "session",
+        128,
+        None,
+        |session| SessionRenewPayload { session },
+    )
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -31,16 +33,15 @@ pub fn prove_token_revoke(
     token_id: &str,
     is_revoked: bool,
 ) -> Result<VerifiedTokenRevoke, crate::surface::attest::ActionBlock> {
-    auth.authorize_action(crate::tokens::ApiTokenAction::ManageTokens, None)?;
-    let token_id = crate::surface::attest::primer::epsilon::validate_bounded_single_line(
-        token_id, "token_id", 128,
-    )?;
-    if is_revoked {
-        return Err(crate::surface::attest::ActionBlock::TokenAlreadyRevoked);
-    }
-    Ok(crate::surface::attest::VerifiedAction::new(
-        TokenRevokePayload { token_id },
-    ))
+    crate::surface::attest::primer::epsilon::prove_single_line_action(
+        auth,
+        crate::tokens::ApiTokenAction::ManageTokens,
+        token_id,
+        "token_id",
+        128,
+        is_revoked.then_some(crate::surface::attest::ActionBlock::TokenAlreadyRevoked),
+        |token_id| TokenRevokePayload { token_id },
+    )
 }
 
 /// Input parameters for proving a pull request approval decision.

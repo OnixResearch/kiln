@@ -147,16 +147,7 @@ fn run_jj_readonly_log(
     workspace: &std::path::Path,
     tools: &super::super::types::VcsTools,
 ) -> Result<String, String> {
-    let mut child = crate::exec::Child::new(
-        jj_bin,
-        workspace,
-        super::super::types::VCS_INSPECT_TIMEOUT_MS,
-        super::super::types::MAX_VCS_OUTPUT_BYTES,
-    );
-    for (name, value) in &tools.environment {
-        child = child.env(name, value);
-    }
-    child = child
+    let mut child = super::readonly_vcs_child(jj_bin, workspace, tools)
         .env("JJ_CONFIG", "/dev/null")
         .arg("--repository")
         .arg(workspace)

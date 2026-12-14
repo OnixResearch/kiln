@@ -17,6 +17,56 @@ pub use epsilon::HcConnectionId;
 pub use gamma::{MachineLabel, PaneHandle};
 pub use slurm_id::SlurmJobId;
 
+pub(super) struct SlugIdSpec {
+    pub field: &'static str,
+    pub max_bytes: usize,
+    pub normalize_lowercase: bool,
+    pub reject_path_separators: bool,
+    pub extra_bytes: &'static [u8],
+    pub pattern: &'static str,
+}
+
+pub(super) fn parse_slug_id(
+    raw: &str,
+    spec: &SlugIdSpec,
+) -> Result<alloc::string::String, alloc::string::String> {
+    if raw.is_empty() || raw.len() > spec.max_bytes {
+        return Err(alloc::format!(
+            "{} must be 1..={} bytes",
+            spec.field,
+            spec.max_bytes
+        ));
+    }
+    if spec.reject_path_separators
+        && (raw.contains("..") || raw.contains('/') || raw.contains('\\'))
+    {
+        return Err(alloc::format!(
+            "{} must not contain path separators or `..`",
+            spec.field
+        ));
+    }
+    let normalized = if spec.normalize_lowercase {
+        raw.to_ascii_lowercase()
+    } else {
+        alloc::string::String::from(raw)
+    };
+    let is_first_ok = normalized
+        .bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+    let is_rest_ok = normalized.bytes().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || spec.extra_bytes.contains(&byte)
+    });
+    if !is_first_ok || !is_rest_ok {
+        return Err(alloc::format!(
+            "{} must match `{}`",
+            spec.field,
+            spec.pattern
+        ));
+    }
+    Ok(normalized)
+}
+
 const _: () = {
     assert!(WorkPriority::MIN == 1);
     assert!(WorkPriority::MAX == 255);

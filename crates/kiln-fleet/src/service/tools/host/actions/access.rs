@@ -129,19 +129,6 @@ pub(super) fn build_token_create(
     Ok(super::json_post("/v1/tokens".to_owned(), body))
 }
 
-pub(super) fn build_token_revoke(
-    arguments: &serde_json::Value,
-) -> Result<super::PreparedRequest, String> {
-    let token_id = super::super::codec::valid_path_id(
-        &super::require_str(arguments, "kiln_token_revoke", "token_id")?,
-        "token_id",
-    )?;
-    Ok(super::json_post(
-        format!("/v1/tokens/{token_id}/revoke"),
-        serde_json::json!({}),
-    ))
-}
-
 pub(super) fn build_approve_pr(
     arguments: &serde_json::Value,
 ) -> Result<super::PreparedRequest, String> {

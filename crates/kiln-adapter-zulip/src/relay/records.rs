@@ -219,39 +219,16 @@ pub fn parse_coordination_message(
 
 /// Bounded watch-event deduplicator preventing double-mirroring of replayed `rv`s.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MirrorDeduplicator {
-    capacity: u32,
-    count: u32,
-    order: std::collections::VecDeque<u64>,
-    seen: std::collections::BTreeSet<u64>,
-}
+pub struct MirrorDeduplicator(crate::BoundedDeduplicator<u64>);
 
 impl MirrorDeduplicator {
     #[must_use]
     pub fn new(capacity: u32) -> Self {
-        Self {
-            capacity: capacity.max(1),
-            count: 0,
-            order: std::collections::VecDeque::new(),
-            seen: std::collections::BTreeSet::new(),
-        }
+        Self(crate::BoundedDeduplicator::new(capacity))
     }
 
     /// Return `true` if `rv` has not been mirrored yet and record it.
     pub fn admit(&mut self, rv: u64) -> bool {
-        if !self.seen.insert(rv) {
-            return false;
-        }
-        self.order.push_back(rv);
-        self.count = self.count.saturating_add(1);
-        while self.count > self.capacity {
-            if let Some(evicted) = self.order.pop_front() {
-                self.seen.remove(&evicted);
-                self.count = self.count.saturating_sub(1);
-            } else {
-                break;
-            }
-        }
-        true
+        self.0.admit(rv)
     }
 }

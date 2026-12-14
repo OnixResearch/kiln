@@ -80,14 +80,7 @@ struct SwarmMemberContext<'a> {
 impl crate::gateway::core::Service {
     // r[impl kiln.fleet.swarm.surface]
     pub(in crate::gateway) fn list_swarms(&self) -> crate::gateway::core::Handled {
-        let mut pool = self.open("GET /v1/swarms")?;
-        let swarms = crate::gateway::core::checked_out_mut(&mut pool)?
-            .fleet_swarms()
-            .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
-        Ok(crate::http::Response::new(
-            200,
-            serde_json::json!({ "swarms": swarms }),
-        ))
+        self.json_store_query("GET /v1/swarms", "swarms", |imp| imp.fleet_swarms())
     }
 
     // r[impl kiln.fleet.swarm.surface]

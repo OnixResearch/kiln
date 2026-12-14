@@ -12,14 +12,12 @@ pub fn prove_merge_train_pause(
     actor: &str,
     currently_paused: bool,
 ) -> Result<VerifiedMergeTrainPause, crate::surface::attest::ActionBlock> {
-    auth.authorize_action(crate::tokens::ApiTokenAction::AdminControl, None)?;
-    let actor = crate::surface::attest::primer::epsilon::validate_non_anonymous_actor(actor)?;
-    if currently_paused {
-        return Err(crate::surface::attest::ActionBlock::MergeTrainPaused);
-    }
-    Ok(crate::surface::attest::VerifiedAction::new(
-        MergeTrainPausePayload { actor },
-    ))
+    crate::surface::attest::primer::epsilon::prove_admin_actor_action(
+        auth,
+        actor,
+        currently_paused.then_some(crate::surface::attest::ActionBlock::MergeTrainPaused),
+        |actor| MergeTrainPausePayload { actor },
+    )
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -34,14 +32,12 @@ pub fn prove_merge_train_resume(
     actor: &str,
     currently_paused: bool,
 ) -> Result<VerifiedMergeTrainResume, crate::surface::attest::ActionBlock> {
-    auth.authorize_action(crate::tokens::ApiTokenAction::AdminControl, None)?;
-    let actor = crate::surface::attest::primer::epsilon::validate_non_anonymous_actor(actor)?;
-    if !currently_paused {
-        return Err(crate::surface::attest::ActionBlock::MergeTrainNotPaused);
-    }
-    Ok(crate::surface::attest::VerifiedAction::new(
-        MergeTrainResumePayload { actor },
-    ))
+    crate::surface::attest::primer::epsilon::prove_admin_actor_action(
+        auth,
+        actor,
+        (!currently_paused).then_some(crate::surface::attest::ActionBlock::MergeTrainNotPaused),
+        |actor| MergeTrainResumePayload { actor },
+    )
 }
 
 /// Input parameters for proving a merge train flush.

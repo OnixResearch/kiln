@@ -194,32 +194,7 @@ fn tree(repository: &Repository, entries: &[(&str, &str)]) -> TestResult<Oid> {
     Ok(builder.write()?)
 }
 
-fn accepted(response: ApiResponse) -> TestResult<Value> {
-    assert_eq!(
-        response.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&response.body)
-    );
-    Ok(serde_json::from_slice(&response.body)?)
-}
-fn rejected(response: &ApiResponse, status: u16, code: &str) -> TestResult {
-    let body: Value = serde_json::from_slice(&response.body)?;
-    assert_eq!(
-        (response.status, field(&body, "/code")?.as_str()),
-        (status, Some(code)),
-        "{body}"
-    );
-    Ok(())
-}
-fn field<'a>(value: &'a Value, path: &str) -> TestResult<&'a Value> {
-    value
-        .pointer(path)
-        .ok_or_else(|| format!("missing {path}: {value}").into())
-}
-fn text(value: &Value, path: &str) -> TestResult<String> {
-    Ok(field(value, path)?.as_str().ok_or("not text")?.to_owned())
-}
+use super::test_support::{accepted, field, rejected, text};
 fn item(checklist: &Value, key: &str) -> TestResult<bool> {
     checklist
         .pointer("/items")

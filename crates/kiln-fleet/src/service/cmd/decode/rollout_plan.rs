@@ -84,17 +84,31 @@ pub(crate) struct LiveCanaryFleetContext {
     pub(crate) summary: serde_json::Value,
 }
 
-pub(crate) fn parse_speculative_plan_body(
+fn parse_utf8_body<T>(
     body: &[u8],
-) -> Result<SpeculativePlanInput, RolloutPlanEvalError> {
+    code: &str,
+    label: &str,
+    parse: impl FnOnce(&str) -> Result<T, RolloutPlanEvalError>,
+) -> Result<T, RolloutPlanEvalError> {
     let raw_json = std::str::from_utf8(body).map_err(|error| RolloutPlanEvalError {
         status: 400,
         body: serde_json::json!({
-            "code": "fleet_speculative_input",
-            "error": format!("speculative plan request body is not UTF-8: {error}"),
+            "code": code,
+            "error": format!("{label} request body is not UTF-8: {error}"),
         }),
     })?;
-    parse_speculative_plan_str(raw_json)
+    parse(raw_json)
+}
+
+pub(crate) fn parse_speculative_plan_body(
+    body: &[u8],
+) -> Result<SpeculativePlanInput, RolloutPlanEvalError> {
+    parse_utf8_body(
+        body,
+        "fleet_speculative_input",
+        "speculative plan",
+        parse_speculative_plan_str,
+    )
 }
 
 fn parse_speculative_plan_str(
@@ -346,32 +360,21 @@ pub(crate) fn evaluate_speculative_plan_local(
 pub(in crate::service::cmd) fn run_speculative_plan_local(
     arguments: &[String],
 ) -> Result<i32, super::super::args::Usage> {
-    let raw = match super::local_plan::read_local_input(
+    super::local_plan::run_local_plan(
         arguments,
         "speculative-plan",
         "fleet_speculative_io",
-    )? {
-        Ok(content) => content,
-        Err(error) => return Ok(super::super::transport::refused(&error)),
-    };
-    match evaluate_speculative_plan_local(&raw) {
-        Ok(plan) => {
-            println!("{plan}");
-            Ok(super::super::EXIT_OK)
-        }
-        Err(error) => Ok(super::super::transport::refused(&error)),
-    }
+        evaluate_speculative_plan_local,
+    )
 }
 
 pub(crate) fn parse_canary_plan_body(body: &[u8]) -> Result<CanaryPlanInput, RolloutPlanEvalError> {
-    let raw_json = std::str::from_utf8(body).map_err(|error| RolloutPlanEvalError {
-        status: 400,
-        body: serde_json::json!({
-            "code": "fleet_canary_input",
-            "error": format!("canary plan request body is not UTF-8: {error}"),
-        }),
-    })?;
-    parse_canary_plan_str(raw_json)
+    parse_utf8_body(
+        body,
+        "fleet_canary_input",
+        "canary plan",
+        parse_canary_plan_str,
+    )
 }
 
 fn parse_canary_plan_str(raw_json: &str) -> Result<CanaryPlanInput, RolloutPlanEvalError> {
@@ -557,18 +560,12 @@ pub(crate) fn evaluate_canary_plan_local(
 pub(in crate::service::cmd) fn run_canary_plan_local(
     arguments: &[String],
 ) -> Result<i32, super::super::args::Usage> {
-    let raw =
-        match super::local_plan::read_local_input(arguments, "canary-plan", "fleet_canary_io")? {
-            Ok(content) => content,
-            Err(error) => return Ok(super::super::transport::refused(&error)),
-        };
-    match evaluate_canary_plan_local(&raw) {
-        Ok(result) => {
-            println!("{result}");
-            Ok(super::super::EXIT_OK)
-        }
-        Err(error) => Ok(super::super::transport::refused(&error)),
-    }
+    super::local_plan::run_local_plan(
+        arguments,
+        "canary-plan",
+        "fleet_canary_io",
+        evaluate_canary_plan_local,
+    )
 }
 
 fn strip_live_flag(arguments: &[String]) -> Result<Vec<String>, super::super::args::Usage> {
@@ -795,45 +792,55 @@ pub(in crate::service::cmd) fn parse_canary_plan_live(
     }))
 }
 
-pub(in crate::service::cmd) fn run_speculative_plan(
+fn run_local_or_live_plan(
     arguments: &[String],
+    command: &str,
+    usage_hint: &str,
+    run_local: impl FnOnce(&[String]) -> Result<i32, super::super::args::Usage>,
+    parse_live: impl FnOnce(
+        &[String],
+    ) -> Result<
+        Result<super::super::args::ParsedRequest, serde_json::Value>,
+        super::super::args::Usage,
+    >,
 ) -> Result<i32, super::super::args::Usage> {
     let has_local = arguments.iter().any(|arg| arg.as_str() == "--local");
     let has_live = arguments.iter().any(|arg| arg.as_str() == "--live");
     match (has_local, has_live) {
-        (true, true) => Err(super::super::args::Usage(
-            "speculative-plan accepts either --local or --live, not both".into(),
-        )),
-        (true, false) => run_speculative_plan_local(arguments),
-        (false, true) => match parse_speculative_plan_live(arguments)? {
+        (true, true) => Err(super::super::args::Usage(format!(
+            "{command} accepts either --local or --live, not both"
+        ))),
+        (true, false) => run_local(arguments),
+        (false, true) => match parse_live(arguments)? {
             Ok(request) => super::super::transport::execute_parsed(request),
             Err(error) => Ok(super::super::transport::refused(&error)),
         },
-        (false, false) => Err(super::super::args::Usage(
-            "speculative-plan requires --local --input <PATH> or --live --rev <REV> [--arch <ARCHES>] [--server <URL>]".into(),
-        )),
+        (false, false) => Err(super::super::args::Usage(usage_hint.into())),
     }
+}
+
+pub(in crate::service::cmd) fn run_speculative_plan(
+    arguments: &[String],
+) -> Result<i32, super::super::args::Usage> {
+    run_local_or_live_plan(
+        arguments,
+        "speculative-plan",
+        "speculative-plan requires --local --input <PATH> or --live --rev <REV> [--arch <ARCHES>] [--server <URL>]",
+        run_speculative_plan_local,
+        parse_speculative_plan_live,
+    )
 }
 
 pub(in crate::service::cmd) fn run_canary_plan(
     arguments: &[String],
 ) -> Result<i32, super::super::args::Usage> {
-    let has_local = arguments.iter().any(|arg| arg.as_str() == "--local");
-    let has_live = arguments.iter().any(|arg| arg.as_str() == "--live");
-    match (has_local, has_live) {
-        (true, true) => Err(super::super::args::Usage(
-            "canary-plan accepts either --local or --live, not both".into(),
-        )),
-        (true, false) => run_canary_plan_local(arguments),
-        (false, true) => match parse_canary_plan_live(arguments)? {
-            Ok(request) => super::super::transport::execute_parsed(request),
-            Err(error) => Ok(super::super::transport::refused(&error)),
-        },
-        (false, false) => Err(super::super::args::Usage(
-            "canary-plan requires --local --input <PATH> or --live --input <PATH> [--server <URL>]"
-                .into(),
-        )),
-    }
+    run_local_or_live_plan(
+        arguments,
+        "canary-plan",
+        "canary-plan requires --local --input <PATH> or --live --input <PATH> [--server <URL>]",
+        run_canary_plan_local,
+        parse_canary_plan_live,
+    )
 }
 
 #[derive(serde::Deserialize)]
@@ -853,14 +860,12 @@ pub(crate) struct WatchdogProbeIngestInput {
 pub(crate) fn parse_watchdog_probe_body(
     body: &[u8],
 ) -> Result<WatchdogProbeIngestInput, RolloutPlanEvalError> {
-    let raw_json = std::str::from_utf8(body).map_err(|error| RolloutPlanEvalError {
-        status: 400,
-        body: serde_json::json!({
-            "code": "fleet_watchdog_probe_input",
-            "error": format!("watchdog probe request body is not UTF-8: {error}"),
-        }),
-    })?;
-    parse_watchdog_probe_str(raw_json)
+    parse_utf8_body(
+        body,
+        "fleet_watchdog_probe_input",
+        "watchdog probe",
+        parse_watchdog_probe_str,
+    )
 }
 
 pub(crate) fn parse_watchdog_probe_str(

@@ -1,4 +1,6 @@
-fn is_pane_control_path(trimmed: &str) -> bool {
+/// Returns `true` when `trimmed` targets a machine window pane-control endpoint.
+#[must_use]
+pub fn is_pane_control_path(trimmed: &str) -> bool {
     trimmed.starts_with("/v1/machines/")
         && (trimmed.ends_with("/send")
             || trimmed.ends_with("/keys")

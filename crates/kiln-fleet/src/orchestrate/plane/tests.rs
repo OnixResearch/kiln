@@ -64,20 +64,8 @@ pub(super) fn test_service_with_authority(
 
 pub(super) fn limits() -> kiln_http_shell::async_server::AsyncHttpLimits {
     kiln_http_shell::async_server::AsyncHttpLimits {
-        max_header_bytes: kiln_http_shell::DEFAULT_MAX_HEADER_BYTES,
-        max_headers: kiln_http_shell::DEFAULT_MAX_HEADERS,
-        max_body_bytes: kiln_http_shell::DEFAULT_MAX_BODY_BYTES,
-        max_connections: kiln_http_shell::async_server::MAX_CONCURRENT_CONNECTIONS,
-        header_read_timeout: std::time::Duration::from_millis(
-            kiln_http_shell::async_server::HEADER_READ_TIMEOUT_MS,
-        ),
-        idle_timeout: std::time::Duration::from_millis(
-            kiln_http_shell::async_server::IDLE_KEEPALIVE_TIMEOUT_MS,
-        ),
-        request_timeout: std::time::Duration::from_millis(
-            kiln_http_shell::async_server::DEFAULT_REQUEST_TIMEOUT_MS,
-        ),
         graceful_shutdown_timeout: std::time::Duration::from_secs(2),
+        ..crate::base::default_async_limits()
     }
 }
 

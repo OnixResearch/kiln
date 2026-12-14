@@ -89,6 +89,58 @@ macro_rules! replicated_dispatch {
             }
         )*
     };
+    (prepared_principal_body { $($fn_name:ident => $prepare:ident, $apply:ident),* $(,)? }) => {
+        $(
+            pub(super) fn $fn_name(
+                &self,
+                c: &super::DispatchCtx<'_>,
+            ) -> crate::gateway::core::Handled {
+                self.admit_replicated_prepared(
+                    c,
+                    || self.$prepare(c.principal, &c.request.body, c.now_ms),
+                    || self.$apply(c.principal, &c.request.body, c.now_ms),
+                )
+            }
+        )*
+    };
+    (replicated_pane_body { $($fn_name:ident => $target:ident),* $(,)? }) => {
+        $(
+            pub(super) fn $fn_name(
+                &self,
+                name: &str,
+                pane: &str,
+                c: &super::DispatchCtx<'_>,
+            ) -> crate::gateway::core::Handled {
+                self.admit_replicated(c, |_| {
+                    self.$target(c.principal, name, pane, &c.request.body, c.now_ms)
+                })
+            }
+        )*
+    };
+    (fenced_window_now { $($fn_name:ident => $target:ident),* $(,)? }) => {
+        $(
+            pub(super) fn $fn_name(
+                &self,
+                name: &str,
+                pane: &str,
+                c: &super::DispatchCtx<'_>,
+            ) -> crate::gateway::core::Handled {
+                self.require_leader_fence()?;
+                self.$target(c.principal, name, pane, c.request, c.now_ms)
+            }
+        )*
+    };
+    (fenced_placement { $($fn_name:ident => $method:ident($op:expr)),* $(,)? }) => {
+        $(
+            pub(super) fn $fn_name(
+                &self,
+                c: &super::DispatchCtx<'_>,
+            ) -> crate::gateway::core::Handled {
+                self.require_leader_fence()?;
+                self.$method($op, c.principal.machine.as_str(), c.request, c.now_ms)
+            }
+        )*
+    };
 }
 
 impl crate::gateway::core::Service {
@@ -318,7 +370,7 @@ impl crate::gateway::core::Service {
         )
     }
 
-    // --- Cairn (SQLite-mutating routes replicated; checkout-only routes leader-fenced) ---
+    // --- Cairn & Projects (SQLite-mutating routes replicated; checkout-only routes leader-fenced) ---
 
     pub(super) fn d_cairn_promote(
         &self,
@@ -331,40 +383,11 @@ impl crate::gateway::core::Service {
         )
     }
 
-    pub(super) fn d_cairn_archive(
-        &self,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        self.admit_replicated_prepared(
-            c,
-            || self.prepare_replicated_cairn_archive(c.principal, &c.request.body, c.now_ms),
-            || self.cairn_archive(c.principal, &c.request.body, c.now_ms),
-        )
-    }
-
-    // --- Projects (replicated) ---
-
-    pub(super) fn d_proj_enroll(
-        &self,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        self.admit_replicated_prepared(
-            c,
-            || self.prepare_replicated_project_enroll(c.principal, &c.request.body, c.now_ms),
-            || self.enroll_project(c.principal, &c.request.body, c.now_ms),
-        )
-    }
-
-    pub(super) fn d_proj_sync_cairns(
-        &self,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        self.admit_replicated_prepared(
-            c,
-            || self.prepare_replicated_projects_sync_cairns(c.principal, &c.request.body, c.now_ms),
-            || self.projects_sync_cairns(c.principal, &c.request.body, c.now_ms),
-        )
-    }
+    replicated_dispatch!(prepared_principal_body {
+        d_cairn_archive => prepare_replicated_cairn_archive, cairn_archive,
+        d_proj_enroll => prepare_replicated_project_enroll, enroll_project,
+        d_proj_sync_cairns => prepare_replicated_projects_sync_cairns, projects_sync_cairns,
+    });
 
     // --- Declarative replicated operator dispatchers ---
 
@@ -590,27 +613,10 @@ impl crate::gateway::core::Service {
         )
     }
 
-    pub(super) fn d_pane_control_acquire(
-        &self,
-        name: &str,
-        pane: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        self.admit_replicated(c, |_| {
-            self.pane_control_acquire(c.principal, name, pane, &c.request.body, c.now_ms)
-        })
-    }
-
-    pub(super) fn d_pane_control_release(
-        &self,
-        name: &str,
-        pane: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        self.admit_replicated(c, |_| {
-            self.pane_control_release(c.principal, name, pane, &c.request.body, c.now_ms)
-        })
-    }
+    replicated_dispatch!(replicated_pane_body {
+        d_pane_control_acquire => pane_control_acquire,
+        d_pane_control_release => pane_control_release,
+    });
 
     // --- Leader-fenced live external action wrappers ---
 
@@ -642,71 +648,17 @@ impl crate::gateway::core::Service {
         self.capture_herdr_window(c.principal, name, pane, c.request)
     }
 
-    pub(super) fn d_win_send(
-        &self,
-        name: &str,
-        pane: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        self.require_leader_fence()?;
-        self.send_herdr_window(c.principal, name, pane, c.request, c.now_ms)
-    }
+    replicated_dispatch!(fenced_window_now {
+        d_win_send => send_herdr_window,
+        d_win_keys => keys_herdr_window,
+        d_win_interrupt => interrupt_herdr_window,
+    });
 
-    pub(super) fn d_win_keys(
-        &self,
-        name: &str,
-        pane: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        self.require_leader_fence()?;
-        self.keys_herdr_window(c.principal, name, pane, c.request, c.now_ms)
-    }
-
-    pub(super) fn d_win_interrupt(
-        &self,
-        name: &str,
-        pane: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        self.require_leader_fence()?;
-        self.interrupt_herdr_window(c.principal, name, pane, c.request, c.now_ms)
-    }
-
-    pub(super) fn d_place_split(
-        &self,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        self.require_leader_fence()?;
-        self.placement_op(
-            super::PlacementOp::SplitSubmit,
-            c.principal.machine.as_str(),
-            c.request,
-            c.now_ms,
-        )
-    }
-
-    pub(super) fn d_place_move(&self, c: &super::DispatchCtx<'_>) -> crate::gateway::core::Handled {
-        self.require_leader_fence()?;
-        self.placement_op(
-            super::PlacementOp::MoveSubmit,
-            c.principal.machine.as_str(),
-            c.request,
-            c.now_ms,
-        )
-    }
-
-    pub(super) fn d_place_guest_move(
-        &self,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        self.require_leader_fence()?;
-        self.guest_move_op(
-            super::GuestMoveOp::Submit,
-            c.principal.machine.as_str(),
-            c.request,
-            c.now_ms,
-        )
-    }
+    replicated_dispatch!(fenced_placement {
+        d_place_split => placement_op(super::PlacementOp::SplitSubmit),
+        d_place_move => placement_op(super::PlacementOp::MoveSubmit),
+        d_place_guest_move => guest_move_op(super::GuestMoveOp::Submit),
+    });
 
     pub(super) fn d_scale_apply(
         &self,

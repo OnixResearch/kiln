@@ -165,18 +165,6 @@ pub(super) fn parse_work_endpoint_query(
     })
 }
 
-fn parse_bool_param(key: &str, value: &str) -> Result<bool, crate::gateway::core::ReplyErr> {
-    match value {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => Err(crate::gateway::core::err_reply(
-            400,
-            "fleet_query",
-            format!("{key} must be true or false"),
-        )),
-    }
-}
-
 fn parse_unsigned_offset(key: &str, value: &str) -> Result<usize, crate::gateway::core::ReplyErr> {
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
         return Err(crate::gateway::core::err_reply(
@@ -232,15 +220,20 @@ fn apply_work_query_param(
         "mine" if !acc.has_seen_mine => {
             acc.has_seen_mine = true;
             acc.has_seen_filter = true;
-            if parse_bool_param("mine", value)? {
+            if crate::gateway::core::diag::parse_bool_query("mine", value)? {
                 acc.filter.mine_principal = Some(principal.display_name());
             }
         }
         "actionable_only" if acc.actionable_only.is_none() => {
-            acc.actionable_only = Some(parse_bool_param("actionable_only", value)?);
+            acc.actionable_only = Some(crate::gateway::core::diag::parse_bool_query(
+                "actionable_only",
+                value,
+            )?);
         }
         "compact" if acc.compact.is_none() => {
-            acc.compact = Some(parse_bool_param("compact", value)?);
+            acc.compact = Some(crate::gateway::core::diag::parse_bool_query(
+                "compact", value,
+            )?);
         }
         "limit" if acc.limit.is_none() => {
             if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {

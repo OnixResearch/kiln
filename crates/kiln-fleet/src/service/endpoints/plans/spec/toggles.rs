@@ -37,18 +37,27 @@ fn assert_active_pause_state(service: &crate::gateway::core::Service) {
     );
 }
 
+fn post_and_inspect_machine(
+    service: &crate::gateway::core::Service,
+    path: &str,
+    body: serde_json::Value,
+    at_ms: u64,
+) -> (crate::http::Response, crate::http::Response) {
+    let reply = service.route("britton-desktop", &post_request(path, body), at_ms);
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let read_ms = at_ms + 100;
+    let machines = service.route("britton-desktop", &get_request("/v1/machines"), read_ms);
+    let snapshot = service.route("britton-desktop", &get_request("/v1/snapshot"), read_ms);
+    (machines, snapshot)
+}
+
 fn assert_paused_state(service: &crate::gateway::core::Service) {
-    let paused = service.route(
-        "britton-desktop",
-        &post_request(
-            "/v1/machines/britton-desktop/pause",
-            serde_json::json!({ "reason": "kernel upgrade" }),
-        ),
+    let (m_paused, s_paused) = post_and_inspect_machine(
+        service,
+        "/v1/machines/britton-desktop/pause",
+        serde_json::json!({ "reason": "kernel upgrade" }),
         2_000,
     );
-    assert_eq!(paused.status, 200, "{}", paused.body);
-    let m_paused = service.route("britton-desktop", &get_request("/v1/machines"), 2_100);
-    let s_paused = service.route("britton-desktop", &get_request("/v1/snapshot"), 2_100);
     assert_eq!(
         m_paused.body.pointer("/machines/0/pause/Paused/reason"),
         Some(&serde_json::json!("kernel upgrade"))
@@ -68,14 +77,12 @@ fn assert_paused_state(service: &crate::gateway::core::Service) {
 }
 
 fn assert_resumed_state(service: &crate::gateway::core::Service) {
-    let resumed = service.route(
-        "britton-desktop",
-        &post_request("/v1/machines/britton-desktop/resume", serde_json::json!({})),
+    let (m_resumed, s_resumed) = post_and_inspect_machine(
+        service,
+        "/v1/machines/britton-desktop/resume",
+        serde_json::json!({}),
         3_000,
     );
-    assert_eq!(resumed.status, 200, "{}", resumed.body);
-    let m_resumed = service.route("britton-desktop", &get_request("/v1/machines"), 3_100);
-    let s_resumed = service.route("britton-desktop", &get_request("/v1/snapshot"), 3_100);
     assert_eq!(m_resumed.body.pointer("/machines/0/pause"), None);
     assert_eq!(
         s_resumed.body.pointer("/scheduling/pauses/britton-desktop"),

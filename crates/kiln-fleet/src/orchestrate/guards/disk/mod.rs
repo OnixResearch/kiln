@@ -98,14 +98,12 @@ impl ControlStore {
     /// # Errors
     /// Returns a diagnostic if decoding, schema validation, or persistence fails.
     pub fn restore_snapshot_bytes(&self, bytes: &[u8]) -> Result<(), String> {
-        let parsed: super::model::FleetControls = serde_json::from_slice(bytes)
-            .map_err(|error| format!("fleet controls snapshot is malformed: {error}"))?;
-        if parsed.schema != super::model::CONTROLS_SCHEMA {
-            return Err(format!(
-                "fleet controls snapshot schema must be {}",
-                super::model::CONTROLS_SCHEMA
-            ));
-        }
+        let parsed = crate::base::decode_versioned_snapshot::<super::model::FleetControls>(
+            bytes,
+            "fleet controls",
+            super::model::CONTROLS_SCHEMA,
+            |parsed| &parsed.schema,
+        )?;
         let mut guard = self
             .state
             .lock()

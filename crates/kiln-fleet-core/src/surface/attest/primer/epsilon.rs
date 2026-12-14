@@ -11,31 +11,51 @@ pub(in crate::surface::attest) fn validate_machine_label(
         .map_err(|_| super::ActionBlock::InvalidMachineLabel)
 }
 
-pub(in crate::surface::attest) fn validate_bounded_single_line(
+fn validate_bounded_text(
     raw: &str,
     field: &'static str,
     max_bytes: usize,
+    allow_multiline: bool,
 ) -> Result<alloc::string::String, super::ActionBlock> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let text = if allow_multiline { raw } else { raw.trim() };
+    if text.trim().is_empty() {
         return Err(super::ActionBlock::InvalidInput {
             field,
             detail: "must not be empty".to_string(),
         });
     }
-    if trimmed.len() > max_bytes {
+    if text.len() > max_bytes {
         return Err(super::ActionBlock::InvalidInput {
             field,
             detail: alloc::format!("must not exceed {max_bytes} bytes"),
         });
     }
-    if trimmed.chars().any(char::is_control) {
+    let has_disallowed = if allow_multiline {
+        text.chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    } else {
+        text.chars().any(char::is_control)
+    };
+    if has_disallowed {
         return Err(super::ActionBlock::InvalidInput {
             field,
-            detail: "must not contain control characters".to_string(),
+            detail: if allow_multiline {
+                "must not contain disallowed control characters"
+            } else {
+                "must not contain control characters"
+            }
+            .to_string(),
         });
     }
-    Ok(trimmed.to_string())
+    Ok(text.to_string())
+}
+
+pub(in crate::surface::attest) fn validate_bounded_single_line(
+    raw: &str,
+    field: &'static str,
+    max_bytes: usize,
+) -> Result<alloc::string::String, super::ActionBlock> {
+    validate_bounded_text(raw, field, max_bytes, false)
 }
 
 pub(in crate::surface::attest) fn validate_bounded_multiline(
@@ -43,28 +63,7 @@ pub(in crate::surface::attest) fn validate_bounded_multiline(
     field: &'static str,
     max_bytes: usize,
 ) -> Result<alloc::string::String, super::ActionBlock> {
-    if raw.trim().is_empty() {
-        return Err(super::ActionBlock::InvalidInput {
-            field,
-            detail: "must not be empty".to_string(),
-        });
-    }
-    if raw.len() > max_bytes {
-        return Err(super::ActionBlock::InvalidInput {
-            field,
-            detail: alloc::format!("must not exceed {max_bytes} bytes"),
-        });
-    }
-    if raw
-        .chars()
-        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-    {
-        return Err(super::ActionBlock::InvalidInput {
-            field,
-            detail: "must not contain disallowed control characters".to_string(),
-        });
-    }
-    Ok(raw.to_string())
+    validate_bounded_text(raw, field, max_bytes, true)
 }
 
 pub(in crate::surface::attest) fn validate_non_anonymous_actor(
@@ -264,4 +263,48 @@ pub(in crate::surface::attest) fn prove_work_target(
     let repo = authorize_repo_action(auth, crate::tokens::ApiTokenAction::WorkMutate, repository)?;
     let work_id = parse_hex_identity(work_id, "work_id")?;
     Ok((repo, work_id))
+}
+
+pub(in crate::surface::attest) fn prove_active_cairn_action<P>(
+    auth: &super::CallerAuthContext<'_>,
+    repository: &str,
+    change_id: &str,
+    project_has_checkout: bool,
+    archived: bool,
+    build: impl FnOnce(crate::wire_types::RepoSlug, crate::wire_types::CairnChangeId) -> P,
+) -> Result<super::VerifiedAction<P>, super::ActionBlock> {
+    let (repo, cid) =
+        prove_active_cairn_change(auth, repository, change_id, project_has_checkout, archived)?;
+    Ok(super::VerifiedAction::new(build(repo, cid)))
+}
+
+pub(in crate::surface::attest) fn prove_admin_actor_action<P>(
+    auth: &super::CallerAuthContext<'_>,
+    actor: &str,
+    precondition_error: Option<super::ActionBlock>,
+    build: impl FnOnce(alloc::string::String) -> P,
+) -> Result<super::VerifiedAction<P>, super::ActionBlock> {
+    auth.authorize_action(crate::tokens::ApiTokenAction::AdminControl, None)?;
+    let actor = validate_non_anonymous_actor(actor)?;
+    if let Some(block) = precondition_error {
+        return Err(block);
+    }
+    Ok(super::VerifiedAction::new(build(actor)))
+}
+
+pub(in crate::surface::attest) fn prove_single_line_action<P>(
+    auth: &super::CallerAuthContext<'_>,
+    action: crate::tokens::ApiTokenAction,
+    raw: &str,
+    field: &'static str,
+    max_bytes: usize,
+    precondition_error: Option<super::ActionBlock>,
+    build: impl FnOnce(alloc::string::String) -> P,
+) -> Result<super::VerifiedAction<P>, super::ActionBlock> {
+    auth.authorize_action(action, None)?;
+    let value = validate_bounded_single_line(raw, field, max_bytes)?;
+    if let Some(block) = precondition_error {
+        return Err(block);
+    }
+    Ok(super::VerifiedAction::new(build(value)))
 }

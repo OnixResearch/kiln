@@ -236,27 +236,12 @@ impl SessionState {
     }
 
     pub(super) const fn renews(&self) -> bool {
-        matches!(
-            self,
-            Self::Starting
-                | Self::Prompted
-                | Self::Working
-                | Self::Blocked { .. }
-                | Self::Ready { .. }
-                | Self::HandoffReceived { .. }
-        )
+        self.requires_observation() || matches!(self, Self::HandoffReceived { .. })
     }
 
     #[must_use]
     pub const fn requires_observation(&self) -> bool {
-        matches!(
-            self,
-            Self::Starting
-                | Self::Prompted
-                | Self::Working
-                | Self::Blocked { .. }
-                | Self::Ready { .. }
-        )
+        self.promptable() || matches!(self, Self::Starting)
     }
 
     pub(super) const fn promptable(&self) -> bool {

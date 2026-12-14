@@ -144,13 +144,7 @@ impl Fixture {
         Ok(field(&detail, "/change")?.clone())
     }
     fn document(&self) -> TestResult<Option<Vec<u8>>> {
-        use rusqlite::OptionalExtension as _;
-        let connection = rusqlite::Connection::open(&self.profile.database)?;
-        Ok(connection
-            .query_row("SELECT document FROM review_state WHERE id=1", [], |row| {
-                row.get(0)
-            })
-            .optional()?)
+        super::test_support::review_state_document(&self.profile.database)
     }
     fn references(&self) -> TestResult<Vec<(String, Option<Oid>)>> {
         let repository = Repository::open_bare(&self.profile.provider.repository_path)?;
@@ -226,32 +220,7 @@ fn commit(repository: &Repository, parent: Option<Oid>, files: &[(&str, &str)]) 
     let parents: Vec<_> = parent.iter().collect();
     Ok(repository.commit(None, &signature, &signature, "fixture", &tree, &parents)?)
 }
-fn accepted(response: ApiResponse) -> TestResult<Value> {
-    assert_eq!(
-        response.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&response.body)
-    );
-    Ok(serde_json::from_slice(&response.body)?)
-}
-fn rejected(response: &ApiResponse, status: u16, code: &str) -> TestResult {
-    let body: Value = serde_json::from_slice(&response.body)?;
-    assert_eq!(
-        (response.status, field(&body, "/code")?.as_str()),
-        (status, Some(code)),
-        "{body}"
-    );
-    Ok(())
-}
-fn field<'a>(value: &'a Value, path: &str) -> TestResult<&'a Value> {
-    value
-        .pointer(path)
-        .ok_or_else(|| format!("missing {path}: {value}").into())
-}
-fn text(value: &Value, path: &str) -> TestResult<String> {
-    Ok(field(value, path)?.as_str().ok_or("not text")?.to_owned())
-}
+use super::test_support::{accepted, field, rejected, text};
 fn create(request_id: &str, commit: Oid, authorship: Option<Value>) -> Value {
     let mut action = json!({"type":"create","commit":commit.to_string(),"target_ref":MAIN,
         "title":"Declared patch","description":"","wip":false});

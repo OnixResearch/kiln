@@ -243,6 +243,32 @@ impl Store {
         Ok((applied_idx, applied_tok))
     }
 
+    fn with_raft_cursor_tx<T>(
+        &self,
+        action: &str,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if !self.database.exists() {
+            let _init = self.open_fresh()?;
+        }
+        let mut conn = rusqlite::Connection::open(&self.database).map_err(|err| {
+            format!(
+                "cannot open sqlite {} to {action} raft cursor: {err}",
+                self.database.display()
+            )
+        })?;
+        conn.busy_timeout(std::time::Duration::from_millis(READ_ONLY_BUSY_TIMEOUT_MS))
+            .map_err(|err| format!("cannot set raft cursor busy_timeout: {err}"))?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|err| format!("cannot begin raft cursor {action} transaction: {err}"))?;
+        ensure_raft_cursor_schema(&tx)?;
+        let result = f(&tx)?;
+        tx.commit()
+            .map_err(|err| format!("cannot commit raft_applied_cursor {action}: {err}"))?;
+        Ok(result)
+    }
+
     /// Record a crash-recovery intent row `(pending_index, pending_fencing_token,
     /// pre_state_sig)` in `raft_applied_cursor` immediately BEFORE executing a
     /// replicated SQLite mutation.
@@ -254,39 +280,24 @@ impl Store {
         pending_index: u64,
         pending_fencing_token: u64,
     ) -> Result<(), String> {
-        if !self.database.exists() {
-            let _init = self.open_fresh()?;
-        }
-        let mut conn = rusqlite::Connection::open(&self.database).map_err(|err| {
-            format!(
-                "cannot open sqlite {} to begin raft cursor: {err}",
-                self.database.display()
-            )
-        })?;
-        conn.busy_timeout(std::time::Duration::from_millis(READ_ONLY_BUSY_TIMEOUT_MS))
-            .map_err(|err| format!("cannot set raft cursor busy_timeout: {err}"))?;
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|err| format!("cannot begin raft cursor intent transaction: {err}"))?;
-        ensure_raft_cursor_schema(&tx)?;
-        let pre_sig = compute_sqlite_state_signature(&tx)?;
         let p_idx = i64::try_from(pending_index)
             .map_err(|_| "raft pending_index exceeds i64".to_owned())?;
         let p_tok = i64::try_from(pending_fencing_token)
             .map_err(|_| "raft pending_fencing_token exceeds i64".to_owned())?;
-        tx.execute(
-            "INSERT INTO raft_applied_cursor (id, applied_index, applied_fencing_token, pending_index, pending_fencing_token, pending_state_sig)
-             VALUES (1, 0, 0, ?1, ?2, ?3)
-             ON CONFLICT(id) DO UPDATE SET
-                 pending_index = excluded.pending_index,
-                 pending_fencing_token = excluded.pending_fencing_token,
-                 pending_state_sig = excluded.pending_state_sig",
-            rusqlite::params![p_idx, p_tok, pre_sig],
-        )
-        .map_err(|err| format!("cannot upsert raft_applied_cursor intent: {err}"))?;
-        tx.commit()
-            .map_err(|err| format!("cannot commit raft_applied_cursor intent: {err}"))?;
-        Ok(())
+        self.with_raft_cursor_tx("begin", |tx| {
+            let pre_sig = compute_sqlite_state_signature(tx)?;
+            tx.execute(
+                "INSERT INTO raft_applied_cursor (id, applied_index, applied_fencing_token, pending_index, pending_fencing_token, pending_state_sig)
+                 VALUES (1, 0, 0, ?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET
+                     pending_index = excluded.pending_index,
+                     pending_fencing_token = excluded.pending_fencing_token,
+                     pending_state_sig = excluded.pending_state_sig",
+                rusqlite::params![p_idx, p_tok, pre_sig],
+            )
+            .map_err(|err| format!("cannot upsert raft_applied_cursor intent: {err}"))?;
+            Ok(())
+        })
     }
 
     /// Monotonically advance the durable `(applied_index, applied_fencing_token)`
@@ -300,40 +311,25 @@ impl Store {
         applied_index: u64,
         applied_fencing_token: u64,
     ) -> Result<(), String> {
-        if !self.database.exists() {
-            let _init = self.open_fresh()?;
-        }
-        let mut conn = rusqlite::Connection::open(&self.database).map_err(|err| {
-            format!(
-                "cannot open sqlite {} to write raft cursor: {err}",
-                self.database.display()
-            )
-        })?;
-        conn.busy_timeout(std::time::Duration::from_millis(READ_ONLY_BUSY_TIMEOUT_MS))
-            .map_err(|err| format!("cannot set raft cursor busy_timeout: {err}"))?;
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|err| format!("cannot begin raft cursor transaction: {err}"))?;
-        ensure_raft_cursor_schema(&tx)?;
         let idx = i64::try_from(applied_index)
             .map_err(|_| "raft applied_index exceeds i64".to_owned())?;
         let tok = i64::try_from(applied_fencing_token)
             .map_err(|_| "raft applied_fencing_token exceeds i64".to_owned())?;
-        tx.execute(
-            "INSERT INTO raft_applied_cursor (id, applied_index, applied_fencing_token, pending_index, pending_fencing_token, pending_state_sig)
-             VALUES (1, ?1, ?2, NULL, NULL, NULL)
-             ON CONFLICT(id) DO UPDATE SET
-                 applied_index = MAX(applied_index, excluded.applied_index),
-                 applied_fencing_token = MAX(applied_fencing_token, excluded.applied_fencing_token),
-                 pending_index = NULL,
-                 pending_fencing_token = NULL,
-                 pending_state_sig = NULL",
-            rusqlite::params![idx, tok],
-        )
-        .map_err(|err| format!("cannot upsert raft_applied_cursor: {err}"))?;
-        tx.commit()
-            .map_err(|err| format!("cannot commit raft_applied_cursor: {err}"))?;
-        Ok(())
+        self.with_raft_cursor_tx("write", |tx| {
+            tx.execute(
+                "INSERT INTO raft_applied_cursor (id, applied_index, applied_fencing_token, pending_index, pending_fencing_token, pending_state_sig)
+                 VALUES (1, ?1, ?2, NULL, NULL, NULL)
+                 ON CONFLICT(id) DO UPDATE SET
+                     applied_index = MAX(applied_index, excluded.applied_index),
+                     applied_fencing_token = MAX(applied_fencing_token, excluded.applied_fencing_token),
+                     pending_index = NULL,
+                     pending_fencing_token = NULL,
+                     pending_state_sig = NULL",
+                rusqlite::params![idx, tok],
+            )
+            .map_err(|err| format!("cannot upsert raft_applied_cursor: {err}"))?;
+            Ok(())
+        })
     }
 
     /// Reset `raft_applied_cursor` to `(0, 0)` during explicit `--cluster-bootstrap`
@@ -599,8 +595,12 @@ pub(crate) fn snapshot_sqlite_file(
     let tmp_str = tmp_path
         .to_str()
         .ok_or_else(|| format!("snapshot temp path {} is not UTF-8", tmp_path.display()))?;
-    let conn = rusqlite::Connection::open(db_path)
-        .map_err(|err| format!("cannot open sqlite {} for snapshot: {err}", db_path.display()))?;
+    let conn = rusqlite::Connection::open(db_path).map_err(|err| {
+        format!(
+            "cannot open sqlite {} for snapshot: {err}",
+            db_path.display()
+        )
+    })?;
     conn.busy_timeout(std::time::Duration::from_millis(READ_ONLY_BUSY_TIMEOUT_MS))
         .map_err(|err| format!("cannot set snapshot busy_timeout: {err}"))?;
     let vacuum_res = conn.execute("VACUUM INTO ?1", [tmp_str]);
@@ -658,8 +658,8 @@ pub(crate) fn stage_verified_sqlite_snapshot(
         return Err(err);
     }
     let check_res = (|| -> Result<(), String> {
-        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = rusqlite::Connection::open_with_flags(&tmp_path, flags)
             .map_err(|err| format!("open staged snapshot sqlite: {err}"))?;
         let verdict: String = conn
@@ -734,7 +734,11 @@ pub(crate) fn install_sqlite_file_via_backup(
                 .map_err(|err| format!("cannot configure destination WAL mode: {err}"))?;
         }
         backup_staged_sqlite_into_conn(&tmp_path, &mut dst_conn)?;
-        if is_wal_mode && dst_conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);").is_err() {
+        if is_wal_mode
+            && dst_conn
+                .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+                .is_err()
+        {
             // Best-effort passive WAL checkpoint after backup.
         }
         Ok(())
@@ -849,7 +853,9 @@ fn compute_sqlite_state_signature(conn: &rusqlite::Connection) -> Result<String,
             .map_err(|err| format!("query fleet_remediation_attempts sig: {err}"))?;
         parts.push(format!("rem:{cnt}:{sum_active}"));
     }
-    Ok(blake3::hash(parts.join("|").as_bytes()).to_hex().to_string())
+    Ok(blake3::hash(parts.join("|").as_bytes())
+        .to_hex()
+        .to_string())
 }
 
 fn remove_best_effort(path: &std::path::Path) {

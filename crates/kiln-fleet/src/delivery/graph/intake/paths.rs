@@ -286,15 +286,6 @@ fn unit_exists_in_checkout(
     false
 }
 
-fn detect_fence_marker(trimmed: &str) -> Option<(u8, usize)> {
-    let first = *trimmed.as_bytes().first()?;
-    if first != b'`' && first != b'~' {
-        return None;
-    }
-    let len = trimmed.bytes().take_while(|&byte| byte == first).count();
-    (len >= 3).then_some((first, len))
-}
-
 fn is_impact_heading(trimmed: &str) -> Option<usize> {
     let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
     if hashes == 0 || hashes > 6 {
@@ -331,11 +322,9 @@ fn collect_doc_path_candidates(markdown: &str, out: &mut Vec<String>) {
             break;
         }
         let trimmed = line.trim_start();
-        if let Some((fence_byte, fence_len)) = detect_fence_marker(trimmed) {
+        if let Some((fence_byte, fence_len)) = crate::delivery::detect_fence_marker(trimmed) {
             match active_fence {
-                Some((open_byte, open_len))
-                    if open_byte == fence_byte && fence_len >= open_len =>
-                {
+                Some((open_byte, open_len)) if open_byte == fence_byte && fence_len >= open_len => {
                     active_fence = None;
                 }
                 None => {
@@ -424,23 +413,9 @@ fn collect_markdown_link_targets(text: &str, out: &mut Vec<String>) {
     }
 }
 
-fn strip_line_number_suffix(mut input: &str) -> &str {
-    while let Some((prefix, suffix)) = input.rsplit_once(':') {
-        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
-            input = prefix;
-        } else {
-            break;
-        }
-    }
-    input
-}
-
 fn sanitize_markdown_candidate(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_matches(|ch: char| {
-        matches!(
-            ch,
-            '(' | ')' | ',' | ';' | '\'' | '"' | '<' | '>' | ':'
-        )
+        matches!(ch, '(' | ')' | ',' | ';' | '\'' | '"' | '<' | '>' | ':')
     });
     if trimmed.is_empty()
         || trimmed.contains("://")
@@ -449,12 +424,14 @@ fn sanitize_markdown_candidate(raw: &str) -> Option<String> {
         return None;
     }
     let without_anchor = trimmed.split('#').next().unwrap_or(trimmed);
-    let without_lines = strip_line_number_suffix(without_anchor)
-        .trim_end_matches([',', ';', ':']);
+    let without_lines =
+        crate::delivery::strip_line_number_suffix(without_anchor).trim_end_matches([',', ';', ':']);
     if without_lines.is_empty()
         || without_lines.contains(':')
         || without_lines.contains('\\')
-        || without_lines.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        || without_lines
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
         || without_lines.contains(WILDCARD_CHARS)
     {
         return None;
@@ -486,7 +463,9 @@ fn validate_narrow_concrete_path(raw: &str) -> Option<String> {
         || trimmed.ends_with('/')
         || trimmed.contains('\\')
         || trimmed.contains(':')
-        || trimmed.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
         || trimmed.contains(WILDCARD_CHARS)
     {
         return None;

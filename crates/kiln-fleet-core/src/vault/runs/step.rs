@@ -170,9 +170,11 @@ fn plan_stale_session(
     {
         effects.push(super::FleetEffect::RaiseDecision {
             session: session.identity.clone(),
-            question: super::commit::stale_observation_question(
+            question: super::commit::session_question(
                 session,
-                session.observation_age_ms(now_ms),
+                super::commit::SessionQuestion::StaleObservation {
+                    age_ms: session.observation_age_ms(now_ms),
+                },
             ),
         });
     }
@@ -221,7 +223,12 @@ fn plan_agent(
         {
             Some(super::FleetEffect::RaiseDecision {
                 session: session.identity.clone(),
-                question: super::commit::blocked_question(session, now_ms.saturating_sub(since_ms)),
+                question: super::commit::session_question(
+                    session,
+                    super::commit::SessionQuestion::Blocked {
+                        blocked_ms: now_ms.saturating_sub(since_ms),
+                    },
+                ),
             })
         }
         super::SessionState::Ready { since_ms }
@@ -266,7 +273,10 @@ fn plan_ready_nudge_or_decision(
     } else if can_raise {
         Some(super::FleetEffect::RaiseDecision {
             session: session.identity.clone(),
-            question: super::commit::idle_question(session),
+            question: super::commit::session_question(
+                session,
+                super::commit::SessionQuestion::Idle,
+            ),
         })
     } else {
         None

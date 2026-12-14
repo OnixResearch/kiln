@@ -290,51 +290,67 @@ impl crate::gateway::core::Service {
         )
     }
 
-    fn handle_speculative_plan_http(&self, body: &[u8], now_ms: u64) -> crate::http::Response {
-        let input =
-            match crate::service::cmd::decode::rollout_plan::parse_speculative_plan_body(body) {
-                Ok(parsed) => parsed,
-                Err(error) => return crate::http::Response::new(error.status, error.body),
-            };
-        let live_fleet = if input.use_live_fleet {
-            match self.hydrate_live_speculative_fleet(&input, now_ms) {
+    fn handle_rollout_plan_http<Input, Ctx>(
+        parse: impl FnOnce() -> Result<
+            Input,
+            crate::service::cmd::decode::rollout_plan::RolloutPlanEvalError,
+        >,
+        use_live: impl FnOnce(&Input) -> bool,
+        hydrate: impl FnOnce(&Input) -> Result<Ctx, crate::gateway::core::ReplyErr>,
+        evaluate: impl FnOnce(
+            Input,
+            Option<Ctx>,
+        ) -> Result<
+            serde_json::Value,
+            crate::service::cmd::decode::rollout_plan::RolloutPlanEvalError,
+        >,
+    ) -> crate::http::Response {
+        let input = match parse() {
+            Ok(parsed) => parsed,
+            Err(error) => return crate::http::Response::new(error.status, error.body),
+        };
+        let live_fleet = if use_live(&input) {
+            match hydrate(&input) {
                 Ok(ctx) => Some(ctx),
                 Err(reply) => return reply.into_response(),
             }
         } else {
             None
         };
-        match crate::service::cmd::decode::rollout_plan::evaluate_speculative_plan_parsed(
-            &input,
-            crate::service::cmd::decode::rollout_plan::HTTP_SPECULATIVE_SCHEMA,
-            live_fleet,
-        ) {
+        match evaluate(input, live_fleet) {
             Ok(payload) => crate::http::Response::new(200, payload),
             Err(error) => crate::http::Response::new(error.status, error.body),
         }
     }
 
+    fn handle_speculative_plan_http(&self, body: &[u8], now_ms: u64) -> crate::http::Response {
+        Self::handle_rollout_plan_http(
+            || crate::service::cmd::decode::rollout_plan::parse_speculative_plan_body(body),
+            |input| input.use_live_fleet,
+            |input| self.hydrate_live_speculative_fleet(input, now_ms),
+            |input, live_fleet| {
+                crate::service::cmd::decode::rollout_plan::evaluate_speculative_plan_parsed(
+                    &input,
+                    crate::service::cmd::decode::rollout_plan::HTTP_SPECULATIVE_SCHEMA,
+                    live_fleet,
+                )
+            },
+        )
+    }
+
     fn handle_canary_plan_http(&self, body: &[u8], now_ms: u64) -> crate::http::Response {
-        let input = match crate::service::cmd::decode::rollout_plan::parse_canary_plan_body(body) {
-            Ok(parsed) => parsed,
-            Err(error) => return crate::http::Response::new(error.status, error.body),
-        };
-        let live_fleet = if input.use_live_fleet {
-            match self.hydrate_live_canary_fleet(&input.plan, now_ms) {
-                Ok(ctx) => Some(ctx),
-                Err(reply) => return reply.into_response(),
-            }
-        } else {
-            None
-        };
-        match crate::service::cmd::decode::rollout_plan::evaluate_canary_plan_parsed(
-            input,
-            crate::service::cmd::decode::rollout_plan::HTTP_CANARY_SCHEMA,
-            live_fleet,
-        ) {
-            Ok(payload) => crate::http::Response::new(200, payload),
-            Err(error) => crate::http::Response::new(error.status, error.body),
-        }
+        Self::handle_rollout_plan_http(
+            || crate::service::cmd::decode::rollout_plan::parse_canary_plan_body(body),
+            |input| input.use_live_fleet,
+            |input| self.hydrate_live_canary_fleet(&input.plan, now_ms),
+            |input, live_fleet| {
+                crate::service::cmd::decode::rollout_plan::evaluate_canary_plan_parsed(
+                    input,
+                    crate::service::cmd::decode::rollout_plan::HTTP_CANARY_SCHEMA,
+                    live_fleet,
+                )
+            },
+        )
     }
 
     fn hydrate_live_speculative_fleet(

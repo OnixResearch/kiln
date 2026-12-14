@@ -225,18 +225,6 @@ impl crate::gateway::core::Service {
     }
 }
 
-fn parse_snapshot_bool(key: &str, raw: &str) -> Result<bool, crate::gateway::core::ReplyErr> {
-    match raw {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => Err(crate::gateway::core::err_reply(
-            400,
-            "fleet_query",
-            format!("{key} must be true or false"),
-        )),
-    }
-}
-
 fn parse_snapshot_query(
     query: Option<&str>,
 ) -> Result<SnapshotQueryOptions, crate::gateway::core::ReplyErr> {
@@ -258,11 +246,11 @@ fn parse_snapshot_query(
         match key {
             "include_expired" if !seen_include_expired => {
                 seen_include_expired = true;
-                opts.include_expired = parse_snapshot_bool(key, value)?;
+                opts.include_expired = crate::gateway::core::diag::parse_bool_query(key, value)?;
             }
             "slim" if !seen_slim => {
                 seen_slim = true;
-                opts.slim = parse_snapshot_bool(key, value)?;
+                opts.slim = crate::gateway::core::diag::parse_bool_query(key, value)?;
             }
             "work_limit" if !seen_work_limit => {
                 seen_work_limit = true;
@@ -411,8 +399,7 @@ fn build_decisions_payload(state: &kiln_implementer::FleetState) -> serde_json::
 #[cfg(test)]
 mod tests {
     fn content(ch: char) -> Result<kiln_types::ContentId, String> {
-        kiln_types::ContentId::from_blake3_hex(ch.to_string().repeat(64))
-            .map_err(|err| err.message)
+        kiln_types::ContentId::from_blake3_hex(ch.to_string().repeat(64)).map_err(|err| err.message)
     }
 
     fn work_item(
@@ -500,7 +487,10 @@ mod tests {
             store.admit(&work_item(title, priority, None, seed)?, None)?;
         }
         for (title, priority, seed) in [("b-1", 15, '4'), ("b-2", 5, '5')] {
-            store.admit(&work_item(title, priority, Some(content('d')?), seed)?, None)?;
+            store.admit(
+                &work_item(title, priority, Some(content('d')?), seed)?,
+                None,
+            )?;
         }
         drop(store);
 
@@ -531,15 +521,16 @@ mod tests {
         seed_snapshot_fixture(&service)?;
 
         // 1. Default GET /v1/snapshot defaults to slim=true: omits BOTH expired_claims AND inline work arrays.
-        let default_req = crate::http::Request::new(
-            "GET".into(),
-            "/v1/snapshot".into(),
-            None,
-            Vec::new(),
-        );
+        let default_req =
+            crate::http::Request::new("GET".into(), "/v1/snapshot".into(), None, Vec::new());
         let default_resp = service.route("britton-desktop", &default_req, 120_000);
         assert_eq!(default_resp.status, 200, "{}", default_resp.body);
-        assert!(default_resp.body.pointer("/claims/expired_claims").is_none());
+        assert!(
+            default_resp
+                .body
+                .pointer("/claims/expired_claims")
+                .is_none()
+        );
         assert!(default_resp.body.pointer("/work/ranked").is_none());
         assert!(default_resp.body.pointer("/work/blocked").is_none());
         assert_eq!(
@@ -606,14 +597,13 @@ mod tests {
         );
 
         // Matching ETag for the same representation returns 304.
-        let mut same_req = crate::http::Request::new(
-            "GET".into(),
-            "/v1/snapshot".into(),
-            None,
-            Vec::new(),
-        );
+        let mut same_req =
+            crate::http::Request::new("GET".into(), "/v1/snapshot".into(), None, Vec::new());
         same_req.if_none_match = Some(slim_etag);
-        assert_eq!(service.route("britton-desktop", &same_req, 120_000).status, 304);
+        assert_eq!(
+            service.route("britton-desktop", &same_req, 120_000).status,
+            304
+        );
 
         // 3. ?include_expired=true restores expired_claims and alters ETag.
         let exp_req = crate::http::Request::new(

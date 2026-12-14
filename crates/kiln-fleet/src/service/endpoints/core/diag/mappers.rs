@@ -142,9 +142,17 @@ pub(in crate::gateway) fn cairn_dag_error_response(
     crate::http::Response::error(error.status(), error.code(), error.message())
 }
 
-pub(in crate::gateway) fn live_policy_error(error: &str) -> crate::http::Response {
+fn mapped_store_error(
+    error: &str,
+    fallback_code: &str,
+    classify: impl FnOnce(Option<&str>) -> u16,
+) -> crate::http::Response {
     let code = crate::store::error_code(error);
-    let status = match code {
+    crate::http::Response::error(classify(code), code.unwrap_or(fallback_code), error)
+}
+
+pub(in crate::gateway) fn live_policy_error(error: &str) -> crate::http::Response {
+    mapped_store_error(error, "live_policy_error", |code| match code {
         Some(
             "live_policy_invalid_patch"
             | "live_policy_override_cap"
@@ -153,8 +161,7 @@ pub(in crate::gateway) fn live_policy_error(error: &str) -> crate::http::Respons
         ) => 400,
         Some("live_policy_generation_overflow") => 409,
         _ => 500,
-    };
-    crate::http::Response::error(status, code.unwrap_or("live_policy_error"), error)
+    })
 }
 
 pub(in crate::gateway) fn remediation_apply_error(error: &str) -> crate::http::Response {
@@ -171,8 +178,7 @@ pub(in crate::gateway) fn remediation_apply_error(error: &str) -> crate::http::R
 }
 
 pub(in crate::gateway) fn autoscale_error(error: &str) -> crate::http::Response {
-    let code = crate::store::error_code(error);
-    let status = match code {
+    mapped_store_error(error, "autoscaler_error", |code| match code {
         Some(
             "autoscaler_invalid_spec"
             | "autoscaler_invalid_observation"
@@ -195,13 +201,11 @@ pub(in crate::gateway) fn autoscale_error(error: &str) -> crate::http::Response 
             502
         }
         _ => 500,
-    };
-    crate::http::Response::error(status, code.unwrap_or("autoscaler_error"), error)
+    })
 }
 
 pub(in crate::gateway) fn workload_identity_error(error: &str) -> crate::http::Response {
-    let code = crate::store::error_code(error);
-    let status = match code {
+    mapped_store_error(error, "workload_identity", |code| match code {
         Some(
             "workload_identity_audience"
             | "workload_identity_pr_denied"
@@ -210,8 +214,7 @@ pub(in crate::gateway) fn workload_identity_error(error: &str) -> crate::http::R
         ) => 403,
         Some(other) if other.starts_with("workload_identity_") => 400,
         _ => 500,
-    };
-    crate::http::Response::error(status, code.unwrap_or("workload_identity"), error)
+    })
 }
 
 pub(in crate::gateway) fn pr_approval_diagnostic_error(

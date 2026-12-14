@@ -54,44 +54,20 @@ pub struct ZulipIntakeProjection {
 /// Bounded idempotent deduplicator keyed by `(ExternalRef native_id, ContentId)`
 /// preventing duplicate `POST /v1/work/admit` submissions on replayed events.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct IntakeDeduplicator {
-    capacity: u32,
-    count: u32,
-    order: std::collections::VecDeque<(String, String)>,
-    seen: std::collections::BTreeSet<(String, String)>,
-}
+pub struct IntakeDeduplicator(crate::BoundedDeduplicator<(String, String)>);
 
 impl IntakeDeduplicator {
     #[must_use]
     pub fn new(capacity: u32) -> Self {
-        Self {
-            capacity: capacity.max(1),
-            count: 0,
-            order: std::collections::VecDeque::new(),
-            seen: std::collections::BTreeSet::new(),
-        }
+        Self(crate::BoundedDeduplicator::new(capacity))
     }
 
     /// Return `true` when this projection has not been admitted yet and record it.
     pub fn admit(&mut self, projection: &ZulipIntakeProjection) -> bool {
-        let key = (
+        self.0.admit((
             projection.external_ref.native_id.as_str().to_owned(),
             projection.content_id.as_str().to_owned(),
-        );
-        if !self.seen.insert(key.clone()) {
-            return false;
-        }
-        self.order.push_back(key);
-        self.count = self.count.saturating_add(1);
-        while self.count > self.capacity {
-            if let Some(evicted) = self.order.pop_front() {
-                self.seen.remove(&evicted);
-                self.count = self.count.saturating_sub(1);
-            } else {
-                break;
-            }
-        }
-        true
+        ))
     }
 }
 

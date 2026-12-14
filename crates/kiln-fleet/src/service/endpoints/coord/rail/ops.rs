@@ -9,56 +9,30 @@ struct MergeTrainReorderBody {
     actor: Option<String>,
 }
 
-fn emit_paused_hook(
+fn emit_state_hook(
     hooks: &[crate::config::MergeTrainHookConfig],
     status: &kiln_review_core::merge_train::MergeTrainStatus,
+    kind: kiln_review_core::merge_train::MergeTrainEventKind,
     actor: &str,
-    reason: &str,
+    reason: Option<&str>,
     now_ms: u64,
 ) {
     if hooks.is_empty() {
         return;
     }
-    let repo = match &status.repository {
-        Some(repo) => repo.clone(),
-        None => String::new(),
-    };
+    let repo = status.repository.clone().unwrap_or_default();
     let mut event = kiln_review_core::merge_train::MergeTrainEvent::new(
-        kiln_review_core::merge_train::MergeTrainEventKind::Paused,
+        kind,
         repo,
         status.target_branch.clone(),
         now_ms,
     )
     .with_actor(actor.to_owned());
-    if !reason.is_empty() {
+    if let Some(reason) = reason
+        && !reason.is_empty()
+    {
         event = event.with_details(reason.to_owned());
     }
-    if let Some(base_sha) = &status.target_base_sha {
-        event = event.with_base_sha(base_sha.clone());
-    }
-    crate::merge_train::dispatch_merge_train_event(hooks, &event);
-}
-
-fn emit_resumed_hook(
-    hooks: &[crate::config::MergeTrainHookConfig],
-    status: &kiln_review_core::merge_train::MergeTrainStatus,
-    actor: &str,
-    now_ms: u64,
-) {
-    if hooks.is_empty() {
-        return;
-    }
-    let repo = match &status.repository {
-        Some(repo) => repo.clone(),
-        None => String::new(),
-    };
-    let mut event = kiln_review_core::merge_train::MergeTrainEvent::new(
-        kiln_review_core::merge_train::MergeTrainEventKind::Resumed,
-        repo,
-        status.target_branch.clone(),
-        now_ms,
-    )
-    .with_actor(actor.to_owned());
     if let Some(base_sha) = &status.target_base_sha {
         event = event.with_base_sha(base_sha.clone());
     }
@@ -135,11 +109,12 @@ impl crate::gateway::core::Service {
             .merge_train
             .apply(command, now_ms)
             .map_err(crate::gateway::core::diag::mappers::merge_train_error_response)?;
-        emit_paused_hook(
+        emit_state_hook(
             &self.config.merge_train_hooks,
             &status,
+            kiln_review_core::merge_train::MergeTrainEventKind::Paused,
             &actor,
-            &reason,
+            Some(&reason),
             now_ms,
         );
         crate::log::info(
@@ -171,7 +146,14 @@ impl crate::gateway::core::Service {
             .merge_train
             .apply(command, now_ms)
             .map_err(crate::gateway::core::diag::mappers::merge_train_error_response)?;
-        emit_resumed_hook(&self.config.merge_train_hooks, &status, &actor, now_ms);
+        emit_state_hook(
+            &self.config.merge_train_hooks,
+            &status,
+            kiln_review_core::merge_train::MergeTrainEventKind::Resumed,
+            &actor,
+            None,
+            now_ms,
+        );
         crate::log::info(
             "api.merge_train_resumed",
             serde_json::json!({

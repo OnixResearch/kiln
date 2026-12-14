@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use kiln_adapter_git::change_review::{LocalGitReviewProfile, LocalGitReviewProvider};
+use kiln_provider_api::change_review::*;
 use kiln_review_core::change_review as domain;
 use kiln_types::ContentId;
-use kiln_provider_api::change_review::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -18,6 +18,56 @@ use crate::support::{
 
 #[cfg(test)]
 mod authorship_tests;
+#[cfg(test)]
+mod test_support {
+    use std::path::Path;
+
+    use serde_json::Value;
+
+    use crate::support::ApiResponse;
+
+    pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    pub(super) fn accepted(response: ApiResponse) -> TestResult<Value> {
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        Ok(serde_json::from_slice(&response.body)?)
+    }
+
+    pub(super) fn rejected(response: &ApiResponse, status: u16, code: &str) -> TestResult {
+        let body: Value = serde_json::from_slice(&response.body)?;
+        assert_eq!(
+            (response.status, field(&body, "/code")?.as_str()),
+            (status, Some(code)),
+            "{body}"
+        );
+        Ok(())
+    }
+
+    pub(super) fn field<'a>(value: &'a Value, path: &str) -> TestResult<&'a Value> {
+        value
+            .pointer(path)
+            .ok_or_else(|| format!("missing {path}: {value}").into())
+    }
+
+    pub(super) fn text(value: &Value, path: &str) -> TestResult<String> {
+        Ok(field(value, path)?.as_str().ok_or("not text")?.to_owned())
+    }
+
+    pub(super) fn review_state_document(database: &Path) -> TestResult<Option<Vec<u8>>> {
+        use rusqlite::OptionalExtension as _;
+        let connection = rusqlite::Connection::open(database)?;
+        Ok(connection
+            .query_row("SELECT document FROM review_state WHERE id=1", [], |row| {
+                row.get(0)
+            })
+            .optional()?)
+    }
+}
 mod commands;
 pub mod delivery;
 mod hunks;
@@ -592,11 +642,9 @@ impl Workspace {
                 .ok_or("review CI project missing")?;
             let repository = primary.repository_key();
             projects.push(ReviewProjectInfo::from_view(primary)?);
-            for project in service
-                .projects()
-                .iter()
-                .filter(|p| p.project_id() != primary.project_id() && p.repository_key() == repository)
-            {
+            for project in service.projects().iter().filter(|p| {
+                p.project_id() != primary.project_id() && p.repository_key() == repository
+            }) {
                 projects.push(ReviewProjectInfo::from_view(project)?);
             }
         }
@@ -1343,7 +1391,9 @@ impl Workspace {
                 }
                 outcome => {
                     let reasons = match outcome {
-                        Some(kiln_ci_core::monorepo::Outcome::Affected { reasons }) => json!(reasons),
+                        Some(kiln_ci_core::monorepo::Outcome::Affected { reasons }) => {
+                            json!(reasons)
+                        }
                         _ => json!([]),
                     };
                     let (run_id, state) = ci_state(ci, &project.id, repository, commit, &scope);

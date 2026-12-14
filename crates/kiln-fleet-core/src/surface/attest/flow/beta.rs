@@ -71,14 +71,12 @@ pub fn prove_merge_train_dequeue(
     actor: &str,
     pr_number: u64,
 ) -> Result<VerifiedMergeTrainDequeue, crate::surface::attest::ActionBlock> {
-    auth.authorize_action(crate::tokens::ApiTokenAction::AdminControl, None)?;
-    let actor = crate::surface::attest::primer::epsilon::validate_non_anonymous_actor(actor)?;
-    if pr_number == 0 {
-        return Err(crate::surface::attest::ActionBlock::MergeTrainInvalidPrNumber);
-    }
-    Ok(crate::surface::attest::VerifiedAction::new(
-        MergeTrainDequeuePayload { actor, pr_number },
-    ))
+    crate::surface::attest::primer::epsilon::prove_admin_actor_action(
+        auth,
+        actor,
+        (pr_number == 0).then_some(crate::surface::attest::ActionBlock::MergeTrainInvalidPrNumber),
+        |actor| MergeTrainDequeuePayload { actor, pr_number },
+    )
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

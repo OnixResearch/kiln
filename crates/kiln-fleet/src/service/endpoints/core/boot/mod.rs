@@ -82,11 +82,9 @@ impl crate::gateway::core::Service {
             control_plane: std::sync::OnceLock::new(),
             cluster: std::sync::OnceLock::new(),
             ci_triggers: std::sync::OnceLock::new(),
-            watch_hub: std::sync::RwLock::new(
-                kiln_http_shell::watch_hub::WatchHub::with_config(
-                    crate::service::net::default_watch_config(),
-                ),
-            ),
+            watch_hub: std::sync::RwLock::new(kiln_http_shell::watch_hub::WatchHub::with_config(
+                crate::service::net::default_watch_config(),
+            )),
             watch_publish_rv: std::sync::Mutex::new(initial_watch_rv),
             workload_issuer: std::sync::Mutex::new(workload_issuer),
             workload_identity_key_path,
@@ -214,7 +212,10 @@ impl crate::gateway::core::Service {
         status: std::sync::Arc<crate::orchestrate::plane::ControlPlaneStatus>,
     ) {
         if self.control_plane.set(status).is_err() {
-            crate::log::warn("service.control_plane_already_attached", serde_json::json!({}));
+            crate::log::warn(
+                "service.control_plane_already_attached",
+                serde_json::json!({}),
+            );
         }
     }
 
@@ -247,9 +248,7 @@ impl crate::gateway::core::Service {
         }
     }
 
-    pub(crate) fn cluster(
-        &self,
-    ) -> Option<&crate::orchestrate::plane::ClusterCoordinator> {
+    pub(crate) fn cluster(&self) -> Option<&crate::orchestrate::plane::ClusterCoordinator> {
         self.cluster.get().map(std::sync::Arc::as_ref)
     }
 
@@ -289,6 +288,21 @@ impl crate::gateway::core::Service {
             .map_err(|error| crate::gateway::core::diag::store_error(&error).into())
     }
 
+    pub(in crate::gateway) fn json_store_query<T: serde::Serialize>(
+        &self,
+        route: &str,
+        field: &str,
+        query: impl FnOnce(&mut kiln_implementer::Implementer) -> Result<T, String>,
+    ) -> crate::gateway::core::Handled {
+        let mut pool = self.open(route)?;
+        let value = query(crate::gateway::core::checked_out_mut(&mut pool)?)
+            .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
+        Ok(crate::http::Response::new(
+            200,
+            serde_json::json!({ field: value }),
+        ))
+    }
+
     pub(in crate::gateway) fn foreign(
         &self,
         now_ms: u64,
@@ -312,6 +326,10 @@ fn initial_head_rv(store: &crate::store::Store) -> u64 {
     store
         .open_route("GET /v1/watch")
         .ok()
-        .and_then(|mut pool| pool.implementer_mut().ok().and_then(|imp| imp.fleet_head_rv().ok()))
+        .and_then(|mut pool| {
+            pool.implementer_mut()
+                .ok()
+                .and_then(|imp| imp.fleet_head_rv().ok())
+        })
         .unwrap_or(0)
 }

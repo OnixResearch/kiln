@@ -25,14 +25,10 @@ struct ForceClearFinalizerBody {
 
 impl crate::gateway::core::Service {
     pub(in crate::gateway) fn get_disruption_budgets(&self) -> crate::gateway::core::Handled {
-        let mut pool = self.open("GET /v1/disruption-budgets")?;
-        let scheduling = crate::gateway::core::checked_out_mut(&mut pool)?
-            .fleet_scheduling_state()
-            .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
-        Ok(crate::http::Response::new(
-            200,
-            serde_json::json!({ "disruption_budgets": scheduling.disruption_budgets }),
-        ))
+        self.json_store_query("GET /v1/disruption-budgets", "disruption_budgets", |imp| {
+            imp.fleet_scheduling_state()
+                .map(|scheduling| scheduling.disruption_budgets)
+        })
     }
 
     pub(in crate::gateway) fn set_disruption_budgets(
@@ -60,13 +56,27 @@ impl crate::gateway::core::Service {
     }
 
     pub(in crate::gateway) fn list_finalizers(&self) -> crate::gateway::core::Handled {
-        let mut pool = self.open("GET /v1/finalizers")?;
-        let finalizers = crate::gateway::core::checked_out_mut(&mut pool)?
-            .fleet_finalizers()
+        self.json_store_query("GET /v1/finalizers", "finalizers", |imp| {
+            imp.fleet_finalizers()
+        })
+    }
+
+    fn step_finalizer_endpoint(
+        &self,
+        machine: &str,
+        id: &str,
+        route: &str,
+        command: kiln_fleet_core::finalizers::FinalizerCommand,
+        now_ms: u64,
+    ) -> crate::gateway::core::Handled {
+        self.operator(machine)?;
+        let mut pool = self.open(route)?;
+        let (state, effects, rv) = crate::gateway::core::checked_out_mut(&mut pool)?
+            .fleet_step_finalizer(id, command, now_ms)
             .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
         Ok(crate::http::Response::new(
             200,
-            serde_json::json!({ "finalizers": finalizers }),
+            serde_json::json!({ "attempt": id, "finalizer": state, "effects": effects, "rv": rv }),
         ))
     }
 
@@ -77,23 +87,17 @@ impl crate::gateway::core::Service {
         body: &[u8],
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
-        self.operator(machine)?;
         let body: ConfirmFinalizerBody = crate::gateway::core::diag::parse_body(body)?;
-        let mut pool = self.open("POST /v1/finalizers/{id}/confirm")?;
-        let (state, effects, rv) = crate::gateway::core::checked_out_mut(&mut pool)?
-            .fleet_step_finalizer(
-                id,
-                kiln_fleet_core::finalizers::FinalizerCommand::Complete {
-                    key: body.key,
-                    now_ms,
-                },
+        self.step_finalizer_endpoint(
+            machine,
+            id,
+            "POST /v1/finalizers/{id}/confirm",
+            kiln_fleet_core::finalizers::FinalizerCommand::Complete {
+                key: body.key,
                 now_ms,
-            )
-            .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
-        Ok(crate::http::Response::new(
-            200,
-            serde_json::json!({ "attempt": id, "finalizer": state, "effects": effects, "rv": rv }),
-        ))
+            },
+            now_ms,
+        )
     }
 
     pub(in crate::gateway) fn force_clear_finalizer(
@@ -103,25 +107,19 @@ impl crate::gateway::core::Service {
         body: &[u8],
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
-        self.operator(machine)?;
         let body: ForceClearFinalizerBody = crate::gateway::core::diag::parse_body(body)?;
-        let mut pool = self.open("POST /v1/finalizers/{id}/force-clear")?;
-        let (state, effects, rv) = crate::gateway::core::checked_out_mut(&mut pool)?
-            .fleet_step_finalizer(
-                id,
-                kiln_fleet_core::finalizers::FinalizerCommand::OperatorForceClear {
-                    key: body.key,
-                    operator: machine.to_owned(),
-                    reason: body.reason,
-                    now_ms,
-                },
+        self.step_finalizer_endpoint(
+            machine,
+            id,
+            "POST /v1/finalizers/{id}/force-clear",
+            kiln_fleet_core::finalizers::FinalizerCommand::OperatorForceClear {
+                key: body.key,
+                operator: machine.to_owned(),
+                reason: body.reason,
                 now_ms,
-            )
-            .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
-        Ok(crate::http::Response::new(
-            200,
-            serde_json::json!({ "attempt": id, "finalizer": state, "effects": effects, "rv": rv }),
-        ))
+            },
+            now_ms,
+        )
     }
 
     // r[impl kiln.fleet.reconcile.dry_run_plan]

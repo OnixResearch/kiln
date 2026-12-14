@@ -117,119 +117,105 @@ impl UnavailableGuestMoveProvider {
     }
 }
 
+macro_rules! fail_closed_methods {
+    () => {};
+    (fn $name:ident ( &self $(, $arg:ident : $ty:ty)* $(,)? ) -> $ret:ty; $($rest:tt)*) => {
+        fn $name(&self $(, $arg: $ty)*) -> $ret {
+            Err(Self::unavailable_error())
+        }
+        fail_closed_methods! { $($rest)* }
+    };
+    (fn $name:ident ( &mut self $(, $arg:ident : $ty:ty)* $(,)? ) -> $ret:ty; $($rest:tt)*) => {
+        fn $name(&mut self $(, $arg: $ty)*) -> $ret {
+            Err(Self::unavailable_error())
+        }
+        fail_closed_methods! { $($rest)* }
+    };
+}
+
 impl GuestMoveAdmission for UnavailableGuestMoveProvider {
-    fn check_available(&self) -> Result<(), String> {
-        Err(Self::unavailable_error())
-    }
-
-    fn resolve_source(
-        &self,
-        _store: &mut kiln_implementer::Implementer,
-        _request: &kiln_fleet_core::guest_move::GuestMoveRequest,
-        _now_ms: u64,
-    ) -> Result<kiln_fleet_core::guest_move::GuestMoveSource, String> {
-        Err(Self::unavailable_error())
-    }
-
-    fn admit_destination(
-        &self,
-        _service: &crate::api::Service,
-        _destination: &str,
-        _profile: &kiln_fleet_core::guest_move::GuestCompatibilityProfile,
-    ) -> Result<kiln_fleet_core::guest_move::DestinationAdmission, String> {
-        Err(Self::unavailable_error())
-    }
-
-    fn grant_destination_placement(
-        &mut self,
-        _plan: &kiln_fleet_core::guest_move::GuestMovePlan,
-    ) -> Result<
-        super::wire::ProviderStepReply<kiln_fleet_core::guest_move::DestinationPlacementGrant>,
-        String,
-    > {
-        Err(Self::unavailable_error())
-    }
-
-    fn fence_source_resources(
-        &mut self,
-        _plan: &kiln_fleet_core::guest_move::GuestMovePlan,
-        _grant: &kiln_fleet_core::guest_move::DestinationPlacementGrant,
-    ) -> Result<super::wire::ProviderStepReply<kiln_types::ContentId>, String> {
-        Err(Self::unavailable_error())
+    fail_closed_methods! {
+        fn check_available(&self) -> Result<(), String>;
+        fn resolve_source(
+            &self,
+            _store: &mut kiln_implementer::Implementer,
+            _request: &kiln_fleet_core::guest_move::GuestMoveRequest,
+            _now_ms: u64,
+        ) -> Result<kiln_fleet_core::guest_move::GuestMoveSource, String>;
+        fn admit_destination(
+            &self,
+            _service: &crate::api::Service,
+            _destination: &str,
+            _profile: &kiln_fleet_core::guest_move::GuestCompatibilityProfile,
+        ) -> Result<kiln_fleet_core::guest_move::DestinationAdmission, String>;
+        fn grant_destination_placement(
+            &mut self,
+            _plan: &kiln_fleet_core::guest_move::GuestMovePlan,
+        ) -> Result<
+            super::wire::ProviderStepReply<kiln_fleet_core::guest_move::DestinationPlacementGrant>,
+            String,
+        >;
+        fn fence_source_resources(
+            &mut self,
+            _plan: &kiln_fleet_core::guest_move::GuestMovePlan,
+            _grant: &kiln_fleet_core::guest_move::DestinationPlacementGrant,
+        ) -> Result<super::wire::ProviderStepReply<kiln_types::ContentId>, String>;
     }
 }
 
 impl GuestMoveSnapshot for UnavailableGuestMoveProvider {
-    fn pause_source(
-        &mut self,
-        _effect: &kiln_fleet_core::guest_move::GuestMoveEffect,
-        _plan: &kiln_fleet_core::guest_move::GuestMovePlan,
-    ) -> Result<super::wire::ProviderStepReply<kiln_types::ContentId>, String> {
-        Err(Self::unavailable_error())
-    }
-
-    fn capture_checkpoint(
-        &mut self,
-        _effect: &kiln_fleet_core::guest_move::GuestMoveEffect,
-        _plan: &kiln_fleet_core::guest_move::GuestMovePlan,
-    ) -> Result<super::wire::ProviderStepReply<kiln_types::ContentId>, String> {
-        Err(Self::unavailable_error())
-    }
-
-    fn transfer_checkpoint(
-        &mut self,
-        _effect: &kiln_fleet_core::guest_move::GuestMoveEffect,
-        _plan: &kiln_fleet_core::guest_move::GuestMovePlan,
-        _checkpoint: &kiln_types::ContentId,
-    ) -> Result<super::wire::ProviderStepReply<kiln_types::ContentId>, String> {
-        Err(Self::unavailable_error())
-    }
-
-    fn restore_destination(
-        &mut self,
-        _effect: &kiln_fleet_core::guest_move::GuestMoveEffect,
-        _plan: &kiln_fleet_core::guest_move::GuestMovePlan,
-        _grant: &kiln_fleet_core::guest_move::DestinationPlacementGrant,
-    ) -> Result<super::wire::ProviderStepReply<kiln_types::ContentId>, String> {
-        Err(Self::unavailable_error())
+    fail_closed_methods! {
+        fn pause_source(
+            &mut self,
+            _effect: &kiln_fleet_core::guest_move::GuestMoveEffect,
+            _plan: &kiln_fleet_core::guest_move::GuestMovePlan,
+        ) -> Result<super::wire::ProviderStepReply<kiln_types::ContentId>, String>;
+        fn capture_checkpoint(
+            &mut self,
+            _effect: &kiln_fleet_core::guest_move::GuestMoveEffect,
+            _plan: &kiln_fleet_core::guest_move::GuestMovePlan,
+        ) -> Result<super::wire::ProviderStepReply<kiln_types::ContentId>, String>;
+        fn transfer_checkpoint(
+            &mut self,
+            _effect: &kiln_fleet_core::guest_move::GuestMoveEffect,
+            _plan: &kiln_fleet_core::guest_move::GuestMovePlan,
+            _checkpoint: &kiln_types::ContentId,
+        ) -> Result<super::wire::ProviderStepReply<kiln_types::ContentId>, String>;
+        fn restore_destination(
+            &mut self,
+            _effect: &kiln_fleet_core::guest_move::GuestMoveEffect,
+            _plan: &kiln_fleet_core::guest_move::GuestMovePlan,
+            _grant: &kiln_fleet_core::guest_move::DestinationPlacementGrant,
+        ) -> Result<super::wire::ProviderStepReply<kiln_types::ContentId>, String>;
     }
 }
 
 impl GuestMoveCutover for UnavailableGuestMoveProvider {
-    fn reconnect_restored_guest(
-        &mut self,
-        _effect: &kiln_fleet_core::guest_move::GuestMoveEffect,
-        _plan: &kiln_fleet_core::guest_move::GuestMovePlan,
-        _grant: &kiln_fleet_core::guest_move::DestinationPlacementGrant,
-    ) -> Result<
-        super::wire::ProviderStepReply<kiln_fleet_core::guest_move::ReconnectConfirmation>,
-        String,
-    > {
-        Err(Self::unavailable_error())
-    }
-
-    fn retire_source(
-        &mut self,
-        _effect: &kiln_fleet_core::guest_move::GuestMoveEffect,
-        _plan: &kiln_fleet_core::guest_move::GuestMovePlan,
-        _grant: &kiln_fleet_core::guest_move::DestinationPlacementGrant,
-        _reconnect: &kiln_fleet_core::guest_move::ReconnectConfirmation,
-    ) -> Result<super::wire::ProviderStepReply<kiln_types::ContentId>, String> {
-        Err(Self::unavailable_error())
-    }
-
-    fn reconcile_native_step(
-        &self,
-        _plan: &kiln_fleet_core::guest_move::GuestMovePlan,
-        _step: kiln_fleet_core::guest_move::GuestMoveStepKind,
-    ) -> Result<kiln_fleet_core::guest_move::GuestMoveReconcileObservation, String> {
-        Err(Self::unavailable_error())
-    }
-
-    fn rollback_source(
-        &mut self,
-        _plan: &kiln_fleet_core::guest_move::GuestMovePlan,
-    ) -> Result<super::wire::ProviderStepReply<kiln_types::ContentId>, String> {
-        Err(Self::unavailable_error())
+    fail_closed_methods! {
+        fn reconnect_restored_guest(
+            &mut self,
+            _effect: &kiln_fleet_core::guest_move::GuestMoveEffect,
+            _plan: &kiln_fleet_core::guest_move::GuestMovePlan,
+            _grant: &kiln_fleet_core::guest_move::DestinationPlacementGrant,
+        ) -> Result<
+            super::wire::ProviderStepReply<kiln_fleet_core::guest_move::ReconnectConfirmation>,
+            String,
+        >;
+        fn retire_source(
+            &mut self,
+            _effect: &kiln_fleet_core::guest_move::GuestMoveEffect,
+            _plan: &kiln_fleet_core::guest_move::GuestMovePlan,
+            _grant: &kiln_fleet_core::guest_move::DestinationPlacementGrant,
+            _reconnect: &kiln_fleet_core::guest_move::ReconnectConfirmation,
+        ) -> Result<super::wire::ProviderStepReply<kiln_types::ContentId>, String>;
+        fn reconcile_native_step(
+            &self,
+            _plan: &kiln_fleet_core::guest_move::GuestMovePlan,
+            _step: kiln_fleet_core::guest_move::GuestMoveStepKind,
+        ) -> Result<kiln_fleet_core::guest_move::GuestMoveReconcileObservation, String>;
+        fn rollback_source(
+            &mut self,
+            _plan: &kiln_fleet_core::guest_move::GuestMovePlan,
+        ) -> Result<super::wire::ProviderStepReply<kiln_types::ContentId>, String>;
     }
 }

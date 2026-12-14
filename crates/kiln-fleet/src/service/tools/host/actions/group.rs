@@ -26,72 +26,79 @@ pub(super) fn build_create(
     Ok(super::json_post("/v1/swarms".to_owned(), body))
 }
 
+fn swarm_post(
+    arguments: &serde_json::Value,
+    tool: &str,
+    suffix: &str,
+    required_strs: &[&str],
+    customize: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<(), String>,
+) -> Result<super::PreparedRequest, String> {
+    let swarm = super::super::codec::identity(&super::require_str(arguments, tool, "swarm")?)?;
+    let mut object = serde_json::Map::new();
+    for &key in required_strs {
+        object.insert(
+            key.into(),
+            serde_json::json!(super::require_str(arguments, tool, key)?),
+        );
+    }
+    customize(&mut object)?;
+    Ok(super::json_post(
+        format!("/v1/swarms/{swarm}/{suffix}"),
+        serde_json::Value::Object(object),
+    ))
+}
+
 pub(super) fn build_spawn(
     arguments: &serde_json::Value,
     default_harness: &str,
 ) -> Result<super::PreparedRequest, String> {
-    let swarm = super::super::codec::identity(&super::require_str(
+    swarm_post(
         arguments,
         "kiln_swarm_spawn",
-        "swarm",
-    )?)?;
-    let mut body = serde_json::json!({
-        "name": super::require_str(arguments, "kiln_swarm_spawn", "name")?,
-        "role": super::require_str(arguments, "kiln_swarm_spawn", "role")?,
-        "harness": super::opt_str(arguments, "harness")
-            .map_or_else(|| default_harness.to_owned(), str::to_owned),
-        "model": super::require_str(arguments, "kiln_swarm_spawn", "model")?,
-        "brief": super::require_str(arguments, "kiln_swarm_spawn", "brief")?,
-    });
-    if let Some(object) = body.as_object_mut() {
-        for key in ["host", "scope", "requester"] {
-            if let Some(value) = super::opt_str(arguments, key) {
-                object.insert(key.into(), serde_json::json!(value));
+        "members",
+        &["name", "role", "model", "brief"],
+        |object| {
+            let harness = super::opt_str(arguments, "harness")
+                .map_or_else(|| default_harness.to_owned(), str::to_owned);
+            object.insert("harness".into(), serde_json::json!(harness));
+            super::copy_opt_strs(arguments, object, &["host", "scope", "requester"]);
+            for key in ["attempt", "claim_identity"] {
+                if let Some(raw) = super::opt_str(arguments, key) {
+                    object.insert(
+                        key.into(),
+                        serde_json::json!(super::super::codec::identity(raw)?),
+                    );
+                }
             }
-        }
-        if let Some(attempt) = super::opt_str(arguments, "attempt") {
-            object.insert(
-                "attempt".into(),
-                serde_json::json!(super::super::codec::identity(attempt)?),
-            );
-        }
-        if let Some(claim) = super::opt_str(arguments, "claim_identity") {
-            object.insert(
-                "claim_identity".into(),
-                serde_json::json!(super::super::codec::identity(claim)?),
-            );
-        }
-        if let Some(fence) = super::opt_u64(arguments, "claim_fence") {
-            object.insert("claim_fence".into(), serde_json::json!(fence));
-        }
-    }
-    Ok(super::json_post(
-        format!("/v1/swarms/{swarm}/members"),
-        body,
-    ))
+            if let Some(fence) = super::opt_u64(arguments, "claim_fence") {
+                object.insert("claim_fence".into(), serde_json::json!(fence));
+            }
+            Ok(())
+        },
+    )
 }
 
 pub(super) fn build_post(arguments: &serde_json::Value) -> Result<super::PreparedRequest, String> {
-    let swarm =
-        super::super::codec::identity(&super::require_str(arguments, "kiln_swarm_post", "swarm")?)?;
-    let mut body = serde_json::json!({
-        "sender": super::require_str(arguments, "kiln_swarm_post", "sender")?,
-        "kind": super::require_str(arguments, "kiln_swarm_post", "kind")?,
-        "body": super::require_str(arguments, "kiln_swarm_post", "body")?,
-        "mentions": arguments
-            .get("mentions")
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!([])),
-    });
-    if let Some(object) = body.as_object_mut() {
-        if let Some(reply) = super::opt_u64(arguments, "in_reply_to") {
-            object.insert("in_reply_to".into(), serde_json::json!(reply));
-        }
-        if let Some(commit) = super::opt_str(arguments, "candidate_commit") {
-            object.insert("candidate_commit".into(), serde_json::json!(commit));
-        }
-    }
-    Ok(super::json_post(format!("/v1/swarms/{swarm}/board"), body))
+    swarm_post(
+        arguments,
+        "kiln_swarm_post",
+        "board",
+        &["sender", "kind", "body"],
+        |object| {
+            object.insert(
+                "mentions".into(),
+                arguments
+                    .get("mentions")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!([])),
+            );
+            if let Some(reply) = super::opt_u64(arguments, "in_reply_to") {
+                object.insert("in_reply_to".into(), serde_json::json!(reply));
+            }
+            super::copy_opt_strs(arguments, object, &["candidate_commit"]);
+            Ok(())
+        },
+    )
 }
 
 pub(super) fn build_read(arguments: &serde_json::Value) -> Result<super::PreparedRequest, String> {
@@ -131,79 +138,58 @@ pub(super) fn build_read(arguments: &serde_json::Value) -> Result<super::Prepare
 pub(super) fn build_verdict(
     arguments: &serde_json::Value,
 ) -> Result<super::PreparedRequest, String> {
-    let swarm = super::super::codec::identity(&super::require_str(
+    swarm_post(
         arguments,
         "kiln_swarm_verdict",
-        "swarm",
-    )?)?;
-    let mut body = serde_json::json!({
-        "verifier": super::require_str(arguments, "kiln_swarm_verdict", "verifier")?,
-        "author": super::require_str(arguments, "kiln_swarm_verdict", "author")?,
-        "commit": super::require_str(arguments, "kiln_swarm_verdict", "commit")?,
-        "verdict": super::require_str(arguments, "kiln_swarm_verdict", "verdict")?,
-    });
-    if let Some(object) = body.as_object_mut() {
-        if let Some(findings) = arguments
-            .get("findings")
-            .and_then(serde_json::Value::as_array)
-        {
-            object.insert("findings".into(), serde_json::json!(findings));
-        }
-        if let Some(reason) = super::opt_str(arguments, "reason") {
-            object.insert("reason".into(), serde_json::json!(reason));
-        }
-    }
-    Ok(super::json_post(
-        format!("/v1/swarms/{swarm}/verdicts"),
-        body,
-    ))
+        "verdicts",
+        &["verifier", "author", "commit", "verdict"],
+        |object| {
+            if let Some(findings) = arguments
+                .get("findings")
+                .and_then(serde_json::Value::as_array)
+            {
+                object.insert("findings".into(), serde_json::json!(findings));
+            }
+            super::copy_opt_strs(arguments, object, &["reason"]);
+            Ok(())
+        },
+    )
 }
 
 pub(super) fn build_watchdog(
     arguments: &serde_json::Value,
 ) -> Result<super::PreparedRequest, String> {
-    let swarm = super::super::codec::identity(&super::require_str(
-        arguments,
-        "kiln_swarm_watchdog",
-        "swarm",
-    )?)?;
     let should_apply = arguments
         .get("apply")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(true);
-    Ok(super::json_post(
-        format!("/v1/swarms/{swarm}/watchdog"),
+    super::build_id_post(
+        arguments,
+        "kiln_swarm_watchdog",
+        "swarm",
+        super::super::codec::identity,
+        |swarm| format!("/v1/swarms/{swarm}/watchdog"),
         serde_json::json!({ "apply": should_apply }),
-    ))
+    )
 }
 
 pub(super) fn build_failover(
     arguments: &serde_json::Value,
 ) -> Result<super::PreparedRequest, String> {
-    let swarm = super::super::codec::identity(&super::require_str(
+    swarm_post(
         arguments,
         "kiln_swarm_failover",
-        "swarm",
-    )?)?;
-    let mut body = serde_json::json!({
-        "member": super::require_str(arguments, "kiln_swarm_failover", "member")?,
-        "replacement_model": super::require_str(
-            arguments,
-            "kiln_swarm_failover",
-            "replacement_model",
-        )?,
-    });
-    if let Some(object) = body.as_object_mut() {
-        for key in ["replacement_harness", "replacement_host", "reason"] {
-            if let Some(value) = super::opt_str(arguments, key) {
-                object.insert(key.into(), serde_json::json!(value));
-            }
-        }
-    }
-    Ok(super::json_post(
-        format!("/v1/swarms/{swarm}/failover"),
-        body,
-    ))
+        "failover",
+        &["member", "replacement_model"],
+        |object| {
+            super::copy_opt_strs(
+                arguments,
+                object,
+                &["replacement_harness", "replacement_host", "reason"],
+            );
+            Ok(())
+        },
+    )
 }
 
 pub(super) fn build_status(

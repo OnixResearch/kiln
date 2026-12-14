@@ -1,7 +1,6 @@
 //! Unit tests for ergonomic `kiln_work` filtering, `kiln_status` digest assembly
 //! & partial-failure degradation, and `kiln_fence` polymorphic dispatch.
 
-use std::io::Read as _;
 use std::io::Write as _;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -152,7 +151,10 @@ fn kiln_status_composes_compact_digest_from_five_endpoints() -> TestResult {
                 ]
             }),
         ),
-        other => (404, serde_json::json!({ "error": format!("unexpected {other}") })),
+        other => (
+            404,
+            serde_json::json!({ "error": format!("unexpected {other}") }),
+        ),
     })?;
 
     let client = crate::client::ApiClient::new(&format!("http://{}", stub.addr))?;
@@ -262,7 +264,10 @@ fn kiln_status_degrades_gracefully_on_partial_failure_and_flags_total_failure() 
             }),
         ),
         "/v1/decisions" => (200, serde_json::json!({ "decisions": [] })),
-        other => (404, serde_json::json!({ "error": format!("unexpected {other}") })),
+        other => (
+            404,
+            serde_json::json!({ "error": format!("unexpected {other}") }),
+        ),
     })?;
 
     let client = crate::client::ApiClient::new(&format!("http://{}", partial_stub.addr))?;
@@ -485,7 +490,10 @@ fn kiln_fence_dispatches_all_six_actions_and_fails_closed_on_invalid_inputs() ->
     // Negative fail-closed cases: missing/unknown action, wrong param for action, invalid params.
     for (bad_args, expected_fragment) in [
         (serde_json::json!({}), "requires a string `action`"),
-        (serde_json::json!({ "action": 42 }), "requires a string `action`"),
+        (
+            serde_json::json!({ "action": 42 }),
+            "requires a string `action`",
+        ),
         (
             serde_json::json!({ "action": "destroy", "claim": claim_id }),
             "unknown action `destroy`",
@@ -515,10 +523,9 @@ fn kiln_fence_dispatches_all_six_actions_and_fails_closed_on_invalid_inputs() ->
             "files",
         ),
     ] {
-        let err =
-            super::super::actions::resolve_request("kiln_fence", &bad_args, "omp", &tracker)
-                .err()
-                .unwrap_or_default();
+        let err = super::super::actions::resolve_request("kiln_fence", &bad_args, "omp", &tracker)
+            .err()
+            .unwrap_or_default();
         assert!(
             !err.is_empty() && err.contains(expected_fragment),
             "expected error containing `{expected_fragment}` for {bad_args}, got `{err}`"
@@ -559,7 +566,10 @@ fn kiln_fence_tracks_and_substitutes_fences_across_lifecycle() -> TestResult {
         } else if path.ends_with("/release") {
             (200, serde_json::json!({ "released": true }))
         } else {
-            (404, serde_json::json!({ "error": format!("unexpected {path}") }))
+            (
+                404,
+                serde_json::json!({ "error": format!("unexpected {path}") }),
+            )
         }
     })?;
 
@@ -683,37 +693,7 @@ where
 
 fn read_http_target(stream: &mut std::net::TcpStream) -> String {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-    let mut raw = Vec::new();
-    let mut chunk = [0_u8; 2048];
-    let mut header_end: Option<usize> = None;
-    let mut content_len = 0_usize;
-    while let Ok(read) = stream.read(&mut chunk) {
-        if read == 0 {
-            break;
-        }
-        if let Some(slice) = chunk.get(..read) {
-            raw.extend_from_slice(slice);
-        }
-        if header_end.is_none()
-            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
-        {
-            header_end = Some(pos.saturating_add(4));
-            let header_text = String::from_utf8_lossy(raw.get(..pos).unwrap_or(&[]));
-            for line in header_text.lines() {
-                if let Some((name, val)) = line.split_once(':')
-                    && name.eq_ignore_ascii_case("content-length")
-                {
-                    content_len = val.trim().parse::<usize>().unwrap_or(0);
-                }
-            }
-        }
-        if let Some(end) = header_end
-            && raw.len() >= end.saturating_add(content_len)
-        {
-            break;
-        }
-    }
-    let text = String::from_utf8_lossy(&raw);
+    let text = super::touched::read_http_request(stream);
     let request_line = text.lines().next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
     let _method = parts.next();

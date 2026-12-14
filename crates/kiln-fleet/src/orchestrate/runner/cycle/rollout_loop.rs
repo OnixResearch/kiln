@@ -342,17 +342,6 @@ enum ServiceWorkAdmission {
     Duplicate { work_id: Option<String> },
 }
 
-fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
-    if value.len() <= max_bytes {
-        return value;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    value.get(..end).unwrap_or("")
-}
-
 fn submit_speculative_ticket_to_service(
     service: &crate::api::Service,
     principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
@@ -360,7 +349,7 @@ fn submit_speculative_ticket_to_service(
     now_ms: u64,
 ) -> Result<ServiceWorkAdmission, String> {
     let raw_title = format!("Speculative build {}", ticket.ticket_key);
-    let title = truncate_utf8_bytes(&raw_title, kiln_impl_core::MAX_TITLE_BYTES).to_owned();
+    let title = kiln_types::truncate_utf8(&raw_title, kiln_impl_core::MAX_TITLE_BYTES);
     let peers = if ticket.iroh_peers.is_empty() {
         "none".to_owned()
     } else {
@@ -376,7 +365,7 @@ fn submit_speculative_ticket_to_service(
         ticket.ticket_key
     );
     let requested_outcome =
-        truncate_utf8_bytes(&raw_outcome, kiln_impl_core::MAX_OUTCOME_BYTES).to_owned();
+        kiln_types::truncate_utf8(&raw_outcome, kiln_impl_core::MAX_OUTCOME_BYTES);
 
     let payload = serde_json::json!({
         "repository": ticket.repo,
@@ -634,24 +623,24 @@ impl AutonomousRolloutState {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(|value| {
-                truncate_utf8_bytes(
+                kiln_types::truncate_utf8(
                     value,
                     crate::gateway::core::MAX_ROLLOUT_TRANSITION_HOST_BYTES,
                 )
-                .to_owned()
             });
         let bounded_head = vcs_head
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(|value| {
-                truncate_utf8_bytes(value, crate::gateway::core::MAX_ROLLOUT_OBSERVED_HEAD_BYTES)
-                    .to_owned()
+                kiln_types::truncate_utf8(
+                    value,
+                    crate::gateway::core::MAX_ROLLOUT_OBSERVED_HEAD_BYTES,
+                )
             });
-        let bounded_detail = truncate_utf8_bytes(
+        let bounded_detail = kiln_types::truncate_utf8(
             detail.trim(),
             crate::gateway::core::MAX_ROLLOUT_TRANSITION_DETAIL_BYTES,
-        )
-        .to_owned();
+        );
         while self.recent_transitions.len() >= ROLLOUT_TRANSITION_RING_CAPACITY {
             let _ = self.recent_transitions.pop_front();
         }
@@ -670,7 +659,7 @@ impl AutonomousRolloutState {
         if trimmed.is_empty() {
             return;
         }
-        let bounded = truncate_utf8_bytes(
+        let bounded = kiln_types::truncate_utf8_str(
             trimmed,
             crate::gateway::core::MAX_ROLLOUT_OBSERVED_HEAD_BYTES,
         );

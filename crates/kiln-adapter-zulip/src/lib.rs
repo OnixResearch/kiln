@@ -98,3 +98,72 @@ pub use protocol::{
     ZulipEvent, ZulipMessage, classify_http_response, classify_retry, parse_zulip_message_id,
     zulip_error_to_port_failure, zulip_message_external_ref,
 };
+
+/// Bounded FIFO deduplicator backed by an ordered queue and `BTreeSet`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct BoundedDeduplicator<K: Clone + Ord> {
+    capacity: u32,
+    count: u32,
+    order: std::collections::VecDeque<K>,
+    seen: std::collections::BTreeSet<K>,
+}
+
+impl<K: Clone + Ord> BoundedDeduplicator<K> {
+    #[must_use]
+    pub(crate) fn new(capacity: u32) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            count: 0,
+            order: std::collections::VecDeque::new(),
+            seen: std::collections::BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn admit(&mut self, key: K) -> bool {
+        if !self.seen.insert(key.clone()) {
+            return false;
+        }
+        self.order.push_back(key);
+        self.count = self.count.saturating_add(1);
+        while self.count > self.capacity {
+            if let Some(evicted) = self.order.pop_front() {
+                self.seen.remove(&evicted);
+                self.count = self.count.saturating_sub(1);
+            } else {
+                break;
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn sample_test_config(with_senders: bool) -> settings::ZulipAdapterConfig {
+    let (allowed_senders, admin_senders) = if with_senders {
+        (
+            std::collections::BTreeSet::from(["alice@onix.dev".to_owned()]),
+            std::collections::BTreeSet::from(["britton@onix.dev".to_owned()]),
+        )
+    } else {
+        (
+            std::collections::BTreeSet::new(),
+            std::collections::BTreeSet::new(),
+        )
+    };
+    settings::ZulipAdapterConfig {
+        schema: settings::ZULIP_CONFIG_SCHEMA.to_owned(),
+        enabled: true,
+        site_url: "https://chat.onix.dev".to_owned(),
+        allow_insecure_local_http: false,
+        bot_email: "kiln-bot@onix.dev".to_owned(),
+        api_key_file: std::path::PathBuf::from("/run/secrets/zulip"),
+        streams: settings::StreamRoutingConfig::default(),
+        topics: settings::TopicFormattingConfig::default(),
+        allowed_senders,
+        admin_senders,
+        command_prefix: settings::DEFAULT_COMMAND_PREFIX.to_owned(),
+        mention_trigger: settings::DEFAULT_MENTION_TRIGGER.to_owned(),
+        limits: settings::LimitsConfig::default(),
+        retry: settings::RetryPolicyConfig::default(),
+    }
+}

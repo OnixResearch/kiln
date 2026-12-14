@@ -68,8 +68,7 @@ fn parse_claim_scope(arguments: &serde_json::Value) -> Result<Option<ClaimScopeI
             Ok(Some(ClaimScopeInput::Single(single.clone())))
         }
         serde_json::Value::Array(_) => {
-            let scopes =
-                parse_string_list(raw, "kiln_claim", "scope", ListCardinality::NonEmpty)?;
+            let scopes = parse_string_list(raw, "kiln_claim", "scope", ListCardinality::NonEmpty)?;
             Ok(Some(ClaimScopeInput::Multiple(scopes)))
         }
         serde_json::Value::Null
@@ -240,53 +239,60 @@ pub(super) fn build_touched(
     ))
 }
 
+fn build_claim_fence_post(
+    arguments: &serde_json::Value,
+    tracker: &super::super::cadence::ClaimTracker,
+    tool: &str,
+    suffix: &str,
+    extra: Option<(&str, serde_json::Value)>,
+    effect: impl FnOnce(String, u64) -> super::ClaimTrackEffect,
+) -> Result<super::PreparedRequest, String> {
+    let claim_id = super::super::codec::identity(&super::require_str(arguments, tool, "claim")?)?;
+    let fence = tracker.resolve_fence(&claim_id, super::opt_u64(arguments, "fence"), tool)?;
+    let mut body = serde_json::json!({ "fence": fence });
+    if let (Some((key, val)), Some(object)) = (extra, body.as_object_mut()) {
+        object.insert(key.into(), val);
+    }
+    Ok(super::json_tracked(
+        "POST",
+        format!("/v1/claims/{claim_id}/{suffix}"),
+        Some(body),
+        effect(claim_id, fence),
+    ))
+}
+
 pub(super) fn build_renew(
     arguments: &serde_json::Value,
     tracker: &super::super::cadence::ClaimTracker,
 ) -> Result<super::PreparedRequest, String> {
-    let claim_id =
-        super::super::codec::identity(&super::require_str(arguments, "kiln_renew", "claim")?)?;
-    let fence =
-        tracker.resolve_fence(&claim_id, super::opt_u64(arguments, "fence"), "kiln_renew")?;
-    let mut body = serde_json::json!({ "fence": fence });
-    if let (Some(minutes), Some(object)) = (
-        super::opt_u64(arguments, "lease_minutes"),
-        body.as_object_mut(),
-    ) {
-        object.insert("lease_minutes".into(), serde_json::json!(minutes));
-    }
-    Ok(super::json_tracked(
-        "POST",
-        format!("/v1/claims/{claim_id}/renew"),
-        Some(body),
-        super::ClaimTrackEffect::Renew {
+    let extra = super::opt_u64(arguments, "lease_minutes")
+        .map(|minutes| ("lease_minutes", serde_json::json!(minutes)));
+    build_claim_fence_post(
+        arguments,
+        tracker,
+        "kiln_renew",
+        "renew",
+        extra,
+        |claim_id, used_fence| super::ClaimTrackEffect::Renew {
             claim_id,
-            used_fence: fence,
+            used_fence,
         },
-    ))
+    )
 }
 
 pub(super) fn build_release(
     arguments: &serde_json::Value,
     tracker: &super::super::cadence::ClaimTracker,
 ) -> Result<super::PreparedRequest, String> {
-    let claim_id =
-        super::super::codec::identity(&super::require_str(arguments, "kiln_release", "claim")?)?;
-    let fence = tracker.resolve_fence(
-        &claim_id,
-        super::opt_u64(arguments, "fence"),
+    let extra = super::opt_str(arguments, "note").map(|note| ("note", serde_json::json!(note)));
+    build_claim_fence_post(
+        arguments,
+        tracker,
         "kiln_release",
-    )?;
-    let mut body = serde_json::json!({ "fence": fence });
-    if let (Some(note), Some(object)) = (super::opt_str(arguments, "note"), body.as_object_mut()) {
-        object.insert("note".into(), serde_json::json!(note));
-    }
-    Ok(super::json_tracked(
-        "POST",
-        format!("/v1/claims/{claim_id}/release"),
-        Some(body),
-        super::ClaimTrackEffect::Release { claim_id },
-    ))
+        "release",
+        extra,
+        |claim_id, _| super::ClaimTrackEffect::Release { claim_id },
+    )
 }
 
 pub(super) fn build_batch_renew(

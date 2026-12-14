@@ -58,18 +58,11 @@ fn run_pijul_readonly(
     args: &[&str],
     tools: &super::super::types::VcsTools,
 ) -> Result<String, String> {
-    let mut child = crate::exec::Child::new(
-        pijul_bin,
-        repo,
-        super::super::types::VCS_INSPECT_TIMEOUT_MS,
-        super::super::types::MAX_VCS_OUTPUT_BYTES,
-    );
-    for (name, value) in &tools.environment {
-        child = child.env(name, value);
-    }
-    child = child
+    super::readonly_vcs_child(pijul_bin, repo, tools)
         .args(args.iter().copied())
         .arg("--repository")
-        .arg(repo);
-    child.run()?.require_success()?.stdout_text()
+        .arg(repo)
+        .run()?
+        .require_success()?
+        .stdout_text()
 }

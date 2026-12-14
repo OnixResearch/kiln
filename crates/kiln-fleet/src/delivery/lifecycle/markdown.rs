@@ -8,7 +8,7 @@ pub fn parse_task_items(markdown: &str) -> Vec<super::model::TaskItem> {
     let mut active_fence: Option<(u8, usize)> = None;
     for line in markdown.lines() {
         let trimmed = line.trim_start();
-        if let Some((fence_byte, fence_len)) = detect_fence_marker(trimmed) {
+        if let Some((fence_byte, fence_len)) = crate::delivery::detect_fence_marker(trimmed) {
             match active_fence {
                 Some((open_byte, open_len)) if open_byte == fence_byte && fence_len >= open_len => {
                     active_fence = None;
@@ -36,15 +36,6 @@ pub fn parse_task_items(markdown: &str) -> Vec<super::model::TaskItem> {
         }
     }
     items
-}
-
-fn detect_fence_marker(trimmed: &str) -> Option<(u8, usize)> {
-    let first = *trimmed.as_bytes().first()?;
-    if first != b'`' && first != b'~' {
-        return None;
-    }
-    let len = trimmed.bytes().take_while(|&byte| byte == first).count();
-    (len >= 3).then_some((first, len))
 }
 
 fn strip_list_marker(trimmed: &str) -> Option<&str> {

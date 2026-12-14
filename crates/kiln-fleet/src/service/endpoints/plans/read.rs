@@ -11,18 +11,6 @@ struct CairnDetailQuery {
     is_archived: bool,
 }
 
-fn parse_cairn_bool(value: &str, name: &str) -> Result<bool, crate::gateway::core::ReplyErr> {
-    match value {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => Err(crate::gateway::core::err_reply(
-            400,
-            "fleet_query",
-            format!("{name} must be true or false"),
-        )),
-    }
-}
-
 fn parse_cairn_list_query(
     query: Option<&str>,
 ) -> Result<CairnListQuery, crate::gateway::core::ReplyErr> {
@@ -49,7 +37,8 @@ fn parse_cairn_list_query(
             }
             "include_archived" if !has_seen_archived => {
                 has_seen_archived = true;
-                is_include_archived = parse_cairn_bool(value, "include_archived")?;
+                is_include_archived =
+                    crate::gateway::core::diag::parse_bool_query("include_archived", value)?;
             }
             _ => {
                 return Err(crate::gateway::core::err_reply(
@@ -99,7 +88,7 @@ fn parse_cairn_detail_query(
             }
             "archived" if !has_seen_archived => {
                 has_seen_archived = true;
-                is_archived = parse_cairn_bool(value, "archived")?;
+                is_archived = crate::gateway::core::diag::parse_bool_query("archived", value)?;
             }
             _ => {
                 return Err(crate::gateway::core::err_reply(

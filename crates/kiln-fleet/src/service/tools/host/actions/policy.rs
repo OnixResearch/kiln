@@ -1,13 +1,8 @@
 //! Live configuration reload request validation and builder.
 
-pub(super) fn build_config_reload(
+pub(super) fn build_reload_body(
     arguments: &serde_json::Value,
-) -> Result<super::PreparedRequest, String> {
-    let body = build_reload_body(arguments)?;
-    Ok(super::json_post("/v1/config/reload".to_owned(), body))
-}
-
-fn build_reload_body(arguments: &serde_json::Value) -> Result<serde_json::Value, String> {
+) -> Result<serde_json::Value, String> {
     let mut body = serde_json::json!({});
     let Some(object) = body.as_object_mut() else {
         return Ok(body);

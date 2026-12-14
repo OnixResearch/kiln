@@ -177,14 +177,12 @@ impl HcConnectionStore {
     /// # Errors
     /// Returns a diagnostic if decoding, validation, or persistence fails.
     pub fn restore_snapshot_bytes(&self, bytes: &[u8]) -> Result<(), String> {
-        let file: super::defs::HcConnectionsFile = serde_json::from_slice(bytes)
-            .map_err(|err| format!("hc connections snapshot is malformed: {err}"))?;
-        if file.schema != super::defs::HC_CONNECTIONS_SCHEMA {
-            return Err(format!(
-                "hc connections snapshot schema must be {}",
-                super::defs::HC_CONNECTIONS_SCHEMA
-            ));
-        }
+        let file = crate::base::decode_versioned_snapshot::<super::defs::HcConnectionsFile>(
+            bytes,
+            "hc connections",
+            super::defs::HC_CONNECTIONS_SCHEMA,
+            |file| &file.schema,
+        )?;
         let mut guard = self
             .state
             .lock()

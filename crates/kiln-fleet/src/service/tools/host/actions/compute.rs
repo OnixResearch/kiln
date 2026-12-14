@@ -39,48 +39,6 @@ pub(super) fn build_machine_resume(
     ))
 }
 
-pub(super) fn build_machine_forget(
-    arguments: &serde_json::Value,
-) -> Result<super::PreparedRequest, String> {
-    let host = super::super::codec::valid_machine_label(&super::require_str(
-        arguments,
-        "kiln_machine_forget",
-        "machine",
-    )?)?;
-    Ok(super::json_post(
-        format!("/v1/machines/{host}/forget"),
-        serde_json::json!({}),
-    ))
-}
-
-pub(super) fn build_remediate_plan(
-    arguments: &serde_json::Value,
-) -> Result<super::PreparedRequest, String> {
-    let body = build_remediate_body("kiln_remediate_plan", arguments, true)?;
-    Ok(super::json_post("/v1/remediate/plan".to_owned(), body))
-}
-
-pub(super) fn build_remediate_apply(
-    arguments: &serde_json::Value,
-) -> Result<super::PreparedRequest, String> {
-    let body = build_remediate_body("kiln_remediate_apply", arguments, false)?;
-    Ok(super::json_post("/v1/remediate/apply".to_owned(), body))
-}
-
-pub(super) fn build_scale_plan(
-    arguments: &serde_json::Value,
-) -> Result<super::PreparedRequest, String> {
-    let body = build_scale_body("kiln_scale_plan", arguments)?;
-    Ok(super::json_post("/v1/compute/scale/plan".to_owned(), body))
-}
-
-pub(super) fn build_scale_apply(
-    arguments: &serde_json::Value,
-) -> Result<super::PreparedRequest, String> {
-    let body = build_scale_body("kiln_scale_apply", arguments)?;
-    Ok(super::json_post("/v1/compute/scale/apply".to_owned(), body))
-}
-
 pub(super) fn build_speculative_plan(
     arguments: &serde_json::Value,
 ) -> Result<super::PreparedRequest, String> {
@@ -272,7 +230,7 @@ pub(super) fn build_rollout_status(
     Ok(super::json_get(path))
 }
 
-fn build_remediate_body(
+pub(super) fn build_remediate_body(
     operation: &str,
     arguments: &serde_json::Value,
     allow_history: bool,
@@ -320,7 +278,7 @@ fn build_remediate_body(
     Ok(body)
 }
 
-fn build_scale_body(
+pub(super) fn build_scale_body(
     operation: &str,
     arguments: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {

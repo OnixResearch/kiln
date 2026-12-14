@@ -10,13 +10,7 @@ struct ScannedApprove {
 pub(in crate::service::cmd) fn parse_approvals(
     arguments: &[String],
 ) -> Result<super::super::args::ParsedRequest, super::super::args::Usage> {
-    let parsed = super::super::args::flags(arguments, &[], &["--server"])?;
-    Ok(super::super::args::ParsedRequest {
-        server: parsed.get("--server").cloned(),
-        method: "GET",
-        path: "/v1/approvals".to_owned(),
-        body: None,
-    })
+    super::parse_simple_get(arguments, "/v1/approvals")
 }
 
 pub(in crate::service::cmd) fn parse_approve(

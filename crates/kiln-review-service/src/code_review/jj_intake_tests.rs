@@ -124,13 +124,7 @@ impl Harness {
     }
 
     fn document(&self) -> TestResult<Option<Vec<u8>>> {
-        use rusqlite::OptionalExtension as _;
-        let connection = rusqlite::Connection::open(&self.profile.database)?;
-        Ok(connection
-            .query_row("SELECT document FROM review_state WHERE id=1", [], |row| {
-                row.get(0)
-            })
-            .optional()?)
+        super::test_support::review_state_document(&self.profile.database)
     }
 
     fn kiln_refs(&self) -> TestResult<usize> {
@@ -139,30 +133,10 @@ impl Harness {
     }
 }
 
-fn accepted(response: ApiResponse) -> TestResult<Value> {
-    assert_eq!(
-        response.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&response.body)
-    );
-    Ok(serde_json::from_slice(&response.body)?)
-}
+use super::test_support::{accepted, field};
 
 fn refused(response: &ApiResponse, status: u16, code: &str) -> TestResult {
-    let body: Value = serde_json::from_slice(&response.body)?;
-    assert_eq!(
-        (response.status, body.get("code").and_then(Value::as_str)),
-        (status, Some(code)),
-        "{body}"
-    );
-    Ok(())
-}
-
-fn field<'a>(value: &'a Value, path: &str) -> TestResult<&'a Value> {
-    value
-        .pointer(path)
-        .ok_or_else(|| format!("missing {path}: {value}").into())
+    super::test_support::rejected(response, status, code)
 }
 
 fn outcomes(body: &Value) -> TestResult<Vec<String>> {

@@ -197,14 +197,9 @@ fn record_new_approval(
 
 impl crate::gateway::core::Service {
     pub(in crate::gateway) fn list_approvals(&self) -> crate::gateway::core::Handled {
-        let pool = self.open("GET /v1/approvals")?;
-        let approvals = crate::gateway::core::checked_out(&pool)?
-            .list_pr_approvals()
-            .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
-        Ok(crate::http::Response::new(
-            200,
-            serde_json::json!({ "approvals": approvals }),
-        ))
+        self.json_store_query("GET /v1/approvals", "approvals", |imp| {
+            imp.list_pr_approvals()
+        })
     }
 
     pub(in crate::gateway) fn approve_pr(

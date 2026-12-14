@@ -10,13 +10,7 @@ struct ScannedIdToken {
 pub(in crate::service::cmd) fn parse_tokens(
     arguments: &[String],
 ) -> Result<super::super::args::ParsedRequest, super::super::args::Usage> {
-    let parsed = super::super::args::flags(arguments, &[], &["--server"])?;
-    Ok(super::super::args::ParsedRequest {
-        server: parsed.get("--server").cloned(),
-        method: "GET",
-        path: "/v1/tokens".to_owned(),
-        body: None,
-    })
+    super::parse_simple_get(arguments, "/v1/tokens")
 }
 
 pub(in crate::service::cmd) fn parse_id_token(

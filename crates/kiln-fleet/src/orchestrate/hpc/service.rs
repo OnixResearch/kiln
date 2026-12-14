@@ -159,44 +159,54 @@ impl SlurmClusterBridge {
         }
     }
 
+    fn poll_slurm_table<T>(
+        &self,
+        tool: &str,
+        bin: &std::path::Path,
+        format_spec: &str,
+        work_dir: &std::path::Path,
+        parse: impl FnOnce(&str) -> Vec<T>,
+    ) -> Result<Vec<T>, String> {
+        let args = vec![
+            "--noheader".to_owned(),
+            "-o".to_owned(),
+            format_spec.to_owned(),
+        ];
+        match self.runner.run(bin, &args, work_dir, None) {
+            Ok(out) if out.succeeded() => Ok(parse(&out.stdout)),
+            Ok(out) => Err(format!(
+                "{tool} exited with {:?}: {}",
+                out.exit_code,
+                super::codec::rules::first_line_sanitized(&out.stderr)
+            )),
+            Err(err) => Err(format!("{tool} failed: {err}")),
+        }
+    }
+
     fn poll_sinfo_partitions(
         &self,
         cfg: &crate::config::SlurmFleetConfig,
     ) -> Result<Vec<kiln_fleet_core::wire_types::SlurmPartitionDto>, String> {
-        let args = vec![
-            "--noheader".to_owned(),
-            "-o".to_owned(),
-            super::fault::SINFO_FORMAT.to_owned(),
-        ];
-        match self.runner.run(&cfg.sinfo, &args, &cfg.work_dir, None) {
-            Ok(out) if out.succeeded() => Ok(super::codec::parse_sinfo_partitions(&out.stdout)),
-            Ok(out) => Err(format!(
-                "sinfo exited with {:?}: {}",
-                out.exit_code,
-                super::codec::rules::first_line_sanitized(&out.stderr)
-            )),
-            Err(err) => Err(format!("sinfo failed: {err}")),
-        }
+        self.poll_slurm_table(
+            "sinfo",
+            &cfg.sinfo,
+            super::fault::SINFO_FORMAT,
+            &cfg.work_dir,
+            super::codec::parse_sinfo_partitions,
+        )
     }
 
     fn poll_squeue_jobs(
         &self,
         cfg: &crate::config::SlurmFleetConfig,
     ) -> Result<Vec<kiln_fleet_core::wire_types::SlurmJobSummaryDto>, String> {
-        let args = vec![
-            "--noheader".to_owned(),
-            "-o".to_owned(),
-            super::fault::SQUEUE_FORMAT.to_owned(),
-        ];
-        match self.runner.run(&cfg.squeue, &args, &cfg.work_dir, None) {
-            Ok(out) if out.succeeded() => Ok(super::codec::parse_squeue_jobs(&out.stdout)),
-            Ok(out) => Err(format!(
-                "squeue exited with {:?}: {}",
-                out.exit_code,
-                super::codec::rules::first_line_sanitized(&out.stderr)
-            )),
-            Err(err) => Err(format!("squeue failed: {err}")),
-        }
+        self.poll_slurm_table(
+            "squeue",
+            &cfg.squeue,
+            super::fault::SQUEUE_FORMAT,
+            &cfg.work_dir,
+            super::codec::parse_squeue_jobs,
+        )
     }
 
     fn enrich_jobs_from_tracked(
