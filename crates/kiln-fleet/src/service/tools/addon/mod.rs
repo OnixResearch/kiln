@@ -2,7 +2,7 @@
 //! completions, and annotations achieving 100% (`117/117`) parity with
 //! `kiln_fleet_core::rpc_registry::FLEET_RPC_REGISTRY`.
 
-mod check;
+pub(super) mod check;
 mod guides;
 mod specs;
 mod views;

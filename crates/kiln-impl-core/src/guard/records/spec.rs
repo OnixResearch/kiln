@@ -6,10 +6,7 @@ fn parsed(text: &str) -> crate::guard::bounds::FleetScope {
     crate::guard::bounds::parse_scope_text(text).unwrap_or_else(|_| unreachable!())
 }
 
-fn id(fill: char) -> crate::types::ContentId {
-    crate::types::ContentId::from_blake3_hex(fill.to_string().repeat(64))
-        .unwrap_or_else(|_| unreachable!())
-}
+use crate::test_support::content_id as id;
 
 fn base_claim(scope_text: &str) -> super::FleetClaim {
     super::FleetClaim {

@@ -1,25 +1,19 @@
 //! Full MCP `2025-06-18` tool schema catalog assembly and annotation attachment.
 
 mod composite;
-mod control;
-mod group;
-mod leases;
-mod remedy;
+mod core;
 mod rollout;
 
 #[cfg(test)]
 pub(super) fn touched_entry() -> serde_json::Value {
-    self::leases::touched_entry()
+    self::core::touched_entry()
 }
 
 pub(super) fn all_entries() -> serde_json::Value {
     let mut list = Vec::with_capacity(
         kiln_fleet_core::routes::FleetRpcId::COUNT + super::McpServer::COMPOSITE_TOOLS.len(),
     );
-    list.extend(self::leases::entries());
-    list.extend(self::group::entries());
-    list.extend(self::control::entries());
-    list.extend(self::remedy::entries());
+    list.extend(self::core::entries());
     list.extend(crate::service::tools::addon::definitions());
     list.extend(self::composite::entries());
     list.extend(self::rollout::entries());
@@ -55,14 +49,14 @@ fn attach_annotations(entries: &mut [serde_json::Value]) {
     }
 }
 
-fn identity_schema() -> serde_json::Value {
+pub(super) fn identity_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "string",
         "description": "64-character lowercase hex identity"
     })
 }
 
-fn empty_schema() -> serde_json::Value {
+pub(super) fn empty_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
         "properties": {},
@@ -70,10 +64,35 @@ fn empty_schema() -> serde_json::Value {
     })
 }
 
-fn json_array_items(value: serde_json::Value) -> Vec<serde_json::Value> {
-    if let serde_json::Value::Array(items) = value {
-        items
-    } else {
-        Vec::new()
+pub(super) fn tool(
+    name: &str,
+    description: &str,
+    input_schema: serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "description": format!("{description} {}", super::UNTRUSTED),
+        "inputSchema": input_schema,
+    })
+}
+
+pub(super) fn empty_tool(name: &str, description: &str) -> serde_json::Value {
+    tool(name, description, empty_schema())
+}
+
+pub(super) fn obj_schema(properties: serde_json::Value, required: &[&str]) -> serde_json::Value {
+    let mut schema = serde_json::Map::new();
+    schema.insert(
+        "type".to_owned(),
+        serde_json::Value::String("object".to_owned()),
+    );
+    schema.insert("properties".to_owned(), properties);
+    if !required.is_empty() {
+        schema.insert("required".to_owned(), serde_json::json!(required));
     }
+    schema.insert(
+        "additionalProperties".to_owned(),
+        serde_json::Value::Bool(false),
+    );
+    serde_json::Value::Object(schema)
 }

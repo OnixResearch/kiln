@@ -2,10 +2,7 @@
 
 use alloc::string::ToString;
 
-pub(super) fn content(character: char) -> crate::types::ContentId {
-    crate::types::ContentId::from_blake3_hex(character.to_string().repeat(64))
-        .unwrap_or_else(|_| unreachable!())
-}
+pub(super) use crate::test_support::content_id as content;
 
 pub(super) fn source(
     kind: super::super::WorkSourceKind,

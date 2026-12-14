@@ -1,4 +1,4 @@
-//! Sub-dispatch helpers for root, machine, window, claim, work, and attempt route groups.
+//! Sub-dispatch helpers for root GET and read/write route groups.
 
 impl crate::gateway::core::Service {
     pub(super) fn d_get_root(
@@ -42,11 +42,7 @@ impl crate::gateway::core::Service {
             Some("finalizers") => self.list_finalizers(),
             Some("approvals") => self.list_approvals(),
             Some("projects") => self.list_projects(c.request),
-            Some(_) | None => Err(crate::gateway::core::err_reply(
-                404,
-                "fleet_route",
-                "no such route",
-            )),
+            Some(_) | None => Err(super::replicated::no_route()),
         }
     }
 
@@ -66,127 +62,7 @@ impl crate::gateway::core::Service {
             ("POST", Some("swarms")) => self.d_swarm_create(c),
             ("GET", Some("tokens")) => self.list_tokens(),
             ("POST", Some("tokens")) => self.d_token_create(c),
-            (_, Some(_) | None) => Err(crate::gateway::core::err_reply(
-                404,
-                "fleet_route",
-                "no such route",
-            )),
-        }
-    }
-
-    pub(super) fn d_machine_post(
-        &self,
-        segments: &[&str],
-        name: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        match segments.get(2).copied() {
-            Some("spec") => self.d_machine_spec(name, c),
-            Some("status") => self.d_machine_status(name, c),
-            Some("pause") => self.d_machine_pause(name, c),
-            Some("resume") => self.d_machine_resume(name, c),
-            Some("taints") => self.d_machine_taints(name, c),
-            Some("drain") => self.d_machine_drain(name, c),
-            Some("forget") => self.d_machine_forget(name, c),
-            Some(_) | None => Err(crate::gateway::core::err_reply(
-                404,
-                "fleet_route",
-                "no such route",
-            )),
-        }
-    }
-
-    pub(super) fn d_win_post(
-        &self,
-        segments: &[&str],
-        name: &str,
-        pane: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        match segments.get(4).copied() {
-            Some("capture") => self.d_win_capture(name, pane, c),
-            Some("send") => self.d_win_send(name, pane, c),
-            Some("keys") => self.d_win_keys(name, pane, c),
-            Some("interrupt") => self.d_win_interrupt(name, pane, c),
-            Some(_) | None => Err(crate::gateway::core::err_reply(
-                404,
-                "fleet_route",
-                "no such route",
-            )),
-        }
-    }
-
-    pub(super) fn d_win_get(
-        &self,
-        segments: &[&str],
-        name: &str,
-        pane: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        match segments.get(4).copied() {
-            Some("control") => self.pane_control_get(c.principal, name, pane, c.now_ms),
-            Some("stream") => {
-                self.pane_stream_sync_fallback(c.principal, name, pane, c.request, c.now_ms)
-            }
-            Some(_) | None => Err(crate::gateway::core::err_reply(
-                404,
-                "fleet_route",
-                "no such route",
-            )),
-        }
-    }
-
-    pub(super) fn d_win_ctl(
-        &self,
-        segments: &[&str],
-        name: &str,
-        pane: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        match segments.get(5).copied() {
-            Some("acquire") => self.d_pane_control_acquire(name, pane, c),
-            Some("release") => self.d_pane_control_release(name, pane, c),
-            Some(_) | None => Err(crate::gateway::core::err_reply(
-                404,
-                "fleet_route",
-                "no such route",
-            )),
-        }
-    }
-
-    pub(super) fn d_finalizer_post(
-        &self,
-        segments: &[&str],
-        id: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        match segments.get(2).copied() {
-            Some("confirm") => self.d_finalizer_confirm(id, c),
-            Some("force-clear") => self.d_finalizer_force_clear(id, c),
-            Some(_) | None => Err(crate::gateway::core::err_reply(
-                404,
-                "fleet_route",
-                "no such route",
-            )),
-        }
-    }
-
-    pub(super) fn d_attempt_post(
-        &self,
-        segments: &[&str],
-        id: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        match segments.get(2).copied() {
-            Some("prompt") => self.d_attempt_prompt(id, c),
-            Some("interrupt") => self.d_attempt_interrupt(id, c),
-            Some("handoff") => self.d_attempt_handoff(id, c),
-            Some("cancel") => self.d_attempt_cancel(id, c),
-            Some(_) | None => Err(crate::gateway::core::err_reply(
-                404,
-                "fleet_route",
-                "no such route",
-            )),
+            (_, Some(_) | None) => Err(super::replicated::no_route()),
         }
     }
 }

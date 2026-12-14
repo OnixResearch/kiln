@@ -45,9 +45,8 @@ impl WireDispatchClaimCommand {
                 lease_ms,
                 attempt,
             } => {
-                let parsed = kiln_fleet_core::parse_scope_text(&scope).map_err(|err| {
-                    crate::gateway::core::err_reply(400, &err.code, err.message)
-                })?;
+                let parsed = kiln_fleet_core::parse_scope_text(&scope)
+                    .map_err(|err| crate::gateway::core::err_reply(400, &err.code, err.message))?;
                 Ok(kiln_fleet_core::ClaimCommand::Acquire {
                     scope: parsed,
                     holder,
@@ -210,8 +209,8 @@ impl crate::gateway::core::Service {
         if self.cluster().is_none() {
             return Ok(None);
         }
-        let encoded = serde_json::to_vec(op)
-            .map_err(|err| format!("encode internal dispatch op: {err}"))?;
+        let encoded =
+            serde_json::to_vec(op).map_err(|err| format!("encode internal dispatch op: {err}"))?;
         let Some(response) =
             self.replicate_internal("INTERNAL", "/_cluster/dispatch/op", &encoded, now_ms)?
         else {
@@ -359,9 +358,10 @@ impl crate::gateway::core::Service {
                 let selection = store
                     .claim_next_deferred(now_ms, lease_ms, &defer)
                     .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
-                Ok(crate::http::Response::new(200, serde_json::json!(
-                    selection.attempt
-                )))
+                Ok(crate::http::Response::new(
+                    200,
+                    serde_json::json!(selection.attempt),
+                ))
             }
             InternalDispatchOp::AdmitCandidateHandoff {
                 work,

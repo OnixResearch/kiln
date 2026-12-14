@@ -26,6 +26,8 @@ mod guard;
 mod hopper;
 mod runner;
 mod ship;
+#[cfg(test)]
+pub(crate) mod test_support;
 mod waves;
 
 pub(crate) fn refusal(code: &str, field: &str, message: &str) -> crate::types::Diagnostic {

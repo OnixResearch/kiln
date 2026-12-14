@@ -877,10 +877,10 @@ fn infer_machine_arch(
     }
     if let Some(taints) = fleet_state.machine_taints.get(machine) {
         for taint in taints {
-            if taint.key.eq_ignore_ascii_case("arch") || taint.key.eq_ignore_ascii_case("system") {
-                if let Some(arch) = parse_arch_hint(&taint.value) {
-                    return arch;
-                }
+            if (taint.key.eq_ignore_ascii_case("arch") || taint.key.eq_ignore_ascii_case("system"))
+                && let Some(arch) = parse_arch_hint(&taint.value)
+            {
+                return arch;
             }
         }
     }

@@ -1,46 +1,13 @@
 use alloc::string::ToString;
 
-fn content(character: char) -> crate::types::ContentId {
-    crate::types::ContentId::from_blake3_hex(character.to_string().repeat(64))
-        .unwrap_or_else(|_| unreachable!())
-}
+use crate::test_support::content_id as content;
 
 fn reference(kind: &str, id: &str) -> crate::types::ExternalRef {
     crate::types::ExternalRef::new("git", kind, id).unwrap_or_else(|_| unreachable!())
 }
 
 fn work() -> crate::ImplementationWork {
-    crate::ImplementationWork {
-        schema: crate::IMPLEMENTATION_WORK_SCHEMA.to_string(),
-        revision: 1,
-        actor: "operator".to_string(),
-        repository: "onix/kiln".to_string(),
-        project: "kiln".to_string(),
-        base: None,
-        title: "Candidate work".to_string(),
-        requested_outcome: "implement".to_string(),
-        acceptance: alloc::vec![crate::AcceptanceObligation {
-            id: "accepted".to_string(),
-            statement: "verified".to_string(),
-        }],
-        dependencies: alloc::vec::Vec::new(),
-        permitted_paths: alloc::vec!["crates/kiln-core".to_string()],
-        permitted_effects: alloc::collections::BTreeSet::from(["write_source".to_string()]),
-        verification_profile: content('9'),
-        budget: crate::WorkBudget {
-            attempts: 2,
-            minutes_per_attempt: 60,
-        },
-        terminal_policy: crate::TerminalPolicy::VerifiedPullRequest,
-        priority: 1,
-        aliases: alloc::vec![crate::SourceRef {
-            kind: crate::WorkSourceKind::GitHubIssue,
-            source: crate::types::ExternalRef::new("github", "issue", "onix/kiln#46")
-                .unwrap_or_else(|_| unreachable!()),
-            native_id: "onix/kiln#46".to_string(),
-            version: content('1'),
-        }],
-    }
+    crate::test_support::sample_work("Candidate work", "onix/kiln#46", "crates/kiln-core", None)
 }
 
 fn handoff(

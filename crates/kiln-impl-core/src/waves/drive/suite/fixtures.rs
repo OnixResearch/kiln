@@ -1,13 +1,8 @@
-use alloc::string::ToString;
-
 pub(super) fn id() -> crate::types::ContentId {
     crate::types::ContentId::from_blake3_hex("a".repeat(64)).unwrap_or_else(|_| unreachable!())
 }
 
-pub(super) fn digest(byte: char) -> crate::types::ContentId {
-    crate::types::ContentId::from_blake3_hex(byte.to_string().repeat(64))
-        .unwrap_or_else(|_| unreachable!())
-}
+pub(super) use crate::test_support::content_id as digest;
 
 pub(super) fn contract() -> crate::waves::drive::schema::CampaignContract {
     crate::waves::drive::schema::CampaignContract {

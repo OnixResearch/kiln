@@ -9,17 +9,17 @@ struct LoopbackFleet {
     url: String,
 }
 
-fn spawn_loopback_fleet() -> TestResult<LoopbackFleet> {
+fn spawn_loopback_fleet_with(repos: &[&str], multi_host: bool) -> TestResult<LoopbackFleet> {
     let dir = tempfile::tempdir()?;
     let enrollment = kiln_impl_core::Enrollment {
-        repositories: std::collections::BTreeSet::from(["onix/kiln".to_owned()]),
+        repositories: repos.iter().map(|repo| (*repo).to_owned()).collect(),
         actors: std::collections::BTreeSet::from(["operator".to_owned()]),
     };
     std::fs::write(
         dir.path().join("enrollment.json"),
         serde_json::to_vec(&enrollment)?,
     )?;
-    let cfg_json = serde_json::json!({
+    let mut cfg_json = serde_json::json!({
         "schema": "kiln.fleet.v1",
         "machine": "britton-desktop",
         "listen": ["127.0.0.1:0"],
@@ -37,6 +37,27 @@ fn spawn_loopback_fleet() -> TestResult<LoopbackFleet> {
         "dispatch": { "enabled": false, "kinds": [] },
         "authority_operator": "britton-desktop",
     });
+    if multi_host && let Some(obj) = cfg_json.as_object_mut() {
+        let ep_aspen1 = "1111111111111111111111111111111111111111111111111111111111111111";
+        let ep_aspen2 = "2222222222222222222222222222222222222222222222222222222222222222";
+        let ep_mac_pro = "3333333333333333333333333333333333333333333333333333333333333333";
+        obj.insert(
+            "peers".to_owned(),
+            serde_json::json!({
+                "aspen1.tail.ts.net": "aspen1",
+                "aspen2.tail.ts.net": "aspen2",
+                "britton-mac-pro.tail.ts.net": "britton-mac-pro"
+            }),
+        );
+        obj.insert(
+            "iroh_peers".to_owned(),
+            serde_json::json!({
+                ep_aspen1: "aspen1",
+                ep_aspen2: "aspen2",
+                ep_mac_pro: "britton-mac-pro"
+            }),
+        );
+    }
     let parsed = crate::config::FleetConfig::from_json(&serde_json::to_vec(&cfg_json)?)?;
     let service = std::sync::Arc::new(crate::api::Service::new(parsed)?);
     let listeners = crate::server::bind(&["127.0.0.1:0".parse()?])?;
@@ -50,6 +71,10 @@ fn spawn_loopback_fleet() -> TestResult<LoopbackFleet> {
         service,
         url: format!("http://{address}"),
     })
+}
+
+fn spawn_loopback_fleet() -> TestResult<LoopbackFleet> {
+    spawn_loopback_fleet_with(&["onix/kiln"], false)
 }
 
 fn speculative_payload(cached_closures: serde_json::Value) -> serde_json::Value {
@@ -767,58 +792,7 @@ fn mcp_tools_list_and_call_roundtrip_speculative_and_canary_plans() -> TestResul
 }
 
 fn spawn_multi_host_loopback_fleet() -> TestResult<LoopbackFleet> {
-    let dir = tempfile::tempdir()?;
-    let enrollment = kiln_impl_core::Enrollment {
-        repositories: std::collections::BTreeSet::from(["onix/kiln".to_owned()]),
-        actors: std::collections::BTreeSet::from(["operator".to_owned()]),
-    };
-    std::fs::write(
-        dir.path().join("enrollment.json"),
-        serde_json::to_vec(&enrollment)?,
-    )?;
-    let ep_aspen1 = "1111111111111111111111111111111111111111111111111111111111111111";
-    let ep_aspen2 = "2222222222222222222222222222222222222222222222222222222222222222";
-    let ep_mac_pro = "3333333333333333333333333333333333333333333333333333333333333333";
-    let cfg_json = serde_json::json!({
-        "schema": "kiln.fleet.v1",
-        "machine": "britton-desktop",
-        "listen": ["127.0.0.1:0"],
-        "peers": {
-            "aspen1.tail.ts.net": "aspen1",
-            "aspen2.tail.ts.net": "aspen2",
-            "britton-mac-pro.tail.ts.net": "britton-mac-pro"
-        },
-        "iroh_peers": {
-            ep_aspen1: "aspen1",
-            ep_aspen2: "aspen2",
-            ep_mac_pro: "britton-mac-pro"
-        },
-        "operators": ["britton-desktop"],
-        "tailscale": "/run/current-system/sw/bin/tailscale",
-        "implementer": {
-            "database": dir.path().join("implementer.sqlite"),
-            "enrollment": dir.path().join("enrollment.json"),
-        },
-        "inventory": dir.path().join("inventory.json"),
-        "swarm": null,
-        "capture": null,
-        "policy": {},
-        "dispatch": { "enabled": false, "kinds": [] },
-        "authority_operator": "britton-desktop",
-    });
-    let parsed = crate::config::FleetConfig::from_json(&serde_json::to_vec(&cfg_json)?)?;
-    let service = std::sync::Arc::new(crate::api::Service::new(parsed)?);
-    let listeners = crate::server::bind(&["127.0.0.1:0".parse()?])?;
-    let address = listeners
-        .first()
-        .ok_or("missing loopback listener")?
-        .local_addr()?;
-    let _threads = crate::server::spawn(listeners, &service)?;
-    Ok(LoopbackFleet {
-        _dir: dir,
-        service,
-        url: format!("http://{address}"),
-    })
+    spawn_loopback_fleet_with(&["onix/kiln"], true)
 }
 
 fn report_healthy_machine_status(
@@ -1787,61 +1761,7 @@ fn http_and_mcp_watchdog_probe_ingestion_rbac_and_fail_closed_validation() -> Te
 }
 
 fn spawn_e2e_loopback_fleet() -> TestResult<LoopbackFleet> {
-    let dir = tempfile::tempdir()?;
-    let enrollment = kiln_impl_core::Enrollment {
-        repositories: std::collections::BTreeSet::from([
-            "onix/kiln".to_owned(),
-            "onixcomputer/onix-core".to_owned(),
-        ]),
-        actors: std::collections::BTreeSet::from(["operator".to_owned()]),
-    };
-    std::fs::write(
-        dir.path().join("enrollment.json"),
-        serde_json::to_vec(&enrollment)?,
-    )?;
-    let ep_aspen1 = "1111111111111111111111111111111111111111111111111111111111111111";
-    let ep_aspen2 = "2222222222222222222222222222222222222222222222222222222222222222";
-    let ep_mac_pro = "3333333333333333333333333333333333333333333333333333333333333333";
-    let cfg_json = serde_json::json!({
-        "schema": "kiln.fleet.v1",
-        "machine": "britton-desktop",
-        "listen": ["127.0.0.1:0"],
-        "peers": {
-            "aspen1.tail.ts.net": "aspen1",
-            "aspen2.tail.ts.net": "aspen2",
-            "britton-mac-pro.tail.ts.net": "britton-mac-pro"
-        },
-        "iroh_peers": {
-            ep_aspen1: "aspen1",
-            ep_aspen2: "aspen2",
-            ep_mac_pro: "britton-mac-pro"
-        },
-        "operators": ["britton-desktop"],
-        "tailscale": "/run/current-system/sw/bin/tailscale",
-        "implementer": {
-            "database": dir.path().join("implementer.sqlite"),
-            "enrollment": dir.path().join("enrollment.json"),
-        },
-        "inventory": dir.path().join("inventory.json"),
-        "swarm": null,
-        "capture": null,
-        "policy": {},
-        "dispatch": { "enabled": false, "kinds": [] },
-        "authority_operator": "britton-desktop",
-    });
-    let parsed = crate::config::FleetConfig::from_json(&serde_json::to_vec(&cfg_json)?)?;
-    let service = std::sync::Arc::new(crate::api::Service::new(parsed)?);
-    let listeners = crate::server::bind(&["127.0.0.1:0".parse()?])?;
-    let address = listeners
-        .first()
-        .ok_or("missing loopback listener")?
-        .local_addr()?;
-    let _threads = crate::server::spawn(listeners, &service)?;
-    Ok(LoopbackFleet {
-        _dir: dir,
-        service,
-        url: format!("http://{address}"),
-    })
+    spawn_loopback_fleet_with(&["onix/kiln", "onixcomputer/onix-core"], true)
 }
 
 #[test]

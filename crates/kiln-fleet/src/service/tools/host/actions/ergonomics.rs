@@ -32,9 +32,7 @@ pub(super) fn build_work(arguments: &serde_json::Value) -> Result<super::Prepare
 
     let mut params: Vec<(&str, String)> = Vec::with_capacity(5);
     if let Some(raw_repo) = obj.get("repo").filter(|val| !val.is_null()) {
-        let repo = raw_repo
-            .as_str()
-            .ok_or("kiln_work repo must be a string")?;
+        let repo = raw_repo.as_str().ok_or("kiln_work repo must be a string")?;
         let validated = crate::projects::validate_repo_name(repo)
             .map_err(|msg| format!("kiln_work repo invalid: {msg}"))?;
         params.push(("repo", validated));
@@ -196,20 +194,13 @@ pub(in crate::service::tools::host) fn append_encoded_query(
     }
     let query = params
         .iter()
-        .map(|(key, value)| format!("{key}={}", encode_query_value(value)))
+        .map(|(key, value)| {
+            format!(
+                "{key}={}",
+                crate::service::tools::addon::check::encode_query_value(value)
+            )
+        })
         .collect::<Vec<String>>()
         .join("&");
     format!("{base}?{query}")
-}
-
-fn encode_query_value(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for byte in raw.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
 }

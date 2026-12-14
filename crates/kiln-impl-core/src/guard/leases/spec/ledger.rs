@@ -5,37 +5,7 @@ use alloc::string::ToString;
 mod quota;
 
 fn sample_work() -> crate::ImplementationWork {
-    crate::ImplementationWork {
-        schema: crate::IMPLEMENTATION_WORK_SCHEMA.to_string(),
-        revision: 1,
-        actor: "operator".to_string(),
-        repository: "onix/kiln".to_string(),
-        project: "kiln".to_string(),
-        base: None,
-        title: "Grant lineage work".to_string(),
-        requested_outcome: "implement".to_string(),
-        acceptance: alloc::vec![crate::AcceptanceObligation {
-            id: "accepted".to_string(),
-            statement: "verified".to_string(),
-        }],
-        dependencies: alloc::vec::Vec::new(),
-        permitted_paths: alloc::vec!["crates".to_string()],
-        permitted_effects: alloc::collections::BTreeSet::from(["write_source".to_string()]),
-        verification_profile: super::harness::id('9'),
-        budget: crate::WorkBudget {
-            attempts: 2,
-            minutes_per_attempt: 60,
-        },
-        terminal_policy: crate::TerminalPolicy::VerifiedPullRequest,
-        priority: 1,
-        aliases: alloc::vec![crate::SourceRef {
-            kind: crate::WorkSourceKind::GitHubIssue,
-            source: crate::types::ExternalRef::new("github", "issue", "onix/kiln#70")
-                .unwrap_or_else(|_| unreachable!()),
-            native_id: "onix/kiln#70".to_string(),
-            version: super::harness::id('1'),
-        }],
-    }
+    crate::test_support::sample_work("Grant lineage work", "onix/kiln#70", "crates", None)
 }
 
 fn attempt_root(

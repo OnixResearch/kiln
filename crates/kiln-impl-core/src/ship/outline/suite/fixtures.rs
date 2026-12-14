@@ -12,10 +12,7 @@ pub(super) const FIRST: [(&str, &str); 3] = [
     ("merge", "Merge the stack."),
 ];
 
-pub(super) fn content(character: char) -> crate::types::ContentId {
-    crate::types::ContentId::from_blake3_hex(character.to_string().repeat(64))
-        .unwrap_or_else(|_| unreachable!())
-}
+pub(super) use crate::test_support::content_id as content;
 
 pub(super) fn code<T: core::fmt::Debug>(
     result: crate::types::CoreResult<T>,

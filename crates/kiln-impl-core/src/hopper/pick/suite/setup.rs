@@ -1,11 +1,6 @@
 //! Snapshot and obligation plan test fixtures.
 
-use alloc::string::ToString;
-
-pub(super) fn h(c: char) -> crate::types::ContentId {
-    crate::types::ContentId::from_blake3_hex(c.to_string().repeat(64))
-        .unwrap_or_else(|_| unreachable!())
-}
+pub(super) use crate::test_support::content_id as h;
 
 pub(super) fn requirement(
     predicate: &str,

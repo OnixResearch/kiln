@@ -61,7 +61,7 @@ pub(super) fn valid_finalizer_id(value: &str) -> Result<String, String> {
     }
 }
 
-pub(super) fn encode_query_value(raw: &str) -> String {
+pub(in crate::service::tools) fn encode_query_value(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for byte in raw.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {

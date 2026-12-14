@@ -2,10 +2,7 @@
 
 use alloc::string::ToString;
 
-pub(super) fn cid(byte: char) -> crate::types::ContentId {
-    crate::types::ContentId::from_blake3_hex(byte.to_string().repeat(64))
-        .unwrap_or_else(|error| unreachable!("fixture identity: {error:?}"))
-}
+pub(super) use crate::test_support::content_id as cid;
 
 pub(super) fn check_mut(
     manifest: &mut super::super::ProofEvidenceManifest,

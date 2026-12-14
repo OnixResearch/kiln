@@ -194,81 +194,85 @@ impl crate::gateway::core::Service {
             ("GET", ["machines", name, "windows"]) if !has_slash => {
                 self.herdr_windows(c.principal, name, c.request, t)
             }
-            (
-                "POST",
-                [
-                    "machines",
-                    name,
-                    "spec" | "status" | "pause" | "resume" | "taints" | "drain" | "forget",
-                ],
-            ) => self.d_machine_post(&segments, name, c),
-            (
-                "POST",
-                [
-                    "machines",
-                    name,
-                    "windows",
-                    pane,
-                    "capture" | "send" | "keys" | "interrupt",
-                ],
-            ) if !has_slash => self.d_win_post(&segments, name, pane, c),
-            ("GET", ["machines", name, "windows", pane, "control" | "stream"]) if !has_slash => {
-                self.d_win_get(&segments, name, pane, c)
+            ("POST", ["machines", name, "spec"]) => self.d_machine_spec(name, c),
+            ("POST", ["machines", name, "status"]) => self.d_machine_status(name, c),
+            ("POST", ["machines", name, "pause"]) => self.d_machine_pause(name, c),
+            ("POST", ["machines", name, "resume"]) => self.d_machine_resume(name, c),
+            ("POST", ["machines", name, "taints"]) => self.d_machine_taints(name, c),
+            ("POST", ["machines", name, "drain"]) => self.d_machine_drain(name, c),
+            ("POST", ["machines", name, "forget"]) => self.d_machine_forget(name, c),
+            ("POST", ["machines", name, "windows", pane, "capture"]) if !has_slash => {
+                self.d_win_capture(name, pane, c)
             }
-            (
-                "POST",
-                [
-                    "machines",
-                    name,
-                    "windows",
-                    pane,
-                    "control",
-                    "acquire" | "release",
-                ],
-            ) if !has_slash => self.d_win_ctl(&segments, name, pane, c),
-            ("POST", ["finalizers", id, "confirm" | "force-clear"]) => {
-                self.d_finalizer_post(&segments, id, c)
+            ("POST", ["machines", name, "windows", pane, "send"]) if !has_slash => {
+                self.d_win_send(name, pane, c)
             }
+            ("POST", ["machines", name, "windows", pane, "keys"]) if !has_slash => {
+                self.d_win_keys(name, pane, c)
+            }
+            ("POST", ["machines", name, "windows", pane, "interrupt"]) if !has_slash => {
+                self.d_win_interrupt(name, pane, c)
+            }
+            ("GET", ["machines", name, "windows", pane, "control"]) if !has_slash => {
+                self.pane_control_get(c.principal, name, pane, t)
+            }
+            ("GET", ["machines", name, "windows", pane, "stream"]) if !has_slash => {
+                self.pane_stream_sync_fallback(c.principal, name, pane, c.request, t)
+            }
+            ("POST", ["machines", name, "windows", pane, "control", "acquire"]) if !has_slash => {
+                self.d_pane_control_acquire(name, pane, c)
+            }
+            ("POST", ["machines", name, "windows", pane, "control", "release"]) if !has_slash => {
+                self.d_pane_control_release(name, pane, c)
+            }
+            ("POST", ["finalizers", id, "confirm"]) => self.d_finalizer_confirm(id, c),
+            ("POST", ["finalizers", id, "force-clear"]) => self.d_finalizer_force_clear(id, c),
             ("GET", ["claims", "units"]) => self.claim_units(q),
             ("GET", ["attempts", id, "pane"]) => self.attempt_pane(id, q),
-            (
-                "POST",
-                [
-                    "attempts",
-                    id,
-                    "prompt" | "interrupt" | "handoff" | "cancel",
-                ],
-            ) => self.d_attempt_post(&segments, id, c),
+            ("POST", ["attempts", id, "prompt"]) => self.d_attempt_prompt(id, c),
+            ("POST", ["attempts", id, "interrupt"]) => self.d_attempt_interrupt(id, c),
+            ("POST", ["attempts", id, "handoff"]) => self.d_attempt_handoff(id, c),
+            ("POST", ["attempts", id, "cancel"]) => self.d_attempt_cancel(id, c),
             ("POST", ["decisions", id, "answer"]) => self.d_decision_answer(id, c),
             ("GET", ["dispatch", "status"]) => Ok(self.dispatch_status()),
-            ("POST", ["dispatch", "pause" | "resume"]) => self.d_dispatch_post(&segments, c),
-            ("GET", ["placement", "capabilities" | "guest-move"]) => self.d_place_get(&segments, c),
-            ("POST", ["placement", "split" | "move" | "guest-move"]) => {
-                self.d_place_post(&segments, c)
+            ("POST", ["dispatch", "pause"]) => self.d_dispatch_pause(c),
+            ("POST", ["dispatch", "resume"]) => self.d_dispatch_resume(c),
+            ("GET", ["placement", "capabilities"]) => self.placement_capabilities(m, c.request),
+            ("GET", ["placement", "guest-move"]) => self.guest_move_overview(m, c.request),
+            ("POST", ["placement", "split"]) => self.d_place_split(c),
+            ("POST", ["placement", "move"]) => self.d_place_move(c),
+            ("POST", ["placement", "guest-move"]) => self.d_place_guest_move(c),
+            ("POST", ["placement", "split", "plan"]) => self.placement_preview(m, c.request, t),
+            ("POST", ["placement", "move", "plan"]) => self.move_preview(m, c.request, t),
+            ("POST", ["placement", "guest-move", "plan"]) => {
+                self.guest_move_preview(m, c.request, t)
             }
-            ("POST", ["placement", "split" | "move" | "guest-move", "plan"]) => {
-                self.d_place_plan(&segments, c)
+            ("GET", ["placement", "split", id]) if *id != "plan" => {
+                self.placement_status(m, c.request, id, t)
             }
-            ("GET", ["placement", "split" | "move" | "guest-move", id]) if *id != "plan" => {
-                self.d_place_id(&segments, id, c)
+            ("GET", ["placement", "move", id]) if *id != "plan" => {
+                self.move_status(m, c.request, id, t)
+            }
+            ("GET", ["placement", "guest-move", id]) if *id != "plan" => {
+                self.guest_move_status(m, c.request, id)
             }
             ("GET", ["swarms", id]) => self.get_swarm(id),
-            ("GET", ["swarms", id, "board" | "graph"]) => self.d_swarm_get(&segments, id, q),
-            (
-                "POST",
-                [
-                    "swarms",
-                    id,
-                    "members" | "board" | "verdicts" | "watchdog" | "failover",
-                ],
-            ) => self.d_swarm_post(&segments, id, c),
+            ("GET", ["swarms", id, "board"]) => self.read_swarm_board(id, q),
+            ("GET", ["swarms", id, "graph"]) => self.swarm_graph(id, q),
+            ("POST", ["swarms", id, "members"]) => self.d_swarm_member(id, c),
+            ("POST", ["swarms", id, "board"]) => self.d_swarm_board(id, c),
+            ("POST", ["swarms", id, "verdicts"]) => self.d_swarm_verdict(id, c),
+            ("POST", ["swarms", id, "watchdog"]) => self.d_swarm_watchdog(id, c),
+            ("POST", ["swarms", id, "failover"]) => self.d_swarm_failover(id, c),
             ("GET", ["reconcile", "plan"]) => self.reconcile_plan(t),
             ("POST", ["workload-identity", "token"]) => self.issue_workload_identity(m, b, t),
             ("POST", ["tokens", id, "revoke"]) => self.d_token_revoke(id, c),
             ("POST", ["approvals", id, "approve"]) => self.d_approval_approve(id, c),
-            ("POST", ["remediate", "plan" | "apply"]) => self.d_remediate(&segments, c),
+            ("POST", ["remediate", "plan"]) => self.remediate_plan(b, t),
+            ("POST", ["remediate", "apply"]) => self.d_remediate_apply(c),
             ("POST", ["config", "reload"]) => self.d_config_reload(c),
-            ("POST", ["compute", "scale", "plan" | "apply"]) => self.d_scale(&segments, c),
+            ("POST", ["compute", "scale", "plan"]) => self.compute_scale_plan(b, t),
+            ("POST", ["compute", "scale", "apply"]) => self.d_scale_apply(c),
             ("GET", ["merge-train", "status"]) => self.merge_train_status(c.request, t),
             (
                 "POST",
@@ -277,17 +281,20 @@ impl crate::gateway::core::Service {
                     "enqueue" | "dequeue" | "pause" | "resume" | "reorder" | "flush",
                 ],
             ) => self.d_rail_post(&segments, c),
-            ("GET", ["cairn", "changes" | "detail"]) => self.d_cairn_get(&segments, c),
-            ("POST", ["cairn", "create" | "artifact" | "validate" | "depend"]) => {
-                self.d_cairn_post(&segments, c)
-            }
+            ("GET", ["cairn", "changes"]) => self.cairn_changes(c.request),
+            ("GET", ["cairn", "detail"]) => self.cairn_detail(q),
+            ("POST", ["cairn", "create"]) => self.d_cairn_create(c),
+            ("POST", ["cairn", "artifact"]) => self.d_cairn_artifact(c),
+            ("POST", ["cairn", "validate"]) => self.cairn_validate(c.principal, b),
+            ("POST", ["cairn", "depend"]) => self.d_cairn_depend(c),
             ("GET", ["slurm", "status"]) => self.slurm_status(c.principal, c.request, t),
             ("POST", ["slurm", "submit"]) => self.d_slurm_submit(c),
             ("GET", ["slurm", "jobs", id]) => self.slurm_job_detail(c.principal, id, t),
             ("POST", ["slurm", "jobs", id, "cancel"]) => self.d_slurm_job_cancel(id, c),
             ("POST", ["slurm", "cairn-dag", "launch"]) => self.d_slurm_cairn_dag_launch(c),
             ("GET", ["hc", "connections"]) => self.list_hc_connections(c.principal, c.request),
-            ("POST", ["hc", "connections", "register" | "remove"]) => self.d_hc_post(&segments, c),
+            ("POST", ["hc", "connections", "register"]) => self.d_hc_register(c),
+            ("POST", ["hc", "connections", "remove"]) => self.d_hc_remove(c),
             ("GET", ["fleet", "rollout", "status"]) => self.rollout_status(q, t),
             _ if known::has_v1_route_path(&segments) => Err(crate::gateway::core::err_reply(
                 405,

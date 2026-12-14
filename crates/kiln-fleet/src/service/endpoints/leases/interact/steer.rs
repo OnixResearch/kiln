@@ -17,6 +17,58 @@ impl crate::gateway::core::Service {
         Ok(())
     }
 
+    fn steer_body<Req, Resp>(
+        &self,
+        machine: &str,
+        request: &crate::http::Request,
+        route: &str,
+        status: u16,
+        field: &str,
+        op: impl FnOnce(&mut kiln_implementer::Implementer, Req) -> Result<Resp, String>,
+    ) -> crate::gateway::core::Handled
+    where
+        Req: serde::de::DeserializeOwned,
+        Resp: serde::Serialize,
+    {
+        self.placement_admission(machine, request)?;
+        let body = crate::gateway::core::diag::parse_body(&request.body)?;
+        let mut pool = self.open(route)?;
+        let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
+        let value = op(implementer, body)
+            .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
+        Ok(crate::http::Response::new(
+            status,
+            serde_json::json!({ field: value }),
+        ))
+    }
+
+    fn steer_status<Resp>(
+        &self,
+        machine: &str,
+        request: &crate::http::Request,
+        id: &str,
+        route: &str,
+        field: &str,
+        op: impl FnOnce(
+            &mut kiln_implementer::Implementer,
+            &kiln_types::ContentId,
+        ) -> Result<Resp, String>,
+    ) -> crate::gateway::core::Handled
+    where
+        Resp: serde::Serialize,
+    {
+        self.placement_admission(machine, request)?;
+        let identity = crate::gateway::core::diag::path_identity(id)?;
+        let mut pool = self.open(route)?;
+        let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
+        let value = op(implementer, &identity)
+            .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
+        Ok(crate::http::Response::new(
+            200,
+            serde_json::json!({ field: value }),
+        ))
+    }
+
     pub(in crate::gateway) fn placement_capabilities(
         &self,
         machine: &str,
@@ -36,16 +88,16 @@ impl crate::gateway::core::Service {
         request: &crate::http::Request,
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
-        self.placement_admission(machine, request)?;
-        let body = crate::gateway::core::diag::parse_body(&request.body)?;
-        let mut pool = self.open("POST /v1/placement/split/plan")?;
-        let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
-        let plan = crate::dispatch::placement::preview(self, implementer, body, now_ms)
-            .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
-        Ok(crate::http::Response::new(
+        self.steer_body(
+            machine,
+            request,
+            "POST /v1/placement/split/plan",
             200,
-            serde_json::json!({ "plan": plan }),
-        ))
+            "plan",
+            |implementer, body| {
+                crate::dispatch::placement::preview(self, implementer, body, now_ms)
+            },
+        )
     }
 
     pub(in crate::gateway) fn placement_submit(
@@ -54,16 +106,14 @@ impl crate::gateway::core::Service {
         request: &crate::http::Request,
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
-        self.placement_admission(machine, request)?;
-        let body = crate::gateway::core::diag::parse_body(&request.body)?;
-        let mut pool = self.open("POST /v1/placement/split")?;
-        let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
-        let placement = crate::dispatch::placement::submit(self, implementer, body, now_ms)
-            .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
-        Ok(crate::http::Response::new(
+        self.steer_body(
+            machine,
+            request,
+            "POST /v1/placement/split",
             202,
-            serde_json::json!({ "placement": placement }),
-        ))
+            "placement",
+            |implementer, body| crate::dispatch::placement::submit(self, implementer, body, now_ms),
+        )
     }
 
     pub(in crate::gateway) fn placement_status(
@@ -73,16 +123,16 @@ impl crate::gateway::core::Service {
         id: &str,
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
-        self.placement_admission(machine, request)?;
-        let identity = crate::gateway::core::diag::path_identity(id)?;
-        let mut pool = self.open("GET /v1/placement/split/{id}")?;
-        let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
-        let placement = crate::dispatch::placement::status(self, implementer, &identity, now_ms)
-            .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
-        Ok(crate::http::Response::new(
-            200,
-            serde_json::json!({ "placement": placement }),
-        ))
+        self.steer_status(
+            machine,
+            request,
+            id,
+            "GET /v1/placement/split/{id}",
+            "placement",
+            |implementer, identity| {
+                crate::dispatch::placement::status(self, implementer, identity, now_ms)
+            },
+        )
     }
 
     // r[impl kiln.sdlc.queued_workload_move]
@@ -92,16 +142,16 @@ impl crate::gateway::core::Service {
         request: &crate::http::Request,
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
-        self.placement_admission(machine, request)?;
-        let body = crate::gateway::core::diag::parse_body(&request.body)?;
-        let mut pool = self.open("POST /v1/placement/move/plan")?;
-        let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
-        let plan = crate::dispatch::placement::preview_move(self, implementer, body, now_ms)
-            .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
-        Ok(crate::http::Response::new(
+        self.steer_body(
+            machine,
+            request,
+            "POST /v1/placement/move/plan",
             200,
-            serde_json::json!({ "plan": plan }),
-        ))
+            "plan",
+            |implementer, body| {
+                crate::dispatch::placement::preview_move(self, implementer, body, now_ms)
+            },
+        )
     }
 
     pub(in crate::gateway) fn move_submit(
@@ -110,16 +160,16 @@ impl crate::gateway::core::Service {
         request: &crate::http::Request,
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
-        self.placement_admission(machine, request)?;
-        let body = crate::gateway::core::diag::parse_body(&request.body)?;
-        let mut pool = self.open("POST /v1/placement/move")?;
-        let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
-        let placement = crate::dispatch::placement::submit_move(self, implementer, body, now_ms)
-            .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
-        Ok(crate::http::Response::new(
+        self.steer_body(
+            machine,
+            request,
+            "POST /v1/placement/move",
             202,
-            serde_json::json!({ "placement": placement }),
-        ))
+            "placement",
+            |implementer, body| {
+                crate::dispatch::placement::submit_move(self, implementer, body, now_ms)
+            },
+        )
     }
 
     pub(in crate::gateway) fn move_status(
@@ -129,16 +179,16 @@ impl crate::gateway::core::Service {
         id: &str,
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
-        self.placement_admission(machine, request)?;
-        let id = crate::gateway::core::diag::path_identity(id)?;
-        let mut pool = self.open("GET /v1/placement/move/{id}")?;
-        let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
-        let placement = crate::dispatch::placement::status_move(implementer, &id, now_ms)
-            .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
-        Ok(crate::http::Response::new(
-            200,
-            serde_json::json!({ "placement": placement }),
-        ))
+        self.steer_status(
+            machine,
+            request,
+            id,
+            "GET /v1/placement/move/{id}",
+            "placement",
+            |implementer, identity| {
+                crate::dispatch::placement::status_move(implementer, identity, now_ms)
+            },
+        )
     }
 
     // r[impl kiln.sdlc.guest_move]
@@ -160,16 +210,16 @@ impl crate::gateway::core::Service {
         request: &crate::http::Request,
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
-        self.placement_admission(machine, request)?;
-        let body = crate::gateway::core::diag::parse_body(&request.body)?;
-        let mut pool = self.open("POST /v1/placement/guest-move/plan")?;
-        let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
-        let plan = crate::guest_move::preview_guest_move(self, implementer, body, now_ms)
-            .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
-        Ok(crate::http::Response::new(
+        self.steer_body(
+            machine,
+            request,
+            "POST /v1/placement/guest-move/plan",
             200,
-            serde_json::json!({ "plan": plan }),
-        ))
+            "plan",
+            |implementer, body| {
+                crate::guest_move::preview_guest_move(self, implementer, body, now_ms)
+            },
+        )
     }
 
     pub(in crate::gateway) fn guest_move_submit(
@@ -178,16 +228,16 @@ impl crate::gateway::core::Service {
         request: &crate::http::Request,
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
-        self.placement_admission(machine, request)?;
-        let body = crate::gateway::core::diag::parse_body(&request.body)?;
-        let mut pool = self.open("POST /v1/placement/guest-move")?;
-        let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
-        let guest_move = crate::guest_move::submit_guest_move(self, implementer, body, now_ms)
-            .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
-        Ok(crate::http::Response::new(
+        self.steer_body(
+            machine,
+            request,
+            "POST /v1/placement/guest-move",
             202,
-            serde_json::json!({ "guest_move": guest_move }),
-        ))
+            "guest_move",
+            |implementer, body| {
+                crate::guest_move::submit_guest_move(self, implementer, body, now_ms)
+            },
+        )
     }
 
     pub(in crate::gateway) fn guest_move_status(

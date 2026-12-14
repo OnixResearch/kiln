@@ -167,7 +167,9 @@ fn validate_plan_layer(
     layer: &super::model::StackLayerPlan,
 ) -> crate::types::CoreResult<()> {
     let count = input.plan.layers.len();
-    let next_index = index.checked_add(1).ok_or_else(super::order::layer_refusal)?;
+    let next_index = index
+        .checked_add(1)
+        .ok_or_else(super::order::layer_refusal)?;
     let position = u32::try_from(next_index).map_err(|_| super::order::layer_refusal())?;
     let (parent, base_branch) = match index
         .checked_sub(1)

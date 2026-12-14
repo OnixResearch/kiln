@@ -21,10 +21,7 @@ pub(super) const CODING: [kiln_ci_core::authority_types::ProtectedOperation; 3] 
     kiln_ci_core::authority_types::ProtectedOperation::CandidateSubmit,
 ];
 
-pub(super) fn id(character: char) -> crate::types::ContentId {
-    crate::types::ContentId::from_blake3_hex(character.to_string().repeat(64))
-        .unwrap_or_else(|_| unreachable!())
-}
+pub(super) use crate::test_support::content_id as id;
 
 pub(super) fn proof_ref(byte: u8) -> [u8; kiln_ci_core::authority_types::AUTHORITY_DIGEST_BYTES] {
     [byte; kiln_ci_core::authority_types::AUTHORITY_DIGEST_BYTES]

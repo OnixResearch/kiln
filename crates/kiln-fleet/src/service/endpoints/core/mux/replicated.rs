@@ -27,8 +27,68 @@ fn refusal_reply(refusal: &CommitRefusal) -> crate::gateway::core::ReplyErr {
     crate::gateway::core::ReplyErr::from(response)
 }
 
-fn no_route() -> crate::gateway::core::ReplyErr {
+pub(super) fn no_route() -> crate::gateway::core::ReplyErr {
     crate::gateway::core::err_reply(404, "fleet_route", "no such route")
+}
+
+macro_rules! replicated_dispatch {
+    (machine_body { $($fn_name:ident => $target:ident),* $(,)? }) => {
+        $(
+            pub(super) fn $fn_name(
+                &self,
+                c: &super::DispatchCtx<'_>,
+            ) -> crate::gateway::core::Handled {
+                let m = c.principal.machine.as_str();
+                self.admit_replicated(c, |_| self.$target(m, &c.request.body, c.now_ms))
+            }
+        )*
+    };
+    (machine_id_body { $($fn_name:ident => $target:ident),* $(,)? }) => {
+        $(
+            pub(super) fn $fn_name(
+                &self,
+                id: &str,
+                c: &super::DispatchCtx<'_>,
+            ) -> crate::gateway::core::Handled {
+                let m = c.principal.machine.as_str();
+                self.admit_replicated(c, |_| self.$target(m, id, &c.request.body, c.now_ms))
+            }
+        )*
+    };
+    (principal_body { $($fn_name:ident => $target:ident),* $(,)? }) => {
+        $(
+            pub(super) fn $fn_name(
+                &self,
+                c: &super::DispatchCtx<'_>,
+            ) -> crate::gateway::core::Handled {
+                self.admit_replicated(c, |_| self.$target(c.principal, &c.request.body, c.now_ms))
+            }
+        )*
+    };
+    (principal_id_body { $($fn_name:ident => $target:ident),* $(,)? }) => {
+        $(
+            pub(super) fn $fn_name(
+                &self,
+                id: &str,
+                c: &super::DispatchCtx<'_>,
+            ) -> crate::gateway::core::Handled {
+                self.admit_replicated(c, |_| {
+                    self.$target(c.principal, id, &c.request.body, c.now_ms)
+                })
+            }
+        )*
+    };
+    (fenced_principal_body { $($fn_name:ident => $target:ident),* $(,)? }) => {
+        $(
+            pub(super) fn $fn_name(
+                &self,
+                c: &super::DispatchCtx<'_>,
+            ) -> crate::gateway::core::Handled {
+                self.require_leader_fence()?;
+                self.$target(c.principal, &c.request.body)
+            }
+        )*
+    };
 }
 
 impl crate::gateway::core::Service {
@@ -232,26 +292,6 @@ impl crate::gateway::core::Service {
         )
     }
 
-    pub(super) fn d_claim_release_session(
-        &self,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| {
-            self.release_session_claims(m, &c.request.body, c.now_ms)
-        })
-    }
-
-    pub(super) fn d_claim_liveness(
-        &self,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| {
-            self.report_claims_liveness(m, &c.request.body, c.now_ms)
-        })
-    }
-
     pub(super) fn d_claim_renew(
         &self,
         id: &str,
@@ -265,15 +305,6 @@ impl crate::gateway::core::Service {
         )
     }
 
-    pub(super) fn d_claim_release(
-        &self,
-        id: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| self.release(m, id, &c.request.body, c.now_ms))
-    }
-
     pub(super) fn d_claim_widen(
         &self,
         id: &str,
@@ -285,72 +316,6 @@ impl crate::gateway::core::Service {
             || self.prepare_replicated_widen(id, &c.request.body, c.now_ms),
             || self.widen(m, id, &c.request.body, c.now_ms),
         )
-    }
-
-    pub(super) fn d_claim_narrow(
-        &self,
-        id: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| self.narrow(m, id, &c.request.body, c.now_ms))
-    }
-
-    pub(super) fn d_claim_touched(
-        &self,
-        id: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| self.touch_claim(m, id, &c.request.body, c.now_ms))
-    }
-
-    // --- Work (replicated) ---
-
-    pub(super) fn d_work_admit(&self, c: &super::DispatchCtx<'_>) -> crate::gateway::core::Handled {
-        self.admit_replicated(c, |_| {
-            self.admit_work(c.principal, &c.request.body, c.now_ms)
-        })
-    }
-
-    pub(super) fn d_work_priority(
-        &self,
-        id: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        self.admit_replicated(c, |_| {
-            self.reprioritize_work(c.principal, id, &c.request.body, c.now_ms)
-        })
-    }
-
-    pub(super) fn d_work_reset_budget(
-        &self,
-        id: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        self.admit_replicated(c, |_| {
-            self.reset_work_budget(c.principal, id, &c.request.body, c.now_ms)
-        })
-    }
-
-    pub(super) fn d_work_promote_fleet(
-        &self,
-        id: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        self.admit_replicated(c, |_| {
-            self.promote_work_fleet(c.principal, id, &c.request.body, c.now_ms)
-        })
-    }
-
-    pub(super) fn d_work_cancel(
-        &self,
-        id: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        self.admit_replicated(c, |_| {
-            self.cancel_work(c.principal, id, &c.request.body, c.now_ms)
-        })
     }
 
     // --- Cairn (SQLite-mutating routes replicated; checkout-only routes leader-fenced) ---
@@ -377,30 +342,6 @@ impl crate::gateway::core::Service {
         )
     }
 
-    pub(super) fn d_cairn_create(
-        &self,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        self.require_leader_fence()?;
-        self.cairn_create(c.principal, &c.request.body)
-    }
-
-    pub(super) fn d_cairn_artifact(
-        &self,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        self.require_leader_fence()?;
-        self.cairn_artifact(c.principal, &c.request.body)
-    }
-
-    pub(super) fn d_cairn_depend(
-        &self,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        self.require_leader_fence()?;
-        self.cairn_depend(c.principal, &c.request.body)
-    }
-
     // --- Projects (replicated) ---
 
     pub(super) fn d_proj_enroll(
@@ -414,15 +355,6 @@ impl crate::gateway::core::Service {
         )
     }
 
-    pub(super) fn d_proj_remove(
-        &self,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        self.admit_replicated(c, |_| {
-            self.remove_project(c.principal, &c.request.body, c.now_ms)
-        })
-    }
-
     pub(super) fn d_proj_sync_cairns(
         &self,
         c: &super::DispatchCtx<'_>,
@@ -434,81 +366,63 @@ impl crate::gateway::core::Service {
         )
     }
 
-    // --- Disruption budgets, presence, swarms, tokens (replicated) ---
+    // --- Declarative replicated operator dispatchers ---
 
-    pub(super) fn d_disruption_budgets_set(
-        &self,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| {
-            self.set_disruption_budgets(m, &c.request.body, c.now_ms)
-        })
-    }
+    replicated_dispatch!(machine_body {
+        d_claim_release_session => release_session_claims,
+        d_claim_liveness => report_claims_liveness,
+        d_disruption_budgets_set => set_disruption_budgets,
+        d_swarm_create => create_swarm,
+        d_dispatch_pause => dispatch_pause,
+        d_dispatch_resume => dispatch_resume,
+        d_merge_train_enqueue => merge_train_enqueue,
+        d_merge_train_dequeue => merge_train_dequeue,
+        d_merge_train_pause => merge_train_pause,
+        d_merge_train_resume => merge_train_resume,
+        d_merge_train_reorder => merge_train_reorder,
+        d_remediate_apply => remediate_apply,
+    });
 
-    pub(super) fn d_presence_heartbeat(
-        &self,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        self.admit_replicated(c, |_| {
-            self.presence_heartbeat(c.principal, &c.request.body, c.now_ms)
-        })
-    }
+    replicated_dispatch!(machine_id_body {
+        d_claim_release => release,
+        d_claim_narrow => narrow,
+        d_claim_touched => touch_claim,
+        d_swarm_member => swarm_member,
+        d_swarm_board => post_swarm_board,
+        d_swarm_verdict => swarm_verdict,
+        d_swarm_watchdog => swarm_watchdog,
+        d_swarm_failover => swarm_failover,
+        d_machine_spec => set_machine_spec,
+        d_machine_pause => pause_machine,
+        d_machine_resume => resume_machine,
+        d_machine_taints => set_machine_taints,
+        d_machine_drain => drain_machine,
+        d_machine_forget => forget_machine,
+        d_finalizer_confirm => confirm_finalizer,
+        d_finalizer_force_clear => force_clear_finalizer,
+        d_decision_answer => answer,
+        d_approval_approve => approve_pr,
+    });
 
-    pub(super) fn d_swarm_create(
-        &self,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| self.create_swarm(m, &c.request.body, c.now_ms))
-    }
+    replicated_dispatch!(principal_body {
+        d_work_admit => admit_work,
+        d_proj_remove => remove_project,
+        d_presence_heartbeat => presence_heartbeat,
+        d_merge_train_flush => merge_train_flush,
+    });
 
-    pub(super) fn d_swarm_member(
-        &self,
-        id: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| self.swarm_member(m, id, &c.request.body, c.now_ms))
-    }
+    replicated_dispatch!(principal_id_body {
+        d_work_priority => reprioritize_work,
+        d_work_reset_budget => reset_work_budget,
+        d_work_promote_fleet => promote_work_fleet,
+        d_work_cancel => cancel_work,
+    });
 
-    pub(super) fn d_swarm_board(
-        &self,
-        id: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| {
-            self.post_swarm_board(m, id, &c.request.body, c.now_ms)
-        })
-    }
-
-    pub(super) fn d_swarm_verdict(
-        &self,
-        id: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| self.swarm_verdict(m, id, &c.request.body, c.now_ms))
-    }
-
-    pub(super) fn d_swarm_watchdog(
-        &self,
-        id: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| self.swarm_watchdog(m, id, &c.request.body, c.now_ms))
-    }
-
-    pub(super) fn d_swarm_failover(
-        &self,
-        id: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| self.swarm_failover(m, id, &c.request.body, c.now_ms))
-    }
+    replicated_dispatch!(fenced_principal_body {
+        d_cairn_create => cairn_create,
+        d_cairn_artifact => cairn_artifact,
+        d_cairn_depend => cairn_depend,
+    });
 
     /// Replicate API token creation deterministically without placing the
     /// plaintext secret into the Raft log: the leader mints `(plaintext, record)`
@@ -574,17 +488,6 @@ impl crate::gateway::core::Service {
 
     // --- Machines (replicated) ---
 
-    pub(super) fn d_machine_spec(
-        &self,
-        name: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| {
-            self.set_machine_spec(m, name, &c.request.body, c.now_ms)
-        })
-    }
-
     pub(super) fn d_machine_status(
         &self,
         name: &str,
@@ -630,118 +533,7 @@ impl crate::gateway::core::Service {
         Ok(response)
     }
 
-    pub(super) fn d_machine_pause(
-        &self,
-        name: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| {
-            self.pause_machine(m, name, &c.request.body, c.now_ms)
-        })
-    }
-
-    pub(super) fn d_machine_resume(
-        &self,
-        name: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| {
-            self.resume_machine(m, name, &c.request.body, c.now_ms)
-        })
-    }
-
-    pub(super) fn d_machine_taints(
-        &self,
-        name: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| {
-            self.set_machine_taints(m, name, &c.request.body, c.now_ms)
-        })
-    }
-
-    pub(super) fn d_machine_drain(
-        &self,
-        name: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| {
-            self.drain_machine(m, name, &c.request.body, c.now_ms)
-        })
-    }
-
-    pub(super) fn d_machine_forget(
-        &self,
-        name: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| {
-            self.forget_machine(m, name, &c.request.body, c.now_ms)
-        })
-    }
-
-    // --- Finalizers, decisions, approvals, dispatch, attempts, merge-train, hc, pane-control (replicated) ---
-
-    pub(super) fn d_finalizer_confirm(
-        &self,
-        id: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| {
-            self.confirm_finalizer(m, id, &c.request.body, c.now_ms)
-        })
-    }
-
-    pub(super) fn d_finalizer_force_clear(
-        &self,
-        id: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| {
-            self.force_clear_finalizer(m, id, &c.request.body, c.now_ms)
-        })
-    }
-
-    pub(super) fn d_decision_answer(
-        &self,
-        id: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| self.answer(m, id, &c.request.body, c.now_ms))
-    }
-
-    pub(super) fn d_approval_approve(
-        &self,
-        id: &str,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| self.approve_pr(m, id, &c.request.body, c.now_ms))
-    }
-
-    pub(super) fn d_dispatch_pause(
-        &self,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| self.dispatch_pause(m, &c.request.body, c.now_ms))
-    }
-
-    pub(super) fn d_dispatch_resume(
-        &self,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| self.dispatch_resume(m, &c.request.body, c.now_ms))
-    }
+    // --- Protected attempt routes (explicit functions for static authority scanning) ---
 
     pub(super) fn d_attempt_handoff(
         &self,
@@ -759,61 +551,6 @@ impl crate::gateway::core::Service {
     ) -> crate::gateway::core::Handled {
         let m = c.principal.machine.as_str();
         self.admit_replicated(c, |_| self.cancel(m, id, &c.request.body, c.now_ms))
-    }
-
-    pub(super) fn d_merge_train_enqueue(
-        &self,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| {
-            self.merge_train_enqueue(m, &c.request.body, c.now_ms)
-        })
-    }
-
-    pub(super) fn d_merge_train_dequeue(
-        &self,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| {
-            self.merge_train_dequeue(m, &c.request.body, c.now_ms)
-        })
-    }
-
-    pub(super) fn d_merge_train_pause(
-        &self,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| self.merge_train_pause(m, &c.request.body, c.now_ms))
-    }
-
-    pub(super) fn d_merge_train_resume(
-        &self,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| self.merge_train_resume(m, &c.request.body, c.now_ms))
-    }
-
-    pub(super) fn d_merge_train_reorder(
-        &self,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| {
-            self.merge_train_reorder(m, &c.request.body, c.now_ms)
-        })
-    }
-
-    pub(super) fn d_merge_train_flush(
-        &self,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        self.admit_replicated(c, |_| {
-            self.merge_train_flush(c.principal, &c.request.body, c.now_ms)
-        })
     }
 
     pub(super) fn d_hc_register(
@@ -851,14 +588,6 @@ impl crate::gateway::core::Service {
             || self.prepare_reload_config(m, &c.request.body, c.now_ms),
             || self.reload_config(m, &c.request.body, c.now_ms),
         )
-    }
-
-    pub(super) fn d_remediate_apply(
-        &self,
-        c: &super::DispatchCtx<'_>,
-    ) -> crate::gateway::core::Handled {
-        let m = c.principal.machine.as_str();
-        self.admit_replicated(c, |_| self.remediate_apply(m, &c.request.body, c.now_ms))
     }
 
     pub(super) fn d_pane_control_acquire(
