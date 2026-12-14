@@ -58,6 +58,95 @@ impl ObservationSnapshot {
         self.review = Some(review);
         self
     }
+
+    pub fn admit_target(&self, view: &ViewRequest) -> Result<(), HttpError> {
+        match view {
+            ViewRequest::RunList {
+                after: Some(after), ..
+            } => {
+                if self.state.runs.contains_key(after) {
+                    Ok(())
+                } else {
+                    Err(HttpError::new(
+                        404,
+                        "unknown_target",
+                        "run cursor is not in the admitted state",
+                    ))
+                }
+            }
+            ViewRequest::RunDetail { run_id } => {
+                if self.state.runs.contains_key(run_id) {
+                    Ok(())
+                } else {
+                    Err(HttpError::new(
+                        404,
+                        "unknown_target",
+                        "run is not in the admitted state",
+                    ))
+                }
+            }
+            ViewRequest::AttemptDetail { attempt_id } => {
+                if self.state.attempts.contains_key(attempt_id) {
+                    Ok(())
+                } else {
+                    Err(HttpError::new(
+                        404,
+                        "unknown_target",
+                        "attempt is not in the admitted state",
+                    ))
+                }
+            }
+            ViewRequest::LogRange { stream_id, .. } => {
+                if self
+                    .log
+                    .as_ref()
+                    .is_some_and(|log| log.meta.stream_id == *stream_id)
+                {
+                    Ok(())
+                } else {
+                    Err(HttpError::new(
+                        404,
+                        "unknown_target",
+                        "log stream is not in the admitted window",
+                    ))
+                }
+            }
+            // r[impl kiln.observe.review.parity]
+            ViewRequest::ReviewFriction | ViewRequest::SuggestionAnchors { .. } => {
+                if self.review.is_some() {
+                    Ok(())
+                } else {
+                    Err(missing_review_window())
+                }
+            }
+            ViewRequest::RunList { after: None, .. }
+            | ViewRequest::StateSummary
+            | ViewRequest::EventTail { .. } => Ok(()),
+        }
+    }
+
+    pub fn observation_window(&self, view: &ViewRequest) -> Result<ObservationWindow, HttpError> {
+        match view {
+            ViewRequest::EventTail { .. } => self
+                .events
+                .as_ref()
+                .map(|events| ObservationWindow::events(events.records.clone()))
+                .ok_or_else(|| {
+                    HttpError::new(500, "missing_event_window", "event window is unavailable")
+                }),
+            ViewRequest::LogRange { .. } => self
+                .log
+                .as_ref()
+                .map(|log| ObservationWindow::log(log.meta.clone(), log.retained_bytes.clone()))
+                .ok_or_else(|| HttpError::new(404, "unknown_target", "log stream is unavailable")),
+            ViewRequest::ReviewFriction | ViewRequest::SuggestionAnchors { .. } => self
+                .review
+                .as_ref()
+                .map(|review| ObservationWindow::review(review.clone()))
+                .ok_or_else(missing_review_window),
+            _ => Ok(ObservationWindow::empty()),
+        }
+    }
 }
 
 pub trait ObservationSource: Send + Sync {
@@ -318,11 +407,11 @@ fn handle_request<S: Read + Write>(
     }
     match route {
         LiveOrView::View(request) => {
-            if let Err(error) = admit_target(&request.view, &snapshot) {
+            if let Err(error) = snapshot.admit_target(&request.view) {
                 let _ = write_error(stream, error, max_error);
                 return Ok(());
             }
-            let window = match observation_window(&request.view, &snapshot) {
+            let window = match snapshot.observation_window(&request.view) {
                 Ok(window) => window,
                 Err(error) => {
                     let _ = write_error(stream, error, max_error);
@@ -395,98 +484,6 @@ fn admit_auth(
         _ => return Err(unauthorized()),
     }
     Ok(())
-}
-
-fn admit_target(view: &ViewRequest, snapshot: &ObservationSnapshot) -> Result<(), HttpError> {
-    match view {
-        ViewRequest::RunList {
-            after: Some(after), ..
-        } => {
-            if snapshot.state.runs.contains_key(after) {
-                Ok(())
-            } else {
-                Err(HttpError::new(
-                    404,
-                    "unknown_target",
-                    "run cursor is not in the admitted state",
-                ))
-            }
-        }
-        ViewRequest::RunDetail { run_id } => {
-            if snapshot.state.runs.contains_key(run_id) {
-                Ok(())
-            } else {
-                Err(HttpError::new(
-                    404,
-                    "unknown_target",
-                    "run is not in the admitted state",
-                ))
-            }
-        }
-        ViewRequest::AttemptDetail { attempt_id } => {
-            if snapshot.state.attempts.contains_key(attempt_id) {
-                Ok(())
-            } else {
-                Err(HttpError::new(
-                    404,
-                    "unknown_target",
-                    "attempt is not in the admitted state",
-                ))
-            }
-        }
-        ViewRequest::LogRange { stream_id, .. } => {
-            if snapshot
-                .log
-                .as_ref()
-                .is_some_and(|log| log.meta.stream_id == *stream_id)
-            {
-                Ok(())
-            } else {
-                Err(HttpError::new(
-                    404,
-                    "unknown_target",
-                    "log stream is not in the admitted window",
-                ))
-            }
-        }
-        // r[impl kiln.observe.review.parity]
-        ViewRequest::ReviewFriction | ViewRequest::SuggestionAnchors { .. } => {
-            if snapshot.review.is_some() {
-                Ok(())
-            } else {
-                Err(missing_review_window())
-            }
-        }
-        ViewRequest::RunList { after: None, .. }
-        | ViewRequest::StateSummary
-        | ViewRequest::EventTail { .. } => Ok(()),
-    }
-}
-
-fn observation_window(
-    view: &ViewRequest,
-    snapshot: &ObservationSnapshot,
-) -> Result<ObservationWindow, HttpError> {
-    match view {
-        ViewRequest::EventTail { .. } => snapshot
-            .events
-            .as_ref()
-            .map(|events| ObservationWindow::events(events.records.clone()))
-            .ok_or_else(|| {
-                HttpError::new(500, "missing_event_window", "event window is unavailable")
-            }),
-        ViewRequest::LogRange { .. } => snapshot
-            .log
-            .as_ref()
-            .map(|log| ObservationWindow::log(log.meta.clone(), log.retained_bytes.clone()))
-            .ok_or_else(|| HttpError::new(404, "unknown_target", "log stream is unavailable")),
-        ViewRequest::ReviewFriction | ViewRequest::SuggestionAnchors { .. } => snapshot
-            .review
-            .as_ref()
-            .map(|review| ObservationWindow::review(review.clone()))
-            .ok_or_else(missing_review_window),
-        _ => Ok(ObservationWindow::empty()),
-    }
 }
 
 fn missing_review_window() -> HttpError {

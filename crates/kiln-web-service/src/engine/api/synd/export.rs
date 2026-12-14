@@ -51,7 +51,7 @@ impl crate::engine::Engine {
                     .unwrap_or_else(|| "unknown project".to_string()),
                 ordinal: run.ordinal,
                 updated_ms: super::schema::run_updated(run),
-                outcome: super::schema::outcome_label(run.outcome()).to_string(),
+                outcome: crate::engine::api::outcome_label(run.outcome()).to_string(),
                 revision: run.source.exact_revision.native_id.as_str().to_string(),
             })
             .collect();

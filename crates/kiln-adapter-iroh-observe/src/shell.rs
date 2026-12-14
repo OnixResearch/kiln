@@ -7,8 +7,8 @@ use iroh::endpoint::{BindOpts, Connection, QuicTransportConfig, VarInt, presets}
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, RelayMap, RelayMode, RelayUrl, SecretKey};
 use iroh_util::access_limit::AccessLimit;
-use kiln_adapter_http_observe::{ObservationSnapshot, ObservationSource};
-use kiln_observe_core::{ObservationRequest, ObservationWindow, ViewRequest, project_observation};
+use kiln_adapter_http_observe::ObservationSource;
+use kiln_observe_core::{ObservationRequest, project_observation};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -274,12 +274,13 @@ fn observe(
             "requested state revision does not match admitted state",
         );
     }
-    if let Err(error) = admit_target(&request.view, &snapshot) {
-        return IrohObserveResponse::error(error.code, &error.message);
+    // r[impl kiln.observe.review.parity]
+    if let Err(error) = snapshot.admit_target(&request.view) {
+        return IrohObserveResponse::error(error.code, error.message);
     }
-    let window = match observation_window(&request.view, &snapshot) {
+    let window = match snapshot.observation_window(&request.view) {
         Ok(window) => window,
-        Err(error) => return IrohObserveResponse::error(error.code, &error.message),
+        Err(error) => return IrohObserveResponse::error(error.code, error.message),
     };
     match project_observation(&profile.core, &snapshot.state, request, &window) {
         Ok(view) => match IrohObserveResponse::ok(view) {
@@ -291,101 +292,6 @@ fn observe(
             "observation projection could not be completed",
         ),
     }
-}
-
-fn admit_target(view: &ViewRequest, snapshot: &ObservationSnapshot) -> Result<(), ObserveError> {
-    match view {
-        ViewRequest::RunList {
-            after: Some(after), ..
-        } => {
-            if snapshot.state.runs.contains_key(after) {
-                Ok(())
-            } else {
-                Err(ObserveError::new(
-                    "unknown_target",
-                    "run cursor is not in the admitted state",
-                ))
-            }
-        }
-        ViewRequest::RunDetail { run_id } => {
-            if snapshot.state.runs.contains_key(run_id) {
-                Ok(())
-            } else {
-                Err(ObserveError::new(
-                    "unknown_target",
-                    "run is not in the admitted state",
-                ))
-            }
-        }
-        ViewRequest::AttemptDetail { attempt_id } => {
-            if snapshot.state.attempts.contains_key(attempt_id) {
-                Ok(())
-            } else {
-                Err(ObserveError::new(
-                    "unknown_target",
-                    "attempt is not in the admitted state",
-                ))
-            }
-        }
-        ViewRequest::LogRange { stream_id, .. } => {
-            if snapshot
-                .log
-                .as_ref()
-                .is_some_and(|log| log.meta.stream_id == *stream_id)
-            {
-                Ok(())
-            } else {
-                Err(ObserveError::new(
-                    "unknown_target",
-                    "log stream is not in the admitted window",
-                ))
-            }
-        }
-        // r[impl kiln.observe.review.parity]
-        ViewRequest::ReviewFriction | ViewRequest::SuggestionAnchors { .. } => {
-            if snapshot.review.is_some() {
-                Ok(())
-            } else {
-                Err(missing_review_window())
-            }
-        }
-        ViewRequest::RunList { after: None, .. }
-        | ViewRequest::StateSummary
-        | ViewRequest::EventTail { .. } => Ok(()),
-    }
-}
-
-fn observation_window(
-    view: &ViewRequest,
-    snapshot: &ObservationSnapshot,
-) -> Result<ObservationWindow, ObserveError> {
-    match view {
-        ViewRequest::EventTail { .. } => snapshot
-            .events
-            .as_ref()
-            .map(|events| ObservationWindow::events(events.records.clone()))
-            .ok_or_else(|| {
-                ObserveError::new("missing_event_window", "event window is unavailable")
-            }),
-        ViewRequest::LogRange { .. } => snapshot
-            .log
-            .as_ref()
-            .map(|log| ObservationWindow::log(log.meta.clone(), log.retained_bytes.clone()))
-            .ok_or_else(|| ObserveError::new("unknown_target", "log stream is unavailable")),
-        ViewRequest::ReviewFriction | ViewRequest::SuggestionAnchors { .. } => snapshot
-            .review
-            .as_ref()
-            .map(|review| ObservationWindow::review(review.clone()))
-            .ok_or_else(missing_review_window),
-        _ => Ok(ObservationWindow::empty()),
-    }
-}
-
-fn missing_review_window() -> ObserveError {
-    ObserveError::new(
-        "unknown_target",
-        "review window is not in the admitted snapshot",
-    )
 }
 
 // r[impl kiln.observe.iroh.serve.scenario.target]

@@ -45,7 +45,10 @@ use kiln_fleet_core::scope::parse_scope;
 use kiln_http_shell::watch_hub::{WatchHub, WatchHubConfig, WatchItem, WatchTryRecvError};
 use kiln_impl_core::Enrollment;
 use kiln_implementer::{DualWriteMode, Implementer};
-use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult, WorkflowPort};
+use kiln_provider_api::{PortFailure, PortResult, WorkflowPort};
+use kiln_sim::fixture::{
+    EngineFixtureSpec, init_engine_fixture, open_single_project_engine, port_infra_failure,
+};
 use kiln_types::{Alias, AttemptId, CandidateId, EffectId, ExternalRef};
 use kiln_web_service::engine::{Engine, Role};
 use kiln_web_service::profile::ServiceProfile;
@@ -961,10 +964,7 @@ struct BenchWorkflowPort {
 }
 
 fn port_err(code: &str, msg: impl Into<String>) -> PortFailure {
-    PortFailure::Infrastructure(InfrastructureFailure {
-        code: code.to_owned(),
-        message: msg.into(),
-    })
+    port_infra_failure(code, msg)
 }
 
 fn port_ext_ref(provider: &str, kind: &str, id: &str) -> PortResult<ExternalRef> {
@@ -1068,141 +1068,36 @@ fn init_bench_engine_fixture(
     max_log_read_bytes: usize,
     max_total_log_bytes: usize,
 ) -> Result<(ServiceProfile, String), String> {
-    let repository_path = root.join("repository");
-    let repository = git2::Repository::init(&repository_path)
-        .map_err(|err| format!("git init bench repo failed: {err}"))?;
-    fs::write(
-        repository_path.join("source.txt"),
-        b"kiln control-plane benchmark fixture\n",
-    )
-    .map_err(|err| format!("write bench source failed: {err}"))?;
-    let mut index = repository
-        .index()
-        .map_err(|err| format!("git index failed: {err}"))?;
-    index
-        .add_path(Path::new("source.txt"))
-        .map_err(|err| format!("git add_path failed: {err}"))?;
-    let tree_id = index
-        .write_tree()
-        .map_err(|err| format!("git write_tree failed: {err}"))?;
-    let tree = repository
-        .find_tree(tree_id)
-        .map_err(|err| format!("git find_tree failed: {err}"))?;
-    let fixed_time = git2::Time::new(1_800_000_000, 0);
-    let signature = git2::Signature::new("kiln-bench", "bench@example.invalid", &fixed_time)
-        .map_err(|err| format!("git signature failed: {err}"))?;
-    let revision = repository
-        .commit(
-            Some("refs/heads/main"),
-            &signature,
-            &signature,
-            "kiln control-plane bench fixture commit",
-            &tree,
-            &[],
-        )
-        .map_err(|err| format!("git commit failed: {err}"))?;
-
-    let profile_val = serde_json::json!({
-        "schema": "kiln.web-service.v1",
-        "service_id": "kiln-control-plane-bench",
-        "listen_address": "127.0.0.1:9443",
-        "origin": "https://localhost:9443",
-        "tls": {
-            "certificate_path": root.join("cert.pem"),
-            "private_key_path": root.join("key.pem"),
-            "min_version": "TLS1.3"
+    init_engine_fixture(
+        root,
+        &EngineFixtureSpec {
+            source_contents: b"kiln control-plane benchmark fixture\n",
+            git_author_name: "kiln-bench",
+            git_author_email: "bench@example.invalid",
+            git_commit_message: "kiln control-plane bench fixture commit",
+            service_id: "kiln-control-plane-bench",
+            project_id: BENCH_PROJECT_ID,
+            project_label: "Bench Fixture",
+            max_log_references,
+            max_log_read_bytes,
+            max_total_log_bytes,
+            max_request_bytes: 65536,
+            max_runs: 8,
+            max_state_bytes: 4_194_304,
         },
-        "operator_token_file": root.join("operator.token"),
-        "worker_token_file": root.join("worker.token"),
-        "state_directory": root.join("engine-state"),
-        "projects": [{
-            "id": BENCH_PROJECT_ID,
-            "label": "Bench Fixture",
-            "repository_path": repository_path,
-            "reference": "refs/heads/main",
-            "source_limits": {
-                "max_entries": 32,
-                "max_path_bytes": 1024,
-                "max_file_bytes": 4096,
-                "max_total_bytes": 16384
-            },
-            "workflow": {
-                "socket_path": root.join("lattice.sock"),
-                "allowed_user_ids": [1000],
-                "transport_limits": {
-                    "maximum_frame_bytes": 1_048_576,
-                    "maximum_log_bytes": 65536,
-                    "maximum_connections": 4,
-                    "read_deadline_milliseconds": 1000,
-                    "write_deadline_milliseconds": 1000
-                },
-                "adapter_limits": {
-                    "maximum_request_bytes": 1_048_576,
-                    "maximum_response_bytes": 1_048_576
-                },
-                "policy_id": "reviewed-policy",
-                "provider_profile_id": "reviewed-lattice",
-                "platform": "linux-x86_64",
-                "nodes": [{
-                    "id": "job",
-                    "kind": "test",
-                    "effect_class": "test",
-                    "adapter_kind": "local",
-                    "operation_identity": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                }],
-                "edges": [],
-                "controls": {"cancel": true, "pause": false, "resume": false},
-                "bounds": {
-                    "max_nodes": 8,
-                    "max_edges": 16,
-                    "max_log_references": max_log_references,
-                    "max_log_read_bytes": max_log_read_bytes,
-                    "max_total_log_bytes": max_total_log_bytes
-                }
-            }
-        }],
-        "bounds": {
-            "max_request_bytes": 65536,
-            "max_response_bytes": 1_048_576,
-            "max_header_bytes": 4096,
-            "max_connections": 4,
-            "timeout_seconds": 2,
-            "poll_interval_ms": 10,
-            "max_projects": 2,
-            "max_runs": 8,
-            "max_artifact_bytes": 1024,
-            "max_artifacts": 2,
-            "max_run_artifact_bytes": 2048,
-            "max_total_artifact_bytes": 4096,
-            "max_log_read_bytes": max_log_read_bytes,
-            "max_requests": 64,
-            "max_events_per_run": 8,
-            "max_state_bytes": 4_194_304
-        }
-    });
-    let profile: ServiceProfile = serde_json::from_value(profile_val)
-        .map_err(|err| format!("bench ServiceProfile decode failed: {err}"))?;
-    Ok((profile, revision.to_string()))
+    )
 }
 
 fn open_bench_engine(
     profile: &ServiceProfile,
     shared: Arc<Mutex<BenchPortState>>,
 ) -> Result<Engine, String> {
-    let project = profile
-        .projects
-        .first()
-        .ok_or_else(|| String::from("bench ServiceProfile missing project"))?;
-    let capability = project.execution_capabilities(profile.bounds.max_runs)?;
-    let mut ports: BTreeMap<String, Box<dyn WorkflowPort + Send>> = BTreeMap::new();
-    ports.insert(
-        project.id.clone(),
+    open_single_project_engine(profile, |capability| {
         Box::new(BenchWorkflowPort {
             profile: capability,
             shared,
-        }),
-    );
-    Engine::open_with_ports(profile.clone(), ports)
+        })
+    })
 }
 
 struct ActiveBenchRun {

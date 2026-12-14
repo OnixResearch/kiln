@@ -7,6 +7,7 @@
 pub mod diff;
 mod diff_sqlite;
 pub mod failure_trace;
+pub mod fixture;
 pub mod rng;
 pub mod runner;
 pub mod workflow_lifecycle;

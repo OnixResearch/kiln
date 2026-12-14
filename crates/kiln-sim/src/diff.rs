@@ -711,6 +711,61 @@ fn perturb_engine_output(
     Ok(output)
 }
 
+struct EngineParitySpec<'a, S, O> {
+    name: &'static str,
+    args_domain: &'static [u8],
+    init_domain: &'static [u8],
+    init_salt: Option<&'a [u8]>,
+    execute_left: fn(&S) -> Result<O, String>,
+    execute_right: fn(&S) -> Result<O, String>,
+    normalize: fn(&O) -> Result<EngineNormalizedOutput, String>,
+}
+
+fn evaluate_engine_scenario<S: Serialize, O>(
+    seed: u64,
+    scenario: &S,
+    spec: &EngineParitySpec<'_, S, O>,
+    perturb_right: bool,
+) -> Result<EvaluatedPair, String> {
+    let args_bytes =
+        serde_json::to_vec(scenario).map_err(|err| format!("scenario encode failed: {err}"))?;
+    let arguments = derive_id(spec.args_domain, &[&args_bytes])?;
+    let seed_bytes = seed.to_le_bytes();
+    let initial_state = match spec.init_salt {
+        Some(salt) => derive_id(spec.init_domain, &[salt, &seed_bytes])?,
+        None => derive_id(spec.init_domain, &[&seed_bytes])?,
+    };
+    let left = (spec.normalize)(&(spec.execute_left)(scenario)?)?;
+    let normalized_right = (spec.normalize)(&(spec.execute_right)(scenario)?)?;
+    let right = if perturb_right {
+        perturb_engine_output(spec.name, normalized_right)?
+    } else {
+        normalized_right
+    };
+    evaluate_pure_engine_pair(spec.name, seed, arguments, initial_state, &left, &right)
+}
+
+fn run_engine_parity_spec<S: Serialize, O>(
+    seed: u64,
+    scenario: &S,
+    spec: &EngineParitySpec<'_, S, O>,
+) -> Result<PureEngineParityReport, String> {
+    let evaluated = evaluate_engine_scenario(seed, scenario, spec, false)?;
+    finalize_engine_parity(spec.name, seed, evaluated)
+}
+
+fn detect_engine_divergence_spec<S: Serialize, O>(
+    seed: u64,
+    scenario: &S,
+    spec: &EngineParitySpec<'_, S, O>,
+) -> Result<bool, String> {
+    let evaluated = evaluate_engine_scenario(seed, scenario, spec, true)?;
+    Ok(
+        evaluated.comparison.verdict == ComparisonVerdict::Divergence
+            && evaluated.comparison.mismatch.is_some(),
+    )
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct WorkloadIdentityScenario {
     policy: WorkloadIdentityPolicy,
@@ -992,6 +1047,20 @@ fn normalize_workload_identity(
     })
 }
 
+fn workload_identity_spec<'a>(
+    scenario: &'a WorkloadIdentityScenario,
+) -> EngineParitySpec<'a, WorkloadIdentityScenario, WorkloadIdentityOutcome> {
+    EngineParitySpec {
+        name: "workload_identity",
+        args_domain: b"kiln-sim.workload-identity.args.v2",
+        init_domain: b"kiln-sim.workload-identity.init.v2",
+        init_salt: Some(scenario.policy.issuer_url.as_bytes()),
+        execute_left: execute_workload_identity,
+        execute_right: execute_workload_identity_sqlite_verified,
+        normalize: normalize_workload_identity,
+    }
+}
+
 /// Pairwise differential parity check for `kiln_fleet_core::workload_identity`.
 ///
 /// # Errors
@@ -1000,25 +1069,7 @@ pub fn run_workload_identity_differential_parity(
     seed: u64,
 ) -> Result<PureEngineParityReport, String> {
     let scenario = workload_identity_scenario(seed);
-    let args_bytes =
-        serde_json::to_vec(&scenario).map_err(|err| format!("scenario encode failed: {err}"))?;
-    let arguments = derive_id(b"kiln-sim.workload-identity.args.v2", &[&args_bytes])?;
-    let initial_state = derive_id(
-        b"kiln-sim.workload-identity.init.v2",
-        &[scenario.policy.issuer_url.as_bytes(), &seed.to_le_bytes()],
-    )?;
-
-    let left = normalize_workload_identity(&execute_workload_identity(&scenario)?)?;
-    let right = normalize_workload_identity(&execute_workload_identity_sqlite_verified(&scenario)?)?;
-    let evaluated = evaluate_pure_engine_pair(
-        "workload_identity",
-        seed,
-        arguments,
-        initial_state,
-        &left,
-        &right,
-    )?;
-    finalize_engine_parity("workload_identity", seed, evaluated)
+    run_engine_parity_spec(seed, &scenario, &workload_identity_spec(&scenario))
 }
 
 /// Negative parity check verifying divergence detection for `workload_identity`.
@@ -1027,30 +1078,7 @@ pub fn run_workload_identity_differential_parity(
 /// Returns an error string if setup or differential admission fails.
 pub fn detect_workload_identity_synthetic_divergence(seed: u64) -> Result<bool, String> {
     let scenario = workload_identity_scenario(seed);
-    let args_bytes =
-        serde_json::to_vec(&scenario).map_err(|err| format!("scenario encode failed: {err}"))?;
-    let arguments = derive_id(b"kiln-sim.workload-identity.args.v2", &[&args_bytes])?;
-    let initial_state = derive_id(
-        b"kiln-sim.workload-identity.init.v2",
-        &[scenario.policy.issuer_url.as_bytes(), &seed.to_le_bytes()],
-    )?;
-    let left = normalize_workload_identity(&execute_workload_identity(&scenario)?)?;
-    let right = perturb_engine_output(
-        "workload_identity",
-        normalize_workload_identity(&execute_workload_identity_sqlite_verified(&scenario)?)?,
-    )?;
-    let evaluated = evaluate_pure_engine_pair(
-        "workload_identity",
-        seed,
-        arguments,
-        initial_state,
-        &left,
-        &right,
-    )?;
-    Ok(
-        evaluated.comparison.verdict == ComparisonVerdict::Divergence
-            && evaluated.comparison.mismatch.is_some(),
-    )
+    detect_engine_divergence_spec(seed, &scenario, &workload_identity_spec(&scenario))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1410,6 +1438,20 @@ fn normalize_tokens(outcome: &TokensOutcome) -> Result<EngineNormalizedOutput, S
     })
 }
 
+fn tokens_spec<'a>(
+    scenario: &'a TokensScenario,
+) -> EngineParitySpec<'a, TokensScenario, TokensOutcome> {
+    EngineParitySpec {
+        name: "tokens",
+        args_domain: b"kiln-sim.tokens.args.v2",
+        init_domain: b"kiln-sim.tokens.init.v2",
+        init_salt: Some(scenario.repository.as_bytes()),
+        execute_left: execute_tokens_pure,
+        execute_right: execute_tokens_sqlite,
+        normalize: normalize_tokens,
+    }
+}
+
 /// Pairwise differential parity check for `kiln_fleet_core::tokens` vs real
 /// SQLite `Implementer` (`fleet_api_tokens` + `fleet_pr_approvals` with reopen).
 ///
@@ -1417,19 +1459,7 @@ fn normalize_tokens(outcome: &TokensOutcome) -> Result<EngineNormalizedOutput, S
 /// Returns an error string if admission, replay validation, or parity fails.
 pub fn run_tokens_differential_parity(seed: u64) -> Result<PureEngineParityReport, String> {
     let scenario = tokens_scenario(seed);
-    let args_bytes =
-        serde_json::to_vec(&scenario).map_err(|err| format!("scenario encode failed: {err}"))?;
-    let arguments = derive_id(b"kiln-sim.tokens.args.v2", &[&args_bytes])?;
-    let initial_state = derive_id(
-        b"kiln-sim.tokens.init.v2",
-        &[scenario.repository.as_bytes(), &seed.to_le_bytes()],
-    )?;
-
-    let left = normalize_tokens(&execute_tokens_pure(&scenario)?)?;
-    let right = normalize_tokens(&execute_tokens_sqlite(&scenario)?)?;
-    let evaluated =
-        evaluate_pure_engine_pair("tokens", seed, arguments, initial_state, &left, &right)?;
-    finalize_engine_parity("tokens", seed, evaluated)
+    run_engine_parity_spec(seed, &scenario, &tokens_spec(&scenario))
 }
 
 /// Negative parity check verifying divergence detection for `tokens`.
@@ -1438,21 +1468,7 @@ pub fn run_tokens_differential_parity(seed: u64) -> Result<PureEngineParityRepor
 /// Returns an error string if setup or differential admission fails.
 pub fn detect_tokens_synthetic_divergence(seed: u64) -> Result<bool, String> {
     let scenario = tokens_scenario(seed);
-    let args_bytes =
-        serde_json::to_vec(&scenario).map_err(|err| format!("scenario encode failed: {err}"))?;
-    let arguments = derive_id(b"kiln-sim.tokens.args.v2", &[&args_bytes])?;
-    let initial_state = derive_id(
-        b"kiln-sim.tokens.init.v2",
-        &[scenario.repository.as_bytes(), &seed.to_le_bytes()],
-    )?;
-    let left = normalize_tokens(&execute_tokens_pure(&scenario)?)?;
-    let right = perturb_engine_output("tokens", normalize_tokens(&execute_tokens_sqlite(&scenario)?)?)?;
-    let evaluated =
-        evaluate_pure_engine_pair("tokens", seed, arguments, initial_state, &left, &right)?;
-    Ok(
-        evaluated.comparison.verdict == ComparisonVerdict::Divergence
-            && evaluated.comparison.mismatch.is_some(),
-    )
+    detect_engine_divergence_spec(seed, &scenario, &tokens_spec(&scenario))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1706,6 +1722,18 @@ fn normalize_remediation(outcome: &RemediationOutcome) -> Result<EngineNormalize
     })
 }
 
+fn remediation_spec() -> EngineParitySpec<'static, RemediationScenario, RemediationOutcome> {
+    EngineParitySpec {
+        name: "remediation",
+        args_domain: b"kiln-sim.remediation.args.v2",
+        init_domain: b"kiln-sim.remediation.init.v2",
+        init_salt: None,
+        execute_left: execute_remediation_pure,
+        execute_right: execute_remediation_sqlite,
+        normalize: normalize_remediation,
+    }
+}
+
 /// Pairwise differential parity check for `kiln_fleet_core::remediation` vs real
 /// SQLite `Implementer` (`fleet_remediation_attempts` with reopen).
 ///
@@ -1713,16 +1741,7 @@ fn normalize_remediation(outcome: &RemediationOutcome) -> Result<EngineNormalize
 /// Returns an error string if admission, replay validation, or parity fails.
 pub fn run_remediation_differential_parity(seed: u64) -> Result<PureEngineParityReport, String> {
     let scenario = remediation_scenario(seed);
-    let args_bytes =
-        serde_json::to_vec(&scenario).map_err(|err| format!("scenario encode failed: {err}"))?;
-    let arguments = derive_id(b"kiln-sim.remediation.args.v2", &[&args_bytes])?;
-    let initial_state = derive_id(b"kiln-sim.remediation.init.v2", &[&seed.to_le_bytes()])?;
-
-    let left = normalize_remediation(&execute_remediation_pure(&scenario)?)?;
-    let right = normalize_remediation(&execute_remediation_sqlite(&scenario)?)?;
-    let evaluated =
-        evaluate_pure_engine_pair("remediation", seed, arguments, initial_state, &left, &right)?;
-    finalize_engine_parity("remediation", seed, evaluated)
+    run_engine_parity_spec(seed, &scenario, &remediation_spec())
 }
 
 /// Negative parity check verifying divergence detection for `remediation`.
@@ -1731,21 +1750,7 @@ pub fn run_remediation_differential_parity(seed: u64) -> Result<PureEngineParity
 /// Returns an error string if setup or differential admission fails.
 pub fn detect_remediation_synthetic_divergence(seed: u64) -> Result<bool, String> {
     let scenario = remediation_scenario(seed);
-    let args_bytes =
-        serde_json::to_vec(&scenario).map_err(|err| format!("scenario encode failed: {err}"))?;
-    let arguments = derive_id(b"kiln-sim.remediation.args.v2", &[&args_bytes])?;
-    let initial_state = derive_id(b"kiln-sim.remediation.init.v2", &[&seed.to_le_bytes()])?;
-    let left = normalize_remediation(&execute_remediation_pure(&scenario)?)?;
-    let right = perturb_engine_output(
-        "remediation",
-        normalize_remediation(&execute_remediation_sqlite(&scenario)?)?,
-    )?;
-    let evaluated =
-        evaluate_pure_engine_pair("remediation", seed, arguments, initial_state, &left, &right)?;
-    Ok(
-        evaluated.comparison.verdict == ComparisonVerdict::Divergence
-            && evaluated.comparison.mismatch.is_some(),
-    )
+    detect_engine_divergence_spec(seed, &scenario, &remediation_spec())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -2008,6 +2013,20 @@ fn normalize_nix_ci(outcome: &NixCiOutcome) -> Result<EngineNormalizedOutput, St
     })
 }
 
+fn nix_ci_spec<'a>(
+    scenario: &'a NixCiScenario,
+) -> EngineParitySpec<'a, NixCiScenario, NixCiOutcome> {
+    EngineParitySpec {
+        name: "nix_ci",
+        args_domain: b"kiln-sim.nix-ci.args.v2",
+        init_domain: b"kiln-sim.nix-ci.init.v2",
+        init_salt: Some(scenario.policy.repository.as_bytes()),
+        execute_left: execute_nix_ci_pure,
+        execute_right: execute_nix_ci_sqlite,
+        normalize: normalize_nix_ci,
+    }
+}
+
 /// Pairwise differential parity check for `kiln_ci_core::nix_ci` vs real SQLite
 /// `Implementer` (`nix_build_reuse` with reopen).
 ///
@@ -2015,19 +2034,7 @@ fn normalize_nix_ci(outcome: &NixCiOutcome) -> Result<EngineNormalizedOutput, St
 /// Returns an error string if admission, replay validation, or parity fails.
 pub fn run_nix_ci_differential_parity(seed: u64) -> Result<PureEngineParityReport, String> {
     let scenario = nix_ci_scenario(seed);
-    let args_bytes =
-        serde_json::to_vec(&scenario).map_err(|err| format!("scenario encode failed: {err}"))?;
-    let arguments = derive_id(b"kiln-sim.nix-ci.args.v2", &[&args_bytes])?;
-    let initial_state = derive_id(
-        b"kiln-sim.nix-ci.init.v2",
-        &[scenario.policy.repository.as_bytes(), &seed.to_le_bytes()],
-    )?;
-
-    let left = normalize_nix_ci(&execute_nix_ci_pure(&scenario)?)?;
-    let right = normalize_nix_ci(&execute_nix_ci_sqlite(&scenario)?)?;
-    let evaluated =
-        evaluate_pure_engine_pair("nix_ci", seed, arguments, initial_state, &left, &right)?;
-    finalize_engine_parity("nix_ci", seed, evaluated)
+    run_engine_parity_spec(seed, &scenario, &nix_ci_spec(&scenario))
 }
 
 /// Negative parity check verifying divergence detection for `nix_ci`.
@@ -2036,21 +2043,7 @@ pub fn run_nix_ci_differential_parity(seed: u64) -> Result<PureEngineParityRepor
 /// Returns an error string if setup or differential admission fails.
 pub fn detect_nix_ci_synthetic_divergence(seed: u64) -> Result<bool, String> {
     let scenario = nix_ci_scenario(seed);
-    let args_bytes =
-        serde_json::to_vec(&scenario).map_err(|err| format!("scenario encode failed: {err}"))?;
-    let arguments = derive_id(b"kiln-sim.nix-ci.args.v2", &[&args_bytes])?;
-    let initial_state = derive_id(
-        b"kiln-sim.nix-ci.init.v2",
-        &[scenario.policy.repository.as_bytes(), &seed.to_le_bytes()],
-    )?;
-    let left = normalize_nix_ci(&execute_nix_ci_pure(&scenario)?)?;
-    let right = perturb_engine_output("nix_ci", normalize_nix_ci(&execute_nix_ci_sqlite(&scenario)?)?)?;
-    let evaluated =
-        evaluate_pure_engine_pair("nix_ci", seed, arguments, initial_state, &left, &right)?;
-    Ok(
-        evaluated.comparison.verdict == ComparisonVerdict::Divergence
-            && evaluated.comparison.mismatch.is_some(),
-    )
+    detect_engine_divergence_spec(seed, &scenario, &nix_ci_spec(&scenario))
 }
 
 #[cfg(test)]

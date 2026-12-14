@@ -1,57 +1,73 @@
+use kiln_review_core::projection::authority::{PathScope, SourceViewOperation};
+use kiln_review_core::projection::materialization::{MaterializationPlan, ProjectedWorkspaceRoute};
+
+struct GrantTarget<'a> {
+    setup: &'a super::access::WorkspaceSetup,
+    store: &'a std::path::Path,
+    plan: &'a MaterializationPlan,
+    route: &'a ProjectedWorkspaceRoute,
+}
+
+fn run_scoped_grants(
+    target: &GrantTarget<'_>,
+    scoped_ops: &[(&str, &[SourceViewOperation])],
+) -> Result<std::path::PathBuf, String> {
+    let mut grants = Vec::with_capacity(scoped_ops.len().saturating_add(1));
+    grants.push((
+        PathScope::root(),
+        vec![SourceViewOperation::PrepareWorkspace],
+    ));
+    for (path, ops) in scoped_ops {
+        let scope = super::harness::ok(PathScope::from_path(path, true).ok_or("path"));
+        grants.push((scope, ops.to_vec()));
+    }
+    target
+        .setup
+        .run_with_grants(target.store, target.plan, target.route, &grants)
+}
+
+fn assert_grants_allowed(target: &GrantTarget<'_>, scoped_ops: &[(&str, &[SourceViewOperation])]) {
+    super::harness::ok(run_scoped_grants(target, scoped_ops));
+}
+
+fn assert_grants_denied(target: &GrantTarget<'_>, scoped_ops: &[(&str, &[SourceViewOperation])]) {
+    let outcome = run_scoped_grants(target, scoped_ops);
+    assert!(
+        outcome
+            .as_ref()
+            .is_err_and(|err| err.contains("credential-denied")),
+        "{outcome:?}"
+    );
+}
+
 pub(super) fn assert_direct_mount_grants(
     setup: &super::access::WorkspaceSetup,
     store: &std::path::Path,
-    plan: &kiln_review_core::projection::materialization::MaterializationPlan,
-    route: &kiln_review_core::projection::materialization::ProjectedWorkspaceRoute,
+    plan: &MaterializationPlan,
+    route: &ProjectedWorkspaceRoute,
 ) {
-    let crates_app = super::harness::ok(
-        kiln_review_core::projection::authority::PathScope::from_path("crates/app", true).ok_or("path"),
-    );
-    super::harness::ok(setup.run_with_grants(
+    let target = GrantTarget {
+        setup,
         store,
         plan,
         route,
-        &[
-            (
-                kiln_review_core::projection::authority::PathScope::root(),
-                vec![kiln_review_core::projection::authority::SourceViewOperation::PrepareWorkspace],
-            ),
-            (
-                crates_app.clone(),
-                vec![
-                    kiln_review_core::projection::authority::SourceViewOperation::ModifySource,
-                    kiln_review_core::projection::authority::SourceViewOperation::CreateSource,
-                ],
-            ),
-        ],
-    ));
-    let dest_only = setup.run_with_grants(
-        store,
-        plan,
-        route,
-        &[
-            (
-                kiln_review_core::projection::authority::PathScope::root(),
-                vec![kiln_review_core::projection::authority::SourceViewOperation::PrepareWorkspace],
-            ),
-            (
-                crates_app,
-                vec![kiln_review_core::projection::authority::SourceViewOperation::ModifySource],
-            ),
-            (
-                super::harness::ok(
-                    kiln_review_core::projection::authority::PathScope::from_path("workspace_app", true)
-                        .ok_or("path"),
-                ),
-                vec![kiln_review_core::projection::authority::SourceViewOperation::CreateSource],
-            ),
-        ],
+    };
+    assert_grants_allowed(
+        &target,
+        &[(
+            "crates/app",
+            &[
+                SourceViewOperation::ModifySource,
+                SourceViewOperation::CreateSource,
+            ],
+        )],
     );
-    assert!(
-        dest_only
-            .as_ref()
-            .is_err_and(|err| err.contains("credential-denied")),
-        "{dest_only:?}"
+    assert_grants_denied(
+        &target,
+        &[
+            ("crates/app", &[SourceViewOperation::ModifySource]),
+            ("workspace_app", &[SourceViewOperation::CreateSource]),
+        ],
     );
 }
 
@@ -62,8 +78,42 @@ pub(super) fn verify_dual_mounts(
     let store_shadow = super::harness::private(setup.root.path().join("store-shadow"));
     let (plan_shadow, route_shadow) = build_dual_plan(setup, &store_shadow, attempt);
     setup.prepare_workspace(&store_shadow, &plan_shadow, &route_shadow.pin);
-    assert_dual_mount_denials(setup, &store_shadow, &plan_shadow, &route_shadow);
-    assert_dual_mount_allowed(setup, &store_shadow, &plan_shadow, &route_shadow);
+    let target = GrantTarget {
+        setup,
+        store: &store_shadow,
+        plan: &plan_shadow,
+        route: &route_shadow,
+    };
+    assert_grants_denied(
+        &target,
+        &[
+            ("shared", &[SourceViewOperation::ModifySource]),
+            ("vendor/shared/sub", &[SourceViewOperation::CreateSource]),
+        ],
+    );
+    assert_grants_denied(
+        &target,
+        &[(
+            "shared",
+            &[
+                SourceViewOperation::ModifySource,
+                SourceViewOperation::CreateSource,
+            ],
+        )],
+    );
+    assert_grants_allowed(
+        &target,
+        &[
+            (
+                "shared",
+                &[
+                    SourceViewOperation::ModifySource,
+                    SourceViewOperation::CreateSource,
+                ],
+            ),
+            ("vendor", &[SourceViewOperation::CreateSource]),
+        ],
+    );
 }
 
 fn dual_mount_definition() -> kiln_review_core::projection::AdmittedDefinition {
@@ -147,104 +197,4 @@ fn build_dual_plan(
         },
     ));
     (plan_shadow, route_shadow)
-}
-
-fn assert_dual_mount_denials(
-    setup: &super::access::WorkspaceSetup,
-    store: &std::path::Path,
-    plan: &kiln_review_core::projection::materialization::MaterializationPlan,
-    route: &kiln_review_core::projection::materialization::ProjectedWorkspaceRoute,
-) {
-    let shared_scope = super::harness::ok(
-        kiln_review_core::projection::authority::PathScope::from_path("shared", true).ok_or("path"),
-    );
-    let vendor_sub = super::harness::ok(
-        kiln_review_core::projection::authority::PathScope::from_path("vendor/shared/sub", true)
-            .ok_or("path"),
-    );
-    let vendor_only = setup.run_with_grants(
-        store,
-        plan,
-        route,
-        &[
-            (
-                kiln_review_core::projection::authority::PathScope::root(),
-                vec![kiln_review_core::projection::authority::SourceViewOperation::PrepareWorkspace],
-            ),
-            (
-                shared_scope.clone(),
-                vec![kiln_review_core::projection::authority::SourceViewOperation::ModifySource],
-            ),
-            (
-                vendor_sub,
-                vec![kiln_review_core::projection::authority::SourceViewOperation::CreateSource],
-            ),
-        ],
-    );
-    assert!(
-        vendor_only
-            .as_ref()
-            .is_err_and(|err| err.contains("credential-denied")),
-        "{vendor_only:?}"
-    );
-    let shared_only = setup.run_with_grants(
-        store,
-        plan,
-        route,
-        &[
-            (
-                kiln_review_core::projection::authority::PathScope::root(),
-                vec![kiln_review_core::projection::authority::SourceViewOperation::PrepareWorkspace],
-            ),
-            (
-                shared_scope,
-                vec![
-                    kiln_review_core::projection::authority::SourceViewOperation::ModifySource,
-                    kiln_review_core::projection::authority::SourceViewOperation::CreateSource,
-                ],
-            ),
-        ],
-    );
-    assert!(
-        shared_only
-            .as_ref()
-            .is_err_and(|err| err.contains("credential-denied")),
-        "{shared_only:?}"
-    );
-}
-
-fn assert_dual_mount_allowed(
-    setup: &super::access::WorkspaceSetup,
-    store: &std::path::Path,
-    plan: &kiln_review_core::projection::materialization::MaterializationPlan,
-    route: &kiln_review_core::projection::materialization::ProjectedWorkspaceRoute,
-) {
-    let shared_scope = super::harness::ok(
-        kiln_review_core::projection::authority::PathScope::from_path("shared", true).ok_or("path"),
-    );
-    let vendor_scope = super::harness::ok(
-        kiln_review_core::projection::authority::PathScope::from_path("vendor", true).ok_or("path"),
-    );
-    super::harness::ok(setup.run_with_grants(
-        store,
-        plan,
-        route,
-        &[
-            (
-                kiln_review_core::projection::authority::PathScope::root(),
-                vec![kiln_review_core::projection::authority::SourceViewOperation::PrepareWorkspace],
-            ),
-            (
-                shared_scope,
-                vec![
-                    kiln_review_core::projection::authority::SourceViewOperation::ModifySource,
-                    kiln_review_core::projection::authority::SourceViewOperation::CreateSource,
-                ],
-            ),
-            (
-                vendor_scope,
-                vec![kiln_review_core::projection::authority::SourceViewOperation::CreateSource],
-            ),
-        ],
-    ));
 }

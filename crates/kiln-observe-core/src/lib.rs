@@ -25,7 +25,8 @@ mod review_tests;
 mod tests;
 
 pub use conformance::{
-    ConformanceManifest, REQUIRED_NEGATIVE_CASES, REQUIRED_POSITIVE_CASES, admit_conformance,
+    ConformanceManifest, ConformanceViolation, REQUIRED_NEGATIVE_CASES, REQUIRED_POSITIVE_CASES,
+    admit_conformance, validate_conformance_manifest,
 };
 pub use model::{
     AttemptDetailView, AttemptSummaryView, EventPageInfo, EventProjection, EventRecordView,

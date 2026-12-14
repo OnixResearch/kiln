@@ -1,13 +1,4 @@
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct DispatchCursor {
-    pub(super) version: u8,
-    pub(super) snapshot: u64,
-    pub(super) ordinal: u64,
-    pub(super) id: String,
-    pub(super) query: String,
-    pub(super) order: String,
-}
+pub(super) type DispatchCursor = crate::engine::api::SnapshotCursor;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,51 +18,6 @@ pub(super) struct RollupPageQuery<'a> {
     pub(super) limit: usize,
     pub(super) fingerprint: String,
     pub(super) cursor: Option<RollupCursor>,
-}
-
-pub(super) fn normalize_outcome_filter(raw: &str) -> Option<&'static str> {
-    match raw {
-        "DomainFailure" => Some("domain_failure"),
-        "TimedOut" => Some("timed_out"),
-        "ProviderError" => Some("provider_error"),
-        _ => match raw.to_ascii_lowercase().as_str() {
-            "pending" => Some("pending"),
-            "success" => Some("success"),
-            "domain_failure" => Some("domain_failure"),
-            "denied" => Some("denied"),
-            "cancelled" => Some("cancelled"),
-            "timed_out" => Some("timed_out"),
-            "provider_error" => Some("provider_error"),
-            "unknown" => Some("unknown"),
-            _ => None,
-        },
-    }
-}
-
-pub(super) fn outcome_name(outcome: kiln_ci_core::domain::Outcome) -> &'static str {
-    match outcome {
-        kiln_ci_core::domain::Outcome::Pending => "pending",
-        kiln_ci_core::domain::Outcome::Success => "success",
-        kiln_ci_core::domain::Outcome::DomainFailure => "domain_failure",
-        kiln_ci_core::domain::Outcome::Denied => "denied",
-        kiln_ci_core::domain::Outcome::Cancelled => "cancelled",
-        kiln_ci_core::domain::Outcome::TimedOut => "timed_out",
-        kiln_ci_core::domain::Outcome::ProviderError => "provider_error",
-        kiln_ci_core::domain::Outcome::Unknown => "unknown",
-    }
-}
-
-fn decode_query_values<'a>(
-    params: &std::collections::BTreeMap<&'a str, &str>,
-) -> Result<std::collections::BTreeMap<&'a str, String>, ()> {
-    params
-        .iter()
-        .filter(|(key, _)| **key != "cursor")
-        .map(|(key, value)| match crate::engine::api::decoded(value) {
-            Ok(v) if v.len() <= 256 && !v.bytes().any(|b| b.is_ascii_control()) => Ok((*key, v)),
-            Ok(_) | Err(()) => Err(()),
-        })
-        .collect()
 }
 
 fn parse_rollup_status(raw: Option<&str>) -> Result<Option<&'static str>, ()> {
@@ -94,11 +40,7 @@ fn decode_rollup_cursor(
     order: &str,
     valid_anchor: impl Fn(&RollupCursor) -> bool,
 ) -> Option<RollupCursor> {
-    let decoded_bytes =
-        base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, raw)
-            .ok()
-            .filter(|v| v.len() <= 4096)?;
-    let cursor: RollupCursor = serde_json::from_slice(&decoded_bytes).ok()?;
+    let cursor: RollupCursor = crate::engine::api::decode_base64_cursor(raw)?;
     if cursor.version != 1
         || cursor.subject_kind != subject.0
         || cursor.subject_id != subject.1
@@ -123,7 +65,7 @@ pub(super) fn parse_rollup_query<'a>(
     {
         return Ok(Err(crate::engine::api::error(400, "query_invalid")?));
     }
-    let Ok(values) = decode_query_values(params) else {
+    let Ok(values) = crate::engine::api::decode_non_cursor_params(params, 256) else {
         return Ok(Err(crate::engine::api::error(400, "query_invalid")?));
     };
     let order = match values.get("order").map(String::as_str) {
@@ -210,14 +152,7 @@ pub(super) fn paginate_targets(
                     query: query.fingerprint.clone(),
                     order: query.order.to_owned(),
                 };
-                serde_json::to_vec(&c)
-                    .map(|bytes| {
-                        base64::Engine::encode(
-                            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-                            bytes,
-                        )
-                    })
-                    .map_err(|_| "rollup cursor encoding failed".to_owned())
+                crate::engine::api::encode_base64_cursor(&c, "rollup cursor encoding failed")
             })
             .transpose()?
     } else {

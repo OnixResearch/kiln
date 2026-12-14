@@ -1,8 +1,7 @@
-use std::collections::BTreeSet;
+use kiln_adapter_http_observe::admit_observe_conformance;
+use kiln_observe_core::ConformanceManifest;
 
-use serde::{Deserialize, Serialize};
-
-use crate::{ObserveError, ObserveResult};
+use crate::ObserveResult;
 
 pub const REQUIRED_POSITIVE_CASES: &[&str] = &[
     "state_summary",
@@ -31,54 +30,15 @@ pub const REQUIRED_NEGATIVE_CASES: &[&str] = &[
     "authority_promotion",
 ];
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct IrohConformanceManifest {
-    pub positive: Vec<String>,
-    pub negative: Vec<String>,
-}
+pub type IrohConformanceManifest = ConformanceManifest;
 
 // r[impl kiln.observe.iroh.conformance]
 // r[impl kiln.observe.iroh.conformance.scenario.fixture_missing]
 pub fn admit_iroh_conformance(manifest: &IrohConformanceManifest) -> ObserveResult<()> {
-    for required in REQUIRED_POSITIVE_CASES {
-        if !manifest
-            .positive
-            .iter()
-            .any(|case| case.as_str() == *required)
-        {
-            return Err(ObserveError::new(
-                "missing_positive_case",
-                "Iroh conformance manifest is missing a required positive case",
-            ));
-        }
-    }
-    for required in REQUIRED_NEGATIVE_CASES {
-        if !manifest
-            .negative
-            .iter()
-            .any(|case| case.as_str() == *required)
-        {
-            return Err(ObserveError::new(
-                "missing_negative_case",
-                "Iroh conformance manifest is missing a required negative case",
-            ));
-        }
-    }
-    reject_duplicates(&manifest.positive)?;
-    reject_duplicates(&manifest.negative)?;
-    Ok(())
-}
-
-fn reject_duplicates(cases: &[String]) -> ObserveResult<()> {
-    let mut seen = BTreeSet::new();
-    for case in cases {
-        if !seen.insert(case.as_str()) {
-            return Err(ObserveError::new(
-                "duplicate_case",
-                "Iroh conformance manifest contains a duplicate case",
-            ));
-        }
-    }
-    Ok(())
+    admit_observe_conformance(
+        manifest,
+        REQUIRED_POSITIVE_CASES,
+        REQUIRED_NEGATIVE_CASES,
+        "Iroh conformance manifest",
+    )
 }

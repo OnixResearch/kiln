@@ -1897,33 +1897,29 @@ fn handle_renew_lease(
     }
 }
 
-fn handle_complete_attempt(
+fn reject_if_replayed_trigger(
     world: &mut WorkflowSimWorld,
     item_id: &str,
     trigger_id: &str,
+) -> Option<Vec<WorkflowAction>> {
+    if !world.seen_triggers.contains(trigger_id) {
+        return None;
+    }
+    world.metrics.replayed_triggers_rejected =
+        world.metrics.replayed_triggers_rejected.saturating_add(1);
+    Some(vec![WorkflowAction::RejectAction {
+        item_id: Some(item_id.to_owned()),
+        code: String::from("replayed_trigger_ignored"),
+    }])
+}
+
+fn rebind_item_and_start_gate(
+    world: &mut WorkflowSimWorld,
+    snapshot: &WorkflowItem,
+    item_id: &str,
+    trigger_id: &str,
+    drifted: bool,
 ) -> Vec<WorkflowAction> {
-    if world.seen_triggers.contains(trigger_id) {
-        world.metrics.replayed_triggers_rejected =
-            world.metrics.replayed_triggers_rejected.saturating_add(1);
-        return vec![WorkflowAction::RejectAction {
-            item_id: Some(item_id.to_owned()),
-            code: String::from("replayed_trigger_ignored"),
-        }];
-    }
-    let Some(snapshot) = world.items.get(item_id).cloned() else {
-        return Vec::new();
-    };
-    if !matches!(snapshot.phase, WorkflowPhase::Dispatched { .. }) {
-        return vec![WorkflowAction::RejectAction {
-            item_id: Some(item_id.to_owned()),
-            code: String::from("not_dispatched"),
-        }];
-    }
-
-    world.seen_triggers.insert(trigger_id.to_owned());
-
-    // If the target head moved while executing, invalidate immediately and bind fresh base.
-    let drifted = snapshot.target_base_sha != world.target_head_sha;
     let next_rev = snapshot.revision_seq.saturating_add(1);
     let current_head = world.target_head_sha.clone();
     let new_sha =
@@ -1966,6 +1962,30 @@ fn handle_complete_attempt(
         candidate_sha: new_sha,
         target_base_sha: current_head,
     }]
+}
+
+fn handle_complete_attempt(
+    world: &mut WorkflowSimWorld,
+    item_id: &str,
+    trigger_id: &str,
+) -> Vec<WorkflowAction> {
+    if let Some(rejection) = reject_if_replayed_trigger(world, item_id, trigger_id) {
+        return rejection;
+    }
+    let Some(snapshot) = world.items.get(item_id).cloned() else {
+        return Vec::new();
+    };
+    if !matches!(snapshot.phase, WorkflowPhase::Dispatched { .. }) {
+        return vec![WorkflowAction::RejectAction {
+            item_id: Some(item_id.to_owned()),
+            code: String::from("not_dispatched"),
+        }];
+    }
+
+    world.seen_triggers.insert(trigger_id.to_owned());
+    // If the target head moved while executing, invalidate immediately and bind fresh base.
+    let drifted = snapshot.target_base_sha != world.target_head_sha;
+    rebind_item_and_start_gate(world, &snapshot, item_id, trigger_id, drifted)
 }
 
 fn handle_complete_gate(
@@ -2799,13 +2819,8 @@ fn handle_rebase_from_kickback(
     item_id: &str,
     trigger_id: &str,
 ) -> Vec<WorkflowAction> {
-    if world.seen_triggers.contains(trigger_id) {
-        world.metrics.replayed_triggers_rejected =
-            world.metrics.replayed_triggers_rejected.saturating_add(1);
-        return vec![WorkflowAction::RejectAction {
-            item_id: Some(item_id.to_owned()),
-            code: String::from("replayed_trigger_ignored"),
-        }];
+    if let Some(rejection) = reject_if_replayed_trigger(world, item_id, trigger_id) {
+        return rejection;
     }
     let Some(snapshot) = world.items.get(item_id).cloned() else {
         return Vec::new();
@@ -2830,34 +2845,7 @@ fn handle_rebase_from_kickback(
         return actions;
     }
 
-    let next_rev = snapshot.revision_seq.saturating_add(1);
-    let current_head = world.target_head_sha.clone();
-    let new_sha =
-        compute_candidate_sha(&snapshot.repo, item_id, next_rev, &current_head, trigger_id);
-    let new_set_id = compute_candidate_set_id(
-        &snapshot.repo,
-        &snapshot.target_branch,
-        &new_sha,
-        &current_head,
-        DEFAULT_PIPELINE_REV,
-    );
-    if let Some(item) = world.items.get_mut(item_id) {
-        item.revision_seq = next_rev;
-        item.candidate_sha = new_sha.clone();
-        item.target_base_sha = current_head.clone();
-        item.candidate_set_id = new_set_id.clone();
-        item.gate_verdict = None;
-        item.reviewed = false;
-        item.reviewed_sha = None;
-        item.phase = WorkflowPhase::GateRunning;
-    }
-    world.metrics.gates_started = world.metrics.gates_started.saturating_add(1);
-    vec![WorkflowAction::StartExactRevisionGate {
-        item_id: item_id.to_owned(),
-        candidate_set_id: new_set_id,
-        candidate_sha: new_sha,
-        target_base_sha: current_head,
-    }]
+    rebind_item_and_start_gate(world, &snapshot, item_id, trigger_id, false)
 }
 
 fn handle_abandon_item(world: &mut WorkflowSimWorld, item_id: &str) -> Vec<WorkflowAction> {
@@ -3325,23 +3313,7 @@ fn advance_sim_clock(
 }
 
 fn pick_sim_agent(rng: &mut SimRng) -> FleetAgent {
-    match rng.next_usize(3) {
-        0 => FleetAgent {
-            tool: String::from("omp"),
-            host: String::from("britton-desktop"),
-            session: String::from("wf-sim-1"),
-        },
-        1 => FleetAgent {
-            tool: String::from("codex"),
-            host: String::from("aspen1"),
-            session: String::from("wf-sim-2"),
-        },
-        _ => FleetAgent {
-            tool: String::from("antigravity"),
-            host: String::from("aspen2"),
-            session: String::from("wf-sim-3"),
-        },
-    }
+    crate::fixture::pick_sim_agent(rng, "wf-sim")
 }
 
 fn pick_next_event(

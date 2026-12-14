@@ -15,17 +15,8 @@ fn parse_dispatch_query(
     {
         return Ok(Err(crate::engine::api::error(400, "query_invalid")?));
     }
-    let values = match params
-        .iter()
-        .filter(|(key, _)| **key != "cursor")
-        .map(|(key, value)| match crate::engine::api::decoded(value) {
-            Ok(v) if v.len() <= 256 && !v.bytes().any(|b| b.is_ascii_control()) => Ok((*key, v)),
-            Ok(_) | Err(()) => Err(()),
-        })
-        .collect::<Result<std::collections::BTreeMap<_, _>, ()>>()
-    {
-        Ok(v) => v,
-        Err(()) => return Ok(Err(crate::engine::api::error(400, "query_invalid")?)),
+    let Ok(values) = crate::engine::api::decode_non_cursor_params(params, 256) else {
+        return Ok(Err(crate::engine::api::error(400, "query_invalid")?));
     };
     let order = match values.get("order").map(String::as_str) {
         None | Some("desc") => "desc",
@@ -46,7 +37,7 @@ fn parse_dispatch_query(
     }
     let outcome_filter = match values.get("outcome").map(String::as_str) {
         None => None,
-        Some(raw) => match super::paging::normalize_outcome_filter(raw) {
+        Some(raw) => match crate::engine::api::normalize_outcome_filter(raw) {
             Some(norm) => Some(norm),
             None => return Ok(Err(crate::engine::api::error(400, "outcome_invalid")?)),
         },
@@ -66,22 +57,11 @@ fn decode_dispatch_cursor(
     query: &DispatchQuery,
     runs: &std::collections::BTreeMap<String, crate::engine::model::RunRecord>,
 ) -> Option<super::paging::DispatchCursor> {
-    let decoded_bytes =
-        base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, raw)
-            .ok()
-            .filter(|v| v.len() <= 4096)?;
-    let cursor: super::paging::DispatchCursor = serde_json::from_slice(&decoded_bytes).ok()?;
-    if cursor.version != 1
-        || cursor.query != query.fingerprint
-        || cursor.order != query.order
-        || cursor.ordinal > cursor.snapshot
-        || runs.get(&cursor.id).is_none_or(|r| {
-            r.ordinal != cursor.ordinal || r.runbook.is_none() || r.fanout_run_id.is_some()
+    crate::engine::api::decode_snapshot_cursor(raw, &query.fingerprint, query.order, |cursor| {
+        runs.get(&cursor.id).is_some_and(|r| {
+            r.ordinal == cursor.ordinal && r.runbook.is_some() && r.fanout_run_id.is_none()
         })
-    {
-        return None;
-    }
-    Some(cursor)
+    })
 }
 
 fn encode_dispatch_cursor(
@@ -89,22 +69,13 @@ fn encode_dispatch_cursor(
     query: &DispatchQuery,
     snapshot: u64,
 ) -> Result<Option<String>, String> {
-    let Some(run) = last else {
-        return Ok(None);
-    };
-    let encoded = serde_json::to_vec(&super::paging::DispatchCursor {
-        version: 1,
+    crate::engine::api::encode_snapshot_cursor(
+        last,
+        &query.fingerprint,
+        query.order,
         snapshot,
-        ordinal: run.ordinal,
-        id: run.id.clone(),
-        query: query.fingerprint.clone(),
-        order: query.order.to_owned(),
-    })
-    .map_err(|_| "dispatch cursor encoding failed")?;
-    Ok(Some(base64::Engine::encode(
-        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-        encoded,
-    )))
+        "dispatch cursor encoding failed",
+    )
 }
 
 fn filter_and_sort_dispatches<'a>(
@@ -125,7 +96,7 @@ fn filter_and_sort_dispatches<'a>(
         .filter(|r| {
             query
                 .outcome_filter
-                .is_none_or(|o| super::paging::outcome_name(r.outcome()) == o)
+                .is_none_or(|o| crate::engine::api::outcome_name(r.outcome()) == o)
         })
         .collect();
     let total = items.len();

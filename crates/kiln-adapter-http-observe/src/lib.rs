@@ -21,7 +21,7 @@ pub use auth::{
 };
 pub use conformance::{
     HttpConformanceManifest, REQUIRED_NEGATIVE_CASES, REQUIRED_POSITIVE_CASES,
-    admit_http_conformance,
+    admit_http_conformance, admit_observe_conformance,
 };
 pub use live::{LiveEventBuffer, LiveFrame, LiveSnapshot, sse_frame};
 pub use profile::{

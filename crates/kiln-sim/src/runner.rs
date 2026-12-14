@@ -122,24 +122,7 @@ fn step_one(
 }
 
 fn pick_agent(rng: &mut SimRng) -> FleetAgent {
-    let idx = rng.next_usize(3);
-    match idx {
-        0 => FleetAgent {
-            tool: String::from("omp"),
-            host: String::from("britton-desktop"),
-            session: String::from("sim-sess-1"),
-        },
-        1 => FleetAgent {
-            tool: String::from("codex"),
-            host: String::from("aspen1"),
-            session: String::from("sim-sess-2"),
-        },
-        _ => FleetAgent {
-            tool: String::from("antigravity"),
-            host: String::from("aspen2"),
-            session: String::from("sim-sess-3"),
-        },
-    }
+    crate::fixture::pick_sim_agent(rng, "sim-sess")
 }
 
 fn pick_scope(world: &SimWorld, rng: &mut SimRng) -> Option<FleetScope> {
