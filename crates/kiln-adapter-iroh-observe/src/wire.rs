@@ -135,26 +135,52 @@ pub fn encode_request(request: &IrohObserveRequest, max_bytes: usize) -> Observe
     encode_value(request, max_bytes)
 }
 
-pub fn decode_request(bytes: &[u8], max_bytes: usize) -> ObserveResult<IrohObserveRequest> {
+struct DecodeSpec {
+    label: &'static str,
+    expected_schema: &'static str,
+    encoding_code: &'static str,
+    schema_code: &'static str,
+}
+
+fn decode_value<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    max_bytes: usize,
+    spec: DecodeSpec,
+    schema_of: impl FnOnce(&T) -> &str,
+) -> ObserveResult<T> {
     if bytes.len() > max_bytes {
         return Err(ObserveError::new(
             "iroh_frame_bound",
-            "Iroh observation request exceeds its byte bound",
+            format!("Iroh observation {} exceeds its byte bound", spec.label),
         ));
     }
-    let request: IrohObserveRequest = serde_json::from_slice(bytes).map_err(|_| {
+    let value: T = serde_json::from_slice(bytes).map_err(|_| {
         ObserveError::new(
-            "iroh_request_encoding",
-            "Iroh observation request is malformed",
+            spec.encoding_code,
+            format!("Iroh observation {} is malformed", spec.label),
         )
     })?;
-    if request.schema != REQUEST_SCHEMA {
+    if schema_of(&value) != spec.expected_schema {
         return Err(ObserveError::new(
-            "iroh_request_schema",
-            "Iroh observation request schema is unsupported",
+            spec.schema_code,
+            format!("Iroh observation {} schema is unsupported", spec.label),
         ));
     }
-    Ok(request)
+    Ok(value)
+}
+
+pub fn decode_request(bytes: &[u8], max_bytes: usize) -> ObserveResult<IrohObserveRequest> {
+    decode_value(
+        bytes,
+        max_bytes,
+        DecodeSpec {
+            label: "request",
+            expected_schema: REQUEST_SCHEMA,
+            encoding_code: "iroh_request_encoding",
+            schema_code: "iroh_request_schema",
+        },
+        |r: &IrohObserveRequest| &r.schema,
+    )
 }
 
 pub fn encode_response(response: &IrohObserveResponse, max_bytes: usize) -> ObserveResult<Vec<u8>> {
@@ -162,24 +188,17 @@ pub fn encode_response(response: &IrohObserveResponse, max_bytes: usize) -> Obse
 }
 
 pub fn decode_response(bytes: &[u8], max_bytes: usize) -> ObserveResult<IrohObserveResponse> {
-    if bytes.len() > max_bytes {
-        return Err(ObserveError::new(
-            "iroh_frame_bound",
-            "Iroh observation response exceeds its byte bound",
-        ));
-    }
-    let response: IrohObserveResponse = serde_json::from_slice(bytes).map_err(|_| {
-        ObserveError::new(
-            "iroh_response_encoding",
-            "Iroh observation response is malformed",
-        )
-    })?;
-    if response.schema != RESPONSE_SCHEMA {
-        return Err(ObserveError::new(
-            "iroh_response_schema",
-            "Iroh observation response schema is unsupported",
-        ));
-    }
+    let response: IrohObserveResponse = decode_value(
+        bytes,
+        max_bytes,
+        DecodeSpec {
+            label: "response",
+            expected_schema: RESPONSE_SCHEMA,
+            encoding_code: "iroh_response_encoding",
+            schema_code: "iroh_response_schema",
+        },
+        |r: &IrohObserveResponse| &r.schema,
+    )?;
     if let IrohResult::Ok { view, payload } = &response.result {
         verify_payload(view, payload.as_ref())?;
     }

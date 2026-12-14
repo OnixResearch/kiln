@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 use std::ops::Deref;
 
-use kiln_types::ExternalRef;
 use kiln_provider_api::PortResult;
+use kiln_types::ExternalRef;
 use serde::{Deserialize, Serialize};
 
 use crate::status::profile::{

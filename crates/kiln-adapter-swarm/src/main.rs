@@ -35,9 +35,9 @@ fn run() -> Result<(), String> {
     let client = SwarmClient::new(config)?;
     match command.as_str() {
         "read" => {
-            let since = optional_u64(&flags, "--since")?;
-            let limit =
-                optional_usize(&flags, "--limit")?.unwrap_or_else(|| client.config().read_limit);
+            let since = optional_number::<u64>(&flags, "--since")?;
+            let limit = optional_number::<usize>(&flags, "--limit")?
+                .unwrap_or_else(|| client.config().read_limit);
             let articles = client
                 .read(since, limit)
                 .map_err(|failure| failure.detail)?;
@@ -87,11 +87,11 @@ fn load_config(flags: &BTreeMap<String, String>) -> Result<SwarmConfig, String> 
             .cloned()
             .unwrap_or_else(|| kiln_adapter_swarm::config::DEFAULT_GROUP.to_owned()),
         from: required(flags, "--from")?.to_owned(),
-        timeout_ms: optional_u64(flags, "--timeout-ms")?
+        timeout_ms: optional_number::<u64>(flags, "--timeout-ms")?
             .unwrap_or(kiln_adapter_swarm::config::DEFAULT_TIMEOUT_MS),
-        read_limit: optional_usize(flags, "--read-limit")?
+        read_limit: optional_number::<usize>(flags, "--read-limit")?
             .unwrap_or(kiln_adapter_swarm::config::DEFAULT_READ_LIMIT),
-        max_output_bytes: optional_usize(flags, "--max-output-bytes")?
+        max_output_bytes: optional_number::<usize>(flags, "--max-output-bytes")?
             .unwrap_or(kiln_adapter_swarm::config::DEFAULT_MAX_OUTPUT_BYTES),
         no_relays: !flags.contains_key("--relays"),
         environment: BTreeMap::new(),
@@ -120,23 +120,15 @@ fn required<'a>(flags: &'a BTreeMap<String, String>, name: &str) -> Result<&'a s
         .ok_or_else(|| format!("{name} is required"))
 }
 
-fn optional_u64(flags: &BTreeMap<String, String>, name: &str) -> Result<Option<u64>, String> {
+fn optional_number<T: std::str::FromStr>(
+    flags: &BTreeMap<String, String>,
+    name: &str,
+) -> Result<Option<T>, String> {
     flags
         .get(name)
         .map(|value| {
             value
-                .parse::<u64>()
-                .map_err(|_| format!("{name} must be a number"))
-        })
-        .transpose()
-}
-
-fn optional_usize(flags: &BTreeMap<String, String>, name: &str) -> Result<Option<usize>, String> {
-    flags
-        .get(name)
-        .map(|value| {
-            value
-                .parse::<usize>()
+                .parse::<T>()
                 .map_err(|_| format!("{name} must be a number"))
         })
         .transpose()

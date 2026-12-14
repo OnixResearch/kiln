@@ -10,9 +10,7 @@ struct SyncContext<'a> {
 }
 
 fn has_valid_changes_dir(checkout: &std::path::Path) -> bool {
-    let changes_dir = checkout.join(".cairn").join("changes");
-    std::fs::symlink_metadata(&changes_dir)
-        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+    crate::base::is_non_symlink_dir(&checkout.join(".cairn").join("changes"))
 }
 
 #[derive(Clone, Copy, Debug)]

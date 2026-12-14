@@ -75,7 +75,7 @@ impl super::host::AcpServer {
         );
         self.emit_agent_text(session_id, summary_text, outbound);
 
-        super::prompt::end_turn_reply(id)
+        stop_reason_reply(id, kiln_fleet_core::acp::AcpStopReason::EndTurn)
     }
 
     fn check_authorization(
@@ -90,11 +90,9 @@ impl super::host::AcpServer {
         let decision = match self.machine.sessions.get(session_id) {
             Some(session) => {
                 if session.cancelled {
-                    return Some(kiln_fleet_core::acp::jsonrpc_result(
+                    return Some(stop_reason_reply(
                         id,
-                        serde_json::json!({
-                            "stopReason": kiln_fleet_core::acp::AcpStopReason::Cancelled,
-                        }),
+                        kiln_fleet_core::acp::AcpStopReason::Cancelled,
                     ));
                 }
                 session.authorize_rpc(spec, &req.tool_name, should_require_perm)
@@ -111,7 +109,10 @@ impl super::host::AcpServer {
         match decision {
             kiln_fleet_core::acp::AcpPermissionDecision::Refuse { reason } => {
                 self.emit_agent_text(session_id, format!("Refused: {reason}"), outbound);
-                Some(refusal_reply(id))
+                Some(stop_reason_reply(
+                    id,
+                    kiln_fleet_core::acp::AcpStopReason::Refusal,
+                ))
             }
             kiln_fleet_core::acp::AcpPermissionDecision::RequestPermission {
                 title: perm_title,
@@ -124,7 +125,10 @@ impl super::host::AcpServer {
                     ),
                     outbound,
                 );
-                Some(refusal_reply(id))
+                Some(stop_reason_reply(
+                    id,
+                    kiln_fleet_core::acp::AcpStopReason::Refusal,
+                ))
             }
             kiln_fleet_core::acp::AcpPermissionDecision::Allow => None,
         }
@@ -188,9 +192,9 @@ fn summarize_mcp_outcome(
     }
 }
 
-fn refusal_reply(id: &serde_json::Value) -> serde_json::Value {
-    kiln_fleet_core::acp::jsonrpc_result(
-        id,
-        serde_json::json!({ "stopReason": kiln_fleet_core::acp::AcpStopReason::Refusal }),
-    )
+pub(super) fn stop_reason_reply(
+    id: &serde_json::Value,
+    reason: kiln_fleet_core::acp::AcpStopReason,
+) -> serde_json::Value {
+    kiln_fleet_core::acp::jsonrpc_result(id, serde_json::json!({ "stopReason": reason }))
 }

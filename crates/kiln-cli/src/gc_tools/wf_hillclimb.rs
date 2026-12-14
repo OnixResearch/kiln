@@ -112,10 +112,11 @@ pub fn hillclimb_init(
         }
     };
 
-    let wt_raw = match serde_json::from_str::<Value>(&wt_out)
-        .ok()
-        .and_then(|v| v.get("worktree_path").and_then(Value::as_str).map(str::to_owned))
-    {
+    let wt_raw = match serde_json::from_str::<Value>(&wt_out).ok().and_then(|v| {
+        v.get("worktree_path")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }) {
         Some(p) => p,
         None => {
             eprintln!("ERROR: missing worktree_path in onix-worktree-gc output");
@@ -288,7 +289,11 @@ pub fn hillclimb_post(raw_stdin: &str) -> i32 {
         }
     };
 
-    let wt = PathBuf::from(run.get("worktree_path").and_then(Value::as_str).unwrap_or(""));
+    let wt = PathBuf::from(
+        run.get("worktree_path")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    );
     let kiln_dir = PathBuf::from(run.get("kiln_dir").and_then(Value::as_str).unwrap_or(""));
     let base_commit = run.get("base_commit").and_then(Value::as_str).unwrap_or("");
     let vein_bin = run.get("vein_bin").and_then(Value::as_str).unwrap_or("");
@@ -334,18 +339,30 @@ pub fn hillclimb_post(raw_stdin: &str) -> i32 {
         if !is_non_symlink_file(&hyp_path) {
             set_fail(&mut fail_trigger, "hypothesis_missing");
         } else {
-            match fs::read(&hyp_path).ok().and_then(|b| String::from_utf8(b).ok()) {
+            match fs::read(&hyp_path)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+            {
                 None => set_fail(&mut fail_trigger, "hypothesis_invalid_utf8"),
                 Some(raw_h) => {
                     let h = raw_h.strip_suffix('\n').unwrap_or(&raw_h);
                     if h.is_empty() || h.trim().is_empty() {
                         set_fail(&mut fail_trigger, "hypothesis_empty");
                     } else if h.starts_with([' ', '\t']) || h.ends_with([' ', '\t']) {
-                        set_fail(&mut fail_trigger, "hypothesis_leading_or_trailing_whitespace");
+                        set_fail(
+                            &mut fail_trigger,
+                            "hypothesis_leading_or_trailing_whitespace",
+                        );
                     } else if h.chars().any(|ch| {
                         matches!(
                             ch,
-                            '\n' | '\r' | '\t' | '\0' | '\x0b' | '\x0c' | '\u{0085}' | '\u{2028}'
+                            '\n' | '\r'
+                                | '\t'
+                                | '\0'
+                                | '\x0b'
+                                | '\x0c'
+                                | '\u{0085}'
+                                | '\u{2028}'
                                 | '\u{2029}'
                         )
                     }) {
@@ -370,7 +387,11 @@ pub fn hillclimb_post(raw_stdin: &str) -> i32 {
 
     let mut changed_files: Vec<String> = Vec::new();
     if fail_trigger.is_empty() {
-        match run_cmd_raw("git", &["status", "--porcelain=v1", "-z", "-uall"], Some(&wt)) {
+        match run_cmd_raw(
+            "git",
+            &["status", "--porcelain=v1", "-z", "-uall"],
+            Some(&wt),
+        ) {
             Ok((0, raw_out, _)) => match parse_untracked_porcelain_z(&raw_out) {
                 Ok(untracked) => {
                     if !untracked.is_empty() {
@@ -391,7 +412,11 @@ pub fn hillclimb_post(raw_stdin: &str) -> i32 {
     }
 
     if fail_trigger.is_empty() {
-        match run_cmd_raw("git", &["diff", "--name-status", "-z", base_commit, "--"], Some(&wt)) {
+        match run_cmd_raw(
+            "git",
+            &["diff", "--name-status", "-z", base_commit, "--"],
+            Some(&wt),
+        ) {
             Ok((0, raw_out, _)) => match parse_name_status_z(&raw_out) {
                 Ok(paths) => {
                     changed_files = paths
@@ -571,7 +596,11 @@ pub fn hillclimb_post(raw_stdin: &str) -> i32 {
     }
 
     if fail_trigger.is_empty() {
-        match run_cmd_raw("git", &["status", "--porcelain=v1", "-z", "-uall"], Some(&wt)) {
+        match run_cmd_raw(
+            "git",
+            &["status", "--porcelain=v1", "-z", "-uall"],
+            Some(&wt),
+        ) {
             Ok((0, raw_out, _)) => match parse_untracked_porcelain_z(&raw_out) {
                 Ok(untracked_post) if !untracked_post.is_empty() => {
                     set_fail(&mut fail_trigger, "post_test_untracked_files_created");
@@ -656,7 +685,10 @@ pub fn hillclimb_enforce(raw_stdin: &str) -> i32 {
     };
 
     let kiln_dir = PathBuf::from(run.get("kiln_dir").and_then(Value::as_str).unwrap_or(""));
-    let wt_str = run.get("worktree_path").and_then(Value::as_str).unwrap_or("");
+    let wt_str = run
+        .get("worktree_path")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let allocated_wts: BTreeSet<String> = run
         .get("allocated_worktrees")
         .and_then(Value::as_array)
@@ -669,7 +701,11 @@ pub fn hillclimb_enforce(raw_stdin: &str) -> i32 {
         .unwrap_or_default();
     let base_commit = run.get("base_commit").and_then(Value::as_str).unwrap_or("");
     let run_id = run.get("run_id").and_then(Value::as_str).unwrap_or("");
-    let decisions_tsv = PathBuf::from(run.get("decisions_tsv").and_then(Value::as_str).unwrap_or(""));
+    let decisions_tsv = PathBuf::from(
+        run.get("decisions_tsv")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    );
     let run_decisions_tsv = PathBuf::from(
         run.get("run_decisions_tsv")
             .and_then(Value::as_str)
@@ -735,7 +771,10 @@ pub fn hillclimb_enforce(raw_stdin: &str) -> i32 {
 
         let mut can_promote = false;
         let patch_p = PathBuf::from(gate.get("patch_path").and_then(Value::as_str).unwrap_or(""));
-        let expected_patch_sha = gate.get("patch_sha256").and_then(Value::as_str).unwrap_or("");
+        let expected_patch_sha = gate
+            .get("patch_sha256")
+            .and_then(Value::as_str)
+            .unwrap_or("");
 
         if gate.get("gate_pass").and_then(Value::as_bool) == Some(true) && fail_trigger.is_empty() {
             let op_head = run_cmd_capture("git", &["rev-parse", "HEAD"], Some(&kiln_dir));
@@ -759,12 +798,37 @@ pub fn hillclimb_enforce(raw_stdin: &str) -> i32 {
         }
 
         let cmp_str = run_dir.join("compare.json").to_string_lossy().into_owned();
-        let pg_str = run_dir.join("post-gate.json").to_string_lossy().into_owned();
+        let pg_str = run_dir
+            .join("post-gate.json")
+            .to_string_lossy()
+            .into_owned();
 
         if can_promote {
-            let a1 = run_decision_cli(&["append", &rdt_s, "hillclimb", "kept", &hypothesis, &cmp_str, "kept"]);
-            let v1 = run_decision_cli(&["validate", &rdt_s, "--require-decisions", "--run-id", run_id]);
-            let a2 = run_decision_cli(&["append", &dt_s, "hillclimb", "kept", &hypothesis, &cmp_str, "kept"]);
+            let a1 = run_decision_cli(&[
+                "append",
+                &rdt_s,
+                "hillclimb",
+                "kept",
+                &hypothesis,
+                &cmp_str,
+                "kept",
+            ]);
+            let v1 = run_decision_cli(&[
+                "validate",
+                &rdt_s,
+                "--require-decisions",
+                "--run-id",
+                run_id,
+            ]);
+            let a2 = run_decision_cli(&[
+                "append",
+                &dt_s,
+                "hillclimb",
+                "kept",
+                &hypothesis,
+                &cmp_str,
+                "kept",
+            ]);
             let v2 = run_decision_cli(&["validate", &dt_s, "--require-decisions"]);
             if !(a1 && v1 && a2 && v2) {
                 fail_trigger = String::from("decision_log_record_failed");
@@ -779,8 +843,24 @@ pub fn hillclimb_enforce(raw_stdin: &str) -> i32 {
                 fail_trigger = String::from("operator_apply_failed");
                 let why = format!("{hypothesis} (trigger: {fail_trigger})");
                 let res_tag = format!("reverted:{fail_trigger}");
-                let _ = run_decision_cli(&["append", &rdt_s, "hillclimb", "reverted", &why, &pg_str, &res_tag]);
-                let _ = run_decision_cli(&["append", &dt_s, "hillclimb", "reverted", &why, &pg_str, &res_tag]);
+                let _ = run_decision_cli(&[
+                    "append",
+                    &rdt_s,
+                    "hillclimb",
+                    "reverted",
+                    &why,
+                    &pg_str,
+                    &res_tag,
+                ]);
+                let _ = run_decision_cli(&[
+                    "append",
+                    &dt_s,
+                    "hillclimb",
+                    "reverted",
+                    &why,
+                    &pg_str,
+                    &res_tag,
+                ]);
                 can_promote = false;
             }
         }
@@ -802,9 +882,31 @@ pub fn hillclimb_enforce(raw_stdin: &str) -> i32 {
             if trigger != "operator_apply_failed" {
                 let why = format!("{hypothesis} (trigger: {trigger})");
                 let res_tag = format!("reverted:{trigger}");
-                let _ = run_decision_cli(&["append", &rdt_s, "hillclimb", "reverted", &why, &pg_str, &res_tag]);
-                let _ = run_decision_cli(&["validate", &rdt_s, "--require-decisions", "--run-id", run_id]);
-                let _ = run_decision_cli(&["append", &dt_s, "hillclimb", "reverted", &why, &pg_str, &res_tag]);
+                let _ = run_decision_cli(&[
+                    "append",
+                    &rdt_s,
+                    "hillclimb",
+                    "reverted",
+                    &why,
+                    &pg_str,
+                    &res_tag,
+                ]);
+                let _ = run_decision_cli(&[
+                    "validate",
+                    &rdt_s,
+                    "--require-decisions",
+                    "--run-id",
+                    run_id,
+                ]);
+                let _ = run_decision_cli(&[
+                    "append",
+                    &dt_s,
+                    "hillclimb",
+                    "reverted",
+                    &why,
+                    &pg_str,
+                    &res_tag,
+                ]);
                 let _ = run_decision_cli(&["validate", &dt_s, "--require-decisions"]);
             }
             verdict = "HILLCLIMB_VERDICT=REVERTED";

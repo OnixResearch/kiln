@@ -260,6 +260,5 @@ impl core::fmt::Debug for AuthoritySelection {
 }
 
 pub(super) fn hash_authority_text(hasher: &mut blake3::Hasher, value: &str) {
-    hasher.update(&(value.len() as u64).to_be_bytes());
-    hasher.update(value.as_bytes());
+    kiln_ci_core::preview::update_len_prefixed_be(hasher, value.as_bytes());
 }

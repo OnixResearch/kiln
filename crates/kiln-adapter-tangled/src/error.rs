@@ -121,5 +121,15 @@ pub(crate) fn retryable(code: &str, message: &str) -> PortFailure {
 }
 
 pub(crate) fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(kiln_types::Diagnostic::new(code, field, message))
+    PortFailure::domain(code, field, message)
+}
+
+pub(crate) fn encode_identity<T: serde::Serialize>(
+    value: &T,
+    max_bytes: usize,
+    on_err: impl FnOnce() -> Rejection,
+) -> TangledResult<kiln_types::ContentId> {
+    kiln_codec::encode_and_identify(value, max_bytes)
+        .map(|(_, identity)| identity)
+        .map_err(|_| on_err())
 }

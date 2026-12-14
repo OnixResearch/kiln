@@ -4,10 +4,10 @@
 /// Domain of the `H` identity of a web automation schedule.
 const SCHEDULE_IDENTITY_DOMAIN: &str = "kiln.web-automation.schedule.v1";
 
-fn branch_matches(patterns: &[String], branch: &str) -> bool {
+fn ref_matches(patterns: &[String], reference: &str) -> bool {
     patterns
         .iter()
-        .any(|pattern| kiln_ci_core::paths::matches(pattern, branch))
+        .any(|pattern| kiln_ci_core::paths::matches(pattern, reference))
 }
 
 // r[impl kiln.triggers.filter]
@@ -49,13 +49,13 @@ pub(crate) fn admit_trigger(p: &super::TriggerProfile) -> Result<(), String> {
         }
         if let Some(tag) = tag
             && !p.filter.tags.is_empty()
-            && !tag_matches(&p.filter.tags, tag)
+            && !ref_matches(&p.filter.tags, tag)
         {
             return Err(invalid("tag filters never admit the bound tag reference"));
         }
         if let Some(branch) = branch
             && !p.filter.branches.is_empty()
-            && !branch_matches(&p.filter.branches, branch)
+            && !ref_matches(&p.filter.branches, branch)
         {
             return Err(invalid("branch filters never admit the bound reference"));
         }
@@ -66,18 +66,12 @@ pub(crate) fn admit_trigger(p: &super::TriggerProfile) -> Result<(), String> {
     Ok(())
 }
 
-fn tag_matches(patterns: &[String], tag: &str) -> bool {
-    patterns
-        .iter()
-        .any(|pattern| kiln_ci_core::paths::matches(pattern, tag))
-}
-
 /// Whether a registration admits a pull request into `base`: its exact
 /// `pull_request_base`, or, when that is absent, any base its `branches` match.
 pub(crate) fn base_admitted(p: &super::TriggerProfile, base: &str) -> bool {
     match &p.pull_request_base {
         Some(exact) => exact == base,
-        None => !p.filter.branches.is_empty() && branch_matches(&p.filter.branches, base),
+        None => !p.filter.branches.is_empty() && ref_matches(&p.filter.branches, base),
     }
 }
 

@@ -91,5 +91,5 @@ pub(super) fn restored(ledger: &super::AttemptLedger) -> super::AttemptLedger {
 }
 
 pub(super) fn code<T>(result: crate::types::CoreResult<T>) -> alloc::string::String {
-    result.err().map(|error| error.code).unwrap_or_default()
+    crate::test_support::err_code(result).unwrap_or_default()
 }

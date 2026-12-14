@@ -220,10 +220,7 @@ fn native_create_add_remove_and_stale_refusal() {
     );
     assert_eq!(status, 200, "{created}");
     assert_eq!(*at(&created, "/outcome"), "applied", "{created}");
-    assert_eq!(
-        *at(&created, "/provider/result/command"),
-        "change_create"
-    );
+    assert_eq!(*at(&created, "/provider/result/command"), "change_create");
     assert_eq!(*at(&created, "/snapshot/change/name"), "alpha");
     assert_ne!(
         at(&created, "/snapshot/revision"),
@@ -250,15 +247,15 @@ fn native_create_add_remove_and_stale_refusal() {
         "## Why\n\nA separate author changed these bytes.\n",
     ));
     let add = json!({"type": "add_dependency", "change": "alpha", "dependency": "beta"});
-    assert_eq!(mutate(&authoring, at(&beta, "/snapshot"), add.clone()).0, 409);
+    assert_eq!(
+        mutate(&authoring, at(&beta, "/snapshot"), add.clone()).0,
+        409
+    );
     let current = read(&authoring);
     let (status, added) = mutate(&authoring, &current, add);
     assert_eq!(status, 200, "{added}");
     assert_eq!(*at(&added, "/outcome"), "applied", "{added}");
-    assert_eq!(
-        *at(&added, "/provider/result/command"),
-        "change depend add"
-    );
+    assert_eq!(*at(&added, "/provider/result/command"), "change depend add");
     assert_eq!(
         *at(&added, "/snapshot/change/metadata/depends_on"),
         json!(["beta"])
@@ -300,7 +297,12 @@ fn native_effect_is_reconciled_when_the_machine_receipt_is_lost() {
     // Fixed test-only wrapper: Cairn applies create normally, but its stdout is
     // lost afterward. Subsequent reads still use the actual producer.
     let executable = executable.replace('\'', "'\\''");
-    ok(fs::write(&wrapper, format!("#!/bin/sh\nif [ \"$3\" = create ]; then\n  '{executable}' \"$@\" >/dev/null\n  exit 1\nfi\nexec '{executable}' \"$@\"\n")));
+    ok(fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ \"$3\" = create ]; then\n  '{executable}' \"$@\" >/dev/null\n  exit 1\nfi\nexec '{executable}' \"$@\"\n"
+        ),
+    ));
     ok(fs::set_permissions(
         &wrapper,
         fs::Permissions::from_mode(0o700),

@@ -61,85 +61,11 @@ struct DeterministicKahnOracle;
 
 impl DependencyOracle for DeterministicKahnOracle {
     fn topological_order(&self, edges: &[(u64, u64)], node_count: u64) -> Option<Vec<u64>> {
-        let count = usize::try_from(node_count).ok()?;
-        let mut indegree = vec![0_usize; count];
-        let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); count];
-
-        for &(from, to) in edges {
-            let from_idx = usize::try_from(from).ok()?;
-            let to_idx = usize::try_from(to).ok()?;
-            if from_idx >= count || to_idx >= count {
-                return None;
-            }
-            let deg = indegree.get_mut(to_idx)?;
-            *deg = deg.checked_add(1)?;
-            outgoing.get_mut(from_idx)?.push(to_idx);
-        }
-
-        let mut ready = BTreeSet::new();
-        for (idx, &deg) in indegree.iter().enumerate() {
-            if deg == 0 {
-                ready.insert(idx);
-            }
-        }
-
-        let mut order = Vec::with_capacity(count);
-        while let Some(next_idx) = ready.pop_first() {
-            let next_u64 = u64::try_from(next_idx).ok()?;
-            order.push(next_u64);
-            if let Some(neighbors) = outgoing.get(next_idx) {
-                for &target in neighbors {
-                    let deg = indegree.get_mut(target)?;
-                    *deg = deg.checked_sub(1)?;
-                    if *deg == 0 {
-                        ready.insert(target);
-                    }
-                }
-            }
-        }
-
-        if order.len() == count {
-            Some(order)
-        } else {
-            None
-        }
+        kiln_ci_core::ci_scheduler::topological_order_kahn(edges, node_count)
     }
 
     fn is_topological_order(&self, edges: &[(u64, u64)], node_count: u64, order: &[u64]) -> bool {
-        let Ok(count) = usize::try_from(node_count) else {
-            return false;
-        };
-        if order.len() != count {
-            return false;
-        }
-        let mut positions = vec![None; count];
-        for (pos, &node) in order.iter().enumerate() {
-            let Ok(idx) = usize::try_from(node) else {
-                return false;
-            };
-            let Some(slot) = positions.get_mut(idx) else {
-                return false;
-            };
-            if slot.is_some() {
-                return false;
-            }
-            *slot = Some(pos);
-        }
-        edges.iter().all(|&(from, to)| {
-            let Ok(from_idx) = usize::try_from(from) else {
-                return false;
-            };
-            let Ok(to_idx) = usize::try_from(to) else {
-                return false;
-            };
-            match (
-                positions.get(from_idx).and_then(|entry| *entry),
-                positions.get(to_idx).and_then(|entry| *entry),
-            ) {
-                (Some(from_pos), Some(to_pos)) => from_pos < to_pos,
-                _ => false,
-            }
-        })
+        kiln_ci_core::ci_scheduler::is_topological_order_kahn(edges, node_count, order)
     }
 
     fn deps_satisfied(&self, deps: &[u64], completed: &[u64]) -> bool {
@@ -399,13 +325,19 @@ impl MoltenJobDagSession {
                 .copied()
                 .unwrap_or(0)
                 > 0;
-            let kind = stage_kind_for(step, has_dependents);
-            let op_ref = builtin_stage_operation_ref(op_for_kind(kind))
-                .map_err(|err| format!("molten stage op ref failed: {err}"))?;
+            let kind = kiln_ci_core::ci_scheduler::molten_stage_kind(
+                step.depends_on.len(),
+                step.effect,
+                has_dependents,
+            );
+            let op_ref = builtin_stage_operation_ref(
+                kiln_ci_core::ci_scheduler::molten_builtin_op_for_kind(kind),
+            )
+            .map_err(|err| format!("molten stage op ref failed: {err}"))?;
             let config = record(
                 "kiln-jobrunner-stage-v1",
                 vec![
-                    record("effect-class", vec![string(effect_label(step.effect))]),
+                    record("effect-class", vec![string(step.effect.as_str())]),
                     record("retry-limit", vec![u64_value(u64::from(step.retry_limit))]),
                     record("slice-id", vec![string(slice_identity.unwrap_or("full"))]),
                     record("stage-op-ref", vec![string(&op_ref)]),
@@ -414,7 +346,7 @@ impl MoltenJobDagSession {
             let input_ports = vec![DEFAULT_IN_PORT.to_owned()];
             let output_ports = vec![DEFAULT_OUT_PORT.to_owned()];
             let effect_manifest =
-                domain_ref("kiln.jobrunner.effect-manifest.v1", effect_label(step.effect));
+                domain_ref("kiln.jobrunner.effect-manifest.v1", step.effect.as_str());
             let node_val = job_node_value(
                 NodeValueInput {
                     id: &step.node_id,
@@ -793,7 +725,9 @@ impl MoltenJobDagSession {
             actor: actor.to_owned(),
             value: unheld_fact,
         };
-        let pending = self.state.begin_turn_with_cause(&retract, &self.next_cause());
+        let pending = self
+            .state
+            .begin_turn_with_cause(&retract, &self.next_cause());
         let (events, _receipt) = self
             .state
             .commit_turn_with_predicate_receipt(pending)
@@ -814,7 +748,11 @@ impl MoltenJobDagSession {
 
     /// Commit `dag_terminal` once, rejecting conflicting duplicate terminal
     /// commits without mutating committed dataspace state.
-    pub fn record_dag_terminal(&mut self, exit_code: i32, cancelled: bool) -> Result<String, String> {
+    pub fn record_dag_terminal(
+        &mut self,
+        exit_code: i32,
+        cancelled: bool,
+    ) -> Result<String, String> {
         let actor = self.coordinator_actor.clone();
         if self.dag_terminal {
             return Err(self.rollback_rejection(
@@ -876,7 +814,11 @@ impl MoltenJobDagSession {
             .collect()
     }
 
-    fn require_offloaded(&mut self, step_id: &str, attempt_id: &str) -> Result<(String, String), String> {
+    fn require_offloaded(
+        &mut self,
+        step_id: &str,
+        attempt_id: &str,
+    ) -> Result<(String, String), String> {
         let actor = self.coordinator_actor.clone();
         if self.dag_terminal {
             return Err(self.rollback_rejection(
@@ -905,12 +847,11 @@ impl MoltenJobDagSession {
                 }
                 Ok((host_id, closure_receipt_ref))
             }
-            Some(StepPhase::Completed { .. } | StepPhase::FailedTerminal { .. }) => {
-                Err(self.rollback_rejection(
+            Some(StepPhase::Completed { .. } | StepPhase::FailedTerminal { .. }) => Err(self
+                .rollback_rejection(
                     &actor,
                     format!("conflicting duplicate terminal outcome for step {step_id}"),
-                ))
-            }
+                )),
             Some(StepPhase::Admitted) | None => Err(self.rollback_rejection(
                 &actor,
                 format!("step {step_id} cannot finalize before offload"),
@@ -1097,8 +1038,9 @@ fn realize_step_offload(
         evidence_refs: &provenance_refs,
     })
     .map_err(|err| format!("molten worker request failed: {err}"))?;
-    let worker_request = parse_job_worker_request_value(&worker_req_val, &CanonicalAmbientTokenOrder)
-        .map_err(|err| format!("molten worker request parse failed: {err}"))?;
+    let worker_request =
+        parse_job_worker_request_value(&worker_req_val, &CanonicalAmbientTokenOrder)
+            .map_err(|err| format!("molten worker request parse failed: {err}"))?;
 
     let effect_manifest_ref = node
         .effect_manifest_refs
@@ -1110,8 +1052,8 @@ fn realize_step_offload(
         "kiln.jobrunner.remote-exec.nonce.v1",
         &format!("{}:{host_id}:{step_id}", dag.job_ref),
     );
-    let descriptor_val = remote_execution_closure_descriptor_value(
-        &RemoteExecutionClosureDescriptorInput {
+    let descriptor_val =
+        remote_execution_closure_descriptor_value(&RemoteExecutionClosureDescriptorInput {
             root_artifact_ref: stage_artifact_ref.clone(),
             dependency_refs: closure_deps,
             closure_digest_ref: None,
@@ -1122,9 +1064,8 @@ fn realize_step_offload(
             policy_refs: policy_refs.to_vec(),
             evidence_refs: provenance_refs.clone(),
             replay_nonce_ref,
-        },
-    )
-    .map_err(|err| format!("molten closure descriptor failed: {err}"))?;
+        })
+        .map_err(|err| format!("molten closure descriptor failed: {err}"))?;
 
     let reply_route_ref = domain_ref("kiln.jobrunner.reply-route.v1", host_id);
     let remote_req_val = remote_execution_request_value(
@@ -1159,8 +1100,10 @@ fn realize_step_offload(
     .map_err(|err| format!("molten closure plan failed: {err}"))?;
 
     let fetched = closure_plan.selected_fetch_refs.clone();
-    let handler_admission_ref =
-        domain_ref("kiln.jobrunner.handler-admission.v1", DEFAULT_HANDLER_PROFILE);
+    let handler_admission_ref = domain_ref(
+        "kiln.jobrunner.handler-admission.v1",
+        DEFAULT_HANDLER_PROFILE,
+    );
     let closure_admission = admit_remote_execution(RemoteExecutionAdmissionInput {
         request: remote_req_val,
         closure_plan: closure_plan.value,
@@ -1224,41 +1167,6 @@ fn extract_committed_turn_ref(events: &[RuntimeEvent]) -> Option<String> {
         RuntimeEvent::TurnCommitted { .. } => Some(event.event_ref()),
         _ => None,
     })
-}
-
-fn stage_kind_for(step: &MoltenStepSpec, has_dependents: bool) -> &'static str {
-    if step.depends_on.is_empty() {
-        "source"
-    } else if !has_dependents {
-        "materialize"
-    } else if step.depends_on.len() > 1 {
-        "reduce"
-    } else if step.effect == StepEffectKind::Test {
-        "filter"
-    } else {
-        "map"
-    }
-}
-
-const fn op_for_kind(kind: &str) -> &'static str {
-    match kind.as_bytes() {
-        b"source" => "source",
-        b"materialize" => "materialize",
-        b"filter" => "keep-all",
-        b"reduce" => "concat-lists",
-        _ => "identity",
-    }
-}
-
-const fn effect_label(effect: StepEffectKind) -> &'static str {
-    match effect {
-        StepEffectKind::ReadOnly => "read_only",
-        StepEffectKind::Build => "build",
-        StepEffectKind::Test => "test",
-        StepEffectKind::CachePublish => "cache_publish",
-        StepEffectKind::ProductionDeploy => "production_deploy",
-        StepEffectKind::SecretAccess => "secret_access",
-    }
 }
 
 fn domain_ref(domain: &str, seed: &str) -> String {
@@ -1377,7 +1285,10 @@ mod tests {
             session.record_step_completed("fetch", "att-1", fetch_out.clone())?;
 
             assert_eq!(session.ready_steps(&empty), vec!["build_a", "build_b"]);
-            assert_eq!(session.gather_step_inputs("build_a")?, vec![fetch_out.clone()]);
+            assert_eq!(
+                session.gather_step_inputs("build_a")?,
+                vec![fetch_out.clone()]
+            );
             assert_eq!(session.gather_step_inputs("build_b")?, vec![fetch_out]);
 
             session.offload_step("build_a", "att-2")?;
@@ -1438,7 +1349,10 @@ mod tests {
         let conflict = session.record_step_failed("fetch", "att-1", 1, "late-conflict", true);
         assert!(conflict.is_err());
         assert_eq!(session.snapshot_ref(), snap_ref_before);
-        assert_eq!(session.snapshot().assertions.len(), snap_before.assertions.len());
+        assert_eq!(
+            session.snapshot().assertions.len(),
+            snap_before.assertions.len()
+        );
         assert_eq!(session.summary().rolled_back_turns, 2);
 
         // Committed step output identity remains intact for downstream consumers.

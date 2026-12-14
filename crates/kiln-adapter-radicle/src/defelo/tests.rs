@@ -1,5 +1,5 @@
-use kiln_types::RunId;
 use kiln_provider_api::{TriggerRun, TriggerWaitMode};
+use kiln_types::RunId;
 
 use super::*;
 

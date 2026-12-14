@@ -412,17 +412,8 @@ impl<T: WorkflowExchangePort> WorkflowPort for LatticeAdapter<T> {
     }
 }
 
-fn contract_error(error: lattice_workflow_contract::ContractError) -> PortFailure {
-    PortFailure::domain(
-        "lattice_contract",
-        error.path,
-        "Lattice value failed contract admission",
-    )
-}
+use crate::mapping::contract_error;
 
 fn infrastructure(code: &str, message: &str) -> PortFailure {
-    PortFailure::Infrastructure(InfrastructureFailure {
-        code: code.to_string(),
-        message: message.to_string(),
-    })
+    PortFailure::infrastructure(code, message)
 }

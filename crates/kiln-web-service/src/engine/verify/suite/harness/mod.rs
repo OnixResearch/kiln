@@ -19,52 +19,35 @@ impl NoProviderEffects {
     }
 }
 
+macro_rules! reject_workflow_methods {
+    ($( $name:ident ($arg:ty) -> $ret:ty : $msg:literal ),* $(,)?) => {
+        $(
+            fn $name(&mut self, _: $arg) -> kiln_provider_api::PortResult<$ret> {
+                Err(self.reject($msg))
+            }
+        )*
+    };
+}
+
 impl kiln_provider_api::WorkflowPort for NoProviderEffects {
     fn profile(&self) -> &kiln_ci_core::provider::CapabilityProfile {
         &self.profile
     }
 
-    fn dispatch(
-        &mut self,
-        _: &kiln_ci_core::workflow::WorkflowEffectPlan,
-    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
-        Err(self.reject("verification must not dispatch Lattice"))
-    }
-
-    fn recover_dispatch(
-        &mut self,
-        _: &kiln_ci_core::workflow::WorkflowEffectPlan,
-    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
-        Err(self.reject("verification must not recover through Lattice"))
-    }
-
-    fn observe(
-        &mut self,
-        _: &kiln_types::EffectId,
-    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
-        Err(self.reject("verification must not poll Lattice"))
-    }
-
-    fn control(
-        &mut self,
-        _: &kiln_ci_core::workflow::WorkflowControlRequest,
-    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
-        Err(self.reject("verification must not control Lattice"))
-    }
-
-    fn read_log(
-        &mut self,
-        _: &kiln_ci_core::workflow::WorkflowLogReadRequest,
-    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowLogChunk> {
-        Err(self.reject("verification must not read provider logs"))
-    }
-
-    fn reconcile(
-        &mut self,
-        _: &kiln_types::EffectId,
-    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
-        Err(self.reject("verification must not reconcile Lattice"))
-    }
+    reject_workflow_methods!(
+        dispatch(&kiln_ci_core::workflow::WorkflowEffectPlan)
+            -> kiln_ci_core::workflow::WorkflowObservation : "verification must not dispatch Lattice",
+        recover_dispatch(&kiln_ci_core::workflow::WorkflowEffectPlan)
+            -> kiln_ci_core::workflow::WorkflowObservation : "verification must not recover through Lattice",
+        observe(&kiln_types::EffectId)
+            -> kiln_ci_core::workflow::WorkflowObservation : "verification must not poll Lattice",
+        control(&kiln_ci_core::workflow::WorkflowControlRequest)
+            -> kiln_ci_core::workflow::WorkflowObservation : "verification must not control Lattice",
+        read_log(&kiln_ci_core::workflow::WorkflowLogReadRequest)
+            -> kiln_ci_core::workflow::WorkflowLogChunk : "verification must not read provider logs",
+        reconcile(&kiln_types::EffectId)
+            -> kiln_ci_core::workflow::WorkflowObservation : "verification must not reconcile Lattice",
+    );
 }
 
 pub(in crate::engine::verify::suite) fn content(

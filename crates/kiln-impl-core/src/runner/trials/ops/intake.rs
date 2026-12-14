@@ -50,8 +50,7 @@ impl super::super::AttemptLedger {
         &self,
         identity: &crate::types::ContentId,
     ) -> Option<&crate::CandidateHandoff> {
-        self.get(identity)
-            .and_then(|attempt| attempt.handoff.as_ref())
+        self.get(identity)?.handoff.as_ref()
     }
 
     fn transition_single_phase(
@@ -200,7 +199,6 @@ impl super::super::AttemptLedger {
         &self,
         identity: &crate::types::ContentId,
     ) -> Option<&crate::CandidateVerification> {
-        self.get(identity)
-            .and_then(|attempt| attempt.verification.as_ref())
+        self.get(identity)?.verification.as_ref()
     }
 }

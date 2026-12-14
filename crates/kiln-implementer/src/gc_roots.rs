@@ -106,9 +106,8 @@ impl SqliteRetentionPointerStore {
     /// # Errors
     /// Returns a diagnostic string if SQLite cannot open or initialize the schema.
     pub fn open(path: &Path) -> Result<Self, String> {
-        let connection =
-            crate::ledger_access::open_sqlite_with_schema(path, BUSY_TIMEOUT_MS, RETENTION_SCHEMA)?;
-        Ok(Self { connection })
+        crate::ledger_access::open_sqlite_with_schema(path, BUSY_TIMEOUT_MS, RETENTION_SCHEMA)
+            .map(|connection| Self { connection })
     }
 
     fn read_registry(connection: &Connection) -> Result<RetentionRegistry, String> {

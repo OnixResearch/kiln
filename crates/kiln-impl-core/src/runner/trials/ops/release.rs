@@ -202,8 +202,7 @@ impl super::super::AttemptLedger {
         &self,
         identity: &crate::types::ContentId,
     ) -> Option<&crate::IntegrationReceipt> {
-        self.publication_record(identity)
-            .and_then(|record| record.integration.as_ref())
+        self.publication_record(identity)?.integration.as_ref()
     }
 
     /// Record the independently observed closed source state.
@@ -256,7 +255,6 @@ impl super::super::AttemptLedger {
         &self,
         identity: &crate::types::ContentId,
     ) -> Option<&crate::SourceStatusReceipt> {
-        self.publication_record(identity)
-            .and_then(|record| record.source_status.as_ref())
+        self.publication_record(identity)?.source_status.as_ref()
     }
 }

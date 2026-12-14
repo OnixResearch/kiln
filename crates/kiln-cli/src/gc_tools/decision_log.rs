@@ -61,7 +61,11 @@ pub fn sanitize_cell(value: &str) -> String {
         }
     }
     let cleaned = collapsed.trim();
-    if cleaned.chars().next().is_some_and(|c| FORMULA_PREFIXES.contains(&c)) {
+    if cleaned
+        .chars()
+        .next()
+        .is_some_and(|c| FORMULA_PREFIXES.contains(&c))
+    {
         format!("'{cleaned}")
     } else {
         cleaned.to_owned()
@@ -112,7 +116,9 @@ fn inspect_prior_ts_range_from_bytes(existing_bytes: &[u8]) -> String {
         if first_ts == last_ts {
             format!("resuming log ({prior_count} prior rows, prior ts: {last_ts})")
         } else {
-            format!("resuming log ({prior_count} prior rows, prior ts range: {first_ts}..{last_ts})")
+            format!(
+                "resuming log ({prior_count} prior rows, prior ts range: {first_ts}..{last_ts})"
+            )
         }
     } else {
         format!("resuming log ({prior_count} prior rows)")
@@ -479,9 +485,7 @@ fn cmd_validate(args: &[String]) -> i32 {
     }
 
     if positional.len() != 1 {
-        eprintln!(
-            "usage: kiln-decision-log validate <tsv> [--require-decisions] [--run-id <id>]"
-        );
+        eprintln!("usage: kiln-decision-log validate <tsv> [--require-decisions] [--run-id <id>]");
         return 2;
     }
 
@@ -573,7 +577,12 @@ mod tests {
 
         let v_post_start_fail = validate_tsv(&tsv, true, Some("run-002"));
         assert!(!v_post_start_fail.valid);
-        assert!(v_post_start_fail.errors.join("\n").contains("after latest start"));
+        assert!(
+            v_post_start_fail
+                .errors
+                .join("\n")
+                .contains("after latest start")
+        );
 
         assert!(append_log(&tsv, "verify", "keep", "clean", "ev-2", "ok").is_ok());
         let v_run2_ok = validate_tsv(&tsv, true, Some("run-002"));
@@ -582,10 +591,25 @@ mod tests {
 
         let v_wrong_run = validate_tsv(&tsv, true, Some("run-001"));
         assert!(!v_wrong_run.valid);
-        assert!(v_wrong_run.errors.join("\n").contains("does not match --run-id"));
+        assert!(
+            v_wrong_run
+                .errors
+                .join("\n")
+                .contains("does not match --run-id")
+        );
 
         let empty_reject = tmp.join("empty_reject.tsv");
-        assert!(append_log(&empty_reject, "verify", "keep", "   \u{2028}\t  ", "ev", "ok").is_err());
+        assert!(
+            append_log(
+                &empty_reject,
+                "verify",
+                "keep",
+                "   \u{2028}\t  ",
+                "ev",
+                "ok"
+            )
+            .is_err()
+        );
         assert!(!empty_reject.exists());
 
         let _ = fs::remove_dir_all(&tmp);
@@ -661,7 +685,12 @@ mod tests {
         .map_err(|e| e.to_string())?;
         let v_crlf = validate_tsv(&crlf, false, None);
         assert!(!v_crlf.valid);
-        assert!(v_crlf.errors.join("\n").contains("forbidden line separator"));
+        assert!(
+            v_crlf
+                .errors
+                .join("\n")
+                .contains("forbidden line separator")
+        );
 
         let _ = fs::remove_dir_all(&tmp);
         Ok(())

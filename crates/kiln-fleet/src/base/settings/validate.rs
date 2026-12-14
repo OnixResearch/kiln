@@ -15,10 +15,11 @@ impl super::FleetConfig {
     /// # Errors
     /// Returns the parse or validation diagnostic.
     pub fn from_json(bytes: &[u8]) -> Result<Self, String> {
-        let config: Self = serde_json::from_slice(bytes)
-            .map_err(|error| format!("fleet configuration is malformed: {error}"))?;
-        config.validate()?;
-        Ok(config)
+        crate::base::parse_validated_json(
+            bytes,
+            |error| format!("fleet configuration is malformed: {error}"),
+            Self::validate,
+        )
     }
 
     /// The configured swarm, when present and enabled.

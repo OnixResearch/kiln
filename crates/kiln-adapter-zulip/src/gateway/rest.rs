@@ -222,8 +222,9 @@ impl super::traits::ZulipMessageTransport for ZulipHttpClient {
         message_id: u64,
         emoji_name: &str,
     ) -> Result<(), crate::protocol::ZulipError> {
-        let req = crate::protocol::encode_add_reaction(message_id, emoji_name)?;
-        self.execute_with_retry(&req, false).map(|_val| ())
+        self.execute_unit(crate::protocol::encode_add_reaction(
+            message_id, emoji_name,
+        )?)
     }
 
     fn remove_reaction(
@@ -231,7 +232,17 @@ impl super::traits::ZulipMessageTransport for ZulipHttpClient {
         message_id: u64,
         emoji_name: &str,
     ) -> Result<(), crate::protocol::ZulipError> {
-        let req = crate::protocol::encode_remove_reaction(message_id, emoji_name)?;
+        self.execute_unit(crate::protocol::encode_remove_reaction(
+            message_id, emoji_name,
+        )?)
+    }
+}
+
+impl ZulipHttpClient {
+    fn execute_unit(
+        &self,
+        req: crate::protocol::EncodedZulipRequest,
+    ) -> Result<(), crate::protocol::ZulipError> {
         self.execute_with_retry(&req, false).map(|_val| ())
     }
 }

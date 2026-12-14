@@ -2,9 +2,9 @@
 
 use crate::gc_tools::util::{
     canonicalize_safe_repo_file, find_kv_in_text, is_non_symlink_file,
-    is_non_symlink_nonempty_file, parse_kv_or_json_context, parse_merge_arms,
-    resolve_jj_commit_id, resolve_or_create_run_dir, run_cmd_capture, tool_command,
-    validate_owner_private_dir, write_canonical_json_file, write_file_plain,
+    is_non_symlink_nonempty_file, parse_kv_or_json_context, parse_merge_arms, resolve_jj_commit_id,
+    resolve_or_create_run_dir, run_cmd_capture, tool_command, validate_owner_private_dir,
+    write_canonical_json_file, write_file_plain,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -129,10 +129,7 @@ pub fn comment_sicko_init(repo_arg: &str, raw_stdin: &str) -> i32 {
         match run_cmd_capture("jj", &["diff", "-r", &scope_rev, "--git"], Some(&repo)) {
             Ok((0, out, _)) => out,
             Ok((_, _, err)) => {
-                eprintln!(
-                    "ERROR: jj diff -r {scope_rev} --git failed: {}",
-                    err.trim()
-                );
+                eprintln!("ERROR: jj diff -r {scope_rev} --git failed: {}", err.trim());
                 return 1;
             }
             Err(err) => {
@@ -167,7 +164,11 @@ pub fn comment_sicko_init(repo_arg: &str, raw_stdin: &str) -> i32 {
             }
         }
     } else {
-        match run_cmd_capture("jj", &["diff", "-r", &scope_rev, "--name-only"], Some(&repo)) {
+        match run_cmd_capture(
+            "jj",
+            &["diff", "-r", &scope_rev, "--name-only"],
+            Some(&repo),
+        ) {
             Ok((0, out, _)) => out,
             Ok((_, _, err)) => {
                 eprintln!(
@@ -262,8 +263,10 @@ pub fn comment_sicko_init(repo_arg: &str, raw_stdin: &str) -> i32 {
             }
         }
     }
-    if let Err(err) = write_file_plain(&scan_file, format!("{}\n", scan_lines.join("\n")).as_bytes())
-    {
+    if let Err(err) = write_file_plain(
+        &scan_file,
+        format!("{}\n", scan_lines.join("\n")).as_bytes(),
+    ) {
         eprintln!("ERROR: {err}");
         return 1;
     }
@@ -407,11 +410,7 @@ pub fn comment_sicko_verify(raw_stdin: &str) -> i32 {
 
     let scope_rev = ctx.get("scope_rev").and_then(Value::as_str).unwrap_or("");
     let target_count = ctx.get("target_count").and_then(Value::as_u64).unwrap_or(0);
-    let report_path = PathBuf::from(
-        ctx.get("report_file")
-            .and_then(Value::as_str)
-            .unwrap_or(""),
-    );
+    let report_path = PathBuf::from(ctx.get("report_file").and_then(Value::as_str).unwrap_or(""));
 
     if ctx.get("scope_empty").and_then(Value::as_u64).unwrap_or(0) == 1 {
         let canonical = format!(
@@ -432,8 +431,9 @@ pub fn comment_sicko_verify(raw_stdin: &str) -> i32 {
 
     let has_header = text.lines().any(|l| {
         let t = l.trim_end();
-        t.strip_prefix('#')
-            .is_some_and(|rest| rest.trim_start() == "Comment Sicko Report" && rest.starts_with(char::is_whitespace))
+        t.strip_prefix('#').is_some_and(|rest| {
+            rest.trim_start() == "Comment Sicko Report" && rest.starts_with(char::is_whitespace)
+        })
     });
     if !has_header {
         return emit(
@@ -775,18 +775,18 @@ pub fn cross_audit_bundle(repo_arg: &str, raw_stdin: &str) -> i32 {
         };
         (stat_txt, git_txt)
     } else {
-        let stat_txt = match run_cmd_capture("jj", &["diff", "-r", &scope_rev, "--stat"], Some(&repo))
-        {
-            Ok((0, out, _)) => out,
-            Ok((_, _, err)) => {
-                eprintln!("ERROR: jj diff --stat failed: {}", err.trim());
-                return 1;
-            }
-            Err(err) => {
-                eprintln!("ERROR: {err}");
-                return 1;
-            }
-        };
+        let stat_txt =
+            match run_cmd_capture("jj", &["diff", "-r", &scope_rev, "--stat"], Some(&repo)) {
+                Ok((0, out, _)) => out,
+                Ok((_, _, err)) => {
+                    eprintln!("ERROR: jj diff --stat failed: {}", err.trim());
+                    return 1;
+                }
+                Err(err) => {
+                    eprintln!("ERROR: {err}");
+                    return 1;
+                }
+            };
         let git_txt = match run_cmd_capture("jj", &["diff", "-r", &scope_rev, "--git"], Some(&repo))
         {
             Ok((0, out, _)) => out,
@@ -804,7 +804,9 @@ pub fn cross_audit_bundle(repo_arg: &str, raw_stdin: &str) -> i32 {
 
     let verify_logs = match resolve_evidence_paths(
         &run_dir,
-        ctx.get("EVIDENCE_MANIFEST").map(String::as_str).unwrap_or(""),
+        ctx.get("EVIDENCE_MANIFEST")
+            .map(String::as_str)
+            .unwrap_or(""),
     ) {
         Ok(paths) => paths,
         Err(err) => {
@@ -906,7 +908,10 @@ fn resolve_evidence_paths(run_dir: &Path, manifest_arg: &str) -> Result<Vec<Path
     if !manifest_arg.is_empty() {
         let mp = Path::new(manifest_arg);
         if !is_non_symlink_file(mp) {
-            return Err(format!("EVIDENCE_MANIFEST missing or invalid: {}", mp.display()));
+            return Err(format!(
+                "EVIDENCE_MANIFEST missing or invalid: {}",
+                mp.display()
+            ));
         }
         let raw_bytes = fs::read(mp).map_err(|err| format!("failed to read manifest: {err}"))?;
         let raw_m = String::from_utf8_lossy(&raw_bytes).trim().to_owned();
@@ -956,7 +961,10 @@ fn resolve_evidence_paths(run_dir: &Path, manifest_arg: &str) -> Result<Vec<Path
             }
         }
         if declared.is_empty() {
-            return Err(format!("EVIDENCE_MANIFEST declared zero files: {}", mp.display()));
+            return Err(format!(
+                "EVIDENCE_MANIFEST declared zero files: {}",
+                mp.display()
+            ));
         }
         let mut resolved = Vec::new();
         for entry in declared {
@@ -1074,11 +1082,23 @@ pub fn cross_audit_review(raw_stdin: &str) -> i32 {
         return 0;
     }
 
-    let underclass_bin = ctx.get("underclass_bin").and_then(Value::as_str).unwrap_or("");
-    let trusted_prompt = ctx.get("trusted_prompt").and_then(Value::as_str).unwrap_or("");
-    let decisions_tsv = ctx.get("decisions_tsv").and_then(Value::as_str).unwrap_or("");
+    let underclass_bin = ctx
+        .get("underclass_bin")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let trusted_prompt = ctx
+        .get("trusted_prompt")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let decisions_tsv = ctx
+        .get("decisions_tsv")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let bundle_file = ctx.get("bundle_file").and_then(Value::as_str).unwrap_or("");
-    let attention_file = ctx.get("attention_file").and_then(Value::as_str).unwrap_or("");
+    let attention_file = ctx
+        .get("attention_file")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let repo_root = ctx.get("repo_root").and_then(Value::as_str).unwrap_or("");
 
     let mut cmd = tool_command(Path::new(underclass_bin));
@@ -1108,7 +1128,11 @@ pub fn cross_audit_review(raw_stdin: &str) -> i32 {
             String::from_utf8_lossy(&out.stdout).into_owned(),
             String::from_utf8_lossy(&out.stderr).into_owned(),
         ),
-        Err(err) => (1, String::new(), format!("failed to spawn {underclass_bin}: {err}")),
+        Err(err) => (
+            1,
+            String::new(),
+            format!("failed to spawn {underclass_bin}: {err}"),
+        ),
     };
 
     let log_body = format!("rc={rc}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}\n");
@@ -1171,7 +1195,10 @@ pub fn cross_audit_verify(raw_stdin: &str) -> i32 {
     if ctx.get("review_rc").and_then(Value::as_i64) != Some(0) {
         return emit(
             "AUDIT_VERDICT=FAIL",
-            &format!("underclass review failed with rc={:?}", ctx.get("review_rc")),
+            &format!(
+                "underclass review failed with rc={:?}",
+                ctx.get("review_rc")
+            ),
         );
     }
 
@@ -1232,7 +1259,10 @@ pub fn cross_audit_verify(raw_stdin: &str) -> i32 {
     }
 
     if vline == "AUDIT_VERDICT=PASS" {
-        emit("AUDIT_VERDICT=PASS", "reviewer=gpt-6.2-astra verified=strict")
+        emit(
+            "AUDIT_VERDICT=PASS",
+            "reviewer=gpt-6.2-astra verified=strict",
+        )
     } else {
         emit(
             "AUDIT_VERDICT=FAIL",
@@ -1240,7 +1270,6 @@ pub fn cross_audit_verify(raw_stdin: &str) -> i32 {
         )
     }
 }
-
 
 #[cfg(test)]
 mod tests {

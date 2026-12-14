@@ -400,10 +400,16 @@ pub fn reserve(db: &mut Connection, a: &crate::Actor, v: Value, now: u64) -> Res
     tx.commit().map_err(sql)?;
     Ok(result)
 }
+fn row_json(row: &rusqlite::Row<'_>, col: usize) -> rusqlite::Result<Value> {
+    let raw: String = row.get(col)?;
+    serde_json::from_str(&raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(col, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
 fn reservation(db: &Connection, org: &str, attempt: &str) -> Result<Value> {
     db.query_row("SELECT id,price_id,class,binding,max_units,maximum_minor,state FROM finance_reservations WHERE org=?1 AND attempt=?2",params![org,attempt],|r|{
-        let binding:String=r.get(3)?;
-        let binding:Value=serde_json::from_str(&binding).map_err(|e|rusqlite::Error::FromSqlConversionFailure(3,rusqlite::types::Type::Text,Box::new(e)))?;
+        let binding = row_json(r, 3)?;
         Ok(json!({"reservation_id":r.get::<_,String>(0)?,"attempt_id":attempt,"price_id":r.get::<_,String>(1)?,"class":r.get::<_,String>(2)?,"binding":binding,"max_units":crate::sqlite_u64(r,4)?,"maximum_minor":crate::sqlite_u64(r,5)?,"state":r.get::<_,String>(6)?}))
     }).optional().map_err(sql)?.ok_or_else(||"unknown reservation".into())
 }
@@ -738,8 +744,7 @@ fn draft(db: &mut Connection, a: &crate::Actor, v: Value, now: u64) -> Result<Va
 }
 fn invoice(db: &Connection, org: &str, id: &str) -> Result<Value> {
     db.query_row("SELECT document,payment_state,correction_state,provider_id FROM finance_invoices WHERE org=?1 AND id=?2",params![org,id],|r| {
-        let document:String=r.get(0)?;
-        let document:Value=serde_json::from_str(&document).map_err(|e|rusqlite::Error::FromSqlConversionFailure(0,rusqlite::types::Type::Text,Box::new(e)))?;
+        let document = row_json(r, 0)?;
         Ok(json!({"document":document,"payment_state":r.get::<_,String>(1)?,"correction_state":r.get::<_,String>(2)?,"provider_invoice_id":r.get::<_,Option<String>>(3)?}))
     }).optional().map_err(sql)?.ok_or_else(||"invoice not found".into())
 }

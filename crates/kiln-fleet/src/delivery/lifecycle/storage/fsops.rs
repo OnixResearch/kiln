@@ -35,10 +35,7 @@ pub(in crate::delivery::lifecycle) fn require_checkout(
     Ok(checkout)
 }
 
-pub(in crate::delivery::lifecycle) fn is_plain_dir(path: &std::path::Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
-}
+pub(in crate::delivery::lifecycle) use crate::base::is_non_symlink_dir as is_plain_dir;
 
 pub(in crate::delivery::lifecycle) fn read_optional_bounded(
     path: &std::path::Path,

@@ -107,12 +107,12 @@ fn catalog_non_claims(
     repositories: &[kiln_ci_core::repository_catalog::RepositoryRecord],
 ) -> Vec<String> {
     let has_radicle = repositories.iter().any(|r| {
-        r.canonical
-            .as_ref()
-            .is_some_and(|c| c.provider == kiln_ci_core::repository_catalog::RemoteProvider::Radicle)
-            || r.remotes
-                .iter()
-                .any(|ep| ep.provider == kiln_ci_core::repository_catalog::RemoteProvider::Radicle)
+        r.canonical.as_ref().is_some_and(|c| {
+            c.provider == kiln_ci_core::repository_catalog::RemoteProvider::Radicle
+        }) || r
+            .remotes
+            .iter()
+            .any(|ep| ep.provider == kiln_ci_core::repository_catalog::RemoteProvider::Radicle)
     });
     if has_radicle {
         kiln_ci_core::repository_catalog::default_non_claims(true)

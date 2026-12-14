@@ -12,13 +12,7 @@ const MAX_REPOSITORY_BYTES: usize = 256;
 const MAX_REFERENCE_BYTES: usize = 1024;
 const MAX_TARGET_BYTES: usize = 1280;
 
-pub fn valid_runbook_id(id: &str) -> bool {
-    kiln_types::is_valid_lowercase_token(id, MAX_ID_BYTES, false, b"-")
-}
-
-pub fn valid_param_name(name: &str) -> bool {
-    kiln_types::is_valid_lowercase_token(name, MAX_ID_BYTES, false, b"_")
-}
+pub use kiln_adapter_github::runbook_routing::{valid_param_name, valid_runbook_id};
 
 pub fn valid_param_env_key(key: &str) -> bool {
     let Some(suffix) = key.strip_prefix(super::super::spec::PARAM_ENV_PREFIX) else {

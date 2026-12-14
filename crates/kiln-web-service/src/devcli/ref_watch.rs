@@ -51,7 +51,9 @@ pub(super) fn parse_known_revisions(value: &serde_json::Value) -> Result<BTreeSe
         .ok_or("watch-ref run list response invalid")?;
     let mut known = BTreeSet::new();
     for row in rows {
-        if let Some(revision) = row.get("source_revision").and_then(serde_json::Value::as_str)
+        if let Some(revision) = row
+            .get("source_revision")
+            .and_then(serde_json::Value::as_str)
             && crate::jobrunner::exec::cfg::hex(revision, 20)
         {
             known.insert(revision.to_owned());
@@ -212,12 +214,7 @@ impl RefWatchPort for GitRefWatcher<'_> {
     }
 
     fn known_revisions(&self) -> Result<BTreeSet<String>, String> {
-        let path = format!(
-            "/api/runs?project_id={}",
-            super::shadow_status::percent_encode(self.project)
-        );
-        let value = self.client.request(reqwest::Method::GET, &path, None)?;
-        parse_known_revisions(&value)
+        parse_known_revisions(&self.client.list_project_runs(self.project)?)
     }
 
     fn submit_run(&self, revision: &str) -> Result<String, String> {

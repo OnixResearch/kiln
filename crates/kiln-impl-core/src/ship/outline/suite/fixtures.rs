@@ -14,14 +14,7 @@ pub(super) const FIRST: [(&str, &str); 3] = [
 
 pub(super) use crate::test_support::content_id as content;
 
-pub(super) fn code<T: core::fmt::Debug>(
-    result: crate::types::CoreResult<T>,
-) -> alloc::string::String {
-    match result {
-        Ok(value) => alloc::format!("ok {value:?}"),
-        Err(error) => error.code,
-    }
-}
+pub(super) use crate::test_support::expect_refusal_code as code;
 
 pub(super) fn reviewers() -> alloc::collections::BTreeSet<alloc::string::String> {
     alloc::collections::BTreeSet::from([REVIEWER.to_string()])

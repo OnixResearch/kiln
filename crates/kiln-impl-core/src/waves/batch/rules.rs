@@ -15,7 +15,7 @@ impl crate::waves::batch::model::FanoutChild {
             || self.repository.is_empty()
             || self.project_id.is_empty()
             || self.resolved_reference.is_empty()
-            || !is_hex40(&self.source_revision)
+            || !kiln_types::is_hex40(&self.source_revision)
         {
             return Err(crate::refusal(
                 "fanout_child_invalid",
@@ -269,11 +269,4 @@ impl crate::waves::batch::model::FanOutRun {
             }
         };
     }
-}
-
-fn is_hex40(value: &str) -> bool {
-    value.len() == 40
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }

@@ -353,7 +353,7 @@ pub(crate) fn valid_routing_actor_login(value: &str) -> bool {
             .any(|ch| ch.is_whitespace() || ch.is_control())
 }
 
-fn valid_param_name(value: &str) -> bool {
+pub fn valid_param_name(value: &str) -> bool {
     kiln_types::is_valid_lowercase_token(value, 64usize, false, b"_")
 }
 

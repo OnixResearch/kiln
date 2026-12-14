@@ -83,54 +83,6 @@ impl TriggerHandle {
             .map_err(|_| TriggerError::Stopped)?
     }
 
-    /// Blocking [`Self::deliver_webhook`] for synchronous request handlers.
-    ///
-    /// # Errors
-    /// Propagates the coordinator's refusal or [`TriggerError::Stopped`].
-    pub fn deliver_webhook_blocking(
-        &self,
-        delivery_id: String,
-        change: RefChange,
-    ) -> Result<Vec<(String, StartDecision)>, TriggerError> {
-        self.call_blocking(|reply| Command::Webhook {
-            delivery_id,
-            change: Box::new(change),
-            reply,
-        })
-    }
-
-    /// Blocking [`Self::submit_force`] for synchronous request handlers.
-    ///
-    /// # Errors
-    /// Propagates the coordinator's refusal or [`TriggerError::Stopped`].
-    pub fn submit_force_blocking(
-        &self,
-        scheduler: String,
-        request: ForceRequest,
-    ) -> Result<ForceAdmission, TriggerError> {
-        self.call_blocking(|reply| Command::Force {
-            scheduler,
-            request: Box::new(request),
-            reply,
-        })
-    }
-
-    /// Blocking [`Self::on_parent_result`] for synchronous request handlers.
-    ///
-    /// # Errors
-    /// Propagates the coordinator's refusal or [`TriggerError::Stopped`].
-    pub fn on_parent_result_blocking(
-        &self,
-        scheduler: String,
-        parent: ParentOutcome,
-    ) -> Result<StartDecision, TriggerError> {
-        self.call_blocking(|reply| Command::Parent {
-            scheduler,
-            parent: Box::new(parent),
-            reply,
-        })
-    }
-
     /// Admit a poller observation (see [`TriggerCoordinator::poll_ref`]).
     ///
     /// # Errors
@@ -147,58 +99,75 @@ impl TriggerHandle {
         })
         .await
     }
-
-    /// Admit a webhook delivery (see [`TriggerCoordinator::deliver_webhook`]).
-    ///
-    /// # Errors
-    /// Propagates the coordinator's refusal or [`TriggerError::Stopped`].
-    pub async fn deliver_webhook(
-        &self,
-        delivery_id: String,
-        change: RefChange,
-    ) -> Result<Vec<(String, StartDecision)>, TriggerError> {
-        self.call(|reply| Command::Webhook {
-            delivery_id,
-            change: Box::new(change),
-            reply,
-        })
-        .await
-    }
-
-    /// Admit a manual force (see [`TriggerCoordinator::submit_force`]).
-    ///
-    /// # Errors
-    /// Propagates the coordinator's refusal or [`TriggerError::Stopped`].
-    pub async fn submit_force(
-        &self,
-        scheduler: String,
-        request: ForceRequest,
-    ) -> Result<ForceAdmission, TriggerError> {
-        self.call(|reply| Command::Force {
-            scheduler,
-            request: Box::new(request),
-            reply,
-        })
-        .await
-    }
-
-    /// Report a parent result (see [`TriggerCoordinator::on_parent_result`]).
-    ///
-    /// # Errors
-    /// Propagates the coordinator's refusal or [`TriggerError::Stopped`].
-    pub async fn on_parent_result(
-        &self,
-        scheduler: String,
-        parent: ParentOutcome,
-    ) -> Result<StartDecision, TriggerError> {
-        self.call(|reply| Command::Parent {
-            scheduler,
-            parent: Box::new(parent),
-            reply,
-        })
-        .await
-    }
 }
+
+macro_rules! trigger_command_pair {
+    (
+        blocking: $blocking_name:ident,
+        async: $async_name:ident,
+        arg1: ($a1:ident : $t1:ty),
+        arg2: ($a2:ident : $t2:ty),
+        ret: $ret:ty,
+        build: |$r:ident| $cmd:expr
+    ) => {
+        impl TriggerHandle {
+            /// Blocking twin for synchronous request handlers.
+            ///
+            /// # Errors
+            /// Propagates the coordinator's refusal or [`TriggerError::Stopped`].
+            pub fn $blocking_name(&self, $a1: $t1, $a2: $t2) -> Result<$ret, TriggerError> {
+                self.call_blocking(|$r| $cmd)
+            }
+
+            /// Async ingress for the trigger coordinator.
+            ///
+            /// # Errors
+            /// Propagates the coordinator's refusal or [`TriggerError::Stopped`].
+            pub async fn $async_name(&self, $a1: $t1, $a2: $t2) -> Result<$ret, TriggerError> {
+                self.call(|$r| $cmd).await
+            }
+        }
+    };
+}
+
+trigger_command_pair!(
+    blocking: deliver_webhook_blocking,
+    async: deliver_webhook,
+    arg1: (delivery_id: String),
+    arg2: (change: RefChange),
+    ret: Vec<(String, StartDecision)>,
+    build: |reply| Command::Webhook {
+        delivery_id,
+        change: Box::new(change),
+        reply,
+    }
+);
+
+trigger_command_pair!(
+    blocking: submit_force_blocking,
+    async: submit_force,
+    arg1: (scheduler: String),
+    arg2: (request: ForceRequest),
+    ret: ForceAdmission,
+    build: |reply| Command::Force {
+        scheduler,
+        request: Box::new(request),
+        reply,
+    }
+);
+
+trigger_command_pair!(
+    blocking: on_parent_result_blocking,
+    async: on_parent_result,
+    arg1: (scheduler: String),
+    arg2: (parent: ParentOutcome),
+    ret: StartDecision,
+    build: |reply| Command::Parent {
+        scheduler,
+        parent: Box::new(parent),
+        reply,
+    }
+);
 
 /// Owning side of the actor thread.
 #[derive(Debug)]

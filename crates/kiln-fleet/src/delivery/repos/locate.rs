@@ -139,10 +139,7 @@ pub fn detect_vcs(path: &std::path::Path) -> Option<kiln_ci_core::repository_cat
     None
 }
 
-pub(super) fn is_plain_dir(path: &std::path::Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
-}
+pub(super) use crate::base::is_non_symlink_dir as is_plain_dir;
 
 pub(super) fn is_git_marker(path: &std::path::Path) -> bool {
     std::fs::symlink_metadata(path)

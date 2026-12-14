@@ -82,17 +82,24 @@ impl FakeJobs {
     }
 }
 
+fn consume_injected_failure(counter: &AtomicU32, message: &str) -> Result<(), String> {
+    if counter
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            left.checked_sub(1)
+        })
+        .is_ok()
+    {
+        return Err(message.to_owned());
+    }
+    Ok(())
+}
+
 impl JobPort for FakeJobs {
     fn ready_runs(&self) -> Result<Vec<ReadyRun>, String> {
-        if self
-            .discovery_failures
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(1)
-            })
-            .is_ok()
-        {
-            return Err("worker run discovery request failed".to_owned());
-        }
+        consume_injected_failure(
+            &self.discovery_failures,
+            "worker run discovery request failed",
+        )?;
         Ok(locked(&self.ready).clone())
     }
 
@@ -814,15 +821,7 @@ impl FakeTerminalRuns {
 impl TerminalRunPort for FakeTerminalRuns {
     fn terminal_runs(&self) -> Result<Vec<TerminalRun>, String> {
         self.polls.fetch_add(1, Ordering::SeqCst);
-        if self
-            .failures
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(1)
-            })
-            .is_ok()
-        {
-            return Err("developer HTTPS request failed".to_owned());
-        }
+        consume_injected_failure(&self.failures, "developer HTTPS request failed")?;
         let payload = serde_json::json!({
             "runs": locked(&self.rows).clone(),
             "next_cursor": null,

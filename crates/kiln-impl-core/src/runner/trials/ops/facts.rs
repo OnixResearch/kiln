@@ -145,8 +145,7 @@ impl super::super::AttemptLedger {
     /// Read the retained metrics receipt for one attempt.
     #[must_use]
     pub fn metrics(&self, identity: &crate::types::ContentId) -> Option<&crate::AttemptMetrics> {
-        self.get(identity)
-            .and_then(|attempt| attempt.metrics.as_ref())
+        self.get(identity)?.metrics.as_ref()
     }
 
     /// Bind the admitted authority lineage of the current active attempt.

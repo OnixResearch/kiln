@@ -8,9 +8,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(test)]
+use kiln_ci_core::ci_scheduler::StepEffectKind;
 use kiln_ci_core::ci_scheduler::{
-    CapabilityTier, StepEffectKind, StepInputSource, StepNode, StepPlan, StepPropertyType,
-    admit_step_capability,
+    CapabilityTier, StepInputSource, StepNode, StepPlan, StepPropertyType, admit_step_capability,
 };
 use kiln_types::{CoreResult, Diagnostic};
 use molten_dataspace_core::dataspace::{RuntimeSnapshot, RuntimeState};
@@ -85,85 +86,11 @@ pub struct DeterministicKahnOracle;
 
 impl DependencyOracle for DeterministicKahnOracle {
     fn topological_order(&self, edges: &[(u64, u64)], node_count: u64) -> Option<Vec<u64>> {
-        let count = usize::try_from(node_count).ok()?;
-        let mut indegree = vec![0_usize; count];
-        let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); count];
-
-        for &(from, to) in edges {
-            let from_idx = usize::try_from(from).ok()?;
-            let to_idx = usize::try_from(to).ok()?;
-            if from_idx >= count || to_idx >= count {
-                return None;
-            }
-            let deg = indegree.get_mut(to_idx)?;
-            *deg = deg.checked_add(1)?;
-            outgoing.get_mut(from_idx)?.push(to_idx);
-        }
-
-        let mut ready = BTreeSet::new();
-        for (idx, &deg) in indegree.iter().enumerate() {
-            if deg == 0 {
-                ready.insert(idx);
-            }
-        }
-
-        let mut order = Vec::with_capacity(count);
-        while let Some(next_idx) = ready.pop_first() {
-            let next_u64 = u64::try_from(next_idx).ok()?;
-            order.push(next_u64);
-            if let Some(neighbors) = outgoing.get(next_idx) {
-                for &target in neighbors {
-                    let deg = indegree.get_mut(target)?;
-                    *deg = deg.checked_sub(1)?;
-                    if *deg == 0 {
-                        ready.insert(target);
-                    }
-                }
-            }
-        }
-
-        if order.len() == count {
-            Some(order)
-        } else {
-            None
-        }
+        kiln_ci_core::ci_scheduler::topological_order_kahn(edges, node_count)
     }
 
     fn is_topological_order(&self, edges: &[(u64, u64)], node_count: u64, order: &[u64]) -> bool {
-        let Ok(count) = usize::try_from(node_count) else {
-            return false;
-        };
-        if order.len() != count {
-            return false;
-        }
-        let mut positions = vec![None; count];
-        for (pos, &node) in order.iter().enumerate() {
-            let Ok(idx) = usize::try_from(node) else {
-                return false;
-            };
-            let Some(slot) = positions.get_mut(idx) else {
-                return false;
-            };
-            if slot.is_some() {
-                return false;
-            }
-            *slot = Some(pos);
-        }
-        edges.iter().all(|&(from, to)| {
-            let Ok(from_idx) = usize::try_from(from) else {
-                return false;
-            };
-            let Ok(to_idx) = usize::try_from(to) else {
-                return false;
-            };
-            match (
-                positions.get(from_idx).and_then(|entry| *entry),
-                positions.get(to_idx).and_then(|entry| *entry),
-            ) {
-                (Some(from_pos), Some(to_pos)) => from_pos < to_pos,
-                _ => false,
-            }
-        })
+        kiln_ci_core::ci_scheduler::is_topological_order_kahn(edges, node_count, order)
     }
 
     fn deps_satisfied(&self, deps: &[u64], completed: &[u64]) -> bool {
@@ -380,15 +307,19 @@ impl RealizedMoltenJobDag {
                 err.to_string(),
             )
         })?;
-        gather_inputs(node, &self.dag.edges, outputs_by_index, &self.execution_plan).map_err(
-            |err| {
-                diag(
-                    "aspen_job_dag_gather_inputs",
-                    "aspen.job_dag.routing",
-                    err.to_string(),
-                )
-            },
+        gather_inputs(
+            node,
+            &self.dag.edges,
+            outputs_by_index,
+            &self.execution_plan,
         )
+        .map_err(|err| {
+            diag(
+                "aspen_job_dag_gather_inputs",
+                "aspen.job_dag.routing",
+                err.to_string(),
+            )
+        })
     }
 }
 
@@ -413,7 +344,8 @@ pub fn lower_step_plan_to_molten_dag(
     validate_plan_semantics(plan)?;
 
     let full_policy_refs = collect_shared_policy_refs(&routing.hosts);
-    let full_dag_value = build_dag_packed_value(&plan.steps, plan.capability_tier, &full_policy_refs)?;
+    let full_dag_value =
+        build_dag_packed_value(&plan.steps, plan.capability_tier, &full_policy_refs)?;
     let full_dag = parse_job_dag_value(
         &full_dag_value,
         &DeterministicKahnOracle,
@@ -427,21 +359,20 @@ pub fn lower_step_plan_to_molten_dag(
             err.to_string(),
         )
     })?;
-    let full_exec_plan =
-        execution_plan(&full_dag.nodes, &full_dag.edges, &DeterministicKahnOracle).map_err(
-            |err| {
-                diag(
-                    "aspen_job_dag_topology_rejected",
-                    "aspen.job_dag.ordering",
-                    err.to_string(),
-                )
-            },
-        )?;
+    let full_exec_plan = execution_plan(&full_dag.nodes, &full_dag.edges, &DeterministicKahnOracle)
+        .map_err(|err| {
+            diag(
+                "aspen_job_dag_topology_rejected",
+                "aspen.job_dag.ordering",
+                err.to_string(),
+            )
+        })?;
 
     let (dag, exec_plan, skipped_steps) = match affected_slice {
         None => (full_dag, full_exec_plan, Vec::new()),
         Some(allowed) => {
-            let (projected_steps, skipped) = project_affected_slice(plan, &full_exec_plan, allowed)?;
+            let (projected_steps, skipped) =
+                project_affected_slice(plan, &full_exec_plan, allowed)?;
             if projected_steps.is_empty() {
                 return Err(diag(
                     "aspen_job_dag_empty_slice",
@@ -464,15 +395,18 @@ pub fn lower_step_plan_to_molten_dag(
                     err.to_string(),
                 )
             })?;
-            let sliced_plan =
-                execution_plan(&sliced_dag.nodes, &sliced_dag.edges, &DeterministicKahnOracle)
-                    .map_err(|err| {
-                        diag(
-                            "aspen_job_dag_slice_topology_rejected",
-                            "aspen.job_dag.slice",
-                            err.to_string(),
-                        )
-                    })?;
+            let sliced_plan = execution_plan(
+                &sliced_dag.nodes,
+                &sliced_dag.edges,
+                &DeterministicKahnOracle,
+            )
+            .map_err(|err| {
+                diag(
+                    "aspen_job_dag_slice_topology_rejected",
+                    "aspen.job_dag.slice",
+                    err.to_string(),
+                )
+            })?;
             (sliced_dag, sliced_plan, skipped)
         }
     };
@@ -1096,7 +1030,9 @@ impl JobDagDataspaceSession {
             actor: actor.to_owned(),
             value: unheld_fact,
         };
-        let pending = self.state.begin_turn_with_cause(&retract, &self.next_cause());
+        let pending = self
+            .state
+            .begin_turn_with_cause(&retract, &self.next_cause());
         let (events, receipt) = self
             .state
             .commit_turn_with_predicate_receipt(pending)
@@ -1269,7 +1205,10 @@ impl JobDagDataspaceSession {
             return Err(diag(
                 "aspen_dataspace_predicate_denied",
                 "aspen.dataspace.turn",
-                format!("dataspace predicate denied {} commit for {actor}", kind.as_str()),
+                format!(
+                    "dataspace predicate denied {} commit for {actor}",
+                    kind.as_str()
+                ),
             ));
         }
         let turn_ref = extract_committed_turn_ref(&events).ok_or_else(|| {
@@ -1350,7 +1289,10 @@ fn validate_plan_semantics(plan: &StepPlan) -> CoreResult<()> {
                 return Err(diag(
                     "aspen_job_dag_duplicate_output_port",
                     "aspen.job_dag.port",
-                    format!("step {id_str} declares duplicate output port {}", output.schema.name),
+                    format!(
+                        "step {id_str} declares duplicate output port {}",
+                        output.schema.name
+                    ),
                 ));
             }
         }
@@ -1388,7 +1330,9 @@ fn validate_plan_semantics(plan: &StepPlan) -> CoreResult<()> {
                     return Err(diag(
                         "aspen_job_dag_unknown_output_port",
                         "aspen.job_dag.port",
-                        format!("producer step {producer_id} does not declare output port {output_name}"),
+                        format!(
+                            "producer step {producer_id} does not declare output port {output_name}"
+                        ),
                     ));
                 };
                 if producer_ty != input.schema.property_type {
@@ -1429,8 +1373,15 @@ fn build_dag_packed_value(
     for step in steps {
         let id = step.id.as_str();
         let has_dependents = dependents_count.get(id).copied().unwrap_or(0) > 0;
-        let kind = stage_kind_for_step(step, has_dependents);
-        let op_ref = builtin_stage_operation_ref(builtin_op_for_kind(kind)).map_err(|err| {
+        let kind = kiln_ci_core::ci_scheduler::molten_stage_kind(
+            step.depends_on.len(),
+            step.effect,
+            has_dependents,
+        );
+        let op_ref = builtin_stage_operation_ref(
+            kiln_ci_core::ci_scheduler::molten_builtin_op_for_kind(kind),
+        )
+        .map_err(|err| {
             diag(
                 "aspen_job_dag_stage_op_ref",
                 "aspen.job_dag.node",
@@ -1455,7 +1406,7 @@ fn build_dag_packed_value(
             "kiln-step-stage-v1",
             vec![
                 record("step-kind", vec![string(step.kind.as_str())]),
-                record("effect-class", vec![string(step_effect_label(step.effect))]),
+                record("effect-class", vec![string(step.effect.as_str())]),
                 record(
                     "capability-tier",
                     vec![string(capability_tier_label(capability_tier))],
@@ -1475,7 +1426,7 @@ fn build_dag_packed_value(
                 config,
                 effect_manifest_refs: &[domain_ref(
                     "kiln.aspen.step.effect-manifest.v1",
-                    step_effect_label(step.effect),
+                    step.effect.as_str(),
                 )],
                 policy_refs,
                 evidence_refs: &[],
@@ -1707,13 +1658,14 @@ fn realize_step_offload(
             err.to_string(),
         )
     })?;
-    let admission_request = parse_job_admission_request_value(&admission_req_val).map_err(|err| {
-        diag(
-            "aspen_admission_request_parse",
-            "aspen.job_dag.intake",
-            err.to_string(),
-        )
-    })?;
+    let admission_request =
+        parse_job_admission_request_value(&admission_req_val).map_err(|err| {
+            diag(
+                "aspen_admission_request_parse",
+                "aspen.job_dag.intake",
+                err.to_string(),
+            )
+        })?;
 
     let dep_ids = dependency_ids(exec_plan, step_id).map_err(|err| {
         diag(
@@ -1850,8 +1802,8 @@ fn realize_step_offload(
         "kiln.aspen.remote-exec.nonce.v1",
         &format!("{}:{}:{}", dag.job_ref, target.host_id, step_id),
     );
-    let descriptor_val = remote_execution_closure_descriptor_value(
-        &RemoteExecutionClosureDescriptorInput {
+    let descriptor_val =
+        remote_execution_closure_descriptor_value(&RemoteExecutionClosureDescriptorInput {
             root_artifact_ref: stage_artifact_ref.clone(),
             dependency_refs: closure_deps,
             closure_digest_ref: None,
@@ -1862,15 +1814,14 @@ fn realize_step_offload(
             policy_refs: target.local_policy_refs.clone(),
             evidence_refs: target.provenance_receipt_refs.clone(),
             replay_nonce_ref,
-        },
-    )
-    .map_err(|err| {
-        diag(
-            "aspen_closure_descriptor_build",
-            "aspen.job_dag.offload",
-            err.to_string(),
-        )
-    })?;
+        })
+        .map_err(|err| {
+            diag(
+                "aspen_closure_descriptor_build",
+                "aspen.job_dag.offload",
+                err.to_string(),
+            )
+        })?;
     let closure_descriptor =
         parse_remote_execution_closure_descriptor(&descriptor_val).map_err(|err| {
             diag(
@@ -1938,8 +1889,10 @@ fn realize_step_offload(
     })?;
 
     let fetched_refs = closure_plan.selected_fetch_refs.clone();
-    let handler_admission_ref =
-        domain_ref("kiln.aspen.handler-profile-admission.v1", &target.handler_profile);
+    let handler_admission_ref = domain_ref(
+        "kiln.aspen.handler-profile-admission.v1",
+        &target.handler_profile,
+    );
     let closure_admission = admit_remote_execution(RemoteExecutionAdmissionInput {
         request: remote_req_val,
         closure_plan: closure_plan.value.clone(),
@@ -2155,41 +2108,6 @@ fn routing_canonical_bytes(offloads: &BTreeMap<String, StepOffloadPlan>) -> Vec<
     molten_preserves_core::writer::encode_canonical(&val)
 }
 
-fn stage_kind_for_step(step: &StepNode, has_dependents: bool) -> &'static str {
-    if step.depends_on.is_empty() {
-        "source"
-    } else if !has_dependents {
-        "materialize"
-    } else if step.depends_on.len() > 1 {
-        "reduce"
-    } else if step.effect == StepEffectKind::Test {
-        "filter"
-    } else {
-        "map"
-    }
-}
-
-const fn builtin_op_for_kind(kind: &str) -> &'static str {
-    match kind.as_bytes() {
-        b"source" => "source",
-        b"materialize" => "materialize",
-        b"filter" => "keep-all",
-        b"reduce" => "concat-lists",
-        _ => "identity",
-    }
-}
-
-const fn step_effect_label(effect: StepEffectKind) -> &'static str {
-    match effect {
-        StepEffectKind::ReadOnly => "read_only",
-        StepEffectKind::Build => "build",
-        StepEffectKind::Test => "test",
-        StepEffectKind::CachePublish => "cache_publish",
-        StepEffectKind::ProductionDeploy => "production_deploy",
-        StepEffectKind::SecretAccess => "secret_access",
-    }
-}
-
 const fn capability_tier_label(tier: CapabilityTier) -> &'static str {
     match tier {
         CapabilityTier::TrustedCanonical => "trusted_canonical",
@@ -2218,9 +2136,7 @@ fn domain_ref(domain: &str, seed: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use kiln_ci_core::ci_scheduler::{
-        StepInputBinding, StepOutputBinding, StepPropertySchema,
-    };
+    use kiln_ci_core::ci_scheduler::{StepInputBinding, StepOutputBinding, StepPropertySchema};
     use kiln_types::{Alias, CandidateId};
 
     use super::*;
@@ -2387,7 +2303,10 @@ mod tests {
             session.record_step_completed("fetch", "att-1", vec![fetch_out.clone()])?;
 
             assert_eq!(session.ready_steps(), vec!["build_a", "build_b"]);
-            assert_eq!(session.gather_step_inputs("build_a")?, vec![fetch_out.clone()]);
+            assert_eq!(
+                session.gather_step_inputs("build_a")?,
+                vec![fetch_out.clone()]
+            );
             assert_eq!(session.gather_step_inputs("build_b")?, vec![fetch_out]);
 
             session.offload_step("build_a", "att-2")?;
@@ -2398,10 +2317,7 @@ mod tests {
             session.record_step_completed("build_b", "att-3", vec![b_out.clone()])?;
 
             assert_eq!(session.ready_steps(), vec!["verify"]);
-            assert_eq!(
-                session.gather_step_inputs("verify")?,
-                vec![a_out, b_out]
-            );
+            assert_eq!(session.gather_step_inputs("verify")?, vec![a_out, b_out]);
 
             session.offload_step("verify", "att-4")?;
             let v_out = record("step-output-v1", vec![string("verify"), string("ok")]);
@@ -2474,12 +2390,16 @@ mod tests {
         )));
 
         // Conflicting duplicate terminal outcome on already-completed `build_a` also rolls back cleanly.
-        let conflict = session.record_step_failed("build_a", "att-build-a-1", 1, "late-fault", true);
+        let conflict =
+            session.record_step_failed("build_a", "att-build-a-1", 1, "late-fault", true);
         assert!(conflict.is_err());
 
         // Committed dataspace state and deterministic BLAKE3 identities remain intact.
         let snapshot_after_fault = session.snapshot();
-        assert_eq!(snapshot_after_fault.snapshot_ref(), snapshot_ref_before_fault);
+        assert_eq!(
+            snapshot_after_fault.snapshot_ref(),
+            snapshot_ref_before_fault
+        );
         assert_eq!(snapshot_after_fault.assertions.len(), assertions_before);
         assert_eq!(session.rolled_back_turns().len(), 2);
 
@@ -2539,7 +2459,13 @@ mod tests {
         };
         let routing = aspen_hosts_routing();
         let err = match lower_step_plan_to_molten_dag(&cyclic, None, &routing) {
-            Ok(_) => return Err(diag("test_expected_error", "test", "expected cyclic DAG to be rejected")),
+            Ok(_) => {
+                return Err(diag(
+                    "test_expected_error",
+                    "test",
+                    "expected cyclic DAG to be rejected",
+                ));
+            }
             Err(err) => err,
         };
         assert_eq!(err.code, "aspen_job_dag_parse_rejected");
@@ -2597,14 +2523,26 @@ mod tests {
         session.record_step_completed("fetch", "att-1", vec![string("done")])?;
         let snap_after_fetch = session.snapshot_ref();
 
-        assert!(session.record_step_completed("fetch", "att-1", vec![string("dup")]).is_err());
-        assert!(session.record_step_failed("fetch", "att-1", 2, "conflict", true).is_err());
+        assert!(
+            session
+                .record_step_completed("fetch", "att-1", vec![string("dup")])
+                .is_err()
+        );
+        assert!(
+            session
+                .record_step_failed("fetch", "att-1", 2, "conflict", true)
+                .is_err()
+        );
         assert_eq!(session.snapshot_ref(), snap_after_fetch);
 
         // Record terminal DAG outcome then reject conflicting duplicate DAG terminal.
         session.record_dag_terminal(DagTerminalOutcome::Failed { exit_code: 1 })?;
         let snap_terminal = session.snapshot_ref();
-        assert!(session.record_dag_terminal(DagTerminalOutcome::Succeeded).is_err());
+        assert!(
+            session
+                .record_dag_terminal(DagTerminalOutcome::Succeeded)
+                .is_err()
+        );
         assert_eq!(session.snapshot_ref(), snap_terminal);
         Ok(())
     }

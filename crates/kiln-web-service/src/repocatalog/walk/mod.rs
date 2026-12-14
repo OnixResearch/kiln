@@ -234,10 +234,14 @@ pub(super) fn detect_vcs_kind(
     None
 }
 
+fn has_plain_file_type(path: &std::path::Path, predicate: fn(&std::fs::Metadata) -> bool) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && predicate(&m))
+}
+
 pub(super) fn is_plain_dir(path: &std::path::Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+    has_plain_file_type(path, std::fs::Metadata::is_dir)
 }
 
 pub(super) fn is_plain_file(path: &std::path::Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    has_plain_file_type(path, std::fs::Metadata::is_file)
 }

@@ -504,29 +504,27 @@ impl GithubPublicationClient {
         }
     }
 
-    fn get(&self, url: &str) -> Result<ureq::Response, HttpError> {
+    fn request(&self, method: &str, url: &str) -> Result<ureq::Request, HttpError> {
         let token = self.http.token.as_str().map_err(HttpError::Other)?;
-        self.http
+        Ok(self
+            .http
             .agent
-            .get(url)
+            .request(method, url)
             .set("Authorization", &format!("Bearer {token}"))
             .set("Accept", "application/vnd.github+json")
             .set("X-GitHub-Api-Version", API_VERSION)
-            .set("User-Agent", "kiln")
+            .set("User-Agent", "kiln"))
+    }
+
+    fn get(&self, url: &str) -> Result<ureq::Response, HttpError> {
+        self.request("GET", url)?
             .call()
             .map_err(HttpError::from_ureq)
     }
 
     fn post(&self, url: &str, body: &str) -> Result<ureq::Response, HttpError> {
-        let token = self.http.token.as_str().map_err(HttpError::Other)?;
-        self.http
-            .agent
-            .post(url)
-            .set("Authorization", &format!("Bearer {token}"))
-            .set("Accept", "application/vnd.github+json")
-            .set("X-GitHub-Api-Version", API_VERSION)
+        self.request("POST", url)?
             .set("Content-Type", "application/json")
-            .set("User-Agent", "kiln")
             .send_string(body)
             .map_err(HttpError::from_ureq)
     }

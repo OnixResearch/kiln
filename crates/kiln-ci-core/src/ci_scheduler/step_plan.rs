@@ -3,6 +3,7 @@
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,139 @@ pub enum StepEffectKind {
     CachePublish,
     ProductionDeploy,
     SecretAccess,
+}
+
+impl StepEffectKind {
+    /// Canonical snake_case label for this step effect class.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::Build => "build",
+            Self::Test => "test",
+            Self::CachePublish => "cache_publish",
+            Self::ProductionDeploy => "production_deploy",
+            Self::SecretAccess => "secret_access",
+        }
+    }
+}
+
+/// Classify a step node into its Molten job-DAG stage kind.
+#[must_use]
+pub const fn molten_stage_kind(
+    depends_on_len: usize,
+    effect: StepEffectKind,
+    has_dependents: bool,
+) -> &'static str {
+    if depends_on_len == 0 {
+        "source"
+    } else if !has_dependents {
+        "materialize"
+    } else if depends_on_len > 1 {
+        "reduce"
+    } else if matches!(effect, StepEffectKind::Test) {
+        "filter"
+    } else {
+        "map"
+    }
+}
+
+/// Map a Molten job-DAG stage kind label to its built-in operator name.
+#[must_use]
+pub const fn molten_builtin_op_for_kind(kind: &str) -> &'static str {
+    match kind.as_bytes() {
+        b"source" => "source",
+        b"materialize" => "materialize",
+        b"filter" => "keep-all",
+        b"reduce" => "concat-lists",
+        _ => "identity",
+    }
+}
+
+/// Compute the deterministic smallest-index-first Kahn topological ordering over `0..node_count`.
+#[must_use]
+pub fn topological_order_kahn(edges: &[(u64, u64)], node_count: u64) -> Option<Vec<u64>> {
+    let count = usize::try_from(node_count).ok()?;
+    let mut indegree = vec![0_usize; count];
+    let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); count];
+
+    for &(from, to) in edges {
+        let from_idx = usize::try_from(from).ok()?;
+        let to_idx = usize::try_from(to).ok()?;
+        if from_idx >= count || to_idx >= count {
+            return None;
+        }
+        let deg = indegree.get_mut(to_idx)?;
+        *deg = deg.checked_add(1)?;
+        outgoing.get_mut(from_idx)?.push(to_idx);
+    }
+
+    let mut ready = BTreeSet::new();
+    for (idx, &deg) in indegree.iter().enumerate() {
+        if deg == 0 {
+            ready.insert(idx);
+        }
+    }
+
+    let mut order = Vec::with_capacity(count);
+    while let Some(next_idx) = ready.pop_first() {
+        let next_u64 = u64::try_from(next_idx).ok()?;
+        order.push(next_u64);
+        if let Some(neighbors) = outgoing.get(next_idx) {
+            for &target in neighbors {
+                let deg = indegree.get_mut(target)?;
+                *deg = deg.checked_sub(1)?;
+                if *deg == 0 {
+                    ready.insert(target);
+                }
+            }
+        }
+    }
+
+    if order.len() == count {
+        Some(order)
+    } else {
+        None
+    }
+}
+
+/// Verify that `order` is a valid topological ordering of `edges` over `0..node_count`.
+#[must_use]
+pub fn is_topological_order_kahn(edges: &[(u64, u64)], node_count: u64, order: &[u64]) -> bool {
+    let Ok(count) = usize::try_from(node_count) else {
+        return false;
+    };
+    if order.len() != count {
+        return false;
+    }
+    let mut positions = vec![None; count];
+    for (pos, &node) in order.iter().enumerate() {
+        let Ok(idx) = usize::try_from(node) else {
+            return false;
+        };
+        let Some(slot) = positions.get_mut(idx) else {
+            return false;
+        };
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(pos);
+    }
+    edges.iter().all(|&(from, to)| {
+        let Ok(from_idx) = usize::try_from(from) else {
+            return false;
+        };
+        let Ok(to_idx) = usize::try_from(to) else {
+            return false;
+        };
+        match (
+            positions.get(from_idx).and_then(|entry| *entry),
+            positions.get(to_idx).and_then(|entry| *entry),
+        ) {
+            (Some(from_pos), Some(to_pos)) => from_pos < to_pos,
+            _ => false,
+        }
+    })
 }
 
 /// Verify that `tier` is authorized to execute `effect` before step admission.

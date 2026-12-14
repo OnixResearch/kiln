@@ -129,3 +129,26 @@ pub(crate) fn default_async_limits() -> kiln_http_shell::async_server::AsyncHttp
         ),
     }
 }
+
+/// Check whether `path` exists as a non-symlink directory.
+#[must_use]
+pub(crate) fn is_non_symlink_dir(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+}
+
+/// Deserialize a JSON document and validate it with `validate`.
+pub(crate) fn parse_validated_json<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    decode_err: impl FnOnce(serde_json::Error) -> String,
+    validate: impl FnOnce(&T) -> Result<(), String>,
+) -> Result<T, String> {
+    let config: T = serde_json::from_slice(bytes).map_err(decode_err)?;
+    validate(&config)?;
+    Ok(config)
+}
+
+#[cfg(test)]
+pub(crate) fn test_content_id(ch: char) -> Result<kiln_types::ContentId, String> {
+    kiln_types::ContentId::from_blake3_hex(ch.to_string().repeat(64)).map_err(|err| err.message)
+}

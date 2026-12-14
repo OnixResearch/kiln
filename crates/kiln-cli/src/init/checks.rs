@@ -65,7 +65,7 @@ pub(crate) fn derive_project_id(name: &str) -> String {
 
 /// Validate a clean label (1..=256 chars, no control characters).
 pub(crate) fn validate_label(label: &str) -> Result<(), String> {
-    if label.is_empty() || label.len() > MAX_LABEL_BYTES || label.chars().any(char::is_control) {
+    if !kiln_types::bounded_text(label, MAX_LABEL_BYTES) {
         return Err("project label must be 1..=256 characters without control bytes".to_owned());
     }
     Ok(())

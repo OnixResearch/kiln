@@ -532,6 +532,7 @@ pub fn backup(
     fs::fsync(&root).map_err(err)?;
     Ok(manifest)
 }
+#[derive(Clone, Copy)]
 struct SnapshotExpected<'a> {
     bytes: u64,
     digest: &'a str,
@@ -551,26 +552,6 @@ impl<'a> SnapshotExpected<'a> {
             schema,
             counts,
         }
-    }
-}
-impl BackupManifest {
-    fn expected(&self) -> SnapshotExpected<'_> {
-        SnapshotExpected::from_fields(
-            self.database_bytes,
-            &self.database_blake3,
-            &self.schema_blake3,
-            &self.table_rows,
-        )
-    }
-}
-impl ReplaySnapshot {
-    fn expected(&self) -> SnapshotExpected<'_> {
-        SnapshotExpected::from_fields(
-            self.database_bytes,
-            &self.database_blake3,
-            &self.schema_blake3,
-            &self.table_rows,
-        )
     }
 }
 fn verify_snapshot(
@@ -666,7 +647,13 @@ pub fn restore(
     if total > p.maximum_database_bytes {
         return Err("restore bundle exceeds profile size bound".into());
     }
-    verify_snapshot(&source, "state.sqlite3", m.expected(), p, true)?;
+    let primary_expected = SnapshotExpected::from_fields(
+        m.database_bytes,
+        &m.database_blake3,
+        &m.schema_blake3,
+        &m.table_rows,
+    );
+    verify_snapshot(&source, "state.sqlite3", primary_expected, p, true)?;
     let mut targets = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for (index, s) in m.replay_stores.iter().enumerate() {
@@ -677,13 +664,19 @@ pub fn restore(
         }
         let (dir, leaf) = replay_location(p, &s.original_path)?;
         absent_replay(&dir, &leaf)?;
-        verify_snapshot(&source, &s.snapshot_name, s.expected(), p, false)?;
-        targets.push((dir, leaf));
+        let replay_expected = SnapshotExpected::from_fields(
+            s.database_bytes,
+            &s.database_blake3,
+            &s.schema_blake3,
+            &s.table_rows,
+        );
+        verify_snapshot(&source, &s.snapshot_name, replay_expected, p, false)?;
+        targets.push((dir, leaf, replay_expected));
     }
     let target_root = root(&p.restore_root)?;
     let target = child(&target_root, target_id, true)?;
     // Validate every byte and target before the first native install. Partial failures remain explicit, never overwritten.
-    for (s, (dir, leaf)) in m.replay_stores.iter().zip(&targets) {
+    for (s, (dir, leaf, replay_expected)) in m.replay_stores.iter().zip(&targets) {
         absent_replay(dir, leaf)?;
         copy_snapshot(
             &source,
@@ -694,7 +687,7 @@ pub fn restore(
             &s.database_blake3,
             p,
         )?;
-        verify_snapshot(dir, leaf, s.expected(), p, false)?;
+        verify_snapshot(dir, leaf, *replay_expected, p, false)?;
     }
     // Publish the reopenable primary last, only after every replay store is durable.
     copy_snapshot(
@@ -706,7 +699,7 @@ pub fn restore(
         &m.database_blake3,
         p,
     )?;
-    verify_snapshot(&target, "hosted.sqlite", m.expected(), p, true)?;
+    verify_snapshot(&target, "hosted.sqlite", primary_expected, p, true)?;
     fs::fsync(&target_root).map_err(err)?;
     Ok(p.restore_root.join(target_id).join("hosted.sqlite"))
 }

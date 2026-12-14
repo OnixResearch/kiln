@@ -13,7 +13,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn extract_run_dir_from_stdin(raw_stdin: &str, require_trusted_arm: bool) -> Result<PathBuf, String> {
+fn extract_run_dir_from_stdin(
+    raw_stdin: &str,
+    require_trusted_arm: bool,
+) -> Result<PathBuf, String> {
     let trimmed = raw_stdin.trim();
     if trimmed.starts_with('[') || trimmed.starts_with('{') {
         let arms = parse_merge_arms(trimmed)?;
@@ -33,7 +36,9 @@ fn extract_run_dir_from_stdin(raw_stdin: &str, require_trusted_arm: bool) -> Res
         return Err(String::from("missing RUN_DIR in merged stdin"));
     }
     if require_trusted_arm {
-        return Err(String::from("expected JSON merge payload with trusted_context arm"));
+        return Err(String::from(
+            "expected JSON merge payload with trusted_context arm",
+        ));
     }
     let rd = find_kv_in_text(raw_stdin, "RUN_DIR")
         .ok_or_else(|| String::from("missing RUN_DIR on stdin"))?;
@@ -319,7 +324,14 @@ pub fn gc_audit_vein(
 
     let repo_s = repo.to_string_lossy().into_owned();
     match Command::new(&vein_bin)
-        .args(["--json", "--min-jaccard", "0.40", "--max-matches", "40", &repo_s])
+        .args([
+            "--json",
+            "--min-jaccard",
+            "0.40",
+            "--max-matches",
+            "40",
+            &repo_s,
+        ])
         .output()
     {
         Ok(out) if out.status.success() => {
@@ -425,7 +437,10 @@ pub fn gc_audit_hygiene(repo_arg: &str, raw_stdin: &str) -> i32 {
         }
     };
     let check_log = format!("{out}{err}");
-    let _ = write_file_plain(&run_dir.join("cargo-check-before.log"), check_log.as_bytes());
+    let _ = write_file_plain(
+        &run_dir.join("cargo-check-before.log"),
+        check_log.as_bytes(),
+    );
     if rc != 0 {
         eprintln!("ERROR: cargo check failed with rc={rc}");
         return rc;
@@ -477,7 +492,9 @@ pub fn gc_audit_hygiene(repo_arg: &str, raw_stdin: &str) -> i32 {
     for (loc, rel) in god_files.iter().take(40) {
         report.push(format!("{loc} {rel}"));
     }
-    report.push(String::from("=== Dead-code / unused warnings (cargo check) ==="));
+    report.push(String::from(
+        "=== Dead-code / unused warnings (cargo check) ===",
+    ));
     for line in check_log
         .lines()
         .filter(|l| l.contains("warning:") || l.contains("dead_code") || l.contains("unused"))
@@ -529,8 +546,14 @@ pub fn gc_audit_conformance(repo_arg: &str, raw_stdin: &str) -> i32 {
             return 1;
         }
     };
-    let _ = write_file_plain(&run_dir.join("repo-invariants-baseline.out"), ri_out.as_bytes());
-    let _ = write_file_plain(&run_dir.join("repo-invariants-baseline.err"), ri_err.as_bytes());
+    let _ = write_file_plain(
+        &run_dir.join("repo-invariants-baseline.out"),
+        ri_out.as_bytes(),
+    );
+    let _ = write_file_plain(
+        &run_dir.join("repo-invariants-baseline.err"),
+        ri_err.as_bytes(),
+    );
     let summary = parse_cargo_test_summary(&ri_out);
     if ri_rc != 0 || summary.total_passed < 1 || summary.any_failed_status {
         eprintln!(
@@ -540,16 +563,22 @@ pub fn gc_audit_conformance(repo_arg: &str, raw_stdin: &str) -> i32 {
         return 1;
     }
 
-    let (c_rc, c_out, c_err) =
-        match run_cargo_capture(&["test", "--locked", "-p", "kiln-conformance"], &repo, &repo) {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("ERROR: {e}");
-                return 1;
-            }
-        };
+    let (c_rc, c_out, c_err) = match run_cargo_capture(
+        &["test", "--locked", "-p", "kiln-conformance"],
+        &repo,
+        &repo,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return 1;
+        }
+    };
     let combined = format!("{c_out}{c_err}{ri_out}");
-    let _ = write_file_plain(&run_dir.join("conformance-baseline.log"), combined.as_bytes());
+    let _ = write_file_plain(
+        &run_dir.join("conformance-baseline.log"),
+        combined.as_bytes(),
+    );
     if c_rc != 0 {
         eprintln!("ERROR: kiln-conformance baseline failed with rc={c_rc}");
         return c_rc;
@@ -588,7 +617,10 @@ pub fn gc_mechanical_prepass(repo_arg: &str, raw_stdin: &str) -> i32 {
     };
     let run_id = ctx.get("RUN_ID").and_then(Value::as_str).unwrap_or("");
     let target_rev = ctx.get("TARGET_REV").and_then(Value::as_str).unwrap_or("");
-    let decisions_tsv = ctx.get("DECISIONS_TSV").and_then(Value::as_str).unwrap_or("");
+    let decisions_tsv = ctx
+        .get("DECISIONS_TSV")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let trusted_tools_dir = ctx
         .get("TRUSTED_TOOLS_DIR")
         .and_then(Value::as_str)
@@ -739,8 +771,14 @@ pub fn gc_snapshot_diff(repo_arg: &str, raw_stdin: &str) -> i32 {
         }
     };
     let run_id = ctx.get("RUN_ID").and_then(Value::as_str).unwrap_or("");
-    let baseline_rev = ctx.get("BASELINE_REV").and_then(Value::as_str).unwrap_or("");
-    let decisions_tsv = ctx.get("DECISIONS_TSV").and_then(Value::as_str).unwrap_or("");
+    let baseline_rev = ctx
+        .get("BASELINE_REV")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let decisions_tsv = ctx
+        .get("DECISIONS_TSV")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let trusted_tools_dir = ctx
         .get("TRUSTED_TOOLS_DIR")
         .and_then(Value::as_str)
@@ -884,8 +922,14 @@ pub fn gc_post_verify(
         }
     };
     let run_id = ctx.get("RUN_ID").and_then(Value::as_str).unwrap_or("");
-    let baseline_rev = ctx.get("BASELINE_REV").and_then(Value::as_str).unwrap_or("");
-    let decisions_tsv = ctx.get("DECISIONS_TSV").and_then(Value::as_str).unwrap_or("");
+    let baseline_rev = ctx
+        .get("BASELINE_REV")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let decisions_tsv = ctx
+        .get("DECISIONS_TSV")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let trusted_tools_dir = ctx
         .get("TRUSTED_TOOLS_DIR")
         .and_then(Value::as_str)
@@ -895,16 +939,14 @@ pub fn gc_post_verify(
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    let vein_bin = match resolve_or_build_vein(
-        vein_bin_opt.or(vein_from_file.as_deref()),
-        vein_dir_opt,
-    ) {
-        Ok(b) => b,
-        Err(err) => {
-            eprintln!("ERROR: {err}");
-            return 1;
-        }
-    };
+    let vein_bin =
+        match resolve_or_build_vein(vein_bin_opt.or(vein_from_file.as_deref()), vein_dir_opt) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("ERROR: {err}");
+                return 1;
+            }
+        };
 
     let post_agent_rev = fs::read_to_string(run_dir.join("post-agent-rev.txt"))
         .unwrap_or_default()
@@ -961,7 +1003,10 @@ pub fn gc_post_verify(
         }
     };
     let chk_combined = format!("{chk_out}{chk_err}");
-    let _ = write_file_plain(&run_dir.join("cargo-check-after.log"), chk_combined.as_bytes());
+    let _ = write_file_plain(
+        &run_dir.join("cargo-check-after.log"),
+        chk_combined.as_bytes(),
+    );
     verify_log.push_str(&chk_combined);
     if chk_rc != 0 {
         let _ = write_file_plain(&run_dir.join("post-gc-verify.log"), verify_log.as_bytes());
@@ -987,8 +1032,14 @@ pub fn gc_post_verify(
             return 1;
         }
     };
-    let _ = write_file_plain(&run_dir.join("repo-invariants-after.out"), ri_out.as_bytes());
-    let _ = write_file_plain(&run_dir.join("repo-invariants-after.err"), ri_err.as_bytes());
+    let _ = write_file_plain(
+        &run_dir.join("repo-invariants-after.out"),
+        ri_out.as_bytes(),
+    );
+    let _ = write_file_plain(
+        &run_dir.join("repo-invariants-after.err"),
+        ri_err.as_bytes(),
+    );
     verify_log.push_str(&ri_out);
     verify_log.push_str(&ri_err);
     let ri_summary = parse_cargo_test_summary(&ri_out);
@@ -998,14 +1049,17 @@ pub fn gc_post_verify(
         return 1;
     }
 
-    let (conf_rc, conf_out, conf_err) =
-        match run_cargo_capture(&["test", "--locked", "-p", "kiln-conformance"], &repo, &repo) {
-            Ok(r) => r,
-            Err(err) => {
-                eprintln!("ERROR: {err}");
-                return 1;
-            }
-        };
+    let (conf_rc, conf_out, conf_err) = match run_cargo_capture(
+        &["test", "--locked", "-p", "kiln-conformance"],
+        &repo,
+        &repo,
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("ERROR: {err}");
+            return 1;
+        }
+    };
     verify_log.push_str(&conf_out);
     verify_log.push_str(&conf_err);
     if conf_rc != 0 {
@@ -1024,7 +1078,8 @@ pub fn gc_post_verify(
             Ok((prc, pout, perr)) => {
                 verify_log.push_str(&pout);
                 verify_log.push_str(&perr);
-                let _ = write_file_plain(&run_dir.join("post-gc-verify.log"), verify_log.as_bytes());
+                let _ =
+                    write_file_plain(&run_dir.join("post-gc-verify.log"), verify_log.as_bytes());
                 eprintln!("ERROR: pinned source pins check failed with rc={prc}");
                 return prc;
             }
@@ -1038,7 +1093,14 @@ pub fn gc_post_verify(
 
     let repo_s = repo.to_string_lossy().into_owned();
     match Command::new(&vein_bin)
-        .args(["--json", "--min-jaccard", "0.40", "--max-matches", "40", &repo_s])
+        .args([
+            "--json",
+            "--min-jaccard",
+            "0.40",
+            "--max-matches",
+            "40",
+            &repo_s,
+        ])
         .output()
     {
         Ok(out) if out.status.success() => {
@@ -1073,8 +1135,8 @@ pub fn gc_post_verify(
         return 1;
     }
 
-    let changed_files = fs::read_to_string(run_dir.join("post-agent-files.txt"))
-        .unwrap_or_default();
+    let changed_files =
+        fs::read_to_string(run_dir.join("post-agent-files.txt")).unwrap_or_default();
     let mut cmp_cmd = tool_command(&score_tool);
     cmp_cmd
         .env("KILN_REPO_ROOT", &repo)
@@ -1156,11 +1218,7 @@ pub fn gc_post_verify(
     0
 }
 
-pub fn slice_vein(
-    vein_bin_opt: Option<&str>,
-    vein_dir_opt: Option<&str>,
-    raw_stdin: &str,
-) -> i32 {
+pub fn slice_vein(vein_bin_opt: Option<&str>, vein_dir_opt: Option<&str>, raw_stdin: &str) -> i32 {
     let run_dir = match extract_run_dir_from_stdin(raw_stdin, false) {
         Ok(d) => d,
         Err(err) => {

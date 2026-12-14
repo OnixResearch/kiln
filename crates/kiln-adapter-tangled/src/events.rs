@@ -6,9 +6,10 @@
 //! trigger. Admission binds the pinned repository, the exact object id and a
 //! BLAKE3 replay key; it performs no I/O.
 
-use kiln_codec::encode_and_identify;
+use kiln_ci_core::untrusted::{
+    PullRequestTrustFacts, TrustDecision, UntrustedPullRequests, classify,
+};
 use kiln_types::ContentId;
-use kiln_ci_core::untrusted::{PullRequestTrustFacts, TrustDecision, UntrustedPullRequests, classify};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -197,9 +198,9 @@ fn pinned<'a>(profile: &'a AdmittedProfile, repo: &str) -> TangledResult<&'a Rep
 }
 
 fn replay_key<T: Serialize>(material: &T) -> TangledResult<ContentId> {
-    encode_and_identify(material, MAXIMUM_REPLAY_BYTES)
-        .map(|(_, identity)| identity)
-        .map_err(|_| malformed("tangled_event_identity"))
+    crate::error::encode_identity(material, MAXIMUM_REPLAY_BYTES, || {
+        malformed("tangled_event_identity")
+    })
 }
 
 fn object_id(value: &str) -> TangledResult<ObjectId> {

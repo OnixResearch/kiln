@@ -118,15 +118,19 @@ pub fn rex_ls_sessions_args() -> Vec<String> {
     vec!["ls".to_owned(), "--json".to_owned()]
 }
 
+fn owned_args(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|part| (*part).to_owned()).collect()
+}
+
+fn rex_server_args(server: Option<&str>, extra: &[&str]) -> Vec<String> {
+    let mut args = rex_global_args(server);
+    args.extend(extra.iter().map(|part| (*part).to_owned()));
+    args
+}
+
 #[must_use]
 pub fn rex_list_blocks_args(session_id: &str) -> Vec<String> {
-    vec![
-        "api".to_owned(),
-        "call".to_owned(),
-        "-s".to_owned(),
-        session_id.to_owned(),
-        "session.list_blocks".to_owned(),
-    ]
+    owned_args(&["api", "call", "-s", session_id, "session.list_blocks"])
 }
 
 #[must_use]
@@ -160,13 +164,7 @@ pub fn rex_capture_args(block_id: &str, ansi: bool) -> Vec<String> {
 
 #[must_use]
 pub fn rex_send_args(block_id: &str, text: &str) -> Vec<String> {
-    vec![
-        "send".to_owned(),
-        "-b".to_owned(),
-        block_id.to_owned(),
-        "--".to_owned(),
-        text.to_owned(),
-    ]
+    owned_args(&["send", "-b", block_id, "--", text])
 }
 
 #[must_use]
@@ -181,35 +179,22 @@ pub fn rex_send_keys_args(block_id: &str, keys: &[String]) -> Vec<String> {
 
 #[must_use]
 pub fn rex_interrupt_args(block_id: &str) -> Vec<String> {
-    vec![
-        "send-key".to_owned(),
-        "-b".to_owned(),
-        block_id.to_owned(),
-        "ctrl+c".to_owned(),
-    ]
+    owned_args(&["send-key", "-b", block_id, "ctrl+c"])
 }
 
 #[must_use]
 pub fn rex_close_block_args(block_id: &str) -> Vec<String> {
-    vec!["block".to_owned(), "close".to_owned(), block_id.to_owned()]
+    owned_args(&["block", "close", block_id])
 }
 
 #[must_use]
 pub fn rex_stream_args(server: Option<&str>, block_id: &str) -> Vec<String> {
-    let mut args = rex_global_args(server);
-    args.push("block".to_owned());
-    args.push("stream".to_owned());
-    args.push(block_id.to_owned());
-    args
+    rex_server_args(server, &["block", "stream", block_id])
 }
 
 #[must_use]
 pub fn rex_events_args(server: Option<&str>) -> Vec<String> {
-    let mut args = rex_global_args(server);
-    args.push("events".to_owned());
-    args.push("--all".to_owned());
-    args.push("--json".to_owned());
-    args
+    rex_server_args(server, &["events", "--all", "--json"])
 }
 
 #[must_use]

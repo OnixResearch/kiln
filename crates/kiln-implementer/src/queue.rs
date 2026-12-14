@@ -61,11 +61,14 @@ pub struct DeliveryQueue {
 
 impl DeliveryQueue {
     pub fn open(path: &Path, maximum_deliveries: usize) -> Result<Self, String> {
-        if maximum_deliveries == 0 || maximum_deliveries > MAX_DELIVERIES {
-            return Err("delivery queue bound is zero or exceeds its maximum".to_string());
-        }
-        let connection =
-            crate::ledger_access::open_sqlite_with_schema(path, BUSY_TIMEOUT_MS, SCHEMA)?;
+        let connection = crate::ledger_access::open_bounded_sqlite(
+            path,
+            maximum_deliveries,
+            MAX_DELIVERIES,
+            "delivery queue bound is zero or exceeds its maximum",
+            BUSY_TIMEOUT_MS,
+            SCHEMA,
+        )?;
         Ok(Self {
             connection,
             maximum_deliveries,

@@ -62,33 +62,25 @@ fn seal_with_grants(
         attempt: candidate.attempt().clone(),
         fence: candidate.fence(),
     };
-    let source_fix = kiln_adapter_basalt::test_support::SourceFixture::direct(
-        kiln_adapter_basalt::test_support::COORDINATOR_SEED,
+    crate::jobrunner::materialize::suite::harness::with_signed_source_fixture(
         candidate.repository(),
-        Some(&attempt),
+        &attempt,
         grants,
-        kiln_adapter_basalt::test_support::EXPIRES_S,
-    );
-    let signer = source_fix.signer();
-    let mut auth = source_fix.authority();
-    let sign = |req: &kiln_review_core::projection::authority::SourceAuthorityRequest| {
-        signer
-            .sign(req)
-            .map(kiln_impl_core::authority::AuthorityProfile::VerifiedUcan)
-            .map_err(|err| format!("{}: {}", err.code, err.message))
-    };
-    let mut ctx = crate::worker::source_auth::SourceAuthorization {
-        authority: &mut auth,
-        profile: crate::worker::source_auth::RequestProfile::Signer(&sign),
-        current,
-        now_unix_s: kiln_adapter_basalt::test_support::VERIFY_AT_S,
-    };
-    super::super::seal(
-        &fixture.repository,
-        overlay,
-        &fixture.facts,
-        candidate,
-        &mut ctx,
+        |_, auth, sign| {
+            let mut ctx = crate::worker::source_auth::SourceAuthorization {
+                authority: auth,
+                profile: crate::worker::source_auth::RequestProfile::Signer(sign),
+                current,
+                now_unix_s: kiln_adapter_basalt::test_support::VERIFY_AT_S,
+            };
+            super::super::seal(
+                &fixture.repository,
+                overlay,
+                &fixture.facts,
+                candidate,
+                &mut ctx,
+            )
+        },
     )
 }
 
@@ -191,8 +183,9 @@ fn assert_redacted_shared_projection(
     // 4. RetrieveResult projection filters hidden paths without leaking them.
     let ceiling =
         kiln_review_core::projection::disclosure::ViewCeiling::from_definition(&fixture.definition);
-    let shared_scope = kiln_review_core::projection::authority::PathScope::from_path("shared", true)
-        .unwrap_or_else(|| unreachable!("path"));
+    let shared_scope =
+        kiln_review_core::projection::authority::PathScope::from_path("shared", true)
+            .unwrap_or_else(|| unreachable!("path"));
     let attempt = kiln_review_core::projection::authority::AttemptFence {
         attempt: candidate.attempt().clone(),
         fence: candidate.fence(),

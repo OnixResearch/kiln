@@ -216,11 +216,14 @@ pub struct RunbookRoutingStore {
 
 impl RunbookRoutingStore {
     pub fn open(path: &Path, maximum_entries: usize) -> Result<Self, String> {
-        if maximum_entries == 0 || maximum_entries > MAX_STORE_ENTRIES {
-            return Err("runbook routing store bound is zero or exceeds its maximum".to_string());
-        }
-        let connection =
-            crate::ledger_access::open_sqlite_with_schema(path, BUSY_TIMEOUT_MS, SCHEMA)?;
+        let connection = crate::ledger_access::open_bounded_sqlite(
+            path,
+            maximum_entries,
+            MAX_STORE_ENTRIES,
+            "runbook routing store bound is zero or exceeds its maximum",
+            BUSY_TIMEOUT_MS,
+            SCHEMA,
+        )?;
         Ok(Self {
             connection,
             maximum_entries,

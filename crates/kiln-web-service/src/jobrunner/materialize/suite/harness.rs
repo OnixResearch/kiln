@@ -342,3 +342,36 @@ pub(super) fn prep_overlay(
         super::super::prepare_overlay(store, plan, pin, ctx)
     })
 }
+
+pub(in crate::jobrunner) fn with_signed_source_fixture<R>(
+    repository: &kiln_types::ContentId,
+    attempt: &kiln_review_core::projection::authority::AttemptFence,
+    grants: &[(
+        kiln_review_core::projection::authority::PathScope,
+        Vec<kiln_review_core::projection::authority::SourceViewOperation>,
+    )],
+    run: impl FnOnce(
+        &kiln_adapter_basalt::test_support::SourceFixture,
+        &mut kiln_adapter_basalt::BasaltSourceAuthority,
+        &dyn Fn(
+            &kiln_review_core::projection::authority::SourceAuthorityRequest,
+        ) -> Result<kiln_impl_core::authority::AuthorityProfile, String>,
+    ) -> R,
+) -> R {
+    let source_fix = kiln_adapter_basalt::test_support::SourceFixture::direct(
+        kiln_adapter_basalt::test_support::COORDINATOR_SEED,
+        repository,
+        Some(attempt),
+        grants,
+        kiln_adapter_basalt::test_support::EXPIRES_S,
+    );
+    let signer = source_fix.signer();
+    let mut auth = source_fix.authority();
+    let sign = |req: &kiln_review_core::projection::authority::SourceAuthorityRequest| {
+        signer
+            .sign(req)
+            .map(kiln_impl_core::authority::AuthorityProfile::VerifiedUcan)
+            .map_err(|err| format!("{}: {}", err.code, err.message))
+    };
+    run(&source_fix, &mut auth, &sign)
+}

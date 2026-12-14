@@ -1,8 +1,6 @@
 use alloc::string::ToString;
 
-pub(super) fn external(ns: &str, kind: &str, id: &str) -> crate::types::ExternalRef {
-    crate::types::ExternalRef::new(ns, kind, id).unwrap_or_else(|_| unreachable!())
-}
+pub(super) use crate::test_support::ext_ref as external;
 
 pub(super) fn sample_source(repo: &str, rev: &str) -> crate::source::SourceResolution {
     let exact = external("git", "revision", rev);

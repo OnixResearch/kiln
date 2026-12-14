@@ -1,15 +1,7 @@
 //! Work item mutation, attempt control, decision answer, and dispatcher routes.
 
-pub(super) fn handle(
-    name: &str,
-    arguments: &serde_json::Value,
-) -> Result<Option<super::super::DispatchRoute>, String> {
-    super::dispatch_first(
-        name,
-        arguments,
-        &[work_mutations, attempts, decisions_and_dispatch],
-    )
-}
+pub(super) const HANDLERS: &[super::RouteHandler] =
+    &[work_mutations, attempts, decisions_and_dispatch];
 
 fn work_mutations(
     name: &str,

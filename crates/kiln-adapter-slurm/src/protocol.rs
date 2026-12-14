@@ -1724,10 +1724,7 @@ fn derive_correlation(
     })
 }
 
-fn update_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
-    hasher.update(&(bytes.len() as u64).to_le_bytes());
-    hasher.update(bytes);
-}
+use kiln_ci_core::preview::update_len_prefixed_le as update_len_prefixed;
 
 pub(crate) fn validate_clean_absolute_path<'a>(
     path: &'a Path,

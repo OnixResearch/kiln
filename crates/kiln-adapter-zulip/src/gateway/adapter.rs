@@ -2,6 +2,17 @@
 
 use super::traits::{ZulipEventTransport as _, ZulipMessageTransport as _};
 
+impl super::rest::ZulipHttpClient {
+    fn with_message_id(
+        &self,
+        id: &kiln_types::ExternalRef,
+        action: impl FnOnce(u64) -> Result<(), crate::protocol::ZulipError>,
+    ) -> kiln_provider_api::PortResult<()> {
+        let message_id = crate::protocol::parse_zulip_message_id(id)?;
+        action(message_id).map_err(crate::protocol::zulip_error_to_port_failure)
+    }
+}
+
 impl kiln_provider_api::messaging::MessagingPort for super::rest::ZulipHttpClient {
     fn capabilities(&self) -> kiln_provider_api::messaging::MessagingCapabilities {
         kiln_provider_api::messaging::MessagingCapabilities {
@@ -49,9 +60,9 @@ impl kiln_provider_api::messaging::MessagingPort for super::rest::ZulipHttpClien
         body: &str,
     ) -> kiln_provider_api::PortResult<()> {
         self.capabilities().check_edit(id, body)?;
-        let message_id = crate::protocol::parse_zulip_message_id(id)?;
-        self.edit_message(message_id, Some(body), None)
-            .map_err(crate::protocol::zulip_error_to_port_failure)
+        self.with_message_id(id, |message_id| {
+            self.edit_message(message_id, Some(body), None)
+        })
     }
 
     fn react(
@@ -60,9 +71,7 @@ impl kiln_provider_api::messaging::MessagingPort for super::rest::ZulipHttpClien
         emoji: &str,
     ) -> kiln_provider_api::PortResult<()> {
         self.capabilities().check_react(id, emoji)?;
-        let message_id = crate::protocol::parse_zulip_message_id(id)?;
-        self.add_reaction(message_id, emoji)
-            .map_err(crate::protocol::zulip_error_to_port_failure)
+        self.with_message_id(id, |message_id| self.add_reaction(message_id, emoji))
     }
 
     fn poll(

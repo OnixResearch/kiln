@@ -1,8 +1,7 @@
 //! Swarm lifecycle and membership management commands.
 
 pub(super) fn list(rest: &[String]) -> Result<i32, super::super::args::Usage> {
-    let parsed = super::super::args::flags(rest, &[], &["--server"])?;
-    super::super::transport::call(&parsed, "GET", "/v1/swarms".to_owned(), None)
+    super::super::transport::get_simple(rest, "/v1/swarms")
 }
 
 pub(super) fn status(rest: &[String]) -> Result<i32, super::super::args::Usage> {
@@ -69,22 +68,21 @@ pub(super) fn spawn(rest: &[String]) -> Result<i32, super::super::args::Usage> {
             "--server",
         ],
     )?;
-    let mut body = serde_json::json!({
-        "name": super::super::args::required(&parsed, "--name")?,
-        "role": super::super::args::required(&parsed, "--role")?,
-        "harness": super::super::args::required(&parsed, "--harness")?,
-        "model": super::super::args::required(&parsed, "--model")?,
-        "brief": super::super::args::required(&parsed, "--brief")?,
-    });
-    super::insert_opt_strings(
-        &mut body,
+    let mut body = super::build_body(
         &parsed,
+        &[
+            ("--name", "name"),
+            ("--role", "role"),
+            ("--harness", "harness"),
+            ("--model", "model"),
+            ("--brief", "brief"),
+        ],
         &[
             ("--host", "host"),
             ("--scope", "scope"),
             ("--requester", "requester"),
         ],
-    );
+    )?;
     if let Some(object) = body.as_object_mut() {
         for (flag, key) in [("--attempt", "attempt"), ("--claim", "claim_identity")] {
             if parsed.contains_key(flag) {

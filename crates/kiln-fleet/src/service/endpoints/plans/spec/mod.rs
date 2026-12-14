@@ -4,9 +4,7 @@ mod health;
 mod queue;
 mod toggles;
 
-pub(super) fn test_content(ch: char) -> Result<kiln_types::ContentId, String> {
-    kiln_types::ContentId::from_blake3_hex(ch.to_string().repeat(64)).map_err(|err| err.message)
-}
+pub(super) use crate::base::test_content_id as test_content;
 
 pub(super) fn test_work(
     title: &str,

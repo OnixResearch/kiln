@@ -21,23 +21,23 @@ impl super::host::AcpServer {
         match action {
             kiln_fleet_core::acp::AcpPromptAction::Help => {
                 self.emit_help_message(&session_id, outbound);
-                end_turn_reply(id)
+                super::rpc::stop_reason_reply(id, kiln_fleet_core::acp::AcpStopReason::EndTurn)
             }
             kiln_fleet_core::acp::AcpPromptAction::ListTools { filter } => {
                 let text = kiln_fleet_core::acp::format_tools_catalog(filter.as_deref());
                 self.emit_agent_text(&session_id, text, outbound);
-                end_turn_reply(id)
+                super::rpc::stop_reason_reply(id, kiln_fleet_core::acp::AcpStopReason::EndTurn)
             }
             kiln_fleet_core::acp::AcpPromptAction::SetMode(mode) => {
                 self.apply_prompt_mode(&session_id, mode, outbound);
-                end_turn_reply(id)
+                super::rpc::stop_reason_reply(id, kiln_fleet_core::acp::AcpStopReason::EndTurn)
             }
             kiln_fleet_core::acp::AcpPromptAction::Unrecognized { input } => {
                 let message = format!(
                     "Unrecognized Kiln ACP request: `{input}`.\nRun `/help` or `/tools [filter]` to inspect all 117 Kiln RPC tools, or `/call <kiln_tool> {{...}}`."
                 );
                 self.emit_agent_text(&session_id, message, outbound);
-                end_turn_reply(id)
+                super::rpc::stop_reason_reply(id, kiln_fleet_core::acp::AcpStopReason::EndTurn)
             }
             kiln_fleet_core::acp::AcpPromptAction::InvokeRpc {
                 tool_name,
@@ -115,11 +115,4 @@ impl super::host::AcpServer {
             outbound,
         );
     }
-}
-
-pub(super) fn end_turn_reply(id: &serde_json::Value) -> serde_json::Value {
-    kiln_fleet_core::acp::jsonrpc_result(
-        id,
-        serde_json::json!({ "stopReason": kiln_fleet_core::acp::AcpStopReason::EndTurn }),
-    )
 }

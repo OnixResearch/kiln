@@ -5,21 +5,12 @@ const DEFAULT_STREAM_TIMEOUT_MS: u64 = 1_500;
 const MIN_STREAM_TIMEOUT_MS: u64 = 100;
 const MAX_STREAM_TIMEOUT_MS: u64 = 10_000;
 
-pub(super) fn handle(
-    name: &str,
-    arguments: &serde_json::Value,
-) -> Result<Option<super::super::DispatchRoute>, String> {
-    super::dispatch_first(
-        name,
-        arguments,
-        &[
-            window_reads,
-            window_control,
-            window_inputs,
-            presence_slurm_hc,
-        ],
-    )
-}
+pub(super) const HANDLERS: &[super::RouteHandler] = &[
+    window_reads,
+    window_control,
+    window_inputs,
+    presence_slurm_hc,
+];
 
 fn machine_and_window(
     arguments: &serde_json::Value,

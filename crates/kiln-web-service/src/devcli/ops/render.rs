@@ -6,16 +6,31 @@ fn bool_field(obj: &serde_json::Value, key: &str) -> Result<bool, String> {
         .ok_or_else(|| format!("developer response field {key} invalid"))
 }
 
-pub fn format_dispatch_text(response: &serde_json::Value) -> Result<String, String> {
-    let runbook_id = super::super::transport::text(response, "runbook_id")?;
-    let run_id = super::super::transport::text(response, "run_id")?;
-    let target = super::super::transport::text(response, "target")?;
-    let source_revision = super::super::transport::text(response, "source_revision")?;
+fn format_replayed_envelope(
+    response: &serde_json::Value,
+    leading_text_keys: &[&str],
+) -> Result<String, String> {
+    let mut out = String::new();
+    for key in leading_text_keys {
+        let value = super::super::transport::text(response, key)?;
+        out.push_str(key);
+        out.push_str(": ");
+        out.push_str(value);
+        out.push('\n');
+    }
     let request_id = super::super::transport::text(response, "request_id")?;
     let was_replayed = bool_field(response, "replayed")?;
-    Ok(format!(
-        "runbook_id: {runbook_id}\nrun_id: {run_id}\ntarget: {target}\nsource_revision: {source_revision}\nreplayed: {was_replayed}\nrequest_id: {request_id}\n"
-    ))
+    out.push_str(&format!(
+        "replayed: {was_replayed}\nrequest_id: {request_id}\n"
+    ));
+    Ok(out)
+}
+
+pub fn format_dispatch_text(response: &serde_json::Value) -> Result<String, String> {
+    format_replayed_envelope(
+        response,
+        &["runbook_id", "run_id", "target", "source_revision"],
+    )
 }
 
 pub fn format_preview_text(response: &serde_json::Value) -> Result<String, String> {
@@ -89,16 +104,12 @@ fn format_preview_target(target: &serde_json::Value) -> String {
 }
 
 pub fn format_fanout_text(response: &serde_json::Value) -> Result<String, String> {
-    let fanout_id = super::super::transport::text(response, "fanout_id")?;
-    let request_id = super::super::transport::text(response, "request_id")?;
-    let was_replayed = bool_field(response, "replayed")?;
+    let mut out = format_replayed_envelope(response, &["fanout_id"])?;
     let fanout = response
         .get("fanout")
         .ok_or("developer response field fanout invalid")?;
-    let body = format_fanout_view_text(fanout)?;
-    Ok(format!(
-        "fanout_id: {fanout_id}\nreplayed: {was_replayed}\nrequest_id: {request_id}\n{body}"
-    ))
+    out.push_str(&format_fanout_view_text(fanout)?);
+    Ok(out)
 }
 
 pub fn format_fanout_view_text(fanout: &serde_json::Value) -> Result<String, String> {

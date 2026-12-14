@@ -170,7 +170,5 @@ pub fn build_effective_enrollment(
 /// Check whether `checkout/.cairn` exists as a non-symlink directory.
 #[must_use]
 pub fn detect_cairn_dir(checkout: &std::path::Path) -> bool {
-    let cairn_dir = checkout.join(".cairn");
-    std::fs::symlink_metadata(&cairn_dir)
-        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+    crate::base::is_non_symlink_dir(&checkout.join(".cairn"))
 }

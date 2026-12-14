@@ -57,19 +57,15 @@ pub(super) fn failover(rest: &[String]) -> Result<i32, super::super::args::Usage
         &["--swarm", "--member", "--model"],
         &["--harness", "--host", "--reason", "--server"],
     )?;
-    let mut body = serde_json::json!({
-        "member": super::super::args::required(&parsed, "--member")?,
-        "replacement_model": super::super::args::required(&parsed, "--model")?,
-    });
-    super::insert_opt_strings(
-        &mut body,
+    let body = super::build_body(
         &parsed,
+        &[("--member", "member"), ("--model", "replacement_model")],
         &[
             ("--harness", "replacement_harness"),
             ("--host", "replacement_host"),
             ("--reason", "reason"),
         ],
-    );
+    )?;
     super::post_swarm(&parsed, "failover", body)
 }
 

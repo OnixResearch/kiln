@@ -1,14 +1,14 @@
 //! Bounded deployed Radicle CI broker adapter protocol.
 
 use kiln_ci_core::trigger::{admit_trigger_poll_bound, admit_trigger_run_observation};
-use kiln_types::{Alias, CoreResult, Diagnostic, ExternalRef};
 use kiln_provider_api::{
     PortResult, TriggerEventKind, TriggerIntakePort, TriggerLifecyclePolicy, TriggerRequest,
-    TriggerTerminal, TriggerWaitMode,
+    TriggerTerminal,
 };
+use kiln_types::{Alias, CoreResult, Diagnostic, ExternalRef};
 use serde::{Deserialize, Serialize};
 
-use crate::{DEFAULT_MAX_POLLS, MAX_LOG_URL_BYTES};
+use crate::MAX_LOG_URL_BYTES;
 
 pub const MAX_DEFELO_REQUEST_BYTES: usize = 1_048_576;
 pub const DEFELO_PROTOCOL_VERSION: u16 = 1;
@@ -169,14 +169,7 @@ pub fn run_defelo_protocol<S: TriggerIntakePort>(
     input: &str,
     service: &mut S,
 ) -> PortResult<Vec<String>> {
-    run_defelo_protocol_with_policy(
-        input,
-        service,
-        TriggerLifecyclePolicy {
-            mode: TriggerWaitMode::Wait,
-            max_polls: DEFAULT_MAX_POLLS,
-        },
-    )
+    run_defelo_protocol_with_policy(input, service, crate::DEFAULT_WAIT_POLICY)
 }
 
 pub fn run_defelo_protocol_with_policy<S: TriggerIntakePort>(

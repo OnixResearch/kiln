@@ -21,6 +21,26 @@ pub use ir::{Expr, lower_workflow_json};
 pub use merge::{MergeQuartet, check_json_semantic_merge, check_semantic_merge};
 pub use receipt::{EGGLOG_PROOF_NON_CLAIM, EGGLOG_PROOF_RECEIPT_SCHEMA, EgglogProofReceipt};
 
+pub(crate) fn lowering_exhausted_receipt(
+    graph: &EGraph,
+    kind: &str,
+    bound: kiln_review_core::semantic_merge::ExhaustionBound,
+) -> EgglogProofReceipt {
+    let stats = SaturationStats {
+        rounds: 0,
+        eclasses: graph.eclass_count(),
+        enodes: graph.enode_count(),
+        rules_fired: 0,
+        exhausted: Some(bound),
+    };
+    EgglogProofReceipt::build(
+        kind,
+        kiln_review_core::semantic_merge::CheckerVerdict::Exhausted(bound),
+        &stats,
+        vec![format!("lowering_exhausted:{bound:?}")],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use kiln_review_core::semantic_merge::{

@@ -146,7 +146,11 @@ pub fn arena_verify(raw_stdin: &str) -> i32 {
 
         let mut changed: Vec<String> = Vec::new();
         if fail_reason.is_empty() {
-            match run_cmd_raw("git", &["status", "--porcelain=v1", "-z", "-uall"], Some(&graft_wt)) {
+            match run_cmd_raw(
+                "git",
+                &["status", "--porcelain=v1", "-z", "-uall"],
+                Some(&graft_wt),
+            ) {
                 Ok((0, raw_out, _)) => match parse_untracked_porcelain_z(&raw_out) {
                     Ok(untracked) if !untracked.is_empty() => {
                         if !Command::new("git")
@@ -194,7 +198,8 @@ pub fn arena_verify(raw_stdin: &str) -> i32 {
                                 .difference(&changed_set)
                                 .map(String::as_str)
                                 .collect();
-                            fail_reason = format!("winner_base_files_missing:{}", missing.join(","));
+                            fail_reason =
+                                format!("winner_base_files_missing:{}", missing.join(","));
                         }
                     }
                     Err(_) => fail_reason = String::from("graft_name_status_failed"),
@@ -219,7 +224,9 @@ pub fn arena_verify(raw_stdin: &str) -> i32 {
                     pre_test_patch_sha256 = sha256_hex(&diff_bytes);
                     let graft_diff_text = String::from_utf8_lossy(&diff_bytes);
                     if !win_anchors.is_empty()
-                        && !win_anchors.iter().any(|a| graft_diff_text.contains(a.as_str()))
+                        && !win_anchors
+                            .iter()
+                            .any(|a| graft_diff_text.contains(a.as_str()))
                     {
                         fail_reason = String::from("winner_hunks_not_preserved");
                     }
@@ -273,7 +280,8 @@ pub fn arena_verify(raw_stdin: &str) -> i32 {
                         String::from_utf8_lossy(&out.stdout),
                         String::from_utf8_lossy(&out.stderr)
                     );
-                    let _ = write_file_plain(&run_dir.join("verify-affected.log"), combined.as_bytes());
+                    let _ =
+                        write_file_plain(&run_dir.join("verify-affected.log"), combined.as_bytes());
                     if !out.status.success() {
                         fail_reason = String::from("affected_or_workspace_tests_failed");
                     }
@@ -372,7 +380,11 @@ pub fn arena_verify(raw_stdin: &str) -> i32 {
         }
 
         if fail_reason.is_empty() {
-            match run_cmd_raw("git", &["status", "--porcelain=v1", "-z", "-uall"], Some(&graft_wt)) {
+            match run_cmd_raw(
+                "git",
+                &["status", "--porcelain=v1", "-z", "-uall"],
+                Some(&graft_wt),
+            ) {
                 Ok((0, raw_out, _)) => match parse_untracked_porcelain_z(&raw_out) {
                     Ok(untracked) if !untracked.is_empty() => {
                         fail_reason = String::from("post_test_untracked_files_created");
@@ -382,8 +394,8 @@ pub fn arena_verify(raw_stdin: &str) -> i32 {
                         &["diff", "--binary", "--no-ext-diff", base_commit, "--"],
                         Some(&graft_wt),
                     ) {
-                        Ok((0, diff_post, _)) if sha256_hex(&diff_post) == pre_test_patch_sha256 => {
-                        }
+                        Ok((0, diff_post, _))
+                            if sha256_hex(&diff_post) == pre_test_patch_sha256 => {}
                         _ => fail_reason = String::from("post_test_tree_drift"),
                     },
                     Err(_) => fail_reason = String::from("post_test_status_failed"),
@@ -424,7 +436,10 @@ pub fn arena_verify(raw_stdin: &str) -> i32 {
         format!("verdict={verdict}"),
         format!(
             "winner={}",
-            graft.get("winner").and_then(Value::as_str).unwrap_or("NONE")
+            graft
+                .get("winner")
+                .and_then(Value::as_str)
+                .unwrap_or("NONE")
         ),
         format!(
             "reason={}",
@@ -451,4 +466,3 @@ pub fn arena_verify(raw_stdin: &str) -> i32 {
     println!("{verdict}");
     0
 }
-

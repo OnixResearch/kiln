@@ -102,12 +102,7 @@ fn diagnostic(code: &str, field: &str, message: &str) -> Diagnostic {
     Diagnostic::new(code, field, message)
 }
 
-fn lower_hex(value: &str, length: usize) -> bool {
-    value.len() == length
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
+use kiln_types::is_lowercase_hex_len as lower_hex;
 
 fn read_small(path: &Path) -> CoreResult<String> {
     use std::io::Read;

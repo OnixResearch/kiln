@@ -111,6 +111,11 @@ pub(super) fn call(
     )
 }
 
+pub(super) fn get_simple(rest: &[String], path: &str) -> Result<i32, super::args::Usage> {
+    let parsed = super::args::flags(rest, &[], &["--server"])?;
+    call(&parsed, "GET", path.to_owned(), None)
+}
+
 pub(super) fn endpoint(
     client: &crate::client::ApiClient,
     path: &str,

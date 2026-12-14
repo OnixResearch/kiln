@@ -385,8 +385,8 @@ fn decode_component(value: &str) -> Option<String> {
     while let Some(byte) = bytes.get(index) {
         match byte {
             b'%' => {
-                let high = hex(*bytes.get(index + 1)?)?;
-                let low = hex(*bytes.get(index + 2)?)?;
+                let high = kiln_types::decode_hex_nibble(*bytes.get(index + 1)?)?;
+                let low = kiln_types::decode_hex_nibble(*bytes.get(index + 2)?)?;
                 out.push(high * 16 + low);
                 index += 3;
             }
@@ -401,13 +401,4 @@ fn decode_component(value: &str) -> Option<String> {
         }
     }
     String::from_utf8(out).ok()
-}
-
-fn hex(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }

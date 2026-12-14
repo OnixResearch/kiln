@@ -211,20 +211,7 @@ impl CatalogService {
     }
 }
 
-pub(super) fn truncate_text(input: &str, max_bytes: usize) -> String {
-    if input.len() <= max_bytes {
-        return input.to_owned();
-    }
-    let mut end = 0;
-    for (idx, ch) in input.char_indices() {
-        let next = idx.saturating_add(ch.len_utf8());
-        if next > max_bytes {
-            break;
-        }
-        end = next;
-    }
-    input.get(..end).unwrap_or("").to_owned()
-}
+pub(super) use kiln_types::truncate_utf8 as truncate_text;
 
 pub(super) fn json_api_response<T: serde::Serialize>(
     status: u16,

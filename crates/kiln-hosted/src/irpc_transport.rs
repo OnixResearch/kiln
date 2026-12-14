@@ -50,6 +50,11 @@ impl BoundedFrame {
         Ok(Self { bytes })
     }
 
+    fn encode_json<T: serde::Serialize>(value: &T, error_msg: &str) -> Result<Self, String> {
+        let bytes = serde_json::to_vec(value).map_err(|_| error_msg)?;
+        Self::from_raw_bytes(bytes)
+    }
+
     /// Encode and admit a hosted [`Request`] into a bounded wire frame.
     ///
     /// # Errors
@@ -57,8 +62,7 @@ impl BoundedFrame {
     /// the encoded frame exceeds [`MAX_FRAME_BYTES`].
     pub fn encode_request(request: &Request) -> Result<Self, String> {
         request.admit()?;
-        let bytes = serde_json::to_vec(request).map_err(|_| "request encoding failed")?;
-        Self::from_raw_bytes(bytes)
+        Self::encode_json(request, "request encoding failed")
     }
 
     /// Validate bounds, decode JSON, and admit a hosted [`Request`].
@@ -82,8 +86,7 @@ impl BoundedFrame {
     /// Returns an error if JSON encoding fails or the frame exceeds
     /// [`MAX_FRAME_BYTES`].
     pub fn encode_response(response: &Response) -> Result<Self, String> {
-        let bytes = serde_json::to_vec(response).map_err(|_| "response encoding failed")?;
-        Self::from_raw_bytes(bytes)
+        Self::encode_json(response, "response encoding failed")
     }
 
     /// Validate bounds and decode a hosted [`Response`].

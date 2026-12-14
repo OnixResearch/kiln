@@ -17,11 +17,6 @@ const EXIT_USAGE: i32 = 2;
 /// Maximum accepted byte size for an `--audit-json` file.
 const MAX_AUDIT_JSON_BYTES: u64 = 4 * 1024 * 1024;
 
-pub(crate) fn run(arguments: impl Iterator<Item = String>) -> i32 {
-    let outcome = execute(arguments);
-    crate::emit_cli_outcome(outcome.stdout, outcome.stderr, outcome.exit_code)
-}
-
 pub(crate) fn execute(arguments: impl Iterator<Item = String>) -> core::GateOutcome {
     let action = match core::parse_args(arguments) {
         Ok(action) => action,

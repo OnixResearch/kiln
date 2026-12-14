@@ -233,17 +233,5 @@ fn exhausted_receipt(
     graph: &EGraph,
     bound: kiln_review_core::semantic_merge::ExhaustionBound,
 ) -> EgglogProofReceipt {
-    let stats = SaturationStats {
-        rounds: 0,
-        eclasses: graph.eclass_count(),
-        enodes: graph.enode_count(),
-        rules_fired: 0,
-        exhausted: Some(bound),
-    };
-    EgglogProofReceipt::build(
-        "semantic_merge_quartet",
-        CheckerVerdict::Exhausted(bound),
-        &stats,
-        vec![format!("lowering_exhausted:{bound:?}")],
-    )
+    crate::lowering_exhausted_receipt(graph, "semantic_merge_quartet", bound)
 }

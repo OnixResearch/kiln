@@ -75,13 +75,7 @@ pub(super) fn truncate_clean(input: &str, max_bytes: usize) -> String {
     if input.len() <= max_bytes {
         return input.to_owned();
     }
-    let mut end = 0;
-    for (idx, ch) in input.char_indices() {
-        let next = idx + ch.len_utf8();
-        if next > max_bytes {
-            break;
-        }
-        end = next;
-    }
-    input.get(..end).unwrap_or("").trim().to_owned()
+    kiln_types::truncate_utf8_str(input, max_bytes)
+        .trim()
+        .to_owned()
 }

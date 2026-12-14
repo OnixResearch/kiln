@@ -107,6 +107,14 @@ impl Client {
         self.request(reqwest::Method::GET, &format!("/api/runs/{id}"), None)
     }
 
+    pub(super) fn list_project_runs(&self, project: &str) -> Result<serde_json::Value, String> {
+        let path = format!(
+            "/api/runs?project_id={}",
+            super::shadow_status::percent_encode(project)
+        );
+        self.request(reqwest::Method::GET, &path, None)
+    }
+
     pub(super) fn watch(&self, id: &str) -> Result<i32, String> {
         let deadline_ms = self.watch_deadline_ms();
         let mut previous = None;

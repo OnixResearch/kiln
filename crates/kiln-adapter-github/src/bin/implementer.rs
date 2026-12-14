@@ -2059,16 +2059,13 @@ fn metrics_report(flags: &BTreeMap<String, String>) -> Result<(), ()> {
     }
 }
 
-/// Apply one plan-review command file to the durable work ledger.
-// r[impl kiln.implementation.plan_review]
-fn plan_review(flags: &BTreeMap<String, String>) -> Result<(), ()> {
-    let result = (|| -> Result<_, String> {
-        let command: kiln_impl_core::PlanReviewCommand =
-            read_json(&required_path(flags, "--command-file")?)?;
-        let result = open_implementer(flags)?.plan_review(&command)?;
-        serde_json::to_string(&result).map_err(|_| "plan review could not be encoded".to_owned())
-    })();
-    match result {
+fn emit_json_result<T: serde::Serialize>(
+    result: Result<T, String>,
+    encode_err: &str,
+) -> Result<(), ()> {
+    let encoded =
+        result.and_then(|value| serde_json::to_string(&value).map_err(|_| encode_err.to_owned()));
+    match encoded {
         Ok(document) => {
             println!("{document}");
             Ok(())
@@ -2077,40 +2074,41 @@ fn plan_review(flags: &BTreeMap<String, String>) -> Result<(), ()> {
     }
 }
 
+/// Apply one plan-review command file to the durable work ledger.
+// r[impl kiln.implementation.plan_review]
+fn plan_review(flags: &BTreeMap<String, String>) -> Result<(), ()> {
+    emit_json_result(
+        (|| {
+            let command: kiln_impl_core::PlanReviewCommand =
+                read_json(&required_path(flags, "--command-file")?)?;
+            open_implementer(flags)?.plan_review(&command)
+        })(),
+        "plan review could not be encoded",
+    )
+}
+
 /// Print the feedback on one work version's latest plan for its author.
 fn plan_feedback(flags: &BTreeMap<String, String>) -> Result<(), ()> {
-    let result = (|| -> Result<_, String> {
-        let work = required_identity(flags, "--work")?;
-        let feedback = open_implementer(flags)?.plan_feedback(&work)?;
-        serde_json::to_string(&feedback)
-            .map_err(|_| "plan feedback could not be encoded".to_owned())
-    })();
-    match result {
-        Ok(document) => {
-            println!("{document}");
-            Ok(())
-        }
-        Err(error) => fail(&error),
-    }
+    emit_json_result(
+        (|| {
+            let work = required_identity(flags, "--work")?;
+            open_implementer(flags)?.plan_feedback(&work)
+        })(),
+        "plan feedback could not be encoded",
+    )
 }
 
 /// Replay frozen plan-review cases into a receipt. No database is opened.
 // r[impl kiln.implementation.plan_review.comparison]
 fn plan_review_receipt(flags: &BTreeMap<String, String>) -> Result<(), ()> {
-    let result = (|| -> Result<_, String> {
-        let cases: kiln_impl_core::PlanCases = read_json(&required_path(flags, "--cases")?)?;
-        let receipt = kiln_impl_core::plan_review_receipt(&cases)
-            .map_err(|error| format!("{}: {}", error.code, error.message))?;
-        serde_json::to_string(&receipt)
-            .map_err(|_| "plan-review receipt could not be encoded".to_owned())
-    })();
-    match result {
-        Ok(document) => {
-            println!("{document}");
-            Ok(())
-        }
-        Err(error) => fail(&error),
-    }
+    emit_json_result(
+        (|| {
+            let cases: kiln_impl_core::PlanCases = read_json(&required_path(flags, "--cases")?)?;
+            kiln_impl_core::plan_review_receipt(&cases)
+                .map_err(|error| format!("{}: {}", error.code, error.message))
+        })(),
+        "plan-review receipt could not be encoded",
+    )
 }
 
 #[derive(Default, serde::Deserialize)]

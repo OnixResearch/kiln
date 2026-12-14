@@ -208,12 +208,20 @@ impl fmt::Display for FailureTraceError {
                 f,
                 "unsupported failure trace schema '{found}' (expected '{expected}')"
             ),
-            Self::EmptyField { field } => write!(f, "failure trace field '{field}' must not be empty"),
+            Self::EmptyField { field } => {
+                write!(f, "failure trace field '{field}' must not be empty")
+            }
             Self::FieldTooLong { field, len, max } => {
-                write!(f, "failure trace field '{field}' length {len} exceeds maximum {max}")
+                write!(
+                    f,
+                    "failure trace field '{field}' length {len} exceeds maximum {max}"
+                )
             }
             Self::ControlCharacter { field } => {
-                write!(f, "failure trace field '{field}' contains a control character")
+                write!(
+                    f,
+                    "failure trace field '{field}' contains a control character"
+                )
             }
             Self::InvalidRepository { value } => {
                 write!(
@@ -431,16 +439,13 @@ pub fn build_replay_scenario(
         .saturating_mul(DEFAULT_REPLAY_STEPS_PER_EVENT)
         .clamp(MIN_REPLAY_STEPS, MAX_REPLAY_STEPS);
 
-    let initial_time_ms = trace
-        .events
-        .first()
-        .map_or(trace.captured_at_ms, |first| {
-            if trace.captured_at_ms == 0 {
-                first.at_ms
-            } else {
-                first.at_ms.min(trace.captured_at_ms)
-            }
-        });
+    let initial_time_ms = trace.events.first().map_or(trace.captured_at_ms, |first| {
+        if trace.captured_at_ms == 0 {
+            first.at_ms
+        } else {
+            first.at_ms.min(trace.captured_at_ms)
+        }
+    });
     let initial_time_ms = if initial_time_ms == 0 {
         SIM_EPOCH_MS
     } else {
@@ -634,7 +639,9 @@ pub fn replay_failure_trace(
 ///
 /// # Errors
 /// Returns [`FailureTraceError`] if JSON parsing, schema/bounds validation, or replay fails.
-pub fn replay_failure_trace_json(raw_json: &str) -> Result<FailureReplayOutcome, FailureTraceError> {
+pub fn replay_failure_trace_json(
+    raw_json: &str,
+) -> Result<FailureReplayOutcome, FailureTraceError> {
     let trace = parse_failure_trace_json(raw_json)?;
     replay_failure_trace(&trace)
 }
@@ -837,21 +844,13 @@ fn validate_event_kind(
 fn seed_from_hash(hash: &blake3::Hash) -> u64 {
     let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = *hash.as_bytes();
     let raw = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
-    if raw == 0 {
-        DEFAULT_FALLBACK_SEED
-    } else {
-        raw
-    }
+    if raw == 0 { DEFAULT_FALLBACK_SEED } else { raw }
 }
+
+use kiln_ci_core::preview::update_len_prefixed_le as update_len_prefixed_bytes;
 
 fn update_len_prefixed_str(hasher: &mut blake3::Hasher, value: &str) {
-    hasher.update(&(value.len() as u64).to_le_bytes());
-    hasher.update(value.as_bytes());
-}
-
-fn update_len_prefixed_bytes(hasher: &mut blake3::Hasher, value: &[u8]) {
-    hasher.update(&(value.len() as u64).to_le_bytes());
-    hasher.update(value);
+    update_len_prefixed_bytes(hasher, value.as_bytes());
 }
 
 fn compute_canonical_trace_hash(trace: &FailureTrace) -> Result<blake3::Hash, FailureTraceError> {
@@ -1082,11 +1081,10 @@ mod tests {
         assert_eq!(replay_failure_trace(&reordered_hosts)?, outcome_a);
 
         // JSON round-trip (pretty vs compact) produces byte-identical replay outcomes.
-        let compact = serde_json::to_string(&trace).map_err(|err| {
-            FailureTraceError::MalformedJson {
+        let compact =
+            serde_json::to_string(&trace).map_err(|err| FailureTraceError::MalformedJson {
                 detail: err.to_string(),
-            }
-        })?;
+            })?;
         let pretty = serde_json::to_string_pretty(&trace).map_err(|err| {
             FailureTraceError::MalformedJson {
                 detail: err.to_string(),
@@ -1172,10 +1170,19 @@ mod tests {
 
         assert!(claim_scenario.run_fleet_sim && claim_scenario.run_workflow_sim);
         assert!(claim_scenario.fleet_faults.stale_fences);
-        assert!(claim_scenario.fleet_faults.finalizer_retries_and_force_clear);
+        assert!(
+            claim_scenario
+                .fleet_faults
+                .finalizer_retries_and_force_clear
+        );
 
         assert!(!kickback_scenario.run_fleet_sim && kickback_scenario.run_workflow_sim);
-        assert!(kickback_scenario.workflow_config.faults.forbidden_main_target_attempt);
+        assert!(
+            kickback_scenario
+                .workflow_config
+                .faults
+                .forbidden_main_target_attempt
+        );
 
         assert!(raft_scenario.run_fleet_sim && !raft_scenario.run_workflow_sim);
         assert!(raft_scenario.fleet_faults.fdb_quorum_saturation);

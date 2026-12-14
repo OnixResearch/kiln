@@ -13,11 +13,11 @@ pub use replay::*;
 pub use workflow::*;
 
 use kiln_ci_core::trigger::{admit_trigger_poll_bound, admit_trigger_run_observation};
-use kiln_types::{Alias, CONTRACT_VERSION_V1, CoreResult, Diagnostic, ExternalRef};
 use kiln_provider_api::{
     PortResult, TriggerEventKind, TriggerIntakePort, TriggerLifecyclePolicy, TriggerRequest,
     TriggerTerminal, TriggerWaitMode,
 };
+use kiln_types::{Alias, CONTRACT_VERSION_V1, CoreResult, Diagnostic, ExternalRef};
 use serde::{Deserialize, Serialize};
 
 pub const RADICLE_BROKER_PROTOCOL_VERSION: u16 = 1;
@@ -117,15 +117,13 @@ pub enum BrokerResponse<'a> {
     },
 }
 
+pub(crate) const DEFAULT_WAIT_POLICY: TriggerLifecyclePolicy = TriggerLifecyclePolicy {
+    mode: TriggerWaitMode::Wait,
+    max_polls: DEFAULT_MAX_POLLS,
+};
+
 pub fn run_protocol<S: TriggerIntakePort>(input: &str, service: &mut S) -> PortResult<Vec<String>> {
-    run_protocol_with_policy(
-        input,
-        service,
-        TriggerLifecyclePolicy {
-            mode: TriggerWaitMode::Wait,
-            max_polls: DEFAULT_MAX_POLLS,
-        },
-    )
+    run_protocol_with_policy(input, service, DEFAULT_WAIT_POLICY)
 }
 
 pub fn run_protocol_with_policy<S: TriggerIntakePort>(
@@ -172,8 +170,8 @@ pub fn run_protocol_with_policy<S: TriggerIntakePort>(
 
 #[cfg(test)]
 mod tests {
-    use kiln_types::RunId;
     use kiln_provider_api::{InfrastructureFailure, PortFailure, TriggerRun};
+    use kiln_types::RunId;
 
     use super::*;
 

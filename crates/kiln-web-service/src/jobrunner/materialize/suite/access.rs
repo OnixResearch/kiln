@@ -157,15 +157,6 @@ impl WorkspaceSetup {
     }
 }
 
-fn direct_mount_definition() -> kiln_review_core::projection::AdmittedDefinition {
-    super::harness::writable_mount_definition(
-        "exact-mount",
-        &["crates/app/**"],
-        &[("crates/app", "workspace_app")],
-        &["workspace_app"],
-    )
-}
-
 fn verify_direct_mount(
     setup: &WorkspaceSetup,
     attempt: &kiln_types::ContentId,
@@ -187,7 +178,12 @@ fn verify_direct_mount(
         dependencies: Vec::new(),
         generated: Vec::new(),
     };
-    let def_exact = direct_mount_definition();
+    let def_exact = super::harness::writable_mount_definition(
+        "exact-mount",
+        &["crates/app/**"],
+        &[("crates/app", "workspace_app")],
+        &["workspace_app"],
+    );
     let write_exact = super::harness::ok(
         super::harness::ok(kiln_review_core::projection::resolve(
             &def_exact,

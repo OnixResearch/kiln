@@ -27,11 +27,6 @@ const HASH_READ_BUFFER_BYTES: usize = 64 * 1024;
 /// Timeout for post-swap HTTP/HTTPS SLO probes.
 const SLO_PROBE_TIMEOUT_SECS: u64 = 10;
 
-pub(crate) fn run(arguments: impl Iterator<Item = String>) -> i32 {
-    let outcome = execute(arguments);
-    crate::emit_cli_outcome(outcome.stdout, outcome.stderr, outcome.exit_code)
-}
-
 pub(crate) fn execute(arguments: impl Iterator<Item = String>) -> core::ShipOutcome {
     let action = match core::parse_args(arguments) {
         Ok(action) => action,

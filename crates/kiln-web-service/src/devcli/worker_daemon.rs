@@ -124,7 +124,9 @@ pub(super) fn parse_options(arguments: &[String]) -> Result<DaemonOptions, Strin
             .ok_or_else(|| format!("worker-daemon option {flag} needs a value"))?;
         *slot = Some(value.clone());
     }
-    let profile = raw.profile.ok_or("worker-daemon option --profile required")?;
+    let profile = raw
+        .profile
+        .ok_or("worker-daemon option --profile required")?;
     let identity = raw
         .identity
         .ok_or("worker-daemon option --identity required")?;
@@ -437,8 +439,9 @@ pub(super) fn drive(
                     let now = now_ms();
                     if attempts.next_eligible_ms > now {
                         let remaining = attempts.next_eligible_ms.saturating_sub(now);
-                        soonest_retry_ms =
-                            Some(soonest_retry_ms.map_or(remaining, |soonest| soonest.min(remaining)));
+                        soonest_retry_ms = Some(
+                            soonest_retry_ms.map_or(remaining, |soonest| soonest.min(remaining)),
+                        );
                         continue;
                     }
                     attempts.started = attempts.started.saturating_add(1);
@@ -451,7 +454,10 @@ pub(super) fn drive(
                         }
                         Ok(code) => {
                             attempts.is_final = true;
-                            log(&format!("run {} finished with exit code {code}", run.run_id));
+                            log(&format!(
+                                "run {} finished with exit code {code}",
+                                run.run_id
+                            ));
                             code != 0
                         }
                         Err(_) if is_cancelled() => {
@@ -485,7 +491,9 @@ pub(super) fn drive(
             publish_pending(shadow, &mut pending, &mut summary, log);
         }
         if !did_work && !reached(&summary) {
-            sleep(soonest_retry_ms.map_or(config.poll_ms, |remaining| remaining.min(config.poll_ms)));
+            sleep(
+                soonest_retry_ms.map_or(config.poll_ms, |remaining| remaining.min(config.poll_ms)),
+            );
         }
     }
     if let Some(shadow) = shadow {
@@ -723,7 +731,9 @@ pub(super) fn drive_shadow_only_with_watch(
             Err(error) => log(&format!("shadow run discovery failed: {error}")),
         }
         if !did_work && !reached(&summary) {
-            sleep(soonest_retry_ms.map_or(config.poll_ms, |remaining| remaining.min(config.poll_ms)));
+            sleep(
+                soonest_retry_ms.map_or(config.poll_ms, |remaining| remaining.min(config.poll_ms)),
+            );
         }
     }
     summary.was_cancelled = is_cancelled();
@@ -802,12 +812,7 @@ impl ShadowPort for GithubShadow {
 
 impl TerminalRunPort for GithubShadow {
     fn terminal_runs(&self) -> Result<Vec<TerminalRun>, String> {
-        let path = format!(
-            "/api/runs?project_id={}",
-            super::shadow_status::percent_encode(&self.project)
-        );
-        let value = self.client.request(reqwest::Method::GET, &path, None)?;
-        parse_terminal_runs(&value)
+        parse_terminal_runs(&self.client.list_project_runs(&self.project)?)
     }
 }
 
@@ -846,10 +851,8 @@ pub fn worker_daemon_cli_args(arguments: &[String]) -> Result<i32, String> {
         .shadow
         .as_ref()
         .map(|shadow| -> Result<GithubShadow, String> {
-            let developer = super::config::load_profile(
-                &shadow.developer_profile,
-                &shadow.developer_identity,
-            )?;
+            let developer =
+                super::config::load_profile(&shadow.developer_profile, &shadow.developer_identity)?;
             Ok(GithubShadow {
                 client: Client::new(developer, crate::host::clock(), crate::host::env())?,
                 project: profile.project_id.clone(),
@@ -894,14 +897,14 @@ pub fn worker_daemon_cli_args(arguments: &[String]) -> Result<i32, String> {
             repository_path,
             watch_ref,
         } => {
-            let watcher = watch_ref.as_deref().map(|reference| {
-                super::ref_watch::GitRefWatcher {
+            let watcher = watch_ref
+                .as_deref()
+                .map(|reference| super::ref_watch::GitRefWatcher {
                     client: &shadow.client,
                     project: &shadow.project,
                     repository_path: &repository_path,
                     reference,
-                }
-            });
+                });
             drive_shadow_only_with_watch(
                 ShadowOnlyPorts {
                     discovery: &shadow,

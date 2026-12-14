@@ -383,7 +383,7 @@ fn external(kind: &str, identity: &Identity) -> PortResult<kiln_types::ExternalR
 
 use crate::profile::{to_u32, to_u64};
 
-fn contract_error(error: lattice_workflow_contract::ContractError) -> PortFailure {
+pub(crate) fn contract_error(error: lattice_workflow_contract::ContractError) -> PortFailure {
     domain(
         "lattice_contract",
         error.path,

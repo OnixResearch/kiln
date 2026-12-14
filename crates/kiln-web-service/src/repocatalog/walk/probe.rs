@@ -80,7 +80,9 @@ struct GitTarget<'a> {
     now_ms: u64,
 }
 
-fn inspect_git_checkout(target: &GitTarget<'_>) -> kiln_ci_core::repository_catalog::FleetLocalCopy {
+fn inspect_git_checkout(
+    target: &GitTarget<'_>,
+) -> kiln_ci_core::repository_catalog::FleetLocalCopy {
     let (git_open_path, is_worktree) = resolve_git_open_path(target.path, target.kind);
     let Some(git_open_path) = git_open_path else {
         return kiln_ci_core::repository_catalog::FleetLocalCopy {

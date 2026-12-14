@@ -87,58 +87,50 @@ fn assert_overlay_attempt_and_revocation(
         attempt: pin_ok.attempt.clone(),
         fence: pin_ok.fence,
     };
-    let overlay_fix = kiln_adapter_basalt::test_support::SourceFixture::direct(
-        kiln_adapter_basalt::test_support::COORDINATOR_SEED,
+    super::harness::with_signed_source_fixture(
         plan.repository(),
-        Some(&fence),
+        &fence,
         &[(
             kiln_review_core::projection::authority::PathScope::root(),
             vec![kiln_review_core::projection::authority::SourceViewOperation::PrepareWorkspace],
         )],
-        kiln_adapter_basalt::test_support::EXPIRES_S,
+        |overlay_fix, overlay_auth, sign_ov| {
+            let mut cancelled = current.clone();
+            cancelled.attempt = kiln_impl_core::authority::AttemptCurrentness::Cancelled;
+            let mut cancel_ctx = crate::worker::source_auth::SourceAuthorization {
+                authority: overlay_auth,
+                profile: crate::worker::source_auth::RequestProfile::Signer(sign_ov),
+                current: &cancelled,
+                now_unix_s: kiln_adapter_basalt::test_support::VERIFY_AT_S,
+            };
+            let err = match super::super::prepare_overlay(store, plan, pin_ok, &mut cancel_ctx) {
+                Ok(path) => unreachable!("unexpected ok: {path:?}"),
+                Err(err) => err,
+            };
+            assert!(err.contains("attempt-not-current"), "{err}");
+            assert!(!store.join(super::super::record::OVERLAYS).exists());
+
+            let mut ov_ctx = crate::worker::source_auth::SourceAuthorization {
+                authority: overlay_auth,
+                profile: crate::worker::source_auth::RequestProfile::Signer(sign_ov),
+                current,
+                now_unix_s: kiln_adapter_basalt::test_support::VERIFY_AT_S,
+            };
+            super::harness::ok(super::super::prepare_overlay(
+                store,
+                plan,
+                pin_ok,
+                &mut ov_ctx,
+            ));
+
+            overlay_fix.revocations.revoke(&overlay_fix.token);
+            let err = match super::super::prepare_overlay(store, plan, pin_ok, &mut ov_ctx) {
+                Ok(path) => unreachable!("unexpected ok: {path:?}"),
+                Err(err) => err,
+            };
+            assert!(err.contains("revoked"), "{err}");
+        },
     );
-    let overlay_signer = overlay_fix.signer();
-    let mut overlay_auth = overlay_fix.authority();
-    let sign_ov = |req: &kiln_review_core::projection::authority::SourceAuthorityRequest| {
-        overlay_signer
-            .sign(req)
-            .map(kiln_impl_core::authority::AuthorityProfile::VerifiedUcan)
-            .map_err(|err| format!("{}: {}", err.code, err.message))
-    };
-    let mut cancelled = current.clone();
-    cancelled.attempt = kiln_impl_core::authority::AttemptCurrentness::Cancelled;
-    let mut cancel_ctx = crate::worker::source_auth::SourceAuthorization {
-        authority: &mut overlay_auth,
-        profile: crate::worker::source_auth::RequestProfile::Signer(&sign_ov),
-        current: &cancelled,
-        now_unix_s: kiln_adapter_basalt::test_support::VERIFY_AT_S,
-    };
-    let err = match super::super::prepare_overlay(store, plan, pin_ok, &mut cancel_ctx) {
-        Ok(path) => unreachable!("unexpected ok: {path:?}"),
-        Err(err) => err,
-    };
-    assert!(err.contains("attempt-not-current"), "{err}");
-    assert!(!store.join(super::super::record::OVERLAYS).exists());
-
-    let mut ov_ctx = crate::worker::source_auth::SourceAuthorization {
-        authority: &mut overlay_auth,
-        profile: crate::worker::source_auth::RequestProfile::Signer(&sign_ov),
-        current,
-        now_unix_s: kiln_adapter_basalt::test_support::VERIFY_AT_S,
-    };
-    super::harness::ok(super::super::prepare_overlay(
-        store,
-        plan,
-        pin_ok,
-        &mut ov_ctx,
-    ));
-
-    overlay_fix.revocations.revoke(&overlay_fix.token);
-    let err = match super::super::prepare_overlay(store, plan, pin_ok, &mut ov_ctx) {
-        Ok(path) => unreachable!("unexpected ok: {path:?}"),
-        Err(err) => err,
-    };
-    assert!(err.contains("revoked"), "{err}");
 }
 
 #[test]

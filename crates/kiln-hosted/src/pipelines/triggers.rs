@@ -226,13 +226,6 @@ fn valid_reference(value: &str) -> bool {
             .any(|v| v.is_ascii_control() || v.is_ascii_whitespace() || b"~^:?*[\\".contains(&v))
 }
 
-fn valid_revision(value: &str) -> bool {
-    matches!(value.len(), 40 | 64)
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 // r[impl kiln.triggers.filter]
 // r[impl kiln.schedules.hosted]
 /// Admit the trigger list and its schedule entries: bounded, distinct by
@@ -357,7 +350,7 @@ impl SourceEvent {
             || [&self.base_revision, &self.revision]
                 .into_iter()
                 .flatten()
-                .any(|value| !valid_revision(value))
+                .any(|value| !kiln_types::is_lowercase_commit_hex(value))
         {
             return Err("event revisions must be exact lowercase commit identities".into());
         }
@@ -465,7 +458,7 @@ pub fn reserve(
     name(&input.project, "$.project")?;
     name(&input.name, "$.name")?;
     name(&input.schedule, "$.schedule")?;
-    if !valid_reference(&input.reference) || !valid_revision(&input.revision) {
+    if !valid_reference(&input.reference) || !kiln_types::is_lowercase_commit_hex(&input.revision) {
         return Err("observed reference or revision is not exact".into());
     }
     if now_ms > schedule::MAX_TIMESTAMP_MS {

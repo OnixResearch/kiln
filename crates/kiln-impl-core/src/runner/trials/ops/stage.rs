@@ -183,7 +183,6 @@ impl super::super::AttemptLedger {
         &self,
         identity: &crate::types::ContentId,
     ) -> Option<&super::super::DispatchReservation> {
-        self.get(identity)
-            .and_then(|attempt| attempt.dispatch.as_ref())
+        self.get(identity)?.dispatch.as_ref()
     }
 }

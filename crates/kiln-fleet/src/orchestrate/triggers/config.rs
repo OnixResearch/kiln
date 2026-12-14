@@ -211,9 +211,7 @@ impl TriggerRuntimeConfig {
     /// # Errors
     /// Returns a diagnostic for malformed JSON or an invalid declaration.
     pub fn from_json(bytes: &[u8]) -> Result<Self, String> {
-        let config: Self = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
-        config.validate()?;
-        Ok(config)
+        crate::base::parse_validated_json(bytes, |error| error.to_string(), Self::validate)
     }
 
     fn validate(&self) -> Result<(), String> {

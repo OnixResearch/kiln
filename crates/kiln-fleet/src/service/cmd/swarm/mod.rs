@@ -41,6 +41,23 @@ pub(super) fn insert_opt_strings(
     }
 }
 
+pub(super) fn build_body(
+    parsed: &super::args::Flags,
+    required: &[(&str, &str)],
+    optional: &[(&str, &str)],
+) -> Result<serde_json::Value, super::args::Usage> {
+    let mut object = serde_json::Map::new();
+    for &(flag, key) in required {
+        object.insert(
+            key.into(),
+            serde_json::json!(super::args::required(parsed, flag)?),
+        );
+    }
+    let mut body = serde_json::Value::Object(object);
+    insert_opt_strings(&mut body, parsed, optional);
+    Ok(body)
+}
+
 pub(super) fn post_swarm(
     parsed: &super::args::Flags,
     suffix: &str,

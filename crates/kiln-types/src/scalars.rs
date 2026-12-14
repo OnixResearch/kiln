@@ -177,6 +177,15 @@ pub fn bounded_ascii_token(value: &str, max_bytes: impl ByteBound) -> bool {
         && value.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
+/// Return `true` when `value` is non-empty, within `max_bytes`, and composed solely
+/// of printable ASCII bytes (`0x20..=0x7E`, i.e. space through `~`).
+#[must_use]
+pub fn bounded_printable_ascii(value: &str, max_bytes: impl ByteBound) -> bool {
+    !value.is_empty()
+        && max_bytes.within_len(value.len())
+        && value.bytes().all(|byte| (32..=126).contains(&byte))
+}
+
 /// Validate that `value` satisfies [`bounded_ascii_token`], returning a structured [`crate::Diagnostic`] on failure.
 pub fn validate_bounded_ascii_token(
     value: &str,
@@ -405,6 +414,22 @@ pub fn short_id(value: &str, max_chars: impl ByteBound) -> &str {
         Some(byte_idx) => value.get(..byte_idx).unwrap_or(value),
         None => value,
     }
+}
+
+/// Escape characters in `value` according to `replace`, preserving all other Unicode scalar values.
+#[must_use]
+pub fn escape_chars(
+    value: &str,
+    mut replace: impl FnMut(char) -> Option<&'static str>,
+) -> alloc::string::String {
+    let mut escaped = alloc::string::String::with_capacity(value.len());
+    for ch in value.chars() {
+        match replace(ch) {
+            Some(replacement) => escaped.push_str(replacement),
+            None => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 /// Percent-encode every byte outside RFC 3986 unreserved characters (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`).

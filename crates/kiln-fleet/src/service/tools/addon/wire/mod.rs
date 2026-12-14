@@ -161,7 +161,7 @@ pub(super) fn dispatch(
     if let Some(route) = system::handle(name, arguments, resolve_fence)? {
         return Ok(Some(route));
     }
-    if let Some(route) = queue::handle(name, arguments)? {
+    if let Some(route) = dispatch_first(name, arguments, queue::HANDLERS)? {
         return Ok(Some(route));
     }
     if let Some(route) = placement::handle(name, arguments)? {
@@ -170,5 +170,5 @@ pub(super) fn dispatch(
     if let Some(route) = delivery::handle(name, arguments)? {
         return Ok(Some(route));
     }
-    panes::handle(name, arguments)
+    dispatch_first(name, arguments, panes::HANDLERS)
 }

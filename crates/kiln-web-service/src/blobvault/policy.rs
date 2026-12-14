@@ -9,10 +9,6 @@ pub fn hex(value: &str) -> bool {
     kiln_types::is_hex64(value)
 }
 
-fn text(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 256 && value.bytes().all(|b| (32..=126).contains(&b))
-}
-
 /// Cache data is never a credential transport. Deny sensitive components even
 /// when an operator accidentally declares a broad output directory.
 pub fn safe_path(path: &std::path::Path) -> bool {
@@ -66,9 +62,9 @@ fn valid_paths(paths: &[std::path::PathBuf]) -> bool {
 
 impl super::WorkerCacheProfile {
     pub fn admit(&self) -> Result<(), String> {
-        if !text(&self.producer)
-            || !text(&self.toolchain)
-            || !text(&self.platform)
+        if !kiln_types::bounded_printable_ascii(&self.producer, 256usize)
+            || !kiln_types::bounded_printable_ascii(&self.toolchain, 256usize)
+            || !kiln_types::bounded_printable_ascii(&self.platform, 256usize)
             || !valid_paths(&self.inputs)
             || !valid_paths(&self.paths)
             || self.maximum_entry_bytes == 0
@@ -86,9 +82,9 @@ impl super::CacheKey {
     pub fn admit(&self) -> Result<(), String> {
         if !crate::profile::identifier(&self.project_id)
             || !crate::profile::identifier(&self.node_id)
-            || !text(&self.producer)
-            || !text(&self.toolchain)
-            || !text(&self.platform)
+            || !kiln_types::bounded_printable_ascii(&self.producer, 256usize)
+            || !kiln_types::bounded_printable_ascii(&self.toolchain, 256usize)
+            || !kiln_types::bounded_printable_ascii(&self.platform, 256usize)
             || !valid_paths(&self.paths)
             || self.inputs.is_empty()
             || self.inputs.len() > super::MAX_FILES
@@ -262,7 +258,9 @@ impl super::CacheProfile {
                     .any(|list| {
                         list.is_empty()
                             || list.len() > MAX_POLICY_LIST_ITEMS
-                            || list.iter().any(|v| !text(v))
+                            || list
+                                .iter()
+                                .any(|v| !kiln_types::bounded_printable_ascii(v, 256usize))
                     })
             {
                 return Err("cache project policy rejected".into());

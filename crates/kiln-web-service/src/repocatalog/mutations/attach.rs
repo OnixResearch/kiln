@@ -59,7 +59,8 @@ impl super::super::CatalogService {
         endpoint: kiln_ci_core::repository_catalog::RemoteEndpoint,
         label_override: Option<String>,
         fleet: Option<&crate::fleet::Client>,
-    ) -> Result<kiln_ci_core::repository_catalog::RepositoryRecord, (u16, &'static str, String)> {
+    ) -> Result<kiln_ci_core::repository_catalog::RepositoryRecord, (u16, &'static str, String)>
+    {
         if let Some(record) = store.records.iter_mut().find(|r| &r.identity == target_id) {
             if let Err(diag) =
                 kiln_ci_core::repository_catalog::attach_remote_to_record(record, endpoint)

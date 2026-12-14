@@ -41,7 +41,8 @@ fn has_rs_file(repo_dir: &Path) -> bool {
 
 fn try_resolve_repo_head(repo_dir: &Path, has_jj: bool) -> Option<String> {
     if repo_dir.join(".git").exists()
-        && let Ok((0, out, _)) = run_cmd_capture("git", &["rev-parse", "--verify", "HEAD"], Some(repo_dir))
+        && let Ok((0, out, _)) =
+            run_cmd_capture("git", &["rev-parse", "--verify", "HEAD"], Some(repo_dir))
         && !out.trim().is_empty()
     {
         return Some(out.trim().to_owned());
@@ -157,7 +158,8 @@ pub fn vein_org_discover(root_arg: &str) -> i32 {
         "idempotency_key": idempotency_key,
         "scope": "project:onix-engineering",
     });
-    if let Err(err) = write_canonical_json_file(&run_dir.join("manifest.json"), &manifest, Some(0o600))
+    if let Err(err) =
+        write_canonical_json_file(&run_dir.join("manifest.json"), &manifest, Some(0o600))
     {
         eprintln!("error: {err}");
         return 1;
@@ -234,7 +236,14 @@ pub fn vein_org_scan(
             .unwrap_or(repo_str)
             .to_owned();
         let res = Command::new(&vein_bin)
-            .args(["--json", "--min-jaccard", "1.0", "--max-matches", "0", repo_str])
+            .args([
+                "--json",
+                "--min-jaccard",
+                "1.0",
+                "--max-matches",
+                "0",
+                repo_str,
+            ])
             .output();
         let entry = match res {
             Ok(out) if out.status.success() => {
@@ -309,7 +318,10 @@ pub fn vein_org_scan(
 
     let report_path = run_dir.join("org-vein-report.json");
     let mneme_path = run_dir.join("mneme-candidates.json");
-    let base_rev = manifest.get("base_rev").and_then(Value::as_str).unwrap_or("");
+    let base_rev = manifest
+        .get("base_rev")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let scope = manifest.get("scope").and_then(Value::as_str).unwrap_or("");
     let idemp = manifest
         .get("idempotency_key")
@@ -327,7 +339,14 @@ pub fn vein_org_scan(
             "--emit-mneme",
         ])
         .arg(&mneme_path)
-        .args(["--base-rev", base_rev, "--scope", scope, "--idempotency-key", idemp])
+        .args([
+            "--base-rev",
+            base_rev,
+            "--scope",
+            scope,
+            "--idempotency-key",
+            idemp,
+        ])
         .args(&repos)
         .output()
     {
@@ -512,7 +531,9 @@ pub fn vein_org_cluster(raw_stdin: &str) -> i32 {
             let symbol = req_str("symbol")?;
             let _blake3 = req_str("blake3")?;
             if !repo_set.contains(&repo) {
-                return Err(format!("match {side}.repo not in discovered repo set: {repo}"));
+                return Err(format!(
+                    "match {side}.repo not in discovered repo set: {repo}"
+                ));
             }
             let start_line = strict_u64(obj.get("start_line"))
                 .filter(|&v| v >= 1)
@@ -528,14 +549,17 @@ pub fn vein_org_cluster(raw_stdin: &str) -> i32 {
             let lk = parse_unit(m_obj.get("left"), &format!("matches[{idx}].left"))?;
             let rk = parse_unit(m_obj.get("right"), &format!("matches[{idx}].right"))?;
             if lk.0 == rk.0 {
-                return Err(format!("match[{idx}] is same-repo despite --cross-repo-only"));
+                return Err(format!(
+                    "match[{idx}] is same-repo despite --cross-repo-only"
+                ));
             }
             let jaccard = strict_unit_interval_f64(m_obj.get("jaccard")).ok_or_else(|| {
                 format!("match[{idx}].jaccard must be a finite float in [0.0, 1.0]")
             })?;
-            let _containment = strict_unit_interval_f64(m_obj.get("containment")).ok_or_else(|| {
-                format!("match[{idx}].containment must be a finite float in [0.0, 1.0]")
-            })?;
+            let _containment =
+                strict_unit_interval_f64(m_obj.get("containment")).ok_or_else(|| {
+                    format!("match[{idx}].containment must be a finite float in [0.0, 1.0]")
+                })?;
             parsed_edges.push((lk, rk, jaccard));
         }
 
@@ -556,10 +580,14 @@ pub fn vein_org_cluster(raw_stdin: &str) -> i32 {
             let mut trepos_set = BTreeSet::new();
             for r in trepos_arr {
                 let Some(rs) = r.as_str() else {
-                    return Err(format!("repeated_types[{idx}].repos contains invalid repo identity"));
+                    return Err(format!(
+                        "repeated_types[{idx}].repos contains invalid repo identity"
+                    ));
                 };
                 if !repo_set.contains(rs) {
-                    return Err(format!("repeated_types[{idx}].repos contains invalid repo identity"));
+                    return Err(format!(
+                        "repeated_types[{idx}].repos contains invalid repo identity"
+                    ));
                 }
                 trepos_set.insert(rs.to_owned());
             }
@@ -693,7 +721,10 @@ pub fn vein_org_cluster(raw_stdin: &str) -> i32 {
             format!("- Files indexed: {files_indexed}"),
             format!("- Units indexed: {units_indexed}"),
             format!("- Cross-repo matches: {}", matches.len()),
-            format!("- Clone clusters spanning >=3 repos: {}", tri_clusters.len()),
+            format!(
+                "- Clone clusters spanning >=3 repos: {}",
+                tri_clusters.len()
+            ),
             format!(
                 "- Repeated domain types spanning >=3 repos: {}",
                 tri_types.len()
@@ -786,4 +817,3 @@ pub fn vein_org_cluster(raw_stdin: &str) -> i32 {
     }
     0
 }
-

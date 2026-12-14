@@ -115,8 +115,12 @@ impl<S: SourcePort, W: WorkflowPort, P: StatusPort, K: KeyResolver> TangledServi
             );
         }
         let result = match request.nsid.as_str() {
-            nsid::NOTIFY_EVENT => self.notify(request, now),
-            nsid::TRIGGER_PIPELINE => self.trigger(request, now),
+            nsid::NOTIFY_EVENT => {
+                self.admit_and_schedule(request, now, nsid::NOTIFY_EVENT, admit_notify)
+            }
+            nsid::TRIGGER_PIPELINE => {
+                self.admit_and_schedule(request, now, nsid::TRIGGER_PIPELINE, admit_trigger)
+            }
             nsid::APPROVE_PIPELINE => self.approve(request, now),
             nsid::RETRY_PIPELINE => self.retry(request, now),
             nsid::LIST_WORKFLOWS => self.list_workflows(request),
@@ -197,15 +201,15 @@ impl<S: SourcePort, W: WorkflowPort, P: StatusPort, K: KeyResolver> TangledServi
         }
     }
 
-    fn notify(&mut self, request: &XrpcRequest, now: i64) -> TangledResult<Value> {
-        let claims = self.authenticate(request, nsid::NOTIFY_EVENT, now)?;
-        let admission = admit_notify(&self.profile, &claims, &request.body)?;
-        self.schedule(admission, now)
-    }
-
-    fn trigger(&mut self, request: &XrpcRequest, now: i64) -> TangledResult<Value> {
-        let claims = self.authenticate(request, nsid::TRIGGER_PIPELINE, now)?;
-        let admission = admit_trigger(&self.profile, &claims, &request.body)?;
+    fn admit_and_schedule(
+        &mut self,
+        request: &XrpcRequest,
+        now: i64,
+        audience: &str,
+        admit: fn(&AdmittedProfile, &VerifiedClaims, &[u8]) -> TangledResult<Admission>,
+    ) -> TangledResult<Value> {
+        let claims = self.authenticate(request, audience, now)?;
+        let admission = admit(&self.profile, &claims, &request.body)?;
         self.schedule(admission, now)
     }
 

@@ -15,7 +15,6 @@ use kiln_ci_core::workflow::{
     WorkflowEffectClass, WorkflowEffectPlan, WorkflowNode, WorkflowObservation,
     WorkflowSourceContext, WorkflowState, admit_workflow_observation, validate_workflow_plan,
 };
-use kiln_codec::encode_and_identify;
 use kiln_provider_api::PortResult;
 use kiln_types::{
     Alias, AttemptId, CONTRACT_VERSION_V1, CandidateId, CommandId, ContentId, EffectId,
@@ -186,9 +185,9 @@ fn internal(code: &'static str) -> Rejection {
 }
 
 fn identity<T: Serialize>(value: &T) -> TangledResult<ContentId> {
-    encode_and_identify(value, MAXIMUM_IDENTITY_BYTES)
-        .map(|(_, identity)| identity)
-        .map_err(|_| internal("tangled_identity"))
+    crate::error::encode_identity(value, MAXIMUM_IDENTITY_BYTES, || {
+        internal("tangled_identity")
+    })
 }
 
 fn pipeline_id(identity: &ContentId) -> String {

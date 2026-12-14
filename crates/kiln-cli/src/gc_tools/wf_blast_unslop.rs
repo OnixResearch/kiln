@@ -115,7 +115,11 @@ pub fn blast_radius_init(repo_arg: &str, raw_stdin: &str) -> i32 {
             }
         }
     } else {
-        match run_cmd_capture("jj", &["diff", "-r", &scope_rev, "--name-only"], Some(&repo)) {
+        match run_cmd_capture(
+            "jj",
+            &["diff", "-r", &scope_rev, "--name-only"],
+            Some(&repo),
+        ) {
             Ok((0, out, _)) => out,
             Ok((_, _, err)) => {
                 eprintln!("ERROR: jj diff --name-only failed: {}", err.trim());
@@ -274,9 +278,7 @@ pub fn blast_radius_init(repo_arg: &str, raw_stdin: &str) -> i32 {
         }
         let matched = pkg_dirs
             .iter()
-            .find(|(_, rel_dir)| {
-                rel == *rel_dir || rel.starts_with(&format!("{rel_dir}/"))
-            })
+            .find(|(_, rel_dir)| rel == *rel_dir || rel.starts_with(&format!("{rel_dir}/")))
             .map(|(pname, _)| pname.clone());
         if let Some(pkg) = matched {
             direct_affected.insert(pkg);
@@ -339,8 +341,10 @@ pub fn blast_radius_init(repo_arg: &str, raw_stdin: &str) -> i32 {
     diff_parts.push(String::from("=== Full Diff ==="));
     diff_parts.push(diff_git_text);
 
-    if let Err(err) = write_file_plain(&diff_file, format!("{}\n", diff_parts.join("\n")).as_bytes())
-    {
+    if let Err(err) = write_file_plain(
+        &diff_file,
+        format!("{}\n", diff_parts.join("\n")).as_bytes(),
+    ) {
         eprintln!("ERROR: {err}");
         return 1;
     }
@@ -463,7 +467,10 @@ pub fn blast_radius_verify(repo_arg: &str, raw_stdin: &str) -> i32 {
     let ctx_path = run_dir.join("blast-radius-context.json");
     let verdict_path = run_dir.join("kiln-blast-radius.verdict");
     if !is_non_symlink_file(&ctx_path) {
-        eprintln!("blast-radius verify error: missing trusted context {}", ctx_path.display());
+        eprintln!(
+            "blast-radius verify error: missing trusted context {}",
+            ctx_path.display()
+        );
         let _ = write_file_plain(&verdict_path, b"BLAST_RADIUS_VERDICT=FAIL\n");
         println!("BLAST_RADIUS_VERDICT=FAIL");
         return 0;
@@ -567,7 +574,9 @@ pub fn blast_radius_verify(repo_arg: &str, raw_stdin: &str) -> i32 {
             if proof_filter != "NONE" {
                 return emit(
                     "BLAST_RADIUS_VERDICT=FAIL",
-                    &format!("PROOF_CRATE=NONE requires PROOF_TEST_FILTER=NONE, got {proof_filter:?}"),
+                    &format!(
+                        "PROOF_CRATE=NONE requires PROOF_TEST_FILTER=NONE, got {proof_filter:?}"
+                    ),
                     "",
                 );
             }
@@ -656,7 +665,10 @@ pub fn blast_radius_verify(repo_arg: &str, raw_stdin: &str) -> i32 {
 }
 
 fn match_open_fence(line: &str) -> Option<(char, usize)> {
-    let leading = line.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
+    let leading = line
+        .bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count();
     if leading > 3 {
         return None;
     }
@@ -677,7 +689,10 @@ fn match_open_fence(line: &str) -> Option<(char, usize)> {
 }
 
 fn match_close_fence(line: &str, fence_char: char, fence_len: usize) -> bool {
-    let leading = line.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
+    let leading = line
+        .bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count();
     if leading > 3 {
         return false;
     }
@@ -778,8 +793,11 @@ pub fn unslop_init(repo_arg: &str, raw_stdin: &str) -> i32 {
         .cloned()
         .unwrap_or_else(|| pre_agent_rev.clone());
 
-    let names_out = match run_cmd_capture("jj", &["diff", "-r", &target_rev, "--name-only"], Some(&repo))
-    {
+    let names_out = match run_cmd_capture(
+        "jj",
+        &["diff", "-r", &target_rev, "--name-only"],
+        Some(&repo),
+    ) {
         Ok((0, out, _)) => out,
         Ok((_, _, err)) => {
             eprintln!(
@@ -1093,7 +1111,12 @@ pub fn unslop_verify(repo_arg: &str, raw_stdin: &str) -> i32 {
         .and_then(|s| serde_json::from_str(&s).ok())
     {
         Some(v) => v,
-        None => return emit("UNSLOP_VERDICT=FAIL", &[String::from("invalid context JSON")]),
+        None => {
+            return emit(
+                "UNSLOP_VERDICT=FAIL",
+                &[String::from("invalid context JSON")],
+            );
+        }
     };
     if ctx.get("workflow").and_then(Value::as_str) != Some("kiln-unslop-prose")
         || ctx.get("run_dir").and_then(Value::as_str) != Some(&run_dir.to_string_lossy())
@@ -1112,7 +1135,10 @@ pub fn unslop_verify(repo_arg: &str, raw_stdin: &str) -> i32 {
     if !snapshot_path.is_file() {
         return emit(
             "UNSLOP_VERDICT=FAIL",
-            &[format!("missing pre-agent snapshot: {}", snapshot_path.display())],
+            &[format!(
+                "missing pre-agent snapshot: {}",
+                snapshot_path.display()
+            )],
         );
     }
     let snap: Value = match fs::read_to_string(&snapshot_path)
@@ -1120,10 +1146,18 @@ pub fn unslop_verify(repo_arg: &str, raw_stdin: &str) -> i32 {
         .and_then(|s| serde_json::from_str(&s).ok())
     {
         Some(v) => v,
-        None => return emit("UNSLOP_VERDICT=FAIL", &[String::from("invalid snapshot JSON")]),
+        None => {
+            return emit(
+                "UNSLOP_VERDICT=FAIL",
+                &[String::from("invalid snapshot JSON")],
+            );
+        }
     };
 
-    let pre_agent_rev = snap.get("pre_agent_rev").and_then(Value::as_str).unwrap_or("");
+    let pre_agent_rev = snap
+        .get("pre_agent_rev")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if pre_agent_rev.is_empty() {
         return emit(
             "UNSLOP_VERDICT=FAIL",
@@ -1186,22 +1220,22 @@ pub fn unslop_verify(repo_arg: &str, raw_stdin: &str) -> i32 {
         Err(err) => return emit("UNSLOP_VERDICT=FAIL", &[err]),
     }
 
-    let post_wc: BTreeSet<String> = match run_cmd_capture("jj", &["diff", "--name-only"], Some(&repo))
-    {
-        Ok((0, out, _)) => out
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(str::to_owned)
-            .collect(),
-        Ok((_, _, err)) => {
-            return emit(
-                "UNSLOP_VERDICT=FAIL",
-                &[format!("jj diff --name-only failed: {}", err.trim())],
-            );
-        }
-        Err(err) => return emit("UNSLOP_VERDICT=FAIL", &[err]),
-    };
+    let post_wc: BTreeSet<String> =
+        match run_cmd_capture("jj", &["diff", "--name-only"], Some(&repo)) {
+            Ok((0, out, _)) => out
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            Ok((_, _, err)) => {
+                return emit(
+                    "UNSLOP_VERDICT=FAIL",
+                    &[format!("jj diff --name-only failed: {}", err.trim())],
+                );
+            }
+            Err(err) => return emit("UNSLOP_VERDICT=FAIL", &[err]),
+        };
 
     let mut union_non_target: BTreeSet<String> = pre_non_target_entries.keys().cloned().collect();
     for rel in &post_wc {
@@ -1254,11 +1288,7 @@ pub fn unslop_verify(repo_arg: &str, raw_stdin: &str) -> i32 {
         "ratchet",
         "flywheel",
     ];
-    const BANNED_PHRASES: &[&str] = &[
-        "in order to",
-        "it is important to note",
-        "north star",
-    ];
+    const BANNED_PHRASES: &[&str] = &["in order to", "it is important to note", "north star"];
 
     for rel in &targets {
         let fp = repo.join(rel);
@@ -1372,7 +1402,6 @@ pub fn unslop_verify(repo_arg: &str, raw_stdin: &str) -> i32 {
         emit("UNSLOP_VERDICT=FAIL", &issues)
     }
 }
-
 
 #[cfg(test)]
 mod tests {

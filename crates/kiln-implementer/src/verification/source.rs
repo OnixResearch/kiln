@@ -293,9 +293,5 @@ fn git(authority: &VerifierAuthority, root: &Path, args: &[&str]) -> Result<Vec<
     }
     Ok(output.stdout)
 }
-pub(super) fn oid(value: &str) -> bool {
-    matches!(value.len(), 40 | 64)
-        && value
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
+
+pub(super) use kiln_types::is_lowercase_commit_hex as oid;

@@ -14,3 +14,11 @@ pub mod wf_gc_slice;
 pub mod wf_gc_stages;
 pub mod wf_hillclimb;
 pub mod wf_vein_org;
+
+/// Run one `gc_tools` binary entry point with CLI arguments (excluding argv[0]).
+#[must_use]
+pub fn run_cli(entry: fn(&[String]) -> i32) -> std::process::ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let code = entry(&args);
+    std::process::ExitCode::from(u8::try_from(code).unwrap_or(1))
+}

@@ -19,8 +19,8 @@ use crate::protocol::{
     decode_rex_terminal_blocks, enrich_from_ports, enrich_from_process, enrich_from_program_status,
     enrich_from_pwd, enrich_from_resume_records, enrich_from_title, is_rex_block_id,
     is_valid_rex_server, rex_block_call_args, rex_capture_args, rex_close_block_args,
-    rex_global_args, rex_interrupt_args, rex_list_blocks_args, rex_ls_sessions_args,
-    rex_send_args, rex_send_keys_args, rex_server_status_args, rex_stream_args, validate_rex_keys,
+    rex_global_args, rex_interrupt_args, rex_list_blocks_args, rex_ls_sessions_args, rex_send_args,
+    rex_send_keys_args, rex_server_status_args, rex_stream_args, validate_rex_keys,
     validate_rex_text,
 };
 
@@ -256,7 +256,9 @@ impl RexClient {
                 operation: Operation::Spawn,
                 ..
             }) => Err(RexFailure::unavailable("failed to spawn rex executable")),
-            Err(err) => Err(RexFailure::unavailable(format!("rex execution error: {err}"))),
+            Err(err) => Err(RexFailure::unavailable(format!(
+                "rex execution error: {err}"
+            ))),
         }
     }
 
@@ -338,7 +340,11 @@ impl RexClient {
         }
     }
 
-    fn observed_block(&self, host: &str, block_id: &str) -> Result<(&RexHost, RexPane), RexFailure> {
+    fn observed_block(
+        &self,
+        host: &str,
+        block_id: &str,
+    ) -> Result<(&RexHost, RexPane), RexFailure> {
         if !is_rex_block_id(block_id) {
             return Err(RexFailure::rejected("invalid Rex block ID"));
         }
@@ -347,7 +353,9 @@ impl RexClient {
             .list_panes(host)?
             .into_iter()
             .find(|p| p.block_id == block_id)
-            .ok_or_else(|| RexFailure::rejected("Rex block is not in this host's live inventory"))?;
+            .ok_or_else(|| {
+                RexFailure::rejected("Rex block is not in this host's live inventory")
+            })?;
         Ok((target, pane))
     }
 
@@ -419,14 +427,23 @@ impl RexClient {
         Ok(())
     }
 
+    fn run_block_command(
+        &self,
+        host: &str,
+        block_id: &str,
+        build_args: fn(&str) -> Vec<String>,
+    ) -> Result<(), RexFailure> {
+        let (target, pane) = self.observed_block(host, block_id)?;
+        let _ = self.execute(target, &build_args(&pane.block_id), true)?;
+        Ok(())
+    }
+
     /// Send `ctrl+c` interrupt to an observed Rex block.
     ///
     /// # Errors
     /// Refuses invalid or unobserved block IDs.
     pub fn interrupt_block(&self, host: &str, block_id: &str) -> Result<(), RexFailure> {
-        let (target, pane) = self.observed_block(host, block_id)?;
-        let _ = self.execute(target, &rex_interrupt_args(&pane.block_id), true)?;
-        Ok(())
+        self.run_block_command(host, block_id, rex_interrupt_args)
     }
 
     /// Close an observed Rex block.
@@ -434,9 +451,7 @@ impl RexClient {
     /// # Errors
     /// Refuses invalid or unobserved block IDs.
     pub fn close_block(&self, host: &str, block_id: &str) -> Result<(), RexFailure> {
-        let (target, pane) = self.observed_block(host, block_id)?;
-        let _ = self.execute(target, &rex_close_block_args(&pane.block_id), true)?;
-        Ok(())
+        self.run_block_command(host, block_id, rex_close_block_args)
     }
 
     /// Build a live `rex block stream` subprocess specification for `(host, block_id)`.

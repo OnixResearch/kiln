@@ -537,10 +537,7 @@ enum TreeEntry {
 type Tree = BTreeMap<OsString, TreeEntry>;
 type Dependencies = BTreeMap<String, BTreeSet<String>>;
 
-fn hash_field(hash: &mut blake3::Hasher, bytes: &[u8]) {
-    hash.update(&(bytes.len() as u64).to_le_bytes());
-    hash.update(bytes);
-}
+use kiln_ci_core::preview::update_len_prefixed_le as hash_field;
 
 fn visit_tree(
     root: &Path,

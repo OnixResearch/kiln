@@ -116,15 +116,6 @@ pub(super) fn verify_dual_mounts(
     );
 }
 
-fn dual_mount_definition() -> kiln_review_core::projection::AdmittedDefinition {
-    super::harness::writable_mount_definition(
-        "shadow-mount",
-        &["shared/**"],
-        &[("", ""), ("shared", "vendor/shared")],
-        &["vendor/shared/sub"],
-    )
-}
-
 fn build_dual_plan(
     setup: &super::access::WorkspaceSetup,
     store_shadow: &std::path::Path,
@@ -149,7 +140,12 @@ fn build_dual_plan(
         dependencies: Vec::new(),
         generated: Vec::new(),
     };
-    let def_shadow = dual_mount_definition();
+    let def_shadow = super::harness::writable_mount_definition(
+        "shadow-mount",
+        &["shared/**"],
+        &[("", ""), ("shared", "vendor/shared")],
+        &["vendor/shared/sub"],
+    );
     let write_shadow = super::harness::ok(
         super::harness::ok(kiln_review_core::projection::resolve(
             &def_shadow,

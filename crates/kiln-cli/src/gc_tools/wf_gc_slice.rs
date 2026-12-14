@@ -112,9 +112,7 @@ pub fn gc_verdict(repo_arg: Option<&str>, raw_stdin: &str) -> i32 {
     }
 
     let hashes_file = rdir.join("verifier-hashes.sha256");
-    if hashes_file.is_file()
-        && verify_sha256_manifest(&hashes_file, repo.as_deref()).is_err()
-    {
+    if hashes_file.is_file() && verify_sha256_manifest(&hashes_file, repo.as_deref()).is_err() {
         failures.push(String::from("verifier_hashes:tampered"));
     }
 
@@ -157,15 +155,18 @@ pub fn gc_verdict(repo_arg: Option<&str>, raw_stdin: &str) -> i32 {
         }
     }
 
-    let read_trimmed = |p: PathBuf| -> String {
-        fs::read_to_string(p).unwrap_or_default().trim().to_owned()
-    };
+    let read_trimmed =
+        |p: PathBuf| -> String { fs::read_to_string(p).unwrap_or_default().trim().to_owned() };
 
     let sicko_val = read_trimmed(rdir.join("kiln-comment-sicko.verdict"));
     if sicko_val != "COMMENT_SICKO_VERDICT=PASS" {
         failures.push(format!(
             "comment_sicko_file:{}",
-            if sicko_val.is_empty() { "empty" } else { &sicko_val }
+            if sicko_val.is_empty() {
+                "empty"
+            } else {
+                &sicko_val
+            }
         ));
     }
 
@@ -185,7 +186,11 @@ pub fn gc_verdict(repo_arg: Option<&str>, raw_stdin: &str) -> i32 {
     if audit_val != "AUDIT_VERDICT=PASS" {
         failures.push(format!(
             "cross_audit_file:{}",
-            if audit_val.is_empty() { "empty" } else { &audit_val }
+            if audit_val.is_empty() {
+                "empty"
+            } else {
+                &audit_val
+            }
         ));
     }
 
@@ -217,7 +222,10 @@ pub fn gc_verdict(repo_arg: Option<&str>, raw_stdin: &str) -> i32 {
     }
     let summary_text = format!("{}\n", summary_lines.join("\n"));
     let _ = write_file_plain(&rdir.join("summary.txt"), summary_text.as_bytes());
-    let _ = write_file_plain(&rdir.join("GC_VERDICT.txt"), format!("{verdict}\n").as_bytes());
+    let _ = write_file_plain(
+        &rdir.join("GC_VERDICT.txt"),
+        format!("{verdict}\n").as_bytes(),
+    );
     eprint!("{summary_text}");
     println!("{verdict}");
     0
@@ -253,7 +261,8 @@ pub fn slice_init(repo_arg: &str, vein_bin_opt: Option<&str>, vein_dir_opt: Opti
             0o444u32,
         ),
     ] {
-        if let Err(err) = copy_with_mode(&repo.join(src_rel), &trusted_tools_dir.join(dst_name), mode)
+        if let Err(err) =
+            copy_with_mode(&repo.join(src_rel), &trusted_tools_dir.join(dst_name), mode)
         {
             eprintln!("ERROR: {err}");
             return 1;
@@ -280,7 +289,10 @@ pub fn slice_init(repo_arg: &str, vein_bin_opt: Option<&str>, vein_dir_opt: Opti
     {
         Ok((0, out, _)) => out,
         Ok((_, _, err)) => {
-            eprintln!("ERROR: jj diff -r {wc_rev} --name-only failed: {}", err.trim());
+            eprintln!(
+                "ERROR: jj diff -r {wc_rev} --name-only failed: {}",
+                err.trim()
+            );
             return 1;
         }
         Err(err) => {
@@ -295,7 +307,16 @@ pub fn slice_init(repo_arg: &str, vein_bin_opt: Option<&str>, vein_dir_opt: Opti
     } else {
         match run_cmd_capture(
             "jj",
-            &["log", "-r", "@-", "-n", "1", "--no-graph", "-T", "commit_id"],
+            &[
+                "log",
+                "-r",
+                "@-",
+                "-n",
+                "1",
+                "--no-graph",
+                "-T",
+                "commit_id",
+            ],
             Some(&repo),
         ) {
             Ok((0, out, _)) if !out.trim().is_empty() => out.trim().to_owned(),
@@ -310,18 +331,21 @@ pub fn slice_init(repo_arg: &str, vein_bin_opt: Option<&str>, vein_dir_opt: Opti
         }
     };
 
-    let scope_files_text =
-        match run_cmd_capture("jj", &["diff", "-r", &target_rev, "--name-only"], Some(&repo)) {
-            Ok((0, out, _)) => out,
-            Ok((_, _, err)) => {
-                eprintln!("ERROR: jj diff --name-only failed: {}", err.trim());
-                return 1;
-            }
-            Err(err) => {
-                eprintln!("ERROR: {err}");
-                return 1;
-            }
-        };
+    let scope_files_text = match run_cmd_capture(
+        "jj",
+        &["diff", "-r", &target_rev, "--name-only"],
+        Some(&repo),
+    ) {
+        Ok((0, out, _)) => out,
+        Ok((_, _, err)) => {
+            eprintln!("ERROR: jj diff --name-only failed: {}", err.trim());
+            return 1;
+        }
+        Err(err) => {
+            eprintln!("ERROR: {err}");
+            return 1;
+        }
+    };
     let diff_patch_text =
         match run_cmd_capture("jj", &["diff", "--git", "-r", &target_rev], Some(&repo)) {
             Ok((0, out, _)) => out,
@@ -358,7 +382,8 @@ pub fn slice_init(repo_arg: &str, vein_bin_opt: Option<&str>, vein_dir_opt: Opti
             if cdir.is_dir() {
                 dirs.insert(cdir.to_string_lossy().into_owned());
                 let toml_p = cdir.join("Cargo.toml");
-                let pkg_name = extract_toml_pkg_name(&toml_p).unwrap_or_else(|_| dir_name.to_owned());
+                let pkg_name =
+                    extract_toml_pkg_name(&toml_p).unwrap_or_else(|_| dir_name.to_owned());
                 crates.insert(pkg_name);
             }
         }
@@ -377,7 +402,10 @@ pub fn slice_init(repo_arg: &str, vein_bin_opt: Option<&str>, vein_dir_opt: Opti
         format!("{}\n", dirs_vec.join("\n"))
     };
     let _ = write_file_plain(&run_dir.join("touched-crates.txt"), crates_body.as_bytes());
-    let _ = write_file_plain(&run_dir.join("touched-crate-dirs.txt"), dirs_body.as_bytes());
+    let _ = write_file_plain(
+        &run_dir.join("touched-crate-dirs.txt"),
+        dirs_body.as_bytes(),
+    );
 
     let vein_bin = match resolve_or_build_vein(vein_bin_opt, vein_dir_opt) {
         Ok(b) => b,
@@ -576,15 +604,18 @@ pub fn slice_verify(repo_arg: &str, raw_stdin: &str) -> i32 {
         }
     }
 
-    let read_trimmed = |p: PathBuf| -> String {
-        fs::read_to_string(p).unwrap_or_default().trim().to_owned()
-    };
+    let read_trimmed =
+        |p: PathBuf| -> String { fs::read_to_string(p).unwrap_or_default().trim().to_owned() };
 
     let sicko_val = read_trimmed(rdir.join("kiln-comment-sicko.verdict"));
     if sicko_val != "COMMENT_SICKO_VERDICT=PASS" {
         failures.push(format!(
             "comment_sicko_file:{}",
-            if sicko_val.is_empty() { "empty" } else { &sicko_val }
+            if sicko_val.is_empty() {
+                "empty"
+            } else {
+                &sicko_val
+            }
         ));
     }
     if sicko_piped != "COMMENT_SICKO_VERDICT=PASS" {
@@ -602,7 +633,11 @@ pub fn slice_verify(repo_arg: &str, raw_stdin: &str) -> i32 {
     if blast_val != "BLAST_RADIUS_VERDICT=PASS" {
         failures.push(format!(
             "blast_radius_file:{}",
-            if blast_val.is_empty() { "empty" } else { &blast_val }
+            if blast_val.is_empty() {
+                "empty"
+            } else {
+                &blast_val
+            }
         ));
     }
     if blast_piped != "BLAST_RADIUS_VERDICT=PASS" {
@@ -633,9 +668,11 @@ pub fn slice_verify(repo_arg: &str, raw_stdin: &str) -> i32 {
     }
     let summary_text = format!("{}\n", summary_lines.join("\n"));
     let _ = write_file_plain(&rdir.join("summary.txt"), summary_text.as_bytes());
-    let _ = write_file_plain(&rdir.join("SLICE_VERDICT.txt"), format!("{verdict}\n").as_bytes());
+    let _ = write_file_plain(
+        &rdir.join("SLICE_VERDICT.txt"),
+        format!("{verdict}\n").as_bytes(),
+    );
     eprint!("{summary_text}");
     println!("{verdict}");
     0
 }
-

@@ -16,7 +16,7 @@ use kiln_provider_api::{
     InfrastructureFailure, PortFailure, PortResult, RemoteExecutionPort, RemoteLifecyclePort,
     RemoteTransportObservation,
 };
-use kiln_types::{Diagnostic, EffectId, ExternalRef};
+use kiln_types::{EffectId, ExternalRef};
 
 use crate::protocol::{
     SLURM_JOB_NATIVE_KIND, SLURM_PROVIDER_NAMESPACE, SlurmCorrelation, SlurmJobPhase,
@@ -977,7 +977,7 @@ fn read_bounded_file(path: &Path, max_bytes: usize) -> PortResult<Vec<u8>> {
 }
 
 fn domain(code: &str, field: &'static str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
+    PortFailure::domain(code, field, message)
 }
 
 fn infrastructure(code: &str, message: &str) -> InfrastructureFailure {

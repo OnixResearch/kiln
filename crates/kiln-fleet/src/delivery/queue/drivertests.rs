@@ -54,17 +54,11 @@ impl ScriptedTrainPort {
     }
 
     fn aborted_count(&self) -> usize {
-        self.aborted
-            .lock()
-            .map(|guard| guard.len())
-            .unwrap_or(0)
+        self.aborted.lock().map(|guard| guard.len()).unwrap_or(0)
     }
 
     fn launched_count(&self) -> usize {
-        self.launched
-            .lock()
-            .map(|guard| guard.len())
-            .unwrap_or(0)
+        self.launched.lock().map(|guard| guard.len()).unwrap_or(0)
     }
 }
 
@@ -166,10 +160,7 @@ impl super::SpeculativeTrainPort for ScriptedTrainPort {
     }
 }
 
-fn content_id(ch: char) -> Result<kiln_types::ContentId, String> {
-    kiln_types::ContentId::from_blake3_hex(ch.to_string().repeat(64))
-        .map_err(|error| error.message)
-}
+use crate::base::test_content_id as content_id;
 
 fn make_candidate(
     name: &str,
@@ -261,10 +252,7 @@ fn culprit_candidate_is_bisected_landing_prefix_and_respeculating_suffix() -> Re
     );
     assert_eq!(
         report.landed_prefixes,
-        vec![
-            vec![c0.candidate_id.clone()],
-            vec![c2.candidate_id.clone()],
-        ]
+        vec![vec![c0.candidate_id.clone()], vec![c2.candidate_id.clone()],]
     );
     assert_eq!(port.landed_batches(), report.landed_prefixes);
     assert!(port.aborted_count() >= 2);
@@ -355,8 +343,8 @@ fn background_driver_advances_train_and_shuts_down_cleanly() -> Result<(), Strin
 }
 
 fn find_program_in_path(name: &str) -> Result<std::path::PathBuf, String> {
-    let path_var = std::env::var_os("PATH")
-        .ok_or_else(|| format!("PATH not set while locating '{name}'"))?;
+    let path_var =
+        std::env::var_os("PATH").ok_or_else(|| format!("PATH not set while locating '{name}'"))?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(name);
         if candidate.is_file() {
@@ -412,7 +400,13 @@ fn make_real_jj_stack_fixture(
     };
     let _ = run_jj(&["git", "init", "--colocate", "."])?;
     let _ = run_jj(&["config", "set", "--repo", "user.name", "Test User"])?;
-    let _ = run_jj(&["config", "set", "--repo", "user.email", "test@example.invalid"])?;
+    let _ = run_jj(&[
+        "config",
+        "set",
+        "--repo",
+        "user.email",
+        "test@example.invalid",
+    ])?;
     std::fs::write(repo_dir.join("base.txt"), "base\n").map_err(|error| error.to_string())?;
     let _ = run_jj(&["commit", "-m", "base"])?;
     let base_commit = run_jj(&["log", "-r", "@-", "--no-graph", "-T", "commit_id"])?;
@@ -575,7 +569,13 @@ fn subprocess_port_fails_closed_when_isolated_workspace_absent_and_never_falls_b
     let c0_id = kiln_types::CandidateId::new("c0").map_err(|error| error.message)?;
 
     let mat_err = port
-        .materialize_branchfs_stack(&stack_id, &base_revision, std::slice::from_ref(&c0_id), std::slice::from_ref(&c0_change), 1)
+        .materialize_branchfs_stack(
+            &stack_id,
+            &base_revision,
+            std::slice::from_ref(&c0_id),
+            std::slice::from_ref(&c0_change),
+            1,
+        )
         .expect_err_or_msg("missing mountpoint must fail closed");
     assert!(
         mat_err.contains("speculative_workspace_missing"),
@@ -598,14 +598,10 @@ fn subprocess_port_fails_closed_when_isolated_workspace_absent_and_never_falls_b
     // Even if materialized properly, deleting the mountpoint before launch must fail closed instead of falling back to repo_dir.
     let copy_branchfs = dir.path().join("copy-branchfs.nu");
     write_fake_branchfs_copy(&copy_branchfs, true)?;
-    let port_with_mount = super::SubprocessSpeculativePort::new(
-        jj_bin,
-        copy_branchfs,
-        repo_dir,
-        state_root.clone(),
-    )
-    .with_lattice_binary(lattice_bin)
-    .with_lattice_workflow("ci-gate");
+    let port_with_mount =
+        super::SubprocessSpeculativePort::new(jj_bin, copy_branchfs, repo_dir, state_root.clone())
+            .with_lattice_binary(lattice_bin)
+            .with_lattice_workflow("ci-gate");
     port_with_mount.materialize_branchfs_stack(
         &stack_id,
         &base_revision,
@@ -800,17 +796,21 @@ fn subprocess_port_materializes_cumulative_stack_runs_lattice_and_enforces_cas_b
 
     // Move bookmark back to base_commit and land atomically to tested_rev.
     let restore_bm = std::process::Command::new(&jj_bin)
-        .args(["bookmark", "set", "dev", "--allow-backwards", "-r", &base_commit])
+        .args([
+            "bookmark",
+            "set",
+            "dev",
+            "--allow-backwards",
+            "-r",
+            &base_commit,
+        ])
         .current_dir(&repo_dir)
         .output()
         .map_err(|error| error.to_string())?;
     assert!(restore_bm.status.success());
 
     let new_base = port.land_jj_prefix(&stack_id, &base_revision, &candidates, &jj_changes)?;
-    assert_eq!(
-        new_base,
-        super::content_id_from_ref(&receipt.tested_rev)?
-    );
+    assert_eq!(new_base, super::content_id_from_ref(&receipt.tested_rev)?);
     let dev_commit_out = std::process::Command::new(&jj_bin)
         .args(["log", "-r", "dev", "--no-graph", "-T", "commit_id"])
         .current_dir(&repo_dir)
@@ -861,7 +861,13 @@ fn subprocess_port_recovers_durable_outcomes_and_fails_closed_running_on_restart
 
     // Materialize a second stack and simulate an abrupt process restart while Running.
     let stack_running = content_id('d')?;
-    port1.materialize_branchfs_stack(&stack_running, &base_revision, &candidates, &jj_changes, 2)?;
+    port1.materialize_branchfs_stack(
+        &stack_running,
+        &base_revision,
+        &candidates,
+        &jj_changes,
+        2,
+    )?;
     let mut interrupted_receipt = port1
         .load_gate_receipt(&stack_running)?
         .ok_or_else(|| "expected receipt for stack_running".to_owned())?;
@@ -1019,8 +1025,8 @@ fn subprocess_port_lattice_json_failure_fails_closed() -> Result<(), String> {
 }
 
 #[test]
-fn driver_step_fast_flushes_small_green_conflict_aware_batch_without_30m_wait()
--> Result<(), String> {
+fn driver_step_fast_flushes_small_green_conflict_aware_batch_without_30m_wait() -> Result<(), String>
+{
     let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
     let fleet_db = dir.path().join("fleet.sqlite");
     let store = std::sync::Arc::new(super::MergeTrainStore::open(&fleet_db)?);

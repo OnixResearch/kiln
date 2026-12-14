@@ -274,3 +274,25 @@ pub(crate) fn fmt_invariant_violation(
         view.detail
     )
 }
+
+macro_rules! impl_invariant_violation_display {
+    ($ty:ty, $label:literal) => {
+        impl std::fmt::Display for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                crate::fixture::fmt_invariant_violation(
+                    f,
+                    &crate::fixture::InvariantViolationView {
+                        label: $label,
+                        invariant: &self.invariant,
+                        step: self.step,
+                        seed: self.seed,
+                        now_ms: self.now_ms,
+                        replay_token: &self.replay_token(),
+                        detail: &self.detail,
+                    },
+                )
+            }
+        }
+    };
+}
+pub(crate) use impl_invariant_violation_display;

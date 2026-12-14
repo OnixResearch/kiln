@@ -274,7 +274,6 @@ fn match_word_at(chars: &[char], idx: usize, word: &str) -> bool {
     true
 }
 
-
 fn strip_ansi_escapes(line: &str) -> String {
     let bytes = line.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -289,7 +288,11 @@ fn strip_ansi_escapes(line: &str) -> String {
                     break;
                 }
             }
-            if bytes.get(j).copied().is_some_and(|c| c.is_ascii_alphabetic()) {
+            if bytes
+                .get(j)
+                .copied()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+            {
                 i = j.saturating_add(1);
                 continue;
             }
@@ -554,4 +557,3 @@ pub fn count_cargo_dead_code_warnings(log_path: &Path) -> (Option<u64>, usize) {
     }
     (Some(count), 0)
 }
-

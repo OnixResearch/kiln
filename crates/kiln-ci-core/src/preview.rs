@@ -384,21 +384,20 @@ pub fn admit_preview(
     descriptor_identity(descriptor)
 }
 
-fn update_framed_len(hasher: &mut blake3::Hasher, len_bytes: [u8; 8], bytes: &[u8]) {
-    hasher.update(&len_bytes);
+fn update_framed_len(hasher: &mut blake3::Hasher, bytes: &[u8], encode_len: fn(u64) -> [u8; 8]) {
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    hasher.update(&encode_len(len));
     hasher.update(bytes);
 }
 
 /// Feed a little-endian `u64`-length-prefixed byte slice into a BLAKE3 hasher.
 pub fn update_len_prefixed_le(hasher: &mut blake3::Hasher, bytes: &[u8]) {
-    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    update_framed_len(hasher, len.to_le_bytes(), bytes);
+    update_framed_len(hasher, bytes, u64::to_le_bytes);
 }
 
 /// Feed a big-endian `u64`-length-prefixed byte slice into a BLAKE3 hasher.
 pub fn update_len_prefixed_be(hasher: &mut blake3::Hasher, bytes: &[u8]) {
-    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    update_framed_len(hasher, len.to_be_bytes(), bytes);
+    update_framed_len(hasher, bytes, u64::to_be_bytes);
 }
 
 fn update_opt_str_with(

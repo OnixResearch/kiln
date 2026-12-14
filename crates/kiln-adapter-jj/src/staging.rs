@@ -298,12 +298,7 @@ fn timed_out(code: &str, message: impl Into<String>) -> PortFailure {
     })
 }
 
-fn is_lower_hex(value: &str, expected_len: usize) -> bool {
-    value.len() == expected_len
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
+use kiln_types::is_lowercase_hex_len as is_lower_hex;
 
 fn validate_lower_hex_field(
     value: &str,
@@ -564,18 +559,14 @@ pub fn validate_allowed_path(path: &str) -> CoreResult<String> {
 /// Pure: escape a string for `jj` double-quoted string literals (`revset`/`fileset`).
 #[must_use]
 pub fn escape_jj_string_literal(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '\\' => escaped.push_str("\\\\"),
-            '"' => escaped.push_str("\\\""),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            other => escaped.push(other),
-        }
-    }
-    escaped
+    kiln_types::escape_chars(value, |ch| match ch {
+        '\\' => Some("\\\\"),
+        '"' => Some("\\\""),
+        '\n' => Some("\\n"),
+        '\r' => Some("\\r"),
+        '\t' => Some("\\t"),
+        _ => None,
+    })
 }
 
 /// Pure: build an exact `jj` fileset expression (`root-file:"..."`) for a relative path.

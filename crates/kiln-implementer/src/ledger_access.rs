@@ -317,6 +317,20 @@ pub(crate) fn open_sqlite_with_schema(
     Ok(connection)
 }
 
+pub(crate) fn open_bounded_sqlite(
+    path: &std::path::Path,
+    bound: usize,
+    max_bound: usize,
+    bound_error: &str,
+    busy_timeout_ms: u64,
+    schema: &str,
+) -> Result<rusqlite::Connection, String> {
+    if bound == 0 || bound > max_bound {
+        return Err(bound_error.to_owned());
+    }
+    open_sqlite_with_schema(path, busy_timeout_ms, schema)
+}
+
 pub(crate) fn query_versioned_blob(
     tx: &rusqlite::Transaction<'_>,
     sql: &str,

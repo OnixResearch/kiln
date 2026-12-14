@@ -207,8 +207,22 @@ fn run_cli(mut arguments: impl Iterator<Item = String>, context: &runtime::Proce
         COMMAND_FLEET => run_fleet(arguments, context),
         COMMAND_CI => run_ci(arguments),
         COMMAND_MANTLE => std::process::exit(mantle::run(arguments, context)),
-        COMMAND_SHIP => std::process::exit(ship::run(arguments)),
-        COMMAND_MICROVM_GATE => std::process::exit(microvm_gate::run(arguments)),
+        COMMAND_SHIP => {
+            let outcome = ship::execute(arguments);
+            std::process::exit(emit_cli_outcome(
+                outcome.stdout,
+                outcome.stderr,
+                outcome.exit_code,
+            ));
+        }
+        COMMAND_MICROVM_GATE => {
+            let outcome = microvm_gate::execute(arguments);
+            std::process::exit(emit_cli_outcome(
+                outcome.stdout,
+                outcome.stderr,
+                outcome.exit_code,
+            ));
+        }
         COMMAND_EVIDENCE => run_evidence(arguments),
         COMMAND_HOST_QUALIFY => run_host_qualify(arguments),
         COMMAND_NATIVE_GIT => nativegit::supervise(arguments, context),

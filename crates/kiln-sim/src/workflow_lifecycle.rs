@@ -756,22 +756,7 @@ impl WorkflowInvariantViolation {
     }
 }
 
-impl fmt::Display for WorkflowInvariantViolation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        crate::fixture::fmt_invariant_violation(
-            f,
-            &crate::fixture::InvariantViolationView {
-                label: "workflow invariant",
-                invariant: &self.invariant,
-                step: self.step,
-                seed: self.seed,
-                now_ms: self.now_ms,
-                replay_token: &self.replay_token(),
-                detail: &self.detail,
-            },
-        )
-    }
-}
+crate::fixture::impl_invariant_violation_display!(WorkflowInvariantViolation, "workflow invariant");
 
 impl std::error::Error for WorkflowInvariantViolation {}
 

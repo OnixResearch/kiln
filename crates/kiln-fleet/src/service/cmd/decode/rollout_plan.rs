@@ -1041,8 +1041,7 @@ pub(in crate::service::cmd) fn run_report_watchdog_probe(
 pub(in crate::service::cmd) fn run_watchdog_probes(
     arguments: &[String],
 ) -> Result<i32, super::super::args::Usage> {
-    let parsed = super::super::args::flags(arguments, &[], &["--server"])?;
-    super::super::transport::call(&parsed, "GET", "/v1/fleet/watchdog-probes".to_owned(), None)
+    super::super::transport::get_simple(arguments, "/v1/fleet/watchdog-probes")
 }
 
 #[derive(Debug, PartialEq)]

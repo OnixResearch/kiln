@@ -27,22 +27,25 @@ pub struct ZulipMessage {
 }
 
 impl ZulipMessage {
+    fn stream_fields(&self) -> Option<(&str, &str)> {
+        match &self.recipient {
+            MessageRecipient::Stream { stream, topic, .. } => {
+                Some((stream.as_str(), topic.as_str()))
+            }
+            MessageRecipient::Direct { .. } => None,
+        }
+    }
+
     /// Stream name if this message was sent to a stream.
     #[must_use]
     pub fn stream_name(&self) -> Option<&str> {
-        match &self.recipient {
-            MessageRecipient::Stream { stream, .. } => Some(stream.as_str()),
-            MessageRecipient::Direct { .. } => None,
-        }
+        self.stream_fields().map(|(stream, _)| stream)
     }
 
     /// Topic name if this message was sent to a stream.
     #[must_use]
     pub fn topic(&self) -> Option<&str> {
-        match &self.recipient {
-            MessageRecipient::Stream { topic, .. } => Some(topic.as_str()),
-            MessageRecipient::Direct { .. } => None,
-        }
+        self.stream_fields().map(|(_, topic)| topic)
     }
 
     /// Project this Zulip message into a provider-neutral [`kiln_provider_api::messaging::InboundMessage`].
