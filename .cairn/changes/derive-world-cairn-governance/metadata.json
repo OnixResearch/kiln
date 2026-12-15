@@ -1,0 +1,16 @@
+{
+  "depends_on": [
+    "derive-world-cairn-recipe-verify",
+    "derive-world-lattice-self-deriving",
+    "derive-world-lattice-wasm-memo"
+  ],
+  "groups": [
+    "derive-world",
+    "wave-5"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}
