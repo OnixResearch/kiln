@@ -89,7 +89,7 @@ let
             "schema-identity-core-0.1.0" = "sha256-gRrLAZUz+NE17zrRLSkxKMlwOwltF4yvCK0W++V63u0=";
             "schema-migration-core-0.1.0" = "sha256-AnWxKYQTgvQwzLPMyiGmUroVNVuLos6ThjP0cGRiCcs=";
             "secret-screen-core-0.1.0" = "sha256-KPM+fdozg7pisOzvd6kyhvG/FS8IPY1KKvhI9KLAhp0=";
-            "molten-core-0.1.0" = "sha256-d73PfXWerVipbTzlZeQ0+VT/4/v/kTuyLYeg1rntaHU=";
+            "molten-core-0.1.0" = "sha256-w0SLVGSrdxKMEBunsZNyEHVoI5tPT0VbdGMO/+gZvdo=";
           };
         };
       cargoDeps =

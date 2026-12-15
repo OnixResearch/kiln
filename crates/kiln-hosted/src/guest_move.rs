@@ -15,8 +15,8 @@ use kiln_fleet_core::guest_move::{
     GuestMoveStepStatus, ReconnectConfirmation, plan_guest_move,
 };
 use kiln_types::ContentId;
-use molten_coordination_core::state::{CoordinationState, CoordinationTokenClaim, LockState};
-use molten_coordination_core::time::{CoordinationTimeSample, admit_time_sample, lease_expiry};
+use molten_coordination_core::chronology::{CoordinationTimeSample, admit_time_sample, lease_expiry};
+use molten_coordination_core::committed::{CoordinationState, CoordinationTokenClaim, LockState};
 use molten_coordination_core::tokens::{FencingToken, bind_token_claim};
 use molten_coordination_core::vocab::SERVICE_LOCK;
 use molten_preserves_core::build::{canonical_hash, record, sequence, string, u64_value};

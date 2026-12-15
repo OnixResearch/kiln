@@ -9,8 +9,8 @@ use kiln_ci_core::ci_scheduler::{StepEffectKind, StepPlan, admit_step_capability
 use molten_dataspace_core::dataspace::{RuntimeSnapshot, RuntimeState};
 use molten_dataspace_core::predicates::PredicateDecision;
 use molten_dataspace_core::spine::{ContractDecision, nickel_contract_decision};
-use molten_dataspace_core::turn::{RuntimeEvent, RuntimeStep, RuntimeTurnCause};
-use molten_dataspace_core::value::RuntimeValue;
+use molten_dataspace_core::datum::RuntimeValue;
+use molten_dataspace_core::journal::{RuntimeEvent, RuntimeStep, RuntimeTurnCause};
 use molten_job_dag_core::delegation::{
     JobWorkerRequest, JobWorkerRequestValueInput, job_worker_request_value,
     parse_job_worker_request_value,

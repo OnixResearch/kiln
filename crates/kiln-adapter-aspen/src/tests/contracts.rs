@@ -316,7 +316,7 @@ fn vendored_molten_core_cohort_links_and_executes_under_stable_rust() -> Result<
     );
 
     // 7. molten-dataspace-core: RuntimeValue identity agrees byte-for-byte with molten-preserves-core.
-    let runtime_value = molten_dataspace_core::value::RuntimeValue::new(packed);
+    let runtime_value = molten_dataspace_core::datum::RuntimeValue::new(packed);
     assert_eq!(runtime_value.canonical_bytes(), canonical.as_slice());
     assert_eq!(runtime_value.value_ref(), commit_ref);
 

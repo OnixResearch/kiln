@@ -10,8 +10,8 @@ use std::fmt;
 
 use molten_dataspace_core::dataspace::RuntimeState;
 use molten_dataspace_core::predicates::PredicateDecision;
-use molten_dataspace_core::turn::{RuntimeEvent, RuntimeStep, RuntimeTurnCause};
-use molten_dataspace_core::value::RuntimeValue;
+use molten_dataspace_core::datum::RuntimeValue;
+use molten_dataspace_core::journal::{RuntimeEvent, RuntimeStep, RuntimeTurnCause};
 use molten_preserves_core::build::{canonical_hash, record, sequence, string, u64_value};
 use molten_raft_core::admission::{
     MembershipBinding, initial_state, validate_membership, validate_profile,

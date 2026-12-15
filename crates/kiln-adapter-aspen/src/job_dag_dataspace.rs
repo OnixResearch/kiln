@@ -19,8 +19,8 @@ use molten_dataspace_core::predicates::{PredicateDecision, RuntimePredicateRecei
 use molten_dataspace_core::spine::{
     ContractDecision, IntegrationEvidence, integration_evidence, nickel_contract_decision,
 };
-use molten_dataspace_core::turn::{RuntimeEvent, RuntimeStep, RuntimeTurnCause};
-use molten_dataspace_core::value::RuntimeValue;
+use molten_dataspace_core::datum::RuntimeValue;
+use molten_dataspace_core::journal::{RuntimeEvent, RuntimeStep, RuntimeTurnCause};
 use molten_job_dag_core::delegation::{
     DeliveryBinding, JobWorkerRequest, JobWorkerRequestValueInput, WorkerReceiptValueInput,
     WorkerResultValueInput, WorkerStatusValueInput, job_worker_assignment_value,
