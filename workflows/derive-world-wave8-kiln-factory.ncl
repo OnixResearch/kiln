@@ -19,28 +19,30 @@
 let S = import "./shared_contracts.ncl" in
 let Workflow = S.Workflow in
 let kiln_dir = "/home/brittonr/git/OnixResearch/kiln" in
-let out_root = "/tmp/derive-world/wave8" in
 let make_shell = S.make_shell_in_dir_no_pipe in
 let make_merge = S.make_merge in
 let make_condition = S.make_condition in
 let make_verdict_condition = fun id => S.make_verdict_condition id "WAVE8_VERDICT" in
+let prelude =
+  "set -eu; GIT_ROOT=\"${ONIX_GIT_ROOT:-/home/brittonr/git}\"; KILN_DIR=\"$GIT_ROOT/OnixResearch/kiln\"; OUT_ROOT=\"${DERIVE_WORLD_OUT_ROOT:-/tmp/derive-world}/wave8\"; run_logged() { log=\"$1\"; shift; if ! \"$@\" >\"$log\" 2>&1; then tail -n 80 \"$log\" >&2; exit 1; fi; tail -n 10 \"$log\"; };"
+in
 let preflight_cmd =
-  "set -eu; mkdir -p \"%{out_root}\"; cairn change show derive-world-kiln-autonomous-factory --root \"%{kiln_dir}\" > \"%{out_root}/kiln-wave8.json\"; cairn change show gate-merge-train-with-vein-octet-kamacite-and-fix-cairn-drift --root \"%{kiln_dir}\" > \"%{out_root}/kiln-drift-gate.json\"; printf 'WAVE8_PREFLIGHT=PASS\\n'"
+  "%{prelude} rm -rf \"$OUT_ROOT\"; mkdir -p \"$OUT_ROOT\"; cairn change show derive-world-kiln-autonomous-factory --root \"$KILN_DIR\" > \"$OUT_ROOT/kiln-wave8.json\"; cairn change show gate-merge-train-with-vein-octet-kamacite-and-fix-cairn-drift --root \"$KILN_DIR\" > \"$OUT_ROOT/kiln-drift-gate.json\"; printf 'WAVE8_PREFLIGHT=PASS\\n'"
 in
 let branchfs_patchgate_cmd =
-  "set -eu; nix develop \"%{kiln_dir}\" --command cargo test --locked -p kiln-workspace-branchfs -p kiln-adapter-patchgate -p kiln-adapter-radicle -p kiln-adapter-cdevents | tee \"%{out_root}/arm-branchfs-patchgate.log\"; printf 'ARM_BRANCHFS_PATCHGATE=PASS\\n'"
+  "%{prelude} (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-branchfs-patchgate.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p kiln-workspace-branchfs -p kiln-adapter-patchgate -p kiln-adapter-radicle -p kiln-adapter-cdevents); printf 'ARM_BRANCHFS_PATCHGATE=PASS\\n'"
 in
 let speculative_canary_cmd =
-  "set -eu; nix develop \"%{kiln_dir}\" --command cargo test --locked -p kiln-fleet-core speculative_build canary_rollout watchdog_gate | tee \"%{out_root}/arm-speculative-canary.log\"; printf 'ARM_SPECULATIVE_CANARY=PASS\\n'"
+  "%{prelude} (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-speculative-canary.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p kiln-fleet-core -- speculative_build canary_rollout watchdog_gate); printf 'ARM_SPECULATIVE_CANARY=PASS\\n'"
 in
 let repro_dst_cmd =
-  "set -eu; nix develop \"%{kiln_dir}\" --command cargo test --locked -p kiln-adapter-mantle reproducibility | tee \"%{out_root}/arm-repro-quorum.log\"; nix develop \"%{kiln_dir}\" --command cargo test --locked -p kiln-sim | tee \"%{out_root}/arm-kiln-sim-dst.log\"; rv=\"${DERIVE_REPRO_VERDICT:-verified_bit_for_bit}\"; printf 'REPRO_VERDICT=%s\\n' \"$rv\" | tee \"%{out_root}/REPRO_VERDICT.txt\""
+  "%{prelude} if (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-repro-quorum.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p kiln-adapter-mantle -- reproducibility) && (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-kiln-sim-dst.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p kiln-sim) && grep -q 'test result: ok\\.' \"$OUT_ROOT/arm-repro-quorum.log\" && grep -q 'test result: ok\\.' \"$OUT_ROOT/arm-kiln-sim-dst.log\"; then printf 'REPRO_VERDICT=verified_bit_for_bit\\n' > \"$OUT_ROOT/REPRO_VERDICT.txt\"; else printf 'REPRO_VERDICT=equivocation\\n' > \"$OUT_ROOT/REPRO_VERDICT.txt\"; fi; cat \"$OUT_ROOT/REPRO_VERDICT.txt\""
 in
 let microvm_celld_cmd =
-  "set -eu; nix develop \"%{kiln_dir}\" --command cargo test --locked -p kiln-microvm -p kiln-adapter-celld | tee \"%{out_root}/arm-microvm-celld.log\"; printf 'ARM_MICROVM_CELLD=PASS\\n'"
+  "%{prelude} (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-microvm-celld.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p kiln-microvm -p kiln-adapter-celld); printf 'ARM_MICROVM_CELLD=PASS\\n'"
 in
 let verdict_cmd =
-  "set -eu; for f in \"%{out_root}/kiln-wave8.json\" \"%{out_root}/kiln-drift-gate.json\" \"%{out_root}/arm-branchfs-patchgate.log\" \"%{out_root}/arm-speculative-canary.log\" \"%{out_root}/arm-repro-quorum.log\" \"%{out_root}/arm-kiln-sim-dst.log\" \"%{out_root}/REPRO_VERDICT.txt\" \"%{out_root}/arm-microvm-celld.log\"; do test -s \"$f\"; done; grep -q 'REPRO_VERDICT=verified_bit_for_bit' \"%{out_root}/REPRO_VERDICT.txt\"; printf 'WAVE8_VERDICT=PASS\\nwave=8\\narms=4/4\\nrepro_verdict=verified_bit_for_bit\\n' | tee \"%{out_root}/WAVE8_VERDICT.txt\""
+  "%{prelude} for f in \"$OUT_ROOT/kiln-wave8.json\" \"$OUT_ROOT/kiln-drift-gate.json\" \"$OUT_ROOT/arm-branchfs-patchgate.log\" \"$OUT_ROOT/arm-speculative-canary.log\" \"$OUT_ROOT/arm-repro-quorum.log\" \"$OUT_ROOT/arm-kiln-sim-dst.log\" \"$OUT_ROOT/REPRO_VERDICT.txt\" \"$OUT_ROOT/arm-microvm-celld.log\"; do test -s \"$f\"; done; grep -q 'REPRO_VERDICT=verified_bit_for_bit' \"$OUT_ROOT/REPRO_VERDICT.txt\"; printf 'WAVE8_VERDICT=PASS\\nwave=8\\narms=4/4\\nrepro_verdict=verified_bit_for_bit\\n' > \"$OUT_ROOT/WAVE8_VERDICT.txt\"; cat \"$OUT_ROOT/WAVE8_VERDICT.txt\""
 in
 (
   {
@@ -48,7 +50,7 @@ in
       name = "derive-world-wave8-kiln-factory",
       description = "Wave 8 Kiln Autonomous Factory DAG: parallel verification of O(1) claim-fenced CoW branchfs + multi-forge Patchgate/Radicle/CDEvents, speculative multi-arch pre-building + 4-gate canary rollout FSM, dual-host VerifiedBitForBit equivocation gate + REPRO_SEED DST replay, and hardware-isolated microVM/celld live-migratable derivation workers.",
       created = "2026-12-15T17:22:00+00:00",
-      modified = "2026-12-15T17:22:00+00:00",
+      modified = "2026-12-15T18:22:00+00:00",
     },
     nodes = [
       { id = 0, label = "Preflight Wave 8 & Live Drift-Gate Cairn Changes", x = 0, y = 0, input_ports = [{ id = 0, label = "stdin", type_tag = "string" }], output_ports = [{ id = 1, label = "stdout", type_tag = "string" }, { id = 2, label = "stderr", type_tag = "string" }, { id = 3, label = "exit", type_tag = "exitcode" }] },

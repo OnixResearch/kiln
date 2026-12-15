@@ -22,28 +22,30 @@ let mneme_dir = "/home/brittonr/git/OnixResearch/mneme" in
 let mneme_core_dir = "/home/brittonr/git/OnixResearch/mneme-core" in
 let animus_dir = "/home/brittonr/git/animus" in
 let tile_dir = "/home/brittonr/git/tile" in
-let out_root = "/tmp/derive-world/wave13" in
 let make_shell = S.make_shell_in_dir_no_pipe in
 let make_merge = S.make_merge in
 let make_condition = S.make_condition in
 let make_verdict_condition = fun id => S.make_verdict_condition id "WAVE13_VERDICT" in
+let prelude =
+  "set -eu; GIT_ROOT=\"${ONIX_GIT_ROOT:-/home/brittonr/git}\"; KILN_DIR=\"$GIT_ROOT/OnixResearch/kiln\"; MNEME_DIR=\"$GIT_ROOT/OnixResearch/mneme\"; MNEME_CORE_DIR=\"$GIT_ROOT/OnixResearch/mneme-core\"; ANIMUS_DIR=\"$GIT_ROOT/animus\"; TILE_DIR=\"$GIT_ROOT/tile\"; OUT_ROOT=\"${DERIVE_WORLD_OUT_ROOT:-/tmp/derive-world}/wave13\"; run_logged() { log=\"$1\"; shift; if ! \"$@\" >\"$log\" 2>&1; then tail -n 80 \"$log\" >&2; exit 1; fi; tail -n 10 \"$log\"; };"
+in
 let preflight_cmd =
-  "set -eu; mkdir -p \"%{out_root}\"; cairn change show derive-world-epistemic-agent-shell --root \"%{mneme_dir}\" > \"%{out_root}/mneme-upstream.json\"; cairn change show derive-world-epistemic-agent-shell --root \"%{kiln_dir}\" > \"%{out_root}/kiln-wave13.json\"; printf 'WAVE13_PREFLIGHT=PASS\\n'"
+  "%{prelude} rm -rf \"$OUT_ROOT\"; mkdir -p \"$OUT_ROOT\"; cairn change show derive-world-epistemic-agent-shell --root \"$MNEME_DIR\" > \"$OUT_ROOT/mneme-upstream.json\"; cairn change show derive-world-epistemic-agent-shell --root \"$KILN_DIR\" > \"$OUT_ROOT/kiln-wave13.json\"; printf 'WAVE13_PREFLIGHT=PASS\\n'"
 in
 let mneme_core_datalog_cmd =
-  "set -eu; nix develop \"%{mneme_core_dir}\" --command cargo test --locked -p mneme-datalog -p mneme-retention -p mneme-recall -p mneme-api | tee \"%{out_root}/arm-mneme-core-datalog.log\"; printf 'ARM_MNEME_CORE_DATALOG=PASS\\n'"
+  "%{prelude} (cd \"$MNEME_CORE_DIR\" && run_logged \"$OUT_ROOT/arm-mneme-core-datalog.log\" nix develop \"$MNEME_CORE_DIR\" --command cargo test --locked -p mneme-datalog -p mneme-retention -p mneme-recall -p mneme-api); printf 'ARM_MNEME_CORE_DATALOG=PASS\\n'"
 in
 let animus_op_brakes_cmd =
-  "set -eu; nix develop \"%{animus_dir}\" --command cargo test --locked -p animus-core -p animus-runtime -p animus-std-agent-guardrail | tee \"%{out_root}/arm-animus-op-brakes.log\"; ob=\"${DERIVE_OP_BRAKE_GUARD:-ENFORCED}\"; printf 'OP_BRAKE_GUARD=%s\\n' \"$ob\" | tee \"%{out_root}/OP_BRAKE_GUARD.txt\""
+  "%{prelude} if (cd \"$ANIMUS_DIR\" && run_logged \"$OUT_ROOT/arm-animus-op-brakes.log\" nix develop \"$ANIMUS_DIR\" --command cargo test --locked -p animus-core -p animus-runtime -p animus-std-agent-guardrail) && grep -q 'test result: ok\\.' \"$OUT_ROOT/arm-animus-op-brakes.log\"; then printf 'OP_BRAKE_GUARD=ENFORCED\\n' > \"$OUT_ROOT/OP_BRAKE_GUARD.txt\"; else printf 'OP_BRAKE_GUARD=BYPASSED\\n' > \"$OUT_ROOT/OP_BRAKE_GUARD.txt\"; fi; cat \"$OUT_ROOT/OP_BRAKE_GUARD.txt\""
 in
 let mneme_epistemic_diff_cmd =
-  "set -eu; nix develop \"%{mneme_dir}\" --command cargo test --locked -p mneme-cli | tee \"%{out_root}/arm-mneme-epistemic.log\"; printf 'ARM_MNEME_EPISTEMIC=PASS\\n'"
+  "%{prelude} (cd \"$MNEME_DIR\" && run_logged \"$OUT_ROOT/arm-mneme-epistemic.log\" nix develop \"$MNEME_DIR\" --command cargo test --locked -p mneme-cli); printf 'ARM_MNEME_EPISTEMIC=PASS\\n'"
 in
 let tile_deterministic_cmd =
-  "set -eu; nix develop \"%{tile_dir}\" --command cargo test --locked -p tile-sim -p tile-hermit -p tile-preserves | tee \"%{out_root}/arm-tile-sim.log\"; printf 'ARM_TILE_SIM=PASS\\n'"
+  "%{prelude} (cd \"$TILE_DIR\" && run_logged \"$OUT_ROOT/arm-tile-sim.log\" nix develop \"$TILE_DIR\" --command cargo test --locked -p tile-sim -p tile-hermit -p tile-preserves); printf 'ARM_TILE_SIM=PASS\\n'"
 in
 let verdict_cmd =
-  "set -eu; for f in \"%{out_root}/mneme-upstream.json\" \"%{out_root}/kiln-wave13.json\" \"%{out_root}/arm-mneme-core-datalog.log\" \"%{out_root}/arm-animus-op-brakes.log\" \"%{out_root}/OP_BRAKE_GUARD.txt\" \"%{out_root}/arm-mneme-epistemic.log\" \"%{out_root}/arm-tile-sim.log\"; do test -s \"$f\"; done; grep -q 'OP_BRAKE_GUARD=ENFORCED' \"%{out_root}/OP_BRAKE_GUARD.txt\"; printf 'WAVE13_VERDICT=PASS\\nwave=13\\narms=4/4\\nop_brake_guard=ENFORCED\\n' | tee \"%{out_root}/WAVE13_VERDICT.txt\""
+  "%{prelude} for f in \"$OUT_ROOT/mneme-upstream.json\" \"$OUT_ROOT/kiln-wave13.json\" \"$OUT_ROOT/arm-mneme-core-datalog.log\" \"$OUT_ROOT/arm-animus-op-brakes.log\" \"$OUT_ROOT/OP_BRAKE_GUARD.txt\" \"$OUT_ROOT/arm-mneme-epistemic.log\" \"$OUT_ROOT/arm-tile-sim.log\"; do test -s \"$f\"; done; grep -q 'OP_BRAKE_GUARD=ENFORCED' \"$OUT_ROOT/OP_BRAKE_GUARD.txt\"; printf 'WAVE13_VERDICT=PASS\\nwave=13\\narms=4/4\\nop_brake_guard=ENFORCED\\n' > \"$OUT_ROOT/WAVE13_VERDICT.txt\"; cat \"$OUT_ROOT/WAVE13_VERDICT.txt\""
 in
 (
   {
@@ -51,7 +53,7 @@ in
       name = "derive-world-wave13-epistemic-agents",
       description = "Wave 13 Epistemic Memory, Compositor & Op-Braked Agents DAG: parallel verification of Mneme-Core columnar standing Datalog views + retention purge + Molten extension, Animus dynamic Datalog op-brakes + skill-cache probation, Mneme Vein Platonic sparks + counterfactual blast-radius, and Tile deterministic workspace replay.",
       created = "2026-12-15T18:08:00+00:00",
-      modified = "2026-12-15T18:08:00+00:00",
+      modified = "2026-12-15T18:22:00+00:00",
     },
     nodes = [
       { id = 0, label = "Preflight Wave 13 Cairn Changes (mneme + kiln)", x = 0, y = 0, input_ports = [{ id = 0, label = "stdin", type_tag = "string" }], output_ports = [{ id = 1, label = "stdout", type_tag = "string" }, { id = 2, label = "stderr", type_tag = "string" }, { id = 3, label = "exit", type_tag = "exitcode" }] },
@@ -79,10 +81,10 @@ in
     ],
     configs = [
       make_shell 0 kiln_dir preflight_cmd 60,
-      make_shell 1 kiln_dir mneme_core_datalog_cmd 900,
-      make_shell 2 kiln_dir animus_op_brakes_cmd 900,
-      make_shell 3 kiln_dir mneme_epistemic_diff_cmd 900,
-      make_shell 4 kiln_dir tile_deterministic_cmd 900,
+      make_shell 1 mneme_core_dir mneme_core_datalog_cmd 900,
+      make_shell 2 animus_dir animus_op_brakes_cmd 900,
+      make_shell 3 mneme_dir mneme_epistemic_diff_cmd 900,
+      make_shell 4 tile_dir tile_deterministic_cmd 900,
       make_condition 5 [
         { label = "enforced", predicate = "contains:OP_BRAKE_GUARD=ENFORCED" },
         { label = "bypassed", predicate = "ne:OP_BRAKE_GUARD=ENFORCED" },

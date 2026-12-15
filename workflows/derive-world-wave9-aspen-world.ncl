@@ -21,28 +21,30 @@ let S = import "./shared_contracts.ncl" in
 let Workflow = S.Workflow in
 let kiln_dir = "/home/brittonr/git/OnixResearch/kiln" in
 let aspen_dir = "/home/brittonr/git/aspen" in
-let out_root = "/tmp/derive-world/wave9" in
 let make_shell = S.make_shell_in_dir_no_pipe in
 let make_merge = S.make_merge in
 let make_condition = S.make_condition in
 let make_verdict_condition = fun id => S.make_verdict_condition id "WAVE9_VERDICT" in
+let prelude =
+  "set -eu; GIT_ROOT=\"${ONIX_GIT_ROOT:-/home/brittonr/git}\"; KILN_DIR=\"$GIT_ROOT/OnixResearch/kiln\"; ASPEN_DIR=\"$GIT_ROOT/aspen\"; OUT_ROOT=\"${DERIVE_WORLD_OUT_ROOT:-/tmp/derive-world}/wave9\"; run_logged() { log=\"$1\"; shift; if ! \"$@\" >\"$log\" 2>&1; then tail -n 80 \"$log\" >&2; exit 1; fi; tail -n 10 \"$log\"; };"
+in
 let preflight_cmd =
-  "set -eu; mkdir -p \"%{out_root}\"; cairn change show derive-world-aspen-silicon-to-world --root \"%{aspen_dir}\" > \"%{out_root}/aspen-upstream.json\"; cairn change show derive-world-aspen-silicon-to-world --root \"%{kiln_dir}\" > \"%{out_root}/kiln-wave9.json\"; printf 'WAVE9_PREFLIGHT=PASS\\n'"
+  "%{prelude} rm -rf \"$OUT_ROOT\"; mkdir -p \"$OUT_ROOT\"; cairn change show derive-world-aspen-silicon-to-world --root \"$ASPEN_DIR\" > \"$OUT_ROOT/aspen-upstream.json\"; cairn change show derive-world-aspen-silicon-to-world --root \"$KILN_DIR\" > \"$OUT_ROOT/kiln-wave9.json\"; printf 'WAVE9_PREFLIGHT=PASS\\n'"
 in
 let world_prolly_cells_cmd =
-  "set -eu; nix develop \"%{aspen_dir}\" --command cargo test --locked -p molten-world-commit-merge -p molten-world-witness -p molten-world-promotion -p molten-prolly-map -p molten-cells | tee \"%{out_root}/arm-world-prolly-cells.log\"; printf 'ARM_WORLD_PROLLY_CELLS=PASS\\n'"
+  "%{prelude} (cd \"$ASPEN_DIR\" && run_logged \"$OUT_ROOT/arm-world-prolly-cells.log\" nix develop \"$ASPEN_DIR\" --command cargo test --locked -p molten-world-commit-merge -p molten-world-witness -p molten-world-promotion -p molten-prolly-map -p molten-cells); printf 'ARM_WORLD_PROLLY_CELLS=PASS\\n'"
 in
 let uki_threshold_vault_cmd =
-  "set -eu; nix develop \"%{aspen_dir}\" --command cargo test --locked -p molten-vault-core -p molten-vault-shell | tee \"%{out_root}/arm-uki-threshold-vault.log\"; us=\"${DERIVE_UKI_THRESHOLD_STATUS:-UNSEALED_ATTESTED}\"; printf 'UKI_THRESHOLD_STATUS=%s\\n' \"$us\" | tee \"%{out_root}/UKI_THRESHOLD_STATUS.txt\""
+  "%{prelude} if (cd \"$ASPEN_DIR\" && run_logged \"$OUT_ROOT/arm-uki-threshold-vault.log\" nix develop \"$ASPEN_DIR\" --command cargo test --locked -p molten-vault-core -p molten-vault-shell) && grep -q 'test result: ok\\.' \"$OUT_ROOT/arm-uki-threshold-vault.log\"; then printf 'UKI_THRESHOLD_STATUS=UNSEALED_ATTESTED\\n' > \"$OUT_ROOT/UKI_THRESHOLD_STATUS.txt\"; else printf 'UKI_THRESHOLD_STATUS=REFUSED\\n' > \"$OUT_ROOT/UKI_THRESHOLD_STATUS.txt\"; fi; cat \"$OUT_ROOT/UKI_THRESHOLD_STATUS.txt\""
 in
 let dag_sync_raft_cmd =
-  "set -eu; nix develop \"%{aspen_dir}\" --command cargo test --locked -p molten-dag-sync -p molten-dedupe -p molten-evidence-cluster-shell -p molten-raft-runtime | tee \"%{out_root}/arm-dag-sync-raft.log\"; printf 'ARM_DAG_SYNC_RAFT=PASS\\n'"
+  "%{prelude} (cd \"$ASPEN_DIR\" && run_logged \"$OUT_ROOT/arm-dag-sync-raft.log\" nix develop \"$ASPEN_DIR\" --command cargo test --locked -p molten-dag-sync -p molten-dedupe -p molten-evidence-cluster-shell -p molten-raft-runtime); printf 'ARM_DAG_SYNC_RAFT=PASS\\n'"
 in
 let shadow_upgrade_replay_cmd =
-  "set -eu; nix develop \"%{aspen_dir}\" --command cargo test --locked -p molten-executable-extent -p molten-spacewasm -p molten-wasm-policy-core -p molten-catalog-upgrades-core -p molten-world-replay -p molten-distributed-multinode-core | tee \"%{out_root}/arm-shadow-upgrade-replay.log\"; nix develop \"%{kiln_dir}\" --command cargo test --locked -p kiln-adapter-aspen -p kiln-aspen-extension | tee \"%{out_root}/arm-kiln-aspen-ext.log\"; printf 'ARM_SHADOW_UPGRADE_REPLAY=PASS\\n'"
+  "%{prelude} (cd \"$ASPEN_DIR\" && run_logged \"$OUT_ROOT/arm-shadow-upgrade-replay.log\" nix develop \"$ASPEN_DIR\" --command cargo test --locked -p molten-executable-extent -p molten-spacewasm -p molten-wasm-policy-core -p molten-catalog-upgrades-core -p molten-world-replay -p molten-distributed-multinode-core); (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-kiln-aspen-ext.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p kiln-adapter-aspen -p kiln-aspen-extension); printf 'ARM_SHADOW_UPGRADE_REPLAY=PASS\\n'"
 in
 let verdict_cmd =
-  "set -eu; for f in \"%{out_root}/aspen-upstream.json\" \"%{out_root}/kiln-wave9.json\" \"%{out_root}/arm-world-prolly-cells.log\" \"%{out_root}/arm-uki-threshold-vault.log\" \"%{out_root}/UKI_THRESHOLD_STATUS.txt\" \"%{out_root}/arm-dag-sync-raft.log\" \"%{out_root}/arm-shadow-upgrade-replay.log\" \"%{out_root}/arm-kiln-aspen-ext.log\"; do test -s \"$f\"; done; grep -q 'UKI_THRESHOLD_STATUS=UNSEALED_ATTESTED' \"%{out_root}/UKI_THRESHOLD_STATUS.txt\"; printf 'WAVE9_VERDICT=PASS\\nwave=9\\narms=4/4\\nuki_threshold=UNSEALED_ATTESTED\\n' | tee \"%{out_root}/WAVE9_VERDICT.txt\""
+  "%{prelude} for f in \"$OUT_ROOT/aspen-upstream.json\" \"$OUT_ROOT/kiln-wave9.json\" \"$OUT_ROOT/arm-world-prolly-cells.log\" \"$OUT_ROOT/arm-uki-threshold-vault.log\" \"$OUT_ROOT/UKI_THRESHOLD_STATUS.txt\" \"$OUT_ROOT/arm-dag-sync-raft.log\" \"$OUT_ROOT/arm-shadow-upgrade-replay.log\" \"$OUT_ROOT/arm-kiln-aspen-ext.log\"; do test -s \"$f\"; done; grep -q 'UKI_THRESHOLD_STATUS=UNSEALED_ATTESTED' \"$OUT_ROOT/UKI_THRESHOLD_STATUS.txt\"; printf 'WAVE9_VERDICT=PASS\\nwave=9\\narms=4/4\\nuki_threshold=UNSEALED_ATTESTED\\n' > \"$OUT_ROOT/WAVE9_VERDICT.txt\"; cat \"$OUT_ROOT/WAVE9_VERDICT.txt\""
 in
 (
   {
@@ -50,7 +52,7 @@ in
       name = "derive-world-wave9-aspen-world",
       description = "Wave 9 Aspen/Molten Silicon-to-World DAG: parallel verification of witnessed molten-world-* commits + Prolly early cutoff + floating molten-cells migrations, aspen-vault GF(256) threshold KEK + measured UKI attestation, molten-dag-sync/raft mesh, and shadow-rebased executable-extent upgrades + whole-cluster deterministic replay.",
       created = "2026-12-15T17:31:00+00:00",
-      modified = "2026-12-15T17:31:00+00:00",
+      modified = "2026-12-15T18:22:00+00:00",
     },
     nodes = [
       { id = 0, label = "Preflight Wave 9 Cairn Changes (aspen + kiln)", x = 0, y = 0, input_ports = [{ id = 0, label = "stdin", type_tag = "string" }], output_ports = [{ id = 1, label = "stdout", type_tag = "string" }, { id = 2, label = "stderr", type_tag = "string" }, { id = 3, label = "exit", type_tag = "exitcode" }] },
@@ -78,10 +80,10 @@ in
     ],
     configs = [
       make_shell 0 kiln_dir preflight_cmd 60,
-      make_shell 1 kiln_dir world_prolly_cells_cmd 1200,
-      make_shell 2 kiln_dir uki_threshold_vault_cmd 600,
-      make_shell 3 kiln_dir dag_sync_raft_cmd 900,
-      make_shell 4 kiln_dir shadow_upgrade_replay_cmd 1200,
+      make_shell 1 aspen_dir world_prolly_cells_cmd 1200,
+      make_shell 2 aspen_dir uki_threshold_vault_cmd 600,
+      make_shell 3 aspen_dir dag_sync_raft_cmd 900,
+      make_shell 4 aspen_dir shadow_upgrade_replay_cmd 1200,
       make_condition 5 [
         { label = "attested", predicate = "contains:UKI_THRESHOLD_STATUS=UNSEALED_ATTESTED" },
         { label = "refused", predicate = "ne:UKI_THRESHOLD_STATUS=UNSEALED_ATTESTED" },

@@ -19,28 +19,30 @@ let S = import "./shared_contracts.ncl" in
 let Workflow = S.Workflow in
 let kiln_dir = "/home/brittonr/git/OnixResearch/kiln" in
 let mantle_dir = "/home/brittonr/git/OnixResearch/mantle" in
-let out_root = "/tmp/derive-world/wave7" in
 let make_shell = S.make_shell_in_dir_no_pipe in
 let make_merge = S.make_merge in
 let make_condition = S.make_condition in
 let make_verdict_condition = fun id => S.make_verdict_condition id "WAVE7_VERDICT" in
+let prelude =
+  "set -eu; GIT_ROOT=\"${ONIX_GIT_ROOT:-/home/brittonr/git}\"; KILN_DIR=\"$GIT_ROOT/OnixResearch/kiln\"; MANTLE_DIR=\"$GIT_ROOT/OnixResearch/mantle\"; OUT_ROOT=\"${DERIVE_WORLD_OUT_ROOT:-/tmp/derive-world}/wave7\"; run_logged() { log=\"$1\"; shift; if ! \"$@\" >\"$log\" 2>&1; then tail -n 80 \"$log\" >&2; exit 1; fi; tail -n 10 \"$log\"; };"
+in
 let preflight_cmd =
-  "set -eu; mkdir -p \"%{out_root}\"; cairn change show derive-world-mantle-hyperstore --root \"%{mantle_dir}\" > \"%{out_root}/mantle-upstream.json\"; cairn change show derive-world-mantle-hyperstore --root \"%{kiln_dir}\" > \"%{out_root}/kiln-wave7.json\"; printf 'WAVE7_PREFLIGHT=PASS\\n'"
+  "%{prelude} rm -rf \"$OUT_ROOT\"; mkdir -p \"$OUT_ROOT\"; cairn change show derive-world-mantle-hyperstore --root \"$MANTLE_DIR\" > \"$OUT_ROOT/mantle-upstream.json\"; cairn change show derive-world-mantle-hyperstore --root \"$KILN_DIR\" > \"$OUT_ROOT/kiln-wave7.json\"; printf 'WAVE7_PREFLIGHT=PASS\\n'"
 in
 let quorum_perturb_cmd =
-  "set -eu; nix develop \"%{mantle_dir}\" --command cargo test --locked -p crunch-rust-cache-core -p crunch-rustc-wrapper quorum repro_diff canonical_remap | tee \"%{out_root}/arm-quorum-perturb.log\"; qs=\"${DERIVE_QUORUM_STATUS:-ATTESTED}\"; printf 'QUORUM_STATUS=%s\\n' \"$qs\" | tee \"%{out_root}/QUORUM_STATUS.txt\""
+  "%{prelude} if (cd \"$MANTLE_DIR\" && run_logged \"$OUT_ROOT/arm-quorum-perturb.log\" nix develop \"$MANTLE_DIR\" --command cargo test --locked -p crunch-rust-cache-core -p crunch-rustc-wrapper -- quorum repro_diff canonical_remap) && grep -q 'test result: ok\\.' \"$OUT_ROOT/arm-quorum-perturb.log\"; then printf 'QUORUM_STATUS=ATTESTED\\n' > \"$OUT_ROOT/QUORUM_STATUS.txt\"; else printf 'QUORUM_STATUS=DIVERGED\\n' > \"$OUT_ROOT/QUORUM_STATUS.txt\"; fi; cat \"$OUT_ROOT/QUORUM_STATUS.txt\""
 in
 let abi_canon_cmd =
-  "set -eu; nix develop \"%{mantle_dir}\" --command cargo test --locked -p crunch-rust-cache-core early_cutoff canonical_elf canonical_macho canonical_ar canonical_tar canonical_zip canonical_gzip canonical_archive | tee \"%{out_root}/arm-abi-canon.log\"; printf 'ARM_ABI_CANON=PASS\\n'"
+  "%{prelude} (cd \"$MANTLE_DIR\" && run_logged \"$OUT_ROOT/arm-abi-canon.log\" nix develop \"$MANTLE_DIR\" --command cargo test --locked -p crunch-rust-cache-core -- early_cutoff canonical_elf canonical_macho canonical_ar canonical_tar canonical_zip canonical_gzip canonical_archive); printf 'ARM_ABI_CANON=PASS\\n'"
 in
 let fastcdc_quic_cmd =
-  "set -eu; nix develop \"%{mantle_dir}\" --command cargo test --locked -p crunch-delta-core -p crunch-delta -p mantle-store-contract -p crunch-store | tee \"%{out_root}/arm-fastcdc-quic.log\"; printf 'ARM_FASTCDC_QUIC=PASS\\n'"
+  "%{prelude} (cd \"$MANTLE_DIR\" && run_logged \"$OUT_ROOT/arm-fastcdc-quic.log\" nix develop \"$MANTLE_DIR\" --command cargo test --locked -p crunch-delta-core -p crunch-delta -p mantle-store-contract -p crunch-store); printf 'ARM_FASTCDC_QUIC=PASS\\n'"
 in
 let eval_nostd_kernel_cmd =
-  "set -eu; nix develop \"%{mantle_dir}\" --command cargo test --locked -p crunch-eval -p crunch-spacewasm-core -p crunch-spacewasm | tee \"%{out_root}/arm-eval-nostd-kernel.log\"; nix develop \"%{kiln_dir}\" --command cargo test --locked -p kiln-adapter-mantle | tee \"%{out_root}/arm-kiln-mantle.log\"; printf 'ARM_EVAL_NOSTD_KERNEL=PASS\\n'"
+  "%{prelude} (cd \"$MANTLE_DIR\" && run_logged \"$OUT_ROOT/arm-eval-nostd-kernel.log\" nix develop \"$MANTLE_DIR\" --command cargo test --locked -p crunch-eval -p crunch-spacewasm-core -p crunch-spacewasm); (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-kiln-mantle.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p kiln-adapter-mantle); printf 'ARM_EVAL_NOSTD_KERNEL=PASS\\n'"
 in
 let verdict_cmd =
-  "set -eu; for f in \"%{out_root}/mantle-upstream.json\" \"%{out_root}/kiln-wave7.json\" \"%{out_root}/arm-quorum-perturb.log\" \"%{out_root}/QUORUM_STATUS.txt\" \"%{out_root}/arm-abi-canon.log\" \"%{out_root}/arm-fastcdc-quic.log\" \"%{out_root}/arm-eval-nostd-kernel.log\" \"%{out_root}/arm-kiln-mantle.log\"; do test -s \"$f\"; done; grep -q 'QUORUM_STATUS=ATTESTED' \"%{out_root}/QUORUM_STATUS.txt\"; printf 'WAVE7_VERDICT=PASS\\nwave=7\\narms=4/4\\nquorum=ATTESTED\\n' | tee \"%{out_root}/WAVE7_VERDICT.txt\""
+  "%{prelude} for f in \"$OUT_ROOT/mantle-upstream.json\" \"$OUT_ROOT/kiln-wave7.json\" \"$OUT_ROOT/arm-quorum-perturb.log\" \"$OUT_ROOT/QUORUM_STATUS.txt\" \"$OUT_ROOT/arm-abi-canon.log\" \"$OUT_ROOT/arm-fastcdc-quic.log\" \"$OUT_ROOT/arm-eval-nostd-kernel.log\" \"$OUT_ROOT/arm-kiln-mantle.log\"; do test -s \"$f\"; done; grep -q 'QUORUM_STATUS=ATTESTED' \"$OUT_ROOT/QUORUM_STATUS.txt\"; printf 'WAVE7_VERDICT=PASS\\nwave=7\\narms=4/4\\nquorum=ATTESTED\\n' > \"$OUT_ROOT/WAVE7_VERDICT.txt\"; cat \"$OUT_ROOT/WAVE7_VERDICT.txt\""
 in
 (
   {
@@ -48,7 +50,7 @@ in
       name = "derive-world-wave7-mantle-hyperstore",
       description = "Wave 7 Mantle Hyper-Store DAG: parallel verification of Ed25519 N-of-M quorum receipts + adversarial perturb-check/DWARF5 entropy gate, zero-compile .rmeta ABI early cutoff + 5-format #![no_std] canonicalizers, Ed25519 QUIC FastCDC+Bao delta sync, and persistent Nickel eval-daemon + #![no_std] Noble/SpaceWasm trust kernel.",
       created = "2026-12-15T09:33:00+00:00",
-      modified = "2026-12-15T09:33:00+00:00",
+      modified = "2026-12-15T18:22:00+00:00",
     },
     nodes = [
       { id = 0, label = "Preflight Wave 7 Cairn Changes (mantle + kiln)", x = 0, y = 0, input_ports = [{ id = 0, label = "stdin", type_tag = "string" }], output_ports = [{ id = 1, label = "stdout", type_tag = "string" }, { id = 2, label = "stderr", type_tag = "string" }, { id = 3, label = "exit", type_tag = "exitcode" }] },
@@ -76,10 +78,10 @@ in
     ],
     configs = [
       make_shell 0 kiln_dir preflight_cmd 60,
-      make_shell 1 kiln_dir quorum_perturb_cmd 900,
-      make_shell 2 kiln_dir abi_canon_cmd 900,
-      make_shell 3 kiln_dir fastcdc_quic_cmd 900,
-      make_shell 4 kiln_dir eval_nostd_kernel_cmd 900,
+      make_shell 1 mantle_dir quorum_perturb_cmd 900,
+      make_shell 2 mantle_dir abi_canon_cmd 900,
+      make_shell 3 mantle_dir fastcdc_quic_cmd 900,
+      make_shell 4 mantle_dir eval_nostd_kernel_cmd 900,
       make_condition 5 [
         { label = "attested", predicate = "contains:QUORUM_STATUS=ATTESTED" },
         { label = "diverged", predicate = "ne:QUORUM_STATUS=ATTESTED" },

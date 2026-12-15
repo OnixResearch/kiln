@@ -11,24 +11,26 @@ let S = import "./shared_contracts.ncl" in
 let Workflow = S.Workflow in
 let kiln_dir = "/home/brittonr/git/OnixResearch/kiln" in
 let cairn_dir = "/home/brittonr/git/OnixResearch/cairn" in
-let out_root = "/tmp/derive-world/wave1" in
 let make_shell = S.make_shell_in_dir_no_pipe in
 let make_merge = S.make_merge in
 let make_condition = fun id => S.make_verdict_condition id "WAVE1_VERDICT" in
+let prelude =
+  "set -eu; GIT_ROOT=\"${ONIX_GIT_ROOT:-/home/brittonr/git}\"; KILN_DIR=\"$GIT_ROOT/OnixResearch/kiln\"; CAIRN_DIR=\"$GIT_ROOT/OnixResearch/cairn\"; OUT_ROOT=\"${DERIVE_WORLD_OUT_ROOT:-/tmp/derive-world}/wave1\"; run_logged() { log=\"$1\"; shift; if ! \"$@\" >\"$log\" 2>&1; then tail -n 80 \"$log\" >&2; exit 1; fi; tail -n 10 \"$log\"; };"
+in
 let preflight_cmd =
-  "set -eu; mkdir -p \"%{out_root}\"; for c in derive-world-kiln-replay-train derive-world-cairn-recipe-verify derive-world-onixos-intent-recipes; do cairn change show \"$c\" --root \"%{kiln_dir}\" > \"%{out_root}/$c.json\"; done; printf 'WAVE1_PREFLIGHT=PASS\\n'"
+  "%{prelude} rm -rf \"$OUT_ROOT\"; mkdir -p \"$OUT_ROOT\"; for c in derive-world-kiln-replay-train derive-world-cairn-recipe-verify derive-world-onixos-intent-recipes; do cairn change show \"$c\" --root \"$KILN_DIR\" > \"$OUT_ROOT/$c.json\"; done; printf 'WAVE1_PREFLIGHT=PASS\\n'"
 in
 let replay_train_cmd =
-  "set -eu; nix develop \"%{kiln_dir}\" --command cargo test --locked -p onix-kiln-core -p kiln-ci-core -p kiln-implementer -p kiln-adapter-basalt | tee \"%{out_root}/arm-replay-train.log\"; printf 'ARM_REPLAY_TRAIN=PASS\\n'"
+  "%{prelude} (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-replay-train.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p onix-kiln-core -p kiln-ci-core -p kiln-implementer -p kiln-adapter-basalt); printf 'ARM_REPLAY_TRAIN=PASS\\n'"
 in
 let cairn_verify_cmd =
-  "set -eu; nix develop \"%{cairn_dir}\" --command cargo test --locked --workspace | tee \"%{out_root}/arm-cairn-upstream.log\"; nix develop \"%{kiln_dir}\" --command cargo test --locked -p kiln-adapter-cairn -p kiln-review-core -p kiln-adapter-valence | tee \"%{out_root}/arm-cairn-kiln.log\"; printf 'ARM_CAIRN_VERIFY=PASS\\n'"
+  "%{prelude} (cd \"$CAIRN_DIR\" && run_logged \"$OUT_ROOT/arm-cairn-upstream.log\" nix develop \"$CAIRN_DIR\" --command cargo test --locked --workspace); (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-cairn-kiln.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p kiln-adapter-cairn -p kiln-review-core -p kiln-adapter-valence); printf 'ARM_CAIRN_VERIFY=PASS\\n'"
 in
 let onixos_intent_cmd =
-  "set -eu; nix develop \"%{kiln_dir}\" --command cargo test --locked -p kiln-onixos-pilot -p kiln-onixos-worker | tee \"%{out_root}/arm-onixos-intent.log\"; printf 'ARM_ONIXOS_INTENT=PASS\\n'"
+  "%{prelude} (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-onixos-intent.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p kiln-onixos-pilot -p kiln-onixos-worker); printf 'ARM_ONIXOS_INTENT=PASS\\n'"
 in
 let verdict_cmd =
-  "set -eu; for f in \"%{out_root}/arm-replay-train.log\" \"%{out_root}/arm-cairn-upstream.log\" \"%{out_root}/arm-cairn-kiln.log\" \"%{out_root}/arm-onixos-intent.log\"; do test -s \"$f\"; done; printf 'WAVE1_VERDICT=PASS\\nwave=1\\narms=3/3\\n' | tee \"%{out_root}/WAVE1_VERDICT.txt\""
+  "%{prelude} for f in \"$OUT_ROOT/arm-replay-train.log\" \"$OUT_ROOT/arm-cairn-upstream.log\" \"$OUT_ROOT/arm-cairn-kiln.log\" \"$OUT_ROOT/arm-onixos-intent.log\"; do test -s \"$f\"; done; printf 'WAVE1_VERDICT=PASS\\nwave=1\\narms=3/3\\n' > \"$OUT_ROOT/WAVE1_VERDICT.txt\"; cat \"$OUT_ROOT/WAVE1_VERDICT.txt\""
 in
 (
   {
@@ -36,7 +38,7 @@ in
       name = "derive-world-wave1-platform",
       description = "Wave 1 platform DAG for Derive-the-World: parallel verification of Kiln Derivation Replay Train + Recipe Distillation, Cairn Zero-Trust Recipe Verify + Octet binding, and OnixOS rebaseable fleet-intent recipes (offline sandbox dry-run).",
       created = "2026-12-15T07:52:00+00:00",
-      modified = "2026-12-15T07:52:00+00:00",
+      modified = "2026-12-15T18:22:00+00:00",
     },
     nodes = [
       { id = 0, label = "Preflight Wave 1 Cairn Changes", x = 0, y = 0, input_ports = [{ id = 0, label = "stdin", type_tag = "string" }], output_ports = [{ id = 1, label = "stdout", type_tag = "string" }, { id = 2, label = "stderr", type_tag = "string" }, { id = 3, label = "exit", type_tag = "exitcode" }] },
@@ -60,7 +62,7 @@ in
     configs = [
       make_shell 0 kiln_dir preflight_cmd 60,
       make_shell 1 kiln_dir replay_train_cmd 600,
-      make_shell 2 kiln_dir cairn_verify_cmd 600,
+      make_shell 2 cairn_dir cairn_verify_cmd 600,
       make_shell 3 kiln_dir onixos_intent_cmd 300,
       make_merge 4 ["replay_train", "cairn_verify", "onixos_intent"],
       make_shell 5 kiln_dir verdict_cmd 60,

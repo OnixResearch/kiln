@@ -18,28 +18,30 @@ let Workflow = S.Workflow in
 let kiln_dir = "/home/brittonr/git/OnixResearch/kiln" in
 let lattice_dir = "/home/brittonr/git/OnixResearch/lattice" in
 let choregraph_dir = "/home/brittonr/git/OnixResearch/choregraph" in
-let out_root = "/tmp/derive-world/wave4" in
 let make_shell = S.make_shell_in_dir_no_pipe in
 let make_merge = S.make_merge in
 let make_condition = S.make_condition in
 let make_verdict_condition = fun id => S.make_verdict_condition id "WAVE4_VERDICT" in
+let prelude =
+  "set -eu; GIT_ROOT=\"${ONIX_GIT_ROOT:-/home/brittonr/git}\"; KILN_DIR=\"$GIT_ROOT/OnixResearch/kiln\"; LATTICE_DIR=\"$GIT_ROOT/OnixResearch/lattice\"; CHOREGRAPH_DIR=\"$GIT_ROOT/OnixResearch/choregraph\"; OUT_ROOT=\"${DERIVE_WORLD_OUT_ROOT:-/tmp/derive-world}/wave4\"; run_logged() { log=\"$1\"; shift; if ! \"$@\" >\"$log\" 2>&1; then tail -n 80 \"$log\" >&2; exit 1; fi; tail -n 10 \"$log\"; };"
+in
 let preflight_cmd =
-  "set -eu; mkdir -p \"%{out_root}\"; cairn change show derive-world-lattice-fabric --root \"%{lattice_dir}\" > \"%{out_root}/lattice-cairn.json\"; for c in derive-world-lattice-wasm-memo derive-world-lattice-self-deriving; do cairn change show \"$c\" --root \"%{kiln_dir}\" > \"%{out_root}/$c.json\"; done; printf 'WAVE4_PREFLIGHT=PASS\\n'"
+  "%{prelude} rm -rf \"$OUT_ROOT\"; mkdir -p \"$OUT_ROOT\"; cairn change show derive-world-lattice-fabric --root \"$LATTICE_DIR\" > \"$OUT_ROOT/lattice-cairn.json\"; for c in derive-world-lattice-wasm-memo derive-world-lattice-self-deriving; do cairn change show \"$c\" --root \"$KILN_DIR\" > \"$OUT_ROOT/$c.json\"; done; printf 'WAVE4_PREFLIGHT=PASS\\n'"
 in
 let wasm_memo_frontier_cmd =
-  "set -eu; nix develop \"%{lattice_dir}\" --command cargo test --locked --lib frontier memo operation_pack | tee \"%{out_root}/arm-wasm-memo-frontier.log\"; printf 'ARM_WASM_MEMO_FRONTIER=PASS\\n'"
+  "%{prelude} (cd \"$LATTICE_DIR\" && run_logged \"$OUT_ROOT/arm-wasm-memo-frontier.log\" nix develop \"$LATTICE_DIR\" --command cargo test --locked --lib -- frontier memo operation_pack engine::child); printf 'ARM_WASM_MEMO_FRONTIER=PASS\\n'"
 in
 let intent_agent_rev_cmd =
-  "set -eu; nix develop \"%{lattice_dir}\" --command cargo test --locked --test test_workflow_intent agent_revision | tee \"%{out_root}/arm-intent-agent-rev.log\"; nix develop \"%{kiln_dir}\" --command cargo test --locked -p kiln-adapter-lattice | tee \"%{out_root}/arm-kiln-lattice.log\"; printf 'ARM_INTENT_AGENT_REV=PASS\\n'"
+  "%{prelude} (cd \"$LATTICE_DIR\" && run_logged \"$OUT_ROOT/arm-intent-agent-rev.log\" nix develop \"$LATTICE_DIR\" --command cargo test --locked --test test_workflow_intent -- agent_revision); (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-kiln-lattice.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p kiln-adapter-lattice); printf 'ARM_INTENT_AGENT_REV=PASS\\n'"
 in
 let protocol_approval_cmd =
-  "set -eu; nix develop \"%{choregraph_dir}\" --command cargo test --locked --workspace | tee \"%{out_root}/arm-choregraph-protocol.log\"; nix develop \"%{kiln_dir}\" --command cargo test --locked -p kiln-review-service -p kiln-adapter-basalt | tee \"%{out_root}/arm-kiln-approval.log\"; printf 'ARM_PROTOCOL_APPROVAL=PASS\\n'"
+  "%{prelude} (cd \"$CHOREGRAPH_DIR\" && run_logged \"$OUT_ROOT/arm-choregraph-protocol.log\" nix develop \"$CHOREGRAPH_DIR\" --command cargo test --locked --workspace); (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-kiln-approval.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p kiln-review-service -p kiln-adapter-basalt); printf 'ARM_PROTOCOL_APPROVAL=PASS\\n'"
 in
 let classify_review_cmd =
-  "set -eu; for f in \"%{out_root}/lattice-cairn.json\" \"%{out_root}/arm-wasm-memo-frontier.log\" \"%{out_root}/arm-intent-agent-rev.log\" \"%{out_root}/arm-kiln-lattice.log\" \"%{out_root}/arm-choregraph-protocol.log\" \"%{out_root}/arm-kiln-approval.log\"; do test -s \"$f\"; done; cls=\"${DERIVE_REVIEW_CLASS:-verified_derived}\"; printf 'REVIEW_CLASS=%s\\n' \"$cls\" | tee \"%{out_root}/REVIEW_CLASS.txt\""
+  "%{prelude} for f in \"$OUT_ROOT/arm-wasm-memo-frontier.log\" \"$OUT_ROOT/arm-intent-agent-rev.log\" \"$OUT_ROOT/arm-kiln-lattice.log\" \"$OUT_ROOT/arm-choregraph-protocol.log\" \"$OUT_ROOT/arm-kiln-approval.log\"; do test -s \"$f\"; grep -q 'test result: ok\\.' \"$f\"; done; test -s \"$OUT_ROOT/lattice-cairn.json\"; if [ \"${DERIVE_REQUIRE_APPROVAL:-0}\" = \"1\" ]; then cls=\"creative_delta\"; else cls=\"verified_derived\"; fi; printf 'REVIEW_CLASS=%s\\n' \"$cls\" > \"$OUT_ROOT/REVIEW_CLASS.txt\"; cat \"$OUT_ROOT/REVIEW_CLASS.txt\""
 in
 let verdict_cmd =
-  "set -eu; test -s \"%{out_root}/REVIEW_CLASS.txt\"; printf 'WAVE4_VERDICT=PASS\\nwave=4\\narms=3/3\\napproval_bypass_ready=true\\n' | tee \"%{out_root}/WAVE4_VERDICT.txt\""
+  "%{prelude} test -s \"$OUT_ROOT/REVIEW_CLASS.txt\"; printf 'WAVE4_VERDICT=PASS\\nwave=4\\narms=3/3\\napproval_bypass_ready=true\\n' > \"$OUT_ROOT/WAVE4_VERDICT.txt\"; cat \"$OUT_ROOT/WAVE4_VERDICT.txt\""
 in
 let approval_cfg =
   S.base_node_config
@@ -107,7 +109,7 @@ in
       name = "derive-world-wave4-lattice-fabric",
       description = "Wave 4 Self-Deriving Lattice Fabric DAG: verifies WASM operation-pack commits, Iroh-CAS Memoizer early cutoff, immutable tree_id ready-frontier scheduling, Agent-Revision FOD governance, Trellis role protocols, workflow-intent compilation, and conditional durable Approval bypass (skipping Approval for verified_derived commits).",
       created = "2026-12-15T08:54:00+00:00",
-      modified = "2026-12-15T08:54:00+00:00",
+      modified = "2026-12-15T18:22:00+00:00",
     },
     nodes = [
       { id = 0, label = "Preflight Wave 4 Cairn Changes (lattice + kiln)", x = 0, y = 0, input_ports = [{ id = 0, label = "stdin", type_tag = "string" }], output_ports = [{ id = 1, label = "stdout", type_tag = "string" }, { id = 2, label = "stderr", type_tag = "string" }, { id = 3, label = "exit", type_tag = "exitcode" }] },
@@ -139,9 +141,9 @@ in
     ],
     configs = [
       make_shell 0 kiln_dir preflight_cmd 60,
-      make_shell 1 kiln_dir wasm_memo_frontier_cmd 900,
-      make_shell 2 kiln_dir intent_agent_rev_cmd 900,
-      make_shell 3 kiln_dir protocol_approval_cmd 900,
+      make_shell 1 lattice_dir wasm_memo_frontier_cmd 900,
+      make_shell 2 lattice_dir intent_agent_rev_cmd 900,
+      make_shell 3 choregraph_dir protocol_approval_cmd 900,
       make_merge 4 ["wasm_memo_frontier", "intent_agent_rev", "protocol_approval"],
       make_shell 5 kiln_dir classify_review_cmd 60,
       make_condition 6 [

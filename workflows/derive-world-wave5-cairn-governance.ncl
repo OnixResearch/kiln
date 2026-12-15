@@ -1,4 +1,4 @@
-# Typed Lattice 10-node DAG for Derive-the-World Wave 5:
+# Typed Lattice 9-node DAG for Derive-the-World Wave 5:
 # Formal Specification & Proof-Carrying Governance Fabric —
 # qualified revision-classification evidence transfer, formal concurrent-footprint
 # non-interference, floating consistency-analysis specs, typed refinement proof
@@ -17,28 +17,30 @@ let S = import "./shared_contracts.ncl" in
 let Workflow = S.Workflow in
 let kiln_dir = "/home/brittonr/git/OnixResearch/kiln" in
 let cairn_dir = "/home/brittonr/git/OnixResearch/cairn" in
-let out_root = "/tmp/derive-world/wave5" in
 let make_shell = S.make_shell_in_dir_no_pipe in
 let make_merge = S.make_merge in
 let make_condition = S.make_condition in
 let make_verdict_condition = fun id => S.make_verdict_condition id "WAVE5_VERDICT" in
+let prelude =
+  "set -eu; GIT_ROOT=\"${ONIX_GIT_ROOT:-/home/brittonr/git}\"; KILN_DIR=\"$GIT_ROOT/OnixResearch/kiln\"; CAIRN_DIR=\"$GIT_ROOT/OnixResearch/cairn\"; OUT_ROOT=\"${DERIVE_WORLD_OUT_ROOT:-/tmp/derive-world}/wave5\"; run_logged() { log=\"$1\"; shift; if ! \"$@\" >\"$log\" 2>&1; then tail -n 80 \"$log\" >&2; exit 1; fi; tail -n 10 \"$log\"; };"
+in
 let preflight_cmd =
-  "set -eu; mkdir -p \"%{out_root}\"; cairn change show derive-world-cairn-governance --root \"%{cairn_dir}\" > \"%{out_root}/cairn-upstream.json\"; cairn change show derive-world-cairn-governance --root \"%{kiln_dir}\" > \"%{out_root}/kiln-wave5.json\"; printf 'WAVE5_PREFLIGHT=PASS\\n'"
+  "%{prelude} rm -rf \"$OUT_ROOT\"; mkdir -p \"$OUT_ROOT\"; cairn change show derive-world-cairn-governance --root \"$CAIRN_DIR\" > \"$OUT_ROOT/cairn-upstream.json\"; cairn change show derive-world-cairn-governance --root \"$KILN_DIR\" > \"$OUT_ROOT/kiln-wave5.json\"; printf 'WAVE5_PREFLIGHT=PASS\\n'"
 in
 let transfer_footprints_cmd =
-  "set -eu; nix develop \"%{cairn_dir}\" --command cargo test --locked -p cairn-core revision_classification concurrent_change | tee \"%{out_root}/arm-transfer-footprints.log\"; printf 'ARM_TRANSFER_FOOTPRINTS=PASS\\n'"
+  "%{prelude} (cd \"$CAIRN_DIR\" && run_logged \"$OUT_ROOT/arm-transfer-footprints.log\" nix develop \"$CAIRN_DIR\" --command cargo test --locked -p cairn-core -- revision_classification concurrent_change); printf 'ARM_TRANSFER_FOOTPRINTS=PASS\\n'"
 in
 let consistency_refinement_cmd =
-  "set -eu; nix develop \"%{cairn_dir}\" --command cargo test --locked -p cairn-core consistency refinement typed_requirement | tee \"%{out_root}/arm-consistency-refinement.log\"; printf 'ARM_CONSISTENCY_REFINEMENT=PASS\\n'"
+  "%{prelude} (cd \"$CAIRN_DIR\" && run_logged \"$OUT_ROOT/arm-consistency-refinement.log\" nix develop \"$CAIRN_DIR\" --command cargo test --locked -p cairn-core -- consistency refinement typed_requirement); printf 'ARM_CONSISTENCY_REFINEMENT=PASS\\n'"
 in
 let scoped_claim_archive_cmd =
-  "set -eu; nix develop \"%{cairn_dir}\" --command cargo test --locked -p cairn-core scoped_claim compact | tee \"%{out_root}/arm-scoped-claim-archive.log\"; nix develop \"%{kiln_dir}\" --command cargo test --locked -p kiln-cairn-service -p kiln-adapter-cairn | tee \"%{out_root}/arm-kiln-cairn.log\"; printf 'ARM_SCOPED_ARCHIVE=PASS\\n'"
+  "%{prelude} (cd \"$CAIRN_DIR\" && run_logged \"$OUT_ROOT/arm-scoped-claim-archive.log\" nix develop \"$CAIRN_DIR\" --command cargo test --locked -p cairn-core -- scoped_claim compact); (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-kiln-cairn.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p kiln-cairn-service -p kiln-adapter-cairn); printf 'ARM_SCOPED_ARCHIVE=PASS\\n'"
 in
 let annotation_wasm_sync_cmd =
-  "set -eu; nix develop \"%{cairn_dir}\" --command cargo test --locked -p cairn-cli | tee \"%{out_root}/arm-annotation-wasm-sync.log\"; drift=\"${DERIVE_ANNOTATION_DRIFT:-CLEAN}\"; printf 'ANNOTATION_DRIFT=%s\\n' \"$drift\" | tee \"%{out_root}/ANNOTATION_DRIFT.txt\""
+  "%{prelude} if (cd \"$CAIRN_DIR\" && run_logged \"$OUT_ROOT/arm-annotation-wasm-sync.log\" nix develop \"$CAIRN_DIR\" --command cargo test --locked -p cairn-cli) && grep -q 'test result: ok\\.' \"$OUT_ROOT/arm-annotation-wasm-sync.log\"; then printf 'ANNOTATION_DRIFT=CLEAN\\n' > \"$OUT_ROOT/ANNOTATION_DRIFT.txt\"; else printf 'ANNOTATION_DRIFT=DRIFT_VETO\\n' > \"$OUT_ROOT/ANNOTATION_DRIFT.txt\"; fi; cat \"$OUT_ROOT/ANNOTATION_DRIFT.txt\""
 in
 let verdict_cmd =
-  "set -eu; for f in \"%{out_root}/cairn-upstream.json\" \"%{out_root}/kiln-wave5.json\" \"%{out_root}/arm-transfer-footprints.log\" \"%{out_root}/arm-consistency-refinement.log\" \"%{out_root}/arm-scoped-claim-archive.log\" \"%{out_root}/arm-kiln-cairn.log\" \"%{out_root}/arm-annotation-wasm-sync.log\" \"%{out_root}/ANNOTATION_DRIFT.txt\"; do test -s \"$f\"; done; grep -q 'ANNOTATION_DRIFT=CLEAN' \"%{out_root}/ANNOTATION_DRIFT.txt\"; printf 'WAVE5_VERDICT=PASS\\nwave=5\\narms=4/4\\nannotation_drift=CLEAN\\n' | tee \"%{out_root}/WAVE5_VERDICT.txt\""
+  "%{prelude} for f in \"$OUT_ROOT/cairn-upstream.json\" \"$OUT_ROOT/kiln-wave5.json\" \"$OUT_ROOT/arm-transfer-footprints.log\" \"$OUT_ROOT/arm-consistency-refinement.log\" \"$OUT_ROOT/arm-scoped-claim-archive.log\" \"$OUT_ROOT/arm-kiln-cairn.log\" \"$OUT_ROOT/arm-annotation-wasm-sync.log\" \"$OUT_ROOT/ANNOTATION_DRIFT.txt\"; do test -s \"$f\"; done; grep -q 'ANNOTATION_DRIFT=CLEAN' \"$OUT_ROOT/ANNOTATION_DRIFT.txt\"; printf 'WAVE5_VERDICT=PASS\\nwave=5\\narms=4/4\\nannotation_drift=CLEAN\\n' > \"$OUT_ROOT/WAVE5_VERDICT.txt\"; cat \"$OUT_ROOT/WAVE5_VERDICT.txt\""
 in
 (
   {
@@ -46,7 +48,7 @@ in
       name = "derive-world-wave5-cairn-governance",
       description = "Wave 5 Cairn Formal Governance Fabric DAG: parallel verification of qualified revision-classification evidence transfer, concurrent-change-footprint non-interference, floating consistency-analysis & typed refinement proof checkers, zero-bloat Iroh-CAS scoped-claim archives, AST-migrating .qual annotation drift veto, pinned WASM cairn packs, and floating-tip cairn sync.",
       created = "2026-12-15T09:12:00+00:00",
-      modified = "2026-12-15T09:12:00+00:00",
+      modified = "2026-12-15T18:22:00+00:00",
     },
     nodes = [
       { id = 0, label = "Preflight Wave 5 Cairn Changes (cairn + kiln)", x = 0, y = 0, input_ports = [{ id = 0, label = "stdin", type_tag = "string" }], output_ports = [{ id = 1, label = "stdout", type_tag = "string" }, { id = 2, label = "stderr", type_tag = "string" }, { id = 3, label = "exit", type_tag = "exitcode" }] },
@@ -74,10 +76,10 @@ in
     ],
     configs = [
       make_shell 0 kiln_dir preflight_cmd 60,
-      make_shell 1 kiln_dir transfer_footprints_cmd 600,
-      make_shell 2 kiln_dir consistency_refinement_cmd 600,
-      make_shell 3 kiln_dir scoped_claim_archive_cmd 600,
-      make_shell 4 kiln_dir annotation_wasm_sync_cmd 600,
+      make_shell 1 cairn_dir transfer_footprints_cmd 600,
+      make_shell 2 cairn_dir consistency_refinement_cmd 600,
+      make_shell 3 cairn_dir scoped_claim_archive_cmd 600,
+      make_shell 4 cairn_dir annotation_wasm_sync_cmd 600,
       make_condition 5 [
         { label = "clean", predicate = "contains:ANNOTATION_DRIFT=CLEAN" },
         { label = "drift_veto", predicate = "ne:ANNOTATION_DRIFT=CLEAN" },

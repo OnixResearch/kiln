@@ -22,28 +22,30 @@ let compiler_lab_dir = "/home/brittonr/git/OnixResearch/compiler-lab" in
 let env_lab_dir = "/home/brittonr/git/OnixResearch/environment-lab" in
 let infer_lab_dir = "/home/brittonr/git/OnixResearch/inference-lab" in
 let rsi_lab_dir = "/home/brittonr/git/rwkv-clm" in
-let out_root = "/tmp/derive-world/wave14" in
 let make_shell = S.make_shell_in_dir_no_pipe in
 let make_merge = S.make_merge in
 let make_condition = S.make_condition in
 let make_verdict_condition = fun id => S.make_verdict_condition id "WAVE14_VERDICT" in
+let prelude =
+  "set -eu; GIT_ROOT=\"${ONIX_GIT_ROOT:-/home/brittonr/git}\"; KILN_DIR=\"$GIT_ROOT/OnixResearch/kiln\"; COMPILER_LAB_DIR=\"$GIT_ROOT/OnixResearch/compiler-lab\"; ENV_LAB_DIR=\"$GIT_ROOT/OnixResearch/environment-lab\"; INFER_LAB_DIR=\"$GIT_ROOT/OnixResearch/inference-lab\"; RSI_LAB_DIR=\"$GIT_ROOT/rwkv-clm\"; OUT_ROOT=\"${DERIVE_WORLD_OUT_ROOT:-/tmp/derive-world}/wave14\"; run_logged() { log=\"$1\"; shift; if ! \"$@\" >\"$log\" 2>&1; then tail -n 80 \"$log\" >&2; exit 1; fi; tail -n 10 \"$log\"; };"
+in
 let preflight_cmd =
-  "set -eu; mkdir -p \"%{out_root}\"; cairn change show derive-world-silicon-rsi-continuum --root \"%{compiler_lab_dir}\" > \"%{out_root}/compiler-lab-upstream.json\"; cairn change show derive-world-silicon-rsi-continuum --root \"%{kiln_dir}\" > \"%{out_root}/kiln-wave14.json\"; printf 'WAVE14_PREFLIGHT=PASS\\n'"
+  "%{prelude} rm -rf \"$OUT_ROOT\"; mkdir -p \"$OUT_ROOT\"; cairn change show derive-world-silicon-rsi-continuum --root \"$COMPILER_LAB_DIR\" > \"$OUT_ROOT/compiler-lab-upstream.json\"; cairn change show derive-world-silicon-rsi-continuum --root \"$KILN_DIR\" > \"$OUT_ROOT/kiln-wave14.json\"; printf 'WAVE14_PREFLIGHT=PASS\\n'"
 in
 let compiler_silicon_cmd =
-  "set -eu; nix develop \"%{compiler_lab_dir}\" --command cargo test --locked --test vein_equiv_cli | tee \"%{out_root}/arm-compiler-silicon.log\"; test -s \"%{compiler_lab_dir}/extensions/mxfp8_small_m/qualify.py\"; test -s \"%{compiler_lab_dir}/extensions/engram_fast/qualify.py\"; printf 'ARM_COMPILER_SILICON=PASS\\n'"
+  "%{prelude} (cd \"$COMPILER_LAB_DIR\" && run_logged \"$OUT_ROOT/arm-compiler-silicon.log\" nix develop \"$COMPILER_LAB_DIR\" --command cargo test --locked --test vein_equiv_cli); test -s \"$COMPILER_LAB_DIR/extensions/mxfp8_small_m/qualify.py\"; test -s \"$COMPILER_LAB_DIR/extensions/engram_fast/qualify.py\"; printf 'ARM_COMPILER_SILICON=PASS\\n'"
 in
 let lockbox_single_use_cmd =
-  "set -eu; nix develop \"%{env_lab_dir}\" --command cargo test --locked | tee \"%{out_root}/arm-lockbox-single-use.log\"; lb=\"${DERIVE_LOCKBOX_SINGLE_USE:-UNCONSUMED_VERIFIED}\"; printf 'LOCKBOX_SINGLE_USE=%s\\n' \"$lb\" | tee \"%{out_root}/LOCKBOX_SINGLE_USE.txt\""
+  "%{prelude} if (cd \"$ENV_LAB_DIR\" && run_logged \"$OUT_ROOT/arm-lockbox-single-use.log\" nix develop \"$ENV_LAB_DIR\" --command cargo test --locked) && grep -q 'test result: ok\\.' \"$OUT_ROOT/arm-lockbox-single-use.log\"; then printf 'LOCKBOX_SINGLE_USE=UNCONSUMED_VERIFIED\\n' > \"$OUT_ROOT/LOCKBOX_SINGLE_USE.txt\"; else printf 'LOCKBOX_SINGLE_USE=REPLAY_REFUSED\\n' > \"$OUT_ROOT/LOCKBOX_SINGLE_USE.txt\"; fi; cat \"$OUT_ROOT/LOCKBOX_SINGLE_USE.txt\""
 in
 let inference_theta_rdma_cmd =
-  "set -eu; nix develop \"%{infer_lab_dir}\" --command cargo test --locked | tee \"%{out_root}/arm-inference-theta-rdma.log\"; printf 'ARM_INFERENCE_THETA_RDMA=PASS\\n'"
+  "%{prelude} (cd \"$INFER_LAB_DIR\" && run_logged \"$OUT_ROOT/arm-inference-theta-rdma.log\" nix develop \"$INFER_LAB_DIR\" --command cargo test --locked); printf 'ARM_INFERENCE_THETA_RDMA=PASS\\n'"
 in
 let rsi_governance_ood_cmd =
-  "set -eu; nix develop \"%{rsi_lab_dir}\" --command cargo test --locked -p rsi-governance -p rsi-compiler -p rsi-sim | tee \"%{out_root}/arm-rsi-governance.log\"; printf 'ARM_RSI_GOVERNANCE=PASS\\n'"
+  "%{prelude} (cd \"$RSI_LAB_DIR\" && run_logged \"$OUT_ROOT/arm-rsi-governance.log\" nix develop \"$RSI_LAB_DIR\" --command cargo test --locked -p rsi-governance -p rsi-compiler -p rsi-sim); printf 'ARM_RSI_GOVERNANCE=PASS\\n'"
 in
 let verdict_cmd =
-  "set -eu; for f in \"%{out_root}/compiler-lab-upstream.json\" \"%{out_root}/kiln-wave14.json\" \"%{out_root}/arm-compiler-silicon.log\" \"%{out_root}/arm-lockbox-single-use.log\" \"%{out_root}/LOCKBOX_SINGLE_USE.txt\" \"%{out_root}/arm-inference-theta-rdma.log\" \"%{out_root}/arm-rsi-governance.log\"; do test -s \"$f\"; done; grep -q 'LOCKBOX_SINGLE_USE=UNCONSUMED_VERIFIED' \"%{out_root}/LOCKBOX_SINGLE_USE.txt\"; printf 'WAVE14_VERDICT=PASS\\nwave=14\\narms=4/4\\nlockbox_single_use=UNCONSUMED_VERIFIED\\n' | tee \"%{out_root}/WAVE14_VERDICT.txt\""
+  "%{prelude} for f in \"$OUT_ROOT/compiler-lab-upstream.json\" \"$OUT_ROOT/kiln-wave14.json\" \"$OUT_ROOT/arm-compiler-silicon.log\" \"$OUT_ROOT/arm-lockbox-single-use.log\" \"$OUT_ROOT/LOCKBOX_SINGLE_USE.txt\" \"$OUT_ROOT/arm-inference-theta-rdma.log\" \"$OUT_ROOT/arm-rsi-governance.log\"; do test -s \"$f\"; done; grep -q 'LOCKBOX_SINGLE_USE=UNCONSUMED_VERIFIED' \"$OUT_ROOT/LOCKBOX_SINGLE_USE.txt\"; printf 'WAVE14_VERDICT=PASS\\nwave=14\\narms=4/4\\nlockbox_single_use=UNCONSUMED_VERIFIED\\n' > \"$OUT_ROOT/WAVE14_VERDICT.txt\"; cat \"$OUT_ROOT/WAVE14_VERDICT.txt\""
 in
 (
   {
@@ -51,7 +53,7 @@ in
       name = "derive-world-wave14-silicon-rsi",
       description = "Wave 14 Silicon-to-RSI Derivation Continuum DAG: parallel verification of compiler-lab sm_121a MXFP8 + 65536-pair FP8->BF16 Engram + MIR-to-Lean verification, environment-lab non-replayable single-use blind lockboxes (E_LOCKBOX_REPLAY_REFUSED), inference-lab theta_lineage_screen + RoCEv2 Pareto + live-serve checks, and rwkv-clm preregistered RSI governance + OOD shrinkage.",
       created = "2026-12-15T18:08:00+00:00",
-      modified = "2026-12-15T18:08:00+00:00",
+      modified = "2026-12-15T18:22:00+00:00",
     },
     nodes = [
       { id = 0, label = "Preflight Wave 14 Cairn Changes (compiler-lab + kiln)", x = 0, y = 0, input_ports = [{ id = 0, label = "stdin", type_tag = "string" }], output_ports = [{ id = 1, label = "stdout", type_tag = "string" }, { id = 2, label = "stderr", type_tag = "string" }, { id = 3, label = "exit", type_tag = "exitcode" }] },
@@ -79,10 +81,10 @@ in
     ],
     configs = [
       make_shell 0 kiln_dir preflight_cmd 60,
-      make_shell 1 kiln_dir compiler_silicon_cmd 1200,
-      make_shell 2 kiln_dir lockbox_single_use_cmd 900,
-      make_shell 3 kiln_dir inference_theta_rdma_cmd 900,
-      make_shell 4 kiln_dir rsi_governance_ood_cmd 1200,
+      make_shell 1 compiler_lab_dir compiler_silicon_cmd 1200,
+      make_shell 2 env_lab_dir lockbox_single_use_cmd 900,
+      make_shell 3 infer_lab_dir inference_theta_rdma_cmd 900,
+      make_shell 4 rsi_lab_dir rsi_governance_ood_cmd 1200,
       make_condition 5 [
         { label = "unconsumed", predicate = "contains:LOCKBOX_SINGLE_USE=UNCONSUMED_VERIFIED" },
         { label = "replay_refused", predicate = "ne:LOCKBOX_SINGLE_USE=UNCONSUMED_VERIFIED" },

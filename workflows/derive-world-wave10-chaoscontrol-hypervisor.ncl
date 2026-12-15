@@ -23,28 +23,30 @@ let S = import "./shared_contracts.ncl" in
 let Workflow = S.Workflow in
 let kiln_dir = "/home/brittonr/git/OnixResearch/kiln" in
 let chaos_dir = "/home/brittonr/git/chaoscontrol" in
-let out_root = "/tmp/derive-world/wave10" in
 let make_shell = S.make_shell_in_dir_no_pipe in
 let make_merge = S.make_merge in
 let make_condition = S.make_condition in
 let make_verdict_condition = fun id => S.make_verdict_condition id "WAVE10_VERDICT" in
+let prelude =
+  "set -eu; GIT_ROOT=\"${ONIX_GIT_ROOT:-/home/brittonr/git}\"; KILN_DIR=\"$GIT_ROOT/OnixResearch/kiln\"; CHAOS_DIR=\"$GIT_ROOT/chaoscontrol\"; OUT_ROOT=\"${DERIVE_WORLD_OUT_ROOT:-/tmp/derive-world}/wave10\"; run_logged() { log=\"$1\"; shift; if ! \"$@\" >\"$log\" 2>&1; then tail -n 80 \"$log\" >&2; exit 1; fi; tail -n 10 \"$log\"; };"
+in
 let preflight_cmd =
-  "set -eu; mkdir -p \"%{out_root}\"; cairn change show derive-world-chaoscontrol-hypervisor --root \"%{chaos_dir}\" > \"%{out_root}/chaoscontrol-upstream.json\"; cairn change show derive-world-chaoscontrol-hypervisor --root \"%{kiln_dir}\" > \"%{out_root}/kiln-wave10.json\"; printf 'WAVE10_PREFLIGHT=PASS\\n'"
+  "%{prelude} rm -rf \"$OUT_ROOT\"; mkdir -p \"$OUT_ROOT\"; cairn change show derive-world-chaoscontrol-hypervisor --root \"$CHAOS_DIR\" > \"$OUT_ROOT/chaoscontrol-upstream.json\"; cairn change show derive-world-chaoscontrol-hypervisor --root \"$KILN_DIR\" > \"$OUT_ROOT/kiln-wave10.json\"; printf 'WAVE10_PREFLIGHT=PASS\\n'"
 in
 let pvh_overlay_vm_cmd =
-  "set -eu; nix develop \"%{chaos_dir}\" --command cargo test --locked -p chaoscontrol-vmm -p chaoscontrol-snapshot-descriptor -p chaoscontrol-replay -p chaoscontrol-evidence | tee \"%{out_root}/arm-pvh-overlay-vm.log\"; printf 'ARM_PVH_OVERLAY_VM=PASS\\n'"
+  "%{prelude} (cd \"$CHAOS_DIR\" && run_logged \"$OUT_ROOT/arm-pvh-overlay-vm.log\" nix develop \"$CHAOS_DIR\" --command cargo test --locked -p chaoscontrol-vmm -p chaoscontrol-snapshot-descriptor -p chaoscontrol-replay -p chaoscontrol-evidence); printf 'ARM_PVH_OVERLAY_VM=PASS\\n'"
 in
 let repeatability_gate_cmd =
-  "set -eu; nix develop \"%{chaos_dir}\" --command cargo test --locked -p chaoscontrol-explore -p chaoscontrol-guest-determinism-probe -p chaoscontrol-sim-core | tee \"%{out_root}/arm-repeatability-gate.log\"; rg=\"${DERIVE_REPEATABILITY_GATE:-PASS}\"; printf 'REPEATABILITY_GATE=%s\\n' \"$rg\" | tee \"%{out_root}/REPEATABILITY_GATE.txt\""
+  "%{prelude} if (cd \"$CHAOS_DIR\" && run_logged \"$OUT_ROOT/arm-repeatability-gate.log\" nix develop \"$CHAOS_DIR\" --command cargo test --locked -p chaoscontrol-explore -p chaoscontrol-guest-determinism-probe -p chaoscontrol-sim-core) && grep -q 'test result: ok\\.' \"$OUT_ROOT/arm-repeatability-gate.log\"; then printf 'REPEATABILITY_GATE=PASS\\n' > \"$OUT_ROOT/REPEATABILITY_GATE.txt\"; else printf 'REPEATABILITY_GATE=FAIL\\n' > \"$OUT_ROOT/REPEATABILITY_GATE.txt\"; fi; cat \"$OUT_ROOT/REPEATABILITY_GATE.txt\""
 in
 let wasm_kvm_diff_cmd =
-  "set -eu; nix develop \"%{chaos_dir}\" --command cargo test --locked -p chaoscontrol-wasm-differential -p chaoscontrol-wasm-exploration-core -p chaoscontrol-protocol | tee \"%{out_root}/arm-wasm-kvm-diff.log\"; printf 'ARM_WASM_KVM_DIFF=PASS\\n'"
+  "%{prelude} (cd \"$CHAOS_DIR\" && run_logged \"$OUT_ROOT/arm-wasm-kvm-diff.log\" nix develop \"$CHAOS_DIR\" --command cargo test --locked -p chaoscontrol-wasm-differential -p chaoscontrol-wasm-exploration-core -p chaoscontrol-protocol); printf 'ARM_WASM_KVM_DIFF=PASS\\n'"
 in
 let cohort_shell_attacks_cmd =
-  "set -eu; nix develop \"%{chaos_dir}\" --command cargo test --locked -p chaoscontrol-fault -p chaoscontrol-property-suite -p chaoscontrol-vm-cohort-adapter -p chaoscontrol-replay-evidence-core | tee \"%{out_root}/arm-cohort-shell-attacks.log\"; printf 'ARM_COHORT_SHELL_ATTACKS=PASS\\nREQUIRED_VCPUS=1\\n'"
+  "%{prelude} (cd \"$CHAOS_DIR\" && run_logged \"$OUT_ROOT/arm-cohort-shell-attacks.log\" nix develop \"$CHAOS_DIR\" --command cargo test --locked -p chaoscontrol-fault -p chaoscontrol-property-suite -p chaoscontrol-vm-cohort-adapter -p chaoscontrol-replay-evidence-core); printf 'ARM_COHORT_SHELL_ATTACKS=PASS\\nREQUIRED_VCPUS=1\\n'"
 in
 let verdict_cmd =
-  "set -eu; for f in \"%{out_root}/chaoscontrol-upstream.json\" \"%{out_root}/kiln-wave10.json\" \"%{out_root}/arm-pvh-overlay-vm.log\" \"%{out_root}/arm-repeatability-gate.log\" \"%{out_root}/REPEATABILITY_GATE.txt\" \"%{out_root}/arm-wasm-kvm-diff.log\" \"%{out_root}/arm-cohort-shell-attacks.log\"; do test -s \"$f\"; done; grep -q 'REPEATABILITY_GATE=PASS' \"%{out_root}/REPEATABILITY_GATE.txt\"; printf 'WAVE10_VERDICT=PASS\\nwave=10\\narms=4/4\\nrepeatability_gate=PASS\\nrequired_vcpus=1\\n' | tee \"%{out_root}/WAVE10_VERDICT.txt\""
+  "%{prelude} for f in \"$OUT_ROOT/chaoscontrol-upstream.json\" \"$OUT_ROOT/kiln-wave10.json\" \"$OUT_ROOT/arm-pvh-overlay-vm.log\" \"$OUT_ROOT/arm-repeatability-gate.log\" \"$OUT_ROOT/REPEATABILITY_GATE.txt\" \"$OUT_ROOT/arm-wasm-kvm-diff.log\" \"$OUT_ROOT/arm-cohort-shell-attacks.log\"; do test -s \"$f\"; done; grep -q 'REPEATABILITY_GATE=PASS' \"$OUT_ROOT/REPEATABILITY_GATE.txt\"; printf 'WAVE10_VERDICT=PASS\\nwave=10\\narms=4/4\\nrepeatability_gate=PASS\\nrequired_vcpus=1\\n' > \"$OUT_ROOT/WAVE10_VERDICT.txt\"; cat \"$OUT_ROOT/WAVE10_VERDICT.txt\""
 in
 (
   {
@@ -52,7 +54,7 @@ in
       name = "derive-world-wave10-chaoscontrol-hypervisor",
       description = "Wave 10 ChaosControl Deterministic Hypervisor Continuum DAG: parallel verification of direct Static-PVH sandboxes + DMA-tracked chunked overlay VM trees, runtime repeatability + probe-drift gate, differential WASM vs. Native KVM equivalence, and 3-node OnixOS+Iroh+GRUB+Kiln+Molten fleet cohort rebasing + adversarial shell-attack campaigns (strict REQUIRED_VCPUS=1).",
       created = "2026-12-15T17:45:00+00:00",
-      modified = "2026-12-15T17:45:00+00:00",
+      modified = "2026-12-15T18:22:00+00:00",
     },
     nodes = [
       { id = 0, label = "Preflight Wave 10 Cairn Changes (chaoscontrol + kiln)", x = 0, y = 0, input_ports = [{ id = 0, label = "stdin", type_tag = "string" }], output_ports = [{ id = 1, label = "stdout", type_tag = "string" }, { id = 2, label = "stderr", type_tag = "string" }, { id = 3, label = "exit", type_tag = "exitcode" }] },
@@ -80,10 +82,10 @@ in
     ],
     configs = [
       make_shell 0 kiln_dir preflight_cmd 60,
-      make_shell 1 kiln_dir pvh_overlay_vm_cmd 1200,
-      make_shell 2 kiln_dir repeatability_gate_cmd 900,
-      make_shell 3 kiln_dir wasm_kvm_diff_cmd 900,
-      make_shell 4 kiln_dir cohort_shell_attacks_cmd 1200,
+      make_shell 1 chaos_dir pvh_overlay_vm_cmd 1200,
+      make_shell 2 chaos_dir repeatability_gate_cmd 900,
+      make_shell 3 chaos_dir wasm_kvm_diff_cmd 900,
+      make_shell 4 chaos_dir cohort_shell_attacks_cmd 1200,
       make_condition 5 [
         { label = "deterministic", predicate = "contains:REPEATABILITY_GATE=PASS" },
         { label = "drift_detected", predicate = "ne:REPEATABILITY_GATE=PASS" },

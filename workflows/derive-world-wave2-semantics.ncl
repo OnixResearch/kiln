@@ -11,30 +11,28 @@ let S = import "./shared_contracts.ncl" in
 let Workflow = S.Workflow in
 let kiln_dir = "/home/brittonr/git/OnixResearch/kiln" in
 let mneme_core_dir = "/home/brittonr/git/OnixResearch/mneme-core" in
-let memory_ir_dir = "/home/brittonr/git/memory-ir" in
-let memory_lab_dir = "/home/brittonr/git/OnixResearch/memory-lab" in
 let research_lab_dir = "/home/brittonr/git/OnixResearch/research-lab" in
-let compiler_lab_dir = "/home/brittonr/git/OnixResearch/compiler-lab" in
-let aspen_dir = "/home/brittonr/git/aspen" in
 let basalt_dir = "/home/brittonr/git/OnixResearch/basalt" in
-let out_root = "/tmp/derive-world/wave2" in
 let make_shell = S.make_shell_in_dir_no_pipe in
 let make_merge = S.make_merge in
 let make_condition = fun id => S.make_verdict_condition id "WAVE2_VERDICT" in
+let prelude =
+  "set -eu; GIT_ROOT=\"${ONIX_GIT_ROOT:-/home/brittonr/git}\"; KILN_DIR=\"$GIT_ROOT/OnixResearch/kiln\"; MNEME_CORE_DIR=\"$GIT_ROOT/OnixResearch/mneme-core\"; MEMORY_IR_DIR=\"$GIT_ROOT/memory-ir\"; MEMORY_LAB_DIR=\"$GIT_ROOT/OnixResearch/memory-lab\"; RESEARCH_LAB_DIR=\"$GIT_ROOT/OnixResearch/research-lab\"; COMPILER_LAB_DIR=\"$GIT_ROOT/OnixResearch/compiler-lab\"; ASPEN_DIR=\"$GIT_ROOT/aspen\"; BASALT_DIR=\"$GIT_ROOT/OnixResearch/basalt\"; OUT_ROOT=\"${DERIVE_WORLD_OUT_ROOT:-/tmp/derive-world}/wave2\"; run_logged() { log=\"$1\"; shift; if ! \"$@\" >\"$log\" 2>&1; then tail -n 80 \"$log\" >&2; exit 1; fi; tail -n 10 \"$log\"; };"
+in
 let preflight_cmd =
-  "set -eu; mkdir -p \"%{out_root}\"; for c in derive-world-mneme-functional-vaults derive-world-egglog-commutative-commits derive-world-aspen-policy-rebase; do cairn change show \"$c\" --root \"%{kiln_dir}\" > \"%{out_root}/$c.json\"; done; printf 'WAVE2_PREFLIGHT=PASS\\n'"
+  "%{prelude} rm -rf \"$OUT_ROOT\"; mkdir -p \"$OUT_ROOT\"; for c in derive-world-mneme-functional-vaults derive-world-egglog-commutative-commits derive-world-aspen-policy-rebase; do cairn change show \"$c\" --root \"$KILN_DIR\" > \"$OUT_ROOT/$c.json\"; done; printf 'WAVE2_PREFLIGHT=PASS\\n'"
 in
 let mneme_vaults_cmd =
-  "set -eu; nix develop \"%{mneme_core_dir}\" --command cargo test --locked -p mneme-store -p mneme-datalog | tee \"%{out_root}/arm-mneme-core.log\"; nix develop \"%{memory_ir_dir}\" --command cargo test --locked -p memory-ir-planner-core | tee \"%{out_root}/arm-memory-ir.log\"; nix develop \"%{memory_lab_dir}\" --command cargo test --locked | tee \"%{out_root}/arm-memory-lab.log\"; printf 'ARM_MNEME_VAULTS=PASS\\n'"
+  "%{prelude} (cd \"$MNEME_CORE_DIR\" && run_logged \"$OUT_ROOT/arm-mneme-core.log\" nix develop \"$MNEME_CORE_DIR\" --command cargo test --locked -p mneme-store -p mneme-datalog); (cd \"$MEMORY_IR_DIR\" && run_logged \"$OUT_ROOT/arm-memory-ir.log\" nix develop \"$MEMORY_IR_DIR\" --command cargo test --locked -p neural-stream-memory-ir-planner-core); (cd \"$MEMORY_LAB_DIR\" && run_logged \"$OUT_ROOT/arm-memory-lab.log\" nix develop \"$MEMORY_LAB_DIR\" --command cargo test --locked); printf 'ARM_MNEME_VAULTS=PASS\\n'"
 in
 let egglog_commits_cmd =
-  "set -eu; nix develop \"%{research_lab_dir}\" --command cargo test --locked | tee \"%{out_root}/arm-research-egglog.log\"; nix develop \"%{kiln_dir}\" --command cargo test --locked -p kiln-adapter-egglog | tee \"%{out_root}/arm-kiln-egglog.log\"; nix develop \"%{compiler_lab_dir}\" --command cargo test --locked | tee \"%{out_root}/arm-compiler-lab.log\"; printf 'ARM_EGGLOG_COMMITS=PASS\\n'"
+  "%{prelude} (cd \"$RESEARCH_LAB_DIR\" && run_logged \"$OUT_ROOT/arm-research-egglog.log\" nix develop \"$RESEARCH_LAB_DIR\" --command cargo test --locked); (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-kiln-egglog.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p kiln-adapter-egglog); (cd \"$COMPILER_LAB_DIR\" && run_logged \"$OUT_ROOT/arm-compiler-lab.log\" nix develop \"$COMPILER_LAB_DIR\" --command cargo test --locked); printf 'ARM_EGGLOG_COMMITS=PASS\\n'"
 in
 let aspen_policy_cmd =
-  "set -eu; nix develop \"%{basalt_dir}\" --command cargo test --locked | tee \"%{out_root}/arm-basalt.log\"; nix develop \"%{aspen_dir}\" --command cargo test --locked --workspace --lib | tee \"%{out_root}/arm-aspen.log\"; nix develop \"%{kiln_dir}\" --command cargo test --locked -p kiln-adapter-aspen -p kiln-adapter-basalt | tee \"%{out_root}/arm-kiln-aspen.log\"; printf 'ARM_ASPEN_POLICY=PASS\\n'"
+  "%{prelude} (cd \"$BASALT_DIR\" && run_logged \"$OUT_ROOT/arm-basalt.log\" nix develop \"$BASALT_DIR\" --command cargo test --locked); (cd \"$ASPEN_DIR\" && run_logged \"$OUT_ROOT/arm-aspen.log\" nix develop \"$ASPEN_DIR\" --command cargo test --locked --workspace --lib); (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-kiln-aspen.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p kiln-adapter-aspen -p kiln-adapter-basalt); printf 'ARM_ASPEN_POLICY=PASS\\n'"
 in
 let verdict_cmd =
-  "set -eu; for f in \"%{out_root}/arm-mneme-core.log\" \"%{out_root}/arm-memory-ir.log\" \"%{out_root}/arm-memory-lab.log\" \"%{out_root}/arm-research-egglog.log\" \"%{out_root}/arm-kiln-egglog.log\" \"%{out_root}/arm-compiler-lab.log\" \"%{out_root}/arm-basalt.log\" \"%{out_root}/arm-aspen.log\" \"%{out_root}/arm-kiln-aspen.log\"; do test -s \"$f\"; done; printf 'WAVE2_VERDICT=PASS\\nwave=2\\narms=3/3\\n' | tee \"%{out_root}/WAVE2_VERDICT.txt\""
+  "%{prelude} for f in \"$OUT_ROOT/arm-mneme-core.log\" \"$OUT_ROOT/arm-memory-ir.log\" \"$OUT_ROOT/arm-memory-lab.log\" \"$OUT_ROOT/arm-research-egglog.log\" \"$OUT_ROOT/arm-kiln-egglog.log\" \"$OUT_ROOT/arm-compiler-lab.log\" \"$OUT_ROOT/arm-basalt.log\" \"$OUT_ROOT/arm-aspen.log\" \"$OUT_ROOT/arm-kiln-aspen.log\"; do test -s \"$f\"; done; printf 'WAVE2_VERDICT=PASS\\nwave=2\\narms=3/3\\n' > \"$OUT_ROOT/WAVE2_VERDICT.txt\"; cat \"$OUT_ROOT/WAVE2_VERDICT.txt\""
 in
 (
   {
@@ -42,7 +40,7 @@ in
       name = "derive-world-wave2-semantics",
       description = "Wave 2 semantics DAG for Derive-the-World: parallel verification of drv-mneme functional vaults & early-cutoff invalidation, commutative Egglog rewrite-rule commits (+ compiler-lab reductions), and policy-rebaseable Aspen/Molten world histories.",
       created = "2026-12-15T07:52:00+00:00",
-      modified = "2026-12-15T07:52:00+00:00",
+      modified = "2026-12-15T18:22:00+00:00",
     },
     nodes = [
       { id = 0, label = "Preflight Wave 2 Cairn Changes", x = 0, y = 0, input_ports = [{ id = 0, label = "stdin", type_tag = "string" }], output_ports = [{ id = 1, label = "stdout", type_tag = "string" }, { id = 2, label = "stderr", type_tag = "string" }, { id = 3, label = "exit", type_tag = "exitcode" }] },
@@ -65,9 +63,9 @@ in
     ],
     configs = [
       make_shell 0 kiln_dir preflight_cmd 60,
-      make_shell 1 kiln_dir mneme_vaults_cmd 900,
-      make_shell 2 kiln_dir egglog_commits_cmd 900,
-      make_shell 3 kiln_dir aspen_policy_cmd 900,
+      make_shell 1 mneme_core_dir mneme_vaults_cmd 900,
+      make_shell 2 research_lab_dir egglog_commits_cmd 900,
+      make_shell 3 basalt_dir aspen_policy_cmd 900,
       make_merge 4 ["mneme_vaults", "egglog_commits", "aspen_policy"],
       make_shell 5 kiln_dir verdict_cmd 60,
       make_condition 6,

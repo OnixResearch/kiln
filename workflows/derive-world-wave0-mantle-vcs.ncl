@@ -14,24 +14,26 @@ let S = import "./shared_contracts.ncl" in
 let Workflow = S.Workflow in
 let kiln_dir = "/home/brittonr/git/OnixResearch/kiln" in
 let mantle_dir = "/home/brittonr/git/OnixResearch/mantle" in
-let out_root = "/tmp/derive-world/wave0" in
 let make_shell = S.make_shell_in_dir_no_pipe in
 let make_merge = S.make_merge in
 let make_condition = fun id => S.make_verdict_condition id "WAVE0_VERDICT" in
+let prelude =
+  "set -eu; GIT_ROOT=\"${ONIX_GIT_ROOT:-/home/brittonr/git}\"; KILN_DIR=\"$GIT_ROOT/OnixResearch/kiln\"; MANTLE_DIR=\"$GIT_ROOT/OnixResearch/mantle\"; OUT_ROOT=\"${DERIVE_WORLD_OUT_ROOT:-/tmp/derive-world}/wave0\"; run_logged() { log=\"$1\"; shift; if ! \"$@\" >\"$log\" 2>&1; then tail -n 80 \"$log\" >&2; exit 1; fi; tail -n 10 \"$log\"; };"
+in
 let preflight_cmd =
-  "set -eu; mkdir -p \"%{out_root}\"; cairn change show derive-world-mantle-vcs-core --root \"%{kiln_dir}\" > \"%{out_root}/kiln-cairn.json\"; cairn change show derive-world-mantle-vcs-core --root \"%{mantle_dir}\" > \"%{out_root}/mantle-cairn.json\"; printf 'WAVE0_PREFLIGHT=PASS\\n'"
+  "%{prelude} rm -rf \"$OUT_ROOT\"; mkdir -p \"$OUT_ROOT\"; cairn change show derive-world-mantle-vcs-core --root \"$KILN_DIR\" > \"$OUT_ROOT/kiln-cairn.json\"; cairn change show derive-world-mantle-vcs-core --root \"$MANTLE_DIR\" > \"$OUT_ROOT/mantle-cairn.json\"; printf 'WAVE0_PREFLIGHT=PASS\\n'"
 in
 let mantle_core_cmd =
-  "set -eu; nix develop \"%{mantle_dir}\" --command cargo test --locked -p mantle-build-contract -p crunch-source-core -p crunch-delta-core -p crunch-attestation-core -p mantle-causal-trace-core | tee \"%{out_root}/arm-mantle-core.log\"; printf 'ARM_MANTLE_CORE=PASS\\n'"
+  "%{prelude} (cd \"$MANTLE_DIR\" && run_logged \"$OUT_ROOT/arm-mantle-core.log\" nix develop \"$MANTLE_DIR\" --command cargo test --locked -p mantle-build-contract -p crunch-source-core -p crunch-delta-core -p crunch-attestation-core -p mantle-causal-trace-core); printf 'ARM_MANTLE_CORE=PASS\\n'"
 in
 let kiln_vcs_cmd =
-  "set -eu; nix develop \"%{kiln_dir}\" --command cargo test --locked -p kiln-adapter-mantle -p kiln-adapter-jj -p kiln-adapter-pijul | tee \"%{out_root}/arm-kiln-vcs.log\"; printf 'ARM_KILN_VCS=PASS\\n'"
+  "%{prelude} (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-kiln-vcs.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p kiln-adapter-mantle -p kiln-adapter-jj -p kiln-adapter-pijul); printf 'ARM_KILN_VCS=PASS\\n'"
 in
 let iroh_cas_cmd =
-  "set -eu; nix develop \"%{kiln_dir}\" --command cargo test --locked -p kiln-adapter-iroh -p kiln-workspace-branchfs | tee \"%{out_root}/arm-iroh-cas.log\"; printf 'ARM_IROH_CAS=PASS\\n'"
+  "%{prelude} (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-iroh-cas.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p kiln-adapter-iroh -p kiln-workspace-branchfs); printf 'ARM_IROH_CAS=PASS\\n'"
 in
 let verdict_cmd =
-  "set -eu; for f in \"%{out_root}/kiln-cairn.json\" \"%{out_root}/mantle-cairn.json\" \"%{out_root}/arm-mantle-core.log\" \"%{out_root}/arm-kiln-vcs.log\" \"%{out_root}/arm-iroh-cas.log\"; do test -s \"$f\"; done; printf 'WAVE0_VERDICT=PASS\\nwave=0\\nchange=derive-world-mantle-vcs-core\\n' | tee \"%{out_root}/WAVE0_VERDICT.txt\""
+  "%{prelude} for f in \"$OUT_ROOT/kiln-cairn.json\" \"$OUT_ROOT/mantle-cairn.json\" \"$OUT_ROOT/arm-mantle-core.log\" \"$OUT_ROOT/arm-kiln-vcs.log\" \"$OUT_ROOT/arm-iroh-cas.log\"; do test -s \"$f\"; done; printf 'WAVE0_VERDICT=PASS\\nwave=0\\nchange=derive-world-mantle-vcs-core\\n' > \"$OUT_ROOT/WAVE0_VERDICT.txt\"; cat \"$OUT_ROOT/WAVE0_VERDICT.txt\""
 in
 (
   {
@@ -39,7 +41,7 @@ in
       name = "derive-world-wave0-mantle-vcs",
       description = "Wave 0 foundation DAG for Derive-the-World: verifies upstream Mantle commit-derivation/early-cutoff/attestation crates, Kiln jj/pijul/mantle adapters, and Iroh CAS/BranchFS before gating WAVE0_VERDICT=PASS.",
       created = "2026-12-15T07:52:00+00:00",
-      modified = "2026-12-15T07:52:00+00:00",
+      modified = "2026-12-15T18:22:00+00:00",
     },
     nodes = [
       { id = 0, label = "Preflight Wave 0 Cairn Changes (kiln + mantle)", x = 0, y = 0, input_ports = [{ id = 0, label = "stdin", type_tag = "string" }], output_ports = [{ id = 1, label = "stdout", type_tag = "string" }, { id = 2, label = "stderr", type_tag = "string" }, { id = 3, label = "exit", type_tag = "exitcode" }] },

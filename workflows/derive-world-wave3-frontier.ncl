@@ -11,29 +11,27 @@ let Workflow = S.Workflow in
 let kiln_dir = "/home/brittonr/git/OnixResearch/kiln" in
 let noble_dir = "/home/brittonr/git/noble" in
 let choregraph_dir = "/home/brittonr/git/OnixResearch/choregraph" in
-let campaign_dir = "/home/brittonr/git/OnixResearch/campaign" in
-let chaoscontrol_dir = "/home/brittonr/git/chaoscontrol" in
 let data_lab_dir = "/home/brittonr/git/OnixResearch/data-lab" in
-let env_lab_dir = "/home/brittonr/git/OnixResearch/environment-lab" in
-let inf_lab_dir = "/home/brittonr/git/OnixResearch/inference-lab" in
-let out_root = "/tmp/derive-world/wave3" in
 let make_shell = S.make_shell_in_dir_no_pipe in
 let make_merge = S.make_merge in
 let make_condition = fun id => S.make_verdict_condition id "WAVE3_VERDICT" in
+let prelude =
+  "set -eu; GIT_ROOT=\"${ONIX_GIT_ROOT:-/home/brittonr/git}\"; KILN_DIR=\"$GIT_ROOT/OnixResearch/kiln\"; NOBLE_DIR=\"$GIT_ROOT/noble\"; CHOREGRAPH_DIR=\"$GIT_ROOT/OnixResearch/choregraph\"; CAMPAIGN_DIR=\"$GIT_ROOT/OnixResearch/campaign\"; CHAOS_DIR=\"$GIT_ROOT/chaoscontrol\"; DATA_LAB_DIR=\"$GIT_ROOT/OnixResearch/data-lab\"; ENV_LAB_DIR=\"$GIT_ROOT/OnixResearch/environment-lab\"; INF_LAB_DIR=\"$GIT_ROOT/OnixResearch/inference-lab\"; OUT_ROOT=\"${DERIVE_WORLD_OUT_ROOT:-/tmp/derive-world}/wave3\"; run_logged() { log=\"$1\"; shift; if ! \"$@\" >\"$log\" 2>&1; then tail -n 80 \"$log\" >&2; exit 1; fi; tail -n 10 \"$log\"; };"
+in
 let preflight_cmd =
-  "set -eu; mkdir -p \"%{out_root}\"; for c in derive-world-noble-proof-commits derive-world-campaign-frontier-fod; do cairn change show \"$c\" --root \"%{kiln_dir}\" > \"%{out_root}/$c.json\"; done; printf 'WAVE3_PREFLIGHT=PASS\\n'"
+  "%{prelude} rm -rf \"$OUT_ROOT\"; mkdir -p \"$OUT_ROOT\"; for c in derive-world-noble-proof-commits derive-world-campaign-frontier-fod; do cairn change show \"$c\" --root \"$KILN_DIR\" > \"$OUT_ROOT/$c.json\"; done; printf 'WAVE3_PREFLIGHT=PASS\\n'"
 in
 let noble_proofs_cmd =
-  "set -eu; nix develop \"%{noble_dir}\" --command cargo test --locked -p noble-store-core -p noble-verify-core -p noble-pcc-elf-core | tee \"%{out_root}/arm-noble-proofs.log\"; printf 'ARM_NOBLE_PROOFS=PASS\\n'"
+  "%{prelude} (cd \"$NOBLE_DIR\" && run_logged \"$OUT_ROOT/arm-noble-proofs.log\" nix develop \"$NOBLE_DIR\" --command cargo test --locked -p noble-store-core -p noble-verify-core -p noble-pcc-elf-core); printf 'ARM_NOBLE_PROOFS=PASS\\n'"
 in
 let campaign_chaos_cmd =
-  "set -eu; nix develop \"%{choregraph_dir}\" --command cargo test --locked -p choregraph-core | tee \"%{out_root}/arm-choregraph.log\"; nix develop \"%{campaign_dir}\" --command cargo test --locked --workspace | tee \"%{out_root}/arm-campaign.log\"; nix develop \"%{chaoscontrol_dir}\" --command cargo test --locked --workspace --lib | tee \"%{out_root}/arm-chaoscontrol.log\"; printf 'ARM_CAMPAIGN_CHAOS=PASS\\n'"
+  "%{prelude} (cd \"$CHOREGRAPH_DIR\" && run_logged \"$OUT_ROOT/arm-choregraph.log\" nix develop \"$CHOREGRAPH_DIR\" --command cargo test --locked -p choregraph-core); (cd \"$CAMPAIGN_DIR\" && run_logged \"$OUT_ROOT/arm-campaign.log\" nix develop \"$CAMPAIGN_DIR\" --command cargo test --locked --workspace); (cd \"$CHAOS_DIR\" && run_logged \"$OUT_ROOT/arm-chaoscontrol.log\" nix develop \"$CHAOS_DIR\" --command cargo test --locked --workspace --lib); printf 'ARM_CAMPAIGN_CHAOS=PASS\\n'"
 in
 let labs_fod_cmd =
-  "set -eu; nix develop \"%{data_lab_dir}\" --command cargo test --locked | tee \"%{out_root}/arm-data-lab.log\"; nix develop \"%{env_lab_dir}\" --command cargo test --locked | tee \"%{out_root}/arm-env-lab.log\"; nix develop \"%{inf_lab_dir}\" --command cargo test --locked | tee \"%{out_root}/arm-inf-lab.log\"; printf 'ARM_LABS_FOD=PASS\\n'"
+  "%{prelude} (cd \"$DATA_LAB_DIR\" && run_logged \"$OUT_ROOT/arm-data-lab.log\" nix develop \"$DATA_LAB_DIR\" --command cargo test --locked); (cd \"$ENV_LAB_DIR\" && run_logged \"$OUT_ROOT/arm-env-lab.log\" nix develop \"$ENV_LAB_DIR\" --command cargo test --locked); (cd \"$INF_LAB_DIR\" && run_logged \"$OUT_ROOT/arm-inf-lab.log\" nix develop \"$INF_LAB_DIR\" --command cargo test --locked); printf 'ARM_LABS_FOD=PASS\\n'"
 in
 let verdict_cmd =
-  "set -eu; for f in \"%{out_root}/arm-noble-proofs.log\" \"%{out_root}/arm-choregraph.log\" \"%{out_root}/arm-campaign.log\" \"%{out_root}/arm-chaoscontrol.log\" \"%{out_root}/arm-data-lab.log\" \"%{out_root}/arm-env-lab.log\" \"%{out_root}/arm-inf-lab.log\"; do test -s \"$f\"; done; printf 'WAVE3_VERDICT=PASS\\nwave=3\\narms=3/3\\n' | tee \"%{out_root}/WAVE3_VERDICT.txt\""
+  "%{prelude} for f in \"$OUT_ROOT/arm-noble-proofs.log\" \"$OUT_ROOT/arm-choregraph.log\" \"$OUT_ROOT/arm-campaign.log\" \"$OUT_ROOT/arm-chaoscontrol.log\" \"$OUT_ROOT/arm-data-lab.log\" \"$OUT_ROOT/arm-env-lab.log\" \"$OUT_ROOT/arm-inf-lab.log\"; do test -s \"$f\"; done; printf 'WAVE3_VERDICT=PASS\\nwave=3\\narms=3/3\\n' > \"$OUT_ROOT/WAVE3_VERDICT.txt\"; cat \"$OUT_ROOT/WAVE3_VERDICT.txt\""
 in
 (
   {
@@ -41,7 +39,7 @@ in
       name = "derive-world-wave3-frontier",
       description = "Wave 3 capstone DAG for Derive-the-World: parallel verification of Noble/Vermilion proof-carrying commits, Choregraph/Campaign CAS frontier dedup + ChaosControl schedule rebase, and Data/Environment/Inference Lab curation, qualify-drvcs, and FOD --re-infer contracts.",
       created = "2026-12-15T07:52:00+00:00",
-      modified = "2026-12-15T07:52:00+00:00",
+      modified = "2026-12-15T18:22:00+00:00",
     },
     nodes = [
       { id = 0, label = "Preflight Wave 3 Cairn Changes", x = 0, y = 0, input_ports = [{ id = 0, label = "stdin", type_tag = "string" }], output_ports = [{ id = 1, label = "stdout", type_tag = "string" }, { id = 2, label = "stderr", type_tag = "string" }, { id = 3, label = "exit", type_tag = "exitcode" }] },
@@ -64,9 +62,9 @@ in
     ],
     configs = [
       make_shell 0 kiln_dir preflight_cmd 60,
-      make_shell 1 kiln_dir noble_proofs_cmd 1200,
-      make_shell 2 kiln_dir campaign_chaos_cmd 1200,
-      make_shell 3 kiln_dir labs_fod_cmd 900,
+      make_shell 1 noble_dir noble_proofs_cmd 1200,
+      make_shell 2 choregraph_dir campaign_chaos_cmd 1200,
+      make_shell 3 data_lab_dir labs_fod_cmd 900,
       make_merge 4 ["noble_proofs", "campaign_chaos", "labs_fod"],
       make_shell 5 kiln_dir verdict_cmd 60,
       make_condition 6,

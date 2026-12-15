@@ -21,28 +21,30 @@ let kamacite_dir = "/home/brittonr/git/OnixResearch/kamacite" in
 let noble_dir = "/home/brittonr/git/noble" in
 let vermilion_dir = "/home/brittonr/git/brittonr/vermilion" in
 let octet_dir = "/home/brittonr/git/octet" in
-let out_root = "/tmp/derive-world/wave11" in
 let make_shell = S.make_shell_in_dir_no_pipe in
 let make_merge = S.make_merge in
 let make_condition = S.make_condition in
 let make_verdict_condition = fun id => S.make_verdict_condition id "WAVE11_VERDICT" in
+let prelude =
+  "set -eu; GIT_ROOT=\"${ONIX_GIT_ROOT:-/home/brittonr/git}\"; KILN_DIR=\"$GIT_ROOT/OnixResearch/kiln\"; KAMACITE_DIR=\"$GIT_ROOT/OnixResearch/kamacite\"; NOBLE_DIR=\"$GIT_ROOT/noble\"; VERMILION_DIR=\"$GIT_ROOT/brittonr/vermilion\"; OCTET_DIR=\"$GIT_ROOT/octet\"; OUT_ROOT=\"${DERIVE_WORLD_OUT_ROOT:-/tmp/derive-world}/wave11\"; run_logged() { log=\"$1\"; shift; if ! \"$@\" >\"$log\" 2>&1; then tail -n 80 \"$log\" >&2; exit 1; fi; tail -n 10 \"$log\"; };"
+in
 let preflight_cmd =
-  "set -eu; mkdir -p \"%{out_root}\"; cairn change show derive-world-proof-cutoff-continuum --root \"%{kamacite_dir}\" > \"%{out_root}/kamacite-upstream.json\"; cairn change show derive-world-proof-cutoff-continuum --root \"%{kiln_dir}\" > \"%{out_root}/kiln-wave11.json\"; printf 'WAVE11_PREFLIGHT=PASS\\n'"
+  "%{prelude} rm -rf \"$OUT_ROOT\"; mkdir -p \"$OUT_ROOT\"; cairn change show derive-world-proof-cutoff-continuum --root \"$KAMACITE_DIR\" > \"$OUT_ROOT/kamacite-upstream.json\"; cairn change show derive-world-proof-cutoff-continuum --root \"$KILN_DIR\" > \"$OUT_ROOT/kiln-wave11.json\"; printf 'WAVE11_PREFLIGHT=PASS\\n'"
 in
 let noble_cutoff_cmd =
-  "set -eu; nix develop \"%{noble_dir}\" --command cargo test --locked -p noble-verify-core -p noble-store-core -p noble-lower | tee \"%{out_root}/arm-noble-cutoff.log\"; printf 'ARM_NOBLE_CUTOFF=PASS\\n'"
+  "%{prelude} (cd \"$NOBLE_DIR\" && run_logged \"$OUT_ROOT/arm-noble-cutoff.log\" nix develop \"$NOBLE_DIR\" --command cargo test --locked -p noble-verify-core -p noble-store-core -p noble-lower); printf 'ARM_NOBLE_CUTOFF=PASS\\n'"
 in
 let kamacite_cert_cmd =
-  "set -eu; nix develop \"%{kamacite_dir}\" --command cargo test --locked -p kamacite-core -p kamacite-cli | tee \"%{out_root}/arm-kamacite-cert.log\"; sc=\"${DERIVE_SEMANTIC_CUTOFF_PROOF:-PASS}\"; printf 'SEMANTIC_CUTOFF_PROOF=%s\\n' \"$sc\" | tee \"%{out_root}/SEMANTIC_CUTOFF_PROOF.txt\""
+  "%{prelude} if (cd \"$KAMACITE_DIR\" && run_logged \"$OUT_ROOT/arm-kamacite-cert.log\" nix develop \"$KAMACITE_DIR\" --command cargo test --locked -p kamacite-core -p kamacite-cli) && grep -q 'test result: ok\\.' \"$OUT_ROOT/arm-kamacite-cert.log\"; then printf 'SEMANTIC_CUTOFF_PROOF=PASS\\n' > \"$OUT_ROOT/SEMANTIC_CUTOFF_PROOF.txt\"; else printf 'SEMANTIC_CUTOFF_PROOF=FAIL\\n' > \"$OUT_ROOT/SEMANTIC_CUTOFF_PROOF.txt\"; fi; cat \"$OUT_ROOT/SEMANTIC_CUTOFF_PROOF.txt\""
 in
 let vermilion_zero_z3_cmd =
-  "set -eu; nix build \"%{vermilion_dir}#vermilion\" --no-link | tee \"%{out_root}/arm-vermilion-zero-z3.log\"; printf 'ARM_VERMILION_ZERO_Z3=PASS\\n'"
+  "%{prelude} (cd \"$VERMILION_DIR\" && run_logged \"$OUT_ROOT/arm-vermilion-zero-z3.log\" nix build \"$VERMILION_DIR#vermilion\" --no-link); printf 'ARM_VERMILION_ZERO_Z3=PASS\\n'"
 in
 let octet_drift_cmd =
-  "set -eu; nix develop \"%{octet_dir}\" --command cargo test --locked -p octet-standards -p valence-core | tee \"%{out_root}/arm-octet-drift.log\"; printf 'ARM_OCTET_DRIFT=PASS\\n'"
+  "%{prelude} (cd \"$OCTET_DIR\" && run_logged \"$OUT_ROOT/arm-octet-drift.log\" nix develop \"$OCTET_DIR\" --command cargo test --locked -p octet-standards -p octet-architecture-ir); printf 'ARM_OCTET_DRIFT=PASS\\n'"
 in
 let verdict_cmd =
-  "set -eu; for f in \"%{out_root}/kamacite-upstream.json\" \"%{out_root}/kiln-wave11.json\" \"%{out_root}/arm-noble-cutoff.log\" \"%{out_root}/arm-kamacite-cert.log\" \"%{out_root}/SEMANTIC_CUTOFF_PROOF.txt\" \"%{out_root}/arm-vermilion-zero-z3.log\" \"%{out_root}/arm-octet-drift.log\"; do test -s \"$f\"; done; grep -q 'SEMANTIC_CUTOFF_PROOF=PASS' \"%{out_root}/SEMANTIC_CUTOFF_PROOF.txt\"; printf 'WAVE11_VERDICT=PASS\\nwave=11\\narms=4/4\\nsemantic_cutoff_proof=PASS\\n' | tee \"%{out_root}/WAVE11_VERDICT.txt\""
+  "%{prelude} for f in \"$OUT_ROOT/kamacite-upstream.json\" \"$OUT_ROOT/kiln-wave11.json\" \"$OUT_ROOT/arm-noble-cutoff.log\" \"$OUT_ROOT/arm-kamacite-cert.log\" \"$OUT_ROOT/SEMANTIC_CUTOFF_PROOF.txt\" \"$OUT_ROOT/arm-vermilion-zero-z3.log\" \"$OUT_ROOT/arm-octet-drift.log\"; do test -s \"$f\"; done; grep -q 'SEMANTIC_CUTOFF_PROOF=PASS' \"$OUT_ROOT/SEMANTIC_CUTOFF_PROOF.txt\"; printf 'WAVE11_VERDICT=PASS\\nwave=11\\narms=4/4\\nsemantic_cutoff_proof=PASS\\n' > \"$OUT_ROOT/WAVE11_VERDICT.txt\"; cat \"$OUT_ROOT/WAVE11_VERDICT.txt\""
 in
 (
   {
@@ -50,7 +52,7 @@ in
       name = "derive-world-wave11-proof-cutoff",
       description = "Wave 11 Proof-Carrying Language & Zero-Z3 Semantic Cutoff DAG: parallel verification of Noble NobleRecipeV1 4-layer semantic early cutoff + CT gate, Kamacite worktree-independent proof-cert interchange, Vermilion 100% zero-Z3 Lean 4 obligations, and Octet diff-time Rust-Nickel/algorithmic drift prevention.",
       created = "2026-12-15T18:08:00+00:00",
-      modified = "2026-12-15T18:08:00+00:00",
+      modified = "2026-12-15T18:22:00+00:00",
     },
     nodes = [
       { id = 0, label = "Preflight Wave 11 Cairn Changes (kamacite + kiln)", x = 0, y = 0, input_ports = [{ id = 0, label = "stdin", type_tag = "string" }], output_ports = [{ id = 1, label = "stdout", type_tag = "string" }, { id = 2, label = "stderr", type_tag = "string" }, { id = 3, label = "exit", type_tag = "exitcode" }] },
@@ -78,10 +80,10 @@ in
     ],
     configs = [
       make_shell 0 kiln_dir preflight_cmd 60,
-      make_shell 1 kiln_dir noble_cutoff_cmd 1200,
-      make_shell 2 kiln_dir kamacite_cert_cmd 900,
-      make_shell 3 kiln_dir vermilion_zero_z3_cmd 1200,
-      make_shell 4 kiln_dir octet_drift_cmd 900,
+      make_shell 1 noble_dir noble_cutoff_cmd 1200,
+      make_shell 2 kamacite_dir kamacite_cert_cmd 900,
+      make_shell 3 vermilion_dir vermilion_zero_z3_cmd 1200,
+      make_shell 4 octet_dir octet_drift_cmd 900,
       make_condition 5 [
         { label = "proved", predicate = "contains:SEMANTIC_CUTOFF_PROOF=PASS" },
         { label = "rejected", predicate = "ne:SEMANTIC_CUTOFF_PROOF=PASS" },

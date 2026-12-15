@@ -196,7 +196,7 @@
       agent_session = session,
     },
 
-  make_subworkflow = fun id name =>
+  make_subworkflow_with_output = fun id name child_out =>
     base_node_config
     & {
       node_id = id,
@@ -205,6 +205,12 @@
       runtime_key = "default",
       subworkflow_name = name,
       subworkflow_input_mappings = [{ parent_input = "input", child_input = "stdin" }],
-      subworkflow_output_mappings = [{ child_output = "stdout", parent_output = "result" }],
+      subworkflow_output_mappings = [{ child_output = child_out, parent_output = "result" }],
     },
+
+  make_subworkflow = fun id name =>
+    make_subworkflow_with_output id name "stdout",
+
+  make_subworkflow_verdict = fun id name =>
+    make_subworkflow_with_output id name "pass",
 }
