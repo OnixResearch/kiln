@@ -1,0 +1,18 @@
+{
+  "depends_on": [
+    "derive-world-aspen-silicon-to-world",
+    "derive-world-chaoscontrol-hypervisor",
+    "derive-world-kiln-autonomous-factory",
+    "derive-world-onixos-intent-recipes",
+    "derive-world-proof-cutoff-continuum"
+  ],
+  "groups": [
+    "derive-world",
+    "wave-12"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

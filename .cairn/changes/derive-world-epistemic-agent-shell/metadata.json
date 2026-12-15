@@ -1,0 +1,18 @@
+{
+  "depends_on": [
+    "derive-world-aspen-silicon-to-world",
+    "derive-world-chaoscontrol-hypervisor",
+    "derive-world-mneme-functional-vaults",
+    "derive-world-proof-cutoff-continuum",
+    "derive-world-vein-convergence"
+  ],
+  "groups": [
+    "derive-world",
+    "wave-13"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

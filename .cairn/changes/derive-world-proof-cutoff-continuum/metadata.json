@@ -1,0 +1,17 @@
+{
+  "depends_on": [
+    "derive-world-chaoscontrol-hypervisor",
+    "derive-world-mantle-hyperstore",
+    "derive-world-noble-proof-commits",
+    "derive-world-vein-convergence"
+  ],
+  "groups": [
+    "derive-world",
+    "wave-11"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

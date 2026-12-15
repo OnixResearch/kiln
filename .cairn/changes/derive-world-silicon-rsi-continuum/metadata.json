@@ -1,0 +1,16 @@
+{
+  "depends_on": [
+    "derive-world-epistemic-agent-shell",
+    "derive-world-multi-kernel-os-fleet",
+    "derive-world-proof-cutoff-continuum"
+  ],
+  "groups": [
+    "derive-world",
+    "wave-14"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}
