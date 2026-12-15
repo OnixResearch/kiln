@@ -306,7 +306,7 @@ fn branch(value: &str) -> bool {
 }
 
 fn bounded_name(value: &str) -> bool {
-    !value.is_empty() && value.len() <= MAX_NAME_BYTES && !value.chars().any(char::is_control)
+    kiln_types::bounded_text(value, MAX_NAME_BYTES)
 }
 
 fn commit(value: &str) -> bool {

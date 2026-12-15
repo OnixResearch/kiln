@@ -555,23 +555,32 @@ pub fn admit_checkpoint(
         }
     }
     let mut bytes = Vec::new();
+    let push_field = |bytes: &mut Vec<u8>, value: &str| {
+        crate::push_framed_field(
+            bytes,
+            value,
+            "handoff_encoding",
+            "handoff.manifest",
+            "handoff field exceeds its encoding bound",
+        )
+    };
     for value in [
         CHECKPOINT_SCHEMA,
         manifest.session.as_str(),
         manifest.vm.as_str(),
         manifest.work.as_str(),
     ] {
-        push(&mut bytes, value)?;
+        push_field(&mut bytes, value)?;
     }
     bytes.extend_from_slice(&manifest.work_revision.to_be_bytes());
-    push(&mut bytes, manifest.attempt.as_str())?;
+    push_field(&mut bytes, manifest.attempt.as_str())?;
     bytes.extend_from_slice(&manifest.fence.to_be_bytes());
-    push(&mut bytes, manifest.execution.as_str())?;
+    push_field(&mut bytes, manifest.execution.as_str())?;
     for placement in [&manifest.source, &manifest.target] {
-        push(&mut bytes, &placement.host)?;
+        push_field(&mut bytes, &placement.host)?;
         bytes.extend_from_slice(&placement.generation.to_be_bytes());
     }
-    push(&mut bytes, manifest.operation.as_str())?;
+    push_field(&mut bytes, manifest.operation.as_str())?;
     for identity in [
         &manifest.profile.image,
         &manifest.profile.kernel,
@@ -581,7 +590,7 @@ pub fn admit_checkpoint(
         &manifest.profile.devices,
         &manifest.profile.memory_backing,
     ] {
-        push(&mut bytes, identity.as_str())?;
+        push_field(&mut bytes, identity.as_str())?;
     }
     bytes.extend_from_slice(&manifest.disk_generation.to_be_bytes());
     for object in [
@@ -590,7 +599,7 @@ pub fn admit_checkpoint(
         &manifest.objects.disk,
         &manifest.objects.workspace,
     ] {
-        push(&mut bytes, object.as_str())?;
+        push_field(&mut bytes, object.as_str())?;
     }
     ContentId::from_blake3_hex(blake3::hash(&bytes).to_hex().to_string())
 }
@@ -615,19 +624,6 @@ fn validate_target(source: &Placement, target: &Placement) -> Result<(), Diagnos
             "target must be another host with a higher placement generation",
         ));
     }
-    Ok(())
-}
-
-fn push(bytes: &mut Vec<u8>, value: &str) -> Result<(), Diagnostic> {
-    let length = u32::try_from(value.len()).map_err(|_| {
-        refusal(
-            "handoff_encoding",
-            "handoff.manifest",
-            "handoff field exceeds its encoding bound",
-        )
-    })?;
-    bytes.extend_from_slice(&length.to_be_bytes());
-    bytes.extend_from_slice(value.as_bytes());
     Ok(())
 }
 

@@ -530,9 +530,5 @@ fn is_uuid_like(value: &str) -> bool {
 use crate::types::bounded_ascii_token as admit_scope_token;
 
 fn admit_field(value: &str, maximum: usize) -> bool {
-    !value.is_empty()
-        && value.len() <= maximum
-        && value.trim() == value
-        && value.is_ascii()
-        && !value.bytes().any(|byte| byte.is_ascii_control())
+    crate::types::bounded_trimmed_printable_ascii(value, maximum)
 }

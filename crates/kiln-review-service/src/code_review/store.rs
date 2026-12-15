@@ -41,26 +41,13 @@ pub(super) struct Journal {
 }
 
 fn private_file(path: &Path) -> Result<File, String> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|_| "review private file unavailable")?;
-    let metadata = file
-        .metadata()
-        .map_err(|_| "review file metadata unavailable")?;
-    if !metadata.is_file()
-        || metadata.nlink() != 1
-        || metadata.uid() != nix::unistd::geteuid().as_raw()
-        || metadata.mode() & 0o777 != 0o600
-    {
-        return Err("review file must be owned private regular file".into());
-    }
-    Ok(file)
+    crate::support::open_private_owned_file(
+        path,
+        libc::O_CLOEXEC,
+        "review private file unavailable",
+        "review file metadata unavailable",
+        "review file must be owned private regular file",
+    )
 }
 
 pub(super) fn preflight(path: &Path) -> Result<(), String> {

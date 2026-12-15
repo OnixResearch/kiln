@@ -7,12 +7,40 @@ use std::time::Duration;
 
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
 use serde::de::DeserializeOwned;
+use zeroize::Zeroizing;
 
 use crate::secret::ResolvedSecret;
 use crate::status::BoundedGithubResolver;
 use crate::{domain, infrastructure};
 
 pub(crate) const GITHUB_API_ORIGIN: &str = "https://api.github.com";
+pub(crate) const GITHUB_API_VERSION: &str = "2022-11-28";
+
+pub(crate) fn build_request(
+    agent: &ureq::Agent,
+    endpoint: &str,
+    token: &ResolvedSecret,
+    method: &str,
+    path: &str,
+) -> PortResult<ureq::Request> {
+    let authorization = Zeroizing::new(format!("Bearer {}", token.as_str()?));
+    Ok(agent
+        .request(method, &format!("{endpoint}{path}"))
+        .set("Authorization", &authorization)
+        .set("Accept", "application/vnd.github+json")
+        .set("X-GitHub-Api-Version", GITHUB_API_VERSION)
+        .set("User-Agent", "kiln-github-adapter"))
+}
+
+#[cfg(test)]
+pub(crate) fn format_outcome_label<T>(result: &PortResult<T>) -> String {
+    match result {
+        Ok(_) => "ok".to_string(),
+        Err(PortFailure::Domain(diagnostic)) => format!("refused:{}", diagnostic.code),
+        Err(PortFailure::Unknown(failure)) => format!("unknown:{}", failure.code),
+        Err(other) => format!("{other:?}"),
+    }
+}
 
 /// Diagnostic labels for constructing one GitHub HTTP client.
 pub(crate) struct HttpClientSpec {
@@ -270,34 +298,11 @@ pub(crate) fn percent_encode(value: &str) -> String {
 }
 
 pub(crate) fn format_rfc3339_utc(ms: u64, code: &str, field: &str) -> PortResult<String> {
-    let seconds = i64::try_from(ms / 1_000)
-        .map_err(|_| domain(code, field, "poll timestamp exceeds its supported range"))?;
-    let days = seconds.div_euclid(86_400);
-    let rem = seconds.rem_euclid(86_400);
-    // Howard Hinnant's civil-from-days, admitted for 1970..9999.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    if month <= 2 {
-        year += 1;
-    }
-    if !(1970..=9999).contains(&year) {
-        return Err(domain(
-            code,
-            field,
-            "poll timestamp is outside the supported range",
-        ));
-    }
-    let hour = rem / 3_600;
-    let minute = (rem % 3_600) / 60;
-    let second = rem % 60;
-    Ok(format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
-    ))
+    kiln_forge_shell::format_rfc3339_utc_ms(
+        ms,
+        code,
+        field,
+        "poll timestamp exceeds its supported range",
+        "poll timestamp is outside the supported range",
+    )
 }

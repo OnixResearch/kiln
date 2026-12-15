@@ -238,9 +238,7 @@ pub(crate) fn valid_commit_sha(value: &str) -> bool {
         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-pub(crate) fn valid_body_text(value: &str, max_bytes: usize) -> bool {
-    !value.trim().is_empty() && value.len() <= max_bytes && !value.contains('\0')
-}
+pub(crate) use crate::types::bounded_nonblank_no_nul as valid_body_text;
 
 /// Truncate `text` to at most `max_bytes` on a UTF-8 character boundary,
 /// appending `...` when truncated, so synthesized board summaries cannot

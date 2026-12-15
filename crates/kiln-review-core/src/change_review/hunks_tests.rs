@@ -133,28 +133,6 @@ fn mark_review_target(
     send(state, facts, actor, command)
 }
 
-fn mark_file(
-    state: &mut ReviewState,
-    facts: &mut Facts,
-    actor: &str,
-    revision: &str,
-    file: &str,
-    reviewed: bool,
-) -> ReviewResult<()> {
-    mark_review_target(state, facts, actor, revision, file, None, reviewed)
-}
-
-fn mark_hunk(
-    state: &mut ReviewState,
-    facts: &mut Facts,
-    actor: &str,
-    file: &str,
-    digest: &str,
-    reviewed: bool,
-) -> ReviewResult<()> {
-    mark_review_target(state, facts, actor, "c-r1", file, Some(digest), reviewed)
-}
-
 fn viewed(state: &ReviewState, actor: &str) -> Vec<(String, String, String)> {
     state
         .changes
@@ -177,7 +155,7 @@ fn file_mark_all_writes_hunk_markers_and_hunk_toggles_are_private() -> ReviewRes
     let (mut state, mut facts) = change_state()?;
     facts.hunks = hunks(&[("a.rs", "a1"), ("a.rs", "a2"), ("b.rs", "b1")]);
     let checklist_before = checklist(&state, "c", &facts)?;
-    mark_file(&mut state, &mut facts, "bob", "c-r1", "a.rs", true)?;
+    mark_review_target(&mut state, &mut facts, "bob", "c-r1", "a.rs", None, true)?;
     assert_eq!(
         viewed(&state, "bob"),
         vec![
@@ -201,15 +179,31 @@ fn file_mark_all_writes_hunk_markers_and_hunk_toggles_are_private() -> ReviewRes
         "no legacy file markers are written"
     );
     // Unmark one hunk, then mark it again without duplicating.
-    mark_hunk(&mut state, &mut facts, "bob", "a.rs", "a2", false)?;
+    mark_review_target(
+        &mut state,
+        &mut facts,
+        "bob",
+        "c-r1",
+        "a.rs",
+        Some("a2"),
+        false,
+    )?;
     assert_eq!(
         viewed(&state, "bob"),
         vec![("c-r1".into(), "a.rs".into(), "a1".into())]
     );
-    mark_hunk(&mut state, &mut facts, "bob", "a.rs", "a1", true)?;
+    mark_review_target(
+        &mut state,
+        &mut facts,
+        "bob",
+        "c-r1",
+        "a.rs",
+        Some("a1"),
+        true,
+    )?;
     assert_eq!(viewed(&state, "bob").len(), 1);
     // Unmarking the file removes every hunk marker of that file.
-    mark_file(&mut state, &mut facts, "bob", "c-r1", "a.rs", false)?;
+    mark_review_target(&mut state, &mut facts, "bob", "c-r1", "a.rs", None, false)?;
     assert!(viewed(&state, "bob").is_empty());
     Ok(())
 }
@@ -220,36 +214,51 @@ fn hunk_marks_fail_closed_without_facts_or_for_unknown_hunks() -> ReviewResult<(
     let (mut state, mut facts) = change_state()?;
     let before = state.clone();
     assert_eq!(
-        fail_code(mark_file(
-            &mut state, &mut facts, "bob", "c-r1", "a.rs", true
+        fail_code(mark_review_target(
+            &mut state, &mut facts, "bob", "c-r1", "a.rs", None, true
         )),
         "hunks_unavailable"
     );
     facts.hunks = hunks(&[("a.rs", "a1")]);
     assert_eq!(
-        fail_code(mark_hunk(
-            &mut state, &mut facts, "bob", "a.rs", "forged", true
-        )),
-        "invalid_hunk"
-    );
-    assert_eq!(
-        fail_code(mark_hunk(&mut state, &mut facts, "bob", "b.rs", "a1", true)),
-        "invalid_file"
-    );
-    assert_eq!(
-        fail_code(mark_file(
+        fail_code(mark_review_target(
             &mut state,
             &mut facts,
             "bob",
             "c-r1",
-            "missing.rs",
+            "a.rs",
+            Some("forged"),
+            true
+        )),
+        "invalid_hunk"
+    );
+    assert_eq!(
+        fail_code(mark_review_target(
+            &mut state,
+            &mut facts,
+            "bob",
+            "c-r1",
+            "b.rs",
+            Some("a1"),
             true
         )),
         "invalid_file"
     );
     assert_eq!(
-        fail_code(mark_file(
-            &mut state, &mut facts, "bob", "stale", "a.rs", true
+        fail_code(mark_review_target(
+            &mut state,
+            &mut facts,
+            "bob",
+            "c-r1",
+            "missing.rs",
+            None,
+            true
+        )),
+        "invalid_file"
+    );
+    assert_eq!(
+        fail_code(mark_review_target(
+            &mut state, &mut facts, "bob", "stale", "a.rs", None, true
         )),
         "stale_revision"
     );
@@ -263,9 +272,17 @@ fn upload_carries_forward_only_unchanged_hunks_per_principal() -> ReviewResult<(
     let (mut state, mut facts) = change_state()?;
     // a1 unchanged, a2 edited, b1 moved with an edit; carol viewed only a2.
     facts.hunks = hunks(&[("a.rs", "a1"), ("a.rs", "a2"), ("b.rs", "b1")]);
-    mark_file(&mut state, &mut facts, "bob", "c-r1", "a.rs", true)?;
-    mark_file(&mut state, &mut facts, "bob", "c-r1", "b.rs", true)?;
-    mark_hunk(&mut state, &mut facts, "carol", "a.rs", "a2", true)?;
+    mark_review_target(&mut state, &mut facts, "bob", "c-r1", "a.rs", None, true)?;
+    mark_review_target(&mut state, &mut facts, "bob", "c-r1", "b.rs", None, true)?;
+    mark_review_target(
+        &mut state,
+        &mut facts,
+        "carol",
+        "c-r1",
+        "a.rs",
+        Some("a2"),
+        true,
+    )?;
     if let Some(source) = facts.source.as_mut() {
         source.commit = "commit-2".into();
     }
@@ -370,7 +387,15 @@ fn unmarking_one_hunk_of_a_legacy_file_marker_keeps_the_others() -> ReviewResult
         message: String::new(),
     })?;
     facts.hunks = hunks(&[("a.rs", "a1"), ("a.rs", "a2")]);
-    mark_hunk(&mut state, &mut facts, "bob", "a.rs", "a1", false)?;
+    mark_review_target(
+        &mut state,
+        &mut facts,
+        "bob",
+        "c-r1",
+        "a.rs",
+        Some("a1"),
+        false,
+    )?;
     let change = state.changes.get("c").ok_or_else(|| ReviewError {
         code: "missing".into(),
         message: String::new(),

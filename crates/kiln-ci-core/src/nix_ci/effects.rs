@@ -427,7 +427,8 @@ fn validate_surface_map(
             });
         }
         for secret in forbidden_values {
-            if !secret.is_empty() && (value.contains(secret.as_str()) || key.contains(secret.as_str()))
+            if !secret.is_empty()
+                && (value.contains(secret.as_str()) || key.contains(secret.as_str()))
             {
                 return Err(EffectDenial::SecretLeakDetected {
                     surface,
@@ -560,7 +561,9 @@ fn verify_source_and_policy(request: &EffectAuthorizationRequest) -> Result<Stri
     Ok(canonical_ref)
 }
 
-fn verify_approval(request: &EffectAuthorizationRequest) -> Result<Option<ContentId>, EffectDenial> {
+fn verify_approval(
+    request: &EffectAuthorizationRequest,
+) -> Result<Option<ContentId>, EffectDenial> {
     if request.policy.approval_required && request.approval.is_none() {
         return Err(EffectDenial::ApprovalRequired);
     }
@@ -785,8 +788,8 @@ fn derive_operation_id(
         parts.push(lease.resource.as_bytes());
         parts.push(lease.lease_identity.as_str().as_bytes());
     }
-    let encoded =
-        encode_framed_parts(AUTHORIZED_EFFECT_DOMAIN, &parts).map_err(EffectDenial::InvalidRequest)?;
+    let encoded = encode_framed_parts(AUTHORIZED_EFFECT_DOMAIN, &parts)
+        .map_err(EffectDenial::InvalidRequest)?;
     ContentId::from_blake3_hex(blake3::hash(&encoded).to_hex().to_string())
         .map_err(EffectDenial::InvalidRequest)
 }

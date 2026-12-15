@@ -179,13 +179,7 @@ fn valid_relative_file(path: &str) -> bool {
 }
 
 fn valid_lock_name(lock_name: &str) -> bool {
-    !lock_name.is_empty()
-        && lock_name.len() <= MAX_LOCK_NAME_BYTES
-        && lock_name.bytes().all(|byte| byte.is_ascii_graphic())
-        && !lock_name.contains('\\')
-        && lock_name
-            .split('/')
-            .all(|segment| !matches!(segment, "" | "." | ".."))
+    crate::types::is_valid_ascii_slash_path(lock_name, MAX_LOCK_NAME_BYTES)
 }
 
 fn validate_branch_patterns(field: &str, patterns: &[String]) -> CoreResult<()> {

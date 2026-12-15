@@ -12,13 +12,13 @@ use std::error::Error;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use git2::{Oid, Repository, Signature, Time};
+use git2::Repository;
 use kiln_ci_core::build::{
     BuildCacheKind, BuildEffectPlan, BuildEvaluationObservation, BuildEvaluationOutcome,
     BuildProductObservation, BuildStoreObjectObservation,
 };
-use kiln_review_core::change_review::CiFact;
 use kiln_ci_core::preview::PreviewDescriptor;
+use kiln_review_core::change_review::CiFact;
 use kiln_types::{
     Alias, AttemptId, CandidateId, ContentId, EffectId, PipelineRevisionId, ProviderProfileId,
 };
@@ -26,8 +26,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::{Profile, RequestContext, Workspace};
-use crate::support::{ApiResponse, PreviewBuildEvidence, Role};
 use crate::preview::observation;
+use crate::support::{ApiResponse, PreviewBuildEvidence, Role};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 const ALICE: &str = "local:author";
@@ -70,25 +70,7 @@ fn frozen(name: &str) -> Result<Value> {
     )?)?)
 }
 
-fn commit(
-    repository: &Repository,
-    parent: Option<Oid>,
-    files: &[(String, Vec<u8>)],
-) -> Result<Oid> {
-    let mut builder = repository.treebuilder(None)?;
-    for (path, bytes) in files {
-        builder.insert(path, repository.blob(bytes)?, 0o100644)?;
-    }
-    let tree = repository.find_tree(builder.write()?)?;
-    let signature = Signature::new(
-        "Fixture",
-        "fixture@example.invalid",
-        &Time::new(1_700_000_000, 0),
-    )?;
-    let parent = parent.map(|id| repository.find_commit(id)).transpose()?;
-    let parents: Vec<_> = parent.iter().collect();
-    Ok(repository.commit(None, &signature, &signature, "fixture", &tree, &parents)?)
-}
+use super::test_support::commit_fixture as commit;
 
 /// An admitted descriptor for `revision`, invoked with `arguments`.
 fn descriptor(
@@ -194,7 +176,7 @@ impl Fixture {
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700))?;
         let path = temp.path().join("review.git");
         let repository = Repository::init_bare(&path)?;
-        let base = commit(&repository, None, &[])?;
+        let base = commit::<&str, &[u8]>(&repository, None, &[])?;
         let baseline = commit(&repository, Some(base), &side("baseline")?)?;
         let candidate = commit(&repository, Some(baseline), &side("candidate")?)?;
         repository.reference(MAIN, base, false, "fixture")?;

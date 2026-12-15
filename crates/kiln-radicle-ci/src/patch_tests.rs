@@ -48,7 +48,12 @@ fn executable(path: &Path, body: &str) -> Executable {
     let nu = resolve_path_tool("nu");
     let tmp = path.with_extension("tmp");
     let mut child = std::process::Command::new(&nu)
-        .args(["--no-config-file", "--stdin", "-c", "save -r -f $env.FIXTURE_OUT"])
+        .args([
+            "--no-config-file",
+            "--stdin",
+            "-c",
+            "save -r -f $env.FIXTURE_OUT",
+        ])
         .env("FIXTURE_OUT", &tmp)
         .stdin(std::process::Stdio::piped())
         .spawn()

@@ -118,25 +118,12 @@ impl EngineBundle {
                 return Err("preview_engine_exhausted".into());
             }
         }
-        struct HashWriter(blake3::Hasher);
-        impl std::io::Write for HashWriter {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.update(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut writer = HashWriter(blake3::Hasher::new());
-        writer.0.update(b"kiln.preview.trynix-engine.v1\0");
-        serde_json::to_writer(&mut writer, &manifest).map_err(|e| e.to_string())?;
-        let hash = writer.0;
+        let identity = super::hash_json_with_domain(b"kiln.preview.trynix-engine.v1\0", &manifest)?;
         let bundle = Self {
             root: root
                 .canonicalize()
                 .map_err(|_| "preview_engine_unavailable")?,
-            identity: hash.finalize().to_hex().to_string(),
+            identity,
             manifest,
         };
         for file in &bundle.manifest.files {

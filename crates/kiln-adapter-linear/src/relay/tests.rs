@@ -54,18 +54,20 @@ fn lookup_ok() -> kiln_provider_api::PortResult<Vec<u8>> {
     .unwrap_or_else(|_| unreachable!()))
 }
 
+fn graphql_ok(payload: serde_json::Value) -> kiln_provider_api::PortResult<Vec<u8>> {
+    Ok(serde_json::to_vec(&payload).unwrap_or_else(|_| unreachable!()))
+}
+
 fn update_ok() -> kiln_provider_api::PortResult<Vec<u8>> {
-    Ok(serde_json::to_vec(&serde_json::json!({
+    graphql_ok(serde_json::json!({
         "data": { "issueUpdate": { "success": true, "issue": { "id": "uuid-eng-123", "identifier": "ENG-123" } } }
     }))
-    .unwrap_or_else(|_| unreachable!()))
 }
 
 fn comment_ok(id: &str) -> kiln_provider_api::PortResult<Vec<u8>> {
-    Ok(serde_json::to_vec(&serde_json::json!({
+    graphql_ok(serde_json::json!({
         "data": { "commentCreate": { "success": true, "comment": { "id": id } } }
     }))
-    .unwrap_or_else(|_| unreachable!()))
 }
 
 fn assert_mirrored(

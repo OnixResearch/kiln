@@ -9,13 +9,13 @@ use bounded_exec::{
 use kiln_adapter_radicle::job::{
     JobDispatch, JobPlan, JobState, RadicleJobProfile, RadicleJobShell,
 };
-use kiln_types::{ContentId, ExternalRef, RunId};
 use kiln_ci_core::untrusted::{
     APPROVER_AUTHORITY, ApproveUntrustedRun, UntrustedApproval, UntrustedProvenance,
     UntrustedReason,
 };
 use kiln_onixos_pilot::{JournalLock, MAX_CONFIG_BYTES, load_json, publish_new};
 use kiln_provider_api::{TriggerEventKind, TriggerRequest};
+use kiln_types::{ContentId, ExternalRef, RunId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -163,12 +163,6 @@ fn label(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
-fn oid(value: &str) -> bool {
-    value.len() == 40
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
 
 impl PatchProfile {
     #[cfg(feature = "native-fixtures")]
@@ -288,7 +282,7 @@ impl PatchProfile {
             .ok_or("patch event has no patch id")?;
         if patch.provider_namespace.as_str() != "radicle"
             || patch.native_kind.as_str() != "patch"
-            || !oid(patch.native_id.as_str())
+            || !kiln_types::is_hex40(patch.native_id.as_str())
         {
             return Err("invalid native patch identity".into());
         }
@@ -299,9 +293,9 @@ impl PatchProfile {
             .rev()
             .find(|r| r.head == trigger.after.native_id.as_str())
             .ok_or("event oid is absent from reduced patch revisions")?;
-        if !oid(&revision.id)
-            || !oid(&revision.base)
-            || !oid(&revision.head)
+        if !kiln_types::is_hex40(&revision.id)
+            || !kiln_types::is_hex40(&revision.base)
+            || !kiln_types::is_hex40(&revision.head)
             || revision.signed_source.is_none()
         {
             return Err(

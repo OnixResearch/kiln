@@ -42,10 +42,7 @@ fn parse_wake_campaign_id(target: &str) -> Result<String, super::super::Admissio
 
 fn parse_wake_body(
     raw: &[u8],
-) -> Result<
-    (WakeBody, kiln_impl_core::continuation::WakeKind),
-    super::super::AdmissionFailure,
-> {
+) -> Result<(WakeBody, kiln_impl_core::continuation::WakeKind), super::super::AdmissionFailure> {
     let body: WakeBody = serde_json::from_slice(raw).map_err(|_| (400, "campaign_wake_invalid"))?;
     let kind = kiln_impl_core::continuation::WakeKind::parse(&body.kind)
         .map_err(|_| (400, "campaign_wake_kind_invalid"))?;

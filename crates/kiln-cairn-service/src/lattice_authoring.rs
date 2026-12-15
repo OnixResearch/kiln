@@ -209,7 +209,7 @@ fn project(pin: ExportPin, bytes: &[u8]) -> Result<(Revision, Vec<Vec<u8>>, usiz
 }
 
 fn display_name(value: &str) -> bool {
-    !value.trim().is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
+    kiln_types::bounded_nonblank_text(value, 128)
 }
 
 fn member_path(value: &str) -> bool {

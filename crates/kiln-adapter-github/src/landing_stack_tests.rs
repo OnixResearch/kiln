@@ -18,11 +18,6 @@ const OTHER: char = '9';
 
 type Response = (&'static str, String);
 
-fn git(kind: &str, character: char) -> ExternalRef {
-    ExternalRef::new("git", kind, &character.to_string().repeat(40))
-        .unwrap_or_else(|_| unreachable!())
-}
-
 fn github(kind: &str, number: u64) -> ExternalRef {
     ExternalRef::new("github", kind, &format!("octocat/hello-world#{number}"))
         .unwrap_or_else(|_| unreachable!())
@@ -35,12 +30,16 @@ fn content(character: char) -> ContentId {
 fn stack() -> (StackPlan, StackPublication) {
     let work = content('1');
     let attempt = content('2');
+    let git_ref = |kind: &str, character: char| {
+        ExternalRef::new("git", kind, &character.to_string().repeat(40))
+            .unwrap_or_else(|_| unreachable!())
+    };
     let layer = |position: u32, candidate: char, tree: char, parent: char, base_branch: String| {
         StackLayerPlan {
             position,
-            candidate: git("commit", candidate),
-            tree: git("tree", tree),
-            parent: git("commit", parent),
+            candidate: git_ref("commit", candidate),
+            tree: git_ref("tree", tree),
+            parent: git_ref("commit", parent),
             verification: content('5'),
             branch: layer_branch(&work, &attempt, position),
             base_branch,
@@ -57,7 +56,7 @@ fn stack() -> (StackPlan, StackPublication) {
         handoff: content('3'),
         verification: content('4'),
         repository: "octocat/hello-world".to_string(),
-        base: git("commit", BASE),
+        base: git_ref("commit", BASE),
         trunk_branch: "main".to_string(),
         layers: vec![
             layer(1, LOWER, LOWER_TREE, BASE, "main".to_string()),
@@ -138,15 +137,6 @@ fn recover(responses: Vec<Response>) -> (PortResult<Option<StackLandingReceipt>>
     (result, server.join().unwrap_or_else(|_| unreachable!()))
 }
 
-fn outcome(result: PortResult<Option<StackLandingReceipt>>) -> String {
-    match result {
-        Ok(_) => "ok".to_string(),
-        Err(PortFailure::Domain(diagnostic)) => format!("refused:{}", diagnostic.code),
-        Err(PortFailure::Unknown(failure)) => format!("unknown:{}", failure.code),
-        Err(other) => format!("{other:?}"),
-    }
-}
-
 #[test]
 // r[verify kiln.github.stack] r[verify kiln.implementation.stack.gate.scenario.integration]
 fn recovers_exact_stacked_merges_as_a_bottom_prefix_without_mutation() {
@@ -165,7 +155,10 @@ fn recovers_exact_stacked_merges_as_a_bottom_prefix_without_mutation() {
             .layers
             .get(1)
             .map(|layer| layer.mapping.expected_base.clone()),
-        Some(git("commit", LOWER_MERGE))
+        Some(
+            ExternalRef::new("git", "commit", &LOWER_MERGE.to_string().repeat(40))
+                .unwrap_or_else(|_| unreachable!())
+        )
     );
     assert!(requests.iter().all(|request| request.starts_with("GET ")));
 
@@ -214,7 +207,7 @@ fn rewritten_heads_wrong_parents_and_out_of_order_merges_are_never_integrated() 
         (diverged, "unknown:github_stack_trunk_unknown"),
     ] {
         let (result, requests) = recover(responses);
-        assert_eq!(outcome(result), expected);
+        assert_eq!(crate::http_client::format_outcome_label(&result), expected);
         assert!(requests.iter().all(|request| request.starts_with("GET ")));
     }
 }

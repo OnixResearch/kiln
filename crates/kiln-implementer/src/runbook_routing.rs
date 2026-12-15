@@ -287,7 +287,7 @@ impl RunbookRoutingStore {
         now_ms: u64,
     ) -> Result<DeliveryReservation, DeliveryStoreError> {
         let normalized_delivery = delivery_id.to_ascii_lowercase();
-        if !valid_delivery_id(&normalized_delivery)
+        if !kiln_types::is_lowercase_hyphenated_uuid(&normalized_delivery)
             || !kiln_types::is_hex64(body_identity)
             || event.is_empty()
             || event.len() > 64
@@ -788,23 +788,12 @@ fn query_dispatch(conn: &Connection, source_key: &str) -> Result<Option<Dispatch
     }
 }
 
-fn valid_delivery_id(value: &str) -> bool {
-    value.len() == 36
-        && value.bytes().enumerate().all(|(index, byte)| {
-            if matches!(index, 8 | 13 | 18 | 23) {
-                byte == b'-'
-            } else {
-                byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
-            }
-        })
-}
-
 fn valid_request_id(value: &str) -> bool {
     kiln_types::is_valid_safe_id(value, 128)
 }
 
 fn valid_bounded_token(value: &str, max_bytes: usize) -> bool {
-    !value.is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control)
+    kiln_types::bounded_text(value, max_bytes)
 }
 
 fn truncate_token(value: &str, max_bytes: usize) -> String {

@@ -21,18 +21,13 @@ const MAX_HTTP_CONNECTIONS: usize = 2048;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn validate_catalog_path(path: &Path) -> Result<PathBuf, String> {
-    use std::os::unix::fs::MetadataExt;
-    let metadata = fs::symlink_metadata(path).map_err(|_| "preview_catalog_unavailable")?;
-    if !metadata.is_file()
-        || metadata.file_type().is_symlink()
-        || metadata.len() > 65536
-        || metadata.uid() != ::nix::unistd::geteuid().as_raw()
-        || metadata.mode() & 0o022 != 0
-    {
-        return Err("preview_catalog_not_owner_controlled".into());
-    }
-    path.canonicalize()
-        .map_err(|_| "preview_catalog_unavailable".into())
+    super::validate_owner_controlled_path(
+        path,
+        false,
+        Some(65536),
+        "preview_catalog_unavailable",
+        "preview_catalog_not_owner_controlled",
+    )
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -158,7 +158,7 @@ pub fn verify_cache_read_facts(
     policy: &CacheReadPolicy,
     product: &CacheProduct,
 ) -> Result<Vec<String>, Diagnostic> {
-    if !sha256(&product.nar_sha256)
+    if !kiln_types::is_hex64(&product.nar_sha256)
         || product.nar_size == 0
         || product.nar_size > MAX_CACHE_NAR_BYTES
         || !product.references_complete
@@ -209,7 +209,7 @@ pub fn admit(document: &CacheProjection) -> Result<(), Diagnostic> {
             || !names.insert(&product.name)
             || !safe_absolute(&product.path)
             || !paths.insert(&product.path)
-            || !sha256(&product.nar_sha256)
+            || !kiln_types::is_hex64(&product.nar_sha256)
             || product.nar_size == 0
             || product.nar_size > MAX_CACHE_NAR_BYTES
             || !product.references_complete
@@ -561,15 +561,8 @@ fn safe_absolute(path: &Path) -> bool {
         })
 }
 
-fn sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 fn hex_bytes(value: &str) -> Option<[u8; 32]> {
-    if !sha256(value) {
+    if !kiln_types::is_hex64(value) {
         return None;
     }
     let mut bytes = [0_u8; 32];

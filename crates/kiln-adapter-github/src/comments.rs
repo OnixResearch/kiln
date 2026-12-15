@@ -5,7 +5,6 @@ use std::io::Read;
 
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
 
 use crate::http_client::{GithubHttpClient, HttpClientSpec, format_rfc3339_utc};
 use crate::implementation::timestamp_millis;
@@ -14,7 +13,6 @@ use crate::runbook_routing::{PullRequestHead, PullRequestHeadRepo, PullRequestOr
 use crate::secret::ResolvedSecret;
 use crate::{domain, infrastructure};
 
-const API_VERSION: &str = "2022-11-28";
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PAGES: u32 = 20;
 const MAX_ACTOR_BYTES: usize = 128;
@@ -141,18 +139,6 @@ impl GithubCommentClient {
         })
     }
 
-    fn request(&self, method: &str, path: &str) -> PortResult<ureq::Request> {
-        let authorization = Zeroizing::new(format!("Bearer {}", self.http.token.as_str()?));
-        Ok(self
-            .http
-            .agent
-            .request(method, &format!("{}{path}", self.http.endpoint))
-            .set("Authorization", &authorization)
-            .set("Accept", "application/vnd.github+json")
-            .set("X-GitHub-Api-Version", API_VERSION)
-            .set("User-Agent", "kiln-github-adapter"))
-    }
-
     fn read_response(&self, response: ureq::Response, mutation: bool) -> PortResult<Vec<u8>> {
         let mut bytes = Vec::new();
         response
@@ -248,7 +234,18 @@ impl GithubCommentClient {
             ));
         }
         let path = format!("/repos/{owner}/{repository}/pulls/{number}");
-        let response = self.check_status(self.request("GET", &path)?.call(), false, 200)?;
+        let response = self.check_status(
+            crate::http_client::build_request(
+                &self.http.agent,
+                &self.http.endpoint,
+                &self.http.token,
+                "GET",
+                &path,
+            )?
+            .call(),
+            false,
+            200,
+        )?;
         let bytes = self.read_response(response, false)?;
         let raw: RawPullRequest = serde_json::from_slice(&bytes).map_err(|_| {
             domain(
@@ -308,7 +305,18 @@ impl GithubCommentPort for GithubCommentClient {
             path.push_str("&since=");
             path.push_str(&rfc3339(since_ms)?);
         }
-        let response = self.check_status(self.request("GET", &path)?.call(), false, 200)?;
+        let response = self.check_status(
+            crate::http_client::build_request(
+                &self.http.agent,
+                &self.http.endpoint,
+                &self.http.token,
+                "GET",
+                &path,
+            )?
+            .call(),
+            false,
+            200,
+        )?;
         let next = next_page(response.header("link"), page)?;
         let bytes = self.read_response(response, false)?;
         let raw: Vec<RawIssueComment> = serde_json::from_slice(&bytes).map_err(|_| {
@@ -407,7 +415,18 @@ impl GithubCommentPort for GithubCommentClient {
             path.push_str("&since=");
             path.push_str(&rfc3339(since_ms)?);
         }
-        let response = self.check_status(self.request("GET", &path)?.call(), false, 200)?;
+        let response = self.check_status(
+            crate::http_client::build_request(
+                &self.http.agent,
+                &self.http.endpoint,
+                &self.http.token,
+                "GET",
+                &path,
+            )?
+            .call(),
+            false,
+            200,
+        )?;
         let next = next_page(response.header("link"), page)?;
         let bytes = self.read_response(response, false)?;
         let raw: Vec<RawRoutingIssue> = serde_json::from_slice(&bytes).map_err(|_| {
@@ -491,9 +510,15 @@ impl GithubCommentPort for GithubCommentClient {
         })?;
         let path = format!("/repos/{owner}/{repository}/issues/{issue_number}/comments");
         let response = self.check_status(
-            self.request("POST", &path)?
-                .set("Content-Type", "application/json")
-                .send_bytes(&payload),
+            crate::http_client::build_request(
+                &self.http.agent,
+                &self.http.endpoint,
+                &self.http.token,
+                "POST",
+                &path,
+            )?
+            .set("Content-Type", "application/json")
+            .send_bytes(&payload),
             true,
             201,
         )?;
@@ -539,7 +564,18 @@ impl GithubCommentPort for GithubCommentClient {
             let path = format!(
                 "/repos/{owner}/{repository}/issues/{issue_number}/comments?per_page=100&page={page}"
             );
-            let response = self.check_status(self.request("GET", &path)?.call(), false, 200)?;
+            let response = self.check_status(
+                crate::http_client::build_request(
+                    &self.http.agent,
+                    &self.http.endpoint,
+                    &self.http.token,
+                    "GET",
+                    &path,
+                )?
+                .call(),
+                false,
+                200,
+            )?;
             let next = next_page(response.header("link"), page)?;
             let bytes = self.read_response(response, false)?;
             let items: Vec<RawListedComment> = serde_json::from_slice(&bytes).map_err(|_| {

@@ -14,7 +14,57 @@ use kiln_ci_core::{
     preview::{PreviewBinding, PreviewDescriptor, admit_preview},
 };
 use serde::{Deserialize, Serialize};
-use std::{fs::File, io::Read, path::Path};
+use std::{
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+pub(crate) fn validate_owner_controlled_path(
+    path: &Path,
+    expect_dir: bool,
+    max_file_bytes: Option<u64>,
+    unavailable_err: &'static str,
+    owner_err: &'static str,
+) -> Result<PathBuf, String> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| unavailable_err)?;
+    let kind_ok = if expect_dir {
+        metadata.is_dir()
+    } else {
+        metadata.is_file()
+    };
+    let size_ok = max_file_bytes.is_none_or(|limit| metadata.len() <= limit);
+    if !kind_ok
+        || metadata.file_type().is_symlink()
+        || !size_ok
+        || metadata.uid() != ::nix::unistd::geteuid().as_raw()
+        || metadata.mode() & 0o022 != 0
+    {
+        return Err(owner_err.into());
+    }
+    path.canonicalize().map_err(|_| unavailable_err.into())
+}
+
+pub(crate) fn hash_json_with_domain(
+    domain: &[u8],
+    value: &impl Serialize,
+) -> Result<String, String> {
+    struct HashWriter(blake3::Hasher);
+    impl std::io::Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = HashWriter(blake3::Hasher::new());
+    writer.0.update(domain);
+    serde_json::to_writer(&mut writer, value).map_err(|e| e.to_string())?;
+    Ok(writer.0.finalize().to_hex().to_string())
+}
 /// A preview may follow only the review core's selected run, never an earlier
 /// successful run that was superseded by a later failure or incomplete run.
 pub fn selected_successful_ci_run<'a>(

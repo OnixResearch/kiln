@@ -63,6 +63,140 @@ macro_rules! server_schema {
     };
 }
 
+/// Generate the canonical forge webhook server entrypoints (`webhook_config`,
+/// `open_store`, `serve`, `serve_with`, `serve_on`) for an adapter module.
+#[macro_export]
+macro_rules! define_forge_server_entrypoints {
+    (
+        schema: $schema:ident,
+        config: $config_ty:ty,
+        admitted: $admitted_ty:ty,
+        service: $service_ty:ident,
+        status_port: $status_port:path,
+        store: $store_ty:ty,
+        store_limits: $store_limits_ty:ident,
+        resolved_secret: $secret_ty:ty,
+        resolve_secret: $resolve_secret:ident,
+        signal_code: $signal_code:literal,
+        signal_message: $signal_message:literal,
+        secret_purpose: $secret_purpose:literal,
+        runtime: $runtime_fn:ident,
+        dispatch_delivery: $dispatch_fn:ident $(,)?
+    ) => {
+        fn webhook_config(config: &$config_ty) -> $crate::server_runtime::WebhookServerConfig {
+            $crate::server_runtime::WebhookServerConfig {
+                listen_address: config.listen_address,
+                webhook_path: config.webhook_path.clone(),
+                maximum_header_bytes: config.maximum_header_bytes,
+                maximum_body_bytes: config.maximum_body_bytes,
+                read_timeout_ms: config.read_timeout_ms,
+                write_timeout_ms: config.write_timeout_ms,
+                maximum_connections: config.maximum_connections,
+                worker_poll_interval_ms: config.worker_poll_interval_ms,
+            }
+        }
+
+        pub fn open_store(admitted: &$admitted_ty) -> kiln_provider_api::PortResult<$store_ty> {
+            <$store_ty>::open(
+                &admitted.config.replay_database_path,
+                admitted.identity.clone(),
+                $store_limits_ty {
+                    maximum_runs: admitted.config.maximum_run_records,
+                    maximum_deliveries: admitted.config.maximum_delivery_records,
+                    maximum_record_bytes: admitted.config.maximum_record_bytes,
+                },
+            )
+        }
+
+        pub fn serve(admitted: $admitted_ty) -> kiln_provider_api::PortResult<()> {
+            $crate::server_runtime::serve_with_shutdown(
+                admitted,
+                |stop| {
+                    signal_hook::flag::register(
+                        signal_hook::consts::SIGTERM,
+                        std::sync::Arc::clone(stop),
+                    )
+                    .map_err(|_| {
+                        kiln_provider_api::PortFailure::infrastructure(
+                            $signal_code,
+                            $signal_message,
+                        )
+                    })?;
+                    signal_hook::flag::register(
+                        signal_hook::consts::SIGINT,
+                        std::sync::Arc::clone(stop),
+                    )
+                    .map_err(|_| {
+                        kiln_provider_api::PortFailure::infrastructure(
+                            $signal_code,
+                            $signal_message,
+                        )
+                    })?;
+                    Ok(())
+                },
+                |admitted| $resolve_secret(&admitted.config.webhook_secret, $secret_purpose),
+                |admitted| $runtime_fn(admitted),
+                |admitted, webhook_secret, service, stop| {
+                    serve_with(admitted, webhook_secret, service, stop)
+                },
+            )
+        }
+
+        pub fn serve_with<W, P>(
+            admitted: $admitted_ty,
+            webhook_secret: $secret_ty,
+            mut service: $service_ty<W, P>,
+            stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ) -> kiln_provider_api::PortResult<()>
+        where
+            W: kiln_provider_api::WorkflowPort + Send + 'static,
+            P: $status_port + Send + 'static,
+        {
+            let config = webhook_config(&admitted.config);
+            let secret = webhook_secret.as_bytes();
+            $crate::server_runtime::serve_with(
+                &$schema,
+                &config,
+                stop,
+                move || service.tick().map(|_| ()),
+                || open_store(&admitted),
+                |request: &$crate::server_runtime::WebhookRequest, store: &mut $store_ty| {
+                    $dispatch_fn(&admitted, secret, request, store)
+                },
+            )
+        }
+
+        pub(crate) fn serve_on<W, P>(
+            admitted: $admitted_ty,
+            webhook_secret: $secret_ty,
+            mut service: $service_ty<W, P>,
+            stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            listener: std::net::TcpListener,
+            active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        ) -> kiln_provider_api::PortResult<()>
+        where
+            W: kiln_provider_api::WorkflowPort + Send + 'static,
+            P: $status_port + Send + 'static,
+        {
+            let config = webhook_config(&admitted.config);
+            let secret = webhook_secret.as_bytes();
+            $crate::server_runtime::run_server($crate::server_runtime::ServeContext {
+                schema: $schema,
+                config,
+                stop,
+                listener,
+                active,
+                tick_worker: move || service.tick().map(|_| ()),
+                open_intake_store: || open_store(&admitted),
+                handle_intake: |request: &$crate::server_runtime::WebhookRequest,
+                                store: &mut $store_ty| {
+                    $dispatch_fn(&admitted, secret, request, store)
+                },
+            })
+        }
+    };
+}
+
 /// Bounded HTTP and worker settings extracted from an admitted forge profile.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WebhookServerConfig {
@@ -137,6 +271,32 @@ where
         open_intake_store,
         handle_intake,
     })
+}
+
+/// Register shutdown signals via `register_stop`, resolve `webhook_secret`,
+/// check for early stop, construct the service via `build_service`, and run
+/// [`serve_with`].
+pub fn serve_with_shutdown<Cfg, Sec, Svc, RegStop, ResolveSec, BuildSvc, RunSvc>(
+    config: Cfg,
+    register_stop: RegStop,
+    resolve_secret: ResolveSec,
+    build_service: BuildSvc,
+    run_service: RunSvc,
+) -> PortResult<()>
+where
+    RegStop: FnOnce(&Arc<AtomicBool>) -> PortResult<()>,
+    ResolveSec: FnOnce(&Cfg) -> PortResult<Sec>,
+    BuildSvc: FnOnce(&Cfg) -> PortResult<Svc>,
+    RunSvc: FnOnce(Cfg, Sec, Svc, Arc<AtomicBool>) -> PortResult<()>,
+{
+    let stop = Arc::new(AtomicBool::new(false));
+    register_stop(&stop)?;
+    let resolved = resolve_secret(&config)?;
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let service = build_service(&config)?;
+    run_service(config, resolved, service, stop)
 }
 
 /// Parameters required to run the bounded webhook HTTP server and background

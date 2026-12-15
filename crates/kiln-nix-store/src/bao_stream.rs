@@ -27,7 +27,8 @@ pub const MAX_NAR_BAO_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 pub const MAX_NAR_RANGE_CHUNKS: u64 = 1_048_576;
 
 /// Hard upper bound on pre-order outboard size corresponding to [`MAX_NAR_BAO_BYTES`].
-pub const MAX_NAR_OUTBOARD_BYTES: u64 = ((MAX_NAR_BAO_BYTES / BLAKE3_CHUNK_BYTES) - 1) * HASH_PAIR_BYTES;
+pub const MAX_NAR_OUTBOARD_BYTES: u64 =
+    ((MAX_NAR_BAO_BYTES / BLAKE3_CHUNK_BYTES) - 1) * HASH_PAIR_BYTES;
 
 const BLAKE3_CHUNK_BYTES: u64 = 1024;
 const HASH_PAIR_BYTES: u64 = 64;
@@ -195,7 +196,7 @@ pub fn encode_nar_stream(
     writer: impl Write,
 ) -> Result<u64, Diagnostic> {
     outboard.validate()?;
-    verify_reader_size(&nar_data, outboard.nar_size)?;
+    verify_size(&nar_data, outboard.nar_size, BAO_SIZE_DIAGNOSTICS)?;
     let mem_outboard = PreOrderMemOutboard {
         root: outboard.root,
         tree: outboard.tree(),
@@ -226,7 +227,7 @@ pub fn encode_nar_range(
 ) -> Result<u64, Diagnostic> {
     outboard.validate()?;
     validate_chunk_range(outboard.nar_size, &chunk_range)?;
-    verify_reader_size(&nar_data, outboard.nar_size)?;
+    verify_size(&nar_data, outboard.nar_size, BAO_SIZE_DIAGNOSTICS)?;
     let mem_outboard = PreOrderMemOutboard {
         root: outboard.root,
         tree: outboard.tree(),
@@ -506,21 +507,40 @@ fn expected_range_byte_span(
     Ok((start_byte, expected_bytes))
 }
 
-fn verify_reader_size(nar_data: &impl Size, expected: u64) -> Result<(), Diagnostic> {
-    let actual = nar_data.size().map_err(|_| {
-        diagnostic(
-            "nix_bao_input_io",
-            "nix.bao.input",
-            "failed querying NAR input size",
-        )
-    })?;
+#[derive(Clone, Copy)]
+pub(crate) struct SizeDiagnostics {
+    pub(crate) io_code: &'static str,
+    pub(crate) io_field: &'static str,
+    pub(crate) io_message: &'static str,
+    pub(crate) mismatch_code: &'static str,
+    pub(crate) mismatch_field: &'static str,
+    pub(crate) mismatch_message: &'static str,
+}
+
+const BAO_SIZE_DIAGNOSTICS: SizeDiagnostics = SizeDiagnostics {
+    io_code: "nix_bao_input_io",
+    io_field: "nix.bao.input",
+    io_message: "failed querying NAR input size",
+    mismatch_code: "nix_bao_size_mismatch",
+    mismatch_field: "nix.bao.size",
+    mismatch_message: "NAR input size does not match outboard nar_size",
+};
+
+pub(crate) fn verify_size(
+    nar_data: &impl Size,
+    expected: u64,
+    diag: SizeDiagnostics,
+) -> Result<(), Diagnostic> {
+    let actual = nar_data
+        .size()
+        .map_err(|_| diagnostic(diag.io_code, diag.io_field, diag.io_message))?;
     if let Some(actual_bytes) = actual
         && actual_bytes != expected
     {
         return Err(diagnostic(
-            "nix_bao_size_mismatch",
-            "nix.bao.size",
-            "NAR input size does not match outboard nar_size",
+            diag.mismatch_code,
+            diag.mismatch_field,
+            diag.mismatch_message,
         ));
     }
     Ok(())
@@ -677,7 +697,8 @@ mod tests {
         let written = encode_nar_stream(nar.as_slice(), &outboard, &mut encoded)?;
         assert!(written >= nar.len() as u64);
 
-        let verified = verify_nar_stream_bytes(outboard.root, outboard.nar_size, Cursor::new(&encoded))?;
+        let verified =
+            verify_nar_stream_bytes(outboard.root, outboard.nar_size, Cursor::new(&encoded))?;
         assert_eq!(verified, nar);
         Ok(())
     }
@@ -716,14 +737,14 @@ mod tests {
         let mut enc_b = Vec::new();
         encode_nar_range(nar.as_slice(), &outboard, split_a..split_b, &mut enc_b)?;
         let mut enc_c = Vec::new();
-        encode_nar_range(
-            nar.as_slice(),
-            &outboard,
-            split_b..total_chunks,
-            &mut enc_c,
-        )?;
+        encode_nar_range(nar.as_slice(), &outboard, split_b..total_chunks, &mut enc_c)?;
 
-        let part_a = verify_nar_range(outboard.root, outboard.nar_size, 0..split_a, Cursor::new(&enc_a))?;
+        let part_a = verify_nar_range(
+            outboard.root,
+            outboard.nar_size,
+            0..split_a,
+            Cursor::new(&enc_a),
+        )?;
         let part_b = verify_nar_range(
             outboard.root,
             outboard.nar_size,
@@ -899,12 +920,8 @@ mod tests {
         let total_chunks = ChunkNum::chunks(outboard.nar_size).0;
 
         // Out-of-range end chunk
-        let encode_oob = encode_nar_range(
-            nar.as_slice(),
-            &outboard,
-            0..(total_chunks + 1),
-            Vec::new(),
-        );
+        let encode_oob =
+            encode_nar_range(nar.as_slice(), &outboard, 0..(total_chunks + 1), Vec::new());
         assert!(encode_oob.is_err());
 
         let verify_oob = verify_nar_range(

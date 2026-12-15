@@ -354,17 +354,13 @@ pub(crate) fn valid_routing_actor_login(value: &str) -> bool {
 }
 
 pub fn valid_param_name(value: &str) -> bool {
-    kiln_types::is_valid_lowercase_token(value, 64usize, false, b"_")
+    kiln_forge_shell::webhook::valid_event_name(value)
 }
 
 fn valid_target_ref(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 1024
+    kiln_types::bounded_no_ws_or_control(value, 1024)
         && !value.starts_with('-')
         && !value.contains("..")
-        && !value
-            .chars()
-            .any(|ch| ch.is_whitespace() || ch.is_control())
 }
 
 pub(super) fn valid_target_spec(value: &str) -> bool {

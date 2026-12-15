@@ -2055,25 +2055,7 @@ pub(crate) fn sanitize_pane(pane: &mut HerdrPane) {
 
 /// Strip Unicode control characters and bound UTF-8 byte length cleanly.
 fn sanitize_optional_pane_text(value: Option<String>, max_bytes: usize) -> Option<String> {
-    let raw = value?;
-    let mut out = String::with_capacity(raw.len().min(max_bytes));
-    for character in raw.chars() {
-        if character.is_control() {
-            continue;
-        }
-        if out.len().saturating_add(character.len_utf8()) > max_bytes {
-            break;
-        }
-        out.push(character);
-    }
-    let trimmed = out.trim();
-    if trimmed.is_empty() {
-        None
-    } else if trimmed.len() == out.len() {
-        Some(out)
-    } else {
-        Some(trimmed.to_owned())
-    }
+    kiln_types::sanitize_bounded_text(value.as_deref()?, max_bytes)
 }
 
 /// Keep only a bounded, control-free first line of diagnostics.

@@ -77,23 +77,7 @@ fn terminal_alias_and_id(address: &str) -> Option<(&str, &str)> {
 }
 
 fn sanitize_text(raw: Option<&str>, max_bytes: usize) -> Option<String> {
-    let raw = raw?;
-    let mut out = String::with_capacity(raw.len().min(max_bytes));
-    for ch in raw.chars() {
-        if ch.is_control() {
-            continue;
-        }
-        if out.len().saturating_add(ch.len_utf8()) > max_bytes {
-            break;
-        }
-        out.push(ch);
-    }
-    let trimmed = out.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_owned())
-    }
+    kiln_types::sanitize_bounded_text(raw?, max_bytes)
 }
 
 fn slug_segment(raw: &str, fallback: &str) -> String {
@@ -134,10 +118,7 @@ fn derive_workspace_and_tab(where_label: Option<&str>) -> (String, String) {
     (ws.clone(), format!("{ws}:{tab}"))
 }
 
-fn parse_seen_and_unseen(
-    raw_seen: Option<&str>,
-    turn: Option<u64>,
-) -> (Option<bool>, Option<u64>) {
+fn parse_seen_and_unseen(raw_seen: Option<&str>, turn: Option<u64>) -> (Option<bool>, Option<u64>) {
     let Some(trimmed) = raw_seen.map(str::trim).filter(|s| !s.is_empty()) else {
         return (None, None);
     };
@@ -171,10 +152,7 @@ fn project_wire_pane(
             .or(fg_name),
         MAX_LABEL_BYTES,
     );
-    let agent_status = term
-        .status
-        .as_ref()
-        .map(|st| st.state.label().to_owned());
+    let agent_status = term.status.as_ref().map(|st| st.state.label().to_owned());
     let (seen, unseen_turns) =
         parse_seen_and_unseen(term.labels.get("herdr.seen").map(String::as_str), term.turn);
     let title_candidate = term

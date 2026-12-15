@@ -87,19 +87,6 @@ impl EngineCohort {
         })
     }
     pub fn identity(&self) -> Result<String, String> {
-        struct HashWriter(blake3::Hasher);
-        impl std::io::Write for HashWriter {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.update(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut writer = HashWriter(blake3::Hasher::new());
-        writer.0.update(b"kiln.preview.engine-qualification.v1\0");
-        serde_json::to_writer(&mut writer, self).map_err(|e| e.to_string())?;
-        Ok(writer.0.finalize().to_hex().to_string())
+        super::hash_json_with_domain(b"kiln.preview.engine-qualification.v1\0", self)
     }
 }

@@ -6,9 +6,7 @@ fn decision_actions(
     has_cairn_change: bool,
 ) -> Vec<&'static str> {
     let mut actions = Vec::with_capacity(3);
-    if *state == kiln_impl_core::campaign::DecisionRequestState::Outstanding
-        && scope == "current"
-    {
+    if *state == kiln_impl_core::campaign::DecisionRequestState::Outstanding && scope == "current" {
         actions.push("resolve_decision");
     } else if *state == kiln_impl_core::campaign::DecisionRequestState::Unissued {
         actions.push("issue_decision");
@@ -28,8 +26,7 @@ fn build_campaign_decision_item(
 ) -> super::super::data::UnifiedAttentionItem {
     let cairn_change = super::super::merge::member_cairn_change(state, &decision.member);
     let scope = kiln_cairn_service::cairn_workspace::decision_scope(state, decision);
-    let severity = if decision.state
-        == kiln_impl_core::campaign::DecisionRequestState::Outstanding
+    let severity = if decision.state == kiln_impl_core::campaign::DecisionRequestState::Outstanding
     {
         super::super::data::AttentionSeverity::High
     } else {

@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
-use kiln_codec::encode_and_identify;
 use kiln_ci_core::monorepo::AdmittedScope;
+use kiln_codec::encode_and_identify;
 use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -208,4 +208,34 @@ impl ReviewProjectView for ReviewProjectInfo {
     fn untrusted_capable(&self) -> bool {
         self.untrusted_capable
     }
+}
+
+/// Open or create a `0o600` private regular file with `O_NOFOLLOW | O_NONBLOCK | extra_flags`,
+/// verifying single-link regular-file ownership by the current effective UID and exact `0o600` mode.
+pub fn open_private_owned_file(
+    path: &Path,
+    extra_flags: i32,
+    open_err: &'static str,
+    meta_err: &'static str,
+    owner_err: &'static str,
+) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | extra_flags)
+        .open(path)
+        .map_err(|_| open_err)?;
+    let metadata = file.metadata().map_err(|_| meta_err)?;
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || metadata.uid() != nix::unistd::geteuid().as_raw()
+        || metadata.mode() & 0o777 != 0o600
+    {
+        return Err(owner_err.into());
+    }
+    Ok(file)
 }

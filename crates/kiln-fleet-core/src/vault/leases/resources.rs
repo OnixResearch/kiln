@@ -160,14 +160,7 @@ pub enum ResourceLockError {
 }
 
 fn valid_resource_name(resource: &str) -> bool {
-    !resource.is_empty()
-        && resource.len() <= MAX_RESOURCE_NAME_BYTES
-        && !resource.starts_with('/')
-        && !resource.contains('\\')
-        && resource.bytes().all(|byte| byte.is_ascii_graphic())
-        && resource
-            .split('/')
-            .all(|segment| !matches!(segment, "" | "." | ".."))
+    crate::types::is_valid_ascii_slash_path(resource, MAX_RESOURCE_NAME_BYTES)
 }
 
 fn validate_lease_duration(lease_ms: u64) -> Result<(), ResourceLockError> {
@@ -388,12 +381,13 @@ fn current_open_lease<'a>(
     identity: &crate::types::ContentId,
     fence: u64,
 ) -> Result<&'a ResourceLease, ResourceLockError> {
-    let lease = registry
-        .resource_leases
-        .get(identity)
-        .ok_or_else(|| ResourceLockError::UnknownLease {
-            identity: identity.clone(),
-        })?;
+    let lease =
+        registry
+            .resource_leases
+            .get(identity)
+            .ok_or_else(|| ResourceLockError::UnknownLease {
+                identity: identity.clone(),
+            })?;
     if lease.state != ResourceLeaseState::Open {
         return Err(ResourceLockError::NotOpen {
             identity: identity.clone(),
@@ -467,7 +461,10 @@ pub fn release_resource_lease(
     }
     let lease = current_open_lease(registry, identity, fence)?;
     let mut released = lease.clone();
-    released.state = ResourceLeaseState::Released { at_ms: now_ms, note };
+    released.state = ResourceLeaseState::Released {
+        at_ms: now_ms,
+        note,
+    };
     let mut next = registry.clone();
     next.resource_leases
         .insert(identity.clone(), released.clone());
@@ -503,12 +500,13 @@ pub fn lease_proofs_for(
     identity: &crate::types::ContentId,
     now_ms: u64,
 ) -> Result<Vec<FencedResourceLeaseProof>, ResourceLockError> {
-    let lease = registry
-        .resource_leases
-        .get(identity)
-        .ok_or_else(|| ResourceLockError::UnknownLease {
-            identity: identity.clone(),
-        })?;
+    let lease =
+        registry
+            .resource_leases
+            .get(identity)
+            .ok_or_else(|| ResourceLockError::UnknownLease {
+                identity: identity.clone(),
+            })?;
     let active = lease.is_live(now_ms);
     let mut proofs = Vec::with_capacity(lease.resources.len());
     for entry in &lease.resources {

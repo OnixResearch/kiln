@@ -1,12 +1,5 @@
-use std::net::TcpListener;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
 use kiln_adapter_lattice::{LatticeAdapter, UnixWorkflowExchange};
-use kiln_forge_shell::server_runtime::{
-    ServeContext, ServerSchema, WebhookHeaderMode, WebhookRequest, WebhookServerConfig,
-    bind_listener, run_server,
-};
+use kiln_forge_shell::server_runtime::{ServerSchema, WebhookHeaderMode, WebhookRequest};
 use kiln_forge_shell::service_runtime::wall_clock_ms;
 use kiln_provider_api::PortResult;
 
@@ -24,30 +17,23 @@ const SERVER_SCHEMA: ServerSchema = kiln_forge_shell::server_schema!(
     header_mode: WebhookHeaderMode::GithubStrict,
 );
 
-fn webhook_config(config: &GithubConfig) -> WebhookServerConfig {
-    WebhookServerConfig {
-        listen_address: config.listen_address,
-        webhook_path: config.webhook_path.clone(),
-        maximum_header_bytes: config.maximum_header_bytes,
-        maximum_body_bytes: config.maximum_body_bytes,
-        read_timeout_ms: config.read_timeout_ms,
-        write_timeout_ms: config.write_timeout_ms,
-        maximum_connections: config.maximum_connections,
-        worker_poll_interval_ms: config.worker_poll_interval_ms,
-    }
-}
-
-pub fn open_store(admitted: &AdmittedGithubConfig) -> PortResult<SqliteStore> {
-    SqliteStore::open(
-        &admitted.config.replay_database_path,
-        admitted.identity.clone(),
-        StoreLimits {
-            maximum_runs: admitted.config.maximum_run_records,
-            maximum_deliveries: admitted.config.maximum_delivery_records,
-            maximum_record_bytes: admitted.config.maximum_record_bytes,
-        },
-    )
-}
+// r[impl kiln.github.shell]
+kiln_forge_shell::define_forge_server_entrypoints!(
+    schema: SERVER_SCHEMA,
+    config: GithubConfig,
+    admitted: AdmittedGithubConfig,
+    service: GithubService,
+    status_port: StatusPort,
+    store: SqliteStore,
+    store_limits: StoreLimits,
+    resolved_secret: ResolvedSecret,
+    resolve_secret: resolve_secret,
+    signal_code: "github_signal",
+    signal_message: "GitHub shutdown signal registration failed",
+    secret_purpose: "authenticate Kiln GitHub webhook deliveries",
+    runtime: runtime,
+    dispatch_delivery: dispatch_delivery,
+);
 
 pub fn runtime(
     admitted: &AdmittedGithubConfig,
@@ -92,81 +78,6 @@ fn status_client(
         return GithubStatusClient::new_fixture(admitted.config.status.clone(), token, endpoint);
     }
     GithubStatusClient::new(admitted.config.status.clone(), token)
-}
-
-// r[impl kiln.github.shell]
-pub fn serve(admitted: AdmittedGithubConfig) -> PortResult<()> {
-    let stop = Arc::new(AtomicBool::new(false));
-    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop)).map_err(|_| {
-        infrastructure(
-            "github_signal",
-            "GitHub shutdown signal registration failed",
-        )
-    })?;
-    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop)).map_err(|_| {
-        infrastructure(
-            "github_signal",
-            "GitHub shutdown signal registration failed",
-        )
-    })?;
-    let webhook_secret = resolve_secret(
-        &admitted.config.webhook_secret,
-        "authenticate Kiln GitHub webhook deliveries",
-    )?;
-    if stop.load(Ordering::Acquire) {
-        return Ok(());
-    }
-    let service = runtime(&admitted)?;
-    serve_with(admitted, webhook_secret, service, stop)
-}
-
-pub fn serve_with<W, P>(
-    admitted: AdmittedGithubConfig,
-    webhook_secret: ResolvedSecret,
-    service: GithubService<W, P>,
-    stop: Arc<AtomicBool>,
-) -> PortResult<()>
-where
-    W: kiln_provider_api::WorkflowPort + Send + 'static,
-    P: StatusPort + Send + 'static,
-{
-    let listener = bind_listener(&SERVER_SCHEMA, admitted.config.listen_address)?;
-    serve_on(
-        admitted,
-        webhook_secret,
-        service,
-        stop,
-        listener,
-        Arc::new(AtomicUsize::new(0)),
-    )
-}
-
-pub(crate) fn serve_on<W, P>(
-    admitted: AdmittedGithubConfig,
-    webhook_secret: ResolvedSecret,
-    mut service: GithubService<W, P>,
-    stop: Arc<AtomicBool>,
-    listener: TcpListener,
-    active: Arc<AtomicUsize>,
-) -> PortResult<()>
-where
-    W: kiln_provider_api::WorkflowPort + Send + 'static,
-    P: StatusPort + Send + 'static,
-{
-    let config = webhook_config(&admitted.config);
-    let secret = webhook_secret.as_bytes();
-    run_server(ServeContext {
-        schema: SERVER_SCHEMA,
-        config,
-        stop,
-        listener,
-        active,
-        tick_worker: move || service.tick().map(|_| ()),
-        open_intake_store: || open_store(&admitted),
-        handle_intake: |request: &WebhookRequest, store: &mut SqliteStore| {
-            dispatch_delivery(&admitted, secret, request, store)
-        },
-    })
 }
 
 // r[impl kiln.github.authentication]

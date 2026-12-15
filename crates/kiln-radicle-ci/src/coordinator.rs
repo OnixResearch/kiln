@@ -7,10 +7,10 @@ use kiln_adapter_aspen::{
 };
 use kiln_adapter_radicle::source::RadicleSourceShell;
 use kiln_adapter_radicle::status::{RadicleStatusProfile, RadicleStatusShell, StatusDispatch};
-use kiln_types::ContentId;
 use kiln_ci_core::domain::State;
 use kiln_onixos_pilot::{JournalLock, MAX_CONFIG_BYTES, load_json};
 use kiln_provider_api::TriggerRequest;
+use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
 
 use crate::journal::{CiJournal, admit_native, terminal_outcome};
@@ -92,17 +92,22 @@ pub struct CiService {
 
 impl CiService {
     pub fn new(profile: CiProfile) -> Result<Self> {
-        let status = RadicleStatusShell::new(
-            profile.status_storage_root.clone(),
-            profile.status_profile.clone(),
-        )
-        .map_err(text)?;
-        Self::with_status(profile, status)
+        Self::from_profile(profile, RadicleStatusShell::new)
     }
 
     #[cfg(feature = "native-fixtures")]
     pub fn new_fixture(profile: CiProfile) -> Result<Self> {
-        let status = RadicleStatusShell::new_fixture(
+        Self::from_profile(profile, RadicleStatusShell::new_fixture)
+    }
+
+    fn from_profile(
+        profile: CiProfile,
+        build_status: fn(
+            std::path::PathBuf,
+            kiln_adapter_radicle::status::RadicleStatusProfile,
+        ) -> kiln_provider_api::PortResult<RadicleStatusShell>,
+    ) -> Result<Self> {
+        let status = build_status(
             profile.status_storage_root.clone(),
             profile.status_profile.clone(),
         )

@@ -159,13 +159,6 @@ struct PreviewBody<'a> {
     provenance: &'static str,
 }
 
-fn digest(domain: &[u8], bytes: &[u8]) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(domain);
-    hasher.update(bytes);
-    hasher.finalize().to_hex().to_string()
-}
-
 fn preview_settings() -> Result<PreviewSettings, Failure> {
     let grammars =
         serde_json::to_vec(&kiln_highlight::grammar_set()).map_err(|_| Failure::Unavailable)?;
@@ -173,7 +166,7 @@ fn preview_settings() -> Result<PreviewSettings, Failure> {
     Ok(PreviewSettings {
         rules: PREVIEW_RULES,
         engine_rules: kiln_highlight::STRUCTURAL_RULES,
-        grammar_identity: digest(GRAMMAR_DOMAIN, &grammars),
+        grammar_identity: super::blake3_domain_digest(GRAMMAR_DOMAIN, &grammars),
         max_bytes: bounds.max_bytes,
         max_nodes: bounds.max_nodes,
         max_steps: bounds.max_steps,
@@ -247,7 +240,7 @@ fn preview_record(
     if bytes.len() > MAX_PREVIEW_EVIDENCE_BYTES {
         (body, bytes) = encode("unavailable", &["evidence_exhausted"], &[])?;
     }
-    Ok(json!({"identity":digest(PREVIEW_DOMAIN, &bytes),"evidence":body}))
+    Ok(json!({"identity":super::blake3_domain_digest(PREVIEW_DOMAIN, &bytes),"evidence":body}))
 }
 
 /// Opt-in structural evidence for one exact preview comparison: the outcomes

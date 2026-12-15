@@ -128,21 +128,6 @@ pub struct Comparison {
     pub output_equal: bool,
 }
 
-fn hash_with_domain(domain: &[u8], value: &impl Serialize) -> Result<String, String> {
-    let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(domain);
-    hasher.update(&bytes);
-    Ok(hasher.finalize().to_hex().to_string())
-}
-
-fn hex64(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-}
-
 /// Select one projected baseline and the current candidate by exact identity.
 /// Refusals carry an HTTP status and code; no other record is ever substituted.
 pub fn select_pair<'a>(
@@ -150,7 +135,7 @@ pub fn select_pair<'a>(
     baseline: &str,
     candidate: &str,
 ) -> Result<(&'a ProjectedObservation, &'a ProjectedObservation), (u16, &'static str)> {
-    if !hex64(baseline) || !hex64(candidate) {
+    if !kiln_types::is_hex64(baseline) || !kiln_types::is_hex64(candidate) {
         return Err((400, "preview_comparison_subject_invalid"));
     }
     let find = |identity: &str| observations.iter().find(|row| row.identity == identity);
@@ -172,7 +157,7 @@ pub fn compose(
     if report.len() > MAX_REPORT_BYTES {
         return Err("preview_observation_exhausted".into());
     }
-    if !hex64(descriptor_identity) {
+    if !kiln_types::is_hex64(descriptor_identity) {
         return Err("preview_observation_descriptor_invalid".into());
     }
     let report: BrowserReport =
@@ -246,7 +231,7 @@ pub fn compose(
         provenance: PROVENANCE.into(),
     };
     Ok(PreviewObservation {
-        identity: hash_with_domain(OBSERVATION_DOMAIN, &observation)?,
+        identity: super::hash_json_with_domain(OBSERVATION_DOMAIN, &observation)?,
         observation,
     })
 }
@@ -255,9 +240,9 @@ pub fn compose(
 pub fn verify(record: &PreviewObservation) -> Result<(), String> {
     if record.observation.schema != OBSERVATION_SCHEMA
         || record.observation.provenance != PROVENANCE
-        || !hex64(&record.identity)
-        || !hex64(&record.observation.descriptor_identity)
-        || hash_with_domain(OBSERVATION_DOMAIN, &record.observation)? != record.identity
+        || !kiln_types::is_hex64(&record.identity)
+        || !kiln_types::is_hex64(&record.observation.descriptor_identity)
+        || super::hash_json_with_domain(OBSERVATION_DOMAIN, &record.observation)? != record.identity
     {
         return Err("preview_observation_identity_mismatch".into());
     }
@@ -265,17 +250,13 @@ pub fn verify(record: &PreviewObservation) -> Result<(), String> {
 }
 
 pub fn validate_directory(path: &Path) -> Result<PathBuf, String> {
-    use std::os::unix::fs::MetadataExt;
-    let metadata = fs::symlink_metadata(path).map_err(|_| "preview_observations_unavailable")?;
-    if !metadata.is_dir()
-        || metadata.file_type().is_symlink()
-        || metadata.uid() != ::nix::unistd::geteuid().as_raw()
-        || metadata.mode() & 0o022 != 0
-    {
-        return Err("preview_observations_not_owner_controlled".into());
-    }
-    path.canonicalize()
-        .map_err(|_| "preview_observations_unavailable".into())
+    super::validate_owner_controlled_path(
+        path,
+        true,
+        None,
+        "preview_observations_unavailable",
+        "preview_observations_not_owner_controlled",
+    )
 }
 
 fn record_names(directory: &Path) -> Result<Vec<(String, PathBuf)>, String> {
@@ -470,7 +451,7 @@ pub fn compare(baseline: Subject<'_>, candidate: Subject<'_>) -> Result<Comparis
         reasons.push("executable_differs");
     }
     Ok(Comparison {
-        identity: hash_with_domain(
+        identity: super::hash_json_with_domain(
             COMPARISON_DOMAIN,
             &(COMPARISON_RULES, baseline.identity, candidate.identity),
         )?,

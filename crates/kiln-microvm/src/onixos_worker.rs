@@ -451,9 +451,21 @@ mod tests {
         assert_eq!(plan_a.schema, ONIXOS_WORKER_VM_PLAN_SCHEMA);
         assert!(crate::is_identity(&plan_a.plan_digest));
         assert!(plan_a.kernel_cmdline.contains("onixos.nix_free=1"));
-        assert!(plan_a.kernel_cmdline.contains("onixos.hostname=onixos-worker-01"));
-        assert!(plan_a.kernel_cmdline.contains("onixos.claim_fence_epoch=4135"));
-        assert!(plan_a.kernel_cmdline.contains("onixos.tailscale_addr=100.101.42.7"));
+        assert!(
+            plan_a
+                .kernel_cmdline
+                .contains("onixos.hostname=onixos-worker-01")
+        );
+        assert!(
+            plan_a
+                .kernel_cmdline
+                .contains("onixos.claim_fence_epoch=4135")
+        );
+        assert!(
+            plan_a
+                .kernel_cmdline
+                .contains("onixos.tailscale_addr=100.101.42.7")
+        );
 
         let mut modified = spec;
         modified.claim_fence_epoch = 4136;
@@ -511,7 +523,10 @@ mod tests {
 
         let mut nix_req = valid_spec();
         nix_req.nix_required = true;
-        assert_eq!(nix_req.validate(), Err(OnixosWorkerVmError::NixRequiredForbidden));
+        assert_eq!(
+            nix_req.validate(),
+            Err(OnixosWorkerVmError::NixRequiredForbidden)
+        );
 
         let mut nix_kernel = valid_spec();
         nix_kernel.kernel_path = "/nix/store/abc-linux/bzImage".to_string();
@@ -603,13 +618,19 @@ mod tests {
         let mut nix_present = healthy_audit();
         nix_present.nix_daemon_absent = false;
         let nix_verdict = evaluate_boot_audit(&spec, &nix_present);
-        assert_eq!(nix_verdict, OnixosWorkerBootVerdict::NixContaminationDetected);
+        assert_eq!(
+            nix_verdict,
+            OnixosWorkerBootVerdict::NixContaminationDetected
+        );
         assert!(!nix_verdict.is_ready());
 
         let mut unmounted = healthy_audit();
         unmounted.mantle_store_mounted = false;
         let unmounted_verdict = evaluate_boot_audit(&spec, &unmounted);
-        assert_eq!(unmounted_verdict, OnixosWorkerBootVerdict::MantleStoreUnmounted);
+        assert_eq!(
+            unmounted_verdict,
+            OnixosWorkerBootVerdict::MantleStoreUnmounted
+        );
         assert!(!unmounted_verdict.is_ready());
 
         let mut degraded = healthy_audit();
@@ -632,7 +653,10 @@ mod tests {
         let mut invalid_spec = valid_spec();
         invalid_spec.nix_required = true;
         let invalid_verdict = evaluate_boot_audit(&invalid_spec, &healthy_audit());
-        assert!(matches!(invalid_verdict, OnixosWorkerBootVerdict::InvalidSpec(_)));
+        assert!(matches!(
+            invalid_verdict,
+            OnixosWorkerBootVerdict::InvalidSpec(_)
+        ));
         assert!(!invalid_verdict.is_ready());
     }
 

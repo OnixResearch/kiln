@@ -15,7 +15,6 @@ use kiln_forge_shell::webhook::valid_branch_reference;
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
 use kiln_review_core::merge_train::{MAX_PATH_BYTES, MAX_TOUCHED_PATHS_PER_ENTRY};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
 
 use crate::events::{MAX_LABEL_NAME_BYTES, MAX_PULL_REQUEST_LABELS, valid_label_name};
 use crate::secret::ResolvedSecret;
@@ -283,12 +282,7 @@ fn admit_merge_train_origin(config: &MergeTrainClientConfig) -> PortResult<Https
 
 /// Pure validation of a 40-character lowercase hexadecimal non-zero commit SHA.
 pub fn admit_commit_sha(sha: &str) -> PortResult<()> {
-    if sha.len() != 40
-        || !sha
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        || sha.bytes().all(|byte| byte == b'0')
-    {
+    if !kiln_types::is_hex40(sha) || sha.bytes().all(|byte| byte == b'0') {
         return Err(domain(
             "gitea_merge_train_sha",
             "merge_commit_sha",
@@ -494,9 +488,7 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 /// Credentials never appear in `Debug`, serialization, or error messages.
 pub struct GiteaMergeTrainClient {
     config: MergeTrainClientConfig,
-    token: ResolvedSecret,
-    endpoint: String,
-    agent: ureq::Agent,
+    http: crate::http_util::GiteaHttpTransport,
 }
 
 impl std::fmt::Debug for GiteaMergeTrainClient {
@@ -504,7 +496,7 @@ impl std::fmt::Debug for GiteaMergeTrainClient {
         formatter
             .debug_struct("GiteaMergeTrainClient")
             .field("config", &self.config)
-            .field("endpoint", &self.endpoint)
+            .field("endpoint", &self.http.endpoint)
             .field("token", &"[REDACTED]")
             .finish_non_exhaustive()
     }
@@ -608,11 +600,16 @@ impl GiteaMergeTrainClient {
             builder = builder.resolver(move |netloc: &str| resolver.resolve(netloc));
         }
         let agent = builder.build();
+        let max_response_bytes = config.maximum_response_bytes;
         Ok(Self {
             config,
-            token,
-            endpoint: origin.value,
-            agent,
+            http: crate::http_util::GiteaHttpTransport::new(
+                origin.value,
+                token,
+                agent,
+                max_response_bytes,
+                &MERGE_TRAIN_HTTP_DIAGNOSTICS,
+            ),
         })
     }
 
@@ -629,8 +626,10 @@ impl GiteaMergeTrainClient {
         admit_pr_number(pr_number)?;
 
         let pr_path = format!("/repos/{owner}/{repo}/pulls/{pr_number}");
-        let pr_response = self.response(self.request("GET", &pr_path)?.call(), false, 200)?;
-        let pr_bytes = self.body(pr_response, false)?;
+        let pr_response =
+            self.http
+                .response(self.http.request("GET", &pr_path)?.call(), false, 200)?;
+        let pr_bytes = self.http.body(pr_response, false)?;
         let pr: WirePullRequest = serde_json::from_slice(&pr_bytes).map_err(|_| {
             unknown(
                 "gitea_pr_malformed",
@@ -691,14 +690,16 @@ impl GiteaMergeTrainClient {
             let path = format!(
                 "/repos/{owner}/{repo}/pulls/{pr_number}/files?page={page}&limit={PAGE_SIZE}"
             );
-            let response = self.response(self.request("GET", &path)?.call(), false, 200)?;
+            let response =
+                self.http
+                    .response(self.http.request("GET", &path)?.call(), false, 200)?;
             let next_link = response
                 .header("Link")
                 .is_some_and(|value| value.contains("rel=\"next\""));
             let total = response
                 .header("X-Total-Count")
                 .and_then(|value| value.parse::<usize>().ok());
-            let bytes = self.body(response, false)?;
+            let bytes = self.http.body(response, false)?;
             let page_items: Vec<WirePullRequestFile> =
                 serde_json::from_slice(&bytes).map_err(|_| {
                     unknown(
@@ -754,14 +755,15 @@ impl GiteaMergeTrainClient {
                 "Gitea PR comment request could not be encoded",
             )
         })?;
-        let response = self.response(
-            self.request("POST", &path)?
+        let response = self.http.response(
+            self.http
+                .request("POST", &path)?
                 .set("Content-Type", "application/json")
                 .send_bytes(&payload),
             true,
             201,
         )?;
-        let bytes = self.body(response, true)?;
+        let bytes = self.http.body(response, true)?;
         let created: WireCommentResponse = serde_json::from_slice(&bytes).map_err(|_| {
             unknown(
                 "gitea_comment_malformed_unknown",
@@ -800,14 +802,15 @@ impl GiteaMergeTrainClient {
                     "Gitea add-label request could not be encoded",
                 )
             })?;
-        let response = self.response(
-            self.request("POST", &path)?
+        let response = self.http.response(
+            self.http
+                .request("POST", &path)?
                 .set("Content-Type", "application/json")
                 .send_bytes(&payload),
             true,
             200,
         )?;
-        let bytes = self.body(response, true)?;
+        let bytes = self.http.body(response, true)?;
         let applied: Vec<WireLabel> = serde_json::from_slice(&bytes).map_err(|_| {
             unknown(
                 "gitea_label_malformed_unknown",
@@ -839,8 +842,10 @@ impl GiteaMergeTrainClient {
 
         let label_id = self.resolve_label_id(owner, repo, label_name)?;
         let path = format!("/repos/{owner}/{repo}/issues/{pr_number}/labels/{label_id}");
-        let response = self.response(self.request("DELETE", &path)?.call(), true, 204)?;
-        let _ = self.body(response, true)?;
+        let response = self
+            .http
+            .response(self.http.request("DELETE", &path)?.call(), true, 204)?;
+        let _ = self.http.body(response, true)?;
         Ok(label_id)
     }
 
@@ -871,28 +876,31 @@ impl GiteaMergeTrainClient {
                 "Gitea manual-merge request could not be encoded",
             )
         })?;
-        let response = self.response(
-            self.request("POST", &path)?
+        let response = self.http.response(
+            self.http
+                .request("POST", &path)?
                 .set("Content-Type", "application/json")
                 .send_bytes(&payload),
             true,
             200,
         )?;
-        let _ = self.body(response, true)?;
+        let _ = self.http.body(response, true)?;
         Ok(())
     }
 
     fn resolve_label_id(&self, owner: &str, repo: &str, label_name: &str) -> PortResult<u64> {
         for page in 1..=self.config.maximum_pages {
             let path = format!("/repos/{owner}/{repo}/labels?page={page}&limit={PAGE_SIZE}");
-            let response = self.response(self.request("GET", &path)?.call(), false, 200)?;
+            let response =
+                self.http
+                    .response(self.http.request("GET", &path)?.call(), false, 200)?;
             let next_link = response
                 .header("Link")
                 .is_some_and(|value| value.contains("rel=\"next\""));
             let total = response
                 .header("X-Total-Count")
                 .and_then(|value| value.parse::<usize>().ok());
-            let bytes = self.body(response, false)?;
+            let bytes = self.http.body(response, false)?;
             let labels: Vec<WireLabel> = serde_json::from_slice(&bytes).map_err(|_| {
                 unknown(
                     "gitea_labels_malformed",
@@ -943,14 +951,16 @@ impl GiteaMergeTrainClient {
             let path = format!(
                 "/repos/{owner}/{repo}/pulls/{pr_number}/reviews?page={page}&limit={PAGE_SIZE}"
             );
-            let response = self.response(self.request("GET", &path)?.call(), false, 200)?;
+            let response =
+                self.http
+                    .response(self.http.request("GET", &path)?.call(), false, 200)?;
             let next_link = response
                 .header("Link")
                 .is_some_and(|value| value.contains("rel=\"next\""));
             let total = response
                 .header("X-Total-Count")
                 .and_then(|value| value.parse::<usize>().ok());
-            let bytes = self.body(response, false)?;
+            let bytes = self.http.body(response, false)?;
             let page_items: Vec<WireReview> = serde_json::from_slice(&bytes).map_err(|_| {
                 unknown(
                     "gitea_reviews_malformed",
@@ -991,8 +1001,10 @@ impl GiteaMergeTrainClient {
         head_sha: &str,
     ) -> PortResult<GiteaCombinedStatus> {
         let path = format!("/repos/{owner}/{repo}/commits/{head_sha}/status");
-        let response = self.response(self.request("GET", &path)?.call(), false, 200)?;
-        let bytes = self.body(response, false)?;
+        let response = self
+            .http
+            .response(self.http.request("GET", &path)?.call(), false, 200)?;
+        let bytes = self.http.body(response, false)?;
         let raw: WireCombinedStatus = serde_json::from_slice(&bytes).map_err(|_| {
             unknown(
                 "gitea_combined_status_malformed",
@@ -1064,39 +1076,6 @@ impl GiteaMergeTrainClient {
             latest_status_at,
             latest_status_unix_secs,
         })
-    }
-
-    fn request(&self, method: &str, path: &str) -> PortResult<ureq::Request> {
-        let authorization = Zeroizing::new(format!("token {}", self.token.as_str()?));
-        Ok(self
-            .agent
-            .request(method, &format!("{}{path}", self.endpoint))
-            .set("Authorization", &authorization)
-            .set("Accept", "application/json")
-            .set("User-Agent", "kiln-gitea-adapter"))
-    }
-
-    fn response(
-        &self,
-        result: Result<ureq::Response, ureq::Error>,
-        mutation: bool,
-        expected: u16,
-    ) -> PortResult<ureq::Response> {
-        crate::http_util::classify_response(
-            result,
-            mutation,
-            expected,
-            &MERGE_TRAIN_HTTP_DIAGNOSTICS,
-        )
-    }
-
-    fn body(&self, response: ureq::Response, mutation: bool) -> PortResult<Vec<u8>> {
-        crate::http_util::read_bounded_body(
-            response,
-            self.config.maximum_response_bytes,
-            mutation,
-            &MERGE_TRAIN_HTTP_DIAGNOSTICS,
-        )
     }
 }
 

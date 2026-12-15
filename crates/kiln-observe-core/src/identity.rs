@@ -42,7 +42,7 @@ pub(crate) fn view_identity(
     push_u64(&mut output, request.state_revision);
     encode_request(&mut output, request);
     encode_window(&mut output, window);
-    encode_field_set(&mut output, redacted);
+    encode_tag_set(&mut output, redacted, view_field_tag);
     push_bytes(&mut output, body_bytes);
     digest(VIEW_IDENTITY_DOMAIN, &output)
 }
@@ -188,24 +188,17 @@ fn view_field_tag(field: ViewField) -> u8 {
     }
 }
 
-fn encode_view_set(output: &mut Vec<u8>, views: &BTreeSet<ViewKind>) {
-    push_len(output, views.len());
-    for view in views {
-        output.push(view_kind_tag(*view));
-    }
-}
-
-fn encode_field_set(output: &mut Vec<u8>, fields: &BTreeSet<ViewField>) {
-    push_len(output, fields.len());
-    for field in fields {
-        output.push(view_field_tag(*field));
+fn encode_tag_set<T: Copy>(output: &mut Vec<u8>, items: &BTreeSet<T>, tag: fn(T) -> u8) {
+    push_len(output, items.len());
+    for &item in items {
+        output.push(tag(item));
     }
 }
 
 fn encode_profile(output: &mut Vec<u8>, profile: &ObservationProfile) {
     push_u64(output, u64::from(profile.schema_version));
     push_str(output, &profile.profile_id);
-    encode_view_set(output, &profile.views);
+    encode_tag_set(output, &profile.views, view_kind_tag);
     push_u64(output, profile.bounds.max_page_items);
     push_u64(output, profile.bounds.max_attempts_per_run);
     push_u64(output, profile.bounds.max_products_per_attempt);
@@ -225,7 +218,7 @@ fn encode_profile(output: &mut Vec<u8>, profile: &ObservationProfile) {
         push_u64(output, review.max_review_patch_sets);
         push_u64(output, review.max_review_suggestions_per_change);
     }
-    encode_field_set(output, &profile.redaction.visible_fields);
+    encode_tag_set(output, &profile.redaction.visible_fields, view_field_tag);
     push_len(output, profile.non_claims.len());
     for non_claim in &profile.non_claims {
         push_str(output, non_claim);

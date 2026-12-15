@@ -31,20 +31,11 @@ pub(crate) fn push_external(
 }
 
 pub(crate) fn github_repository(value: &str) -> bool {
-    let Some((owner, repository)) = value.split_once('/') else {
-        return false;
-    };
-    owner.len() <= 100
-        && repository.len() <= 100
-        && !owner.is_empty()
-        && !repository.is_empty()
-        && !repository.contains('/')
-        && owner
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-        && repository
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    value.split_once('/').is_some_and(|(owner, repository)| {
+        !repository.contains('/')
+            && crate::types::is_valid_safe_id(owner, 100)
+            && crate::types::is_valid_safe_id(repository, 100)
+    })
 }
 
 pub(crate) fn bounded_branch(value: &str) -> bool {

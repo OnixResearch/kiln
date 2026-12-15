@@ -279,34 +279,28 @@ fn fixture_events() -> Vec<JournalRecord> {
     ]
 }
 
-fn fixture_log_window() -> ObservationWindow {
+fn make_log_window(
+    retained_start: u64,
+    retained_end: u64,
+    complete: bool,
+    payload: &[u8],
+) -> ObservationWindow {
     ObservationWindow::log(
         LogStreamMeta {
             stream_id: stream_id("stream-one"),
             attempt_id: attempt_id("attempt-a1"),
             segments: Vec::new(),
-            retained_start: 2,
-            retained_end: 8,
-            complete: false,
+            retained_start,
+            retained_end,
+            complete,
             truncated: false,
         },
-        b"cdefgh".to_vec(),
+        payload.to_vec(),
     )
 }
 
-fn complete_log_window() -> ObservationWindow {
-    ObservationWindow::log(
-        LogStreamMeta {
-            stream_id: stream_id("stream-one"),
-            attempt_id: attempt_id("attempt-a1"),
-            segments: Vec::new(),
-            retained_start: 0,
-            retained_end: 3,
-            complete: true,
-            truncated: false,
-        },
-        b"abc".to_vec(),
-    )
+fn fixture_log_window() -> ObservationWindow {
+    make_log_window(2, 8, false, b"cdefgh")
 }
 
 fn request(view: ViewRequest) -> ObservationRequest {
@@ -754,7 +748,7 @@ fn complete_log_cursor_reports_empty_terminal_window() {
             cursor: 3,
             max_bytes: 2,
         }),
-        &complete_log_window(),
+        &make_log_window(0, 3, true, b"abc"),
     );
     let range = log_range(&view);
     assert_eq!(range.retention, RetentionView::Valid);

@@ -65,13 +65,6 @@ fn valid_ref(value: &str) -> bool {
         && git2::Reference::is_valid_name(value)
 }
 
-fn valid_commit(value: &str) -> bool {
-    value.len() == 40
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 impl IntakeProfile {
     pub fn admit(
         &self,
@@ -297,7 +290,7 @@ fn admit_source<'a>(
         return reject(403, "review_source_owner_denied");
     }
     let target_ref = intake.target(&profile.provider, actor, source_ref)?;
-    if expected_commit.is_some_and(|commit| !valid_commit(commit)) {
+    if expected_commit.is_some_and(|commit| !kiln_types::is_hex40(commit)) {
         return reject(400, "review_source_commit_invalid");
     }
     let prior = state.contributions.get(source_ref);

@@ -186,6 +186,29 @@ pub fn bounded_printable_ascii(value: &str, max_bytes: impl ByteBound) -> bool {
         && value.bytes().all(|byte| (32..=126).contains(&byte))
 }
 
+/// Return `true` when `value` satisfies [`bounded_printable_ascii`] with no surrounding whitespace.
+#[must_use]
+pub fn bounded_trimmed_printable_ascii(value: &str, max_bytes: impl ByteBound) -> bool {
+    bounded_printable_ascii(value, max_bytes) && value.trim() == value
+}
+
+/// Return `true` when `value` is non-empty, within `max_bytes`, and contains no
+/// Unicode whitespace or control characters.
+#[must_use]
+pub fn bounded_no_ws_or_control(value: &str, max_bytes: impl ByteBound) -> bool {
+    !value.is_empty()
+        && max_bytes.within_len(value.len())
+        && !value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+}
+
+/// Return `true` when `value` satisfies [`bounded_no_ws_or_control`] and contains no `*` wildcard.
+#[must_use]
+pub fn bounded_principal(value: &str, max_bytes: impl ByteBound) -> bool {
+    bounded_no_ws_or_control(value, max_bytes) && !value.contains('*')
+}
+
 /// Validate that `value` satisfies [`bounded_ascii_token`], returning a structured [`crate::Diagnostic`] on failure.
 pub fn validate_bounded_ascii_token(
     value: &str,
@@ -217,6 +240,31 @@ pub fn is_valid_ascii_identifier_with_extra(
             .all(|byte| byte.is_ascii_alphanumeric() || extra_bytes.contains(&byte))
 }
 
+fn is_valid_cased_token(
+    value: &str,
+    max_bytes: impl ByteBound,
+    uppercase: bool,
+    allow_leading_digit: bool,
+    extra_bytes: &[u8],
+) -> bool {
+    let is_letter = |byte: u8| {
+        if uppercase {
+            byte.is_ascii_uppercase()
+        } else {
+            byte.is_ascii_lowercase()
+        }
+    };
+    !value.is_empty()
+        && max_bytes.within_len(value.len())
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|byte| is_letter(byte) || (allow_leading_digit && byte.is_ascii_digit()))
+        && value
+            .bytes()
+            .all(|byte| is_letter(byte) || byte.is_ascii_digit() || extra_bytes.contains(&byte))
+}
+
 /// Return `true` when `value` is non-empty, within `max_bytes`, starts with an
 /// ASCII lowercase letter (or ASCII digit when `allow_leading_digit` is `true`),
 /// and consists solely of lowercase ASCII letters, ASCII digits, and bytes in `extra_bytes`.
@@ -227,14 +275,142 @@ pub fn is_valid_lowercase_token(
     allow_leading_digit: bool,
     extra_bytes: &[u8],
 ) -> bool {
+    is_valid_cased_token(value, max_bytes, false, allow_leading_digit, extra_bytes)
+}
+
+/// Return `true` when `value` is non-empty, within `max_bytes`, starts with an
+/// ASCII uppercase letter, and consists solely of uppercase ASCII letters,
+/// ASCII digits, and bytes in `extra_bytes`.
+#[must_use]
+pub fn is_valid_uppercase_token(
+    value: &str,
+    max_bytes: impl ByteBound,
+    extra_bytes: &[u8],
+) -> bool {
+    is_valid_cased_token(value, max_bytes, true, false, extra_bytes)
+}
+
+fn is_hyphenated_uuid_with(value: &str, lowercase_only: bool) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else if lowercase_only {
+                decode_lowercase_hex_nibble(byte).is_some()
+            } else {
+                decode_hex_nibble(byte).is_some()
+            }
+        })
+}
+
+/// Return `true` when `value` is a 36-byte hyphenated hexadecimal UUID (any ASCII hex case).
+#[must_use]
+pub fn is_hyphenated_uuid(value: &str) -> bool {
+    is_hyphenated_uuid_with(value, false)
+}
+
+/// Return `true` when `value` is a 36-byte hyphenated lowercase hexadecimal UUID.
+#[must_use]
+pub fn is_lowercase_hyphenated_uuid(value: &str) -> bool {
+    is_hyphenated_uuid_with(value, true)
+}
+
+/// Strip Unicode control characters from `raw`, bound the UTF-8 byte length to
+/// `max_bytes`, and trim surrounding whitespace. Returns `None` when empty.
+#[must_use]
+pub fn sanitize_bounded_text(raw: &str, max_bytes: usize) -> Option<alloc::string::String> {
+    let mut out = alloc::string::String::with_capacity(raw.len().min(max_bytes));
+    for ch in raw.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if out.len().saturating_add(ch.len_utf8()) > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        None
+    } else if trimmed.len() == out.len() {
+        Some(out)
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Return `true` when `value` contains non-whitespace text, fits within `max_bytes`,
+/// and contains no NUL (`\0`) byte.
+#[must_use]
+pub fn bounded_nonblank_no_nul(value: &str, max_bytes: impl ByteBound) -> bool {
+    !value.trim().is_empty() && max_bytes.within_len(value.len()) && !value.contains('\0')
+}
+
+/// Return `true` when `values` is strictly ascending (`a < b` for every adjacent pair).
+#[must_use]
+pub fn is_strictly_ascending<T: Ord>(values: &[T]) -> bool {
+    values.windows(2).all(|pair| match pair {
+        [left, right] => left < right,
+        _ => true,
+    })
+}
+
+/// Return `true` when `path` is a non-empty, bounded, control-free relative `/`-separated
+/// path with no leading `/`, no `\`, no empty/`.`/`..` segments, and no `**` glob segments.
+#[must_use]
+pub fn is_valid_safe_relative_path(path: &str, max_bytes: impl ByteBound) -> bool {
+    !path.is_empty()
+        && max_bytes.within_len(path.len())
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.chars().any(char::is_control)
+        && path
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | "..") && !part.contains("**"))
+}
+
+/// Return `true` when `value` is a non-empty, bounded ASCII graphic `/`-separated path
+/// with no `\` and no empty, `.`, or `..` segments.
+#[must_use]
+pub fn is_valid_ascii_slash_path(value: &str, max_bytes: impl ByteBound) -> bool {
     !value.is_empty()
         && max_bytes.within_len(value.len())
-        && value.bytes().next().is_some_and(|byte| {
-            byte.is_ascii_lowercase() || (allow_leading_digit && byte.is_ascii_digit())
-        })
-        && value.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || extra_bytes.contains(&byte)
-        })
+        && !value.contains('\\')
+        && value.bytes().all(|byte| byte.is_ascii_graphic())
+        && value
+            .split('/')
+            .all(|segment| !matches!(segment, "" | "." | ".."))
+}
+
+/// Return `true` when `value` fits within `max_bytes` and satisfies the Git reference
+/// character and structural rules (no trailing `/`, `..`, `//`, `@{`, ASCII control/whitespace,
+/// or `~^:?*[\`). Callers check the required prefix (e.g. `refs/heads/`).
+#[must_use]
+pub fn is_valid_git_ref_tail(value: &str, max_bytes: impl ByteBound) -> bool {
+    max_bytes.within_len(value.len())
+        && !value.ends_with('/')
+        && !value.contains("..")
+        && !value.contains("//")
+        && !value.contains("@{")
+        && !value
+            .bytes()
+            .any(|v| v.is_ascii_control() || v.is_ascii_whitespace() || b"~^:?*[\\".contains(&v))
+}
+
+/// Encode `bytes` as lowercase ASCII hexadecimal (`0-9`, `a-f`).
+#[must_use]
+pub fn encode_lowercase_hex(bytes: &[u8]) -> alloc::string::String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = alloc::string::String::with_capacity(bytes.len().saturating_mul(2));
+    for &byte in bytes {
+        let hi = usize::from(byte >> 4);
+        let lo = usize::from(byte & 0x0f);
+        if let (Some(&hi_ch), Some(&lo_ch)) = (HEX.get(hi), HEX.get(lo)) {
+            out.push(char::from(hi_ch));
+            out.push(char::from(lo_ch));
+        }
+    }
+    out
 }
 
 /// Return `true` when `value` is non-empty, within `max_bytes`, and composed solely

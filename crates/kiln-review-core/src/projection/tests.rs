@@ -1,4 +1,4 @@
-use super::test_support::{blob as object, digest, ok, refused};
+use super::test_support::{blob as object, component, digest, external, ok, refused};
 use super::*;
 use crate::monorepo::{ProjectScope, admit_scope};
 
@@ -17,17 +17,6 @@ fn has(diagnostics: &[Diagnostic], code: &str, field: &str) -> bool {
     diagnostics
         .iter()
         .any(|d| d.code == code && d.field == field)
-}
-
-fn external(namespace: &str, kind: &str, id: &str) -> ExternalRef {
-    ok(ExternalRef::new(namespace, kind, id))
-}
-
-fn component(name: &str, version: &str) -> ComponentVersion {
-    ComponentVersion {
-        name: name.into(),
-        version: version.into(),
-    }
 }
 
 fn binding(native: &str) -> ProviderBinding {

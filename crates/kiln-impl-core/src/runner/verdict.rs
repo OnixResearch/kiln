@@ -182,7 +182,7 @@ fn push_check(
 }
 
 fn identifier(value: &str, max: usize) -> bool {
-    !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
+    crate::types::bounded_text(value, max)
 }
 
 fn hex(value: &str) -> bool {

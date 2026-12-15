@@ -1,5 +1,4 @@
 pub(super) const KID_HEX_LEN: usize = 16;
-const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 fn default_key_schema() -> String {
     super::WORKLOAD_KEY_SCHEMA.to_owned()
@@ -18,18 +17,7 @@ pub(super) fn compute_kid(public_key_bytes: &[u8; 32]) -> String {
         .collect()
 }
 
-pub(super) fn encode_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-    for &byte in bytes {
-        let hi = usize::from(byte >> 4);
-        let lo = usize::from(byte & 0x0f);
-        if let (Some(&hi_ch), Some(&lo_ch)) = (HEX_DIGITS.get(hi), HEX_DIGITS.get(lo)) {
-            out.push(char::from(hi_ch));
-            out.push(char::from(lo_ch));
-        }
-    }
-    out
-}
+pub(super) use kiln_types::encode_lowercase_hex as encode_hex;
 
 pub(super) fn decode_hex_32(hex: &str, field: &str) -> Result<[u8; 32], String> {
     if hex.len() != kiln_types::BLAKE3_HEX_BYTES {

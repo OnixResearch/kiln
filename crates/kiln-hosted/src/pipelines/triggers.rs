@@ -216,14 +216,7 @@ impl ScheduleEntry {
 fn valid_reference(value: &str) -> bool {
     value.starts_with("refs/heads/")
         && value.len() > "refs/heads/".len()
-        && value.len() <= MAX_REFERENCE_BYTES
-        && !value.ends_with('/')
-        && !value.contains("..")
-        && !value.contains("//")
-        && !value.contains("@{")
-        && !value
-            .bytes()
-            .any(|v| v.is_ascii_control() || v.is_ascii_whitespace() || b"~^:?*[\\".contains(&v))
+        && kiln_types::is_valid_git_ref_tail(value, MAX_REFERENCE_BYTES)
 }
 
 // r[impl kiln.triggers.filter]

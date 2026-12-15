@@ -286,12 +286,7 @@ pub fn reobserve_binding(request: &SemanticMergeRequest) -> CoreResult<RequestBi
     identity::compute_binding(request)
 }
 
-fn strictly_sorted<T: Ord>(values: &[T]) -> bool {
-    values.windows(2).all(|pair| match pair {
-        [left, right] => left < right,
-        _ => true,
-    })
-}
+use kiln_types::is_strictly_ascending as strictly_sorted;
 
 fn admit_policy(policy: &SemanticMergePolicy) -> CoreResult<()> {
     for (field, length, sorted) in [

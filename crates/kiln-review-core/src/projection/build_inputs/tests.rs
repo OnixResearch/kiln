@@ -1,6 +1,8 @@
 use alloc::vec;
 
-use super::super::test_support::{digest, fixture_repository as repository, ok, refused};
+use super::super::test_support::{
+    component, digest, external, fixture_repository as repository, ok, refused,
+};
 use super::super::{
     DEFINITION_SCHEMA, DependencyFact, EntryKind, GeneratedEntry, GeneratedInputs, Mount,
     ProjectionDefinition, ProjectionProfile, Selection, SourceCapability, SourceEntry,
@@ -14,17 +16,6 @@ fn codes(diagnostics: &[Diagnostic]) -> BTreeSet<&str> {
         .iter()
         .map(|diagnostic| diagnostic.code.as_str())
         .collect()
-}
-
-fn external(namespace: &str, kind: &str, id: &str) -> ExternalRef {
-    ok(ExternalRef::new(namespace, kind, id))
-}
-
-fn component(name: &str, version: &str) -> ComponentVersion {
-    ComponentVersion {
-        name: name.into(),
-        version: version.into(),
-    }
 }
 
 /// A two-project Cargo workspace with a shared path dependency.

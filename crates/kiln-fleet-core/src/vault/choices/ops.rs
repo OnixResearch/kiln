@@ -203,6 +203,4 @@ pub fn answer_prompt(decision: &super::Decision) -> Option<alloc::string::String
     ))
 }
 
-fn bounded_text(value: &str, maximum: usize) -> bool {
-    !value.trim().is_empty() && value.len() <= maximum && !value.contains('\0')
-}
+use crate::types::bounded_nonblank_no_nul as bounded_text;

@@ -53,9 +53,7 @@ pub(super) const fn zero_u64() -> u64 {
 }
 
 pub(super) fn is_valid_reason(reason: &str) -> bool {
-    !reason.trim().is_empty()
-        && reason.len() <= MAX_REASON_BYTES
-        && !reason.chars().any(char::is_control)
+    kiln_types::bounded_nonblank_text(reason, MAX_REASON_BYTES)
 }
 
 pub(super) fn json_error_with(

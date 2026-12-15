@@ -155,6 +155,15 @@ pub fn admit_bridge(
     validate_socket(&plan.source_socket, "bridge.source_socket")?;
     validate_socket(&plan.target_socket, "bridge.target_socket")?;
     let mut bytes = Vec::new();
+    let push_field = |bytes: &mut Vec<u8>, value: &str| {
+        crate::push_framed_field(
+            bytes,
+            value,
+            "bridge_encoding",
+            "bridge.plan",
+            "bridge field exceeds its encoding bound",
+        )
+    };
     for value in [
         BRIDGE_SCHEMA,
         plan.operation.as_str(),
@@ -162,19 +171,19 @@ pub fn admit_bridge(
         plan.execution.as_str(),
         plan.vm.as_str(),
     ] {
-        push(&mut bytes, value)?;
+        push_field(&mut bytes, value)?;
     }
-    push(&mut bytes, plan.attempt.as_str())?;
+    push_field(&mut bytes, plan.attempt.as_str())?;
     bytes.extend_from_slice(&plan.fence.to_be_bytes());
-    push(&mut bytes, plan.checkpoint.as_str())?;
+    push_field(&mut bytes, plan.checkpoint.as_str())?;
     for placement in [&plan.source, &plan.target] {
-        push(&mut bytes, &placement.host)?;
+        push_field(&mut bytes, &placement.host)?;
         bytes.extend_from_slice(&placement.generation.to_be_bytes());
     }
     bytes.extend_from_slice(&plan.source_endpoint.id);
     bytes.extend_from_slice(&plan.target_endpoint.id);
-    push(&mut bytes, &plan.source_socket)?;
-    push(&mut bytes, &plan.target_socket)?;
+    push_field(&mut bytes, &plan.source_socket)?;
+    push_field(&mut bytes, &plan.target_socket)?;
     bytes.extend_from_slice(&plan.protocol_generation.to_be_bytes());
     bytes.push(1);
     bytes.push(plan.max_connections);
@@ -199,19 +208,6 @@ fn validate_socket(path: &str, field: &str) -> Result<(), Diagnostic> {
             "bridge socket must be an absolute bounded non-escaping path",
         ));
     }
-    Ok(())
-}
-
-fn push(bytes: &mut Vec<u8>, value: &str) -> Result<(), Diagnostic> {
-    let length = u32::try_from(value.len()).map_err(|_| {
-        refusal(
-            "bridge_encoding",
-            "bridge.plan",
-            "bridge field exceeds its encoding bound",
-        )
-    })?;
-    bytes.extend_from_slice(&length.to_be_bytes());
-    bytes.extend_from_slice(value.as_bytes());
     Ok(())
 }
 

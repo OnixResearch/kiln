@@ -447,18 +447,11 @@ fn resolve_fleet_repo_slug(profile: &WorkerProfile, binding: &RunBinding) -> Str
 }
 
 fn is_valid_repo_slug(slug: &str) -> bool {
-    let Some((owner, repo)) = slug.split_once('/') else {
-        return false;
-    };
-    !owner.is_empty()
-        && !repo.is_empty()
-        && !repo.contains('/')
-        && owner
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-        && repo
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    slug.split_once('/').is_some_and(|(owner, repo)| {
+        !repo.contains('/')
+            && kiln_types::is_valid_safe_id(owner, usize::MAX)
+            && kiln_types::is_valid_safe_id(repo, usize::MAX)
+    })
 }
 
 fn submit_to_fleet_if_configured(

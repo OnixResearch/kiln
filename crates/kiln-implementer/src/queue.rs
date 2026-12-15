@@ -11,7 +11,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 const BUSY_TIMEOUT_MS: u64 = 10_000;
 const MAX_BODY_BYTES: usize = 1_048_576;
 const MAX_DELIVERIES: usize = 65_536;
-const MAX_DELIVERY_ID_BYTES: usize = 64;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS implementation_deliveries (
@@ -88,7 +87,7 @@ impl DeliveryQueue {
         body: &[u8],
         recorded_at_ms: u64,
     ) -> Result<bool, DeliveryQueueError> {
-        if !valid_delivery_id(delivery_id)
+        if !kiln_types::is_hyphenated_uuid(delivery_id)
             || event.is_empty()
             || event.len() > 64
             || signature.is_empty()
@@ -213,18 +212,6 @@ impl DeliveryQueue {
     pub fn is_empty(&self) -> Result<bool, String> {
         Ok(self.len()? == 0)
     }
-}
-
-fn valid_delivery_id(value: &str) -> bool {
-    value.len() == 36
-        && value.bytes().enumerate().all(|(index, byte)| {
-            if matches!(index, 8 | 13 | 18 | 23) {
-                byte == b'-'
-            } else {
-                byte.is_ascii_hexdigit()
-            }
-        })
-        && value.len() <= MAX_DELIVERY_ID_BYTES
 }
 
 fn text(error: impl std::fmt::Display) -> String {

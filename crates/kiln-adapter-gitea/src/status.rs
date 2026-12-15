@@ -16,7 +16,6 @@ use kiln_forge_shell::status_runtime::{
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
 use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
 
 use crate::domain;
 use crate::secret::ResolvedSecret;
@@ -211,9 +210,7 @@ pub fn request_identity(plan: &StatusPlan) -> PortResult<ContentId> {
 /// Credentials never appear in Debug, serialization or ambient fallback.
 pub struct GiteaStatusClient {
     config: StatusConfig,
-    token: ResolvedSecret,
-    endpoint: String,
-    agent: ureq::Agent,
+    http: crate::http_util::GiteaHttpTransport,
 }
 
 impl std::fmt::Debug for GiteaStatusClient {
@@ -221,7 +218,7 @@ impl std::fmt::Debug for GiteaStatusClient {
         formatter
             .debug_struct("GiteaStatusClient")
             .field("config", &self.config)
-            .field("endpoint", &self.endpoint)
+            .field("endpoint", &self.http.endpoint)
             .field("token", &"[REDACTED]")
             .finish_non_exhaustive()
     }
@@ -278,11 +275,16 @@ impl GiteaStatusClient {
             timeout_ms: config.timeout_ms,
             resolver: resolver,
         );
+        let max_response_bytes = config.maximum_response_bytes;
         Ok(Self {
             config,
-            token,
-            endpoint: origin.value,
-            agent,
+            http: crate::http_util::GiteaHttpTransport::new(
+                origin.value,
+                token,
+                agent,
+                max_response_bytes,
+                &STATUS_HTTP_DIAGNOSTICS,
+            ),
         })
     }
 
@@ -305,13 +307,7 @@ impl GiteaStatusClient {
     }
 
     fn request(&self, method: &str, path: &str) -> PortResult<ureq::Request> {
-        let authorization = Zeroizing::new(format!("token {}", self.token.as_str()?));
-        Ok(self
-            .agent
-            .request(method, &format!("{}{path}", self.endpoint))
-            .set("Authorization", &authorization)
-            .set("Accept", "application/json")
-            .set("User-Agent", "kiln-gitea-adapter"))
+        self.http.request(method, path)
     }
 
     fn response(
@@ -320,16 +316,11 @@ impl GiteaStatusClient {
         mutation: bool,
         expected: u16,
     ) -> PortResult<ureq::Response> {
-        crate::http_util::classify_response(result, mutation, expected, &STATUS_HTTP_DIAGNOSTICS)
+        self.http.response(result, mutation, expected)
     }
 
     fn body(&self, response: ureq::Response, mutation: bool) -> PortResult<Vec<u8>> {
-        crate::http_util::read_bounded_body(
-            response,
-            self.config.maximum_response_bytes,
-            mutation,
-            &STATUS_HTTP_DIAGNOSTICS,
-        )
+        self.http.body(response, mutation)
     }
 }
 
@@ -1125,6 +1116,7 @@ mod tests {
         assert!(
             !debug.contains(
                 short
+                    .http
                     .token
                     .as_str()
                     .unwrap_or_else(|_| unreachable!("admitted fixture token is UTF-8"))

@@ -1,8 +1,6 @@
 //! Pure attention item assembly, sorting, and cross-domain identity matching.
 
-pub(crate) fn cairn_change_for_work(
-    work: &kiln_impl_core::ImplementationWork,
-) -> Option<String> {
+pub(crate) fn cairn_change_for_work(work: &kiln_impl_core::ImplementationWork) -> Option<String> {
     work.aliases
         .iter()
         .filter(|alias| {
@@ -21,9 +19,7 @@ pub(crate) fn cairn_change_for_work(
         })
 }
 
-pub(crate) fn selector_change(
-    selector: &kiln_impl_core::campaign::MemberSelector,
-) -> &str {
+pub(crate) fn selector_change(selector: &kiln_impl_core::campaign::MemberSelector) -> &str {
     match selector {
         kiln_impl_core::campaign::MemberSelector::WholeChange { change }
         | kiln_impl_core::campaign::MemberSelector::Tasks { change, .. } => change,
@@ -83,9 +79,7 @@ pub(super) fn member_cairn_change(
         .contract
         .members
         .iter()
-        .find(|binding| {
-            kiln_impl_core::campaign::selector_key(&binding.selector) == member_key
-        })
+        .find(|binding| kiln_impl_core::campaign::selector_key(&binding.selector) == member_key)
         .map(|binding| selector_change(&binding.selector).to_owned())
         .or_else(|| {
             member_key

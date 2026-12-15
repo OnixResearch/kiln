@@ -67,6 +67,33 @@ mod test_support {
             })
             .optional()?)
     }
+
+    pub(super) fn commit_fixture<P: AsRef<str>, B: AsRef<[u8]>>(
+        repository: &git2::Repository,
+        parent: Option<git2::Oid>,
+        files: &[(P, B)],
+    ) -> TestResult<git2::Oid> {
+        let mut builder = repository.treebuilder(None)?;
+        for (path, bytes) in files {
+            builder.insert(path.as_ref(), repository.blob(bytes.as_ref())?, 0o100644)?;
+        }
+        let tree = repository.find_tree(builder.write()?)?;
+        let signature = git2::Signature::new(
+            "Fixture",
+            "fixture@example.invalid",
+            &git2::Time::new(1_700_000_000, 0),
+        )?;
+        let parent = parent.map(|id| repository.find_commit(id)).transpose()?;
+        let parents: Vec<_> = parent.iter().collect();
+        Ok(repository.commit(None, &signature, &signature, "fixture", &tree, &parents)?)
+    }
+}
+
+pub(super) fn blake3_domain_digest(domain: &[u8], bytes: &[u8]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(domain);
+    hasher.update(bytes);
+    hasher.finalize().to_hex().to_string()
 }
 mod commands;
 pub mod delivery;
@@ -205,7 +232,7 @@ impl Profile {
                 .read_principals
                 .iter()
                 .chain(&self.write_principals)
-                .any(|p| !valid_principal(p))
+                .any(|p| !kiln_types::bounded_principal(p, MAX_IDENTITY_BYTES))
             || self.write_principals.iter().any(|p| !readers.contains(p))
             || agents.len() > MAX_PRINCIPALS
             || agents.len() != self.agent_principals.len()
@@ -360,14 +387,8 @@ impl Profile {
     }
 }
 
-fn valid_principal(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_IDENTITY_BYTES
-        && !value.chars().any(|c| c.is_whitespace() || c.is_control())
-        && !value.contains('*')
-}
 fn valid_text(value: &str, max: usize) -> bool {
-    !value.trim().is_empty() && value.len() <= max && !value.chars().any(char::is_control)
+    kiln_types::bounded_nonblank_text(value, max)
 }
 fn agent_text(value: &str, max: usize) -> bool {
     valid_text(value, max) && value.trim() == value
@@ -743,14 +764,24 @@ impl Workspace {
             },
         )
     }
+    fn validate_optional_review_path(
+        &self,
+        path: Option<&std::path::Path>,
+        missing_profile_err: &'static str,
+        validate: fn(&std::path::Path) -> Result<PathBuf, String>,
+    ) -> Result<Option<PathBuf>, String> {
+        if path.is_some() && self.profile.is_none() {
+            return Err(missing_profile_err.to_owned());
+        }
+        path.map(validate).transpose()
+    }
     /// Configure only an operator-owned catalog; requests cannot select its path.
     pub fn configure_previews(&mut self, catalog: Option<&std::path::Path>) -> Result<(), String> {
-        if catalog.is_some() && self.profile.is_none() {
-            return Err("artifact previews require configured code review".to_owned());
-        }
-        self.preview_catalog = catalog
-            .map(crate::preview::service::validate_catalog_path)
-            .transpose()?;
+        self.preview_catalog = self.validate_optional_review_path(
+            catalog,
+            "artifact previews require configured code review",
+            crate::preview::service::validate_catalog_path,
+        )?;
         Ok(())
     }
     /// Read only an operator-owned observation store; requests cannot select its path.
@@ -758,12 +789,11 @@ impl Workspace {
         &mut self,
         directory: Option<&std::path::Path>,
     ) -> Result<(), String> {
-        if directory.is_some() && self.profile.is_none() {
-            return Err("preview observations require configured code review".to_owned());
-        }
-        self.preview_observations = directory
-            .map(crate::preview::observation::validate_directory)
-            .transpose()?;
+        self.preview_observations = self.validate_optional_review_path(
+            directory,
+            "preview observations require configured code review",
+            crate::preview::observation::validate_directory,
+        )?;
         Ok(())
     }
     // r[impl kiln.preview.review]
@@ -904,7 +934,7 @@ impl Workspace {
             now_ms,
             ci,
         } = *request_context;
-        if role == Role::Worker || !valid_principal(principal) {
+        if role == Role::Worker || !kiln_types::bounded_principal(principal, MAX_IDENTITY_BYTES) {
             return reject(403, "review_principal_denied");
         }
         if target.len() > MAX_REQUEST_TARGET_BYTES || body.len() > MAX_BODY || now_ms < 0 {

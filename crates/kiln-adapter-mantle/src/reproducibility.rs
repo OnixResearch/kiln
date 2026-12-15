@@ -1464,19 +1464,7 @@ fn decode_exact_lower_hex<const N: usize>(
     Ok(out)
 }
 
-fn encode_lower_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-    for &byte in bytes {
-        let hi = usize::from(byte >> 4);
-        let lo = usize::from(byte & 0x0f);
-        if let (Some(&hi_ch), Some(&lo_ch)) = (HEX.get(hi), HEX.get(lo)) {
-            out.push(char::from(hi_ch));
-            out.push(char::from(lo_ch));
-        }
-    }
-    out
-}
+use kiln_types::encode_lowercase_hex as encode_lower_hex;
 
 fn parse_ed25519_verifying_key(
     hex: &str,

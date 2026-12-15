@@ -215,7 +215,7 @@ pub fn check_linear_policy(
 }
 
 pub(crate) fn bounded_identifier(value: &str, max: usize) -> bool {
-    !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
+    kiln_types::bounded_text(value, max)
 }
 
 pub(crate) fn bounded_id(value: &str, max: usize) -> bool {
@@ -227,18 +227,9 @@ pub(crate) fn bounded_id(value: &str, max: usize) -> bool {
 }
 
 pub(crate) fn valid_filter_value(value: &str) -> bool {
-    !value.trim().is_empty()
-        && value.len() <= super::MAX_FILTER_VALUE_BYTES
-        && !value.chars().any(char::is_control)
+    kiln_types::bounded_nonblank_text(value, super::MAX_FILTER_VALUE_BYTES)
 }
 
 fn valid_relative_path(path: &str) -> bool {
-    !path.is_empty()
-        && path.len() <= kiln_impl_core::MAX_PATH_BYTES
-        && !path.starts_with('/')
-        && !path.contains('\\')
-        && !path.chars().any(char::is_control)
-        && path
-            .split('/')
-            .all(|part| !matches!(part, "" | "." | "..") && !part.contains("**"))
+    kiln_types::is_valid_safe_relative_path(path, kiln_impl_core::MAX_PATH_BYTES)
 }

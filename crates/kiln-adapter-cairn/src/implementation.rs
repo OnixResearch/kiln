@@ -388,7 +388,7 @@ fn admit_policy(policy: &CairnImplementationPolicy) -> PortResult<()> {
 }
 
 fn identifier(value: &str, max: usize) -> bool {
-    !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
+    kiln_types::bounded_text(value, max)
 }
 
 fn valid_segment(value: &str, max: usize) -> bool {

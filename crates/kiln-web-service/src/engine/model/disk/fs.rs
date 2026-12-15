@@ -64,26 +64,13 @@ pub fn private_directory(path: &std::path::Path) -> Result<(), String> {
 }
 
 pub fn owned_file(path: &std::path::Path) -> Result<std::fs::File, String> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|_| "private state file cannot be opened")?;
-    let meta = file
-        .metadata()
-        .map_err(|_| "state file metadata unavailable")?;
-    if !meta.is_file()
-        || meta.uid() != nix::unistd::geteuid().as_raw()
-        || meta.mode() & 0o777 != 0o600
-        || meta.nlink() != 1
-    {
-        return Err("state file must be owned private regular file".into());
-    }
-    Ok(file)
+    kiln_review_service::support::open_private_owned_file(
+        path,
+        0,
+        "private state file cannot be opened",
+        "state file metadata unavailable",
+        "state file must be owned private regular file",
+    )
 }
 
 pub(crate) fn publish_retained_with_sync(

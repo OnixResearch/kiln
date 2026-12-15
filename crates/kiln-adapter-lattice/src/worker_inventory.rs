@@ -622,12 +622,7 @@ fn is_identity(value: &str) -> bool {
         .is_some_and(kiln_types::is_hex64)
 }
 
-fn ascending<T: Ord>(values: &[T]) -> bool {
-    values.windows(2).all(|pair| match pair {
-        [first, second] => first < second,
-        _ => false,
-    })
-}
+use kiln_types::is_strictly_ascending as ascending;
 
 /// A declared or qualified set holds 1 to 32 sorted, distinct names.
 fn validate_capability(fact: &FactDto<Vec<String>>) -> Result<(), &'static str> {

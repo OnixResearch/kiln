@@ -69,8 +69,7 @@ pub(super) fn idempotent_lifecycle_readback(
             ))
         }
         "close-source"
-            if publication.phase
-                == kiln_impl_core::PublicationPhase::SourceReconciled =>
+            if publication.phase == kiln_impl_core::PublicationPhase::SourceReconciled =>
         {
             let receipt = implementer
                 .source_status_receipt(&body.attempt_id)

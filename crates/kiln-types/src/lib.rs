@@ -19,14 +19,18 @@ mod tests;
 pub use crate::digest::{Alias, ContentId, ExternalRef, encode_framed_parts, push_framed_bytes};
 pub use crate::scalars::{
     BoundedText, ByteBound, bound_equals_u16, bounded_ascii_token, bounded_line,
-    bounded_nonblank_text, bounded_printable_ascii, bounded_text, decode_hex_32, decode_hex_nibble,
-    decode_lowercase_hex_nibble, escape_chars, is_ascii_hex_in_range, is_ascii_hex_len, is_hex40,
-    is_hex64, is_lowercase_commit_hex, is_lowercase_hex_in_range, is_lowercase_hex_len,
-    is_nonzero_bound, is_valid_ascii_identifier_with_extra, is_valid_blake3_hex,
-    is_valid_lowercase_blake3_hex, is_valid_lowercase_token, is_valid_repository_slug,
-    is_valid_safe_id, is_valid_segment, is_valid_slug_id, percent_encode_unreserved, short_id,
-    slice_get, slice_get_mut, truncate_utf8, truncate_utf8_str, validate_bounded_ascii_token,
-    validate_bounded_line, validate_repository_slug,
+    bounded_no_ws_or_control, bounded_nonblank_no_nul, bounded_nonblank_text, bounded_principal,
+    bounded_printable_ascii, bounded_text, bounded_trimmed_printable_ascii, decode_hex_32,
+    decode_hex_nibble, decode_lowercase_hex_nibble, encode_lowercase_hex, escape_chars,
+    is_ascii_hex_in_range, is_ascii_hex_len, is_hex40, is_hex64, is_hyphenated_uuid,
+    is_lowercase_commit_hex, is_lowercase_hex_in_range, is_lowercase_hex_len,
+    is_lowercase_hyphenated_uuid, is_nonzero_bound, is_strictly_ascending,
+    is_valid_ascii_identifier_with_extra, is_valid_ascii_slash_path, is_valid_blake3_hex,
+    is_valid_git_ref_tail, is_valid_lowercase_blake3_hex, is_valid_lowercase_token,
+    is_valid_repository_slug, is_valid_safe_id, is_valid_safe_relative_path, is_valid_segment,
+    is_valid_slug_id, is_valid_uppercase_token, percent_encode_unreserved, sanitize_bounded_text,
+    short_id, slice_get, slice_get_mut, truncate_utf8, truncate_utf8_str,
+    validate_bounded_ascii_token, validate_bounded_line, validate_repository_slug,
 };
 
 pub const CONTRACT_VERSION_V1: u16 = 1;

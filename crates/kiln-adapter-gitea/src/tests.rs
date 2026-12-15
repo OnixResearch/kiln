@@ -11,7 +11,7 @@ use kiln_forge_shell::test_suites::fixtures as fx;
 use kiln_types::ContentId;
 use tempfile::TempDir;
 
-use crate::events::{DeliveryHeaders, VerifiedEvent, admit_event};
+use crate::events::{VerifiedEvent, admit_event};
 use crate::profile::*;
 use crate::secret::ResolvedSecret;
 use crate::server::open_store;
@@ -53,15 +53,11 @@ fn body(revision: char) -> Vec<u8> {
     fx::octocat_push_body(revision, "refs/heads/main")
 }
 
-fn headers(bytes: &[u8], delivery: u64) -> DeliveryHeaders {
-    fx::signed_push_headers(bytes, SECRET, delivery, true)
-}
-
 fn event(admitted: &AdmittedGiteaConfig, revision: char, delivery: u64) -> VerifiedEvent {
     let bytes = body(revision);
     match admit_event(
         &admitted.config.event_policy,
-        &headers(&bytes, delivery),
+        &fx::signed_push_headers(&bytes, SECRET, delivery, true),
         &bytes,
         SECRET,
         admitted.config.maximum_body_bytes,

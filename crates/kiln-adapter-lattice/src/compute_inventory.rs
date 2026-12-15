@@ -244,7 +244,7 @@ fn require(condition: bool, refusal: &'static str) -> Result<(), &'static str> {
 }
 
 fn is_token(value: &str) -> bool {
-    !value.is_empty() && value.len() <= MAX_TOKEN_BYTES && !value.chars().any(char::is_control)
+    kiln_types::bounded_text(value, MAX_TOKEN_BYTES)
 }
 
 fn is_reference(value: &str) -> bool {

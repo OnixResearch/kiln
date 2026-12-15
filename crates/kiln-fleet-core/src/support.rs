@@ -91,10 +91,7 @@ pub(crate) use kiln_types::is_lowercase_commit_hex;
 /// Bounded single-line text: non-empty, within `maximum` bytes, no control
 /// characters and no surrounding whitespace.
 pub(crate) fn bounded_line(value: &str, maximum: usize) -> bool {
-    !value.is_empty()
-        && value.len() <= maximum
-        && value.trim() == value
-        && !value.chars().any(char::is_control)
+    crate::types::bounded_line(value, maximum)
 }
 
 /// Bounded token: ASCII, no whitespace or control characters.

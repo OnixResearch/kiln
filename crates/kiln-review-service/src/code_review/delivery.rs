@@ -5,10 +5,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kiln_adapter_webhook::{AuthMaterial, TransportProgress, TransportResult, WebhookRuntime};
-use kiln_review_core::change_review as domain;
 use kiln_ci_core::domain::Outcome;
-use kiln_types::{EffectId, RunId};
 use kiln_provider_api::NotificationRequest;
+use kiln_review_core::change_review as domain;
+use kiln_types::{EffectId, RunId};
 use serde::{Deserialize, Serialize};
 
 use crate::webhook::{HttpsRuntime, NotificationProfile, admit_notifications, external, now_ms};
@@ -543,8 +543,8 @@ impl Work {
         } else {
             Status::Retryable
         };
-        let completed_ms = i64::try_from(now_ms()?)
-            .map_err(|_| "review delivery clock overflow")?;
+        let completed_ms =
+            i64::try_from(now_ms()?).map_err(|_| "review delivery clock overflow")?;
         Ok(Completion {
             id: self.id,
             attempt: self.attempt,

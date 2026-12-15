@@ -18,7 +18,6 @@ use kiln_forge_shell::status_runtime::{
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
 use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
 
 use crate::secret::ResolvedSecret;
 use crate::{domain, infrastructure};
@@ -371,14 +370,7 @@ impl GithubStatusClient {
     }
 
     fn request(&self, method: &str, path: &str) -> PortResult<ureq::Request> {
-        let authorization = Zeroizing::new(format!("Bearer {}", self.token.as_str()?));
-        Ok(self
-            .agent
-            .request(method, &format!("{}{path}", self.endpoint))
-            .set("Authorization", &authorization)
-            .set("Accept", "application/vnd.github+json")
-            .set("X-GitHub-Api-Version", API_VERSION)
-            .set("User-Agent", "kiln-github-adapter"))
+        crate::http_client::build_request(&self.agent, &self.endpoint, &self.token, method, path)
     }
 
     fn response(

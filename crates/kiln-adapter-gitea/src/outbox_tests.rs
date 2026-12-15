@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use kiln_ci_core::forge_projection::{
     AdmittedCandidate, BindingRefusal, CommitState, DeliveryChannel, EnqueueOutcome, ForgeKind,
-    LaneAdvance, OutboxLimits, ProjectedRevisionKind, RepositoryKey, StatusOutbox, StatusUpdate,
+    LaneAdvance, OutboxLimits, ProjectedRevisionKind, RepositoryKey, StatusOutbox,
 };
 use kiln_forge_shell::test_suites::fixtures as fx;
 use kiln_provider_api::{PortFailure, PortResult};
@@ -73,15 +73,6 @@ fn limits() -> OutboxLimits {
 
 fn outbox() -> StatusOutbox {
     fx::default_status_outbox()
-}
-
-fn status_update(
-    binding: &kiln_ci_core::forge_projection::CandidateBinding,
-    context: &str,
-    sequence: u64,
-    state: CommitState,
-) -> StatusUpdate {
-    fx::make_status_update(binding, context, sequence, state, RUN)
 }
 
 fn retryable(code: &str) -> PortFailure {
@@ -198,7 +189,13 @@ fn gitea_hints_bind_only_admitted_candidates_without_branch_trust() {
         Err(BindError::Refused(BindingRefusal::Unadmitted))
     );
     // Gitea has no check runs: attribute rows are commit statuses too.
-    let attribute = status_update(&binding, "kiln/ci/checks.test", 1, CommitState::Pending);
+    let attribute = fx::make_status_update(
+        &binding,
+        "kiln/ci/checks.test",
+        1,
+        CommitState::Pending,
+        RUN,
+    );
     assert_eq!(attribute.channel(), DeliveryChannel::CommitStatus);
 }
 
@@ -223,7 +220,13 @@ fn gitea_replay_force_push_and_429_converge_to_exact_status() {
     for _replay in 0..2 {
         let binding = bind_event(&verified('a', "refs/heads/topic", 9), &old)
             .unwrap_or_else(|_| unreachable!());
-        let outcome = outbox.enqueue(status_update(&binding, "kiln/ci", 1, CommitState::Pending));
+        let outcome = outbox.enqueue(fx::make_status_update(
+            &binding,
+            "kiln/ci",
+            1,
+            CommitState::Pending,
+            RUN,
+        ));
         assert!(matches!(
             outcome,
             EnqueueOutcome::Accepted | EnqueueOutcome::Duplicate
@@ -253,26 +256,29 @@ fn gitea_replay_force_push_and_429_converge_to_exact_status() {
     let old_binding =
         bind_event(&verified('a', "refs/heads/topic", 9), &old).unwrap_or_else(|_| unreachable!());
     assert_eq!(
-        outbox.enqueue(status_update(
+        outbox.enqueue(fx::make_status_update(
             &old_binding,
             "kiln/ci",
             7,
-            CommitState::Success
+            CommitState::Success,
+            RUN
         )),
         EnqueueOutcome::Superseded
     );
-    let _pending = outbox.enqueue(status_update(
+    let _pending = outbox.enqueue(fx::make_status_update(
         &new_binding,
         "kiln/ci",
         1,
         CommitState::Pending,
+        RUN,
     ));
     assert!(matches!(
-        outbox.enqueue(status_update(
+        outbox.enqueue(fx::make_status_update(
             &new_binding,
             "kiln/ci",
             2,
-            CommitState::Success
+            CommitState::Success,
+            RUN
         )),
         EnqueueOutcome::Coalesced { .. }
     ));
@@ -296,7 +302,7 @@ fn gitea_server_errors_are_bounded_and_refusals_are_permanent() {
     let binding = bind_event(&verified('a', "refs/heads/main", 1), &candidates)
         .unwrap_or_else(|_| unreachable!());
     let mut outbox = outbox();
-    let update = status_update(&binding, "kiln/ci", 1, CommitState::Failure);
+    let update = fx::make_status_update(&binding, "kiln/ci", 1, CommitState::Failure, RUN);
     let _queued = outbox.enqueue(update.clone());
     let mut port = ScriptedPort::default();
     for _ in 0..3 {
@@ -342,7 +348,13 @@ fn gitea_durable_outbox_store_survives_reopen() {
     let binding = bind_event(&verified('a', "refs/heads/main", 1), &candidates)
         .unwrap_or_else(|_| unreachable!());
     let mut outbox = outbox();
-    let _queued = outbox.enqueue(status_update(&binding, "kiln/ci", 1, CommitState::Pending));
+    let _queued = outbox.enqueue(fx::make_status_update(
+        &binding,
+        "kiln/ci",
+        1,
+        CommitState::Pending,
+        RUN,
+    ));
     {
         let mut store = SqliteOutboxStore::open(&path, 1 << 20).unwrap_or_else(|_| unreachable!());
         assert!(store.save(&outbox).is_ok());
@@ -436,10 +448,22 @@ fn real_gitea_client_429_is_retried_after_backoff_and_converges() {
     let binding = bind_event(&verified('a', "refs/heads/main", 1), &candidates)
         .unwrap_or_else(|_| unreachable!());
     let mut outbox = outbox();
-    let _queued = outbox.enqueue(status_update(&binding, "kiln/ci", 1, CommitState::Pending));
+    let _queued = outbox.enqueue(fx::make_status_update(
+        &binding,
+        "kiln/ci",
+        1,
+        CommitState::Pending,
+        RUN,
+    ));
     assert_eq!(drain(&mut outbox, &mut sink, 0, 8).retrying, 1);
     assert!(matches!(
-        outbox.enqueue(status_update(&binding, "kiln/ci", 2, CommitState::Success)),
+        outbox.enqueue(fx::make_status_update(
+            &binding,
+            "kiln/ci",
+            2,
+            CommitState::Success,
+            RUN
+        )),
         EnqueueOutcome::Coalesced { .. }
     ));
     assert_eq!(drain(&mut outbox, &mut sink, 500, 8).attempted, 0);

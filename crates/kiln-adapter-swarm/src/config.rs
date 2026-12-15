@@ -124,7 +124,7 @@ impl SwarmConfig {
             return Err("swarm output bound is out of range".to_owned());
         }
         for (name, value) in &self.environment {
-            if !environment_name(name)
+            if !kiln_impl_core::types::is_valid_uppercase_token(name, 128, b"_")
                 || name.contains("PASSWORD")
                 || name.contains("SECRET_KEY")
                 || value.len() > MAX_SERVER_BYTES
@@ -165,20 +165,7 @@ fn group(value: &str) -> bool {
 }
 
 fn bounded_text(value: &str, maximum: usize) -> bool {
-    !value.is_empty()
-        && value.len() <= maximum
-        && value.trim() == value
-        && value.is_ascii()
-        && !value.bytes().any(|byte| byte.is_ascii_control())
-}
-
-fn environment_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
-        && name.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+    kiln_impl_core::types::bounded_trimmed_printable_ascii(value, maximum)
 }
 
 #[cfg(test)]

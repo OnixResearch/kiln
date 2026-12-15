@@ -5,9 +5,9 @@ use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use kiln_ci_core::workflow::{WorkflowBounds, WorkflowControls};
 use kiln_codec::encode_and_identify;
 use kiln_types::{Alias, ContentId, PolicyId, ProviderProfileId};
-use kiln_ci_core::workflow::{WorkflowBounds, WorkflowControls};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Rejection, TangledResult};
@@ -173,7 +173,7 @@ fn https_url(value: &str) -> bool {
 }
 
 fn text(value: &str) -> bool {
-    !value.is_empty() && value.len() <= MAXIMUM_TEXT_BYTES && !value.chars().any(char::is_control)
+    kiln_types::bounded_text(value, MAXIMUM_TEXT_BYTES)
 }
 
 fn did_list(values: &[String]) -> bool {

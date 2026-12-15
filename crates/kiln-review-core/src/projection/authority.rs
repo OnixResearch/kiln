@@ -1537,11 +1537,7 @@ impl SourceAuthority for LocalSourceAuthority {
 
 /// Bounded printable ASCII without surrounding space.
 pub(super) fn valid_principal(value: &str, max_bytes: usize) -> bool {
-    !value.is_empty()
-        && value.len() <= max_bytes
-        && value.is_ascii()
-        && value.trim() == value
-        && !value.bytes().any(|byte| byte.is_ascii_control())
+    kiln_types::bounded_trimmed_printable_ascii(value, max_bytes)
 }
 
 /// Bounded identifier text, as for other projection identifiers.

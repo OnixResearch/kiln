@@ -171,20 +171,11 @@ fn validate_mapping(
 }
 
 fn is_valid_identifier(value: &str, max: usize) -> bool {
-    !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
+    crate::types::bounded_text(value, max)
 }
 
-fn is_valid_bounded(value: &str, max: usize) -> bool {
-    !value.trim().is_empty() && value.len() <= max && !value.contains('\0')
-}
+use crate::types::bounded_nonblank_no_nul as is_valid_bounded;
 
 fn is_valid_relative_path(path: &str) -> bool {
-    !path.is_empty()
-        && path.len() <= super::model::MAX_PATH_BYTES
-        && !path.starts_with('/')
-        && !path.contains('\\')
-        && !path.chars().any(char::is_control)
-        && path
-            .split('/')
-            .all(|part| !matches!(part, "" | "." | "..") && !part.contains("**"))
+    crate::types::is_valid_safe_relative_path(path, super::model::MAX_PATH_BYTES)
 }

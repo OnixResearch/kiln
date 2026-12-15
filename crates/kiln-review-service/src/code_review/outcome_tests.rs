@@ -1,8 +1,10 @@
-use kiln_review_core::change_review::{Anchor, Change, ChangeStatus, Comment, Revision, Side, Thread};
 use kiln_provider_api::change_review::{
     ChangeReviewPort, CommitComparison, CommitInspection, CompareRequest, DiffFile, DiffHunk,
     ReviewEffect, ReviewError, ReviewErrorKind, ReviewOperationRequest, ReviewProviderInfo,
     ReviewResult,
+};
+use kiln_review_core::change_review::{
+    Anchor, Change, ChangeStatus, Comment, Revision, Side, Thread,
 };
 
 use super::thread_outcome;

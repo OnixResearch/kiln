@@ -114,13 +114,6 @@ fn valid_id(id: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
-fn digest(domain: &[u8], bytes: &[u8]) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(domain);
-    hasher.update(bytes);
-    hasher.finalize().to_hex().to_string()
-}
-
 impl Load {
     /// Admit an exported load and return it with its identity.
     pub fn admit(bytes: &[u8]) -> Result<(Self, String), String> {
@@ -197,7 +190,7 @@ impl Load {
     /// Domain-tagged BLAKE3 over the canonical serialization of the typed load.
     pub fn identity(&self) -> Result<String, String> {
         let bytes = serde_json::to_vec(self).map_err(|error| error.to_string())?;
-        Ok(digest(LOAD_DOMAIN, &bytes))
+        Ok(super::blake3_domain_digest(LOAD_DOMAIN, &bytes))
     }
 
     /// Synthetic milliseconds at the horizon tick.

@@ -10,8 +10,9 @@ use kiln_provider_api::change_review::{
 };
 use serde_json::{Value, json};
 
+use super::super::blake3_domain_digest as digest;
 use super::{
-    PREVIEW_DOMAIN, PreviewLane, PreviewSettings, digest, preview_evidence, preview_record,
+    PREVIEW_DOMAIN, PreviewLane, PreviewSettings, preview_evidence, preview_record,
     preview_settings,
 };
 use crate::preview::observation::Comparison;

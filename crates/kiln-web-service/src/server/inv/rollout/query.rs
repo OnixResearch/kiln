@@ -22,8 +22,7 @@ pub(crate) fn admit_campaign_request(
     let value = query
         .strip_prefix("campaign=")
         .filter(|value| {
-            value.len() <= kiln_impl_core::campaign::MAX_ID_BYTES * 3
-                && !value.contains('&')
+            value.len() <= kiln_impl_core::campaign::MAX_ID_BYTES * 3 && !value.contains('&')
         })
         .ok_or((400, "campaign_projection_query_invalid"))?;
     let identity = crate::engine::api::decoded(value)

@@ -35,10 +35,7 @@ pub(super) struct ResolvedLifecycleContext {
     pub(super) candidate: kiln_types::ExternalRef,
 }
 
-fn candidate_matches(
-    input: &CandidateIdentityInput,
-    expected: &kiln_types::ExternalRef,
-) -> bool {
+fn candidate_matches(input: &CandidateIdentityInput, expected: &kiln_types::ExternalRef) -> bool {
     match input {
         CandidateIdentityInput::External(ext) => ext == expected,
         CandidateIdentityInput::Text(raw) => {
@@ -158,8 +155,7 @@ fn verify_attempt_candidate(
             "lifecycle_fence_mismatch",
         ));
     }
-    if attempt.superseded_by.is_some()
-        || attempt.phase == kiln_impl_core::AttemptPhase::Superseded
+    if attempt.superseded_by.is_some() || attempt.phase == kiln_impl_core::AttemptPhase::Superseded
     {
         return Err(crate::server::error_response(
             409,

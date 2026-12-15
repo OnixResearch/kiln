@@ -7,12 +7,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kiln_impl_core::{
-    AdmissionDecision, Enrollment, IMPLEMENTATION_WORK_SCHEMA, WorkLedger,
-};
-use kiln_types::ContentId;
+use kiln_impl_core::{AdmissionDecision, Enrollment, IMPLEMENTATION_WORK_SCHEMA, WorkLedger};
 use kiln_implementer::Implementer;
 use kiln_provider_api::{PortFailure, PortResult};
+use kiln_types::ContentId;
 use serde::Serialize;
 
 use crate::domain;
@@ -287,7 +285,7 @@ pub fn check_poll_policy(
 }
 
 fn valid_record_actor(actor: &str) -> bool {
-    !actor.is_empty() && actor.len() <= MAX_ACTOR_BYTES && !actor.chars().any(char::is_control)
+    kiln_types::bounded_text(actor, MAX_ACTOR_BYTES)
 }
 
 fn validate_record(record: &IssuePollRecord, enrolled_actors: &BTreeSet<String>) -> PortResult<()> {
@@ -316,6 +314,15 @@ fn validate_record(record: &IssuePollRecord, enrolled_actors: &BTreeSet<String>)
 
 fn record_identity(repository: &str, record: &IssuePollRecord) -> PortResult<ContentId> {
     let mut bytes = Vec::new();
+    let push_field = |bytes: &mut Vec<u8>, value: &str| {
+        kiln_types::push_framed_bytes(bytes, value.as_bytes(), "poll.record").map_err(|_| {
+            refusal(
+                "github_poll_encoding",
+                "poll.record",
+                "polled issue field exceeds the encoding bound",
+            )
+        })
+    };
     for value in [
         IMPLEMENTATION_WORK_SCHEMA,
         repository,
@@ -323,11 +330,11 @@ fn record_identity(repository: &str, record: &IssuePollRecord) -> PortResult<Con
         record.actor.as_str(),
         record.title.as_str(),
     ] {
-        push(&mut bytes, value)?;
+        push_field(&mut bytes, value)?;
     }
     bytes.extend_from_slice(&record.number.to_be_bytes());
     bytes.extend_from_slice(&record.updated_at_ms.to_be_bytes());
-    push(&mut bytes, record.body.as_deref().unwrap_or_default())?;
+    push_field(&mut bytes, record.body.as_deref().unwrap_or_default())?;
     ContentId::from_blake3_hex(blake3::hash(&bytes).to_hex().to_string()).map_err(|_| {
         refusal(
             "github_poll_identity",
@@ -335,19 +342,6 @@ fn record_identity(repository: &str, record: &IssuePollRecord) -> PortResult<Con
             "polled issue identity could not be encoded",
         )
     })
-}
-
-fn push(bytes: &mut Vec<u8>, value: &str) -> PortResult<()> {
-    let length = u32::try_from(value.len()).map_err(|_| {
-        refusal(
-            "github_poll_encoding",
-            "poll.record",
-            "polled issue field exceeds the encoding bound",
-        )
-    })?;
-    bytes.extend_from_slice(&length.to_be_bytes());
-    bytes.extend_from_slice(value.as_bytes());
-    Ok(())
 }
 
 fn refusal(code: &str, field: &str, message: &str) -> PortFailure {

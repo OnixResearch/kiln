@@ -12,8 +12,8 @@ use kiln_impl_core::{
     AcceptanceObligation, IMPLEMENTATION_WORK_SCHEMA, ImplementationWork, SourceRef,
     TerminalPolicy, WorkBudget, WorkSourceKind,
 };
-use kiln_types::{ContentId, ExternalRef};
 use kiln_provider_api::PortResult;
+use kiln_types::{ContentId, ExternalRef};
 use serde::Deserialize;
 
 use crate::domain;
@@ -71,9 +71,7 @@ impl IssueSelection {
 }
 
 pub(crate) fn valid_label(label: &str) -> bool {
-    !label.trim().is_empty()
-        && label.len() <= MAX_LABEL_BYTES
-        && !label.chars().any(char::is_control)
+    kiln_types::bounded_nonblank_text(label, MAX_LABEL_BYTES)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -396,9 +394,7 @@ fn invalid_issue() -> kiln_provider_api::PortFailure {
     )
 }
 
-fn bounded(value: &str, max: usize) -> bool {
-    !value.trim().is_empty() && value.len() <= max && !value.contains('\0')
-}
+use kiln_types::bounded_nonblank_no_nul as bounded;
 
 fn valid_actor(value: &str) -> bool {
     bounded(value, MAX_ACTOR_BYTES) && !value.chars().any(char::is_control)

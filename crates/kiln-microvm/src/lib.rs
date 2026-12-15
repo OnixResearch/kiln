@@ -45,3 +45,14 @@ pub const BOOT_ARGS: &str = "console=ttyS0 reboot=k panic=-1 pci=off quiet rdini
 pub fn is_identity(value: &str) -> bool {
     kiln_types::is_hex64(value)
 }
+
+pub(crate) fn push_framed_field(
+    bytes: &mut Vec<u8>,
+    value: &str,
+    code: &'static str,
+    field: &'static str,
+    message: &'static str,
+) -> Result<(), kiln_types::Diagnostic> {
+    kiln_types::push_framed_bytes(bytes, value.as_bytes(), field)
+        .map_err(|_| kiln_types::Diagnostic::new(code, field, message))
+}

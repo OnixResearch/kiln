@@ -128,10 +128,7 @@ pub(super) fn tally_reservations(
 }
 
 pub(super) fn clone_amounts_or_empty(
-    map: &std::collections::BTreeMap<
-        kiln_types::ContentId,
-        kiln_ci_core::fair_admission::Amounts,
-    >,
+    map: &std::collections::BTreeMap<kiln_types::ContentId, kiln_ci_core::fair_admission::Amounts>,
     key: &kiln_types::ContentId,
 ) -> kiln_ci_core::fair_admission::Amounts {
     map.get(key)

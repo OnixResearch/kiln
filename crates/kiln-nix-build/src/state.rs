@@ -7,7 +7,6 @@ use kiln_adapter_nix::{
 };
 use kiln_ci_core::build::{BuildEffectPlan, BuildEvaluationObservation};
 use kiln_ci_core::discovery::TaskProposal;
-use kiln_types::Diagnostic;
 use kiln_provider_api::{PortFailure, PortResult};
 use serde::{Deserialize, Serialize};
 
@@ -158,7 +157,7 @@ impl NixBuildState {
                 )?;
                 let plan = plan_for_admitted_task(&base_profile, task, intent, &admitted)?;
                 if plan != self.plan {
-                    return Err(domain(
+                    return Err(PortFailure::domain(
                         "nix_state_plan",
                         "nix.state.plan",
                         "Durable state plan differs from the recomputed task plan",
@@ -168,8 +167,4 @@ impl NixBuildState {
             }
         }
     }
-}
-
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
 }

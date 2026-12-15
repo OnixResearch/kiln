@@ -52,28 +52,17 @@ struct UsageBreakdown {
     meta: UsageMeta,
 }
 
-fn breakdown_from_usage(
-    usage: &kiln_impl_core::AttemptUsage,
-    meta: UsageMeta,
-) -> UsageBreakdown {
+fn breakdown_from_usage(usage: &kiln_impl_core::AttemptUsage, meta: UsageMeta) -> UsageBreakdown {
     let (tokens, tokens_status, tokens_absence_reason) = match usage.tokens {
-        kiln_impl_core::TokenObservation::Observed { tokens } => {
-            (Some(tokens), "observed", None)
-        }
-        kiln_impl_core::TokenObservation::Absent { reason } => {
-            (None, "absent", Some(reason))
-        }
+        kiln_impl_core::TokenObservation::Observed { tokens } => (Some(tokens), "observed", None),
+        kiln_impl_core::TokenObservation::Absent { reason } => (None, "absent", Some(reason)),
     };
     let (model_turns, model_turns_status, model_turns_absence_reason) = match usage.model_turns {
-        kiln_impl_core::ModelTurnObservation::Observed { turns } => {
-            (Some(turns), "observed", None)
-        }
+        kiln_impl_core::ModelTurnObservation::Observed { turns } => (Some(turns), "observed", None),
         kiln_impl_core::ModelTurnObservation::Incomplete { turns, reason } => {
             (Some(turns), "incomplete", Some(reason))
         }
-        kiln_impl_core::ModelTurnObservation::Absent { reason } => {
-            (None, "absent", Some(reason))
-        }
+        kiln_impl_core::ModelTurnObservation::Absent { reason } => (None, "absent", Some(reason)),
     };
     let (auxiliary_calls, auxiliary_calls_status, auxiliary_calls_absence_reason) =
         match usage.auxiliary_calls {
@@ -98,9 +87,7 @@ fn breakdown_from_usage(
     }
 }
 
-fn resolve_usage_breakdown(
-    attempt: &kiln_impl_core::ImplementationAttempt,
-) -> UsageBreakdown {
+fn resolve_usage_breakdown(attempt: &kiln_impl_core::ImplementationAttempt) -> UsageBreakdown {
     if let Some(metrics) = attempt.metrics.as_ref() {
         return breakdown_from_usage(
             &metrics.usage,

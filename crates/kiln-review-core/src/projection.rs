@@ -2016,6 +2016,17 @@ mod test_support {
         ok(ExternalRef::new("git", "blob", label))
     }
 
+    pub(crate) fn external(namespace: &str, kind: &str, id: &str) -> ExternalRef {
+        ok(ExternalRef::new(namespace, kind, id))
+    }
+
+    pub(crate) fn component(name: &str, version: &str) -> ComponentVersion {
+        ComponentVersion {
+            name: name.into(),
+            version: version.into(),
+        }
+    }
+
     pub(crate) fn fixture_repository() -> AdmittedRepository {
         let enrolled = [RepositoryEnrollment {
             repository_id: "fixture".into(),

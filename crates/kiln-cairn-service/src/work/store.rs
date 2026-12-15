@@ -313,7 +313,7 @@ fn read(repository: &Repository, namespace: &PublicKey) -> Result<Snapshot> {
             // write policy applies only to new commands, not retained history.
             if envelope.schema != "kiln.work-operation.v1"
                 || envelope.sequence == 0
-                || !super::valid_principal(&envelope.operation.actor)
+                || !kiln_types::bounded_principal(&envelope.operation.actor, 256)
             {
                 return Err(Failure::Unavailable);
             }

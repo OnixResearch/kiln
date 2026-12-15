@@ -2,7 +2,6 @@ use kiln_types::{ContentId, CoreResult, Diagnostic, EffectId, ExternalRef};
 use serde::{Deserialize, Serialize};
 
 pub const IDENTITY_MAPPING_SCHEMA: &str = "kiln.aspen-runtime.identity-mapping.v1";
-const BLAKE3_HEX_LENGTH: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -164,11 +163,7 @@ pub fn content_id(identity: &KilnIdentity) -> CoreResult<ContentId> {
 }
 
 fn validate_digest(digest: &str) -> CoreResult<()> {
-    if digest.len() != BLAKE3_HEX_LENGTH
-        || !digest
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-    {
+    if !kiln_ci_core::types::is_hex64(digest) {
         return Err(Diagnostic::new(
             "aspen_identity_digest",
             "aspen.identity.digest",

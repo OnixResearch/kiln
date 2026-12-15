@@ -81,8 +81,7 @@ fn parse_admission_command(
             let Some(account_val) = body.account else {
                 return Err((400, "admission_account_invalid"));
             };
-            let Ok(account) = serde_json::from_value::<kiln_types::ContentId>(account_val)
-            else {
+            let Ok(account) = serde_json::from_value::<kiln_types::ContentId>(account_val) else {
                 return Err((400, "admission_account_invalid"));
             };
             kiln_implementer::admission::AdmissionCommand::Revoke { account }

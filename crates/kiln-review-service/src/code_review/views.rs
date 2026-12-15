@@ -3,8 +3,6 @@
 //! explicit fallback, and commit ranges inside one revision.
 use super::*;
 
-const MAX_COMMIT_HEX: usize = 40;
-
 /// The comparison to display and its annotations for the response.
 pub(super) struct View {
     pub diff: CommitComparison,
@@ -23,13 +21,6 @@ fn whitespace(query: &BTreeMap<String, String>) -> Result<WhitespaceMode, Failur
         Some("ignore_eol") => WhitespaceMode::IgnoreEol,
         _ => return reject(400, "review_whitespace_invalid"),
     })
-}
-
-fn full_commit(value: &str) -> bool {
-    value.len() == MAX_COMMIT_HEX
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Pure stack narrowing: the single commit carrying `change_id` on each side,
@@ -88,8 +79,8 @@ fn listed(
                 .last_mut()
                 .filter(|head| head.commit == revision.commit && head.change_id.is_none())
             {
-                head.change_id =
-                    observed(revision).filter(|id| kiln_ci_core::source::valid_jujutsu_change_id(id));
+                head.change_id = observed(revision)
+                    .filter(|id| kiln_ci_core::source::valid_jujutsu_change_id(id));
             }
             Ok(Some(commits))
         }
@@ -219,7 +210,7 @@ pub(super) fn select(
     if let Some(range) = range {
         let (from, to) = range
             .split_once("..")
-            .filter(|(from, to)| full_commit(from) && full_commit(to))
+            .filter(|(from, to)| kiln_types::is_hex40(from) && kiln_types::is_hex40(to))
             .ok_or_else(|| Failure::Api(400, "review_commits_invalid".into()))?;
         let listed = commits
             .as_ref()

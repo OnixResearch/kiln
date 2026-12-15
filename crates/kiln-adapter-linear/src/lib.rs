@@ -116,12 +116,7 @@ pub(crate) fn timed_out(code: &str, message: &str) -> kiln_provider_api::PortFai
 /// Validate a Linear team key (`[A-Z][A-Z0-9]{0,15}`).
 #[must_use]
 pub fn valid_team_key(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_TEAM_KEY_BYTES
-        && value.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+    kiln_types::is_valid_uppercase_token(value, MAX_TEAM_KEY_BYTES, b"")
 }
 
 /// Validate a Linear issue identifier (`<TEAM_KEY>-<POSITIVE_INT>`, e.g. `ENG-123`).

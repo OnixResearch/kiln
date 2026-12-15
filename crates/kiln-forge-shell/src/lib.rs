@@ -32,7 +32,6 @@ use bounded_exec::{
     TerminationScope, run,
 };
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
-use kiln_types::Diagnostic;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -111,7 +110,64 @@ impl ResolvedSecret {
 }
 
 pub(crate) fn domain_err(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
+    PortFailure::domain(code, field, message)
+}
+
+/// Format Unix milliseconds as strict RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`) for `1970..=9999`.
+///
+/// # Errors
+/// Returns a domain [`PortFailure`] with `code` and `field` if `ms / 1_000` overflows `i64`
+/// (`overflow_message`) or falls outside `1970..=9999` (`range_message`).
+pub fn format_rfc3339_utc_ms(
+    ms: u64,
+    code: &str,
+    field: &str,
+    overflow_message: &str,
+    range_message: &str,
+) -> PortResult<String> {
+    let seconds = i64::try_from(ms / 1_000)
+        .map_err(|_| PortFailure::domain(code, field, overflow_message))?;
+    let days = seconds.div_euclid(86_400);
+    let rem = seconds.rem_euclid(86_400);
+    // Howard Hinnant's civil-from-days, admitted for 1970..=9999 (day 2_932_896 is 9999-12-31).
+    if !(0..=2_932_896).contains(&days) {
+        return Err(PortFailure::domain(code, field, range_message));
+    }
+    let z = days.saturating_add(719_468);
+    let era = z.div_euclid(146_097);
+    let doe = z.saturating_sub(era.saturating_mul(146_097));
+    let yoe = doe
+        .saturating_sub(doe.div_euclid(1_460))
+        .saturating_add(doe.div_euclid(36_524))
+        .saturating_sub(doe.div_euclid(146_096))
+        .div_euclid(365);
+    let mut year = yoe.saturating_add(era.saturating_mul(400));
+    let doy = doe.saturating_sub(
+        yoe.saturating_mul(365)
+            .saturating_add(yoe.div_euclid(4))
+            .saturating_sub(yoe.div_euclid(100)),
+    );
+    let mp = doy.saturating_mul(5).saturating_add(2).div_euclid(153);
+    let day = doy
+        .saturating_sub(mp.saturating_mul(153).saturating_add(2).div_euclid(5))
+        .saturating_add(1);
+    let month = if mp < 10 {
+        mp.saturating_add(3)
+    } else {
+        mp.saturating_sub(9)
+    };
+    if month <= 2 {
+        year = year.saturating_add(1);
+    }
+    if !(1970..=9999).contains(&year) {
+        return Err(PortFailure::domain(code, field, range_message));
+    }
+    let hour = rem.div_euclid(3_600);
+    let minute = rem.rem_euclid(3_600).div_euclid(60);
+    let second = rem.rem_euclid(60);
+    Ok(format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
+    ))
 }
 
 pub(crate) fn scoped_domain_err(
@@ -492,25 +548,13 @@ pub mod webhook {
     /// Validate a 36-byte hyphenated UUID webhook delivery header.
     #[must_use]
     pub fn valid_delivery_uuid(value: &str) -> bool {
-        value.len() == 36
-            && value.bytes().enumerate().all(|(index, byte)| {
-                if matches!(index, 8 | 13 | 18 | 23) {
-                    byte == b'-'
-                } else {
-                    byte.is_ascii_hexdigit()
-                }
-            })
+        kiln_types::is_hyphenated_uuid(value)
     }
 
     /// Validate a lowercase ASCII webhook event name (`[a-z][a-z0-9_]*`, <= 64 bytes).
     #[must_use]
     pub fn valid_event_name(value: &str) -> bool {
-        !value.is_empty()
-            && value.len() <= MAX_HEADER_BYTES
-            && value.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        kiln_types::is_valid_lowercase_token(value, MAX_HEADER_BYTES, false, b"_")
     }
 
     /// Validate a forge repository name (1..=100 bytes, not `.` or `..`).

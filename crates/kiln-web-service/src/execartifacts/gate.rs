@@ -16,7 +16,7 @@ fn safe_execution_id(value: &str) -> bool {
 }
 
 pub(super) fn safe_label(value: &str, max_len: usize) -> bool {
-    !value.is_empty() && value.len() <= max_len && !value.chars().any(char::is_control)
+    kiln_types::bounded_text(value, max_len)
 }
 
 pub(super) fn safe_log_text(value: &str) -> bool {

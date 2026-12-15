@@ -145,7 +145,13 @@ pub trait MergeTrainHookSink: Send + Sync + std::fmt::Debug {
 
 /// Pure validation of a single [`MergeTrainHookConfig`].
 pub fn admit_hook_config(config: &MergeTrainHookConfig) -> PortResult<()> {
-    admit_hook_id(&config.id)?;
+    if !valid_hook_token(&config.id, MAX_HOOK_ID_BYTES, true) {
+        return Err(domain(
+            "merge_train_hook_id",
+            "hooks.id",
+            "Merge train hook ID must be 1..=64 ASCII [A-Za-z0-9._-] characters",
+        ));
+    }
     if !(1..=MAX_HOOK_TIMEOUT_MS).contains(&config.timeout_ms) {
         return Err(domain(
             "merge_train_hook_timeout",
@@ -202,17 +208,6 @@ fn valid_hook_token(value: &str, max_bytes: usize, reject_dot_names: bool) -> bo
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-fn admit_hook_id(id: &str) -> PortResult<()> {
-    if !valid_hook_token(id, MAX_HOOK_ID_BYTES, true) {
-        return Err(domain(
-            "merge_train_hook_id",
-            "hooks.id",
-            "Merge train hook ID must be 1..=64 ASCII [A-Za-z0-9._-] characters",
-        ));
-    }
-    Ok(())
 }
 
 fn admit_command_target(program: &Path, args: &[String]) -> PortResult<()> {

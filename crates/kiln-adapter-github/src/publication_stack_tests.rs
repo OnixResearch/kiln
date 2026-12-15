@@ -212,14 +212,7 @@ fn publish(
     (result, server.join().unwrap_or_else(|_| unreachable!()))
 }
 
-fn outcome(result: &PortResult<StackPublication>) -> String {
-    match result {
-        Ok(_) => "ok".to_string(),
-        Err(PortFailure::Domain(diagnostic)) => format!("refused:{}", diagnostic.code),
-        Err(PortFailure::Unknown(failure)) => format!("unknown:{}", failure.code),
-        Err(other) => format!("{other:?}"),
-    }
-}
+use crate::http_client::format_outcome_label as outcome;
 
 #[test]
 // r[verify kiln.github.stack] r[verify kiln.github.stack.scenario.publish]

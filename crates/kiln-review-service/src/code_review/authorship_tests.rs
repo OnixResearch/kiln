@@ -205,22 +205,7 @@ impl Fixture {
             .collect())
     }
 }
-fn commit(repository: &Repository, parent: Option<Oid>, files: &[(&str, &str)]) -> TestResult<Oid> {
-    let mut builder = repository.treebuilder(None)?;
-    for (path, content) in files {
-        builder.insert(*path, repository.blob(content.as_bytes())?, 0o100644)?;
-    }
-    let tree = repository.find_tree(builder.write()?)?;
-    let signature = Signature::new(
-        "Fixture",
-        "fixture@example.invalid",
-        &Time::new(1_700_000_000, 0),
-    )?;
-    let parent = parent.map(|id| repository.find_commit(id)).transpose()?;
-    let parents: Vec<_> = parent.iter().collect();
-    Ok(repository.commit(None, &signature, &signature, "fixture", &tree, &parents)?)
-}
-use super::test_support::{accepted, field, rejected, text};
+use super::test_support::{accepted, commit_fixture as commit, field, rejected, text};
 fn create(request_id: &str, commit: Oid, authorship: Option<Value>) -> Value {
     let mut action = json!({"type":"create","commit":commit.to_string(),"target_ref":MAIN,
         "title":"Declared patch","description":"","wip":false});

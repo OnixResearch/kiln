@@ -44,7 +44,7 @@ impl ReviewDisplay {
         }
         let mut ids = BTreeSet::new();
         for rule in &self.noise {
-            if !valid_principal(&rule.id)
+            if !kiln_types::bounded_principal(&rule.id, MAX_IDENTITY_BYTES)
                 || rule.id.len() > MAX_NOISE_ID_BYTES
                 || !ids.insert(rule.id.as_str())
                 || rule.pattern.len() > MAX_NOISE_PATTERN_BYTES

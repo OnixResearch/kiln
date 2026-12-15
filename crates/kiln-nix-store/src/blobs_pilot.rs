@@ -157,11 +157,7 @@ impl IrohNarImportDescriptor {
     /// Derive an import expectation from an export descriptor.
     pub fn from_export(export: &IrohNarExportDescriptor) -> Result<Self, Diagnostic> {
         export.validate()?;
-        Self::new(
-            export.store_path.clone(),
-            export.blob_hash,
-            export.nar_size,
-        )
+        Self::new(export.store_path.clone(), export.blob_hash, export.nar_size)
     }
 
     /// Validate store path, size bound, format, and `ContentId` parity.
@@ -355,7 +351,7 @@ impl IrohBlobsNarPilot {
     ) -> Result<u64, Diagnostic> {
         self.check_descriptor_bounds(descriptor.nar_size)?;
         descriptor.validate()?;
-        verify_input_size(&nar_data, descriptor.nar_size)?;
+        crate::bao_stream::verify_size(&nar_data, descriptor.nar_size, PILOT_SIZE_DIAGNOSTICS)?;
         let tree = BaoTree::new(descriptor.nar_size, descriptor.block_size);
         let mem_outboard = PreOrderMemOutboard {
             root: blake3::Hash::from(descriptor.blob_hash),
@@ -389,7 +385,7 @@ impl IrohBlobsNarPilot {
         self.check_descriptor_bounds(descriptor.nar_size)?;
         descriptor.validate()?;
         validate_chunk_range(descriptor.nar_size, &chunk_range)?;
-        verify_input_size(&nar_data, descriptor.nar_size)?;
+        crate::bao_stream::verify_size(&nar_data, descriptor.nar_size, PILOT_SIZE_DIAGNOSTICS)?;
         let tree = BaoTree::new(descriptor.nar_size, descriptor.block_size);
         let mem_outboard = PreOrderMemOutboard {
             root: blake3::Hash::from(descriptor.blob_hash),
@@ -640,7 +636,11 @@ impl IrohBlobsNarPilot {
 }
 
 fn validate_store_path(store_path: &str) -> Result<(), Diagnostic> {
-    validate_bounded_line(store_path, MAX_CACHE_TEXT_BYTES, "nix.blobs_pilot.store_path")?;
+    validate_bounded_line(
+        store_path,
+        MAX_CACHE_TEXT_BYTES,
+        "nix.blobs_pilot.store_path",
+    )?;
     if !store_path.starts_with('/') {
         return Err(diagnostic(
             "nix_blobs_pilot_store_path",
@@ -651,25 +651,15 @@ fn validate_store_path(store_path: &str) -> Result<(), Diagnostic> {
     Ok(())
 }
 
-fn verify_input_size(nar_data: &impl Size, expected: u64) -> Result<(), Diagnostic> {
-    let actual = nar_data.size().map_err(|_| {
-        diagnostic(
-            "nix_blobs_pilot_io",
-            "nix.blobs_pilot.input",
-            "failed querying pilot NAR input size",
-        )
-    })?;
-    if let Some(actual_bytes) = actual
-        && actual_bytes != expected
-    {
-        return Err(diagnostic(
-            "nix_blobs_pilot_size_mismatch",
-            "nix.blobs_pilot.size",
-            "NAR input size does not match export descriptor nar_size",
-        ));
-    }
-    Ok(())
-}
+const PILOT_SIZE_DIAGNOSTICS: crate::bao_stream::SizeDiagnostics =
+    crate::bao_stream::SizeDiagnostics {
+        io_code: "nix_blobs_pilot_io",
+        io_field: "nix.blobs_pilot.input",
+        io_message: "failed querying pilot NAR input size",
+        mismatch_code: "nix_blobs_pilot_size_mismatch",
+        mismatch_field: "nix.blobs_pilot.size",
+        mismatch_message: "NAR input size does not match export descriptor nar_size",
+    };
 
 #[cfg(test)]
 mod tests {
@@ -726,9 +716,8 @@ mod tests {
 
         let peer: PublicKey = SecretKey::generate().public();
         let ticket = export.to_ticket(EndpointAddr::new(peer));
-        let roundtrip = BlobTicket::from_str(&ticket.to_string()).map_err(|_| {
-            diagnostic("test_ticket", "test", "BlobTicket roundtrip parse failed")
-        })?;
+        let roundtrip = BlobTicket::from_str(&ticket.to_string())
+            .map_err(|_| diagnostic("test_ticket", "test", "BlobTicket roundtrip parse failed"))?;
         assert_eq!(roundtrip.hash(), export.blob_hash);
         assert_eq!(roundtrip.format(), BlobFormat::Raw);
 
@@ -768,13 +757,9 @@ mod tests {
         )?;
 
         let import_a = IrohNarImportDescriptor::from_export(&desc_a)?;
-        let part_first =
-            pilot.verify_import_range(&import_a, 0..split, Cursor::new(&enc_first))?;
-        let part_second = pilot.verify_import_range(
-            &import_a,
-            split..total_chunks,
-            Cursor::new(&enc_second),
-        )?;
+        let part_first = pilot.verify_import_range(&import_a, 0..split, Cursor::new(&enc_first))?;
+        let part_second =
+            pilot.verify_import_range(&import_a, split..total_chunks, Cursor::new(&enc_second))?;
         let mut combined = Vec::with_capacity(nar_a.len());
         combined.extend_from_slice(&part_first);
         combined.extend_from_slice(&part_second);

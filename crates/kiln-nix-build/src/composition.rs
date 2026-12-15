@@ -3,13 +3,13 @@ use std::path::{Path, PathBuf};
 use kiln_adapter_nix::{
     NixBuildAdapter, NixBuildProfile, NixBuildRuntime, NixOutputBinding, admit_profile,
 };
-use kiln_ci_core::build::{BuildEffectPlan, BuildEvaluationObservation, validate_build_effect_plan};
-use kiln_ci_core::discovery::TaskProposal;
-use kiln_types::{
-    Alias, AttemptId, CandidateId, ContentId, Diagnostic, EffectId, PipelineRevisionId,
+use kiln_ci_core::build::{
+    BuildEffectPlan, BuildEvaluationObservation, validate_build_effect_plan,
 };
+use kiln_ci_core::discovery::TaskProposal;
 use kiln_nix_store::derivation::{AdmittedDerivation, DerivationBounds, ExpectedOutput};
 use kiln_provider_api::{BuildPort, PortFailure, PortResult};
+use kiln_types::{Alias, AttemptId, CandidateId, ContentId, EffectId, PipelineRevisionId};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -52,14 +52,14 @@ pub fn plan_for_task(
     intent: &NixBuildIntent,
 ) -> PortResult<BuildEffectPlan> {
     if task.build_provider != base.provider.profile_id {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_task_provider",
             "nix.task.build_provider",
             "Task build provider differs from the admitted Nix provider",
         ));
     }
     if intent.platform.as_str() != base.platform {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_task_platform",
             "nix.task.intent.platform",
             "Task intent platform differs from the admitted Nix platform",
@@ -128,7 +128,7 @@ pub fn profile_for_admitted_task(
         .map(|output| {
             Ok(NixOutputBinding {
                 name: Alias::new(output.name.clone()).map_err(|_| {
-                    domain(
+                    PortFailure::domain(
                         "nix_task_output",
                         "nix.task.outputs",
                         "admitted derivation output name is not a canonical alias",
@@ -157,14 +157,14 @@ pub fn plan_for_admitted_task(
     admitted: &AdmittedDerivation,
 ) -> PortResult<BuildEffectPlan> {
     if task.build_provider != base.provider.profile_id {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_task_provider",
             "nix.task.build_provider",
             "Task build provider differs from the admitted Nix provider",
         ));
     }
     if intent.platform.as_str() != base.platform {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_task_platform",
             "nix.task.intent.platform",
             "Task intent platform differs from the admitted Nix platform",
@@ -175,7 +175,7 @@ pub fn plan_for_admitted_task(
         .iter()
         .map(|output| {
             Alias::new(output.name.clone()).map_err(|_| {
-                domain(
+                PortFailure::domain(
                     "nix_task_output",
                     "nix.task.outputs",
                     "admitted derivation output name is not a canonical alias",
@@ -184,7 +184,7 @@ pub fn plan_for_admitted_task(
         })
         .collect::<PortResult<Vec<_>>>()
         .map_err(|_| {
-            domain(
+            PortFailure::domain(
                 "nix_task_output",
                 "nix.task.outputs",
                 "admitted derivation output name is not a canonical alias",
@@ -238,7 +238,7 @@ fn profile_derivation_path(base: &NixBuildProfile, task: &TaskProposal) -> PortR
 
 fn task_derivation_path(base: &NixBuildProfile, task: &TaskProposal) -> PortResult<PathBuf> {
     if task.build_provider != base.provider.profile_id {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_task_provider",
             "nix.task.build_provider",
             "Task build provider differs from the admitted Nix provider",
@@ -247,7 +247,7 @@ fn task_derivation_path(base: &NixBuildProfile, task: &TaskProposal) -> PortResu
     if task.derivation.provider_namespace.as_str() != "nix"
         || task.derivation.native_kind.as_str() != "derivation"
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_task_derivation",
             "nix.task.derivation",
             "Task derivation is not a native Nix derivation reference",
@@ -257,7 +257,7 @@ fn task_derivation_path(base: &NixBuildProfile, task: &TaskProposal) -> PortResu
     if path.parent() != Some(base.runtime.store_path.as_path())
         || path.extension() != Some(std::ffi::OsStr::new("drv"))
     {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_task_derivation",
             "nix.task.derivation",
             "Task derivation must be a direct derivation child of the admitted store",
@@ -272,7 +272,7 @@ fn task_outputs(base: &NixBuildProfile, task: &TaskProposal) -> PortResult<Vec<N
         if output.path.provider_namespace.as_str() != "nix"
             || output.path.native_kind.as_str() != "store-path"
         {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_task_output",
                 "nix.task.outputs",
                 "Task output is not a native Nix store-path reference",
@@ -282,7 +282,7 @@ fn task_outputs(base: &NixBuildProfile, task: &TaskProposal) -> PortResult<Vec<N
         if path.parent() != Some(base.runtime.store_path.as_path())
             || !Path::new(&path).is_absolute()
         {
-            return Err(domain(
+            return Err(PortFailure::domain(
                 "nix_task_output",
                 "nix.task.outputs",
                 "Task output must be a direct child of the admitted store",
@@ -294,15 +294,11 @@ fn task_outputs(base: &NixBuildProfile, task: &TaskProposal) -> PortResult<Vec<N
         });
     }
     if outputs.is_empty() {
-        return Err(domain(
+        return Err(PortFailure::domain(
             "nix_task_outputs",
             "nix.task.outputs",
             "Task contains no required Nix outputs",
         ));
     }
     Ok(outputs)
-}
-
-fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(Diagnostic::new(code, field, message))
 }

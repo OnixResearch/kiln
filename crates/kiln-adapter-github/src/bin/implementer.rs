@@ -2077,25 +2077,17 @@ fn emit_json_result<T: serde::Serialize>(
 /// Apply one plan-review command file to the durable work ledger.
 // r[impl kiln.implementation.plan_review]
 fn plan_review(flags: &BTreeMap<String, String>) -> Result<(), ()> {
-    emit_json_result(
-        (|| {
-            let command: kiln_impl_core::PlanReviewCommand =
-                read_json(&required_path(flags, "--command-file")?)?;
-            open_implementer(flags)?.plan_review(&command)
-        })(),
-        "plan review could not be encoded",
-    )
+    let result = required_path(flags, "--command-file")
+        .and_then(|path| read_json::<kiln_impl_core::PlanReviewCommand>(&path))
+        .and_then(|command| open_implementer(flags)?.plan_review(&command));
+    emit_json_result(result, "plan review could not be encoded")
 }
 
 /// Print the feedback on one work version's latest plan for its author.
 fn plan_feedback(flags: &BTreeMap<String, String>) -> Result<(), ()> {
-    emit_json_result(
-        (|| {
-            let work = required_identity(flags, "--work")?;
-            open_implementer(flags)?.plan_feedback(&work)
-        })(),
-        "plan feedback could not be encoded",
-    )
+    let result = required_identity(flags, "--work")
+        .and_then(|work| open_implementer(flags)?.plan_feedback(&work));
+    emit_json_result(result, "plan feedback could not be encoded")
 }
 
 /// Replay frozen plan-review cases into a receipt. No database is opened.

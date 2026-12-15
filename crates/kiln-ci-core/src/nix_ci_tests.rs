@@ -638,9 +638,7 @@ fn retention_roots_independent_slots_and_strict_generation_cas_order() {
 
     // Partial verification MUST fail closed.
     assert_eq!(
-        verify_root_swap(tx10.clone(), &[])
-            .err()
-            .map(|d| d.code),
+        verify_root_swap(tx10.clone(), &[]).err().map(|d| d.code),
         Some("root_swap_verification_failed".to_string())
     );
 
@@ -649,8 +647,13 @@ fn retention_roots_independent_slots_and_strict_generation_cas_order() {
     };
     assert_eq!(tx10_verified.phase, RootSwapPhase::Verified);
 
-    let Ok((registry, tx10_committed, RootSwapCommitOutcome::Committed { release_superseded_links })) =
-        commit_root_swap(&registry, tx10_verified)
+    let Ok((
+        registry,
+        tx10_committed,
+        RootSwapCommitOutcome::Committed {
+            release_superseded_links,
+        },
+    )) = commit_root_swap(&registry, tx10_verified)
     else {
         unreachable!("expected commit_root_swap to succeed");
     };

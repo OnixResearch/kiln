@@ -3,7 +3,8 @@ use super::*;
 use serde::Deserialize;
 use serde_json::Value;
 
-const FIXTURE: &str = include_str!("../../../kiln-web-service/tests/fixtures/work-board/eligibility.json");
+const FIXTURE: &str =
+    include_str!("../../../kiln-web-service/tests/fixtures/work-board/eligibility.json");
 
 #[derive(Deserialize)]
 struct Fixture {

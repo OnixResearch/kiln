@@ -49,24 +49,8 @@ pub(crate) struct Definition {
     pub delivery_route: crate::implementation_campaign::NativeDeliveryRoute,
 }
 
-fn valid_principal(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_PRINCIPAL_BYTES
-        && !value.chars().any(|c| c.is_control() || c.is_whitespace())
-        && !value.contains('*')
-}
-
 pub(super) fn valid_campaign_id(value: &str) -> bool {
-    !value.trim().is_empty()
-        && value.len() <= kiln_impl_core::campaign::MAX_ID_BYTES
-        && !value.chars().any(char::is_control)
-}
-
-fn valid_role(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_ROLE_BYTES
-        && !value.chars().any(|c| c.is_control() || c.is_whitespace())
-        && !value.contains('*')
+    kiln_types::bounded_nonblank_text(value, kiln_impl_core::campaign::MAX_ID_BYTES)
 }
 
 fn unique<'a, T: Ord + 'a>(values: impl IntoIterator<Item = &'a T>) -> bool {
@@ -79,14 +63,17 @@ impl Profile {
         let is_grants_valid = (1..=MAX_GRANTS).contains(&self.grants.len())
             && unique(self.grants.iter().map(|grant| &grant.principal))
             && self.grants.iter().all(|grant| {
-                valid_principal(&grant.principal)
+                kiln_types::bounded_principal(&grant.principal, MAX_PRINCIPAL_BYTES)
                     && (1..=MAX_GRANT_CAMPAIGNS).contains(&grant.campaigns.len())
                     && grant.campaigns.iter().all(|id| valid_campaign_id(id))
                     && unique(&grant.campaigns)
                     && !grant.commands.is_empty()
                     && unique(&grant.commands)
                     && grant.review_roles.len() <= MAX_REVIEW_ROLES
-                    && grant.review_roles.iter().all(|role| valid_role(role))
+                    && grant
+                        .review_roles
+                        .iter()
+                        .all(|role| kiln_types::bounded_principal(role, MAX_ROLE_BYTES))
                     && unique(&grant.review_roles)
             });
         let is_definitions_valid = self.definitions.len() <= MAX_DEFINITIONS

@@ -3,9 +3,65 @@
 use std::io::Read;
 
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
+use zeroize::Zeroizing;
 
+use crate::secret::ResolvedSecret;
 use crate::status::error_chain_timeout;
 use crate::{domain, infrastructure};
+
+pub(crate) struct GiteaHttpTransport {
+    pub(crate) endpoint: String,
+    pub(crate) token: ResolvedSecret,
+    agent: ureq::Agent,
+    max_response_bytes: usize,
+    diagnostics: &'static HttpClientDiagnostics,
+}
+
+impl GiteaHttpTransport {
+    pub(crate) fn new(
+        endpoint: String,
+        token: ResolvedSecret,
+        agent: ureq::Agent,
+        max_response_bytes: usize,
+        diagnostics: &'static HttpClientDiagnostics,
+    ) -> Self {
+        Self {
+            endpoint,
+            token,
+            agent,
+            max_response_bytes,
+            diagnostics,
+        }
+    }
+
+    pub(crate) fn request(&self, method: &str, path: &str) -> PortResult<ureq::Request> {
+        let authorization = Zeroizing::new(format!("token {}", self.token.as_str()?));
+        Ok(self
+            .agent
+            .request(method, &format!("{}{path}", self.endpoint))
+            .set("Authorization", &authorization)
+            .set("Accept", "application/json")
+            .set("User-Agent", "kiln-gitea-adapter"))
+    }
+
+    pub(crate) fn response(
+        &self,
+        result: Result<ureq::Response, ureq::Error>,
+        mutation: bool,
+        expected: u16,
+    ) -> PortResult<ureq::Response> {
+        classify_response(result, mutation, expected, self.diagnostics)
+    }
+
+    pub(crate) fn body(&self, response: ureq::Response, mutation: bool) -> PortResult<Vec<u8>> {
+        read_bounded_body(
+            response,
+            self.max_response_bytes,
+            mutation,
+            self.diagnostics,
+        )
+    }
+}
 
 /// Diagnostic labels for one Gitea HTTP client surface (`status` or `merge_train`).
 pub(crate) struct HttpClientDiagnostics {

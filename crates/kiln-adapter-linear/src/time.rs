@@ -93,40 +93,13 @@ fn days_in_month(year: i64, month: i64) -> Option<i64> {
 
 /// Format Unix milliseconds as strict RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
 pub fn format_rfc3339_utc(ms: u64) -> kiln_provider_api::PortResult<String> {
-    let seconds = i64::try_from(ms / 1_000).map_err(|_| {
-        crate::domain(
-            "linear_timestamp",
-            "timestamp",
-            "timestamp exceeds supported range",
-        )
-    })?;
-    let days = seconds.div_euclid(86_400);
-    let rem = seconds.rem_euclid(86_400);
-    let shifted = days + 719_468;
-    let era = shifted.div_euclid(146_097);
-    let doe = shifted - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    if month <= 2 {
-        year += 1;
-    }
-    if !(MIN_YEAR..=MAX_YEAR).contains(&year) {
-        return Err(crate::domain(
-            "linear_timestamp",
-            "timestamp",
-            "timestamp is outside supported 1970..=9999 range",
-        ));
-    }
-    let hour = rem / 3_600;
-    let minute = (rem % 3_600) / 60;
-    let second = rem % 60;
-    Ok(format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
-    ))
+    kiln_forge_shell::format_rfc3339_utc_ms(
+        ms,
+        "linear_timestamp",
+        "timestamp",
+        "timestamp exceeds supported range",
+        "timestamp is outside supported 1970..=9999 range",
+    )
 }
 
 #[cfg(test)]

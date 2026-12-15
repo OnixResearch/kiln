@@ -54,10 +54,9 @@ impl Profile {
             || !kiln_review_service::support::absolute(&self.signer_seed_file)
             || self.write_principals.is_empty()
             || self.write_principals.len() > MAX_PRINCIPALS
-            || self
-                .write_principals
-                .iter()
-                .any(|principal| !valid_principal(principal) || !principals.insert(principal))
+            || self.write_principals.iter().any(|principal| {
+                !kiln_types::bounded_principal(principal, 256) || !principals.insert(principal)
+            })
         {
             return Err("work profile schema, paths or principals rejected".into());
         }
@@ -71,13 +70,6 @@ impl Profile {
         profile.admit()?;
         Ok(profile)
     }
-}
-
-fn valid_principal(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 256
-        && !value.chars().any(|c| c.is_control() || c.is_whitespace())
-        && !value.contains('*')
 }
 
 /// No repository handle or cached projection outlives a request. Every read
@@ -153,7 +145,7 @@ impl Workspace {
         if role == Role::Worker {
             return error(403, "worker_scope");
         }
-        if !valid_principal(principal) {
+        if !kiln_types::bounded_principal(principal, 256) {
             return error(403, "work_principal_denied");
         }
         let detail = target.strip_prefix("/api/work/objects/");

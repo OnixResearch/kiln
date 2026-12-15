@@ -225,12 +225,5 @@ impl AutomationProfile {
 
 pub(crate) fn valid_reference(value: &str) -> bool {
     (value.starts_with("refs/heads/") || value.starts_with("refs/tags/"))
-        && value.len() <= 512
-        && !value.ends_with('/')
-        && !value.contains("..")
-        && !value.contains("@{")
-        && !value.contains("//")
-        && !value
-            .bytes()
-            .any(|v| v.is_ascii_control() || v.is_ascii_whitespace() || b"~^:?*[\\".contains(&v))
+        && kiln_types::is_valid_git_ref_tail(value, 512)
 }
