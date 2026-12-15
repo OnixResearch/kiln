@@ -149,6 +149,9 @@ let
       buildAndTestSubdir = "runtime/kiln-branchfs-fuse";
       cargoLock = {
         lockFile = root + "/runtime/kiln-branchfs-fuse/Cargo.lock";
+        outputHashes = {
+          "content-identity-core-0.1.0" = "sha256-A2oo93c3rYv/J3VXviVAR972/iAT3Pdw5ydMlxb0DB4=";
+        };
       };
       nativeBuildInputs = [
         pkgs.cmake

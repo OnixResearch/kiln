@@ -211,6 +211,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "content-identity-core"
+version = "0.1.0"
+source = "git+https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git?rev=17a083188d360e09d0eb03b170b72a27a0977d88#17a083188d360e09d0eb03b170b72a27a0977d88"
+dependencies = [
+ "blake3",
+ "serde",
+]
+
+[[package]]
 name = "core_detect"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -767,10 +776,12 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "git2",
+ "kiln-ci-core",
  "kiln-codec",
  "kiln-provider-api",
+ "kiln-review-core",
+ "kiln-types",
  "libpijul",
- "onix-kiln-core",
  "pijul-config",
  "pijul-macros",
  "pijul-repository",
@@ -844,7 +855,9 @@ dependencies = [
 name = "kiln-provider-api"
 version = "0.1.0"
 dependencies = [
- "onix-kiln-core",
+ "kiln-ci-core",
+ "kiln-review-core",
+ "kiln-types",
  "serde",
 ]
 
@@ -863,6 +876,7 @@ dependencies = [
 name = "kiln-types"
 version = "0.1.0"
 dependencies = [
+ "content-identity-core",
  "serde",
 ]
 
@@ -873,7 +887,7 @@ dependencies = [
  "blake3",
  "cap-root-core",
  "kiln-provider-api",
- "onix-kiln-core",
+ "kiln-types",
  "serde",
  "serde_json",
 ]
