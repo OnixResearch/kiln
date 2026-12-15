@@ -1,0 +1,18 @@
+{
+  "depends_on": [
+    "derive-world-aspen-silicon-to-world",
+    "derive-world-campaign-frontier-fod",
+    "derive-world-kiln-autonomous-factory",
+    "derive-world-lattice-wasm-memo",
+    "derive-world-mantle-hyperstore"
+  ],
+  "groups": [
+    "derive-world",
+    "wave-10"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}
