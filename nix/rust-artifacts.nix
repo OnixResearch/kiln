@@ -26,9 +26,7 @@ let
       # rejects inside fixed-output derivations. Cone-mode sparse checkout keeps
       # root manifests, `crates/`, `src/`, `vendor/`, and Rust test entrypoints
       # while excluding `evidence/` and `tests/fixtures/`.
-      importCargoLock = pkgs.callPackage (
-        nixpkgs + "/pkgs/build-support/rust/import-cargo-lock.nix"
-      ) {
+      importCargoLock = pkgs.callPackage (nixpkgs + "/pkgs/build-support/rust/import-cargo-lock.nix") {
         cargo = toolchain;
         fetchgit =
           args:
@@ -53,17 +51,81 @@ let
       };
 
       # Single shared vendored Cargo dependency closure derived from Cargo.lock.
-      cargoDeps = importCargoLock {
-        lockFile = root + "/Cargo.lock";
-        outputHashes = {
-          "artifact-binding-core-0.1.0" = "sha256-Xr7ocFkPN15XYb6NA4bv3I9Q42NvoSYtXWfsrj7I3WY=";
-          "choregraph-history-0.1.0" = "sha256-KK5bBPW77NuLA5lIno+YN0kf3HhArkQCTZ2itcAd9cM=";
-          "content-identity-core-0.1.0" = "sha256-dwcdRV9LBJEczU9fLN6AYT7cpLcke3auJa7ffPHmoyc=";
-          "schema-identity-core-0.1.0" = "sha256-gRrLAZUz+NE17zrRLSkxKMlwOwltF4yvCK0W++V63u0=";
-          "schema-migration-core-0.1.0" = "sha256-AnWxKYQTgvQwzLPMyiGmUroVNVuLos6ThjP0cGRiCcs=";
-          "molten-core-0.1.0" = "sha256-d73PfXWerVipbTzlZeQ0+VT/4/v/kTuyLYeg1rntaHU=";
-        };
+      # nixpkgs importCargoLock indexes git outputHashes by "${name}-${version}",
+      # so two revisions of `content-identity-core-0.1.0` collide in its single
+      # vendor directory. Keep the workspace pin (17a08318) in the primary vendor
+      # dir and serve the legacy transitive pin (7f55597b, used by molten-core /
+      # schema-*-core) from a dedicated sibling vendor source inside cargoDeps.
+      legacyContentIdentityRev = "7f55597b5dc879b7601856e8d7fd0dbacaa2a498";
+      legacyContentIdentityUrl = "https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git";
+      legacyContentIdentitySource = "git+${legacyContentIdentityUrl}?rev=${legacyContentIdentityRev}#${legacyContentIdentityRev}";
+      legacyContentIdentityStanza = ''
+        [[package]]
+        name = "content-identity-core"
+        version = "0.1.0"
+        source = "${legacyContentIdentitySource}"
+        dependencies = [
+         "blake3",
+         "serde",
+        ]
+      '';
+      rawLockContents = builtins.readFile (root + "/Cargo.lock");
+      primaryLockContents =
+        builtins.replaceStrings [ legacyContentIdentityStanza ] [ "" ]
+          rawLockContents;
+      legacyContentIdentitySrc = pkgs.fetchgit {
+        url = legacyContentIdentityUrl;
+        rev = legacyContentIdentityRev;
+        hash = "sha256-dwcdRV9LBJEczU9fLN6AYT7cpLcke3auJa7ffPHmoyc=";
       };
+      baseCargoDeps =
+        assert primaryLockContents != rawLockContents;
+        importCargoLock {
+          lockFileContents = primaryLockContents;
+          outputHashes = {
+            "artifact-binding-core-0.1.0" = "sha256-Xr7ocFkPN15XYb6NA4bv3I9Q42NvoSYtXWfsrj7I3WY=";
+            "choregraph-history-0.1.0" = "sha256-KK5bBPW77NuLA5lIno+YN0kf3HhArkQCTZ2itcAd9cM=";
+            "content-identity-core-0.1.0" = "sha256-A2oo93c3rYv/J3VXviVAR972/iAT3Pdw5ydMlxb0DB4=";
+            "schema-identity-core-0.1.0" = "sha256-gRrLAZUz+NE17zrRLSkxKMlwOwltF4yvCK0W++V63u0=";
+            "schema-migration-core-0.1.0" = "sha256-AnWxKYQTgvQwzLPMyiGmUroVNVuLos6ThjP0cGRiCcs=";
+            "secret-screen-core-0.1.0" = "sha256-KPM+fdozg7pisOzvd6kyhvG/FS8IPY1KKvhI9KLAhp0=";
+            "molten-core-0.1.0" = "sha256-d73PfXWerVipbTzlZeQ0+VT/4/v/kTuyLYeg1rntaHU=";
+          };
+        };
+      cargoDeps =
+        pkgs.runCommand "cargo-vendor-dir"
+          {
+            passthru = {
+              lockFile = root + "/Cargo.lock";
+            };
+          }
+          ''
+            mkdir -p "$out/.cargo" "$out/extra-git-vendor"
+            for entry in "${baseCargoDeps}"/*; do
+              name="$(basename "$entry")"
+              if [ "$name" = "Cargo.lock" ]; then
+                continue
+              fi
+              ln -s "$entry" "$out/$name"
+            done
+            ln -s ${root + "/Cargo.lock"} "$out/Cargo.lock"
+
+            cp -rL "${legacyContentIdentitySrc}" "$out/extra-git-vendor/content-identity-core-0.1.0"
+            chmod -R u+w "$out/extra-git-vendor/content-identity-core-0.1.0"
+            printf '{"files":{},"package":null}' > "$out/extra-git-vendor/content-identity-core-0.1.0/.cargo-checksum.json"
+
+            cat "${baseCargoDeps}/.cargo/config.toml" > "$out/.cargo/config.toml"
+            cat >> "$out/.cargo/config.toml" <<'EOF'
+
+            [source."${legacyContentIdentitySource}"]
+            git = "${legacyContentIdentityUrl}"
+            rev = "${legacyContentIdentityRev}"
+            replace-with = "vendored-sources-content-identity-7f55597b"
+
+            [source.vendored-sources-content-identity-7f55597b]
+            directory = "@vendor@/extra-git-vendor"
+            EOF
+          '';
 
       # Dependency-only manifest closure: strictly workspace manifests, Cargo.lock,
       # toolchain pin, .cargo config, crate Cargo.toml files, and vendored crates.
