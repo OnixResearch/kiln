@@ -1,0 +1,18 @@
+{
+  "depends_on": [
+    "derive-world-kiln-replay-train",
+    "derive-world-mantle-hyperstore",
+    "derive-world-onixos-intent-recipes",
+    "derive-world-vein-convergence",
+    "gate-merge-train-with-vein-octet-kamacite-and-fix-cairn-drift"
+  ],
+  "groups": [
+    "derive-world",
+    "wave-8"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}
