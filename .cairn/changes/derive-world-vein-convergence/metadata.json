@@ -1,0 +1,18 @@
+{
+  "depends_on": [
+    "derive-world-cairn-governance",
+    "derive-world-campaign-frontier-fod",
+    "derive-world-egglog-commutative-commits",
+    "derive-world-kiln-replay-train",
+    "derive-world-mneme-functional-vaults"
+  ],
+  "groups": [
+    "derive-world",
+    "wave-6"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

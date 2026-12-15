@@ -1,9 +1,9 @@
-# Master Lattice 15-node Multi-Wave Orchestrator DAG: "Derive the World"
+# Master Lattice 17-node Multi-Wave Orchestrator DAG: "Derive the World"
 #
-# Chains all 6 purely-functional derivation waves (Waves 0..5) across the Onix
+# Chains all 7 purely-functional derivation waves (Waves 0..6) across the Onix
 # stack using native Lattice `subworkflow`, `condition`, and `merge` nodes:
 #
-#   Node 0  : Audit Cairn DAG integrity (`derive-world` group across kiln + mantle + lattice + cairn)
+#   Node 0  : Audit Cairn DAG integrity (`derive-world` across kiln + mantle + lattice + cairn + vein)
 #   Node 1  : Subworkflow `derive-world-wave0-mantle-vcs` (BLAKE3 drv core, jj/pijul/iroh, FOD)
 #   Node 2  : Condition (`WAVE0_VERDICT=PASS` vs `FAIL`)
 #   Node 3  : Subworkflow `derive-world-wave1-platform` (Replay Train, Cairn verify-recipe, OnixOS intent)
@@ -16,8 +16,10 @@
 #   Node 10 : Condition (`WAVE4_VERDICT=PASS` vs `FAIL`)
 #   Node 11 : Subworkflow `derive-world-wave5-cairn-governance` (Evidence transfer, non-interference, consistency, Iroh archives, .qual veto, WASM cairn, floating sync)
 #   Node 12 : Condition (`WAVE5_VERDICT=PASS` vs `FAIL`)
-#   Node 13 : Merge(collect) all 6 wave receipts + DAG audit
-#   Node 14 : Seal master chain-hash manifest (`DERIVE_WORLD_VERDICT=PASS`)
+#   Node 13 : Subworkflow `derive-world-wave6-vein-convergence` (Floating drift/consolidate, EquivCerts cutoff, anti-unify distill, Rust<->Nickel Kamacite, FleetLeafIndex, Mneme v2 tombstones, Lyapunov ratchet)
+#   Node 14 : Condition (`WAVE6_VERDICT=PASS` vs `FAIL`)
+#   Node 15 : Merge(collect) all 7 wave receipts + DAG audit
+#   Node 16 : Seal master chain-hash manifest (`DERIVE_WORLD_VERDICT=PASS`)
 #
 # Validate with:
 #   nickel typecheck workflows/derive-world-master.ncl
@@ -29,26 +31,27 @@ let kiln_dir = "/home/brittonr/git/OnixResearch/kiln" in
 let mantle_dir = "/home/brittonr/git/OnixResearch/mantle" in
 let lattice_dir = "/home/brittonr/git/OnixResearch/lattice" in
 let cairn_dir = "/home/brittonr/git/OnixResearch/cairn" in
+let vein_dir = "/home/brittonr/git/OnixResearch/vein" in
 let out_root = "/tmp/derive-world/master" in
 let make_shell = S.make_shell_in_dir_no_pipe in
 let make_merge = S.make_merge in
 let make_subworkflow = S.make_subworkflow in
 let dag_audit_cmd =
-  "set -eu; mkdir -p \"%{out_root}\"; cairn change graph --root \"%{kiln_dir}\" --format json > \"%{out_root}/kiln-dag.json\"; cairn change list --root \"%{kiln_dir}\" --group derive-world > \"%{out_root}/kiln-group.json\"; cairn change show derive-world-mantle-vcs-core --root \"%{mantle_dir}\" > \"%{out_root}/mantle-wave0.json\"; cairn change show derive-world-lattice-fabric --root \"%{lattice_dir}\" > \"%{out_root}/lattice-wave4.json\"; cairn change show derive-world-cairn-governance --root \"%{cairn_dir}\" > \"%{out_root}/cairn-wave5.json\"; printf 'DAG_AUDIT=PASS\\nchanges=12_kiln+1_mantle+1_lattice+1_cairn\\n'"
+  "set -eu; mkdir -p \"%{out_root}\"; cairn change graph --root \"%{kiln_dir}\" --format json > \"%{out_root}/kiln-dag.json\"; cairn change list --root \"%{kiln_dir}\" --group derive-world > \"%{out_root}/kiln-group.json\"; cairn change show derive-world-mantle-vcs-core --root \"%{mantle_dir}\" > \"%{out_root}/mantle-wave0.json\"; cairn change show derive-world-lattice-fabric --root \"%{lattice_dir}\" > \"%{out_root}/lattice-wave4.json\"; cairn change show derive-world-cairn-governance --root \"%{cairn_dir}\" > \"%{out_root}/cairn-wave5.json\"; cairn change show derive-world-vein-convergence --root \"%{vein_dir}\" > \"%{out_root}/vein-wave6.json\"; printf 'DAG_AUDIT=PASS\\nchanges=13_kiln+1_mantle+1_lattice+1_cairn+1_vein\\n'"
 in
 let seal_cmd =
-  "set -eu; for f in \"%{out_root}/kiln-dag.json\" \"%{out_root}/kiln-group.json\" \"%{out_root}/mantle-wave0.json\" \"%{out_root}/lattice-wave4.json\" \"%{out_root}/cairn-wave5.json\" \"/tmp/derive-world/wave0/WAVE0_VERDICT.txt\" \"/tmp/derive-world/wave1/WAVE1_VERDICT.txt\" \"/tmp/derive-world/wave2/WAVE2_VERDICT.txt\" \"/tmp/derive-world/wave3/WAVE3_VERDICT.txt\" \"/tmp/derive-world/wave4/WAVE4_VERDICT.txt\" \"/tmp/derive-world/wave5/WAVE5_VERDICT.txt\"; do test -s \"$f\"; done; printf 'DERIVE_WORLD_VERDICT=PASS\\nwaves=6/6\\ncairn_changes=12_kiln+1_mantle+1_lattice+1_cairn\\n' | tee \"%{out_root}/DERIVE_WORLD_VERDICT.txt\""
+  "set -eu; for f in \"%{out_root}/kiln-dag.json\" \"%{out_root}/kiln-group.json\" \"%{out_root}/mantle-wave0.json\" \"%{out_root}/lattice-wave4.json\" \"%{out_root}/cairn-wave5.json\" \"%{out_root}/vein-wave6.json\" \"/tmp/derive-world/wave0/WAVE0_VERDICT.txt\" \"/tmp/derive-world/wave1/WAVE1_VERDICT.txt\" \"/tmp/derive-world/wave2/WAVE2_VERDICT.txt\" \"/tmp/derive-world/wave3/WAVE3_VERDICT.txt\" \"/tmp/derive-world/wave4/WAVE4_VERDICT.txt\" \"/tmp/derive-world/wave5/WAVE5_VERDICT.txt\" \"/tmp/derive-world/wave6/WAVE6_VERDICT.txt\"; do test -s \"$f\"; done; printf 'DERIVE_WORLD_VERDICT=PASS\\nwaves=7/7\\ncairn_changes=13_kiln+1_mantle+1_lattice+1_cairn+1_vein\\n' | tee \"%{out_root}/DERIVE_WORLD_VERDICT.txt\""
 in
 (
   {
     meta = {
       name = "derive-world-master",
-      description = "Master 6-wave Lattice orchestrator for Derive-the-World: audits the 15-change Cairn DAG (12 kiln + 1 mantle + 1 lattice + 1 cairn) and gates Waves 0..5 via native subworkflow, condition, durable approval bypass, annotation drift veto, and collect-merge barriers.",
+      description = "Master 7-wave Lattice orchestrator for Derive-the-World: audits the 17-change Cairn DAG (13 kiln + 1 mantle + 1 lattice + 1 cairn + 1 vein) and gates Waves 0..6 via native subworkflow, condition, durable approval bypass, annotation drift veto, Lyapunov ratchet, and collect-merge barriers.",
       created = "2026-12-15T07:52:00+00:00",
-      modified = "2026-12-15T09:12:00+00:00",
+      modified = "2026-12-15T09:25:00+00:00",
     },
     nodes = [
-      { id = 0, label = "Audit Derive-the-World Cairn DAG (kiln + mantle + lattice + cairn)", x = 0, y = 0, input_ports = [{ id = 0, label = "stdin", type_tag = "string" }], output_ports = [{ id = 1, label = "stdout", type_tag = "string" }, { id = 2, label = "stderr", type_tag = "string" }, { id = 3, label = "exit", type_tag = "exitcode" }] },
+      { id = 0, label = "Audit Derive-the-World Cairn DAG (kiln + mantle + lattice + cairn + vein)", x = 0, y = 0, input_ports = [{ id = 0, label = "stdin", type_tag = "string" }], output_ports = [{ id = 1, label = "stdout", type_tag = "string" }, { id = 2, label = "stderr", type_tag = "string" }, { id = 3, label = "exit", type_tag = "exitcode" }] },
       { id = 1, label = "Wave 0: Mantle VCS Core & Iroh CAS", x = 320, y = 0, input_ports = [{ id = 4, label = "input", type_tag = "string" }], output_ports = [{ id = 5, label = "result", type_tag = "string" }] },
       { id = 2, label = "Gate Wave 0 (WAVE0_VERDICT)", x = 600, y = 0, input_ports = [{ id = 6, label = "value", type_tag = "any" }], output_ports = [{ id = 7, label = "pass", type_tag = "any" }, { id = 8, label = "fail", type_tag = "any" }] },
       { id = 3, label = "Wave 1: Replay Train, Cairn Verify & OnixOS Intent", x = 900, y = 0, input_ports = [{ id = 9, label = "input", type_tag = "string" }], output_ports = [{ id = 10, label = "result", type_tag = "string" }] },
@@ -61,30 +64,35 @@ in
       { id = 10, label = "Gate Wave 4 (WAVE4_VERDICT)", x = 2940, y = 0, input_ports = [{ id = 26, label = "value", type_tag = "any" }], output_ports = [{ id = 27, label = "pass", type_tag = "any" }, { id = 28, label = "fail", type_tag = "any" }] },
       { id = 11, label = "Wave 5: Cairn Formal Governance Fabric (Transfer, Footprints, Sync)", x = 3240, y = 0, input_ports = [{ id = 29, label = "input", type_tag = "string" }], output_ports = [{ id = 30, label = "result", type_tag = "string" }] },
       { id = 12, label = "Gate Wave 5 (WAVE5_VERDICT)", x = 3540, y = 0, input_ports = [{ id = 31, label = "value", type_tag = "any" }], output_ports = [{ id = 32, label = "pass", type_tag = "any" }, { id = 33, label = "fail", type_tag = "any" }] },
-      { id = 13, label = "Collect Master Chain-Hash Wave Receipts (Waves 0..5)", x = 3840, y = 0, input_ports = [{ id = 34, label = "dag_audit", type_tag = "any" }, { id = 35, label = "wave0", type_tag = "any" }, { id = 36, label = "wave1", type_tag = "any" }, { id = 37, label = "wave2", type_tag = "any" }, { id = 38, label = "wave3", type_tag = "any" }, { id = 39, label = "wave4", type_tag = "any" }, { id = 40, label = "wave5", type_tag = "any" }], output_ports = [{ id = 41, label = "merged", type_tag = "any" }] },
-      { id = 14, label = "Seal Master Derive-the-World Verdict", x = 4140, y = 0, input_ports = [{ id = 42, label = "stdin", type_tag = "string" }], output_ports = [{ id = 43, label = "stdout", type_tag = "string" }, { id = 44, label = "stderr", type_tag = "string" }, { id = 45, label = "exit", type_tag = "exitcode" }] },
+      { id = 13, label = "Wave 6: Vein Proof-Carrying Self-Converging Codebases", x = 3840, y = 0, input_ports = [{ id = 34, label = "input", type_tag = "string" }], output_ports = [{ id = 35, label = "result", type_tag = "string" }] },
+      { id = 14, label = "Gate Wave 6 (WAVE6_VERDICT)", x = 4140, y = 0, input_ports = [{ id = 36, label = "value", type_tag = "any" }], output_ports = [{ id = 37, label = "pass", type_tag = "any" }, { id = 38, label = "fail", type_tag = "any" }] },
+      { id = 15, label = "Collect Master Chain-Hash Wave Receipts (Waves 0..6)", x = 4440, y = 0, input_ports = [{ id = 39, label = "dag_audit", type_tag = "any" }, { id = 40, label = "wave0", type_tag = "any" }, { id = 41, label = "wave1", type_tag = "any" }, { id = 42, label = "wave2", type_tag = "any" }, { id = 43, label = "wave3", type_tag = "any" }, { id = 44, label = "wave4", type_tag = "any" }, { id = 45, label = "wave5", type_tag = "any" }, { id = 46, label = "wave6", type_tag = "any" }], output_ports = [{ id = 47, label = "merged", type_tag = "any" }] },
+      { id = 16, label = "Seal Master Derive-the-World Verdict", x = 4740, y = 0, input_ports = [{ id = 48, label = "stdin", type_tag = "string" }], output_ports = [{ id = 49, label = "stdout", type_tag = "string" }, { id = 50, label = "stderr", type_tag = "string" }, { id = 51, label = "exit", type_tag = "exitcode" }] },
     ],
     edges = [
       { source = 1, target = 4 },
-      { source = 1, target = 34 },
+      { source = 1, target = 39 },
       { source = 5, target = 6 },
       { source = 7, target = 9 },
-      { source = 7, target = 35 },
+      { source = 7, target = 40 },
       { source = 10, target = 11 },
       { source = 12, target = 14 },
-      { source = 12, target = 36 },
+      { source = 12, target = 41 },
       { source = 15, target = 16 },
       { source = 17, target = 19 },
-      { source = 17, target = 37 },
+      { source = 17, target = 42 },
       { source = 20, target = 21 },
       { source = 22, target = 24 },
-      { source = 22, target = 38 },
+      { source = 22, target = 43 },
       { source = 25, target = 26 },
       { source = 27, target = 29 },
-      { source = 27, target = 39 },
+      { source = 27, target = 44 },
       { source = 30, target = 31 },
-      { source = 32, target = 40 },
-      { source = 41, target = 42 },
+      { source = 32, target = 34 },
+      { source = 32, target = 45 },
+      { source = 35, target = 36 },
+      { source = 37, target = 46 },
+      { source = 47, target = 48 },
     ],
     configs = [
       make_shell 0 kiln_dir dag_audit_cmd 60,
@@ -100,8 +108,10 @@ in
       S.make_verdict_condition 10 "WAVE4_VERDICT",
       make_subworkflow 11 "derive-world-wave5-cairn-governance",
       S.make_verdict_condition 12 "WAVE5_VERDICT",
-      make_merge 13 ["dag_audit", "wave0", "wave1", "wave2", "wave3", "wave4", "wave5"],
-      make_shell 14 kiln_dir seal_cmd 60,
+      make_subworkflow 13 "derive-world-wave6-vein-convergence",
+      S.make_verdict_condition 14 "WAVE6_VERDICT",
+      make_merge 15 ["dag_audit", "wave0", "wave1", "wave2", "wave3", "wave4", "wave5", "wave6"],
+      make_shell 16 kiln_dir seal_cmd 60,
     ],
     triggers = [],
   }
