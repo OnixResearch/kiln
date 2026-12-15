@@ -1,0 +1,14 @@
+{
+  "depends_on": [
+    "derive-world-mantle-vcs-core"
+  ],
+  "groups": [
+    "derive-world",
+    "wave-1"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "depends_on": [
+    "derive-world-aspen-policy-rebase",
+    "derive-world-egglog-commutative-commits",
+    "derive-world-kiln-replay-train",
+    "derive-world-mneme-functional-vaults"
+  ],
+  "groups": [
+    "derive-world",
+    "wave-3"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "depends_on": [
+    "derive-world-cairn-recipe-verify",
+    "derive-world-egglog-commutative-commits"
+  ],
+  "groups": [
+    "derive-world",
+    "wave-3"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}
