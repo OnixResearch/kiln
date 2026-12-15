@@ -1,0 +1,18 @@
+{
+  "depends_on": [
+    "derive-world-kiln-replay-train",
+    "derive-world-lattice-wasm-memo",
+    "derive-world-mantle-vcs-core",
+    "derive-world-noble-proof-commits",
+    "derive-world-vein-convergence"
+  ],
+  "groups": [
+    "derive-world",
+    "wave-7"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}
