@@ -1,0 +1,16 @@
+{
+  "depends_on": [
+    "derive-world-campaign-frontier-fod",
+    "derive-world-lattice-wasm-memo",
+    "derive-world-noble-proof-commits"
+  ],
+  "groups": [
+    "derive-world",
+    "wave-4"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}
