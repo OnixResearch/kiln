@@ -1,0 +1,5 @@
+## Kiln Integration of Wave 9 Silicon-to-World Version Control
+
+1. **Hardware-Rooted Signing Keys (`aspen-vault`)**: Builder hosts unseal Ed25519 quorum, Noble LMS/HSS, and Lattice UCAN keys only when `measured_uki_blake3` matches an `ApprovedUkiHash` (`OnixOS UkiGeneration.uki_blake3`) and `k`-of-`n` GF(256) Shamir peers authorize (`UKI_THRESHOLD_STATUS=UNSEALED_ATTESTED`).
+2. **Witnessed World Commits + Prolly/Cell Derivations**: `kiln-adapter-aspen` promotes live service/vat state via `molten-world-commit-merge` + `molten-world-witness` (`FreshAdmission`), using `molten-prolly-map` subtree early cutoff and floating `molten-cells` `storage-migration-recipe-v1` derivations.
+3. **Whole-Cluster Replay Before Canary Rollout**: Before Kiln's `canary_rollout.rs` upgrades `aspen2`, `molten-world-replay` + `molten-distributed-multinode-core` replays recorded 5-node cluster traces against the new `molten-executable-extent` + `molten-spacewasm` shadow world and verifies SLO invariants via `molten-reliability-model-core`.

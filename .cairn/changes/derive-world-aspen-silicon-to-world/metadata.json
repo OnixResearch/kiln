@@ -1,0 +1,17 @@
+{
+  "depends_on": [
+    "derive-world-aspen-policy-rebase",
+    "derive-world-kiln-autonomous-factory",
+    "derive-world-mantle-hyperstore",
+    "derive-world-noble-proof-commits"
+  ],
+  "groups": [
+    "derive-world",
+    "wave-9"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}
