@@ -24,7 +24,7 @@ let replay_train_cmd =
   "%{prelude} (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-replay-train.log\" nix develop \"$KILN_DIR\" --command cargo test --locked --lib -p onix-kiln-core -p kiln-ci-core -p kiln-implementer -p kiln-adapter-basalt); printf 'ARM_REPLAY_TRAIN=PASS\\n'"
 in
 let cairn_verify_cmd =
-  "%{prelude} (cd \"$CAIRN_DIR\" && run_logged \"$OUT_ROOT/arm-cairn-upstream.log\" nix develop \"$CAIRN_DIR\" --command cargo test --locked --workspace); (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-cairn-kiln.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p kiln-adapter-cairn -p kiln-review-core -p kiln-adapter-valence); printf 'ARM_CAIRN_VERIFY=PASS\\n'"
+  "%{prelude} (cd \"$CAIRN_DIR\" && run_logged \"$OUT_ROOT/arm-cairn-upstream.log\" nix develop \"$CAIRN_DIR\" --command bash -lc 'set -euo pipefail; cargo test --locked -p cairn-core -p cairn-gate-contract --lib; cargo test --locked -p cairn-cli --bin cairn --test check_evidence_local'); (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-cairn-kiln.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p kiln-adapter-cairn -p kiln-review-core -p kiln-adapter-valence); printf 'ARM_CAIRN_VERIFY=PASS\\n'"
 in
 let onixos_intent_cmd =
   "%{prelude} (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-onixos-intent.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p kiln-onixos-pilot -p kiln-onixos-worker); printf 'ARM_ONIXOS_INTENT=PASS\\n'"

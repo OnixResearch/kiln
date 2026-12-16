@@ -28,22 +28,22 @@ let make_merge = S.make_merge in
 let make_condition = S.make_condition in
 let make_verdict_condition = fun id => S.make_verdict_condition id "WAVE10_VERDICT" in
 let prelude =
-  "set -eu; GIT_ROOT=\"${ONIX_GIT_ROOT:-/home/brittonr/git}\"; KILN_DIR=\"$GIT_ROOT/OnixResearch/kiln\"; CHAOS_DIR=\"$GIT_ROOT/chaoscontrol\"; OUT_ROOT=\"${DERIVE_WORLD_OUT_ROOT:-/tmp/derive-world}/wave10\"; run_logged() { log=\"$1\"; shift; if ! \"$@\" >\"$log\" 2>&1; then tail -n 80 \"$log\" >&2; exit 1; fi; tail -n 10 \"$log\"; };"
+  "set -eu; GIT_ROOT=\"${ONIX_GIT_ROOT:-/home/brittonr/git}\"; KILN_DIR=\"$GIT_ROOT/OnixResearch/kiln\"; CHAOS_DIR=\"$GIT_ROOT/chaoscontrol\"; OUT_ROOT=\"${DERIVE_WORLD_OUT_ROOT:-/tmp/derive-world}/wave10\"; run_logged() { log=\"$1\"; shift; if ! \"$@\" >\"$log\" 2>&1; then tail -n 80 \"$log\" >&2; exit 1; fi; tail -n 10 \"$log\"; }; chaos_test() { cfg=$(ls -1 /nix/store/*-chaoscontrol-vendor-with-vm-cohort-config/config.toml 2>/dev/null | head -n 1 || true); if [ -n \"$cfg\" ]; then nix develop \"$KILN_DIR\" --command cargo test --offline --config \"$cfg\" \"$@\"; else nix develop \"$CHAOS_DIR\" --command cargo test --locked \"$@\"; fi; };"
 in
 let preflight_cmd =
   "%{prelude} rm -rf \"$OUT_ROOT\"; mkdir -p \"$OUT_ROOT\"; cairn change show derive-world-chaoscontrol-hypervisor --root \"$CHAOS_DIR\" > \"$OUT_ROOT/chaoscontrol-upstream.json\"; cairn change show derive-world-chaoscontrol-hypervisor --root \"$KILN_DIR\" > \"$OUT_ROOT/kiln-wave10.json\"; printf 'WAVE10_PREFLIGHT=PASS\\n'"
 in
 let pvh_overlay_vm_cmd =
-  "%{prelude} (cd \"$CHAOS_DIR\" && run_logged \"$OUT_ROOT/arm-pvh-overlay-vm.log\" nix develop \"$CHAOS_DIR\" --command cargo test --locked -p chaoscontrol-vmm -p chaoscontrol-snapshot-descriptor -p chaoscontrol-replay -p chaoscontrol-evidence); printf 'ARM_PVH_OVERLAY_VM=PASS\\n'"
+  "%{prelude} (cd \"$CHAOS_DIR\" && run_logged \"$OUT_ROOT/arm-pvh-overlay-vm.log\" chaos_test -p chaoscontrol-vmm -p chaoscontrol-snapshot-descriptor -p chaoscontrol-replay -p chaoscontrol-evidence); printf 'ARM_PVH_OVERLAY_VM=PASS\\n'"
 in
 let repeatability_gate_cmd =
-  "%{prelude} if (cd \"$CHAOS_DIR\" && run_logged \"$OUT_ROOT/arm-repeatability-gate.log\" nix develop \"$CHAOS_DIR\" --command cargo test --locked -p chaoscontrol-explore -p chaoscontrol-guest-determinism-probe -p chaoscontrol-sim-core) && grep -q 'test result: ok\\.' \"$OUT_ROOT/arm-repeatability-gate.log\"; then printf 'REPEATABILITY_GATE=PASS\\n' > \"$OUT_ROOT/REPEATABILITY_GATE.txt\"; else printf 'REPEATABILITY_GATE=FAIL\\n' > \"$OUT_ROOT/REPEATABILITY_GATE.txt\"; fi; cat \"$OUT_ROOT/REPEATABILITY_GATE.txt\""
+  "%{prelude} if (cd \"$CHAOS_DIR\" && run_logged \"$OUT_ROOT/arm-repeatability-gate.log\" chaos_test -p chaoscontrol-explore -p chaoscontrol-guest-determinism-probe -p chaoscontrol-sim-core) && grep -q 'test result: ok\\.' \"$OUT_ROOT/arm-repeatability-gate.log\"; then printf 'REPEATABILITY_GATE=PASS\\n' > \"$OUT_ROOT/REPEATABILITY_GATE.txt\"; else printf 'REPEATABILITY_GATE=FAIL\\n' > \"$OUT_ROOT/REPEATABILITY_GATE.txt\"; fi; cat \"$OUT_ROOT/REPEATABILITY_GATE.txt\""
 in
 let wasm_kvm_diff_cmd =
-  "%{prelude} (cd \"$CHAOS_DIR\" && run_logged \"$OUT_ROOT/arm-wasm-kvm-diff.log\" nix develop \"$CHAOS_DIR\" --command cargo test --locked -p chaoscontrol-wasm-differential -p chaoscontrol-wasm-exploration-core -p chaoscontrol-protocol); printf 'ARM_WASM_KVM_DIFF=PASS\\n'"
+  "%{prelude} (cd \"$CHAOS_DIR\" && run_logged \"$OUT_ROOT/arm-wasm-kvm-diff.log\" chaos_test -p chaoscontrol-wasm-differential -p chaoscontrol-wasm-exploration-core -p chaoscontrol-protocol); printf 'ARM_WASM_KVM_DIFF=PASS\\n'"
 in
 let cohort_shell_attacks_cmd =
-  "%{prelude} (cd \"$CHAOS_DIR\" && run_logged \"$OUT_ROOT/arm-cohort-shell-attacks.log\" nix develop \"$CHAOS_DIR\" --command cargo test --locked -p chaoscontrol-fault -p chaoscontrol-property-suite -p chaoscontrol-vm-cohort-adapter -p chaoscontrol-replay-evidence-core); printf 'ARM_COHORT_SHELL_ATTACKS=PASS\\nREQUIRED_VCPUS=1\\n'"
+  "%{prelude} (cd \"$CHAOS_DIR\" && run_logged \"$OUT_ROOT/arm-cohort-shell-attacks.log\" chaos_test -p chaoscontrol-fault -p chaoscontrol-property-suite -p chaoscontrol-vm-cohort-adapter -p chaoscontrol-replay-evidence-core); printf 'ARM_COHORT_SHELL_ATTACKS=PASS\\nREQUIRED_VCPUS=1\\n'"
 in
 let verdict_cmd =
   "%{prelude} for f in \"$OUT_ROOT/chaoscontrol-upstream.json\" \"$OUT_ROOT/kiln-wave10.json\" \"$OUT_ROOT/arm-pvh-overlay-vm.log\" \"$OUT_ROOT/arm-repeatability-gate.log\" \"$OUT_ROOT/REPEATABILITY_GATE.txt\" \"$OUT_ROOT/arm-wasm-kvm-diff.log\" \"$OUT_ROOT/arm-cohort-shell-attacks.log\"; do test -s \"$f\"; done; grep -q 'REPEATABILITY_GATE=PASS' \"$OUT_ROOT/REPEATABILITY_GATE.txt\"; printf 'WAVE10_VERDICT=PASS\\nwave=10\\narms=4/4\\nrepeatability_gate=PASS\\nrequired_vcpus=1\\n' > \"$OUT_ROOT/WAVE10_VERDICT.txt\"; cat \"$OUT_ROOT/WAVE10_VERDICT.txt\""
