@@ -22,6 +22,7 @@ pub mod protocol;
 pub mod provider;
 pub mod raft_cluster;
 pub mod service;
+pub mod silicon_to_world;
 pub mod transport;
 
 #[cfg(test)]
@@ -39,4 +40,5 @@ pub use projected_manifests::*;
 pub use protocol::*;
 pub use provider::*;
 pub use service::*;
+pub use silicon_to_world::*;
 pub use transport::*;

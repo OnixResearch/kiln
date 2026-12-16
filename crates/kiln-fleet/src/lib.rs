@@ -37,6 +37,9 @@ pub mod cairn_lifecycle {
 pub mod capture {
     pub use crate::base::proc::artifact::*;
 }
+pub mod chaos_hypervisor_gate {
+    pub use crate::delivery::chaos_hypervisor_gate::*;
+}
 pub mod cli {
     pub use crate::service::cmd::*;
 }

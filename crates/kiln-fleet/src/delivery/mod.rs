@@ -3,6 +3,7 @@
 
 pub mod autonomous_factory;
 pub mod catalog;
+pub mod chaos_hypervisor_gate;
 pub mod fence;
 pub mod graph;
 pub mod lifecycle;

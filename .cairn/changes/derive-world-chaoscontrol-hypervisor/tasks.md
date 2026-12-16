@@ -10,5 +10,5 @@
 - [x] 2.3 Verify all 12 `workflows/derive-world-*.ncl` files with `nickel typecheck` and `nickel export >/dev/null`.
 
 ## 3. Runtime Merge-Train & Failure-Trace Integration
-- [ ] 3.1 Consume `kiln.failure-trace.v1` and `CampaignSummaryV1` from ChaosControl cohort rebases in Kiln merge-train promotion gates.
-- [ ] 3.2 Propagate `REPEATABILITY_GATE=PASS` and `REQUIRED_VCPUS = 1` attestations into Kiln fleet release receipts.
+- [x] 3.1 Consume `kiln.failure-trace.v1` and `CampaignSummaryV1` from ChaosControl cohort rebases in Kiln merge-train promotion gates.
+- [x] 3.2 Propagate `REPEATABILITY_GATE=PASS` and `REQUIRED_VCPUS = 1` attestations into Kiln fleet release receipts.

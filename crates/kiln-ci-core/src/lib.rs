@@ -34,6 +34,7 @@ pub mod provider;
 pub mod remote;
 pub mod replay_train;
 pub mod repository_catalog;
+pub mod semantic_cutoff;
 pub mod source;
 pub mod source_graph;
 pub mod speculative_train;

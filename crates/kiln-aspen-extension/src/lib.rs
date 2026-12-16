@@ -8,8 +8,10 @@ use kiln_adapter_aspen::transport::canonical_trigger_identity;
 
 mod decision;
 mod native;
+pub mod world_promotion;
 
 use decision::*;
+pub use world_promotion::*;
 
 #[derive(Clone, Debug)]
 pub struct KilnAspenCallback {
