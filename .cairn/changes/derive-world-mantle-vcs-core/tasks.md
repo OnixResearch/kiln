@@ -1,7 +1,7 @@
 ## Phase 1: Canonical Commit-Derivation Contract & Upstream Mantle Core
 
 - [x] [serial] Author `mantle.vcs.commit-derivation.v1` Nickel contract and canonical Preserves/BLAKE3 hash framing (`drv_id`, `tree_id`, `hermetic_recipe`, `pijul_residual`, `fod_inference`) upstream in `OnixResearch/mantle` (`crunch-source-core`, `mantle-build-contract`). r[derive.vcs.schema] r[derive.vcs.fod]
-- [ ] [parallel] Implement sandboxed commit-derivation materializer and `crunch-attestation` receipt emission in `OnixResearch/mantle` (`crunch-build`, `crunch-store`, `crunch-attestation-core`). r[derive.vcs.sandbox] r[derive.vcs.verify]
+- [x] [parallel] Implement sandboxed commit-derivation materializer and `crunch-attestation` receipt emission in `OnixResearch/mantle` (`crunch-build`, `crunch-store`, `crunch-attestation-core`). r[derive.vcs.sandbox] r[derive.vcs.verify]
 - [x] [parallel] Implement content-addressed early-cutoff lookup and causal-trace indexing in `OnixResearch/mantle` (`crunch-delta-core`, `mantle-causal-trace-core`). r[derive.vcs.early_cutoff]
 
 ## Phase 2: Kiln `jj` + `pijul` + `iroh` Backend Integration

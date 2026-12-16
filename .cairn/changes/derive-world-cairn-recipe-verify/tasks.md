@@ -1,9 +1,9 @@
 ## Phase 1: Cairn Recipe-Verification Core & CLI
 
-- [ ] [serial] Add `cairn.recipe-verification-receipt.v1` contract and `cairn verify-recipe` command upstream in `OnixResearch/cairn` (`cairn-core`, `cairn-cli`, `cairn-gate-contract`). r[derive.cairn.verify_recipe]
-- [ ] [parallel] Implement review-surface partitioning (`verified_derived`, `irreducible_delta`, `fod_pinned_boundary`) and bind `octet` BLAKE3 check bundles. r[derive.cairn.review_partition] r[derive.cairn.octet_binding]
+- [x] [serial] Add `cairn.recipe-verification-receipt.v1` contract and `cairn verify-recipe` command upstream in `OnixResearch/cairn` (`cairn-core`, `cairn-cli`, `cairn-gate-contract`). r[derive.cairn.verify_recipe]
+- [x] [parallel] Implement review-surface partitioning (`verified_derived`, `irreducible_delta`, `fod_pinned_boundary`) and bind `octet` BLAKE3 check bundles. r[derive.cairn.review_partition] r[derive.cairn.octet_binding]
 
 ## Phase 2: Kiln Review Service Integration & Tamper Controls
 
-- [ ] [serial] Wire `cairn verify-recipe` receipts into `kiln-adapter-cairn`, `kiln-review-core`, and `kiln-review-service` readiness gates. r[derive.cairn.kiln_gate]
+- [x] [serial] Wire `cairn verify-recipe` receipts into `kiln-adapter-cairn`, `kiln-review-core`, and `kiln-review-service` readiness gates. r[derive.cairn.kiln_gate]
 - [ ] [serial] Add negative smuggled-edit test (1-byte backdoor hidden inside a `rustfmt` commit) proving `cairn verify-recipe` fails closed, and validate via `workflows/derive-world-wave1-platform.ncl`. r[derive.cairn.tamper_fail_closed]

@@ -26,6 +26,7 @@ pub mod native_publication;
 pub mod observation;
 pub mod publication_effects;
 pub mod queue;
+pub mod recipe_distiller;
 pub mod runbook_routing;
 pub mod stack_publication;
 pub mod verification;

@@ -2,6 +2,7 @@
 
 mod auth;
 mod coordinator;
+pub mod intent_recipe;
 pub mod observation;
 pub mod probe;
 pub mod service_bundle;
@@ -17,6 +18,12 @@ use std::path::PathBuf;
 
 pub use auth::{authenticate, keygen, now_unix, prepare_request, sign};
 pub use coordinator::{PilotJournal, reconcile, replay, start};
+pub use intent_recipe::{
+    FLEET_INTENT_REBASE_PLAN_SCHEMA, FleetIntentRebasePlan, HOST_INVENTORY_SNAPSHOT_SCHEMA,
+    HostInventorySnapshot, HostRebaseOutcome, HostRecord, HostSelector, HostTransformSpec,
+    IntentRecipeError, ONIXOS_INTENT_RECIPE_SCHEMA, OnixosIntentRecipeV1, STANDARD_HOST_CLASSES,
+    compute_transform_digest, evaluate_fleet_intent_rebase,
+};
 pub use service_bundle::{
     AtomicSwapReport, BundleSwapEffect, BundleSwapError, BundleSwapEvent, BundleSwapState,
     BundleSwapStateMachine, MANTLE_STORE_PREFIX, MantleServiceBundle, SERVICE_BUNDLE_SCHEMA,

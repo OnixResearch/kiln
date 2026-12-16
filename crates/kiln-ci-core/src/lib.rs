@@ -31,6 +31,7 @@ pub mod paths;
 pub mod preview;
 pub mod provider;
 pub mod remote;
+pub mod replay_train;
 pub mod repository_catalog;
 pub mod source;
 pub mod source_graph;
