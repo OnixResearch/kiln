@@ -16,6 +16,8 @@ use kiln_ci_core::inventory::{
 };
 use serde::Deserialize;
 
+pub mod op_brake_guard;
+
 pub const SNAPSHOT_SCHEMA: &str = "animus.serving-availability-snapshot.v1";
 /// Animus caps one snapshot document at 256 KiB (`MAX_SNAPSHOT_BYTES`).
 pub const MAX_SNAPSHOT_BYTES: usize = 262_144;

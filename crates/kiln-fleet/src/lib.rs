@@ -94,6 +94,9 @@ pub mod mcp {
 pub mod merge_train {
     pub use crate::delivery::queue::*;
 }
+pub mod model_promotion_gate {
+    pub use crate::delivery::model_promotion_gate::*;
+}
 pub mod pane_hub {
     pub use crate::collab::mux::*;
 }

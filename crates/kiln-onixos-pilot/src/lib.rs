@@ -3,6 +3,7 @@
 mod auth;
 mod coordinator;
 pub mod intent_recipe;
+pub mod multi_kernel_fleet;
 pub mod observation;
 pub mod probe;
 pub mod service_bundle;
@@ -23,6 +24,17 @@ pub use intent_recipe::{
     HostInventorySnapshot, HostRebaseOutcome, HostRecord, HostSelector, HostTransformSpec,
     IntentRecipeError, ONIXOS_INTENT_RECIPE_SCHEMA, OnixosIntentRecipeV1, STANDARD_HOST_CLASSES,
     compute_transform_digest, evaluate_fleet_intent_rebase,
+};
+pub use multi_kernel_fleet::{
+    CohortBeforeMetalProof, CohortBootNodeReceipt, FirewallBackend, FleetBoundApproval,
+    FleetExecutionBrake, FleetTargetArch, FleetTransitionCommand, FleetTransitionKind,
+    GENERATION_SEAL_FAIL_MARKER, GENERATION_SEAL_ZERO_EXCLUSION_MARKER, GenerationSealStatus,
+    MULTI_KERNEL_FLEET_MANIFEST_SCHEMA, MantleFleetModuleInvariant, MnemeAgentClientInvariant,
+    MultiArchFleetManifest, MultiArchHostManifest, MultiKernelFleetError,
+    MultiKernelLoweringReceipts, ONIX_DEPLOY_ADMISSION_RECEIPT_SCHEMA, OnixDeployAdmissionReceipt,
+    OnixDeployAdmissionRequest, WAVE10_COHORT_WAVE_ID, admit_multi_kernel_onix_deploy,
+    compute_admission_receipt_digest, compute_fleet_transition_effect_digest,
+    verify_onix_deploy_admission_receipt,
 };
 pub use service_bundle::{
     AtomicSwapReport, BundleSwapEffect, BundleSwapError, BundleSwapEvent, BundleSwapState,

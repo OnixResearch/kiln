@@ -7,6 +7,7 @@ pub mod chaos_hypervisor_gate;
 pub mod fence;
 pub mod graph;
 pub mod lifecycle;
+pub mod model_promotion_gate;
 pub mod queue;
 pub mod repos;
 

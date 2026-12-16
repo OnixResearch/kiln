@@ -18,6 +18,7 @@ pub mod campaign;
 pub mod campaign_consumer;
 pub mod campaign_operator;
 pub mod cli_flags;
+pub mod epistemic_op_brake;
 pub mod fleet;
 pub mod gc_roots;
 pub mod grant_issuance;
