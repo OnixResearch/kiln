@@ -87,7 +87,7 @@ in
       make_shell 4 rsi_lab_dir rsi_governance_ood_cmd 1200,
       make_condition 5 [
         { label = "unconsumed", predicate = "contains:LOCKBOX_SINGLE_USE=UNCONSUMED_VERIFIED" },
-        { label = "replay_refused", predicate = "ne:LOCKBOX_SINGLE_USE=UNCONSUMED_VERIFIED" },
+        { label = "replay_refused", predicate = "contains:LOCKBOX_SINGLE_USE=REPLAY_REFUSED" },
       ],
       make_merge 6 ["compiler_silicon", "lockbox_unconsumed", "inference_theta_rdma", "rsi_governance"],
       make_shell 7 kiln_dir verdict_cmd 60,

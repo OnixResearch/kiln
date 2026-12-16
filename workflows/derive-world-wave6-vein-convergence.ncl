@@ -83,7 +83,7 @@ in
       make_shell 4 vein_dir mneme_ratchet_bisect_cmd 900,
       make_condition 5 [
         { label = "monotonic", predicate = "contains:RATCHET_STATUS=MONOTONIC" },
-        { label = "regressed", predicate = "ne:RATCHET_STATUS=MONOTONIC" },
+        { label = "regressed", predicate = "contains:RATCHET_STATUS=REGRESSED" },
       ],
       make_merge 6 ["floating_drift_consolidate", "rust_nickel_kamacite", "anti_unify_fleet", "ratchet_monotonic"],
       make_shell 7 kiln_dir verdict_cmd 60,

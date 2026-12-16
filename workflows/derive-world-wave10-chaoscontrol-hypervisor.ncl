@@ -88,7 +88,7 @@ in
       make_shell 4 chaos_dir cohort_shell_attacks_cmd 1200,
       make_condition 5 [
         { label = "deterministic", predicate = "contains:REPEATABILITY_GATE=PASS" },
-        { label = "drift_detected", predicate = "ne:REPEATABILITY_GATE=PASS" },
+        { label = "drift_detected", predicate = "contains:REPEATABILITY_GATE=FAIL" },
       ],
       make_merge 6 ["pvh_overlay_vm", "repeatability_deterministic", "wasm_kvm_diff", "cohort_shell_attacks"],
       make_shell 7 kiln_dir verdict_cmd 60,

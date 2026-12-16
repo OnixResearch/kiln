@@ -85,7 +85,7 @@ in
       make_shell 4 kiln_dir cohort_before_metal_cmd 300,
       make_condition 5 [
         { label = "sealed", predicate = "contains:GENERATION_SEAL=ZERO_EXCLUSION" },
-        { label = "rejected", predicate = "ne:GENERATION_SEAL=ZERO_EXCLUSION" },
+        { label = "rejected", predicate = "contains:GENERATION_SEAL=FAIL" },
       ],
       make_merge 6 ["basalt_policy", "onixos_sealed", "fleet_multiarch", "cohort_before_metal"],
       make_shell 7 kiln_dir verdict_cmd 60,

@@ -84,7 +84,7 @@ in
       make_shell 4 mantle_dir eval_nostd_kernel_cmd 900,
       make_condition 5 [
         { label = "attested", predicate = "contains:QUORUM_STATUS=ATTESTED" },
-        { label = "diverged", predicate = "ne:QUORUM_STATUS=ATTESTED" },
+        { label = "diverged", predicate = "contains:QUORUM_STATUS=DIVERGED" },
       ],
       make_merge 6 ["quorum_attested", "abi_canon", "fastcdc_quic", "eval_nostd_kernel"],
       make_shell 7 kiln_dir verdict_cmd 60,

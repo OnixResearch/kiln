@@ -86,7 +86,7 @@ in
       make_shell 4 octet_dir octet_drift_cmd 900,
       make_condition 5 [
         { label = "proved", predicate = "contains:SEMANTIC_CUTOFF_PROOF=PASS" },
-        { label = "rejected", predicate = "ne:SEMANTIC_CUTOFF_PROOF=PASS" },
+        { label = "rejected", predicate = "contains:SEMANTIC_CUTOFF_PROOF=FAIL" },
       ],
       make_merge 6 ["noble_cutoff", "kamacite_proved", "vermilion_zero_z3", "octet_drift"],
       make_shell 7 kiln_dir verdict_cmd 60,

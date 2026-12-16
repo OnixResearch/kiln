@@ -84,7 +84,7 @@ in
       make_shell 4 kiln_dir microvm_celld_cmd 900,
       make_condition 5 [
         { label = "verified", predicate = "contains:REPRO_VERDICT=verified_bit_for_bit" },
-        { label = "equivocation", predicate = "ne:REPRO_VERDICT=verified_bit_for_bit" },
+        { label = "equivocation", predicate = "contains:REPRO_VERDICT=equivocation" },
       ],
       make_merge 6 ["branchfs_patchgate", "speculative_canary", "repro_verified", "microvm_celld"],
       make_shell 7 kiln_dir verdict_cmd 60,

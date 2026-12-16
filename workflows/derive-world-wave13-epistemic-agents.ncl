@@ -87,7 +87,7 @@ in
       make_shell 4 tile_dir tile_deterministic_cmd 900,
       make_condition 5 [
         { label = "enforced", predicate = "contains:OP_BRAKE_GUARD=ENFORCED" },
-        { label = "bypassed", predicate = "ne:OP_BRAKE_GUARD=ENFORCED" },
+        { label = "bypassed", predicate = "contains:OP_BRAKE_GUARD=BYPASSED" },
       ],
       make_merge 6 ["mneme_core_datalog", "animus_enforced", "mneme_epistemic", "tile_sim"],
       make_shell 7 kiln_dir verdict_cmd 60,

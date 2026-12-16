@@ -152,7 +152,7 @@ in
       make_shell 5 kiln_dir classify_review_cmd 60,
       make_condition 6 [
         { label = "verified_derived", predicate = "contains:REVIEW_CLASS=verified_derived" },
-        { label = "requires_approval", predicate = "ne:REVIEW_CLASS=verified_derived" },
+        { label = "requires_approval", predicate = "contains:REVIEW_CLASS=creative_delta" },
       ],
       approval_cfg,
       bypass_merge_cfg,

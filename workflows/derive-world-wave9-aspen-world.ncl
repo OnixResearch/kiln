@@ -86,7 +86,7 @@ in
       make_shell 4 aspen_dir shadow_upgrade_replay_cmd 1200,
       make_condition 5 [
         { label = "attested", predicate = "contains:UKI_THRESHOLD_STATUS=UNSEALED_ATTESTED" },
-        { label = "refused", predicate = "ne:UKI_THRESHOLD_STATUS=UNSEALED_ATTESTED" },
+        { label = "refused", predicate = "contains:UKI_THRESHOLD_STATUS=REFUSED" },
       ],
       make_merge 6 ["world_prolly_cells", "uki_threshold_attested", "dag_sync_raft", "shadow_upgrade_replay"],
       make_shell 7 kiln_dir verdict_cmd 60,

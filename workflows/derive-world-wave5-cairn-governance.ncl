@@ -82,7 +82,7 @@ in
       make_shell 4 cairn_dir annotation_wasm_sync_cmd 600,
       make_condition 5 [
         { label = "clean", predicate = "contains:ANNOTATION_DRIFT=CLEAN" },
-        { label = "drift_veto", predicate = "ne:ANNOTATION_DRIFT=CLEAN" },
+        { label = "drift_veto", predicate = "contains:ANNOTATION_DRIFT=DRIFT_VETO" },
       ],
       make_merge 6 ["transfer_footprints", "consistency_refinement", "scoped_archive", "annotation_clean"],
       make_shell 7 kiln_dir verdict_cmd 60,
