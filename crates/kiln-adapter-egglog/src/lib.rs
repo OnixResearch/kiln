@@ -6,11 +6,20 @@
 //! - Evaluated Nickel / Lattice workflow refactor equivalence (`equivalence`)
 //! - Deterministic BLAKE3 proof receipts (`receipt`)
 
+pub mod commutative_commit;
 pub mod egraph;
 pub mod equivalence;
 pub mod ir;
 pub mod merge;
 pub mod receipt;
+
+pub use commutative_commit::{
+    CommutativeMergeOutcome, CostModelSpec, EClassDiffWitness, EGGLOG_COST_MODEL_DOMAIN,
+    EGGLOG_RECIPE_DIGEST_DOMAIN, EGGLOG_RECIPE_SCHEMA_V1, EGGLOG_TREE_ID_DOMAIN, EgglogRecipeV1,
+    EgglogRewriteRuleSpec, ExprMismatchWitness, ExprPattern, MaterializedEgglogCommit,
+    SaturationBudget, SaturationLimitKind, diff_eclasses, expr_to_sexpr, expr_tree_id,
+    extract_best, materialize_egglog_recipe, merge_commutative_egglog_commits,
+};
 
 pub use egraph::{
     DEFAULT_MAX_ECLASSES, DEFAULT_MAX_ENODES, DEFAULT_MAX_ROUNDS, EClassId, EGraph, ENode,

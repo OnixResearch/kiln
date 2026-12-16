@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kiln_review_core::semantic_merge::ExhaustionBound;
+use serde::{Deserialize, Serialize};
 
 /// Default maximum saturation rounds before reporting `Exhausted(Steps)`.
 pub const DEFAULT_MAX_ROUNDS: usize = 16;
@@ -18,7 +19,7 @@ pub const DEFAULT_MAX_ECLASSES: usize = 2_048;
 pub const MAX_EXPR_DEPTH: usize = 64;
 
 /// Named saturation bounds for one equality-saturation run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaturationBounds {
     pub max_rounds: usize,
     pub max_enodes: usize,
@@ -60,6 +61,36 @@ pub enum ENode {
 }
 
 impl ENode {
+    pub(crate) fn canonicalize_readonly(&self, graph: &EGraph) -> Self {
+        match self {
+            Self::Int(v) => Self::Int(*v),
+            Self::Bool(v) => Self::Bool(*v),
+            Self::Str(s) => Self::Str(s.clone()),
+            Self::Var(v) => Self::Var(v.clone()),
+            Self::Not(a) => Self::Not(graph.find_readonly(*a)),
+            Self::And(a, b) => Self::And(graph.find_readonly(*a), graph.find_readonly(*b)),
+            Self::Or(a, b) => Self::Or(graph.find_readonly(*a), graph.find_readonly(*b)),
+            Self::Add(a, b) => Self::Add(graph.find_readonly(*a), graph.find_readonly(*b)),
+            Self::Mul(a, b) => Self::Mul(graph.find_readonly(*a), graph.find_readonly(*b)),
+            Self::Set(items) => {
+                let mut norm: Vec<EClassId> =
+                    items.iter().map(|id| graph.find_readonly(*id)).collect();
+                norm.sort();
+                norm.dedup();
+                Self::Set(norm)
+            }
+            Self::Wrapper(tag, inner) => Self::Wrapper(tag.clone(), graph.find_readonly(*inner)),
+            Self::Record(fields) => {
+                let mut norm: Vec<(String, EClassId)> = fields
+                    .iter()
+                    .map(|(k, id)| (k.clone(), graph.find_readonly(*id)))
+                    .collect();
+                norm.sort_by(|left, right| left.0.cmp(&right.0));
+                Self::Record(norm)
+            }
+        }
+    }
+
     fn canonicalize(&self, graph: &mut EGraph) -> Self {
         match self {
             Self::Int(v) => Self::Int(*v),
@@ -91,7 +122,7 @@ impl ENode {
 }
 
 /// Summary statistics from one bounded saturation run.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaturationStats {
     pub rounds: usize,
     pub eclasses: usize,
@@ -110,6 +141,13 @@ pub struct EGraph {
     total_enodes: usize,
 }
 
+/// Fine-grained e-graph capacity limit reached during node insertion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EGraphBudgetError {
+    ENodes,
+    EClasses,
+}
+
 impl EGraph {
     /// Construct an empty e-graph with explicit bounds.
     #[must_use]
@@ -121,6 +159,53 @@ impl EGraph {
             bounds,
             total_enodes: 0,
         }
+    }
+
+    /// Configured saturation bounds for this e-graph.
+    #[must_use]
+    pub const fn bounds(&self) -> SaturationBounds {
+        self.bounds
+    }
+
+    /// Immutable canonical representative lookup (without path compression).
+    #[must_use]
+    pub fn find_readonly(&self, id: EClassId) -> EClassId {
+        let mut root = id;
+        while let Some(&parent) = self.parents.get(root.0) {
+            if parent == root {
+                break;
+            }
+            root = parent;
+        }
+        root
+    }
+
+    /// Immutable equivalence check between two e-class IDs.
+    #[must_use]
+    pub fn equiv_readonly(&self, a: EClassId, b: EClassId) -> bool {
+        self.find_readonly(a) == self.find_readonly(b)
+    }
+
+    /// Read-only access to active canonical e-classes and their e-nodes.
+    #[must_use]
+    pub fn classes(&self) -> &BTreeMap<EClassId, BTreeSet<ENode>> {
+        &self.classes
+    }
+
+    /// Read-only access to the e-nodes inside the canonical class of `id`.
+    #[must_use]
+    pub fn nodes_in_class(&self, id: EClassId) -> Option<&BTreeSet<ENode>> {
+        let root = self.find_readonly(id);
+        self.classes.get(&root)
+    }
+
+    /// Read-only hashcons lookup of a single e-node.
+    #[must_use]
+    pub fn lookup_node(&self, node: &ENode) -> Option<EClassId> {
+        let canon = node.canonicalize_readonly(self);
+        self.hashcons
+            .get(&canon)
+            .map(|&id| self.find_readonly(id))
     }
 
     /// Canonical representative of `id` with path compression.
@@ -149,19 +234,17 @@ impl EGraph {
         self.find(a) == self.find(b)
     }
 
-    /// Insert a node into the e-graph, respecting configured bounds.
-    ///
-    /// # Errors
-    /// Returns [`ExhaustionBound::Memory`] if e-class or e-node limits are reached.
-    pub fn add(&mut self, node: ENode) -> Result<EClassId, ExhaustionBound> {
+    /// Insert a node into the e-graph, distinguishing e-node vs e-class limit exhaustion.
+    pub(crate) fn add_checked(&mut self, node: ENode) -> Result<EClassId, EGraphBudgetError> {
         let canon = node.canonicalize(self);
         if let Some(&existing) = self.hashcons.get(&canon) {
             return Ok(self.find(existing));
         }
-        if self.classes.len() >= self.bounds.max_eclasses
-            || self.total_enodes >= self.bounds.max_enodes
-        {
-            return Err(ExhaustionBound::Memory);
+        if self.total_enodes >= self.bounds.max_enodes {
+            return Err(EGraphBudgetError::ENodes);
+        }
+        if self.classes.len() >= self.bounds.max_eclasses {
+            return Err(EGraphBudgetError::EClasses);
         }
         let id = EClassId(self.parents.len());
         self.parents.push(id);
@@ -171,6 +254,47 @@ impl EGraph {
         self.hashcons.insert(canon, id);
         self.total_enodes = self.total_enodes.saturating_add(1);
         Ok(id)
+    }
+
+    /// Run one round of the built-in algebraic rules, distinguishing e-node vs e-class exhaustion.
+    pub(crate) fn apply_builtin_round(&mut self) -> Result<(usize, bool), EGraphBudgetError> {
+        let mut rules_fired = 0_usize;
+        let mut changed = false;
+        let snapshot: Vec<(EClassId, Vec<ENode>)> = self
+            .classes
+            .iter()
+            .map(|(id, nodes)| (*id, nodes.iter().cloned().collect()))
+            .collect();
+
+        for (class_id, nodes) in snapshot {
+            let class_root = self.find(class_id);
+            for node in nodes {
+                match self.apply_rules(class_root, &node) {
+                    Ok(fired) => {
+                        if fired > 0 {
+                            rules_fired = rules_fired.saturating_add(fired);
+                            changed = true;
+                        }
+                    }
+                    Err(_) => {
+                        return if self.total_enodes >= self.bounds.max_enodes {
+                            Err(EGraphBudgetError::ENodes)
+                        } else {
+                            Err(EGraphBudgetError::EClasses)
+                        };
+                    }
+                }
+            }
+        }
+        Ok((rules_fired, changed))
+    }
+
+    /// Insert a node into the e-graph, respecting configured bounds.
+    ///
+    /// # Errors
+    /// Returns [`ExhaustionBound::Memory`] if e-class or e-node limits are reached.
+    pub fn add(&mut self, node: ENode) -> Result<EClassId, ExhaustionBound> {
+        self.add_checked(node).map_err(|_| ExhaustionBound::Memory)
     }
 
     /// Merge two e-classes. Returns `true` if they were previously distinct.

@@ -27,6 +27,7 @@ use ucan::{
 };
 
 pub mod compose;
+pub mod policy_rebase;
 pub mod signer;
 pub mod source;
 pub mod state;
