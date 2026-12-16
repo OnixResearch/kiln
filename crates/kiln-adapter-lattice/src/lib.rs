@@ -9,6 +9,7 @@ pub mod projected_workspace;
 pub mod request_network;
 #[cfg(target_os = "linux")]
 mod unix;
+pub mod wave4_fabric;
 #[cfg(target_os = "linux")]
 pub mod worker;
 pub mod worker_inventory;
@@ -31,6 +32,14 @@ pub use profile::{
 };
 #[cfg(target_os = "linux")]
 pub use unix::UnixWorkflowExchange;
+pub use wave4_fabric::{
+    AGENT_REVISION_LIFECYCLE_SCHEMA, AgentRevisionFodBinding, CairnExportedObligation,
+    CairnObligationExport, FrontierDispatchBatch, FrontierNodeKind, FrontierNodeSpec,
+    ImmutableTreeSnapshot, PinnedWasmCairnInvocation, ReInferRemediationItem,
+    ReadyFrontierDispatcher, RevocationCascadePlan, RevocationCascadeRequest, Wave4FabricError,
+    WorkflowIntentCompareVerdict, compile_cairn_obligations_to_workflow_intent,
+    compare_workflow_intents, is_locked_b3_pack_ref, plan_agent_revision_revocation_cascade,
+};
 
 #[cfg(test)]
 mod tests;

@@ -16,6 +16,7 @@ mod profile;
 mod realize;
 pub mod reproducibility;
 mod runtime;
+pub mod wasm_pack_commit;
 pub mod wire;
 
 pub use adapter::MantleAdapter;
@@ -54,6 +55,11 @@ pub use reproducibility::{
     sign_mantle_builder_attestation, to_host_build_attestations, verify_mantle_quorum_receipt,
 };
 pub use runtime::{BoundedMantleRuntime, MantleProcessOutput, MantleRuntime, ProcessInvocation};
+pub use wasm_pack_commit::{
+    CrossArchReplayVerdict, WASM_PACK_COMMIT_SCHEMA, WASM_PACK_OPERATION_INTERFACE, WasmPackArch,
+    WasmPackCommitError, WasmPackCommitRecipeV1, WasmPackExecutionAttestation, WasmPackKind,
+    is_locked_b3_ref, verify_wasm_pack_commit_replay,
+};
 
 #[cfg(test)]
 mod fault_tests;

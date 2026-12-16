@@ -6,6 +6,7 @@
 
 pub mod cairn_authoring;
 pub mod cairn_workspace;
+pub mod governance_fabric;
 pub mod implementation_campaign;
 pub mod inventory;
 pub use inventory::campaign_projection;

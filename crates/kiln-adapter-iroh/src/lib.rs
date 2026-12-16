@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod memo_archive;
 mod profile;
 mod qlog;
 mod rpc;
@@ -10,6 +11,13 @@ mod ticket;
 mod transport;
 pub mod tree_cache;
 
+pub use memo_archive::{
+    IROH_MEMOIZER_SCHEMA, IrohMemoEntry, IrohMemoizerBridge, MANTLE_CAS_PEERS_SCHEMA,
+    MantleCasPeer, MantleCasPeersManifest, MemoArchiveError, MemoLookupVerdict,
+    SCOPED_CLAIM_ARCHIVE_SCHEMA, ScopedClaimArchiveIndexEntry, ScopedClaimArchivePack,
+    ScopedClaimArchiveStore, ScopedClaimInput, ZeroBloatStats, blake3_hash_hex,
+    load_mantle_cas_peers_manifest, parse_mantle_cas_peers_manifest,
+};
 pub use profile::{ALPN, IROH_VERSION, PROFILE_SCHEMA, Profile};
 pub use qlog::{
     BoundedQlogCapture, BoundedQlogTrace, MAX_QLOG_FILES, MAX_QLOG_TRACE_BYTES, QlogCaptureConfig,

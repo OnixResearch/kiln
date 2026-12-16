@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod annotation_veto;
 pub mod code_review;
 pub mod files;
 pub mod monorepo;

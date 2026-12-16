@@ -15,6 +15,7 @@ pub mod ci_scheduler;
 pub mod convergence;
 pub mod discovery;
 pub mod domain;
+pub mod evidence_transfer;
 pub mod failure_triage;
 pub mod fair_admission;
 pub mod forge_adapter;

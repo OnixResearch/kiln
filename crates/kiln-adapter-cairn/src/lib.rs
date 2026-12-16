@@ -2,6 +2,7 @@ pub mod acceptance;
 mod adapter;
 pub mod campaign;
 pub mod convergence;
+pub mod governance_fabric;
 pub mod implementation;
 pub mod lifecycle_observation;
 mod machine;
@@ -13,6 +14,13 @@ pub mod selected_work;
 pub mod ship_gate;
 
 pub use adapter::CairnAdapter;
+pub use governance_fabric::{
+    CairnGovernanceError, CommutativeSyncVerdict, FLOATING_SYNC_SCHEMA, FloatingSpecFragment,
+    FloatingSyncDerivation, PinnedWasmCairnPackSpec, WASM_CAIRN_INTERFACE, WASM_CAIRN_PACK_SCHEMA,
+    compute_commutative_floating_specs_digest, evaluate_cairn_replay_evidence_transfer,
+    is_locked_b3_cairn_pack, validate_pinned_wasm_cairn_pack,
+    verify_commutative_floating_cairn_sync,
+};
 pub use profile::*;
 pub use recipe_gate::{
     CairnRecipeReadinessReport, admit_recipe_verification_receipt_json,
