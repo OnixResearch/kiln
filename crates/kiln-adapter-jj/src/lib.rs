@@ -8,9 +8,18 @@
 )]
 
 pub mod cli;
+pub mod derivation;
 #[cfg(feature = "jj-fixtures")]
 pub mod fixtures;
 pub mod staging;
+
+pub use derivation::{
+    COMMIT_DERIVATION_DRV_DOMAIN, COMMIT_DERIVATION_RECEIPT_DOMAIN, COMMIT_DERIVATION_SCHEMA,
+    CommitDerivationMode, CommitDerivationReceipt, CommitDerivationRecord, DerivationTreeCache,
+    JjCommitDerivationEntry, JjDerivationError, JjDerivationRebasePlan, JjRebaseAction,
+    JjRebasePolicy, JjRebaseStep, MAX_DERIVATION_PARENTS, MAX_KNOWN_TREE_CACHE_ENTRIES,
+    MAX_REBASE_CHAIN_STEPS, plan_derivation_rebase,
+};
 
 use kiln_codec::identity_from_bytes;
 use kiln_ci_core::source::{

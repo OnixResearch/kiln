@@ -9,6 +9,7 @@
 
 mod adapter;
 pub mod causal_diff;
+pub mod commit_derivation;
 pub mod fleet_scheduler;
 mod mapping;
 mod profile;
@@ -21,6 +22,15 @@ pub use adapter::MantleAdapter;
 pub use causal_diff::{
     CacheMissCausalDiff, CausalDiffEntry, CausalDiffError, DerivationFingerprint, DiffSide,
     MAX_CAUSAL_DIFF_ENTRIES, MAX_FINGERPRINT_MAP_ENTRIES,
+};
+pub use commit_derivation::{
+    BLAKE3_HEX_LEN, COMMIT_DERIVATION_DRV_DOMAIN, COMMIT_DERIVATION_RECEIPT_DOMAIN,
+    COMMIT_DERIVATION_SCHEMA, CommitDerivationError, CommitDerivationIndex, CommitDerivationInput,
+    CommitDerivationMode, CommitDerivationReceipt, CommitDerivationRecord, DerivationRebasePlan,
+    FodInferenceProvenance, MAX_DERIVATION_PARENTS, MAX_KNOWN_TREE_INDEX_ENTRIES,
+    MAX_REBASE_CHAIN_STEPS, MAX_SAMPLER_PARAMS_BYTES, RebasePolicy, RebaseReplayStep,
+    RebaseStepDisposition, execute_derivation_rebase, is_canonical_blake3_hex,
+    plan_derivation_rebase, verify_replayed_tree_id,
 };
 pub use fleet_scheduler::{
     BuilderHealth, DEFAULT_CACHE_AFFINITY_WEIGHT, DEFAULT_DRF_HEADROOM_WEIGHT,

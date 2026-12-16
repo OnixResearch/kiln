@@ -8,6 +8,7 @@ mod qlog;
 mod rpc;
 mod ticket;
 mod transport;
+pub mod tree_cache;
 
 pub use profile::{ALPN, IROH_VERSION, PROFILE_SCHEMA, Profile};
 pub use qlog::{
@@ -26,6 +27,12 @@ pub use transport::{
     IrohClient, MAX_POOLED_CONNECTIONS, POOL_IDLE_TIMEOUT_MS, TransportReadiness,
     admit_discovered_endpoint, bind_endpoint, bind_endpoint_with_qlog, serve_proxy, serve_worker,
     serve_worker_with_readiness,
+};
+pub use tree_cache::{
+    BLAKE3_HEX_LEN, DERIVATION_GRAPH_SCHEMA, DerivationGraphAnnouncement, DerivationNodeDescriptor,
+    InMemoryTreeCacheServer, MAX_ANNOUNCED_DERIVATIONS, MAX_ANNOUNCED_PARENTS, MAX_PEER_ID_BYTES,
+    MAX_TREE_CACHE_CHUNK_BYTES, TREE_CACHE_ALPN, TreeCacheError, TreeCacheRequest,
+    TreeCacheResponse, TreeCacheResponseStatus, is_canonical_blake3_hex,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
