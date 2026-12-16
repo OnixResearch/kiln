@@ -42,7 +42,7 @@ let inference_theta_rdma_cmd =
   "%{prelude} (cd \"$INFER_LAB_DIR\" && run_logged \"$OUT_ROOT/arm-inference-theta-rdma.log\" nix develop \"$INFER_LAB_DIR\" --command cargo test --locked); printf 'ARM_INFERENCE_THETA_RDMA=PASS\\n'"
 in
 let rsi_governance_ood_cmd =
-  "%{prelude} (cd \"$RSI_LAB_DIR\" && run_logged \"$OUT_ROOT/arm-rsi-governance.log\" nix develop \"$RSI_LAB_DIR\" --command cargo test --locked -p rsi-governance -p rsi-compiler -p rsi-sim); printf 'ARM_RSI_GOVERNANCE=PASS\\n'"
+  "%{prelude} (cd \"$RSI_LAB_DIR\" && run_logged \"$OUT_ROOT/arm-rsi-governance.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p rsi-governance -p rsi-compiler -p rsi-sim); printf 'ARM_RSI_GOVERNANCE=PASS\\n'"
 in
 let verdict_cmd =
   "%{prelude} for f in \"$OUT_ROOT/compiler-lab-upstream.json\" \"$OUT_ROOT/kiln-wave14.json\" \"$OUT_ROOT/arm-compiler-silicon.log\" \"$OUT_ROOT/arm-lockbox-single-use.log\" \"$OUT_ROOT/LOCKBOX_SINGLE_USE.txt\" \"$OUT_ROOT/arm-inference-theta-rdma.log\" \"$OUT_ROOT/arm-rsi-governance.log\"; do test -s \"$f\"; done; grep -q 'LOCKBOX_SINGLE_USE=UNCONSUMED_VERIFIED' \"$OUT_ROOT/LOCKBOX_SINGLE_USE.txt\"; printf 'WAVE14_VERDICT=PASS\\nwave=14\\narms=4/4\\nlockbox_single_use=UNCONSUMED_VERIFIED\\n' > \"$OUT_ROOT/WAVE14_VERDICT.txt\"; cat \"$OUT_ROOT/WAVE14_VERDICT.txt\""

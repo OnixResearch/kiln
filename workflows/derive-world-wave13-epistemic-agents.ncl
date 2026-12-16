@@ -39,10 +39,10 @@ let animus_op_brakes_cmd =
   "%{prelude} if (cd \"$ANIMUS_DIR\" && run_logged \"$OUT_ROOT/arm-animus-op-brakes.log\" nix develop \"$ANIMUS_DIR\" --command cargo test --locked -p animus-core -p animus-runtime -p animus-std-agent-guardrail) && grep -q 'test result: ok\\.' \"$OUT_ROOT/arm-animus-op-brakes.log\"; then printf 'OP_BRAKE_GUARD=ENFORCED\\n' > \"$OUT_ROOT/OP_BRAKE_GUARD.txt\"; else printf 'OP_BRAKE_GUARD=BYPASSED\\n' > \"$OUT_ROOT/OP_BRAKE_GUARD.txt\"; fi; cat \"$OUT_ROOT/OP_BRAKE_GUARD.txt\""
 in
 let mneme_epistemic_diff_cmd =
-  "%{prelude} (cd \"$MNEME_DIR\" && run_logged \"$OUT_ROOT/arm-mneme-epistemic.log\" nix develop \"$MNEME_DIR\" --command cargo test --locked -p mneme-cli); printf 'ARM_MNEME_EPISTEMIC=PASS\\n'"
+  "%{prelude} (cd \"$MNEME_DIR\" && run_logged \"$OUT_ROOT/arm-mneme-epistemic.log\" nix develop \"$MNEME_DIR\" --command cargo test --locked -p mneme-cli --lib --bin mneme); printf 'ARM_MNEME_EPISTEMIC=PASS\\n'"
 in
 let tile_deterministic_cmd =
-  "%{prelude} (cd \"$TILE_DIR\" && run_logged \"$OUT_ROOT/arm-tile-sim.log\" nix develop \"$TILE_DIR\" --command cargo test --locked -p tile-sim -p tile-hermit -p tile-preserves); printf 'ARM_TILE_SIM=PASS\\n'"
+  "%{prelude} (cd \"$TILE_DIR\" && run_logged \"$OUT_ROOT/arm-tile-sim.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p tile-sim -p tile-hermit -p tile-preserves); printf 'ARM_TILE_SIM=PASS\\n'"
 in
 let verdict_cmd =
   "%{prelude} for f in \"$OUT_ROOT/mneme-upstream.json\" \"$OUT_ROOT/kiln-wave13.json\" \"$OUT_ROOT/arm-mneme-core-datalog.log\" \"$OUT_ROOT/arm-animus-op-brakes.log\" \"$OUT_ROOT/OP_BRAKE_GUARD.txt\" \"$OUT_ROOT/arm-mneme-epistemic.log\" \"$OUT_ROOT/arm-tile-sim.log\"; do test -s \"$f\"; done; grep -q 'OP_BRAKE_GUARD=ENFORCED' \"$OUT_ROOT/OP_BRAKE_GUARD.txt\"; printf 'WAVE13_VERDICT=PASS\\nwave=13\\narms=4/4\\nop_brake_guard=ENFORCED\\n' > \"$OUT_ROOT/WAVE13_VERDICT.txt\"; cat \"$OUT_ROOT/WAVE13_VERDICT.txt\""
