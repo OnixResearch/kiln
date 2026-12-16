@@ -41,6 +41,7 @@ pub mod task_ops;
 pub mod trigger;
 pub mod trigger_filter;
 pub mod untrusted;
+pub mod vein_ratchet;
 pub mod workflow;
 
 #[doc(hidden)]

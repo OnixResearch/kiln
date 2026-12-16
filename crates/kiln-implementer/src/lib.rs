@@ -29,6 +29,7 @@ pub mod queue;
 pub mod recipe_distiller;
 pub mod runbook_routing;
 pub mod stack_publication;
+pub mod vein_distill;
 pub mod verification;
 pub mod workflow_effects;
 pub mod workspace_branch;

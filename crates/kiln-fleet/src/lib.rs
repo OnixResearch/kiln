@@ -25,6 +25,9 @@ pub mod api {
 pub mod autoscaler {
     pub use crate::orchestrate::capacity::scaling::*;
 }
+pub mod autonomous_factory {
+    pub use crate::delivery::autonomous_factory::*;
+}
 pub mod cairn_dag_slurm {
     pub use crate::delivery::graph::*;
 }

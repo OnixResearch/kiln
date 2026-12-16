@@ -26,6 +26,7 @@
 pub mod branch;
 pub mod cache;
 pub mod control;
+pub mod derivation_sandbox;
 pub mod fence;
 pub mod policy;
 pub mod storage;
@@ -36,6 +37,10 @@ pub use branch::{
 };
 pub use cache::{BuildCacheConfig, BuildCacheDriver, BuildCacheHandle};
 pub use control::{ControlClient, ControlRequest, ControlResponse, ControlServer};
+pub use derivation_sandbox::{
+    DERIVATION_SANDBOX_SCHEMA, DerivationDeltaExport, DerivationSandbox, DerivationSandboxError,
+    MantleParentTreeMount, compute_parent_tree_id, derive_tree_and_pijul_residual,
+};
 pub use fence::{
     CLAIM_ID_HEX_LEN, ClaimFenceBinding, FencePolicyError, MAX_UNIX_SOCKET_PATH_BYTES,
     validate_cache_socket_path, validate_claim_identity,

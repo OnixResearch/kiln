@@ -1,6 +1,7 @@
 //! Delivery domain: Cairn package lifecycle, DAG Slurm execution, merge train
 //! persistence, dynamic project catalog, and fleet repository census.
 
+pub mod autonomous_factory;
 pub mod catalog;
 pub mod fence;
 pub mod graph;

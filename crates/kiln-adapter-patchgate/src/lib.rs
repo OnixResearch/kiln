@@ -14,6 +14,7 @@
     )
 )]
 
+pub mod factory_gate;
 mod mapping;
 mod profile;
 mod runtime;

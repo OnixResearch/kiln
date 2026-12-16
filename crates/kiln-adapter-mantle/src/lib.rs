@@ -11,6 +11,7 @@ mod adapter;
 pub mod causal_diff;
 pub mod commit_derivation;
 pub mod fleet_scheduler;
+pub mod hyperstore_gate;
 mod mapping;
 mod profile;
 mod realize;
@@ -38,6 +39,18 @@ pub use fleet_scheduler::{
     DerivationPlacementRequest, FleetBuilderCandidate, FleetMantleScheduler, FleetSchedulerPolicy,
     MAX_FLEET_CANDIDATES, MAX_PLACEMENT_INPUTS, MAX_SUPPORTED_SYSTEMS_PER_BUILDER,
     MAX_WARM_INPUTS_PER_BUILDER, PlacementDecision, PlacementError,
+};
+pub use hyperstore_gate::{
+    EvalDaemonBindingEvidence, HYPERSTORE_DELTA_ALPN, HYPERSTORE_GATE_DIGEST_DOMAIN,
+    HYPERSTORE_MAX_QUIC_CONCURRENCY, HYPERSTORE_MIN_QUIC_CONCURRENCY,
+    HYPERSTORE_PROMOTION_GATE_SCHEMA, HYPERSTORE_QUORUM_STATUS_ATTESTED,
+    HYPERSTORE_QUORUM_STATUS_DIVERGED, HYPERSTORE_QUORUM_STATUS_INSUFFICIENT,
+    HYPERSTORE_TRUST_KERNEL_SCHEMA, HyperstoreGateFailure, HyperstorePromotionGateDecision,
+    HyperstorePromotionGateInput, HyperstorePromotionGatePolicy, HyperstoreReproDiffDiagnostic,
+    HyperstoreTrustKernelReceipt, HyperstoreTrustKernelTarget, MAX_CANONICALIZED_FORMATS,
+    MAX_TRUST_KERNEL_RECEIPTS, PERTURB_VERDICT_REPRODUCIBLE, PerturbGateEvidence,
+    QuicDeltaSyncEvidence, REQUIRED_CROSS_ARCH_SYSTEMS, REQUIRED_PERTURBATION_AXES,
+    RmetaAbiAndCanonEvidence, evaluate_hyperstore_promotion_gate,
 };
 pub use profile::*;
 pub use realize::*;

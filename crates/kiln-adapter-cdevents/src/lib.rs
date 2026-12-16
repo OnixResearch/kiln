@@ -9,6 +9,8 @@
 
 use std::collections::BTreeSet;
 
+pub mod factory_events;
+
 use kiln_ci_core::domain::Outcome;
 use kiln_ci_core::interchange::{
     ExternalEvent, ExternalEventDecision, InterchangeKind, InterchangeProfile,
