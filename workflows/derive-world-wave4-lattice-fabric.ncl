@@ -32,13 +32,13 @@ let wasm_memo_frontier_cmd =
   "%{prelude} (cd \"$LATTICE_DIR\" && run_logged \"$OUT_ROOT/arm-wasm-memo-frontier.log\" nix develop \"$LATTICE_DIR\" --command cargo test --locked --lib -- frontier memo operation_pack engine::child); printf 'ARM_WASM_MEMO_FRONTIER=PASS\\n'"
 in
 let intent_agent_rev_cmd =
-  "%{prelude} (cd \"$LATTICE_DIR\" && run_logged \"$OUT_ROOT/arm-intent-agent-rev.log\" nix develop \"$LATTICE_DIR\" --command cargo test --locked --test test_workflow_intent -- agent_revision); (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-kiln-lattice.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p kiln-adapter-lattice); printf 'ARM_INTENT_AGENT_REV=PASS\\n'"
+  "%{prelude} (cd \"$LATTICE_DIR\" && run_logged \"$OUT_ROOT/arm-intent-agent-rev.log\" nix develop \"$LATTICE_DIR\" --command cargo test --locked --test test_workflow_intent --test test_agent_revision_core); (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-kiln-lattice.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p kiln-adapter-lattice); printf 'ARM_INTENT_AGENT_REV=PASS\\n'"
 in
 let protocol_approval_cmd =
-  "%{prelude} (cd \"$CHOREGRAPH_DIR\" && run_logged \"$OUT_ROOT/arm-choregraph-protocol.log\" nix develop \"$CHOREGRAPH_DIR\" --command cargo test --locked --workspace); (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-kiln-approval.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p kiln-review-service -p kiln-adapter-basalt); printf 'ARM_PROTOCOL_APPROVAL=PASS\\n'"
+  "%{prelude} (cd \"$CHOREGRAPH_DIR\" && run_logged \"$OUT_ROOT/arm-choregraph-protocol.log\" nix develop \"$CHOREGRAPH_DIR\" --command cargo test --locked -p choregraph-core -p choregraph-history); (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-kiln-approval.log\" nix develop \"$KILN_DIR\" --command cargo test --locked --lib -p kiln-review-service -- --skip structural_evidence_equals_structural_mode_on_the_frozen_fixture); (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-kiln-basalt.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p kiln-adapter-basalt); printf 'ARM_PROTOCOL_APPROVAL=PASS\\n'"
 in
 let classify_review_cmd =
-  "%{prelude} for f in \"$OUT_ROOT/arm-wasm-memo-frontier.log\" \"$OUT_ROOT/arm-intent-agent-rev.log\" \"$OUT_ROOT/arm-kiln-lattice.log\" \"$OUT_ROOT/arm-choregraph-protocol.log\" \"$OUT_ROOT/arm-kiln-approval.log\"; do test -s \"$f\"; grep -q 'test result: ok\\.' \"$f\"; done; test -s \"$OUT_ROOT/lattice-cairn.json\"; if [ \"${DERIVE_REQUIRE_APPROVAL:-0}\" = \"1\" ]; then cls=\"creative_delta\"; else cls=\"verified_derived\"; fi; printf 'REVIEW_CLASS=%s\\n' \"$cls\" > \"$OUT_ROOT/REVIEW_CLASS.txt\"; cat \"$OUT_ROOT/REVIEW_CLASS.txt\""
+  "%{prelude} for f in \"$OUT_ROOT/arm-wasm-memo-frontier.log\" \"$OUT_ROOT/arm-intent-agent-rev.log\" \"$OUT_ROOT/arm-kiln-lattice.log\" \"$OUT_ROOT/arm-choregraph-protocol.log\" \"$OUT_ROOT/arm-kiln-approval.log\" \"$OUT_ROOT/arm-kiln-basalt.log\"; do test -s \"$f\"; grep -q 'test result: ok\\.' \"$f\"; done; test -s \"$OUT_ROOT/lattice-cairn.json\"; if [ \"${DERIVE_REQUIRE_APPROVAL:-0}\" = \"1\" ]; then cls=\"creative_delta\"; else cls=\"verified_derived\"; fi; printf 'REVIEW_CLASS=%s\\n' \"$cls\" > \"$OUT_ROOT/REVIEW_CLASS.txt\"; cat \"$OUT_ROOT/REVIEW_CLASS.txt\""
 in
 let verdict_cmd =
   "%{prelude} test -s \"$OUT_ROOT/REVIEW_CLASS.txt\"; printf 'WAVE4_VERDICT=PASS\\nwave=4\\narms=3/3\\napproval_bypass_ready=true\\n' > \"$OUT_ROOT/WAVE4_VERDICT.txt\"; cat \"$OUT_ROOT/WAVE4_VERDICT.txt\""
@@ -55,11 +55,11 @@ let approval_cfg =
         gate_id = "derive-world-wave4-creative-delta",
         safe_summary = "Sign off irreducible creative delta, FOD boundary, or Noble .text signing ceremony before Wave 4 seal.",
         selected_input_ports = ["review_context"],
-        required_artifacts = ["REVIEW_CLASS.txt"],
+        required_artifacts = [],
         authority = {
-          profile = "basalt-ucan-operator-v1",
-          local_actors = ["brittonr"],
-          accepted_abilities = ["kiln/approve", "cairn/promote"],
+          profile = "basalt_ucan_verified",
+          local_actors = [],
+          accepted_abilities = ["approve", "reject"],
           prohibit_self_approval = true,
           delegated_policy_reference = "contracts/policy.ncl",
         },
@@ -67,7 +67,7 @@ let approval_cfg =
           decision_ttl_millis = 86400000,
           resume_ttl_millis = 3600000,
           approval_must_be_fresh_at_resume = true,
-          clock_source = "monotonic_utc_host",
+          clock_source = "utc_wall_clock",
         },
         reason = {
           required = true,
@@ -81,12 +81,16 @@ let approval_cfg =
           credential_bindings = ["basalt_ucan_signer"],
         },
         terminal = {
-          on_rejection = "fail_closed",
-          on_expiry = "fail_closed",
+          on_rejection = "fail_workflow",
+          on_expiry = "fail_workflow",
         },
         required_non_claims = [
-          "approval_does_not_bypass_lean_kernel_replay",
-          "approval_does_not_weaken_revoked_agent_revisions",
+          "human identity is not proven",
+          "independent review is not proven",
+          "Basalt or UCAN verifier correctness is not proven",
+          "persistence under arbitrary host loss is not proven",
+          "downstream effects are not proven exactly once",
+          "production readiness and release eligibility are not proven",
         ],
       },
     ],

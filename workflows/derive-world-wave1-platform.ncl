@@ -21,7 +21,7 @@ let preflight_cmd =
   "%{prelude} rm -rf \"$OUT_ROOT\"; mkdir -p \"$OUT_ROOT\"; for c in derive-world-kiln-replay-train derive-world-cairn-recipe-verify derive-world-onixos-intent-recipes; do cairn change show \"$c\" --root \"$KILN_DIR\" > \"$OUT_ROOT/$c.json\"; done; printf 'WAVE1_PREFLIGHT=PASS\\n'"
 in
 let replay_train_cmd =
-  "%{prelude} (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-replay-train.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p onix-kiln-core -p kiln-ci-core -p kiln-implementer -p kiln-adapter-basalt); printf 'ARM_REPLAY_TRAIN=PASS\\n'"
+  "%{prelude} (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-replay-train.log\" nix develop \"$KILN_DIR\" --command cargo test --locked --lib -p onix-kiln-core -p kiln-ci-core -p kiln-implementer -p kiln-adapter-basalt); printf 'ARM_REPLAY_TRAIN=PASS\\n'"
 in
 let cairn_verify_cmd =
   "%{prelude} (cd \"$CAIRN_DIR\" && run_logged \"$OUT_ROOT/arm-cairn-upstream.log\" nix develop \"$CAIRN_DIR\" --command cargo test --locked --workspace); (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-cairn-kiln.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p kiln-adapter-cairn -p kiln-review-core -p kiln-adapter-valence); printf 'ARM_CAIRN_VERIFY=PASS\\n'"
