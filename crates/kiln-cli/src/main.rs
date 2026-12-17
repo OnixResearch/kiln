@@ -52,8 +52,8 @@ Factory & Service API:
 Fleet & CI:
   fleet [arguments]
       multi-machine claims & agent dispatch (delegates to kiln-fleet)
-  pool <status|link|quarantine> [options]
-      inspect and manage the zero-trust P2P Nix/Mantle builder pool
+  pool <daemon|status|link|quarantine> [options]
+      run, inspect, and manage the live Iroh QUIC zero-trust P2P Nix/Mantle builder pool
   ci --profile PATH --identity BLAKE3 <subcommand> [arguments]
       explicit, profile-pinned HTTPS developer CI client
   mantle <doctor|build> [options]
@@ -180,10 +180,17 @@ fn main() {
             .filter(|value| !value.is_empty())
             .map(std::path::PathBuf::from),
     };
-    run_cli(arguments, &context);
+    let state_directory = std::env::var_os("STATE_DIRECTORY")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from);
+    run_cli(arguments, &context, state_directory);
 }
 
-fn run_cli(mut arguments: impl Iterator<Item = String>, context: &runtime::ProcessContext) {
+fn run_cli(
+    mut arguments: impl Iterator<Item = String>,
+    context: &runtime::ProcessContext,
+    state_directory: Option<std::path::PathBuf>,
+) {
     let Some(command) = arguments.next() else {
         fail(USAGE, EXIT_USAGE);
     };
@@ -210,7 +217,7 @@ fn run_cli(mut arguments: impl Iterator<Item = String>, context: &runtime::Proce
         }
         COMMAND_FLEET => run_fleet(arguments, context),
         COMMAND_POOL => {
-            let outcome = pool::execute(arguments);
+            let outcome = pool::execute(arguments, state_directory);
             std::process::exit(emit_cli_outcome(
                 outcome.stdout,
                 outcome.stderr,

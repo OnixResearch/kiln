@@ -28,13 +28,18 @@ pub use nat_dialer::{
 };
 pub use p2p_pool_transport::{
     BuildArtifact, DEFAULT_MAX_CONCURRENT_POOL_STREAMS, DEFAULT_MAX_P2P_POOL_FRAME_BYTES,
-    DEFAULT_P2P_POOL_RPC_TIMEOUT, DeterministicMemoryBuildExecutor, ExecutedNarBuild,
-    LendingCapSnapshot, MIN_QUORUM_DISTINCT_OWNERS, NarBuildExecutor, NixStoreBuildExecutor,
-    P2P_BUILDER_POOL_ALPN, P2P_POOL_FRAME_HEADER_BYTES, P2pPoolClient, P2pPoolError,
-    P2pPoolErrorCode, P2pPoolProtocolHandler, P2pPoolRequest, P2pPoolResponse, P2pPoolState,
-    PeerDialTarget, PeerStatusSnapshot, PoolClock, PoolPeer, PoolStatusSnapshot,
-    QuorumBuildCoordinator, QuorumBuildResult, RegisteredPeerRecord, parse_blake3_hex,
-    read_framed_message, spawn_p2p_pool_router, write_framed_message,
+    DEFAULT_P2P_POOL_NAME, DEFAULT_P2P_POOL_RPC_TIMEOUT, DEFAULT_P2P_POOL_SOCKET,
+    DEFAULT_PEER_PROBE_INTERVAL, DEFAULT_PEER_PROBE_TIMEOUT, DaemonBuildDispatchReport,
+    DeterministicMemoryBuildExecutor, ExecutedNarBuild, IROH_SECRET_KEY_FILENAME,
+    LendingCapSnapshot, MAX_DAEMON_UNIX_RPC_BYTES, MIN_QUORUM_DISTINCT_OWNERS, NarBuildExecutor,
+    NixStoreBuildExecutor, P2P_BUILDER_POOL_ALPN, P2P_POOL_FRAME_HEADER_BYTES,
+    P2pPoolAdmissionMode, P2pPoolClient, P2pPoolDaemonConfig, P2pPoolDaemonHandle, P2pPoolError,
+    P2pPoolErrorCode, P2pPoolLendConfig, P2pPoolProtocolHandler, P2pPoolRequest, P2pPoolResponse,
+    P2pPoolState, PeerCliSpec, PeerDialTarget, PeerStatusSnapshot, PoolClock, PoolPeer,
+    PoolStatusSnapshot, QuorumBuildCoordinator, QuorumBuildResult, RegisteredPeerRecord,
+    load_or_create_iroh_secret_key, parse_blake3_hex, parse_memory_mib, read_framed_message,
+    run_p2p_pool_daemon_blocking, spawn_p2p_pool_router, start_p2p_pool_daemon,
+    start_p2p_pool_daemon_with_executor, write_framed_message,
 };
 pub use profile::{ALPN, IROH_VERSION, PROFILE_SCHEMA, Profile};
 pub use qlog::{

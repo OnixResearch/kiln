@@ -1,6 +1,7 @@
-//! Operator CLI for the Wave 15 Zero-Trust P2P Nix/Mantle Builder Pool (`kiln pool`).
+//! Operator CLI & live Iroh daemon entrypoint for the Zero-Trust P2P Nix/Mantle Builder Pool (`kiln pool`).
 //!
 //! Supports:
+//! - `kiln pool daemon [options]`
 //! - `kiln pool status [--socket PATH | --state PATH] [--json]`
 //! - `kiln pool link create|redeem|revoke ...`
 //! - `kiln pool quarantine list [--socket PATH | --state PATH] [--json]`
@@ -11,11 +12,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
-use std::net::Shutdown;
+use std::net::{IpAddr, Shutdown};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use kiln_adapter_iroh::{
+    DaemonBuildDispatchReport, P2pPoolAdmissionMode, P2pPoolDaemonConfig, P2pPoolLendConfig,
+    PeerCliSpec, run_p2p_pool_daemon_blocking,
+};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const DEFAULT_POOL_SOCKET: &str = "/run/p2p-builder-pool/socket";
@@ -23,7 +28,7 @@ pub(crate) const LINK_CODE_PREFIX: &str = "kiln-pool-link-v1:";
 pub(crate) const DEVICE_LINK_CODE_TTL_SECS: u64 = 600;
 const LINK_CODE_DOMAIN: &[u8] = b"kiln.p2p-builder-pool.device-link-code.v1";
 
-const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_SOCKET_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_STATE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -32,11 +37,17 @@ const EXIT_FAILURE: i32 = 1;
 const EXIT_USAGE: i32 = 2;
 
 pub(crate) const USAGE: &str = "\
-usage: kiln pool <status|link|quarantine> [options]
+usage: kiln pool [--socket PATH] <daemon|status|link|quarantine> [options]
 
 subcommands:
+  daemon [--socket PATH] [--group GROUP] [--pool NAME] [--builder-id ID] [--owner-id ID]
+         [--admission-mode quorum|trusted-fleet|replay-verified] [--quorum-min-builders N]
+         [--relay URL] [--bind-addr IP] [--listen-port PORT] [--state-dir DIR]
+         [--peers-file PATH] [--peer ENDPOINT_ID@IP:PORT]... [--trusted-builder-key KEY]...
+         [--lend --cpus N --memory SIZE --jobs N] [--speed-milli N]
+      run the live Iroh QUIC P2P builder-pool daemon serving both mantle-p2p-hook and kiln pool RPCs
   status [--socket PATH | --state PATH] [--json]
-      query active peers, quarantined builders, lending caps, and credit ledger
+      query local Iroh endpoint, active peers, quarantined builders, lending caps, and credit ledger
   link create --member ID --device KEY [--socket PATH | --state PATH] [--json]
       issue a single-use 10-minute device enrollment link code (no key copying)
   link redeem --code TOKEN --device KEY [--socket PATH | --state PATH] [--json]
@@ -62,6 +73,7 @@ pub(crate) enum PoolTarget {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum PoolAction {
     Help,
+    Daemon(Box<P2pPoolDaemonConfig>),
     Status {
         target: PoolTarget,
         is_json: bool,
@@ -112,6 +124,13 @@ pub(crate) enum PoolSocketRequest {
         device_key: Option<String>,
     },
     QuarantineList,
+    BuildDispatch {
+        drv_hash: String,
+        drv_path: String,
+        #[serde(default)]
+        nar_input_bytes: Vec<u8>,
+    },
+    Shutdown,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -139,16 +158,24 @@ pub(crate) struct PoolPeerReport {
     pub(crate) owner_id: String,
     pub(crate) endpoint_id: String,
     pub(crate) quarantined: bool,
+    #[serde(default)]
+    pub(crate) reachable: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct PoolStatusReport {
     pub(crate) builder_id: String,
     pub(crate) owner_id: String,
+    #[serde(default)]
+    pub(crate) endpoint_id: String,
+    #[serde(default)]
+    pub(crate) listen_addrs: Vec<String>,
     pub(crate) active_peers: Vec<PoolPeerReport>,
     pub(crate) quarantined_builders: Vec<String>,
     pub(crate) lending_cap: LendingCapReport,
     pub(crate) credit_ledger: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub(crate) active_link_codes: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -187,6 +214,8 @@ pub(crate) enum PoolSocketResponse {
     LinkRedeemed(LinkRedeemReport),
     LinkRevoked(LinkRevokeReport),
     QuarantineList(QuarantineListReport),
+    BuildDispatched(DaemonBuildDispatchReport),
+    ShuttingDown { shutting_down: bool },
     Error { code: String, message: String },
 }
 
@@ -235,17 +264,30 @@ impl Default for LocalPoolState {
     }
 }
 
-pub(crate) fn execute(arguments: impl Iterator<Item = String>) -> PoolOutcome {
+pub(crate) fn execute(
+    arguments: impl Iterator<Item = String>,
+    default_state_dir: Option<PathBuf>,
+) -> PoolOutcome {
     let now_secs = current_unix_secs();
-    execute_with_runtime(arguments, now_secs, read_system_nonce)
+    execute_with_runtime_and_state_dir(arguments, now_secs, read_system_nonce, default_state_dir)
 }
 
+#[cfg(test)]
 pub(crate) fn execute_with_runtime(
     arguments: impl Iterator<Item = String>,
     now_secs: u64,
     nonce_fn: fn() -> Result<[u8; 32], String>,
 ) -> PoolOutcome {
-    let action = match parse_args(arguments) {
+    execute_with_runtime_and_state_dir(arguments, now_secs, nonce_fn, None)
+}
+
+pub(crate) fn execute_with_runtime_and_state_dir(
+    arguments: impl Iterator<Item = String>,
+    now_secs: u64,
+    nonce_fn: fn() -> Result<[u8; 32], String>,
+    default_state_dir: Option<PathBuf>,
+) -> PoolOutcome {
+    let action = match parse_args_with_state_dir(arguments, default_state_dir) {
         Ok(action) => action,
         Err(ParseError::Usage(message)) => {
             return PoolOutcome {
@@ -262,15 +304,24 @@ pub(crate) fn execute_with_runtime(
             stdout: Some(USAGE.to_owned()),
             stderr: None,
         },
+        PoolAction::Daemon(config) => match run_p2p_pool_daemon_blocking(*config) {
+            Ok(()) => PoolOutcome {
+                exit_code: EXIT_OK,
+                stdout: None,
+                stderr: None,
+            },
+            Err(message) => PoolOutcome {
+                exit_code: EXIT_FAILURE,
+                stdout: None,
+                stderr: Some(message),
+            },
+        },
         PoolAction::Status { target, is_json } => {
             let result = match target {
                 PoolTarget::Socket(path) => exchange_socket(&path, &PoolSocketRequest::PoolStatus),
-                PoolTarget::StateFile(path) => handle_local_state(
-                    &path,
-                    &PoolSocketRequest::PoolStatus,
-                    now_secs,
-                    nonce_fn,
-                ),
+                PoolTarget::StateFile(path) => {
+                    handle_local_state(&path, &PoolSocketRequest::PoolStatus, now_secs, nonce_fn)
+                }
             };
             render_response(result, is_json)
         }
@@ -336,8 +387,34 @@ pub(crate) fn execute_with_runtime(
     }
 }
 
-pub(crate) fn parse_args(arguments: impl Iterator<Item = String>) -> Result<PoolAction, ParseError> {
+#[cfg(test)]
+pub(crate) fn parse_args(
+    arguments: impl Iterator<Item = String>,
+) -> Result<PoolAction, ParseError> {
+    parse_args_with_state_dir(arguments, None)
+}
+
+pub(crate) fn parse_args_with_state_dir(
+    arguments: impl Iterator<Item = String>,
+    default_state_dir: Option<PathBuf>,
+) -> Result<PoolAction, ParseError> {
     let mut args = arguments.peekable();
+    let mut leading_socket: Option<PathBuf> = None;
+
+    // Support leading `--socket=<path>` before subcommand (matching `onix-core/modules/p2p-builder-pool/default.nix`).
+    while let Some(peeked) = args.peek() {
+        if peeked == "--socket" || peeked.starts_with("--socket=") {
+            let Some(arg) = args.next() else {
+                break;
+            };
+            if let Some(value) = take_flag_value(&arg, "--socket", &mut args)? {
+                set_unique(&mut leading_socket, PathBuf::from(value), "--socket")?;
+            }
+            continue;
+        }
+        break;
+    }
+
     let Some(subcommand) = args.next() else {
         return Err(ParseError::Usage(USAGE.to_owned()));
     };
@@ -348,17 +425,116 @@ pub(crate) fn parse_args(arguments: impl Iterator<Item = String>) -> Result<Pool
             }
             Ok(PoolAction::Help)
         }
-        "status" => parse_status_args(args),
-        "link" => parse_link_args(args),
-        "quarantine" => parse_quarantine_args(args),
+        "daemon" => parse_daemon_args(args, leading_socket, default_state_dir),
+        "status" => parse_status_args(args, leading_socket),
+        "link" => parse_link_args(args, leading_socket),
+        "quarantine" => parse_quarantine_args(args, leading_socket),
         other => Err(ParseError::Usage(format!(
             "unsupported kiln pool subcommand: {other}\n\n{USAGE}"
         ))),
     }
 }
 
-fn parse_status_args(args: impl Iterator<Item = String>) -> Result<PoolAction, ParseError> {
-    let mut socket: Option<PathBuf> = None;
+fn parse_daemon_args(
+    mut args: impl Iterator<Item = String>,
+    leading_socket: Option<PathBuf>,
+    default_state_dir: Option<PathBuf>,
+) -> Result<PoolAction, ParseError> {
+    let mut config = P2pPoolDaemonConfig {
+        state_dir: default_state_dir,
+        ..P2pPoolDaemonConfig::default()
+    };
+    let mut socket: Option<PathBuf> = leading_socket;
+    let mut state_dir_explicit: Option<PathBuf> = None;
+    let mut lend_enable = false;
+    let mut lend_cpus: u16 = 4;
+    let mut lend_memory = "8G".to_owned();
+    let mut lend_jobs: u16 = 1;
+
+    while let Some(arg) = args.next() {
+        if arg == "--help" || arg == "-h" {
+            return Ok(PoolAction::Help);
+        } else if let Some(value) = take_flag_value(&arg, "--socket", &mut args)? {
+            socket = Some(PathBuf::from(value));
+        } else if let Some(value) = take_flag_value(&arg, "--group", &mut args)? {
+            config.group = value;
+        } else if let Some(value) = take_flag_value(&arg, "--pool", &mut args)? {
+            config.pool = value;
+        } else if let Some(value) = take_flag_value(&arg, "--builder-id", &mut args)? {
+            config.builder_id = Some(value);
+        } else if let Some(value) = take_flag_value(&arg, "--owner-id", &mut args)? {
+            config.owner_id = Some(value);
+        } else if let Some(value) = take_flag_value(&arg, "--admission-mode", &mut args)? {
+            config.admission_mode =
+                P2pPoolAdmissionMode::parse(&value).map_err(ParseError::Usage)?;
+        } else if let Some(value) = take_flag_value(&arg, "--quorum-min-builders", &mut args)? {
+            config.quorum_min_builders = value.parse::<u8>().map_err(|err| {
+                ParseError::Usage(format!("invalid --quorum-min-builders '{value}': {err}"))
+            })?;
+        } else if let Some(value) = take_flag_value(&arg, "--relay", &mut args)? {
+            config.relay_url = Some(value);
+        } else if let Some(value) = take_flag_value(&arg, "--bind-addr", &mut args)? {
+            config.bind_ip = value.parse::<IpAddr>().map_err(|err| {
+                ParseError::Usage(format!("invalid --bind-addr '{value}': {err}"))
+            })?;
+        } else if let Some(value) = take_flag_value(&arg, "--listen-port", &mut args)? {
+            config.listen_port = value.parse::<u16>().map_err(|err| {
+                ParseError::Usage(format!("invalid --listen-port '{value}': {err}"))
+            })?;
+        } else if let Some(value) = take_flag_value(&arg, "--state-dir", &mut args)? {
+            set_unique(&mut state_dir_explicit, PathBuf::from(value), "--state-dir")?;
+        } else if let Some(value) = take_flag_value(&arg, "--peers-file", &mut args)? {
+            config.peers_file = Some(PathBuf::from(value));
+        } else if let Some(value) = take_flag_value(&arg, "--peer", &mut args)? {
+            let spec = PeerCliSpec::parse(&value).map_err(ParseError::Usage)?;
+            config.peers.push(spec);
+        } else if let Some(value) = take_flag_value(&arg, "--trusted-builder-key", &mut args)? {
+            config.trusted_builder_keys.insert(value);
+        } else if arg == "--lend" {
+            lend_enable = true;
+        } else if let Some(value) = take_flag_value(&arg, "--cpus", &mut args)? {
+            lend_cpus = value
+                .parse::<u16>()
+                .map_err(|err| ParseError::Usage(format!("invalid --cpus '{value}': {err}")))?;
+        } else if let Some(value) = take_flag_value(&arg, "--memory", &mut args)? {
+            lend_memory = value;
+        } else if let Some(value) = take_flag_value(&arg, "--jobs", &mut args)? {
+            lend_jobs = value
+                .parse::<u16>()
+                .map_err(|err| ParseError::Usage(format!("invalid --jobs '{value}': {err}")))?;
+        } else if let Some(value) = take_flag_value(&arg, "--speed-milli", &mut args)? {
+            config.initial_speed_milli = value.parse::<u64>().map_err(|err| {
+                ParseError::Usage(format!("invalid --speed-milli '{value}': {err}"))
+            })?;
+        } else {
+            return Err(ParseError::Usage(format!(
+                "unknown kiln pool daemon argument: {arg}\n\n{USAGE}"
+            )));
+        }
+    }
+
+    if let Some(path) = socket {
+        config.socket_path = path;
+    }
+    if let Some(dir) = state_dir_explicit {
+        config.state_dir = Some(dir);
+    }
+    if lend_enable {
+        config.lend = Some(P2pPoolLendConfig {
+            cpus: lend_cpus,
+            memory: lend_memory,
+            jobs: lend_jobs,
+        });
+    }
+    config.validate().map_err(ParseError::Usage)?;
+    Ok(PoolAction::Daemon(Box::new(config)))
+}
+
+fn parse_status_args(
+    args: impl Iterator<Item = String>,
+    leading_socket: Option<PathBuf>,
+) -> Result<PoolAction, ParseError> {
+    let mut socket: Option<PathBuf> = leading_socket;
     let mut state: Option<PathBuf> = None;
     let mut is_json = false;
     let mut iter = args;
@@ -383,6 +559,7 @@ fn parse_status_args(args: impl Iterator<Item = String>) -> Result<PoolAction, P
 
 fn parse_quarantine_args(
     mut args: impl Iterator<Item = String>,
+    leading_socket: Option<PathBuf>,
 ) -> Result<PoolAction, ParseError> {
     let Some(verb) = args.next() else {
         return Err(ParseError::Usage(format!(
@@ -397,7 +574,7 @@ fn parse_quarantine_args(
             "unsupported kiln pool quarantine subcommand: {verb} (expected 'list')\n\n{USAGE}"
         )));
     }
-    let mut socket: Option<PathBuf> = None;
+    let mut socket: Option<PathBuf> = leading_socket;
     let mut state: Option<PathBuf> = None;
     let mut is_json = false;
     while let Some(arg) = args.next() {
@@ -419,7 +596,10 @@ fn parse_quarantine_args(
     Ok(PoolAction::QuarantineList { target, is_json })
 }
 
-fn parse_link_args(mut args: impl Iterator<Item = String>) -> Result<PoolAction, ParseError> {
+fn parse_link_args(
+    mut args: impl Iterator<Item = String>,
+    leading_socket: Option<PathBuf>,
+) -> Result<PoolAction, ParseError> {
     let Some(verb) = args.next() else {
         return Err(ParseError::Usage(format!(
             "missing kiln pool link subcommand (expected create|redeem|revoke)\n\n{USAGE}"
@@ -432,7 +612,7 @@ fn parse_link_args(mut args: impl Iterator<Item = String>) -> Result<PoolAction,
     let mut member: Option<String> = None;
     let mut device: Option<String> = None;
     let mut code: Option<String> = None;
-    let mut socket: Option<PathBuf> = None;
+    let mut socket: Option<PathBuf> = leading_socket;
     let mut state: Option<PathBuf> = None;
     let mut is_json = false;
 
@@ -630,10 +810,17 @@ fn handle_local_state(
         PoolSocketRequest::PoolStatus => Ok(PoolSocketResponse::PoolStatus(PoolStatusReport {
             builder_id: state.builder_id.clone(),
             owner_id: state.owner_id.clone(),
+            endpoint_id: String::new(),
+            listen_addrs: Vec::new(),
             active_peers: state.active_peers.clone(),
             quarantined_builders: state.quarantined_builders.iter().cloned().collect(),
             lending_cap: state.lending_cap,
             credit_ledger: state.credit_ledger.clone(),
+            active_link_codes: state
+                .codes
+                .values()
+                .filter(|c| c.redeemed_by_device_key.is_none() && now_secs <= c.expires_at_secs)
+                .count(),
         })),
         PoolSocketRequest::QuarantineList => {
             Ok(PoolSocketResponse::QuarantineList(QuarantineListReport {
@@ -747,6 +934,13 @@ fn handle_local_state(
                 scope,
             }))
         }
+        PoolSocketRequest::BuildDispatch { .. } | PoolSocketRequest::Shutdown => {
+            Ok(PoolSocketResponse::Error {
+                code: "unsupported_in_state_file_mode".to_owned(),
+                message: "build_dispatch and shutdown require a live kiln pool daemon socket"
+                    .to_owned(),
+            })
+        }
     }
 }
 
@@ -858,6 +1052,13 @@ fn render_response(result: Result<PoolSocketResponse, String>, is_json: bool) ->
         PoolSocketResponse::LinkRedeemed(report) => format_link_redeemed_text(&report),
         PoolSocketResponse::LinkRevoked(report) => format_link_revoked_text(&report),
         PoolSocketResponse::QuarantineList(report) => format_quarantine_list_text(&report),
+        PoolSocketResponse::BuildDispatched(report) => format!(
+            "build dispatched: output={} digest={} builders={}",
+            report.output_path,
+            report.blake3_digest,
+            report.verified_builders.join(",")
+        ),
+        PoolSocketResponse::ShuttingDown { .. } => "pool daemon shutting down".to_owned(),
         PoolSocketResponse::Error { .. } => String::new(),
     };
     PoolOutcome {
@@ -873,21 +1074,26 @@ fn format_status_text(report: &PoolStatusReport) -> String {
         "pool node: {} (owner: {})",
         report.builder_id, report.owner_id
     ));
+    if !report.endpoint_id.is_empty() {
+        lines.push(format!("iroh endpoint: {}", report.endpoint_id));
+    }
+    if !report.listen_addrs.is_empty() {
+        lines.push(format!("listen addrs: {}", report.listen_addrs.join(", ")));
+    }
     let quota = report
         .lending_cap
         .systemd_cpu_quota_percent
         .map_or_else(|| "n/a".to_owned(), |pct| format!("{pct}%"));
     lines.push(format!(
         "lending cap: cpus={} memory_mib={} max_jobs={} cpu_quota={}",
-        report.lending_cap.cpus,
-        report.lending_cap.memory_mib,
-        report.lending_cap.max_jobs,
-        quota
+        report.lending_cap.cpus, report.lending_cap.memory_mib, report.lending_cap.max_jobs, quota
     ));
     lines.push(format!("active peers: {}", report.active_peers.len()));
     for peer in &report.active_peers {
         let status = if peer.quarantined {
             "quarantined"
+        } else if peer.reachable {
+            "reachable"
         } else {
             "healthy"
         };
@@ -895,6 +1101,9 @@ fn format_status_text(report: &PoolStatusReport) -> String {
             "  - {} (owner: {}, endpoint: {}, status: {})",
             peer.builder_id, peer.owner_id, peer.endpoint_id, status
         ));
+    }
+    if report.active_link_codes > 0 {
+        lines.push(format!("active link codes: {}", report.active_link_codes));
     }
     if report.quarantined_builders.is_empty() {
         lines.push("quarantined builders: none".to_owned());
@@ -1075,10 +1284,7 @@ mod tests {
     #[test]
     fn pool_cli_status_and_quarantine_format_json_and_text_over_mock_unix_socket()
     -> Result<(), Box<dyn std::error::Error>> {
-        let dir = std::env::temp_dir().join(format!(
-            "kiln-pool-cli-sock-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("kiln-pool-cli-sock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
         let sock_path = dir.join("pool.sock");
@@ -1100,11 +1306,14 @@ mod tests {
                         PoolSocketResponse::PoolStatus(PoolStatusReport {
                             builder_id: "aspen3".to_owned(),
                             owner_id: "britton".to_owned(),
+                            endpoint_id: String::new(),
+                            listen_addrs: Vec::new(),
                             active_peers: vec![PoolPeerReport {
                                 builder_id: "leviathan".to_owned(),
                                 owner_id: "alice".to_owned(),
                                 endpoint_id: "ep-leviathan".to_owned(),
                                 quarantined: false,
+                                reachable: false,
                             }],
                             quarantined_builders: vec!["rogue-peer".to_owned()],
                             lending_cap: LendingCapReport {
@@ -1114,6 +1323,7 @@ mod tests {
                                 systemd_cpu_quota_percent: Some(800),
                             },
                             credit_ledger: ledger,
+                            active_link_codes: 0,
                         })
                     }
                     Ok(PoolSocketRequest::QuarantineList) => {
@@ -1153,11 +1363,8 @@ mod tests {
         ));
 
         // 2. status (text)
-        let status_text = execute_with_runtime(
-            args(&["status", "--socket", &sock_str]),
-            1_000,
-            fixed_nonce,
-        );
+        let status_text =
+            execute_with_runtime(args(&["status", "--socket", &sock_str]), 1_000, fixed_nonce);
         assert_eq!(status_text.exit_code, EXIT_OK);
         let text = status_text.stdout.as_deref().unwrap_or_default();
         assert!(text.contains("pool node: aspen3 (owner: britton)"));
@@ -1199,10 +1406,7 @@ mod tests {
     #[test]
     fn pool_cli_link_lifecycle_create_redeem_replay_and_revoke_against_local_state()
     -> Result<(), Box<dyn std::error::Error>> {
-        let dir = std::env::temp_dir().join(format!(
-            "kiln-pool-cli-state-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("kiln-pool-cli-state-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
         let state_path = dir.join("pool-state.json");
@@ -1330,6 +1534,233 @@ mod tests {
                 .as_deref()
                 .unwrap_or_default()
                 .contains("member_revoked")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn pool_cli_parses_daemon_flags_and_enforces_fail_closed_validation() -> Result<(), ParseError>
+    {
+        let ep_hex = "28cf19f99706446aecf018707285beb6c9fa5795638333506ec4193476a72398";
+        let peer_arg = format!("{ep_hex}@192.168.1.252:7781");
+        let parsed = parse_args_with_state_dir(
+            args(&[
+                "--socket=/run/p2p-builder-pool/socket",
+                "daemon",
+                "--group=wheel",
+                "--admission-mode=quorum",
+                "--quorum-min-builders=2",
+                "--relay=https://relay.onix.computer",
+                "--listen-port=7781",
+                "--peers-file=/etc/kiln/mantle-cas-peers.json",
+                "--peer",
+                &peer_arg,
+                "--lend",
+                "--cpus=8",
+                "--memory=16G",
+                "--jobs=4",
+            ]),
+            Some(PathBuf::from("/var/lib/p2p-builder-pool")),
+        )?;
+        let PoolAction::Daemon(cfg) = parsed else {
+            return Err(ParseError::Usage("expected Daemon action".to_owned()));
+        };
+        assert_eq!(
+            cfg.socket_path,
+            PathBuf::from("/run/p2p-builder-pool/socket")
+        );
+        assert_eq!(cfg.group, "wheel");
+        assert_eq!(cfg.admission_mode, P2pPoolAdmissionMode::Quorum);
+        assert_eq!(cfg.quorum_min_builders, 2);
+        assert_eq!(
+            cfg.relay_url.as_deref(),
+            Some("https://relay.onix.computer")
+        );
+        assert_eq!(cfg.listen_port, 7781);
+        assert_eq!(
+            cfg.state_dir,
+            Some(PathBuf::from("/var/lib/p2p-builder-pool"))
+        );
+        assert_eq!(
+            cfg.peers_file,
+            Some(PathBuf::from("/etc/kiln/mantle-cas-peers.json"))
+        );
+        assert_eq!(cfg.peers.len(), 1);
+        assert_eq!(
+            cfg.lend,
+            Some(P2pPoolLendConfig {
+                cpus: 8,
+                memory: "16G".to_owned(),
+                jobs: 4,
+            })
+        );
+
+        // Fail-closed validation: quorum < 2 rejected.
+        assert!(
+            parse_args(args(&[
+                "daemon",
+                "--admission-mode=quorum",
+                "--quorum-min-builders=1",
+            ]))
+            .is_err()
+        );
+
+        // Fail-closed validation: trusted-fleet without key rejected.
+        assert!(parse_args(args(&["daemon", "--admission-mode=trusted-fleet"])).is_err());
+
+        // Fail-closed validation: trusted-fleet with key accepted.
+        assert!(
+            parse_args(args(&[
+                "daemon",
+                "--admission-mode=trusted-fleet",
+                "--trusted-builder-key",
+                ep_hex,
+            ]))
+            .is_ok()
+        );
+
+        // Fail-closed validation: jobs > cpus rejected when --lend is enabled.
+        assert!(
+            parse_args(args(&[
+                "daemon",
+                "--lend",
+                "--cpus=2",
+                "--memory=4G",
+                "--jobs=4",
+            ]))
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pool_cli_status_and_link_lifecycle_against_live_iroh_daemon()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir =
+            std::env::temp_dir().join(format!("kiln-pool-live-daemon-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let sock_path = dir.join("pool.sock");
+        let state_dir = dir.join("state");
+
+        let daemon_sock = sock_path.clone();
+        let daemon_state_dir = state_dir.clone();
+        let daemon_thread = thread::spawn(move || {
+            let sock_str = daemon_sock.to_string_lossy().into_owned();
+            let state_str = daemon_state_dir.to_string_lossy().into_owned();
+            execute_with_runtime_and_state_dir(
+                args(&[
+                    "daemon",
+                    "--socket",
+                    &sock_str,
+                    "--bind-addr=127.0.0.1",
+                    "--listen-port=0",
+                    "--state-dir",
+                    &state_str,
+                    "--builder-id=cli-test-node",
+                    "--owner-id=britton",
+                    "--lend",
+                    "--cpus=4",
+                    "--memory=8G",
+                    "--jobs=2",
+                ]),
+                10_000,
+                fixed_nonce,
+                None,
+            )
+        });
+
+        // Wait for daemon Unix socket to become ready (up to 5s).
+        let mut ready = false;
+        for _ in 0..100 {
+            if sock_path.exists() && UnixStream::connect(&sock_path).is_ok() {
+                ready = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(ready, "live kiln pool daemon socket did not become ready");
+
+        let sock_str = sock_path.to_string_lossy().into_owned();
+        let status = execute_with_runtime(
+            args(&["status", "--socket", &sock_str, "--json"]),
+            10_000,
+            fixed_nonce,
+        );
+        assert_eq!(status.exit_code, EXIT_OK, "stderr: {:?}", status.stderr);
+        let parsed: PoolSocketResponse =
+            serde_json::from_str(status.stdout.as_deref().unwrap_or_default())?;
+        let endpoint_id = match parsed {
+            PoolSocketResponse::PoolStatus(report) => {
+                assert_eq!(report.builder_id, "cli-test-node");
+                assert_eq!(report.owner_id, "britton");
+                assert_eq!(report.endpoint_id.len(), 64);
+                assert!(!report.listen_addrs.is_empty());
+                assert_eq!(report.lending_cap.cpus, 4);
+                assert_eq!(report.lending_cap.max_jobs, 2);
+                report.endpoint_id
+            }
+            other => return Err(format!("unexpected status response: {other:?}").into()),
+        };
+
+        // Verify persisted 32-byte Iroh secret key file exists inside --state-dir.
+        let key_bytes = std::fs::read(state_dir.join("iroh-secret.key"))?;
+        assert_eq!(key_bytes.len(), 32);
+        assert!(!endpoint_id.is_empty());
+
+        // Create and redeem a link code against the live daemon.
+        let created = execute_with_runtime(
+            args(&[
+                "link",
+                "create",
+                "--member=britton",
+                "--device=ed25519:desktop",
+                "--socket",
+                &sock_str,
+                "--json",
+            ]),
+            10_000,
+            fixed_nonce,
+        );
+        assert_eq!(created.exit_code, EXIT_OK, "stderr: {:?}", created.stderr);
+        let created_resp: PoolSocketResponse =
+            serde_json::from_str(created.stdout.as_deref().unwrap_or_default())?;
+        let token = match created_resp {
+            PoolSocketResponse::LinkCreated(r) => r.token,
+            other => return Err(format!("unexpected link create response: {other:?}").into()),
+        };
+
+        let redeemed = execute_with_runtime(
+            args(&[
+                "link",
+                "redeem",
+                "--code",
+                &token,
+                "--device=ed25519:aspen3",
+                "--socket",
+                &sock_str,
+                "--json",
+            ]),
+            10_000,
+            fixed_nonce,
+        );
+        assert_eq!(redeemed.exit_code, EXIT_OK, "stderr: {:?}", redeemed.stderr);
+
+        // Shut down live daemon cleanly via Unix socket RPC.
+        let shutdown_resp = exchange_socket(&sock_path, &PoolSocketRequest::Shutdown)?;
+        assert!(matches!(
+            shutdown_resp,
+            PoolSocketResponse::ShuttingDown {
+                shutting_down: true
+            }
+        ));
+        let daemon_outcome = daemon_thread.join().map_err(|_| "daemon thread panicked")?;
+        assert_eq!(
+            daemon_outcome.exit_code, EXIT_OK,
+            "daemon stderr: {:?}",
+            daemon_outcome.stderr
         );
 
         let _ = std::fs::remove_dir_all(&dir);

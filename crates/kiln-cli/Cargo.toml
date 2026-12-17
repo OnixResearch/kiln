@@ -44,6 +44,7 @@ path = "src/bin/kiln-hot-ship.rs"
 blake3.workspace = true
 bounded-exec.workspace = true
 fs2.workspace = true
+kiln-adapter-iroh = { path = "../kiln-adapter-iroh" }
 kiln-adapter-mantle.workspace = true
 kiln-codec.workspace = true
 kiln-ci-core.workspace = true

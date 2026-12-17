@@ -255,7 +255,10 @@ impl DeviceEnrollmentRegistry {
         if self.revoked_members.contains(member_id) {
             return Err(LinkCodeError::MemberRevoked);
         }
-        let devices = self.member_devices.entry(member_id.to_string()).or_default();
+        let devices = self
+            .member_devices
+            .entry(member_id.to_string())
+            .or_default();
         if devices.len() >= MAX_DEVICES_PER_MEMBER && !devices.contains(device_key) {
             return Err(LinkCodeError::DeviceLimitExceeded);
         }
@@ -358,6 +361,32 @@ impl DeviceEnrollmentRegistry {
                 .get(member_id)
                 .is_some_and(|devices| devices.contains(device_key))
     }
+
+    pub fn has_enrolled_devices(&self, member_id: &str) -> bool {
+        self.member_devices
+            .get(member_id)
+            .is_some_and(|devices| !devices.is_empty())
+    }
+
+    pub fn is_revoked(&self, member_id: &str, device_key: &str) -> bool {
+        self.revoked_members.contains(member_id) || self.revoked_devices.contains(device_key)
+    }
+
+    pub fn active_code_count(&self, now_secs: u64) -> usize {
+        self.codes
+            .values()
+            .filter(|code| {
+                code.redeemed_by_device_key.is_none()
+                    && now_secs <= code.expires_at_secs
+                    && !self.revoked_members.contains(&code.member_id)
+                    && !self.revoked_devices.contains(&code.issuer_device_key)
+            })
+            .count()
+    }
+
+    pub fn total_code_count(&self) -> usize {
+        self.codes.len()
+    }
 }
 
 fn derive_link_token_hex(
@@ -366,9 +395,8 @@ fn derive_link_token_hex(
     nonce: &[u8; 32],
     issued_at_secs: u64,
 ) -> String {
-    let mut payload = Vec::with_capacity(
-        LINK_CODE_DOMAIN.len() + member_id.len() + issuer_device_key.len() + 48,
-    );
+    let mut payload =
+        Vec::with_capacity(LINK_CODE_DOMAIN.len() + member_id.len() + issuer_device_key.len() + 48);
     payload.extend_from_slice(LINK_CODE_DOMAIN);
     payload.extend_from_slice(&(member_id.len() as u64).to_le_bytes());
     payload.extend_from_slice(member_id.as_bytes());

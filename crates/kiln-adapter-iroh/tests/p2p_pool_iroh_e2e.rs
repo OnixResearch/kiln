@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -8,12 +9,16 @@ use std::time::Duration;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
 use kiln_adapter_iroh::{
-    DEVICE_LINK_CODE_TTL_SECS, DeterministicMemoryBuildExecutor, LINK_CODE_PREFIX, LinkCodeError,
-    P2P_BUILDER_POOL_ALPN, P2pPoolClient, P2pPoolError, P2pPoolProtocolHandler, P2pPoolState,
-    PeerDialTarget, PoolClock, PoolPeer, QuorumBuildCoordinator, RegisteredPeerRecord,
-    blake3_hash_hex, spawn_p2p_pool_router,
+    DEVICE_LINK_CODE_TTL_SECS, DeterministicMemoryBuildExecutor, IROH_SECRET_KEY_FILENAME,
+    LINK_CODE_PREFIX, LinkCodeError, P2P_BUILDER_POOL_ALPN, P2pPoolAdmissionMode, P2pPoolClient,
+    P2pPoolDaemonConfig, P2pPoolError, P2pPoolLendConfig, P2pPoolProtocolHandler, P2pPoolState,
+    PeerCliSpec, PeerDialTarget, PoolClock, PoolPeer, QuorumBuildCoordinator, RegisteredPeerRecord,
+    blake3_hash_hex, load_or_create_iroh_secret_key, spawn_p2p_pool_router,
+    start_p2p_pool_daemon_with_executor,
 };
 use kiln_fleet_core::p2p_builder_pool::LendingCapSpec;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 
 async fn bind_loopback_endpoint(
@@ -136,8 +141,16 @@ async fn iroh_loopback_device_link_code_enrollment_replay_rejection_and_revocati
     );
     {
         let guard = state.lock().await;
-        assert!(!guard.enrollment().is_device_authorized("britton", "ed25519:aspen3"));
-        assert!(guard.enrollment().is_device_authorized("britton", "ed25519:britton-desktop"));
+        assert!(
+            !guard
+                .enrollment()
+                .is_device_authorized("britton", "ed25519:aspen3")
+        );
+        assert!(
+            guard
+                .enrollment()
+                .is_device_authorized("britton", "ed25519:britton-desktop")
+        );
     }
 
     // 5. PoolStatus RPC over real Iroh QUIC returns peers, lending caps, quarantine & ledger.
@@ -177,8 +190,16 @@ async fn iroh_loopback_quorum_nar_build_dispatch_verifies_bit_for_bit_agreement(
     let exec_a = Arc::new(DeterministicMemoryBuildExecutor::honest());
     let exec_b = Arc::new(DeterministicMemoryBuildExecutor::honest());
 
-    let state_a = Arc::new(Mutex::new(P2pPoolState::new("aspen3", "alice", default_cap())?));
-    let state_b = Arc::new(Mutex::new(P2pPoolState::new("leviathan", "bob", default_cap())?));
+    let state_a = Arc::new(Mutex::new(P2pPoolState::new(
+        "aspen3",
+        "alice",
+        default_cap(),
+    )?));
+    let state_b = Arc::new(Mutex::new(P2pPoolState::new(
+        "leviathan",
+        "bob",
+        default_cap(),
+    )?));
 
     let router_a = spawn_p2p_pool_router(
         builder_a_ep.clone(),
@@ -239,7 +260,10 @@ async fn iroh_loopback_quorum_nar_build_dispatch_verifies_bit_for_bit_agreement(
         result.verified_builders,
         vec!["aspen3".to_owned(), "leviathan".to_owned()]
     );
-    assert_eq!(result.blake3_digest, blake3_hash_hex(&result.artifact.nar_bytes));
+    assert_eq!(
+        result.blake3_digest,
+        blake3_hash_hex(&result.artifact.nar_bytes)
+    );
     assert!(result.artifact.output_path.starts_with("/nix/store/"));
     assert_eq!(exec_a.invocation_count(), 1);
     assert_eq!(exec_b.invocation_count(), 1);
@@ -273,28 +297,44 @@ async fn iroh_loopback_divergent_builder_triggers_equivocation_quarantine_and_bl
     let router_a = spawn_p2p_pool_router(
         honest_a_ep.clone(),
         P2pPoolProtocolHandler::new(
-            Arc::new(Mutex::new(P2pPoolState::new("honest-a", "alice", default_cap())?)),
+            Arc::new(Mutex::new(P2pPoolState::new(
+                "honest-a",
+                "alice",
+                default_cap(),
+            )?)),
             Arc::clone(&exec_a) as Arc<_>,
         ),
     );
     let router_rogue = spawn_p2p_pool_router(
         rogue_b_ep.clone(),
         P2pPoolProtocolHandler::new(
-            Arc::new(Mutex::new(P2pPoolState::new("rogue-b", "bob", default_cap())?)),
+            Arc::new(Mutex::new(P2pPoolState::new(
+                "rogue-b",
+                "bob",
+                default_cap(),
+            )?)),
             Arc::clone(&exec_rogue) as Arc<_>,
         ),
     );
     let router_c = spawn_p2p_pool_router(
         honest_c_ep.clone(),
         P2pPoolProtocolHandler::new(
-            Arc::new(Mutex::new(P2pPoolState::new("honest-c", "carol", default_cap())?)),
+            Arc::new(Mutex::new(P2pPoolState::new(
+                "honest-c",
+                "carol",
+                default_cap(),
+            )?)),
             Arc::clone(&exec_c) as Arc<_>,
         ),
     );
     let router_d = spawn_p2p_pool_router(
         honest_d_ep.clone(),
         P2pPoolProtocolHandler::new(
-            Arc::new(Mutex::new(P2pPoolState::new("honest-d", "dave", default_cap())?)),
+            Arc::new(Mutex::new(P2pPoolState::new(
+                "honest-d",
+                "dave",
+                default_cap(),
+            )?)),
             Arc::clone(&exec_d) as Arc<_>,
         ),
     );
@@ -386,5 +426,441 @@ async fn iroh_loopback_divergent_builder_triggers_equivocation_quarantine_and_bl
     router_c.shutdown().await?;
     router_d.shutdown().await?;
     coord_ep.close().await;
+    Ok(())
+}
+
+async fn send_unix_json(
+    socket_path: &Path,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let stream = UnixStream::connect(socket_path).await?;
+    let (read_half, mut write_half) = stream.into_split();
+    let encoded = serde_json::to_string(request)?;
+    write_half.write_all(encoded.as_bytes()).await?;
+    write_half.write_all(b"\n").await?;
+    write_half.flush().await?;
+
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    let bytes = reader.read_line(&mut line).await?;
+    if bytes == 0 {
+        return Err("daemon Unix socket returned empty response".into());
+    }
+    Ok(serde_json::from_str(line.trim())?)
+}
+
+fn daemon_test_config(
+    socket_path: std::path::PathBuf,
+    builder_id: &str,
+    owner_id: &str,
+) -> P2pPoolDaemonConfig {
+    P2pPoolDaemonConfig {
+        socket_path,
+        builder_id: Some(builder_id.to_owned()),
+        owner_id: Some(owner_id.to_owned()),
+        admission_mode: P2pPoolAdmissionMode::Quorum,
+        quorum_min_builders: 2,
+        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        listen_port: 0,
+        lend: Some(P2pPoolLendConfig {
+            cpus: 4,
+            memory: "8G".to_owned(),
+            jobs: 2,
+        }),
+        peer_probe_timeout: Duration::from_secs(3),
+        rpc_timeout: Duration::from_secs(10),
+        ..P2pPoolDaemonConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn live_daemon_peers_file_discovery_status_and_iroh_quorum_build_dispatch()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+
+    // 1. Start two honest worker daemons with persisted Ed25519 Iroh secret keys.
+    let exec_a = Arc::new(DeterministicMemoryBuildExecutor::honest());
+    let exec_b = Arc::new(DeterministicMemoryBuildExecutor::honest());
+
+    let mut cfg_a = daemon_test_config(tmp.path().join("worker-a.sock"), "aspen3", "alice");
+    cfg_a.state_dir = Some(tmp.path().join("state-a"));
+    let worker_a =
+        start_p2p_pool_daemon_with_executor(cfg_a, Arc::clone(&exec_a) as Arc<_>).await?;
+
+    let mut cfg_b = daemon_test_config(tmp.path().join("worker-b.sock"), "aspen2", "bob");
+    cfg_b.state_dir = Some(tmp.path().join("state-b"));
+    let worker_b =
+        start_p2p_pool_daemon_with_executor(cfg_b, Arc::clone(&exec_b) as Arc<_>).await?;
+
+    let port_a = worker_a
+        .bound_sockets()
+        .first()
+        .ok_or("worker_a missing bound socket")?
+        .port();
+    let port_b = worker_b
+        .bound_sockets()
+        .first()
+        .ok_or("worker_b missing bound socket")?
+        .port();
+
+    // Pre-provision coordinator's persisted key so we can include self in mantle-cas-peers.json
+    // and prove self-skipping + 32-byte key persistence work end-to-end.
+    let coord_state_dir = tmp.path().join("state-coord");
+    let expected_coord_id = load_or_create_iroh_secret_key(Some(&coord_state_dir))?.public();
+    let key_bytes = std::fs::read(coord_state_dir.join(IROH_SECRET_KEY_FILENAME))?;
+    assert_eq!(key_bytes.len(), 32);
+
+    let peers_json_path = tmp.path().join("mantle-cas-peers.json");
+    let peers_manifest = serde_json::json!({
+        "schema": "kiln.mantle-cas-peers.v1",
+        "store_prefix": "/mantle/store",
+        "transport": "iroh-only",
+        "peers": [
+            {
+                "host": "britton-desktop",
+                "address": "127.0.0.1",
+                "cache_endpoint": format!("iroh://{}", expected_coord_id),
+                "iroh_port": 7781,
+                "role": "coordinator+builder",
+                "transport": "iroh-only",
+                "capabilities": ["x86_64-linux", "mantle-cas", "kvm"]
+            },
+            {
+                "host": "aspen3",
+                "address": "127.0.0.1",
+                "cache_endpoint": format!("iroh://{}", worker_a.endpoint_id()),
+                "iroh_port": port_a,
+                "role": "builder",
+                "transport": "iroh-only",
+                "capabilities": ["x86_64-linux", "mantle-cas", "rust-cache"]
+            },
+            {
+                "host": "aspen2",
+                "address": "127.0.0.1",
+                "cache_endpoint": format!("iroh://{}", worker_b.endpoint_id()),
+                "iroh_port": port_b,
+                "role": "builder",
+                "transport": "iroh-only",
+                "capabilities": ["x86_64-linux", "mantle-cas", "rust-cache"]
+            }
+        ]
+    });
+    std::fs::write(
+        &peers_json_path,
+        serde_json::to_vec_pretty(&peers_manifest)?,
+    )?;
+
+    // 2. Start live coordinator daemon reading temp mantle-cas-peers.json.
+    let coord_sock = tmp.path().join("coord.sock");
+    let mut cfg_coord = daemon_test_config(coord_sock.clone(), "britton-desktop", "carol");
+    cfg_coord.state_dir = Some(coord_state_dir);
+    cfg_coord.peers_file = Some(peers_json_path);
+    let coord = start_p2p_pool_daemon_with_executor(
+        cfg_coord,
+        Arc::new(DeterministicMemoryBuildExecutor::honest()),
+    )
+    .await?;
+    assert_eq!(coord.endpoint_id(), expected_coord_id);
+
+    // 3. Query Unix-socket `kiln pool status --json` schema: returns real local endpoint_id
+    //    and both discovered & live-probed Iroh peers (with self skipped).
+    let kiln_status =
+        send_unix_json(&coord_sock, &serde_json::json!({"kind": "pool_status"})).await?;
+    assert_eq!(
+        kiln_status.get("kind").and_then(|v| v.as_str()),
+        Some("pool_status")
+    );
+    assert_eq!(
+        kiln_status.get("endpoint_id").and_then(|v| v.as_str()),
+        Some(expected_coord_id.to_string().as_str())
+    );
+    let active_peers = kiln_status
+        .get("active_peers")
+        .and_then(|v| v.as_array())
+        .ok_or("missing active_peers array")?;
+    assert_eq!(
+        active_peers.len(),
+        2,
+        "self must be skipped; 2 fleet peers expected"
+    );
+    for peer in active_peers {
+        assert_eq!(peer.get("reachable").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            peer.get("quarantined").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+    }
+
+    // 4. Query Unix-socket `mantle-p2p-hook status --json` schema on the exact same socket.
+    let hook_status = send_unix_json(&coord_sock, &serde_json::json!({"op": "status"})).await?;
+    assert_eq!(
+        hook_status.get("status").and_then(|v| v.as_str()),
+        Some("ok")
+    );
+    let hook_payload = hook_status
+        .get("payload")
+        .ok_or("missing payload in hook status")?;
+    assert_eq!(
+        hook_payload.get("endpoint_id").and_then(|v| v.as_str()),
+        Some(expected_coord_id.to_string().as_str())
+    );
+    let reachable_peers = hook_payload
+        .get("reachable_peers")
+        .and_then(|v| v.as_array())
+        .ok_or("missing reachable_peers")?;
+    assert_eq!(reachable_peers.len(), 2);
+
+    // 5. End-to-end Unix-socket `hook-route` -> live Iroh QUIC quorum across both workers!
+    let drv_path = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-quorum-live.drv";
+    let hook_route = send_unix_json(
+        &coord_sock,
+        &serde_json::json!({
+            "op": "hook-route",
+            "client_id": "britton-desktop",
+            "member": "carol",
+            "pool": "default",
+            "system": "x86_64-linux",
+            "drv_path": drv_path,
+            "required_features": [],
+            "quorum_required": 2
+        }),
+    )
+    .await?;
+    assert_eq!(
+        hook_route.get("status").and_then(|v| v.as_str()),
+        Some("ok")
+    );
+    let route_payload = hook_route
+        .get("payload")
+        .ok_or("missing payload in hook-route")?;
+    assert_eq!(
+        route_payload.get("verdict").and_then(|v| v.as_str()),
+        Some("place")
+    );
+    let workers = route_payload
+        .get("workers")
+        .and_then(|v| v.as_array())
+        .ok_or("missing workers in hook-route")?;
+    assert_eq!(workers.len(), 2);
+    let attestations = route_payload
+        .get("attestations")
+        .and_then(|v| v.as_array())
+        .ok_or("missing attestations in hook-route")?;
+    assert_eq!(attestations.len(), 2);
+    let first_digest = attestations
+        .first()
+        .and_then(|a| a.get("output_digest_hex"))
+        .and_then(|v| v.as_str())
+        .ok_or("missing first attestation digest")?;
+    let second_digest = attestations
+        .get(1)
+        .and_then(|a| a.get("output_digest_hex"))
+        .and_then(|v| v.as_str())
+        .ok_or("missing second attestation digest")?;
+    assert_eq!(first_digest, second_digest);
+    assert_eq!(first_digest.len(), 64);
+    assert_eq!(exec_a.invocation_count(), 1);
+    assert_eq!(exec_b.invocation_count(), 1);
+
+    // 6. Direct Unix-socket `build_dispatch` also verifies bit-for-bit quorum and credits.
+    let dispatch = send_unix_json(
+        &coord_sock,
+        &serde_json::json!({
+            "kind": "build_dispatch",
+            "drv_hash": "drv-live-e2e-2",
+            "drv_path": "/nix/store/cccccccccccccccccccccccccccccccc-live-2.drv",
+            "nar_input_bytes": [1, 2, 3, 4]
+        }),
+    )
+    .await?;
+    assert_eq!(
+        dispatch.get("kind").and_then(|v| v.as_str()),
+        Some("build_dispatched")
+    );
+    assert_eq!(exec_a.invocation_count(), 2);
+    assert_eq!(exec_b.invocation_count(), 2);
+
+    // Credit ledger reflects both completed quorum builds.
+    let post_status =
+        send_unix_json(&coord_sock, &serde_json::json!({"kind": "pool_status"})).await?;
+    let ledger = post_status
+        .get("credit_ledger")
+        .and_then(|v| v.as_object())
+        .ok_or("missing credit_ledger")?;
+    assert_eq!(ledger.get("alice").and_then(|v| v.as_i64()), Some(2_000));
+    assert_eq!(ledger.get("bob").and_then(|v| v.as_i64()), Some(2_000));
+    assert_eq!(ledger.get("carol").and_then(|v| v.as_i64()), Some(-4_000));
+
+    coord.shutdown().await?;
+    worker_a.shutdown().await?;
+    worker_b.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_daemon_iroh_equivocation_quarantines_peers_and_declines_when_insufficient()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+
+    // 1. Start 1 honest worker daemon and 1 rogue worker daemon returning divergent NAR bytes.
+    let exec_honest = Arc::new(DeterministicMemoryBuildExecutor::honest());
+    let exec_rogue = Arc::new(DeterministicMemoryBuildExecutor::with_divergence_salt(
+        b"rogue-backdoor-nar",
+    ));
+
+    let worker_honest = start_p2p_pool_daemon_with_executor(
+        daemon_test_config(tmp.path().join("honest.sock"), "honest-a", "alice"),
+        Arc::clone(&exec_honest) as Arc<_>,
+    )
+    .await?;
+    let worker_rogue = start_p2p_pool_daemon_with_executor(
+        daemon_test_config(tmp.path().join("rogue.sock"), "rogue-b", "bob"),
+        Arc::clone(&exec_rogue) as Arc<_>,
+    )
+    .await?;
+
+    let honest_addr = *worker_honest
+        .bound_sockets()
+        .first()
+        .ok_or("honest worker missing bound socket")?;
+    let rogue_addr = *worker_rogue
+        .bound_sockets()
+        .first()
+        .ok_or("rogue worker missing bound socket")?;
+
+    // 2. Start coordinator daemon configured via `--peer=<endpoint_id>@<ip>:<port>`.
+    let coord_sock = tmp.path().join("coord.sock");
+    let mut cfg_coord = daemon_test_config(coord_sock.clone(), "coord-host", "carol");
+    cfg_coord.peers = vec![
+        PeerCliSpec::parse(&format!("{}@{}", worker_honest.endpoint_id(), honest_addr))?,
+        PeerCliSpec::parse(&format!("{}@{}", worker_rogue.endpoint_id(), rogue_addr))?,
+    ];
+    let coord = start_p2p_pool_daemon_with_executor(
+        cfg_coord,
+        Arc::new(DeterministicMemoryBuildExecutor::honest()),
+    )
+    .await?;
+
+    // Live Iroh `PoolStatus` probe updates peer identities from remote snapshots.
+    let initial_status =
+        send_unix_json(&coord_sock, &serde_json::json!({"kind": "pool_status"})).await?;
+    let active_peers = initial_status
+        .get("active_peers")
+        .and_then(|v| v.as_array())
+        .ok_or("missing active_peers")?;
+    assert_eq!(active_peers.len(), 2);
+    let mut seen_builders = Vec::new();
+    for peer in active_peers {
+        assert_eq!(peer.get("reachable").and_then(|v| v.as_bool()), Some(true));
+        if let Some(id) = peer.get("builder_id").and_then(|v| v.as_str()) {
+            seen_builders.push(id.to_owned());
+        }
+    }
+    seen_builders.sort();
+    assert_eq!(
+        seen_builders,
+        vec!["honest-a".to_owned(), "rogue-b".to_owned()]
+    );
+
+    // 3. Unix-socket `hook-route` dispatches over live Iroh QUIC, catches bit-for-bit
+    //    equivocation, and immediately quarantines both conflicting builders.
+    let equiv_resp = send_unix_json(
+        &coord_sock,
+        &serde_json::json!({
+            "op": "hook-route",
+            "client_id": "coord-host",
+            "member": "carol",
+            "pool": "default",
+            "system": "x86_64-linux",
+            "drv_path": "/nix/store/dddddddddddddddddddddddddddddddd-tampered.drv",
+            "required_features": [],
+            "quorum_required": 2
+        }),
+    )
+    .await?;
+    assert_eq!(
+        equiv_resp.get("status").and_then(|v| v.as_str()),
+        Some("ok")
+    );
+    let payload = equiv_resp
+        .get("payload")
+        .ok_or("missing payload in equivocation response")?;
+    assert_eq!(
+        payload.get("verdict").and_then(|v| v.as_str()),
+        Some("equivocation_quarantined")
+    );
+    let quarantined = payload
+        .get("quarantined")
+        .and_then(|v| v.as_array())
+        .ok_or("missing quarantined array")?;
+    let quarantined_names: Vec<&str> = quarantined.iter().filter_map(|v| v.as_str()).collect();
+    assert!(quarantined_names.contains(&"honest-a"));
+    assert!(quarantined_names.contains(&"rogue-b"));
+    assert_eq!(exec_honest.invocation_count(), 1);
+    assert_eq!(exec_rogue.invocation_count(), 1);
+
+    // 4. `quarantine_list` RPC confirms immediate quarantine persistence.
+    let q_list =
+        send_unix_json(&coord_sock, &serde_json::json!({"kind": "quarantine_list"})).await?;
+    assert_eq!(
+        q_list.get("kind").and_then(|v| v.as_str()),
+        Some("quarantine_list")
+    );
+    let q_builders: Vec<&str> = q_list
+        .get("quarantined_builders")
+        .and_then(|v| v.as_array())
+        .ok_or("missing quarantined_builders")?
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(q_builders.contains(&"honest-a"));
+    assert!(q_builders.contains(&"rogue-b"));
+
+    // 5. Subsequent Unix-socket `build_dispatch` fails closed WITHOUT dialing quarantined peers.
+    let blocked = send_unix_json(
+        &coord_sock,
+        &serde_json::json!({
+            "kind": "build_dispatch",
+            "drv_hash": "drv-after-quarantine",
+            "drv_path": "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-blocked.drv",
+            "nar_input_bytes": []
+        }),
+    )
+    .await?;
+    assert_eq!(blocked.get("kind").and_then(|v| v.as_str()), Some("error"));
+    assert_eq!(
+        blocked.get("code").and_then(|v| v.as_str()),
+        Some("quarantined_builder")
+    );
+    assert_eq!(exec_honest.invocation_count(), 1);
+    assert_eq!(exec_rogue.invocation_count(), 1);
+
+    // 6. Subsequent `hook-route` cleanly declines (`verdict: "nobody"`) so `nix-daemon`
+    //    can fall back to local building without breaking.
+    let fallback = send_unix_json(
+        &coord_sock,
+        &serde_json::json!({
+            "op": "hook-route",
+            "client_id": "coord-host",
+            "member": "carol",
+            "pool": "default",
+            "system": "x86_64-linux",
+            "drv_path": "/nix/store/ffffffffffffffffffffffffffffffff-local-fallback.drv",
+            "required_features": [],
+            "quorum_required": 2
+        }),
+    )
+    .await?;
+    assert_eq!(
+        fallback
+            .get("payload")
+            .and_then(|p| p.get("verdict"))
+            .and_then(|v| v.as_str()),
+        Some("nobody")
+    );
+
+    coord.shutdown().await?;
+    worker_honest.shutdown().await?;
+    worker_rogue.shutdown().await?;
     Ok(())
 }

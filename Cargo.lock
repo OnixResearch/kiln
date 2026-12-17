@@ -5781,6 +5781,7 @@ dependencies = [
  "kiln-adapter-cairn",
  "kiln-adapter-egglog",
  "kiln-adapter-git",
+ "kiln-adapter-iroh",
  "kiln-adapter-mantle",
  "kiln-ci-core",
  "kiln-codec",

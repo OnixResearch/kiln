@@ -10,31 +10,36 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::fs;
 use std::future::Future;
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use iroh::endpoint::{Connection, RecvStream, SendStream};
+use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};
 use kiln_fleet_core::p2p_builder_pool::{
     EquivocationQuarantine, LendingCapError, LendingCapSpec, PoolCreditLedger, QuorumCheckVerdict,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, Semaphore};
-use tokio::task::JoinSet;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
-use crate::memo_archive::blake3_hash_hex;
+use crate::memo_archive::{blake3_hash_hex, load_mantle_cas_peers_manifest};
 use crate::nat_dialer::{
-    DeviceEnrollmentRegistry, DeviceLinkCode, DialerError, LinkCodeError, ResilientPeerDialer,
-    relay_only_endpoint_addr,
+    DEVICE_LINK_CODE_TTL_SECS, DeviceEnrollmentRegistry, DeviceLinkCode, DialerError,
+    LinkCodeError, ResilientPeerDialer, relay_only_endpoint_addr,
 };
 use crate::tree_cache::{BLAKE3_HEX_LEN, is_canonical_blake3_hex};
 
@@ -222,7 +227,10 @@ impl fmt::Display for P2pPoolError {
             Self::LinkCode(err) => write!(f, "device link code rejected: {err:?}"),
             Self::ExecutorFailed(msg) => write!(f, "NAR build executor failed: {msg}"),
             Self::QuarantinedBuilder { builder_id } => {
-                write!(f, "builder '{builder_id}' is quarantined and blocked from dispatch")
+                write!(
+                    f,
+                    "builder '{builder_id}' is quarantined and blocked from dispatch"
+                )
             }
             Self::InsufficientDistinctOwners {
                 required,
@@ -734,8 +742,23 @@ impl P2pPoolState {
         &mut self.quarantine
     }
 
+    pub fn sync_quarantine(&mut self, quarantine: EquivocationQuarantine) {
+        self.quarantine = quarantine;
+    }
+
     pub fn credit_ledger(&self) -> &PoolCreditLedger {
         &self.credit_ledger
+    }
+
+    pub fn sync_credit_ledger(
+        &mut self,
+        ledger: PoolCreditLedger,
+        members: impl IntoIterator<Item = String>,
+    ) {
+        for member in members {
+            self.known_members.insert(member);
+        }
+        self.credit_ledger = ledger;
     }
 
     pub fn record_completed_build(
@@ -795,10 +818,7 @@ pub struct P2pPoolProtocolHandler {
 }
 
 impl P2pPoolProtocolHandler {
-    pub fn new(
-        state: Arc<Mutex<P2pPoolState>>,
-        executor: Arc<dyn NarBuildExecutor>,
-    ) -> Self {
+    pub fn new(state: Arc<Mutex<P2pPoolState>>, executor: Arc<dyn NarBuildExecutor>) -> Self {
         Self {
             state,
             executor,
@@ -1212,11 +1232,34 @@ impl QuorumBuildCoordinator {
         self.credit_ledger.lock().await.balance(member_id)
     }
 
+    pub async fn quarantine_snapshot(&self) -> EquivocationQuarantine {
+        self.quarantine.lock().await.clone()
+    }
+
+    pub async fn credit_ledger_snapshot(&self) -> PoolCreditLedger {
+        self.credit_ledger.lock().await.clone()
+    }
+
     /// Select `min_distinct_owners` eligible non-quarantined peers with strictly distinct
     /// `owner_id`s and `builder_id`s.
-    pub async fn select_quorum_peers(&self, peers: &[PoolPeer]) -> Result<Vec<PoolPeer>, P2pPoolError> {
+    pub async fn select_quorum_peers(
+        &self,
+        peers: &[PoolPeer],
+    ) -> Result<Vec<PoolPeer>, P2pPoolError> {
+        self.select_quorum_peers_with_min(peers, self.min_distinct_owners)
+            .await
+    }
+
+    /// Select `required` (clamped at least `self.min_distinct_owners`) eligible non-quarantined
+    /// peers with strictly distinct `owner_id`s and `builder_id`s.
+    pub async fn select_quorum_peers_with_min(
+        &self,
+        peers: &[PoolPeer],
+        required: usize,
+    ) -> Result<Vec<PoolPeer>, P2pPoolError> {
+        let required = required.max(self.min_distinct_owners);
         let quarantine = self.quarantine.lock().await;
-        let mut selected = Vec::with_capacity(self.min_distinct_owners);
+        let mut selected = Vec::with_capacity(required);
         let mut seen_owners = BTreeSet::new();
         let mut seen_builders = BTreeSet::new();
         let mut first_quarantined: Option<String> = None;
@@ -1235,17 +1278,17 @@ impl QuorumBuildCoordinator {
                 continue;
             }
             selected.push(peer.clone());
-            if selected.len() == self.min_distinct_owners {
+            if selected.len() == required {
                 break;
             }
         }
 
-        if selected.len() < self.min_distinct_owners {
+        if selected.len() < required {
             if let Some(builder_id) = first_quarantined {
                 return Err(P2pPoolError::QuarantinedBuilder { builder_id });
             }
             return Err(P2pPoolError::InsufficientDistinctOwners {
-                required: self.min_distinct_owners,
+                required,
                 available: selected.len(),
             });
         }
@@ -1263,12 +1306,32 @@ impl QuorumBuildCoordinator {
         drv_path: &str,
         nar_input_bytes: &[u8],
     ) -> Result<QuorumBuildResult, P2pPoolError> {
+        self.dispatch_quorum_build_with_min(
+            peers,
+            drv_hash,
+            drv_path,
+            nar_input_bytes,
+            self.min_distinct_owners,
+        )
+        .await
+    }
+
+    /// Dispatch `(drv_hash, drv_path, nar_input_bytes)` concurrently to at least
+    /// `required.max(self.min_distinct_owners)` distinct-owner peers.
+    pub async fn dispatch_quorum_build_with_min(
+        &self,
+        peers: &[PoolPeer],
+        drv_hash: &str,
+        drv_path: &str,
+        nar_input_bytes: &[u8],
+        required: usize,
+    ) -> Result<QuorumBuildResult, P2pPoolError> {
         if drv_hash.is_empty() || drv_path.is_empty() {
             return Err(P2pPoolError::InvalidRequest(
                 "drv_hash and drv_path must be non-empty".to_owned(),
             ));
         }
-        let selected = self.select_quorum_peers(peers).await?;
+        let selected = self.select_quorum_peers_with_min(peers, required).await?;
 
         let mut join_set = JoinSet::new();
         for (idx, peer) in selected.iter().cloned().enumerate() {
@@ -1439,12 +1502,11 @@ pub async fn read_framed_message<T: DeserializeOwned>(
     recv.read_exact(&mut header)
         .await
         .map_err(|err| P2pPoolError::Transport(err.to_string()))?;
-    let payload_len = usize::try_from(u32::from_be_bytes(header)).map_err(|_| {
-        P2pPoolError::FrameTooLarge {
+    let payload_len =
+        usize::try_from(u32::from_be_bytes(header)).map_err(|_| P2pPoolError::FrameTooLarge {
             len: usize::MAX,
             max: max_frame_bytes,
-        }
-    })?;
+        })?;
     if payload_len == 0 || payload_len > max_frame_bytes {
         return Err(P2pPoolError::FrameTooLarge {
             len: payload_len,
@@ -1492,6 +1554,2266 @@ fn parse_link_code_error(message: &str) -> Option<LinkCodeError> {
         "MemberRevoked" => Some(LinkCodeError::MemberRevoked),
         "DeviceLimitExceeded" => Some(LinkCodeError::DeviceLimitExceeded),
         _ => None,
+    }
+}
+
+/// Default Unix domain socket shared between `kiln pool daemon`, `kiln pool`, and `mantle-p2p-hook`.
+pub const DEFAULT_P2P_POOL_SOCKET: &str = "/run/p2p-builder-pool/socket";
+
+/// Default pool name when none is explicitly configured.
+pub const DEFAULT_P2P_POOL_NAME: &str = "default";
+
+/// Persisted 32-byte Ed25519 Iroh secret key filename inside `--state-dir` / `$STATE_DIRECTORY`.
+pub const IROH_SECRET_KEY_FILENAME: &str = "iroh-secret.key";
+
+/// Maximum JSON-line RPC payload accepted on the daemon's local Unix domain socket (4 MiB).
+pub const MAX_DAEMON_UNIX_RPC_BYTES: usize = 4 * 1024 * 1024;
+
+/// Default periodic background Iroh peer reachability probe interval.
+pub const DEFAULT_PEER_PROBE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Default per-peer Iroh `PoolStatus` reachability probe timeout.
+pub const DEFAULT_PEER_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Zero-trust admission mode matching `onix-core/modules/p2p-builder-pool/schema.ncl` and `mantle-p2p-hook`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum P2pPoolAdmissionMode {
+    #[default]
+    Quorum,
+    TrustedFleet,
+    ReplayVerified,
+}
+
+impl P2pPoolAdmissionMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "quorum" => Ok(Self::Quorum),
+            "trusted-fleet" => Ok(Self::TrustedFleet),
+            "replay-verified" => Ok(Self::ReplayVerified),
+            other => Err(format!(
+                "invalid --admission-mode '{other}': expected quorum, trusted-fleet, or replay-verified"
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Quorum => "quorum",
+            Self::TrustedFleet => "trusted-fleet",
+            Self::ReplayVerified => "replay-verified",
+        }
+    }
+}
+
+/// Lending resource cap configuration matching `onix-core/modules/p2p-builder-pool/default.nix`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct P2pPoolLendConfig {
+    pub cpus: u16,
+    pub memory: String,
+    pub jobs: u16,
+}
+
+impl Default for P2pPoolLendConfig {
+    fn default() -> Self {
+        Self {
+            cpus: 4,
+            memory: "8G".to_owned(),
+            jobs: 1,
+        }
+    }
+}
+
+impl P2pPoolLendConfig {
+    pub fn memory_mib(&self) -> Result<u32, String> {
+        parse_memory_mib(&self.memory)
+    }
+
+    pub fn to_lending_cap(&self) -> Result<LendingCapSpec, P2pPoolError> {
+        let memory_mib = self.memory_mib().map_err(P2pPoolError::InvalidRequest)?;
+        let spec = LendingCapSpec {
+            cpus: self.cpus,
+            memory_mib,
+            max_jobs: self.jobs,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+}
+
+/// Parse a systemd-style memory limit string (e.g. `8G`, `4096M`, `512MiB`, `16GiB`) into MiB.
+pub fn parse_memory_mib(raw: &str) -> Result<u32, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--memory must be non-empty".to_owned());
+    }
+    let split_idx = trimmed
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let (digits, unit) = trimmed.split_at(split_idx);
+    if digits.is_empty() {
+        return Err(format!("invalid --memory '{raw}': missing numeric prefix"));
+    }
+    let amount = digits
+        .parse::<u64>()
+        .map_err(|err| format!("invalid --memory '{raw}': {err}"))?;
+    let unit_lower = unit.trim().to_ascii_lowercase();
+    let mib: u64 = match unit_lower.as_str() {
+        "" | "m" | "mb" | "mib" => amount,
+        "g" | "gb" | "gib" => amount
+            .checked_mul(1024)
+            .ok_or_else(|| format!("--memory '{raw}' overflows MiB"))?,
+        "t" | "tb" | "tib" => amount
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| format!("--memory '{raw}' overflows MiB"))?,
+        "k" | "kb" | "kib" => amount / 1024,
+        other => {
+            return Err(format!(
+                "invalid --memory unit '{other}' in '{raw}': expected K, M, G, or T"
+            ));
+        }
+    };
+    u32::try_from(mib).map_err(|_| format!("--memory '{raw}' exceeds u32 MiB range"))
+}
+
+/// Parsed CLI `--peer=<endpoint_id>@<ip>:<port>` override (also supporting optional
+/// `<builder_id>=<endpoint_id>@<ip>:<port>` or `<builder_id>:<owner_id>=<endpoint_id>@<ip>:<port>`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PeerCliSpec {
+    pub builder_id: Option<String>,
+    pub owner_id: Option<String>,
+    pub endpoint_id: EndpointId,
+    pub socket_addr: SocketAddr,
+}
+
+impl PeerCliSpec {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        let Some((lhs, addr_str)) = trimmed.rsplit_once('@') else {
+            return Err(format!(
+                "invalid --peer '{raw}': expected <endpoint_id>@<ip>:<port>"
+            ));
+        };
+        let socket_addr: SocketAddr = addr_str.trim().parse().map_err(|err| {
+            format!("invalid socket address '{addr_str}' in --peer '{raw}': {err}")
+        })?;
+        let (builder_id, owner_id, ep_raw) = if let Some((id_part, ep_part)) = lhs.split_once('=') {
+            let id_trimmed = id_part.trim();
+            if id_trimmed.is_empty() {
+                return Err(format!("empty builder id before '=' in --peer '{raw}'"));
+            }
+            if let Some((builder, owner)) = id_trimmed.split_once(':') {
+                if builder.trim().is_empty() || owner.trim().is_empty() {
+                    return Err(format!("invalid builder:owner prefix in --peer '{raw}'"));
+                }
+                (
+                    Some(builder.trim().to_owned()),
+                    Some(owner.trim().to_owned()),
+                    ep_part.trim(),
+                )
+            } else {
+                (Some(id_trimmed.to_owned()), None, ep_part.trim())
+            }
+        } else {
+            (None, None, lhs.trim())
+        };
+        let ep_clean = ep_raw.strip_prefix("iroh://").unwrap_or(ep_raw);
+        let endpoint_id: EndpointId = ep_clean.parse().map_err(|err| {
+            format!("invalid Iroh EndpointId '{ep_raw}' in --peer '{raw}': {err}")
+        })?;
+        Ok(Self {
+            builder_id,
+            owner_id,
+            endpoint_id,
+            socket_addr,
+        })
+    }
+}
+
+/// Configuration for the live Iroh QUIC P2P Builder Pool daemon (`kiln pool daemon`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct P2pPoolDaemonConfig {
+    pub socket_path: PathBuf,
+    pub group: String,
+    pub pool: String,
+    pub builder_id: Option<String>,
+    pub owner_id: Option<String>,
+    pub admission_mode: P2pPoolAdmissionMode,
+    pub quorum_min_builders: u8,
+    pub relay_url: Option<String>,
+    pub bind_ip: IpAddr,
+    pub listen_port: u16,
+    pub state_dir: Option<PathBuf>,
+    pub peers_file: Option<PathBuf>,
+    pub peers: Vec<PeerCliSpec>,
+    pub trusted_builder_keys: BTreeSet<String>,
+    pub lend: Option<P2pPoolLendConfig>,
+    pub initial_speed_milli: u64,
+    pub peer_probe_timeout: Duration,
+    pub probe_interval: Duration,
+    pub rpc_timeout: Duration,
+}
+
+impl Default for P2pPoolDaemonConfig {
+    fn default() -> Self {
+        Self {
+            socket_path: PathBuf::from(DEFAULT_P2P_POOL_SOCKET),
+            group: "wheel".to_owned(),
+            pool: DEFAULT_P2P_POOL_NAME.to_owned(),
+            builder_id: None,
+            owner_id: None,
+            admission_mode: P2pPoolAdmissionMode::Quorum,
+            quorum_min_builders: 2,
+            relay_url: None,
+            bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            listen_port: 0,
+            state_dir: None,
+            peers_file: None,
+            peers: Vec::new(),
+            trusted_builder_keys: BTreeSet::new(),
+            lend: None,
+            initial_speed_milli: 1_000,
+            peer_probe_timeout: DEFAULT_PEER_PROBE_TIMEOUT,
+            probe_interval: DEFAULT_PEER_PROBE_INTERVAL,
+            rpc_timeout: DEFAULT_P2P_POOL_RPC_TIMEOUT,
+        }
+    }
+}
+
+impl P2pPoolDaemonConfig {
+    /// Enforce fail-closed startup invariants matching `onix-core/modules/p2p-builder-pool/default.nix`.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.socket_path.as_os_str().is_empty() {
+            return Err("--socket must be non-empty".to_owned());
+        }
+        if self.group.trim().is_empty() {
+            return Err("--group must be non-empty".to_owned());
+        }
+        if self.pool.trim().is_empty() {
+            return Err("--pool must be non-empty".to_owned());
+        }
+        if self.admission_mode == P2pPoolAdmissionMode::Quorum && self.quorum_min_builders < 2 {
+            return Err(
+                "admission-mode='quorum' requires --quorum-min-builders >= 2 (fail-closed zero-trust boundary)"
+                    .to_owned(),
+            );
+        }
+        if self.admission_mode == P2pPoolAdmissionMode::TrustedFleet
+            && self.trusted_builder_keys.is_empty()
+        {
+            return Err(
+                "admission-mode='trusted-fleet' requires at least one --trusted-builder-key"
+                    .to_owned(),
+            );
+        }
+        if let Some(ref relay) = self.relay_url {
+            relay
+                .parse::<RelayUrl>()
+                .map_err(|err| format!("invalid --relay URL '{relay}': {err}"))?;
+        }
+        if let Some(ref lend) = self.lend {
+            lend.to_lending_cap().map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn effective_lending_cap(&self) -> Result<LendingCapSpec, P2pPoolError> {
+        match &self.lend {
+            Some(lend) => lend.to_lending_cap(),
+            None => Ok(LendingCapSpec {
+                cpus: 4,
+                memory_mib: 8_192,
+                max_jobs: 1,
+            }),
+        }
+    }
+}
+
+/// Load a persisted 32-byte Ed25519 Iroh secret key from `<state_dir>/iroh-secret.key` or
+/// generate and atomically persist a new key (mode `0o600`). When `state_dir` is `None`,
+/// returns an ephemeral key.
+pub fn load_or_create_iroh_secret_key(state_dir: Option<&Path>) -> Result<SecretKey, P2pPoolError> {
+    let Some(dir) = state_dir else {
+        let bytes = read_system_entropy_32()?;
+        return Ok(SecretKey::from_bytes(&bytes));
+    };
+
+    fs::create_dir_all(dir).map_err(|err| {
+        P2pPoolError::Transport(format!(
+            "failed to create state directory {}: {err}",
+            dir.display()
+        ))
+    })?;
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+
+    let key_path = dir.join(IROH_SECRET_KEY_FILENAME);
+    if key_path.exists() {
+        let raw = fs::read(&key_path).map_err(|err| {
+            P2pPoolError::Transport(format!(
+                "failed to read persisted Iroh secret key {}: {err}",
+                key_path.display()
+            ))
+        })?;
+        let bytes: [u8; 32] = raw.try_into().map_err(|vec: Vec<u8>| {
+            P2pPoolError::InvalidRequest(format!(
+                "persisted Iroh secret key {} must be exactly 32 bytes, found {}",
+                key_path.display(),
+                vec.len()
+            ))
+        })?;
+        return Ok(SecretKey::from_bytes(&bytes));
+    }
+
+    let bytes = read_system_entropy_32()?;
+    let tmp_path = dir.join(format!("{IROH_SECRET_KEY_FILENAME}.tmp"));
+    {
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .map_err(|err| {
+                P2pPoolError::Transport(format!(
+                    "failed to create temp Iroh secret key {}: {err}",
+                    tmp_path.display()
+                ))
+            })?;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).map_err(|err| {
+            P2pPoolError::Transport(format!(
+                "failed to set 0600 permissions on {}: {err}",
+                tmp_path.display()
+            ))
+        })?;
+        file.write_all(&bytes).map_err(|err| {
+            P2pPoolError::Transport(format!(
+                "failed to write Iroh secret key {}: {err}",
+                tmp_path.display()
+            ))
+        })?;
+        file.sync_all().map_err(|err| {
+            P2pPoolError::Transport(format!(
+                "failed to sync Iroh secret key {}: {err}",
+                tmp_path.display()
+            ))
+        })?;
+    }
+    fs::rename(&tmp_path, &key_path).map_err(|err| {
+        P2pPoolError::Transport(format!(
+            "failed to rename {} to {}: {err}",
+            tmp_path.display(),
+            key_path.display()
+        ))
+    })?;
+    Ok(SecretKey::from_bytes(&bytes))
+}
+
+#[allow(
+    unknown_lints,
+    ambient_random,
+    reason = "live Iroh daemon generates Ed25519 identity and link-code nonces from OS entropy"
+)]
+fn read_system_entropy_32() -> Result<[u8; 32], P2pPoolError> {
+    let mut buf = [0u8; 32];
+    let mut file = fs::File::open("/dev/urandom")
+        .map_err(|err| P2pPoolError::Transport(format!("failed to open /dev/urandom: {err}")))?;
+    file.read_exact(&mut buf).map_err(|err| {
+        P2pPoolError::Transport(format!("failed to read 32 bytes from /dev/urandom: {err}"))
+    })?;
+    Ok(buf)
+}
+
+fn default_host_identifier(endpoint_id: EndpointId) -> String {
+    if let Ok(raw) = fs::read_to_string("/proc/sys/kernel/hostname") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    let hex = endpoint_id.to_string();
+    let prefix: String = hex.chars().take(12).collect();
+    format!("kiln-{prefix}")
+}
+
+fn default_local_system() -> &'static str {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    {
+        "x86_64-linux"
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    {
+        "aarch64-linux"
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        "aarch64-darwin"
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    {
+        "x86_64-darwin"
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_os = "linux"),
+        all(target_arch = "aarch64", target_os = "linux"),
+        all(target_arch = "aarch64", target_os = "macos"),
+        all(target_arch = "x86_64", target_os = "macos"),
+    )))]
+    {
+        "unknown-linux"
+    }
+}
+
+fn is_nix_system_capability(cap: &str) -> bool {
+    matches!(
+        cap,
+        "x86_64-linux" | "aarch64-linux" | "x86_64-darwin" | "aarch64-darwin"
+    )
+}
+
+fn build_peer_dial_target(
+    peer_id: EndpointId,
+    direct_addr: Option<SocketAddr>,
+    relay_url: Option<&RelayUrl>,
+) -> Option<PeerDialTarget> {
+    if let Some(sock) = direct_addr {
+        let mut addr = EndpointAddr::new(peer_id).with_ip_addr(sock);
+        if let Some(relay) = relay_url {
+            addr = addr.with_relay_url(relay.clone());
+        }
+        Some(PeerDialTarget::DirectAddr(addr))
+    } else {
+        relay_url.map(|relay| PeerDialTarget::RelayFirst {
+            peer_id,
+            relay_url: relay.clone(),
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DaemonPeerEntry {
+    key: String,
+    builder_id: String,
+    owner_id: String,
+    endpoint_id: Option<EndpointId>,
+    target: Option<PeerDialTarget>,
+    pools: BTreeSet<String>,
+    systems: BTreeSet<String>,
+    features: BTreeSet<String>,
+    speed_milli: u64,
+    physical_cores: u32,
+    free_slots: u32,
+    builder_uri: String,
+    ed25519_pubkey_hex: Option<String>,
+    reachable: bool,
+}
+
+#[derive(Clone, Debug)]
+struct StoredHookAttestation {
+    builder_key_id: String,
+    drv_hash_hex: String,
+    output_digest_hex: String,
+    signature_verified: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct HookLinkCodeRecord {
+    code: String,
+    pool: String,
+    created_at_unix: u64,
+    expires_at_unix: u64,
+    redeemed_by: Option<String>,
+    revoked: bool,
+}
+
+#[derive(Debug)]
+struct DaemonRuntimeState {
+    peers: BTreeMap<String, DaemonPeerEntry>,
+    manual_quarantined: BTreeSet<String>,
+    hook_results: BTreeMap<String, Vec<StoredHookAttestation>>,
+    hook_link_codes: BTreeMap<String, HookLinkCodeRecord>,
+    built_by: BTreeMap<String, BTreeSet<String>>,
+    local_speed_milli: u64,
+}
+
+/// Request schema for `kiln pool` Unix-socket RPC (`"kind"` tag).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum DaemonKilnSocketRequest {
+    PoolStatus,
+    LinkCreate {
+        member_id: String,
+        device_key: String,
+    },
+    LinkRedeem {
+        code: String,
+        device_key: String,
+    },
+    LinkRevoke {
+        member_id: String,
+        device_key: Option<String>,
+    },
+    QuarantineList,
+    BuildDispatch {
+        drv_hash: String,
+        drv_path: String,
+        #[serde(default)]
+        nar_input_bytes: Vec<u8>,
+    },
+    Shutdown,
+}
+
+/// Verified build dispatch report returned over Unix socket for `{"kind":"build_dispatch"}`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DaemonBuildDispatchReport {
+    pub drv_hash: String,
+    pub drv_path: String,
+    pub output_path: String,
+    pub blake3_digest: String,
+    pub verified_builders: Vec<String>,
+    pub nar_bytes_len: usize,
+}
+
+/// Request schema for `mantle-p2p-hook` Unix-socket RPC (`"op"` tag).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+enum DaemonHookRpcRequest {
+    Status,
+    HookRoute {
+        client_id: String,
+        member: String,
+        pool: String,
+        system: String,
+        drv_path: String,
+        required_features: Vec<String>,
+        quorum_required: u8,
+    },
+    QuarantinePeers {
+        peers: Vec<String>,
+        reason: String,
+    },
+    RecordAdmissionSuccess {
+        drv_path: String,
+        workers: Vec<String>,
+        member: String,
+        pool: String,
+        cpu_secs: u64,
+    },
+    RegisterPeer {
+        worker_id: String,
+        owner_member: String,
+        pools: Vec<String>,
+        systems: Vec<String>,
+        features: Vec<String>,
+        speed_milli: u64,
+        physical_cores: u32,
+        free_slots: u32,
+        builder_uri: Option<String>,
+        ed25519_pubkey_hex: Option<String>,
+    },
+    RecordResult {
+        drv_path: String,
+        builder_key_id: String,
+        output_digest_hex: String,
+        signature_hex: Option<String>,
+        signature_verified: Option<bool>,
+        drv_hash_hex: Option<String>,
+    },
+    LinkCreate {
+        pool: Option<String>,
+        ttl_secs: Option<u64>,
+    },
+    LinkRedeem {
+        code: String,
+        peer: String,
+    },
+    LinkRevoke {
+        code: String,
+    },
+    ObserveSpeed {
+        sample_speed_milli: u64,
+    },
+    Shutdown,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+enum DaemonHookRpcResponse {
+    Ok { payload: serde_json::Value },
+    Error { message: String },
+}
+
+#[derive(Clone, Debug)]
+struct DaemonShared {
+    config: P2pPoolDaemonConfig,
+    endpoint: Endpoint,
+    pool_state: Arc<Mutex<P2pPoolState>>,
+    coordinator: QuorumBuildCoordinator,
+    runtime: Arc<Mutex<DaemonRuntimeState>>,
+    clock: PoolClock,
+    shutdown_flag: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
+}
+
+impl DaemonShared {
+    async fn all_quarantined_set(&self) -> BTreeSet<String> {
+        let mut set = self
+            .coordinator
+            .quarantine_snapshot()
+            .await
+            .quarantined_builders()
+            .clone();
+        let manual = self.runtime.lock().await.manual_quarantined.clone();
+        set.extend(manual);
+        let state_q = self
+            .pool_state
+            .lock()
+            .await
+            .quarantine()
+            .quarantined_builders()
+            .clone();
+        set.extend(state_q);
+        set
+    }
+
+    async fn sync_coordinator_into_pool_state(
+        &self,
+        extra_members: impl IntoIterator<Item = String>,
+    ) {
+        let q = self.coordinator.quarantine_snapshot().await;
+        let ledger = self.coordinator.credit_ledger_snapshot().await;
+        let mut state = self.pool_state.lock().await;
+        state.sync_quarantine(q);
+        state.sync_credit_ledger(ledger, extra_members);
+    }
+
+    /// Concurrently probe all configured Iroh peers with `P2pPoolRequest::PoolStatus` over live
+    /// Iroh QUIC and update peer reachability, remote `builder_id`/`owner_id`, and `P2pPoolState`.
+    async fn probe_peers(&self) -> usize {
+        let candidates: Vec<(String, EndpointId, PeerDialTarget)> = {
+            let guard = self.runtime.lock().await;
+            guard
+                .peers
+                .values()
+                .filter_map(|entry| {
+                    let ep = entry.endpoint_id?;
+                    let target = entry.target.clone()?;
+                    Some((entry.key.clone(), ep, target))
+                })
+                .collect()
+        };
+        if candidates.is_empty() {
+            return 0;
+        }
+
+        let probe_client = P2pPoolClient::with_dialer(self.coordinator.client().dialer().clone())
+            .with_rpc_timeout(self.config.peer_probe_timeout);
+        let probe_timeout = self.config.peer_probe_timeout;
+
+        let mut join_set = JoinSet::new();
+        for (key, ep, target) in candidates {
+            let client = probe_client.clone();
+            join_set.spawn(async move {
+                let res = timeout(probe_timeout, client.pool_status(&target)).await;
+                (key, ep, res)
+            });
+        }
+
+        let mut reachable_count = 0usize;
+        let mut updates = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            let Ok((key, ep, res)) = joined else {
+                continue;
+            };
+            match res {
+                Ok(Ok(snapshot)) => {
+                    reachable_count = reachable_count.saturating_add(1);
+                    updates.push((key, ep, Some(snapshot)));
+                }
+                _ => {
+                    updates.push((key, ep, None));
+                }
+            }
+        }
+
+        let mut registered_records = Vec::new();
+        {
+            let mut guard = self.runtime.lock().await;
+            for (key, ep, snapshot) in updates {
+                if let Some(entry) = guard.peers.get_mut(&key) {
+                    if let Some(snap) = snapshot {
+                        entry.reachable = true;
+                        if !snap.builder_id.is_empty() {
+                            entry.builder_id = snap.builder_id;
+                        }
+                        if !snap.owner_id.is_empty() {
+                            entry.owner_id = snap.owner_id;
+                        }
+                        entry.physical_cores = u32::from(snap.lending_cap.cpus.max(1));
+                        entry.free_slots = u32::from(snap.lending_cap.max_jobs.max(1));
+                        registered_records.push(RegisteredPeerRecord {
+                            builder_id: entry.builder_id.clone(),
+                            owner_id: entry.owner_id.clone(),
+                            endpoint_id: ep,
+                        });
+                    } else {
+                        entry.reachable = false;
+                    }
+                }
+            }
+        }
+
+        if !registered_records.is_empty() {
+            let mut state = self.pool_state.lock().await;
+            for rec in registered_records {
+                state.register_peer(rec);
+            }
+        }
+
+        reachable_count
+    }
+
+    async fn eligible_live_iroh_peers(
+        &self,
+        system_filter: Option<&str>,
+        required_features: &[String],
+        trusted_only: bool,
+    ) -> Vec<PoolPeer> {
+        let quarantined = self.all_quarantined_set().await;
+        let guard = self.runtime.lock().await;
+        guard
+            .peers
+            .values()
+            .filter(|entry| entry.reachable && entry.target.is_some())
+            .filter(|entry| !quarantined.contains(&entry.builder_id))
+            .filter(|entry| {
+                entry
+                    .endpoint_id
+                    .is_none_or(|ep| !quarantined.contains(&ep.to_string()))
+            })
+            .filter(|entry| {
+                system_filter
+                    .is_none_or(|sys| entry.systems.is_empty() || entry.systems.contains(sys))
+            })
+            .filter(|entry| {
+                required_features
+                    .iter()
+                    .all(|feat| entry.features.contains(feat))
+            })
+            .filter(|entry| {
+                if !trusted_only {
+                    return true;
+                }
+                self.config.trusted_builder_keys.contains(&entry.builder_id)
+                    || entry.endpoint_id.is_some_and(|ep| {
+                        self.config.trusted_builder_keys.contains(&ep.to_string())
+                    })
+            })
+            .filter_map(|entry| {
+                let target = entry.target.clone()?;
+                Some(PoolPeer {
+                    builder_id: entry.builder_id.clone(),
+                    owner_id: entry.owner_id.clone(),
+                    target,
+                })
+            })
+            .collect()
+    }
+
+    async fn handle_unix_json_line(&self, raw_line: &str) -> String {
+        let trimmed = raw_line.trim();
+        let value: serde_json::Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(err) => {
+                let resp = DaemonHookRpcResponse::Error {
+                    message: format!("invalid RPC request JSON: {err}"),
+                };
+                return serde_json::to_string(&resp).unwrap_or_else(|_| {
+                    "{\"status\":\"error\",\"message\":\"encode error\"}".to_owned()
+                });
+            }
+        };
+
+        if value.get("kind").is_some() {
+            let resp = match serde_json::from_value::<DaemonKilnSocketRequest>(value) {
+                Ok(req) => self.handle_kiln_request(req).await,
+                Err(err) => serde_json::json!({
+                    "kind": "error",
+                    "code": "invalid_request",
+                    "message": format!("invalid kiln pool request: {err}"),
+                }),
+            };
+            serde_json::to_string(&resp).unwrap_or_else(|_| {
+                "{\"kind\":\"error\",\"code\":\"internal\",\"message\":\"encode error\"}".to_owned()
+            })
+        } else {
+            let resp = match serde_json::from_value::<DaemonHookRpcRequest>(value) {
+                Ok(req) => self.handle_hook_request(req).await,
+                Err(err) => DaemonHookRpcResponse::Error {
+                    message: format!("invalid RPC request JSON: {err}"),
+                },
+            };
+            serde_json::to_string(&resp).unwrap_or_else(|_| {
+                "{\"status\":\"error\",\"message\":\"encode error\"}".to_owned()
+            })
+        }
+    }
+
+    async fn handle_kiln_request(&self, req: DaemonKilnSocketRequest) -> serde_json::Value {
+        let now_secs = self.clock.now_secs();
+        match req {
+            DaemonKilnSocketRequest::PoolStatus => {
+                let quarantined = self.all_quarantined_set().await;
+                let (builder_id, owner_id, lending_cap, credit_ledger, kiln_active_codes) = {
+                    let state = self.pool_state.lock().await;
+                    let snap = state.status_snapshot();
+                    let active = state.enrollment().active_code_count(now_secs);
+                    (
+                        snap.builder_id,
+                        snap.owner_id,
+                        snap.lending_cap,
+                        snap.credit_ledger,
+                        active,
+                    )
+                };
+                let (active_peers, hook_active_codes) = {
+                    let guard = self.runtime.lock().await;
+                    let peers: Vec<serde_json::Value> = guard
+                        .peers
+                        .values()
+                        .map(|peer| {
+                            let ep_str = peer
+                                .endpoint_id
+                                .map(|ep| ep.to_string())
+                                .unwrap_or_else(|| peer.builder_uri.clone());
+                            serde_json::json!({
+                                "builder_id": peer.builder_id,
+                                "owner_id": peer.owner_id,
+                                "endpoint_id": ep_str,
+                                "quarantined": quarantined.contains(&peer.builder_id),
+                                "reachable": peer.reachable,
+                            })
+                        })
+                        .collect();
+                    let hook_active = guard
+                        .hook_link_codes
+                        .values()
+                        .filter(|rec| {
+                            !rec.revoked
+                                && rec.redeemed_by.is_none()
+                                && now_secs <= rec.expires_at_unix
+                        })
+                        .count();
+                    (peers, hook_active)
+                };
+                let listen_addrs: Vec<String> = self
+                    .endpoint
+                    .bound_sockets()
+                    .into_iter()
+                    .map(|sock| sock.to_string())
+                    .collect();
+                let quarantined_builders: Vec<String> = quarantined.into_iter().collect();
+                serde_json::json!({
+                    "kind": "pool_status",
+                    "builder_id": builder_id,
+                    "owner_id": owner_id,
+                    "endpoint_id": self.endpoint.id().to_string(),
+                    "listen_addrs": listen_addrs,
+                    "active_peers": active_peers,
+                    "quarantined_builders": quarantined_builders,
+                    "lending_cap": {
+                        "cpus": lending_cap.cpus,
+                        "memory_mib": lending_cap.memory_mib,
+                        "max_jobs": lending_cap.max_jobs,
+                        "systemd_cpu_quota_percent": lending_cap.systemd_cpu_quota_percent,
+                    },
+                    "credit_ledger": credit_ledger,
+                    "active_link_codes": kiln_active_codes.saturating_add(hook_active_codes),
+                })
+            }
+            DaemonKilnSocketRequest::QuarantineList => {
+                let quarantined_builders: Vec<String> =
+                    self.all_quarantined_set().await.into_iter().collect();
+                serde_json::json!({
+                    "kind": "quarantine_list",
+                    "quarantined_builders": quarantined_builders,
+                })
+            }
+            DaemonKilnSocketRequest::LinkCreate {
+                member_id,
+                device_key,
+            } => {
+                let nonce = match read_system_entropy_32() {
+                    Ok(n) => n,
+                    Err(err) => {
+                        return serde_json::json!({
+                            "kind": "error",
+                            "code": "entropy_unavailable",
+                            "message": err.to_string(),
+                        });
+                    }
+                };
+                let mut state = self.pool_state.lock().await;
+                if state.enrollment().is_revoked(&member_id, &device_key) {
+                    return serde_json::json!({
+                        "kind": "error",
+                        "code": "member_revoked",
+                        "message": format!("member '{member_id}' or device '{device_key}' is revoked"),
+                    });
+                }
+                if !state.enrollment().has_enrolled_devices(&member_id)
+                    && let Err(err) = state.enroll_bootstrap_device(&member_id, &device_key)
+                {
+                    return serde_json::json!({
+                        "kind": "error",
+                        "code": link_code_error_code(err),
+                        "message": err.to_string(),
+                    });
+                }
+                if !state
+                    .enrollment()
+                    .is_device_authorized(&member_id, &device_key)
+                {
+                    return serde_json::json!({
+                        "kind": "error",
+                        "code": "unauthorized_device",
+                        "message": format!(
+                            "device '{device_key}' is not enrolled for member '{member_id}'"
+                        ),
+                    });
+                }
+                match state.issue_link_code(&member_id, &device_key, &nonce, now_secs) {
+                    Ok(code) => serde_json::json!({
+                        "kind": "link_created",
+                        "token": code.token,
+                        "member_id": code.member_id,
+                        "issuer_device_key": code.issuer_device_key,
+                        "issued_at_secs": code.issued_at_secs,
+                        "expires_at_secs": code.expires_at_secs,
+                    }),
+                    Err(err) => serde_json::json!({
+                        "kind": "error",
+                        "code": link_code_error_code(err),
+                        "message": err.to_string(),
+                    }),
+                }
+            }
+            DaemonKilnSocketRequest::LinkRedeem { code, device_key } => {
+                let mut state = self.pool_state.lock().await;
+                match state.redeem_link_code(&code, &device_key, now_secs) {
+                    Ok(member_id) => serde_json::json!({
+                        "kind": "link_redeemed",
+                        "member_id": member_id,
+                        "device_key": device_key,
+                        "authorized": true,
+                    }),
+                    Err(err) => serde_json::json!({
+                        "kind": "error",
+                        "code": link_code_error_code(err),
+                        "message": err.to_string(),
+                    }),
+                }
+            }
+            DaemonKilnSocketRequest::LinkRevoke {
+                member_id,
+                device_key,
+            } => {
+                let mut state = self.pool_state.lock().await;
+                let scope = if let Some(ref dev) = device_key {
+                    state.revoke_device(&member_id, dev);
+                    "device"
+                } else {
+                    state.revoke_member(&member_id);
+                    "member"
+                };
+                serde_json::json!({
+                    "kind": "link_revoked",
+                    "member_id": member_id,
+                    "device_key": device_key,
+                    "scope": scope,
+                })
+            }
+            DaemonKilnSocketRequest::BuildDispatch {
+                drv_hash,
+                drv_path,
+                nar_input_bytes,
+            } => {
+                self.handle_kiln_build_dispatch(&drv_hash, &drv_path, &nar_input_bytes)
+                    .await
+            }
+            DaemonKilnSocketRequest::Shutdown => {
+                self.shutdown_flag.store(true, Ordering::Release);
+                self.shutdown_notify.notify_waiters();
+                serde_json::json!({
+                    "kind": "shutting_down",
+                    "shutting_down": true,
+                })
+            }
+        }
+    }
+
+    async fn handle_kiln_build_dispatch(
+        &self,
+        drv_hash: &str,
+        drv_path: &str,
+        nar_input_bytes: &[u8],
+    ) -> serde_json::Value {
+        let resolved_hash = if drv_hash.is_empty() {
+            blake3_hash_hex(drv_path.as_bytes())
+        } else {
+            drv_hash.to_owned()
+        };
+        let trusted_only = self.config.admission_mode == P2pPoolAdmissionMode::TrustedFleet;
+        let required = match self.config.admission_mode {
+            P2pPoolAdmissionMode::Quorum => usize::from(self.config.quorum_min_builders.max(2)),
+            P2pPoolAdmissionMode::TrustedFleet | P2pPoolAdmissionMode::ReplayVerified => 1,
+        };
+
+        let mut candidates = self.eligible_live_iroh_peers(None, &[], trusted_only).await;
+        let distinct_owners = candidates
+            .iter()
+            .map(|p| p.owner_id.as_str())
+            .collect::<BTreeSet<_>>()
+            .len();
+        if distinct_owners < required {
+            let _ = self.probe_peers().await;
+            candidates = self.eligible_live_iroh_peers(None, &[], trusted_only).await;
+        }
+
+        if self.config.admission_mode == P2pPoolAdmissionMode::Quorum {
+            match self
+                .coordinator
+                .dispatch_quorum_build_with_min(
+                    &candidates,
+                    &resolved_hash,
+                    drv_path,
+                    nar_input_bytes,
+                    required,
+                )
+                .await
+            {
+                Ok(res) => {
+                    let members: Vec<String> =
+                        candidates.iter().map(|p| p.owner_id.clone()).collect();
+                    self.sync_coordinator_into_pool_state(members).await;
+                    serde_json::json!({
+                        "kind": "build_dispatched",
+                        "drv_hash": resolved_hash,
+                        "drv_path": drv_path,
+                        "output_path": res.artifact.output_path,
+                        "blake3_digest": res.blake3_digest,
+                        "verified_builders": res.verified_builders,
+                        "nar_bytes_len": res.artifact.nar_bytes.len(),
+                    })
+                }
+                Err(P2pPoolError::EquivocationDetected {
+                    builder_a,
+                    builder_b,
+                }) => {
+                    self.sync_coordinator_into_pool_state(Vec::new()).await;
+                    serde_json::json!({
+                        "kind": "error",
+                        "code": "equivocation_detected",
+                        "message": format!(
+                            "bit-for-bit equivocation detected between '{builder_a}' and '{builder_b}'; both quarantined"
+                        ),
+                        "quarantined_builders": vec![builder_a, builder_b],
+                    })
+                }
+                Err(P2pPoolError::QuarantinedBuilder { builder_id }) => {
+                    self.sync_coordinator_into_pool_state(Vec::new()).await;
+                    serde_json::json!({
+                        "kind": "error",
+                        "code": "quarantined_builder",
+                        "message": format!("builder '{builder_id}' is quarantined and blocked from dispatch"),
+                    })
+                }
+                Err(P2pPoolError::InsufficientDistinctOwners {
+                    required,
+                    available,
+                }) => {
+                    let quarantined = self.all_quarantined_set().await;
+                    let code = if !quarantined.is_empty() && available < required {
+                        "quarantined_builder"
+                    } else {
+                        "insufficient_peers"
+                    };
+                    serde_json::json!({
+                        "kind": "error",
+                        "code": code,
+                        "message": format!(
+                            "insufficient distinct-owner builders: required {required}, available {available}"
+                        ),
+                    })
+                }
+                Err(err) => serde_json::json!({
+                    "kind": "error",
+                    "code": "dispatch_failed",
+                    "message": err.to_string(),
+                }),
+            }
+        } else {
+            let Some(peer) = candidates.first() else {
+                return serde_json::json!({
+                    "kind": "error",
+                    "code": "insufficient_peers",
+                    "message": "no eligible reachable Iroh builder peer available",
+                });
+            };
+            match self
+                .coordinator
+                .client()
+                .build_dispatch(&peer.target, &resolved_hash, drv_path, nar_input_bytes)
+                .await
+            {
+                Ok(artifact) => {
+                    let computed = blake3_hash_hex(&artifact.nar_bytes);
+                    if computed != artifact.blake3_digest {
+                        return serde_json::json!({
+                            "kind": "error",
+                            "code": "digest_mismatch",
+                            "message": format!(
+                                "builder '{}' returned NAR digest mismatch: claimed {}, computed {}",
+                                peer.builder_id, artifact.blake3_digest, computed
+                            ),
+                        });
+                    }
+                    {
+                        let mut state = self.pool_state.lock().await;
+                        let req_owner = state.owner_id().to_owned();
+                        state.record_completed_build(&req_owner, &peer.owner_id, 1, 1_000);
+                    }
+                    serde_json::json!({
+                        "kind": "build_dispatched",
+                        "drv_hash": resolved_hash,
+                        "drv_path": drv_path,
+                        "output_path": artifact.output_path,
+                        "blake3_digest": artifact.blake3_digest,
+                        "verified_builders": vec![peer.builder_id.clone()],
+                        "nar_bytes_len": artifact.nar_bytes.len(),
+                    })
+                }
+                Err(err) => serde_json::json!({
+                    "kind": "error",
+                    "code": "dispatch_failed",
+                    "message": err.to_string(),
+                }),
+            }
+        }
+    }
+
+    async fn handle_hook_request(&self, req: DaemonHookRpcRequest) -> DaemonHookRpcResponse {
+        let now_secs = self.clock.now_secs();
+        match req {
+            DaemonHookRpcRequest::Status => {
+                let quarantined = self.all_quarantined_set().await;
+                let (credit_ledger, kiln_active_codes, kiln_total_codes) = {
+                    let state = self.pool_state.lock().await;
+                    let snap = state.status_snapshot();
+                    let active = state.enrollment().active_code_count(now_secs);
+                    let total = state.enrollment().total_code_count();
+                    (snap.credit_ledger, active, total)
+                };
+                let (peers_json, reachable_peers, hook_active_codes, hook_total_codes, speed) = {
+                    let guard = self.runtime.lock().await;
+                    let mut reachable_list = Vec::new();
+                    let peers_vec: Vec<serde_json::Value> = guard
+                        .peers
+                        .values()
+                        .map(|p| {
+                            let ep_str = p.endpoint_id.map(|ep| ep.to_string());
+                            if p.reachable {
+                                reachable_list.push(p.builder_id.clone());
+                            }
+                            serde_json::json!({
+                                "worker_id": p.builder_id,
+                                "owner_member": p.owner_id,
+                                "pools": p.pools.iter().cloned().collect::<Vec<_>>(),
+                                "systems": p.systems.iter().cloned().collect::<Vec<_>>(),
+                                "features": p.features.iter().cloned().collect::<Vec<_>>(),
+                                "speed_milli": p.speed_milli,
+                                "physical_cores": p.physical_cores,
+                                "free_slots": p.free_slots,
+                                "builder_uri": p.builder_uri,
+                                "ed25519_pubkey_hex": p.ed25519_pubkey_hex,
+                                "quarantined": quarantined.contains(&p.builder_id),
+                                "endpoint_id": ep_str,
+                                "reachable": p.reachable,
+                            })
+                        })
+                        .collect();
+                    let active = guard
+                        .hook_link_codes
+                        .values()
+                        .filter(|rec| {
+                            !rec.revoked
+                                && rec.redeemed_by.is_none()
+                                && now_secs <= rec.expires_at_unix
+                        })
+                        .count();
+                    (
+                        peers_vec,
+                        reachable_list,
+                        active,
+                        guard.hook_link_codes.len(),
+                        guard.local_speed_milli,
+                    )
+                };
+                let credits: BTreeMap<String, i64> = credit_ledger
+                    .into_iter()
+                    .map(|(member, bal)| (format!("{member}@{}", self.config.pool), bal))
+                    .collect();
+                let listen_addrs: Vec<String> = self
+                    .endpoint
+                    .bound_sockets()
+                    .into_iter()
+                    .map(|sock| sock.to_string())
+                    .collect();
+                let lend_json = self.config.lend.as_ref().map(|l| {
+                    serde_json::json!({
+                        "cpus": u32::from(l.cpus),
+                        "memory": l.memory,
+                        "jobs": u32::from(l.jobs),
+                    })
+                });
+                DaemonHookRpcResponse::Ok {
+                    payload: serde_json::json!({
+                        "socket_path": self.config.socket_path.display().to_string(),
+                        "group": self.config.group,
+                        "pool": self.config.pool,
+                        "relay": self.config.relay_url,
+                        "admission_mode": self.config.admission_mode.as_str(),
+                        "quorum_min_builders": self.config.quorum_min_builders,
+                        "trusted_builder_keys": self.config.trusted_builder_keys.iter().cloned().collect::<Vec<_>>(),
+                        "lend": lend_json,
+                        "local_speed_milli": speed,
+                        "peers": peers_json,
+                        "quarantined": quarantined.into_iter().collect::<Vec<_>>(),
+                        "active_link_codes": kiln_active_codes.saturating_add(hook_active_codes),
+                        "total_link_codes": kiln_total_codes.saturating_add(hook_total_codes),
+                        "credits": credits,
+                        "endpoint_id": self.endpoint.id().to_string(),
+                        "listen_addrs": listen_addrs,
+                        "reachable_peers": reachable_peers,
+                    }),
+                }
+            }
+            DaemonHookRpcRequest::HookRoute {
+                client_id: _,
+                member: _,
+                pool,
+                system,
+                drv_path,
+                required_features,
+                quorum_required,
+            } => {
+                self.handle_hook_route(pool, system, drv_path, required_features, quorum_required)
+                    .await
+            }
+            DaemonHookRpcRequest::QuarantinePeers { peers, reason } => {
+                let mut endpoints_to_evict = Vec::new();
+                {
+                    let mut guard = self.runtime.lock().await;
+                    for peer_id in &peers {
+                        if !peer_id.is_empty() {
+                            guard.manual_quarantined.insert(peer_id.clone());
+                            for entry in guard.peers.values() {
+                                if entry.builder_id == *peer_id
+                                    && let Some(ep) = entry.endpoint_id
+                                {
+                                    endpoints_to_evict.push(ep);
+                                }
+                            }
+                        }
+                    }
+                }
+                for ep in endpoints_to_evict {
+                    self.coordinator.client().dialer().evict_peer(ep).await;
+                }
+                let quarantined: Vec<String> =
+                    self.all_quarantined_set().await.into_iter().collect();
+                DaemonHookRpcResponse::Ok {
+                    payload: serde_json::json!({
+                        "reason": reason,
+                        "quarantined": quarantined,
+                    }),
+                }
+            }
+            DaemonHookRpcRequest::RecordAdmissionSuccess {
+                drv_path,
+                workers,
+                member,
+                pool: _,
+                cpu_secs,
+            } => {
+                let mut owner_speeds = Vec::new();
+                {
+                    let mut guard = self.runtime.lock().await;
+                    {
+                        let entry = guard.built_by.entry(drv_path).or_default();
+                        for worker_id in &workers {
+                            entry.insert(worker_id.clone());
+                        }
+                    }
+                    for worker_id in &workers {
+                        if let Some(peer) =
+                            guard.peers.values().find(|p| p.builder_id == *worker_id)
+                        {
+                            owner_speeds.push((peer.owner_id.clone(), peer.speed_milli));
+                        }
+                    }
+                }
+                if !owner_speeds.is_empty() {
+                    let mut state = self.pool_state.lock().await;
+                    for (owner, speed) in owner_speeds {
+                        state.record_completed_build(&member, &owner, cpu_secs, speed);
+                    }
+                }
+                DaemonHookRpcResponse::Ok {
+                    payload: serde_json::json!({ "recorded_workers": workers }),
+                }
+            }
+            DaemonHookRpcRequest::RegisterPeer {
+                worker_id,
+                owner_member,
+                pools,
+                systems,
+                features,
+                speed_milli,
+                physical_cores,
+                free_slots,
+                builder_uri,
+                ed25519_pubkey_hex,
+            } => {
+                if worker_id.trim().is_empty() || owner_member.trim().is_empty() {
+                    return DaemonHookRpcResponse::Error {
+                        message: "worker_id and owner_member must be non-empty".to_owned(),
+                    };
+                }
+                let pool_set: BTreeSet<String> = if pools.is_empty() {
+                    BTreeSet::from([self.config.pool.clone()])
+                } else {
+                    pools.into_iter().collect()
+                };
+                let system_set: BTreeSet<String> = if systems.is_empty() {
+                    BTreeSet::from([default_local_system().to_owned()])
+                } else {
+                    systems.into_iter().collect()
+                };
+                let primary_sys = system_set
+                    .iter()
+                    .next()
+                    .cloned()
+                    .unwrap_or_else(|| default_local_system().to_owned());
+                let resolved_uri =
+                    builder_uri.unwrap_or_else(|| format!("iroh://{worker_id} {primary_sys}"));
+
+                let parsed_ep = ed25519_pubkey_hex
+                    .as_deref()
+                    .and_then(|hex| hex.parse::<EndpointId>().ok());
+                let key = parsed_ep
+                    .map(|ep| ep.to_string())
+                    .unwrap_or_else(|| worker_id.clone());
+                let relay_parsed = self
+                    .config
+                    .relay_url
+                    .as_deref()
+                    .and_then(|raw| raw.parse::<RelayUrl>().ok());
+                let target = parsed_ep
+                    .and_then(|ep| build_peer_dial_target(ep, None, relay_parsed.as_ref()));
+
+                let peer_count = {
+                    let mut guard = self.runtime.lock().await;
+                    guard.peers.insert(
+                        key.clone(),
+                        DaemonPeerEntry {
+                            key,
+                            builder_id: worker_id.clone(),
+                            owner_id: owner_member.clone(),
+                            endpoint_id: parsed_ep,
+                            target,
+                            pools: pool_set,
+                            systems: system_set,
+                            features: features.into_iter().collect(),
+                            speed_milli: speed_milli.max(1),
+                            physical_cores: physical_cores.max(1),
+                            free_slots,
+                            builder_uri: resolved_uri,
+                            ed25519_pubkey_hex,
+                            reachable: false,
+                        },
+                    );
+                    guard.peers.len()
+                };
+                if let Some(ep) = parsed_ep {
+                    self.pool_state
+                        .lock()
+                        .await
+                        .register_peer(RegisteredPeerRecord {
+                            builder_id: worker_id.clone(),
+                            owner_id: owner_member,
+                            endpoint_id: ep,
+                        });
+                }
+                DaemonHookRpcResponse::Ok {
+                    payload: serde_json::json!({
+                        "worker_id": worker_id,
+                        "peer_count": peer_count,
+                    }),
+                }
+            }
+            DaemonHookRpcRequest::RecordResult {
+                drv_path,
+                builder_key_id,
+                output_digest_hex,
+                signature_hex: _,
+                signature_verified,
+                drv_hash_hex,
+            } => {
+                if parse_blake3_hex(&output_digest_hex.to_ascii_lowercase()).is_none() {
+                    return DaemonHookRpcResponse::Error {
+                        message: "invalid output_digest_hex: expected 64 hex chars".to_owned(),
+                    };
+                }
+                let resolved_drv_hash = match drv_hash_hex {
+                    Some(h) => {
+                        let lower = h.to_ascii_lowercase();
+                        if parse_blake3_hex(&lower).is_none() {
+                            return DaemonHookRpcResponse::Error {
+                                message: "invalid drv_hash_hex: expected 64 hex chars".to_owned(),
+                            };
+                        }
+                        lower
+                    }
+                    None => blake3_hash_hex(drv_path.as_bytes()),
+                };
+                let count = {
+                    let mut guard = self.runtime.lock().await;
+                    let list = guard.hook_results.entry(drv_path).or_default();
+                    list.push(StoredHookAttestation {
+                        builder_key_id,
+                        drv_hash_hex: resolved_drv_hash,
+                        output_digest_hex: output_digest_hex.to_ascii_lowercase(),
+                        signature_verified: signature_verified.unwrap_or(false),
+                    });
+                    list.len()
+                };
+                DaemonHookRpcResponse::Ok {
+                    payload: serde_json::json!({ "attestation_count": count }),
+                }
+            }
+            DaemonHookRpcRequest::LinkCreate { pool, ttl_secs } => {
+                let ttl = ttl_secs
+                    .unwrap_or(DEVICE_LINK_CODE_TTL_SECS)
+                    .clamp(1, DEVICE_LINK_CODE_TTL_SECS);
+                let nonce = match read_system_entropy_32() {
+                    Ok(n) => n,
+                    Err(err) => {
+                        return DaemonHookRpcResponse::Error {
+                            message: format!("failed to generate secure link code: {err}"),
+                        };
+                    }
+                };
+                let digest = blake3_hash_hex(&nonce);
+                let short: String = digest.chars().take(32).collect();
+                let code = format!("mantle-link-{short}");
+                let record = HookLinkCodeRecord {
+                    code: code.clone(),
+                    pool: pool.unwrap_or_else(|| self.config.pool.clone()),
+                    created_at_unix: now_secs,
+                    expires_at_unix: now_secs.saturating_add(ttl),
+                    redeemed_by: None,
+                    revoked: false,
+                };
+                self.runtime
+                    .lock()
+                    .await
+                    .hook_link_codes
+                    .insert(code, record.clone());
+                match serde_json::to_value(&record) {
+                    Ok(payload) => DaemonHookRpcResponse::Ok { payload },
+                    Err(err) => DaemonHookRpcResponse::Error {
+                        message: format!("serialization error: {err}"),
+                    },
+                }
+            }
+            DaemonHookRpcRequest::LinkRedeem { code, peer } => {
+                if peer.trim().is_empty() {
+                    return DaemonHookRpcResponse::Error {
+                        message: "peer identifier must be non-empty".to_owned(),
+                    };
+                }
+                let mut guard = self.runtime.lock().await;
+                let Some(record) = guard.hook_link_codes.get_mut(&code) else {
+                    return DaemonHookRpcResponse::Error {
+                        message: "link code not found".to_owned(),
+                    };
+                };
+                if record.revoked {
+                    return DaemonHookRpcResponse::Error {
+                        message: "link code revoked".to_owned(),
+                    };
+                }
+                if record.redeemed_by.is_some() {
+                    return DaemonHookRpcResponse::Error {
+                        message: "link code already redeemed (single-use)".to_owned(),
+                    };
+                }
+                if now_secs > record.expires_at_unix {
+                    return DaemonHookRpcResponse::Error {
+                        message: "link code expired".to_owned(),
+                    };
+                }
+                record.redeemed_by = Some(peer);
+                let updated = record.clone();
+                match serde_json::to_value(&updated) {
+                    Ok(payload) => DaemonHookRpcResponse::Ok { payload },
+                    Err(err) => DaemonHookRpcResponse::Error {
+                        message: format!("serialization error: {err}"),
+                    },
+                }
+            }
+            DaemonHookRpcRequest::LinkRevoke { code } => {
+                let mut guard = self.runtime.lock().await;
+                let Some(record) = guard.hook_link_codes.get_mut(&code) else {
+                    return DaemonHookRpcResponse::Error {
+                        message: "link code not found".to_owned(),
+                    };
+                };
+                record.revoked = true;
+                let updated = record.clone();
+                match serde_json::to_value(&updated) {
+                    Ok(payload) => DaemonHookRpcResponse::Ok { payload },
+                    Err(err) => DaemonHookRpcResponse::Error {
+                        message: format!("serialization error: {err}"),
+                    },
+                }
+            }
+            DaemonHookRpcRequest::ObserveSpeed { sample_speed_milli } => {
+                let updated = {
+                    let mut guard = self.runtime.lock().await;
+                    let clamped = sample_speed_milli.max(1);
+                    guard.local_speed_milli = guard
+                        .local_speed_milli
+                        .saturating_mul(3)
+                        .saturating_add(clamped)
+                        / 4;
+                    guard.local_speed_milli
+                };
+                DaemonHookRpcResponse::Ok {
+                    payload: serde_json::json!({ "local_speed_milli": updated }),
+                }
+            }
+            DaemonHookRpcRequest::Shutdown => {
+                self.shutdown_flag.store(true, Ordering::Release);
+                self.shutdown_notify.notify_waiters();
+                DaemonHookRpcResponse::Ok {
+                    payload: serde_json::json!({ "shutting_down": true }),
+                }
+            }
+        }
+    }
+
+    async fn handle_hook_route(
+        &self,
+        pool: String,
+        system: String,
+        drv_path: String,
+        required_features: Vec<String>,
+        quorum_required: u8,
+    ) -> DaemonHookRpcResponse {
+        let target_pool = if pool.is_empty() {
+            self.config.pool.clone()
+        } else {
+            pool
+        };
+        let drv_hash_hex = blake3_hash_hex(drv_path.as_bytes());
+        let trusted_only = self.config.admission_mode == P2pPoolAdmissionMode::TrustedFleet;
+        let required = match self.config.admission_mode {
+            P2pPoolAdmissionMode::Quorum => {
+                usize::from(quorum_required.max(self.config.quorum_min_builders).max(2))
+            }
+            P2pPoolAdmissionMode::TrustedFleet | P2pPoolAdmissionMode::ReplayVerified => 1,
+        };
+
+        let mut live_candidates = self
+            .eligible_live_iroh_peers(Some(&system), &required_features, trusted_only)
+            .await;
+        let distinct_live_owners = live_candidates
+            .iter()
+            .map(|p| p.owner_id.as_str())
+            .collect::<BTreeSet<_>>()
+            .len();
+        if distinct_live_owners < required {
+            let _ = self.probe_peers().await;
+            live_candidates = self
+                .eligible_live_iroh_peers(Some(&system), &required_features, trusted_only)
+                .await;
+        }
+
+        let distinct_live_owners = live_candidates
+            .iter()
+            .map(|p| p.owner_id.as_str())
+            .collect::<BTreeSet<_>>()
+            .len();
+
+        // Path 1: Live Iroh QUIC dispatch when sufficient distinct-owner peers are reachable.
+        if distinct_live_owners >= required {
+            match self.config.admission_mode {
+                P2pPoolAdmissionMode::Quorum => {
+                    match self
+                        .coordinator
+                        .dispatch_quorum_build_with_min(
+                            &live_candidates,
+                            &drv_hash_hex,
+                            &drv_path,
+                            &[],
+                            required,
+                        )
+                        .await
+                    {
+                        Ok(res) => {
+                            let members: Vec<String> =
+                                live_candidates.iter().map(|p| p.owner_id.clone()).collect();
+                            self.sync_coordinator_into_pool_state(members).await;
+                            let quarantined: Vec<String> =
+                                self.all_quarantined_set().await.into_iter().collect();
+                            let primary_uri = self
+                                .primary_builder_uri_for(&res.verified_builders, &system)
+                                .await;
+                            let attestations: Vec<serde_json::Value> = res
+                                .verified_builders
+                                .iter()
+                                .map(|builder_id| {
+                                    serde_json::json!({
+                                        "builder_key_id": builder_id,
+                                        "drv_hash_hex": drv_hash_hex,
+                                        "output_digest_hex": res.blake3_digest,
+                                        "signature_verified": true,
+                                    })
+                                })
+                                .collect();
+                            return DaemonHookRpcResponse::Ok {
+                                payload: serde_json::json!({
+                                    "verdict": "place",
+                                    "workers": res.verified_builders,
+                                    "builder_uri": primary_uri,
+                                    "pool": target_pool,
+                                    "drv_hash_hex": drv_hash_hex,
+                                    "quarantined": quarantined,
+                                    "attestations": attestations,
+                                }),
+                            };
+                        }
+                        Err(P2pPoolError::EquivocationDetected { .. }) => {
+                            self.sync_coordinator_into_pool_state(Vec::new()).await;
+                            let quarantined: Vec<String> =
+                                self.all_quarantined_set().await.into_iter().collect();
+                            return DaemonHookRpcResponse::Ok {
+                                payload: serde_json::json!({
+                                    "verdict": "equivocation_quarantined",
+                                    "workers": Vec::<String>::new(),
+                                    "builder_uri": serde_json::Value::Null,
+                                    "pool": serde_json::Value::Null,
+                                    "drv_hash_hex": drv_hash_hex,
+                                    "quarantined": quarantined,
+                                    "attestations": Vec::<serde_json::Value>::new(),
+                                }),
+                            };
+                        }
+                        Err(_) => {
+                            // Fail-open to local build on transient transport/execution failure
+                            // so `nix-daemon` can build locally without breaking.
+                            self.sync_coordinator_into_pool_state(Vec::new()).await;
+                            let quarantined: Vec<String> =
+                                self.all_quarantined_set().await.into_iter().collect();
+                            return DaemonHookRpcResponse::Ok {
+                                payload: serde_json::json!({
+                                    "verdict": "nobody",
+                                    "workers": Vec::<String>::new(),
+                                    "builder_uri": serde_json::Value::Null,
+                                    "pool": serde_json::Value::Null,
+                                    "drv_hash_hex": drv_hash_hex,
+                                    "quarantined": quarantined,
+                                    "attestations": Vec::<serde_json::Value>::new(),
+                                }),
+                            };
+                        }
+                    }
+                }
+                P2pPoolAdmissionMode::TrustedFleet | P2pPoolAdmissionMode::ReplayVerified => {
+                    if let Some(peer) = live_candidates.first()
+                        && let Ok(artifact) = self
+                            .coordinator
+                            .client()
+                            .build_dispatch(&peer.target, &drv_hash_hex, &drv_path, &[])
+                            .await
+                        && blake3_hash_hex(&artifact.nar_bytes) == artifact.blake3_digest
+                    {
+                        {
+                            let mut state = self.pool_state.lock().await;
+                            let req_owner = state.owner_id().to_owned();
+                            state.record_completed_build(&req_owner, &peer.owner_id, 1, 1_000);
+                        }
+                        let builder_key = if trusted_only
+                            && !self.config.trusted_builder_keys.contains(&peer.builder_id)
+                        {
+                            peer.target.peer_id().to_string()
+                        } else {
+                            peer.builder_id.clone()
+                        };
+                        let workers = vec![peer.builder_id.clone()];
+                        let primary_uri = self.primary_builder_uri_for(&workers, &system).await;
+                        let quarantined: Vec<String> =
+                            self.all_quarantined_set().await.into_iter().collect();
+                        return DaemonHookRpcResponse::Ok {
+                            payload: serde_json::json!({
+                                "verdict": "place",
+                                "workers": workers,
+                                "builder_uri": primary_uri,
+                                "pool": target_pool,
+                                "drv_hash_hex": drv_hash_hex,
+                                "quarantined": quarantined,
+                                "attestations": [{
+                                    "builder_key_id": builder_key,
+                                    "drv_hash_hex": drv_hash_hex,
+                                    "output_digest_hex": artifact.blake3_digest,
+                                    "signature_verified": true,
+                                }],
+                            }),
+                        };
+                    }
+                }
+            }
+        }
+
+        // Path 2: Manually registered peers + pre-recorded attestations (`register-peer`/`record-result`).
+        let quarantined = self.all_quarantined_set().await;
+        let (fallback_workers, fallback_uri, stored_attestations) = {
+            let guard = self.runtime.lock().await;
+            let atts: Vec<serde_json::Value> = guard
+                .hook_results
+                .get(&drv_path)
+                .map(|list| {
+                    list.iter()
+                        .map(|att| {
+                            serde_json::json!({
+                                "builder_key_id": att.builder_key_id,
+                                "drv_hash_hex": att.drv_hash_hex,
+                                "output_digest_hex": att.output_digest_hex,
+                                "signature_verified": att.signature_verified,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if atts.is_empty() {
+                (Vec::new(), None, atts)
+            } else {
+                let mut seen_owners = BTreeSet::new();
+                let mut chosen = Vec::new();
+                let mut primary = None;
+                for peer in guard.peers.values() {
+                    if quarantined.contains(&peer.builder_id)
+                        || peer.free_slots == 0
+                        || !peer.pools.contains(&target_pool)
+                        || !peer.systems.contains(&system)
+                        || !required_features.iter().all(|f| peer.features.contains(f))
+                    {
+                        continue;
+                    }
+                    if seen_owners.insert(peer.owner_id.clone()) {
+                        if primary.is_none() {
+                            primary = Some(peer.builder_uri.clone());
+                        }
+                        chosen.push(peer.builder_id.clone());
+                        if chosen.len() >= required {
+                            break;
+                        }
+                    }
+                }
+                (chosen, primary, atts)
+            }
+        };
+
+        let quarantined_vec: Vec<String> = quarantined.into_iter().collect();
+        if fallback_workers.len() >= required {
+            DaemonHookRpcResponse::Ok {
+                payload: serde_json::json!({
+                    "verdict": "place",
+                    "workers": fallback_workers,
+                    "builder_uri": fallback_uri,
+                    "pool": target_pool,
+                    "drv_hash_hex": drv_hash_hex,
+                    "quarantined": quarantined_vec,
+                    "attestations": stored_attestations,
+                }),
+            }
+        } else {
+            // Clean decline when insufficient distinct-owner peers are available so
+            // `nix-daemon` falls back to building locally without breaking.
+            DaemonHookRpcResponse::Ok {
+                payload: serde_json::json!({
+                    "verdict": "nobody",
+                    "workers": Vec::<String>::new(),
+                    "builder_uri": serde_json::Value::Null,
+                    "pool": serde_json::Value::Null,
+                    "drv_hash_hex": drv_hash_hex,
+                    "quarantined": quarantined_vec,
+                    "attestations": stored_attestations,
+                }),
+            }
+        }
+    }
+
+    async fn primary_builder_uri_for(&self, workers: &[String], system: &str) -> Option<String> {
+        let first = workers.first()?;
+        let guard = self.runtime.lock().await;
+        if let Some(peer) = guard.peers.values().find(|p| p.builder_id == *first) {
+            return Some(peer.builder_uri.clone());
+        }
+        Some(format!("iroh://{first} {system}"))
+    }
+}
+
+fn link_code_error_code(err: LinkCodeError) -> &'static str {
+    match err {
+        LinkCodeError::EmptyIdentity => "empty_identity",
+        LinkCodeError::UnknownCode => "unknown_code",
+        LinkCodeError::Expired => "expired",
+        LinkCodeError::AlreadyRedeemed => "already_redeemed",
+        LinkCodeError::MemberRevoked => "member_revoked",
+        LinkCodeError::DeviceLimitExceeded => "device_limit_exceeded",
+    }
+}
+
+/// Running handle for a live Iroh QUIC + Unix-socket P2P Builder Pool daemon.
+pub struct P2pPoolDaemonHandle {
+    shared: Arc<DaemonShared>,
+    router: Router,
+    unix_task: Option<JoinHandle<()>>,
+    probe_task: Option<JoinHandle<()>>,
+}
+
+impl fmt::Debug for P2pPoolDaemonHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("P2pPoolDaemonHandle")
+            .field("endpoint_id", &self.shared.endpoint.id())
+            .field("socket_path", &self.shared.config.socket_path)
+            .finish()
+    }
+}
+
+impl P2pPoolDaemonHandle {
+    pub fn endpoint_id(&self) -> EndpointId {
+        self.shared.endpoint.id()
+    }
+
+    pub fn bound_sockets(&self) -> Vec<SocketAddr> {
+        self.shared.endpoint.bound_sockets()
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.shared.config.socket_path
+    }
+
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.shared.endpoint
+    }
+
+    pub async fn probe_peers(&self) -> usize {
+        self.shared.probe_peers().await
+    }
+
+    pub async fn wait_for_shutdown_signal(&self) {
+        while !self.shared.shutdown_flag.load(Ordering::Acquire) {
+            self.shared.shutdown_notify.notified().await;
+        }
+    }
+
+    pub async fn shutdown(mut self) -> Result<(), P2pPoolError> {
+        self.shared.shutdown_flag.store(true, Ordering::Release);
+        self.shared.shutdown_notify.notify_waiters();
+        if let Some(task) = self.unix_task.take() {
+            let _ = task.await;
+        }
+        if let Some(task) = self.probe_task.take() {
+            let _ = task.await;
+        }
+        let _ = fs::remove_file(&self.shared.config.socket_path);
+        self.router
+            .shutdown()
+            .await
+            .map_err(|err| P2pPoolError::Transport(format!("router shutdown error: {err}")))?;
+        self.shared.endpoint.close().await;
+        Ok(())
+    }
+}
+
+/// Start a live Iroh QUIC + Unix-socket P2P Builder Pool daemon backed by [`NixStoreBuildExecutor`].
+pub async fn start_p2p_pool_daemon(
+    config: P2pPoolDaemonConfig,
+) -> Result<P2pPoolDaemonHandle, P2pPoolError> {
+    start_p2p_pool_daemon_with_executor(config, Arc::new(NixStoreBuildExecutor::new())).await
+}
+
+/// Start a live Iroh QUIC + Unix-socket P2P Builder Pool daemon with an explicit [`NarBuildExecutor`].
+pub async fn start_p2p_pool_daemon_with_executor(
+    config: P2pPoolDaemonConfig,
+    executor: Arc<dyn NarBuildExecutor>,
+) -> Result<P2pPoolDaemonHandle, P2pPoolError> {
+    config.validate().map_err(P2pPoolError::InvalidRequest)?;
+    let lending_cap = config.effective_lending_cap()?;
+    let secret_key = load_or_create_iroh_secret_key(config.state_dir.as_deref())?;
+
+    let parsed_relay = match &config.relay_url {
+        Some(raw) => Some(raw.parse::<RelayUrl>().map_err(|err| {
+            P2pPoolError::InvalidRequest(format!("invalid relay URL '{raw}': {err}"))
+        })?),
+        None => None,
+    };
+    let relay_mode = match &parsed_relay {
+        Some(url) => RelayMode::Custom(RelayMap::from_iter([url.clone()])),
+        None => RelayMode::Disabled,
+    };
+
+    let bind_addr = SocketAddr::new(config.bind_ip, config.listen_port);
+    let mut ep_builder = Endpoint::builder(presets::Minimal)
+        .secret_key(secret_key)
+        .relay_mode(relay_mode)
+        .alpns(vec![P2P_BUILDER_POOL_ALPN.to_vec()])
+        .clear_ip_transports();
+    ep_builder = match bind_addr {
+        SocketAddr::V4(v4) => ep_builder
+            .bind_addr(v4)
+            .map_err(|err| P2pPoolError::Transport(format!("bind IPv4 {v4}: {err}")))?,
+        SocketAddr::V6(v6) => ep_builder
+            .bind_addr(v6)
+            .map_err(|err| P2pPoolError::Transport(format!("bind IPv6 {v6}: {err}")))?,
+    };
+    let endpoint = ep_builder
+        .bind()
+        .await
+        .map_err(|err| P2pPoolError::Transport(format!("bind Iroh endpoint: {err}")))?;
+    let local_endpoint_id = endpoint.id();
+
+    let builder_id = config
+        .builder_id
+        .clone()
+        .unwrap_or_else(|| default_host_identifier(local_endpoint_id));
+    let owner_id = config
+        .owner_id
+        .clone()
+        .unwrap_or_else(|| builder_id.clone());
+
+    let mut initial_state = P2pPoolState::new(&builder_id, &owner_id, lending_cap)?;
+    let mut peers = BTreeMap::new();
+
+    // Load fleet peers from `--peers-file` (`kiln.mantle-cas-peers.v1`), skipping self.
+    if let Some(ref peers_path) = config.peers_file {
+        let manifest = load_mantle_cas_peers_manifest(peers_path).map_err(|err| {
+            P2pPoolError::InvalidRequest(format!(
+                "failed to load peers file {}: {err}",
+                peers_path.display()
+            ))
+        })?;
+        for peer in manifest.peers {
+            let Some(ep_hex) = peer.endpoint_id() else {
+                continue;
+            };
+            let ep_id: EndpointId = ep_hex.parse().map_err(|err| {
+                P2pPoolError::InvalidRequest(format!(
+                    "invalid Iroh EndpointId '{ep_hex}' for peer '{}' in {}: {err}",
+                    peer.host,
+                    peers_path.display()
+                ))
+            })?;
+            if ep_id == local_endpoint_id {
+                continue;
+            }
+            let direct_addr = peer
+                .address
+                .parse::<IpAddr>()
+                .ok()
+                .map(|ip| SocketAddr::new(ip, peer.iroh_port));
+            let target = build_peer_dial_target(ep_id, direct_addr, parsed_relay.as_ref());
+            let mut systems = BTreeSet::new();
+            let mut features = BTreeSet::new();
+            for cap in &peer.capabilities {
+                if is_nix_system_capability(cap) {
+                    systems.insert(cap.clone());
+                } else {
+                    features.insert(cap.clone());
+                }
+            }
+            if systems.is_empty() {
+                systems.insert(default_local_system().to_owned());
+            }
+            let primary_sys = systems
+                .iter()
+                .next()
+                .cloned()
+                .unwrap_or_else(|| default_local_system().to_owned());
+            let ep_str = ep_id.to_string();
+            initial_state.register_peer(RegisteredPeerRecord {
+                builder_id: peer.host.clone(),
+                owner_id: peer.host.clone(),
+                endpoint_id: ep_id,
+            });
+            peers.insert(
+                ep_str.clone(),
+                DaemonPeerEntry {
+                    key: ep_str.clone(),
+                    builder_id: peer.host.clone(),
+                    owner_id: peer.host.clone(),
+                    endpoint_id: Some(ep_id),
+                    target,
+                    pools: BTreeSet::from([config.pool.clone()]),
+                    systems,
+                    features,
+                    speed_milli: 1_000,
+                    physical_cores: 4,
+                    free_slots: 4,
+                    builder_uri: format!("iroh://{ep_str} {primary_sys}"),
+                    ed25519_pubkey_hex: Some(ep_str),
+                    reachable: false,
+                },
+            );
+        }
+    }
+
+    // Apply `--peer=<endpoint_id>@<ip>:<port>` CLI overrides, skipping self.
+    for spec in &config.peers {
+        if spec.endpoint_id == local_endpoint_id {
+            continue;
+        }
+        let ep_str = spec.endpoint_id.to_string();
+        let short: String = ep_str.chars().take(12).collect();
+        let b_id = spec
+            .builder_id
+            .clone()
+            .unwrap_or_else(|| format!("peer-{short}"));
+        let o_id = spec.owner_id.clone().unwrap_or_else(|| b_id.clone());
+        let target = build_peer_dial_target(
+            spec.endpoint_id,
+            Some(spec.socket_addr),
+            parsed_relay.as_ref(),
+        );
+        let primary_sys = default_local_system().to_owned();
+        initial_state.register_peer(RegisteredPeerRecord {
+            builder_id: b_id.clone(),
+            owner_id: o_id.clone(),
+            endpoint_id: spec.endpoint_id,
+        });
+        peers.insert(
+            ep_str.clone(),
+            DaemonPeerEntry {
+                key: ep_str.clone(),
+                builder_id: b_id,
+                owner_id: o_id,
+                endpoint_id: Some(spec.endpoint_id),
+                target,
+                pools: BTreeSet::from([config.pool.clone()]),
+                systems: BTreeSet::from([primary_sys.clone()]),
+                features: BTreeSet::new(),
+                speed_milli: 1_000,
+                physical_cores: 4,
+                free_slots: 4,
+                builder_uri: format!("iroh://{ep_str} {primary_sys}"),
+                ed25519_pubkey_hex: Some(ep_str),
+                reachable: false,
+            },
+        );
+    }
+
+    let pool_state = Arc::new(Mutex::new(initial_state));
+    let handler = P2pPoolProtocolHandler::new(Arc::clone(&pool_state), executor)
+        .with_rpc_timeout(config.rpc_timeout);
+    let router = spawn_p2p_pool_router(endpoint.clone(), handler);
+
+    let client = P2pPoolClient::new(endpoint.clone()).with_rpc_timeout(config.rpc_timeout);
+    let min_owners = usize::from(config.quorum_min_builders.max(2));
+    let coordinator = QuorumBuildCoordinator::new(client, &owner_id, min_owners)?;
+
+    // Bind Unix domain socket (group-accessible 0o660, never world-writable).
+    if let Some(parent) = config.socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            P2pPoolError::Transport(format!(
+                "failed to create socket parent dir {}: {err}",
+                parent.display()
+            ))
+        })?;
+    }
+    if config.socket_path.exists() {
+        fs::remove_file(&config.socket_path).map_err(|err| {
+            P2pPoolError::Transport(format!(
+                "failed to remove stale socket {}: {err}",
+                config.socket_path.display()
+            ))
+        })?;
+    }
+    let listener = UnixListener::bind(&config.socket_path).map_err(|err| {
+        P2pPoolError::Transport(format!(
+            "failed to bind Unix socket {}: {err}",
+            config.socket_path.display()
+        ))
+    })?;
+    let _ = fs::set_permissions(&config.socket_path, fs::Permissions::from_mode(0o660));
+
+    let initial_speed = config.initial_speed_milli.max(1);
+    let probe_interval = config.probe_interval;
+    let shared = Arc::new(DaemonShared {
+        config,
+        endpoint,
+        pool_state,
+        coordinator,
+        runtime: Arc::new(Mutex::new(DaemonRuntimeState {
+            peers,
+            manual_quarantined: BTreeSet::new(),
+            hook_results: BTreeMap::new(),
+            hook_link_codes: BTreeMap::new(),
+            built_by: BTreeMap::new(),
+            local_speed_milli: initial_speed,
+        })),
+        clock: PoolClock::system(),
+        shutdown_flag: Arc::new(AtomicBool::new(false)),
+        shutdown_notify: Arc::new(Notify::new()),
+    });
+
+    // Run one initial concurrent peer reachability probe over live Iroh QUIC.
+    let _ = shared.probe_peers().await;
+
+    let unix_shared = Arc::clone(&shared);
+    let unix_task = tokio::spawn(async move {
+        serve_daemon_unix_socket(listener, unix_shared).await;
+    });
+
+    let probe_shared = Arc::clone(&shared);
+    let probe_task = tokio::spawn(async move {
+        loop {
+            if probe_shared.shutdown_flag.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::select! {
+                _ = probe_shared.shutdown_notify.notified() => break,
+                _ = tokio::time::sleep(probe_interval) => {
+                    if probe_shared.shutdown_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = probe_shared.probe_peers().await;
+                }
+            }
+        }
+    });
+
+    Ok(P2pPoolDaemonHandle {
+        shared,
+        router,
+        unix_task: Some(unix_task),
+        probe_task: Some(probe_task),
+    })
+}
+
+async fn serve_daemon_unix_socket(listener: UnixListener, shared: Arc<DaemonShared>) {
+    let mut conns = JoinSet::new();
+    loop {
+        if shared.shutdown_flag.load(Ordering::Acquire) {
+            break;
+        }
+        tokio::select! {
+            _ = shared.shutdown_notify.notified() => break,
+            _ = conns.join_next(), if !conns.is_empty() => {}
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else {
+                    break;
+                };
+                if shared.shutdown_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let conn_shared = Arc::clone(&shared);
+                conns.spawn(async move {
+                    let _ = handle_daemon_unix_connection(stream, conn_shared).await;
+                });
+            }
+        }
+    }
+    while conns.join_next().await.is_some() {}
+}
+
+async fn handle_daemon_unix_connection(
+    stream: UnixStream,
+    shared: Arc<DaemonShared>,
+) -> std::io::Result<()> {
+    let io_timeout = shared.config.rpc_timeout;
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half.take(MAX_DAEMON_UNIX_RPC_BYTES as u64));
+    let mut line = String::new();
+    let read_res = timeout(io_timeout, reader.read_line(&mut line)).await;
+    let Ok(Ok(bytes_read)) = read_res else {
+        return Ok(());
+    };
+    if bytes_read == 0 {
+        return Ok(());
+    }
+    let response_json = shared.handle_unix_json_line(&line).await;
+    let _ = timeout(io_timeout, async {
+        write_half.write_all(response_json.as_bytes()).await?;
+        write_half.write_all(b"\n").await?;
+        write_half.flush().await
+    })
+    .await;
+    Ok(())
+}
+
+/// Run the live Iroh QUIC P2P Builder Pool daemon until `SIGINT`, `SIGTERM`, or Unix-socket `shutdown`.
+pub fn run_p2p_pool_daemon_blocking(config: P2pPoolDaemonConfig) -> Result<(), String> {
+    config.validate()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("failed to build tokio runtime for kiln pool daemon: {err}"))?;
+    runtime.block_on(async move {
+        let handle = start_p2p_pool_daemon(config)
+            .await
+            .map_err(|err| err.to_string())?;
+        let addrs: Vec<String> = handle
+            .bound_sockets()
+            .into_iter()
+            .map(|sock| sock.to_string())
+            .collect();
+        eprintln!(
+            "kiln pool daemon ready: endpoint_id={} listen_addrs=[{}] socket={}",
+            handle.endpoint_id(),
+            addrs.join(","),
+            handle.socket_path().display()
+        );
+        wait_for_daemon_termination(&handle).await;
+        handle.shutdown().await.map_err(|err| err.to_string())
+    })
+}
+
+#[cfg(unix)]
+async fn wait_for_daemon_termination(handle: &P2pPoolDaemonHandle) {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut sigterm = signal(SignalKind::terminate()).ok();
+    tokio::select! {
+        _ = handle.wait_for_shutdown_signal() => {}
+        _ = tokio::signal::ctrl_c() => {}
+        _ = async {
+            if let Some(ref mut term) = sigterm {
+                term.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {}
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_daemon_termination(handle: &P2pPoolDaemonHandle) {
+    tokio::select! {
+        _ = handle.wait_for_shutdown_signal() => {}
+        _ = tokio::signal::ctrl_c() => {}
     }
 }
 
