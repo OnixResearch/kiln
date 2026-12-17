@@ -252,31 +252,51 @@ async fn iroh_connect_and_echo(
     .map_err(|_| format!("iroh exchange timed out after {deadline:?}"))?
 }
 
-/// Accepts one connection + bidi stream on `server` and echoes its payload back.
+/// Accepts incoming connections on `server` until one bidi stream echoes cleanly within `deadline`.
+///
+/// Loops `server.accept()` with per-connection `POSITIVE_ATTEMPT_DEADLINE` caps so a stale
+/// connection from an aborted Phase 2 probe or a timed-out client retry cannot wedge the server
+/// side and starve subsequent client retries.
 async fn iroh_accept_and_echo_once(server: &Endpoint, deadline: Duration) -> Result<(), String> {
+    let conn_cap = if deadline > POSITIVE_ATTEMPT_DEADLINE {
+        POSITIVE_ATTEMPT_DEADLINE
+    } else {
+        deadline
+    };
+
     timeout(deadline, async {
-        let incoming = server
-            .accept()
-            .await
-            .ok_or_else(|| String::from("server endpoint closed before incoming connection"))?;
-        let conn = incoming
-            .await
-            .map_err(|err| format!("incoming handshake failed: {err:#}"))?;
-        let (mut send, mut recv) = conn
-            .accept_bi()
-            .await
-            .map_err(|err| format!("accept_bi failed: {err}"))?;
-        let data = recv
-            .read_to_end(MAX_PROBE_PAYLOAD_BYTES)
-            .await
-            .map_err(|err| format!("server read_to_end failed: {err}"))?;
-        send.write_all(&data)
-            .await
-            .map_err(|err| format!("server write_all failed: {err}"))?;
-        send.finish()
-            .map_err(|err| format!("server finish failed: {err}"))?;
-        let _ = timeout(Duration::from_millis(500), conn.closed()).await;
-        Ok(())
+        loop {
+            let incoming = server
+                .accept()
+                .await
+                .ok_or_else(|| String::from("server endpoint closed before incoming connection"))?;
+            let handled = timeout(conn_cap, async {
+                let conn = incoming
+                    .await
+                    .map_err(|err| format!("incoming handshake failed: {err:#}"))?;
+                let (mut send, mut recv) = conn
+                    .accept_bi()
+                    .await
+                    .map_err(|err| format!("accept_bi failed: {err}"))?;
+                let data = recv
+                    .read_to_end(MAX_PROBE_PAYLOAD_BYTES)
+                    .await
+                    .map_err(|err| format!("server read_to_end failed: {err}"))?;
+                send.write_all(&data)
+                    .await
+                    .map_err(|err| format!("server write_all failed: {err}"))?;
+                send.finish()
+                    .map_err(|err| format!("server finish failed: {err}"))?;
+                let _ = timeout(Duration::from_millis(500), conn.closed()).await;
+                Ok::<(), String>(())
+            })
+            .await;
+
+            match handled {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(_)) | Err(_) => continue,
+            }
+        }
     })
     .await
     .map_err(|_| format!("server accept timed out after {deadline:?}"))?
@@ -577,6 +597,23 @@ async fn run_real_patchbay_lab_chaos(spec: &TopologySpecSummary) -> Result<(), S
         .set_condition(LinkCondition::wifi(), LinkDirection::Both)
         .await
         .map_err(|err| format!("update tc condition to wifi: {err:#}"))?;
+
+    // Notify both iroh endpoints of the link bounce so magicsock refreshes socket/path state
+    // immediately instead of waiting on stale post-partition UDP timers.
+    let srv_nc = server_ep.clone();
+    let _ = server
+        .spawn(move |_dev| async move {
+            srv_nc.network_change().await;
+        })
+        .map_err(|err| format!("spawn server network_change: {err:#}"))?
+        .await;
+    let cli_nc = client_ep.clone();
+    let _ = client
+        .spawn(move |_dev| async move {
+            cli_nc.network_change().await;
+        })
+        .map_err(|err| format!("spawn client network_change: {err:#}"))?
+        .await;
 
     let srv_p3 = server_ep.clone();
     let srv_task3 = server
