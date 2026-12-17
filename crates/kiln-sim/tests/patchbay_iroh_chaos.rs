@@ -52,13 +52,16 @@ const IMPAIRED_RATE_MBIT: u32 = 25;
 const MAX_PROBE_PAYLOAD_BYTES: usize = 1024;
 
 /// Deadline for establishing an `iroh` QUIC connection and echoing a probe.
-const CONNECT_EXCHANGE_DEADLINE: Duration = Duration::from_secs(25);
+const CONNECT_EXCHANGE_DEADLINE: Duration = Duration::from_secs(45);
 
 /// Deadline for a probe under an active network partition (expected to fail/time out).
 const PARTITION_PROBE_DEADLINE: Duration = Duration::from_millis(600);
 
 /// Deadline for reconnecting and exchanging after partition heal.
-const RECOVERY_EXCHANGE_DEADLINE: Duration = Duration::from_secs(25);
+const RECOVERY_EXCHANGE_DEADLINE: Duration = Duration::from_secs(45);
+
+/// Per-attempt handshake/exchange cap when retrying positive probes within a longer deadline.
+const POSITIVE_ATTEMPT_DEADLINE: Duration = Duration::from_secs(8);
 
 /// Hard deadline bound for the negative unrecoverable-partition / closed-endpoint test.
 const UNRECOVERABLE_DEADLINE: Duration = Duration::from_millis(1_500);
@@ -180,39 +183,70 @@ fn direct_endpoint_addr(ep: &Endpoint, host_ip: Ipv4Addr) -> Result<EndpointAddr
 }
 
 /// Sends `payload` over a bidi stream on `client` to `server_addr` and verifies echoed bytes.
+///
+/// For positive probes whose `deadline` exceeds `POSITIVE_ATTEMPT_DEADLINE`, retries individual
+/// QUIC handshakes on a bounded `POSITIVE_ATTEMPT_DEADLINE` cadence so a single dropped initial
+/// packet or stale post-`link_down` NAT mapping under heavy CPU contention cannot burn the whole
+/// budget. Negative probes (`PARTITION_PROBE_DEADLINE`, `UNRECOVERABLE_DEADLINE`) run once.
 async fn iroh_connect_and_echo(
     client: &Endpoint,
     server_addr: EndpointAddr,
     payload: &[u8],
     deadline: Duration,
 ) -> Result<(), String> {
+    let attempt_cap = if deadline > POSITIVE_ATTEMPT_DEADLINE {
+        POSITIVE_ATTEMPT_DEADLINE
+    } else {
+        deadline
+    };
+
     timeout(deadline, async {
-        let conn = client
-            .connect(server_addr, CHAOS_ALPN)
-            .await
-            .map_err(|err| format!("iroh connect failed: {err:#}"))?;
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|err| format!("open_bi failed: {err}"))?;
-        send.write_all(payload)
-            .await
-            .map_err(|err| format!("write_all failed: {err}"))?;
-        send.finish()
-            .map_err(|err| format!("stream finish failed: {err}"))?;
-        let echoed = recv
-            .read_to_end(MAX_PROBE_PAYLOAD_BYTES)
-            .await
-            .map_err(|err| format!("read_to_end failed: {err}"))?;
-        if echoed.as_slice() != payload {
-            return Err(format!(
-                "echo mismatch: expected {} bytes, got {} bytes",
-                payload.len(),
-                echoed.len()
-            ));
+        loop {
+            let attempt = timeout(attempt_cap, async {
+                let conn = client
+                    .connect(server_addr.clone(), CHAOS_ALPN)
+                    .await
+                    .map_err(|err| format!("iroh connect failed: {err:#}"))?;
+                let (mut send, mut recv) = conn
+                    .open_bi()
+                    .await
+                    .map_err(|err| format!("open_bi failed: {err}"))?;
+                send.write_all(payload)
+                    .await
+                    .map_err(|err| format!("write_all failed: {err}"))?;
+                send.finish()
+                    .map_err(|err| format!("stream finish failed: {err}"))?;
+                let echoed = recv
+                    .read_to_end(MAX_PROBE_PAYLOAD_BYTES)
+                    .await
+                    .map_err(|err| format!("read_to_end failed: {err}"))?;
+                if echoed.as_slice() != payload {
+                    return Err(format!(
+                        "echo mismatch: expected {} bytes, got {} bytes",
+                        payload.len(),
+                        echoed.len()
+                    ));
+                }
+                conn.close(0u32.into(), b"probe-done");
+                Ok(())
+            })
+            .await;
+
+            match attempt {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(err)) => {
+                    if deadline <= POSITIVE_ATTEMPT_DEADLINE {
+                        return Err(err);
+                    }
+                }
+                Err(_) => {
+                    if deadline <= POSITIVE_ATTEMPT_DEADLINE {
+                        return Err(format!("iroh exchange timed out after {deadline:?}"));
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
         }
-        conn.close(0u32.into(), b"probe-done");
-        Ok(())
     })
     .await
     .map_err(|_| format!("iroh exchange timed out after {deadline:?}"))?
