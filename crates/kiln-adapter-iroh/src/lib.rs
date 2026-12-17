@@ -5,6 +5,7 @@
 
 pub mod memo_archive;
 pub mod nat_dialer;
+pub mod p2p_pool_transport;
 mod profile;
 mod qlog;
 mod rpc;
@@ -24,6 +25,16 @@ pub use nat_dialer::{
     LINK_CODE_PREFIX, LIVENESS_CLOSE_CODE, LIVENESS_CLOSE_REASON, LIVENESS_PROBE_TIMEOUT,
     LinkCodeError, MAX_DEVICES_PER_MEMBER, MAX_RESILIENT_POOLED_PEERS, ResilientPeerDialer,
     relay_only_endpoint_addr,
+};
+pub use p2p_pool_transport::{
+    BuildArtifact, DEFAULT_MAX_CONCURRENT_POOL_STREAMS, DEFAULT_MAX_P2P_POOL_FRAME_BYTES,
+    DEFAULT_P2P_POOL_RPC_TIMEOUT, DeterministicMemoryBuildExecutor, ExecutedNarBuild,
+    LendingCapSnapshot, MIN_QUORUM_DISTINCT_OWNERS, NarBuildExecutor, NixStoreBuildExecutor,
+    P2P_BUILDER_POOL_ALPN, P2P_POOL_FRAME_HEADER_BYTES, P2pPoolClient, P2pPoolError,
+    P2pPoolErrorCode, P2pPoolProtocolHandler, P2pPoolRequest, P2pPoolResponse, P2pPoolState,
+    PeerDialTarget, PeerStatusSnapshot, PoolClock, PoolPeer, PoolStatusSnapshot,
+    QuorumBuildCoordinator, QuorumBuildResult, RegisteredPeerRecord, parse_blake3_hex,
+    read_framed_message, spawn_p2p_pool_router, write_framed_message,
 };
 pub use profile::{ALPN, IROH_VERSION, PROFILE_SCHEMA, Profile};
 pub use qlog::{

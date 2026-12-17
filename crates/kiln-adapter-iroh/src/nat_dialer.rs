@@ -57,6 +57,18 @@ pub enum DialerError {
     LivenessTimedOut,
 }
 
+impl std::fmt::Display for DialerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConnectFailed => f.write_str("peer connection failed"),
+            Self::StreamOpenFailed => f.write_str("peer bidirectional stream open failed"),
+            Self::LivenessTimedOut => f.write_str("pooled peer liveness check timed out"),
+        }
+    }
+}
+
+impl std::error::Error for DialerError {}
+
 /// Pooled Iroh peer dialer with active 2-second liveness checks and relay-first NAT rendezvous.
 #[derive(Clone, Debug)]
 pub struct ResilientPeerDialer {
@@ -91,14 +103,37 @@ impl ResilientPeerDialer {
         peer_id: EndpointId,
         relay_url: RelayUrl,
     ) -> Result<(SendStream, RecvStream), DialerError> {
+        self.open_bi_addr(relay_only_endpoint_addr(peer_id, relay_url))
+            .await
+    }
+
+    /// Open a bidirectional stream to `addr`, reusing a pooled connection for `addr.id` only if
+    /// it passes the bounded liveness check; otherwise explicitly closing any stale handle and
+    /// dialing `addr`.
+    pub async fn open_bi_addr(
+        &self,
+        addr: EndpointAddr,
+    ) -> Result<(SendStream, RecvStream), DialerError> {
+        let peer_id = addr.id;
         if let Some(stream) = self.try_reuse_live(peer_id).await {
             return Ok(stream);
         }
-        let conn = self.connect_relay_first(peer_id, relay_url).await?;
+        let conn = self.connect_addr(addr).await?;
         timeout(self.liveness_timeout, conn.open_bi())
             .await
             .map_err(|_| DialerError::LivenessTimedOut)?
             .map_err(|_| DialerError::StreamOpenFailed)
+    }
+
+    /// Explicitly close and remove any pooled connection for `peer_id` (e.g., on quarantine).
+    pub async fn evict_peer(&self, peer_id: EndpointId) {
+        let existing = {
+            let mut guard = self.connections.lock().await;
+            guard.remove(&peer_id)
+        };
+        if let Some(conn) = existing {
+            conn.close(LIVENESS_CLOSE_CODE.into(), LIVENESS_CLOSE_REASON);
+        }
     }
 
     async fn try_reuse_live(&self, peer_id: EndpointId) -> Option<(SendStream, RecvStream)> {
@@ -132,12 +167,8 @@ impl ResilientPeerDialer {
         }
     }
 
-    async fn connect_relay_first(
-        &self,
-        peer_id: EndpointId,
-        relay_url: RelayUrl,
-    ) -> Result<Connection, DialerError> {
-        let addr = relay_only_endpoint_addr(peer_id, relay_url);
+    async fn connect_addr(&self, addr: EndpointAddr) -> Result<Connection, DialerError> {
+        let peer_id = addr.id;
         let conn = self
             .endpoint
             .connect(addr, &self.alpn)
@@ -181,6 +212,21 @@ pub enum LinkCodeError {
     MemberRevoked,
     DeviceLimitExceeded,
 }
+
+impl std::fmt::Display for LinkCodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyIdentity => f.write_str("member or device identity must be non-empty"),
+            Self::UnknownCode => f.write_str("device link code is unknown"),
+            Self::Expired => f.write_str("device link code has expired"),
+            Self::AlreadyRedeemed => f.write_str("device link code was already redeemed"),
+            Self::MemberRevoked => f.write_str("member or issuing device has been revoked"),
+            Self::DeviceLimitExceeded => f.write_str("member device enrollment limit exceeded"),
+        }
+    }
+}
+
+impl std::error::Error for LinkCodeError {}
 
 /// Multi-device member enrollment registry where every machine/browser keeps its own uncopied
 /// Ed25519 key and links to a shared member principal via short-lived single-use codes.

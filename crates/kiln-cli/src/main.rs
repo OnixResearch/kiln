@@ -5,6 +5,7 @@ mod init;
 mod mantle;
 mod microvm_gate;
 mod nativegit;
+mod pool;
 mod qualification;
 mod runtime;
 mod ship;
@@ -15,6 +16,7 @@ const COMMAND_DOCTOR: &str = "doctor";
 const COMMAND_CHECK: &str = "check";
 const COMMAND_SERVE: &str = "serve";
 const COMMAND_FLEET: &str = "fleet";
+const COMMAND_POOL: &str = "pool";
 const COMMAND_CI: &str = "ci";
 const COMMAND_MANTLE: &str = "mantle";
 const COMMAND_SHIP: &str = "ship";
@@ -50,6 +52,8 @@ Factory & Service API:
 Fleet & CI:
   fleet [arguments]
       multi-machine claims & agent dispatch (delegates to kiln-fleet)
+  pool <status|link|quarantine> [options]
+      inspect and manage the zero-trust P2P Nix/Mantle builder pool
   ci --profile PATH --identity BLAKE3 <subcommand> [arguments]
       explicit, profile-pinned HTTPS developer CI client
   mantle <doctor|build> [options]
@@ -205,6 +209,14 @@ fn run_cli(mut arguments: impl Iterator<Item = String>, context: &runtime::Proce
             ));
         }
         COMMAND_FLEET => run_fleet(arguments, context),
+        COMMAND_POOL => {
+            let outcome = pool::execute(arguments);
+            std::process::exit(emit_cli_outcome(
+                outcome.stdout,
+                outcome.stderr,
+                outcome.exit_code,
+            ));
+        }
         COMMAND_CI => run_ci(arguments),
         COMMAND_MANTLE => std::process::exit(mantle::run(arguments, context)),
         COMMAND_SHIP => {

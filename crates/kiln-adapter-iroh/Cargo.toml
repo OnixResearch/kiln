@@ -13,6 +13,7 @@ iroh-metrics.workspace = true
 iroh-tickets.workspace = true
 iroh-util.workspace = true
 irpc.workspace = true
+kiln-fleet-core.workspace = true
 lattice-workflow-contract.workspace = true
 libc = "0.2"
 lattice-workflow-transport.workspace = true
