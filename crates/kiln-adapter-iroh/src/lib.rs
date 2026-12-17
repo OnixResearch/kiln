@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod memo_archive;
+pub mod nat_dialer;
 mod profile;
 mod qlog;
 mod rpc;
@@ -17,6 +18,12 @@ pub use memo_archive::{
     SCOPED_CLAIM_ARCHIVE_SCHEMA, ScopedClaimArchiveIndexEntry, ScopedClaimArchivePack,
     ScopedClaimArchiveStore, ScopedClaimInput, ZeroBloatStats, blake3_hash_hex,
     load_mantle_cas_peers_manifest, parse_mantle_cas_peers_manifest,
+};
+pub use nat_dialer::{
+    DEVICE_LINK_CODE_TTL_SECS, DeviceEnrollmentRegistry, DeviceLinkCode, DialerError,
+    LINK_CODE_PREFIX, LIVENESS_CLOSE_CODE, LIVENESS_CLOSE_REASON, LIVENESS_PROBE_TIMEOUT,
+    LinkCodeError, MAX_DEVICES_PER_MEMBER, MAX_RESILIENT_POOLED_PEERS, ResilientPeerDialer,
+    relay_only_endpoint_addr,
 };
 pub use profile::{ALPN, IROH_VERSION, PROFILE_SCHEMA, Profile};
 pub use qlog::{

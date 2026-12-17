@@ -73,6 +73,9 @@ pub mod live_policy {
 pub mod multi_user {
     pub use crate::guard::seats::*;
 }
+pub mod p2p_builder_pool {
+    pub use crate::ops::p2p_builder_pool::*;
+}
 pub mod placement {
     pub use crate::flow::assign::*;
 }

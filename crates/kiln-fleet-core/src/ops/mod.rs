@@ -2,6 +2,7 @@ pub(crate) mod canary_rollout;
 pub(crate) mod converge;
 pub(crate) mod extend;
 pub(crate) mod heal;
+pub(crate) mod p2p_builder_pool;
 pub(crate) mod skew;
 pub(crate) mod speculative_build;
 pub(crate) mod teardown;
