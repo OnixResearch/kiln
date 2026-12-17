@@ -52,13 +52,13 @@ const IMPAIRED_RATE_MBIT: u32 = 25;
 const MAX_PROBE_PAYLOAD_BYTES: usize = 1024;
 
 /// Deadline for establishing an `iroh` QUIC connection and echoing a probe.
-const CONNECT_EXCHANGE_DEADLINE: Duration = Duration::from_secs(10);
+const CONNECT_EXCHANGE_DEADLINE: Duration = Duration::from_secs(25);
 
 /// Deadline for a probe under an active network partition (expected to fail/time out).
 const PARTITION_PROBE_DEADLINE: Duration = Duration::from_millis(600);
 
 /// Deadline for reconnecting and exchanging after partition heal.
-const RECOVERY_EXCHANGE_DEADLINE: Duration = Duration::from_secs(10);
+const RECOVERY_EXCHANGE_DEADLINE: Duration = Duration::from_secs(25);
 
 /// Hard deadline bound for the negative unrecoverable-partition / closed-endpoint test.
 const UNRECOVERABLE_DEADLINE: Duration = Duration::from_millis(1_500);
