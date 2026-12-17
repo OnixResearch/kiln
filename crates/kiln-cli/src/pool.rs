@@ -3,6 +3,8 @@
 //! Supports:
 //! - `kiln pool daemon [options]`
 //! - `kiln pool status [--socket PATH | --state PATH] [--json]`
+//! - `kiln pool probe [--socket PATH] [--json]`
+//! - `kiln pool dispatch --drv-path PATH [--drv-hash HEX] [--input-file PATH] [--output-file PATH] [--socket PATH] [--json]`
 //! - `kiln pool link create|redeem|revoke ...`
 //! - `kiln pool quarantine list [--socket PATH | --state PATH] [--json]`
 //!
@@ -18,8 +20,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kiln_adapter_iroh::{
-    DaemonBuildDispatchReport, P2pPoolAdmissionMode, P2pPoolDaemonConfig, P2pPoolLendConfig,
-    PeerCliSpec, run_p2p_pool_daemon_blocking,
+    DaemonBuildDispatchReport, P2pPoolAdmissionMode, P2pPoolDaemonConfig, P2pPoolExecutorKind,
+    P2pPoolLendConfig, PeerCliSpec, run_p2p_pool_daemon_blocking,
 };
 use serde::{Deserialize, Serialize};
 
@@ -29,7 +31,9 @@ pub(crate) const DEVICE_LINK_CODE_TTL_SECS: u64 = 600;
 const LINK_CODE_DOMAIN: &[u8] = b"kiln.p2p-builder-pool.device-link-code.v1";
 
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_SOCKET_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+const DISPATCH_SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_SOCKET_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_DISPATCH_INPUT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_STATE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 const EXIT_OK: i32 = 0;
@@ -37,17 +41,23 @@ const EXIT_FAILURE: i32 = 1;
 const EXIT_USAGE: i32 = 2;
 
 pub(crate) const USAGE: &str = "\
-usage: kiln pool [--socket PATH] <daemon|status|link|quarantine> [options]
+usage: kiln pool [--socket PATH] <daemon|status|probe|dispatch|link|quarantine> [options]
 
 subcommands:
   daemon [--socket PATH] [--group GROUP] [--pool NAME] [--builder-id ID] [--owner-id ID]
          [--admission-mode quorum|trusted-fleet|replay-verified] [--quorum-min-builders N]
-         [--relay URL] [--bind-addr IP] [--listen-port PORT] [--state-dir DIR]
+         [--relay URL] [--bind-addr IP] [--listen-port PORT] [--peer-port PORT]
+         [--iroh-secret-key PATH] [--executor auto|mantle|nix] [--mantle-bin PATH]
+         [--nix-store-bin PATH] [--state-dir DIR]
          [--peers-file PATH] [--peer ENDPOINT_ID@IP:PORT]... [--trusted-builder-key KEY]...
          [--lend --cpus N --memory SIZE --jobs N] [--speed-milli N]
       run the live Iroh QUIC P2P builder-pool daemon serving both mantle-p2p-hook and kiln pool RPCs
   status [--socket PATH | --state PATH] [--json]
       query local Iroh endpoint, active peers, quarantined builders, lending caps, and credit ledger
+  probe [--socket PATH] [--json]
+      immediately probe all configured Iroh peers and return refreshed pool status
+  dispatch --drv-path PATH [--drv-hash HEX] [--input-file PATH] [--output-file PATH] [--socket PATH] [--json]
+      dispatch a Mantle (.ncl) or Nix (.drv) build over Iroh QUIC and verify quorum agreement
   link create --member ID --device KEY [--socket PATH | --state PATH] [--json]
       issue a single-use 10-minute device enrollment link code (no key copying)
   link redeem --code TOKEN --device KEY [--socket PATH | --state PATH] [--json]
@@ -76,6 +86,18 @@ pub(crate) enum PoolAction {
     Daemon(Box<P2pPoolDaemonConfig>),
     Status {
         target: PoolTarget,
+        is_json: bool,
+    },
+    Probe {
+        socket: PathBuf,
+        is_json: bool,
+    },
+    Dispatch {
+        drv_path: String,
+        drv_hash: Option<String>,
+        input_file: Option<PathBuf>,
+        output_file: Option<PathBuf>,
+        socket: PathBuf,
         is_json: bool,
     },
     LinkCreate {
@@ -111,6 +133,7 @@ pub(crate) enum ParseError {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum PoolSocketRequest {
     PoolStatus,
+    ProbePeers,
     LinkCreate {
         member_id: String,
         device_key: String,
@@ -129,6 +152,8 @@ pub(crate) enum PoolSocketRequest {
         drv_path: String,
         #[serde(default)]
         nar_input_bytes: Vec<u8>,
+        #[serde(default)]
+        include_nar_bytes: bool,
     },
     Shutdown,
 }
@@ -170,6 +195,8 @@ pub(crate) struct PoolStatusReport {
     pub(crate) endpoint_id: String,
     #[serde(default)]
     pub(crate) listen_addrs: Vec<String>,
+    #[serde(default)]
+    pub(crate) executor: String,
     pub(crate) active_peers: Vec<PoolPeerReport>,
     pub(crate) quarantined_builders: Vec<String>,
     pub(crate) lending_cap: LendingCapReport,
@@ -325,6 +352,27 @@ pub(crate) fn execute_with_runtime_and_state_dir(
             };
             render_response(result, is_json)
         }
+        PoolAction::Probe { socket, is_json } => {
+            let result = exchange_socket(&socket, &PoolSocketRequest::ProbePeers);
+            render_response(result, is_json)
+        }
+        PoolAction::Dispatch {
+            drv_path,
+            drv_hash,
+            input_file,
+            output_file,
+            socket,
+            is_json,
+        } => {
+            let result = execute_dispatch(
+                &socket,
+                drv_path,
+                drv_hash,
+                input_file.as_deref(),
+                output_file.as_deref(),
+            );
+            render_response(result, is_json)
+        }
         PoolAction::LinkCreate {
             member_id,
             device_key,
@@ -427,6 +475,8 @@ pub(crate) fn parse_args_with_state_dir(
         }
         "daemon" => parse_daemon_args(args, leading_socket, default_state_dir),
         "status" => parse_status_args(args, leading_socket),
+        "probe" => parse_probe_args(args, leading_socket),
+        "dispatch" => parse_dispatch_args(args, leading_socket),
         "link" => parse_link_args(args, leading_socket),
         "quarantine" => parse_quarantine_args(args, leading_socket),
         other => Err(ParseError::Usage(format!(
@@ -481,6 +531,18 @@ fn parse_daemon_args(
             config.listen_port = value.parse::<u16>().map_err(|err| {
                 ParseError::Usage(format!("invalid --listen-port '{value}': {err}"))
             })?;
+        } else if let Some(value) = take_flag_value(&arg, "--peer-port", &mut args)? {
+            config.peer_port = Some(value.parse::<u16>().map_err(|err| {
+                ParseError::Usage(format!("invalid --peer-port '{value}': {err}"))
+            })?);
+        } else if let Some(value) = take_flag_value(&arg, "--iroh-secret-key", &mut args)? {
+            config.iroh_secret_key = Some(PathBuf::from(value));
+        } else if let Some(value) = take_flag_value(&arg, "--executor", &mut args)? {
+            config.executor_kind = P2pPoolExecutorKind::parse(&value).map_err(ParseError::Usage)?;
+        } else if let Some(value) = take_flag_value(&arg, "--mantle-bin", &mut args)? {
+            config.mantle_bin = PathBuf::from(value);
+        } else if let Some(value) = take_flag_value(&arg, "--nix-store-bin", &mut args)? {
+            config.nix_store_bin = PathBuf::from(value);
         } else if let Some(value) = take_flag_value(&arg, "--state-dir", &mut args)? {
             set_unique(&mut state_dir_explicit, PathBuf::from(value), "--state-dir")?;
         } else if let Some(value) = take_flag_value(&arg, "--peers-file", &mut args)? {
@@ -555,6 +617,73 @@ fn parse_status_args(
     }
     let target = resolve_target(socket, state)?;
     Ok(PoolAction::Status { target, is_json })
+}
+
+fn parse_probe_args(
+    mut args: impl Iterator<Item = String>,
+    leading_socket: Option<PathBuf>,
+) -> Result<PoolAction, ParseError> {
+    let mut socket: Option<PathBuf> = leading_socket;
+    let mut is_json = false;
+    while let Some(arg) = args.next() {
+        if let Some(value) = take_flag_value(&arg, "--socket", &mut args)? {
+            set_unique(&mut socket, PathBuf::from(value), "--socket")?;
+        } else if arg == "--json" {
+            is_json = true;
+        } else if arg == "--help" || arg == "-h" {
+            return Ok(PoolAction::Help);
+        } else {
+            return Err(ParseError::Usage(format!(
+                "unknown kiln pool probe argument: {arg}\n\n{USAGE}"
+            )));
+        }
+    }
+    Ok(PoolAction::Probe {
+        socket: socket.unwrap_or_else(|| PathBuf::from(DEFAULT_POOL_SOCKET)),
+        is_json,
+    })
+}
+
+fn parse_dispatch_args(
+    mut args: impl Iterator<Item = String>,
+    leading_socket: Option<PathBuf>,
+) -> Result<PoolAction, ParseError> {
+    let mut drv_path: Option<String> = None;
+    let mut drv_hash: Option<String> = None;
+    let mut input_file: Option<PathBuf> = None;
+    let mut output_file: Option<PathBuf> = None;
+    let mut socket: Option<PathBuf> = leading_socket;
+    let mut is_json = false;
+    while let Some(arg) = args.next() {
+        if let Some(value) = take_flag_value(&arg, "--drv-path", &mut args)? {
+            set_unique(&mut drv_path, value, "--drv-path")?;
+        } else if let Some(value) = take_flag_value(&arg, "--drv-hash", &mut args)? {
+            set_unique(&mut drv_hash, value, "--drv-hash")?;
+        } else if let Some(value) = take_flag_value(&arg, "--input-file", &mut args)? {
+            set_unique(&mut input_file, PathBuf::from(value), "--input-file")?;
+        } else if let Some(value) = take_flag_value(&arg, "--output-file", &mut args)? {
+            set_unique(&mut output_file, PathBuf::from(value), "--output-file")?;
+        } else if let Some(value) = take_flag_value(&arg, "--socket", &mut args)? {
+            set_unique(&mut socket, PathBuf::from(value), "--socket")?;
+        } else if arg == "--json" {
+            is_json = true;
+        } else if arg == "--help" || arg == "-h" {
+            return Ok(PoolAction::Help);
+        } else {
+            return Err(ParseError::Usage(format!(
+                "unknown kiln pool dispatch argument: {arg}\n\n{USAGE}"
+            )));
+        }
+    }
+    let drv_path = require_non_empty(drv_path, "--drv-path")?;
+    Ok(PoolAction::Dispatch {
+        drv_path,
+        drv_hash,
+        input_file,
+        output_file,
+        socket: socket.unwrap_or_else(|| PathBuf::from(DEFAULT_POOL_SOCKET)),
+        is_json,
+    })
 }
 
 fn parse_quarantine_args(
@@ -751,9 +880,101 @@ fn resolve_target(
     }
 }
 
+fn read_bounded_file(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path)
+        .map_err(|err| format!("failed to open {label} {}: {err}", path.display()))?;
+    let mut raw = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut raw)
+        .map_err(|err| format!("failed to read {label} {}: {err}", path.display()))?;
+    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(format!(
+            "{label} {} exceeds maximum size of {max_bytes} bytes",
+            path.display()
+        ));
+    }
+    Ok(raw)
+}
+
+fn execute_dispatch(
+    socket_path: &Path,
+    drv_path: String,
+    drv_hash: Option<String>,
+    input_file: Option<&Path>,
+    output_file: Option<&Path>,
+) -> Result<PoolSocketResponse, String> {
+    let nar_input_bytes = if let Some(in_path) = input_file {
+        read_bounded_file(in_path, MAX_DISPATCH_INPUT_BYTES, "--input-file")?
+    } else if drv_path.ends_with(".ncl") && Path::new(&drv_path).is_file() {
+        read_bounded_file(Path::new(&drv_path), MAX_DISPATCH_INPUT_BYTES, "--drv-path")?
+    } else {
+        Vec::new()
+    };
+
+    let resolved_hash = match drv_hash {
+        Some(h) if !h.is_empty() => h,
+        _ if !nar_input_bytes.is_empty() => blake3::hash(&nar_input_bytes).to_hex().to_string(),
+        _ => blake3::hash(drv_path.as_bytes()).to_hex().to_string(),
+    };
+
+    let request = PoolSocketRequest::BuildDispatch {
+        drv_hash: resolved_hash,
+        drv_path,
+        nar_input_bytes,
+        include_nar_bytes: output_file.is_some(),
+    };
+    let mut response =
+        exchange_socket_with_timeout(socket_path, &request, DISPATCH_SOCKET_IO_TIMEOUT)?;
+
+    if let Some(out_path) = output_file
+        && let PoolSocketResponse::BuildDispatched(ref mut report) = response
+    {
+        let nar_bytes = report
+            .nar_bytes
+            .take()
+            .ok_or_else(|| "pool daemon did not return NAR payload for --output-file".to_owned())?;
+        let computed = blake3::hash(&nar_bytes).to_hex().to_string();
+        if computed != report.blake3_digest {
+            return Err(format!(
+                "NAR output digest mismatch before writing {}: expected {}, computed {}",
+                out_path.display(),
+                report.blake3_digest,
+                computed
+            ));
+        }
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                format!(
+                    "failed to create output parent directory {}: {err}",
+                    parent.display()
+                )
+            })?;
+        }
+        std::fs::write(out_path, &nar_bytes).map_err(|err| {
+            format!(
+                "failed to write verified NAR output {}: {err}",
+                out_path.display()
+            )
+        })?;
+    }
+
+    Ok(response)
+}
+
 fn exchange_socket(
     socket_path: &Path,
     request: &PoolSocketRequest,
+) -> Result<PoolSocketResponse, String> {
+    exchange_socket_with_timeout(socket_path, request, SOCKET_IO_TIMEOUT)
+}
+
+fn exchange_socket_with_timeout(
+    socket_path: &Path,
+    request: &PoolSocketRequest,
+    io_timeout: Duration,
 ) -> Result<PoolSocketResponse, String> {
     let mut stream = UnixStream::connect(socket_path).map_err(|err| {
         format!(
@@ -762,10 +983,10 @@ fn exchange_socket(
         )
     })?;
     stream
-        .set_read_timeout(Some(SOCKET_IO_TIMEOUT))
+        .set_read_timeout(Some(io_timeout))
         .map_err(|err| format!("failed to set socket read timeout: {err}"))?;
     stream
-        .set_write_timeout(Some(SOCKET_IO_TIMEOUT))
+        .set_write_timeout(Some(io_timeout))
         .map_err(|err| format!("failed to set socket write timeout: {err}"))?;
 
     let mut payload = serde_json::to_vec(request)
@@ -812,6 +1033,7 @@ fn handle_local_state(
             owner_id: state.owner_id.clone(),
             endpoint_id: String::new(),
             listen_addrs: Vec::new(),
+            executor: String::new(),
             active_peers: state.active_peers.clone(),
             quarantined_builders: state.quarantined_builders.iter().cloned().collect(),
             lending_cap: state.lending_cap,
@@ -934,13 +1156,13 @@ fn handle_local_state(
                 scope,
             }))
         }
-        PoolSocketRequest::BuildDispatch { .. } | PoolSocketRequest::Shutdown => {
-            Ok(PoolSocketResponse::Error {
-                code: "unsupported_in_state_file_mode".to_owned(),
-                message: "build_dispatch and shutdown require a live kiln pool daemon socket"
-                    .to_owned(),
-            })
-        }
+        PoolSocketRequest::ProbePeers
+        | PoolSocketRequest::BuildDispatch { .. }
+        | PoolSocketRequest::Shutdown => Ok(PoolSocketResponse::Error {
+            code: "unsupported_in_state_file_mode".to_owned(),
+            message: "probe, build_dispatch, and shutdown require a live kiln pool daemon socket"
+                .to_owned(),
+        }),
     }
 }
 
@@ -1053,10 +1275,11 @@ fn render_response(result: Result<PoolSocketResponse, String>, is_json: bool) ->
         PoolSocketResponse::LinkRevoked(report) => format_link_revoked_text(&report),
         PoolSocketResponse::QuarantineList(report) => format_quarantine_list_text(&report),
         PoolSocketResponse::BuildDispatched(report) => format!(
-            "build dispatched: output={} digest={} builders={}",
+            "build dispatched: output={} digest={} builders={} nar_bytes={}",
             report.output_path,
             report.blake3_digest,
-            report.verified_builders.join(",")
+            report.verified_builders.join(","),
+            report.nar_bytes_len,
         ),
         PoolSocketResponse::ShuttingDown { .. } => "pool daemon shutting down".to_owned(),
         PoolSocketResponse::Error { .. } => String::new(),
@@ -1079,6 +1302,9 @@ fn format_status_text(report: &PoolStatusReport) -> String {
     }
     if !report.listen_addrs.is_empty() {
         lines.push(format!("listen addrs: {}", report.listen_addrs.join(", ")));
+    }
+    if !report.executor.is_empty() {
+        lines.push(format!("executor: {}", report.executor));
     }
     let quota = report
         .lending_cap
@@ -1308,6 +1534,7 @@ mod tests {
                             owner_id: "britton".to_owned(),
                             endpoint_id: String::new(),
                             listen_addrs: Vec::new(),
+                            executor: String::new(),
                             active_peers: vec![PoolPeerReport {
                                 builder_id: "leviathan".to_owned(),
                                 owner_id: "alice".to_owned(),
@@ -1761,6 +1988,337 @@ mod tests {
             daemon_outcome.exit_code, EXIT_OK,
             "daemon stderr: {:?}",
             daemon_outcome.stderr
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn pool_cli_parses_probe_dispatch_and_new_daemon_flags() -> Result<(), ParseError> {
+        // New daemon flags: --iroh-secret-key, --peer-port, --executor, --mantle-bin, --nix-store-bin
+        let parsed = parse_args(args(&[
+            "daemon",
+            "--listen-port=7782",
+            "--peer-port=7782",
+            "--iroh-secret-key=/var/lib/kiln-mantle/cas/iroh-secret.key",
+            "--executor=mantle",
+            "--mantle-bin=/run/current-system/sw/bin/mantle",
+            "--nix-store-bin=/nonexistent/nix-store",
+        ]))?;
+        let PoolAction::Daemon(cfg) = parsed else {
+            return Err(ParseError::Usage("expected Daemon action".to_owned()));
+        };
+        assert_eq!(cfg.listen_port, 7782);
+        assert_eq!(cfg.peer_port, Some(7782));
+        assert_eq!(
+            cfg.iroh_secret_key,
+            Some(PathBuf::from("/var/lib/kiln-mantle/cas/iroh-secret.key"))
+        );
+        assert_eq!(cfg.executor_kind, P2pPoolExecutorKind::Mantle);
+        assert_eq!(
+            cfg.mantle_bin,
+            PathBuf::from("/run/current-system/sw/bin/mantle")
+        );
+        assert_eq!(cfg.nix_store_bin, PathBuf::from("/nonexistent/nix-store"));
+
+        // Fail-closed validation: --peer-port=0 and invalid --executor rejected.
+        assert!(parse_args(args(&["daemon", "--peer-port=0"])).is_err());
+        assert!(parse_args(args(&["daemon", "--executor=bogus"])).is_err());
+
+        // `kiln pool probe`
+        assert_eq!(
+            parse_args(args(&["probe", "--socket", "/tmp/pool.sock", "--json"]))?,
+            PoolAction::Probe {
+                socket: PathBuf::from("/tmp/pool.sock"),
+                is_json: true,
+            }
+        );
+        assert_eq!(
+            parse_args(args(&["--socket=/tmp/lead.sock", "probe"]))?,
+            PoolAction::Probe {
+                socket: PathBuf::from("/tmp/lead.sock"),
+                is_json: false,
+            }
+        );
+
+        // `kiln pool dispatch`
+        assert_eq!(
+            parse_args(args(&[
+                "dispatch",
+                "--drv-path",
+                "/tmp/demo.ncl",
+                "--drv-hash",
+                "abcdef",
+                "--input-file",
+                "/tmp/in.ncl",
+                "--output-file",
+                "/tmp/out.nar",
+                "--socket",
+                "/tmp/pool.sock",
+                "--json",
+            ]))?,
+            PoolAction::Dispatch {
+                drv_path: "/tmp/demo.ncl".to_owned(),
+                drv_hash: Some("abcdef".to_owned()),
+                input_file: Some(PathBuf::from("/tmp/in.ncl")),
+                output_file: Some(PathBuf::from("/tmp/out.nar")),
+                socket: PathBuf::from("/tmp/pool.sock"),
+                is_json: true,
+            }
+        );
+        assert!(parse_args(args(&["dispatch", "--json"])).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pool_cli_probe_and_dispatch_round_trip_against_live_iroh_mantle_daemons()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kiln-pool-cli-probe-dispatch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+
+        let write_hex_key = |name: &str, seed: u8| -> Result<PathBuf, Box<dyn std::error::Error>> {
+            let hex: String = [seed; 32].iter().map(|b| format!("{b:02x}")).collect();
+            let p = dir.join(name);
+            std::fs::write(&p, format!("{hex}\n"))?;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o400))?;
+            Ok(p)
+        };
+        let coord_key = write_hex_key("coord.key", 0x61)?;
+        let w1_key = write_hex_key("w1.key", 0x62)?;
+        let w2_key = write_hex_key("w2.key", 0x63)?;
+
+        // Deterministic fake mantle script so test works identically with or without host `mantle`.
+        let fake_mantle = dir.join("fake-mantle.sh");
+        let script = "#!/bin/sh\nset -eu\nstate_dir=\"$2\"\nstore_dir=\"$4\"\nncl_file=\"$7\"\n[ -d \"$state_dir\" ]\n[ -d \"$store_dir\" ]\nout_path=\"$store_dir/177gxi892srzvsxabwhi5c1cgvjh4l6r-cli-dispatch\"\ncat \"$ncl_file\" > \"$out_path\"\nprintf '{\"schema\":\"crunch-build-report-v1\",\"outcomes\":[{\"outputs\":[{\"name\":\"out\",\"path\":\"%s\",\"artifact_attestation\":{\"logical_path\":\"/mantle/store/177gxi892srzvsxabwhi5c1cgvjh4l6r-cli-dispatch\"}}]}]}\\n' \"$out_path\"\n";
+        std::fs::write(&fake_mantle, script)?;
+        std::fs::set_permissions(&fake_mantle, std::fs::Permissions::from_mode(0o755))?;
+        let mantle_str = fake_mantle.to_string_lossy().into_owned();
+
+        let wait_sock = |sock: &Path| -> bool {
+            for _ in 0..100 {
+                if sock.exists() && UnixStream::connect(sock).is_ok() {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            false
+        };
+
+        let w1_sock = dir.join("w1.sock");
+        let w2_sock = dir.join("w2.sock");
+        let coord_sock = dir.join("coord.sock");
+
+        let spawn_worker = |sock: PathBuf,
+                            key: PathBuf,
+                            builder: &'static str,
+                            owner: &'static str,
+                            mantle_bin: String| {
+            thread::spawn(move || {
+                let s = sock.to_string_lossy().into_owned();
+                let k = key.to_string_lossy().into_owned();
+                execute_with_runtime_and_state_dir(
+                    args(&[
+                        "daemon",
+                        "--socket",
+                        &s,
+                        "--bind-addr=127.0.0.1",
+                        "--listen-port=0",
+                        "--iroh-secret-key",
+                        &k,
+                        "--builder-id",
+                        builder,
+                        "--owner-id",
+                        owner,
+                        "--executor=mantle",
+                        "--mantle-bin",
+                        &mantle_bin,
+                        "--nix-store-bin=/nonexistent/nix-store",
+                    ]),
+                    20_000,
+                    fixed_nonce,
+                    None,
+                )
+            })
+        };
+
+        let w1_thread = spawn_worker(
+            w1_sock.clone(),
+            w1_key,
+            "aspen1",
+            "alice",
+            mantle_str.clone(),
+        );
+        let w2_thread = spawn_worker(w2_sock.clone(), w2_key, "aspen2", "bob", mantle_str.clone());
+        assert!(wait_sock(&w1_sock), "w1 socket not ready");
+        assert!(wait_sock(&w2_sock), "w2 socket not ready");
+
+        let get_ep_and_addr =
+            |sock: &Path| -> Result<(String, String), Box<dyn std::error::Error>> {
+                let resp = exchange_socket(sock, &PoolSocketRequest::PoolStatus)?;
+                match resp {
+                    PoolSocketResponse::PoolStatus(r) => {
+                        let addr = r
+                            .listen_addrs
+                            .first()
+                            .cloned()
+                            .ok_or("worker missing listen_addrs")?;
+                        assert_eq!(r.executor, "mantle");
+                        Ok((r.endpoint_id, addr))
+                    }
+                    other => Err(format!("unexpected status: {other:?}").into()),
+                }
+            };
+        let (w1_ep, w1_addr) = get_ep_and_addr(&w1_sock)?;
+        let (w2_ep, w2_addr) = get_ep_and_addr(&w2_sock)?;
+
+        let peer1_arg = format!("{w1_ep}@{w1_addr}");
+        let peer2_arg = format!("{w2_ep}@{w2_addr}");
+        let coord_sock_clone = coord_sock.clone();
+        let coord_thread = thread::spawn(move || {
+            let s = coord_sock_clone.to_string_lossy().into_owned();
+            let k = coord_key.to_string_lossy().into_owned();
+            execute_with_runtime_and_state_dir(
+                args(&[
+                    "daemon",
+                    "--socket",
+                    &s,
+                    "--bind-addr=127.0.0.1",
+                    "--listen-port=0",
+                    "--iroh-secret-key",
+                    &k,
+                    "--builder-id=aspen3",
+                    "--owner-id=carol",
+                    "--executor=auto",
+                    "--mantle-bin",
+                    &mantle_str,
+                    "--nix-store-bin=/nonexistent/nix-store",
+                    "--peer",
+                    &peer1_arg,
+                    "--peer",
+                    &peer2_arg,
+                ]),
+                20_000,
+                fixed_nonce,
+                None,
+            )
+        });
+        assert!(wait_sock(&coord_sock), "coord socket not ready");
+
+        let coord_sock_str = coord_sock.to_string_lossy().into_owned();
+
+        // 1. `kiln pool probe --json`
+        let probed = execute_with_runtime(
+            args(&["probe", "--socket", &coord_sock_str, "--json"]),
+            20_000,
+            fixed_nonce,
+        );
+        assert_eq!(probed.exit_code, EXIT_OK, "stderr: {:?}", probed.stderr);
+        let probed_resp: PoolSocketResponse =
+            serde_json::from_str(probed.stdout.as_deref().unwrap_or_default())?;
+        match probed_resp {
+            PoolSocketResponse::PoolStatus(report) => {
+                assert_eq!(report.executor, "auto");
+                assert_eq!(report.active_peers.len(), 2);
+                assert!(report.active_peers.iter().all(|p| p.reachable));
+            }
+            other => return Err(format!("unexpected probe response: {other:?}").into()),
+        }
+
+        // 2. `kiln pool dispatch --drv-path <local.ncl> --output-file <out.nar> --json`
+        let local_ncl = dir.join("demo.ncl");
+        let ncl_contents = b"{ name = \"cli-dispatch-demo\" }\n";
+        std::fs::write(&local_ncl, ncl_contents)?;
+        let out_nar = dir.join("verified/output.nar");
+        let local_ncl_str = local_ncl.to_string_lossy().into_owned();
+        let out_nar_str = out_nar.to_string_lossy().into_owned();
+
+        let dispatched_json = execute_with_runtime(
+            args(&[
+                "dispatch",
+                "--drv-path",
+                &local_ncl_str,
+                "--output-file",
+                &out_nar_str,
+                "--socket",
+                &coord_sock_str,
+                "--json",
+            ]),
+            20_000,
+            fixed_nonce,
+        );
+        assert_eq!(
+            dispatched_json.exit_code, EXIT_OK,
+            "stderr: {:?}",
+            dispatched_json.stderr
+        );
+        let dispatch_resp: PoolSocketResponse =
+            serde_json::from_str(dispatched_json.stdout.as_deref().unwrap_or_default())?;
+        match dispatch_resp {
+            PoolSocketResponse::BuildDispatched(report) => {
+                assert_eq!(
+                    report.drv_hash,
+                    blake3::hash(ncl_contents).to_hex().to_string()
+                );
+                assert_eq!(
+                    report.output_path,
+                    "/mantle/store/177gxi892srzvsxabwhi5c1cgvjh4l6r-cli-dispatch"
+                );
+                assert_eq!(report.verified_builders.len(), 2);
+                assert!(report.nar_bytes.is_none());
+                let written = std::fs::read(&out_nar)?;
+                assert_eq!(written.len(), report.nar_bytes_len);
+                assert_eq!(
+                    blake3::hash(&written).to_hex().to_string(),
+                    report.blake3_digest
+                );
+            }
+            other => return Err(format!("unexpected dispatch response: {other:?}").into()),
+        }
+
+        // 3. `kiln pool dispatch --drv-path mantle:inline --input-file <local.ncl>` (text output)
+        let dispatched_text = execute_with_runtime(
+            args(&[
+                "dispatch",
+                "--drv-path=mantle:inline",
+                "--input-file",
+                &local_ncl_str,
+                "--socket",
+                &coord_sock_str,
+            ]),
+            20_000,
+            fixed_nonce,
+        );
+        assert_eq!(
+            dispatched_text.exit_code, EXIT_OK,
+            "stderr: {:?}",
+            dispatched_text.stderr
+        );
+        let text = dispatched_text.stdout.as_deref().unwrap_or_default();
+        assert!(text.contains("build dispatched: output=/mantle/store/"));
+        assert!(text.contains("nar_bytes="));
+
+        // Clean shutdown of all 3 daemons.
+        let _ = exchange_socket(&coord_sock, &PoolSocketRequest::Shutdown)?;
+        let _ = exchange_socket(&w1_sock, &PoolSocketRequest::Shutdown)?;
+        let _ = exchange_socket(&w2_sock, &PoolSocketRequest::Shutdown)?;
+        assert_eq!(
+            coord_thread.join().map_err(|_| "coord panicked")?.exit_code,
+            EXIT_OK
+        );
+        assert_eq!(
+            w1_thread.join().map_err(|_| "w1 panicked")?.exit_code,
+            EXIT_OK
+        );
+        assert_eq!(
+            w2_thread.join().map_err(|_| "w2 panicked")?.exit_code,
+            EXIT_OK
         );
 
         let _ = std::fs::remove_dir_all(&dir);

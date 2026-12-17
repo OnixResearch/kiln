@@ -204,6 +204,8 @@ pub struct MantleCasPeer {
     pub address: String,
     pub cache_endpoint: String,
     pub iroh_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_port: Option<u16>,
     pub role: String,
     pub transport: String,
     pub capabilities: Vec<String>,
@@ -228,6 +230,12 @@ impl MantleCasPeer {
             return Err(MemoArchiveError::InvalidPeerField {
                 host: self.host.clone(),
                 field: "iroh_port",
+            });
+        }
+        if self.pool_port == Some(0) {
+            return Err(MemoArchiveError::InvalidPeerField {
+                host: self.host.clone(),
+                field: "pool_port",
             });
         }
         if self.role.trim().is_empty() || self.role.len() > MAX_PEER_ID_BYTES {

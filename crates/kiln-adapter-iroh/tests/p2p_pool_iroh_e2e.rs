@@ -11,10 +11,10 @@ use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
 use kiln_adapter_iroh::{
     DEVICE_LINK_CODE_TTL_SECS, DeterministicMemoryBuildExecutor, IROH_SECRET_KEY_FILENAME,
     LINK_CODE_PREFIX, LinkCodeError, P2P_BUILDER_POOL_ALPN, P2pPoolAdmissionMode, P2pPoolClient,
-    P2pPoolDaemonConfig, P2pPoolError, P2pPoolLendConfig, P2pPoolProtocolHandler, P2pPoolState,
-    PeerCliSpec, PeerDialTarget, PoolClock, PoolPeer, QuorumBuildCoordinator, RegisteredPeerRecord,
-    blake3_hash_hex, load_or_create_iroh_secret_key, spawn_p2p_pool_router,
-    start_p2p_pool_daemon_with_executor,
+    P2pPoolDaemonConfig, P2pPoolError, P2pPoolExecutorKind, P2pPoolLendConfig,
+    P2pPoolProtocolHandler, P2pPoolState, PeerCliSpec, PeerDialTarget, PoolClock, PoolPeer,
+    QuorumBuildCoordinator, RegisteredPeerRecord, blake3_hash_hex, load_or_create_iroh_secret_key,
+    spawn_p2p_pool_router, start_p2p_pool_daemon, start_p2p_pool_daemon_with_executor,
 };
 use kiln_fleet_core::p2p_builder_pool::LendingCapSpec;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -862,5 +862,291 @@ async fn live_daemon_iroh_equivocation_quarantines_peers_and_declines_when_insuf
     coord.shutdown().await?;
     worker_honest.shutdown().await?;
     worker_rogue.shutdown().await?;
+    Ok(())
+}
+
+fn write_hex_secret_key(
+    dir: &Path,
+    filename: &str,
+    seed: u8,
+) -> Result<(std::path::PathBuf, iroh::EndpointId), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    let raw = [seed; 32];
+    let expected_id = SecretKey::from_bytes(&raw).public();
+    let hex_str: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    let path = dir.join(filename);
+    std::fs::write(&path, format!("{hex_str}\n"))?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400))?;
+    Ok((path, expected_id))
+}
+
+#[tokio::test]
+async fn live_daemon_hex_secret_key_peer_port_override_self_filter_and_probe_peers_rpc()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (coord_key_path, coord_id) = write_hex_secret_key(tmp.path(), "coord-hex.key", 0x41)?;
+    let (aspen1_key_path, aspen1_id) = write_hex_secret_key(tmp.path(), "aspen1-hex.key", 0x42)?;
+    let (aspen2_key_path, aspen2_id) = write_hex_secret_key(tmp.path(), "aspen2-hex.key", 0x43)?;
+    let (_, host_self_dummy_id) = write_hex_secret_key(tmp.path(), "dummy-self.key", 0x44)?;
+
+    // Start aspen1 first.
+    let mut cfg_aspen1 = daemon_test_config(tmp.path().join("aspen1.sock"), "aspen1", "alice");
+    cfg_aspen1.iroh_secret_key = Some(aspen1_key_path.clone());
+    let worker_aspen1 = start_p2p_pool_daemon_with_executor(
+        cfg_aspen1,
+        Arc::new(DeterministicMemoryBuildExecutor::honest()),
+    )
+    .await?;
+    assert_eq!(worker_aspen1.endpoint_id(), aspen1_id);
+    let aspen1_port = worker_aspen1
+        .bound_sockets()
+        .first()
+        .ok_or("aspen1 missing bound socket")?
+        .port();
+
+    // Reserve a free UDP port for aspen2 so coordinator can start BEFORE aspen2 comes online,
+    // proving `probe_peers` discovers late-joining peers immediately.
+    let probe_sock = std::net::UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
+    let aspen2_port = probe_sock.local_addr()?.port();
+    drop(probe_sock);
+
+    // peers-file deliberately puts bogus iroh_port=7781 on every peer:
+    // - aspen1 uses per-peer `pool_port`
+    // - aspen2 omits `pool_port` and relies on coordinator `--peer-port`
+    // - self-by-id (different host name) AND self-by-host (different endpoint id) MUST BOTH be skipped!
+    let peers_json_path = tmp.path().join("mantle-cas-peers.json");
+    let peers_manifest = serde_json::json!({
+        "schema": "kiln.mantle-cas-peers.v1",
+        "store_prefix": "/mantle/store",
+        "transport": "iroh-only",
+        "peers": [
+            {
+                "host": "coord-alias-same-key",
+                "address": "127.0.0.1",
+                "cache_endpoint": format!("iroh://{coord_id}"),
+                "iroh_port": 7781,
+                "role": "coordinator+builder",
+                "transport": "iroh-only",
+                "capabilities": ["x86_64-linux"]
+            },
+            {
+                "host": "britton-desktop",
+                "address": "127.0.0.1",
+                "cache_endpoint": format!("iroh://{host_self_dummy_id}"),
+                "iroh_port": 7781,
+                "role": "coordinator+builder",
+                "transport": "iroh-only",
+                "capabilities": ["x86_64-linux"]
+            },
+            {
+                "host": "aspen1",
+                "address": "127.0.0.1",
+                "cache_endpoint": format!("iroh://{aspen1_id}"),
+                "iroh_port": 7781,
+                "pool_port": aspen1_port,
+                "role": "builder",
+                "transport": "iroh-only",
+                "capabilities": ["x86_64-linux", "mantle-cas"]
+            },
+            {
+                "host": "aspen2",
+                "address": "127.0.0.1",
+                "cache_endpoint": format!("iroh://{aspen2_id}"),
+                "iroh_port": 7781,
+                "role": "builder",
+                "transport": "iroh-only",
+                "capabilities": ["x86_64-linux", "mantle-cas"]
+            }
+        ]
+    });
+    std::fs::write(
+        &peers_json_path,
+        serde_json::to_vec_pretty(&peers_manifest)?,
+    )?;
+
+    let coord_sock = tmp.path().join("coord.sock");
+    let mut cfg_coord = daemon_test_config(coord_sock.clone(), "britton-desktop", "carol");
+    cfg_coord.iroh_secret_key = Some(coord_key_path.clone());
+    cfg_coord.peers_file = Some(peers_json_path);
+    cfg_coord.peer_port = Some(aspen2_port);
+    cfg_coord.peer_probe_timeout = Duration::from_millis(500);
+    let coord = start_p2p_pool_daemon_with_executor(
+        cfg_coord,
+        Arc::new(DeterministicMemoryBuildExecutor::honest()),
+    )
+    .await?;
+    assert_eq!(coord.endpoint_id(), coord_id);
+
+    // Initial status: 2 fleet peers (both self entries skipped), aspen1 reachable, aspen2 offline.
+    let initial = send_unix_json(&coord_sock, &serde_json::json!({"kind": "pool_status"})).await?;
+    assert_eq!(
+        initial.get("executor").and_then(|v| v.as_str()),
+        Some("auto")
+    );
+    let initial_peers = initial
+        .get("active_peers")
+        .and_then(|v| v.as_array())
+        .ok_or("missing active_peers")?;
+    assert_eq!(initial_peers.len(), 2);
+    let mut reachable_before = 0usize;
+    for peer in initial_peers {
+        if peer.get("reachable").and_then(|v| v.as_bool()) == Some(true) {
+            reachable_before = reachable_before.saturating_add(1);
+        }
+    }
+    assert_eq!(reachable_before, 1);
+
+    // Bring aspen2 online on `aspen2_port`, then invoke `{"kind": "probe_peers"}`.
+    let mut cfg_aspen2 = daemon_test_config(tmp.path().join("aspen2.sock"), "aspen2", "bob");
+    cfg_aspen2.iroh_secret_key = Some(aspen2_key_path);
+    cfg_aspen2.listen_port = aspen2_port;
+    let worker_aspen2 = start_p2p_pool_daemon_with_executor(
+        cfg_aspen2,
+        Arc::new(DeterministicMemoryBuildExecutor::honest()),
+    )
+    .await?;
+    assert_eq!(worker_aspen2.endpoint_id(), aspen2_id);
+
+    let probed = send_unix_json(&coord_sock, &serde_json::json!({"kind": "probe_peers"})).await?;
+    assert_eq!(
+        probed.get("kind").and_then(|v| v.as_str()),
+        Some("pool_status")
+    );
+    let probed_peers = probed
+        .get("active_peers")
+        .and_then(|v| v.as_array())
+        .ok_or("missing probed active_peers")?;
+    assert_eq!(probed_peers.len(), 2);
+    for peer in probed_peers {
+        assert_eq!(peer.get("reachable").and_then(|v| v.as_bool()), Some(true));
+    }
+
+    coord.shutdown().await?;
+    worker_aspen1.shutdown().await?;
+    worker_aspen2.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_daemon_two_peer_mantle_quorum_dispatch_zero_nix_store()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    let (coord_key, _) = write_hex_secret_key(tmp.path(), "coord.key", 0x51)?;
+    let (w1_key, w1_id) = write_hex_secret_key(tmp.path(), "w1.key", 0x52)?;
+    let (w2_key, w2_id) = write_hex_secret_key(tmp.path(), "w2.key", 0x53)?;
+
+    // Use real `mantle` binary when available on host; fall back to deterministic fake script.
+    let mantle_bin = if std::process::Command::new("mantle")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        std::path::PathBuf::from("mantle")
+    } else {
+        let script_path = tmp.path().join("fake-mantle.sh");
+        let script = "#!/bin/sh\nset -eu\nstate_dir=\"$2\"\nstore_dir=\"$4\"\nncl_file=\"$7\"\n[ -d \"$state_dir\" ]\n[ -d \"$store_dir\" ]\nout_path=\"$store_dir/177gxi892srzvsxabwhi5c1cgvjh4l6r-p2p-quorum\"\ncat \"$ncl_file\" > \"$out_path\"\nprintf '{\"schema\":\"crunch-build-report-v1\",\"outcomes\":[{\"outputs\":[{\"name\":\"out\",\"path\":\"%s\",\"artifact_attestation\":{\"logical_path\":\"/mantle/store/177gxi892srzvsxabwhi5c1cgvjh4l6r-p2p-quorum\"}}]}]}\\n' \"$out_path\"\n";
+        std::fs::write(&script_path, script)?;
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))?;
+        script_path
+    };
+
+    // Start two live worker daemons with ZERO `nix-store` binary (explicit nonexistent path).
+    let mut cfg_w1 = daemon_test_config(tmp.path().join("w1.sock"), "aspen1", "alice");
+    cfg_w1.iroh_secret_key = Some(w1_key);
+    cfg_w1.executor_kind = P2pPoolExecutorKind::Auto;
+    cfg_w1.mantle_bin = mantle_bin.clone();
+    cfg_w1.nix_store_bin = std::path::PathBuf::from("/nonexistent/nix-store");
+    let worker_1 = start_p2p_pool_daemon(cfg_w1).await?;
+
+    let mut cfg_w2 = daemon_test_config(tmp.path().join("w2.sock"), "aspen2", "bob");
+    cfg_w2.iroh_secret_key = Some(w2_key);
+    cfg_w2.executor_kind = P2pPoolExecutorKind::Mantle;
+    cfg_w2.mantle_bin = mantle_bin.clone();
+    cfg_w2.nix_store_bin = std::path::PathBuf::from("/nonexistent/nix-store");
+    let worker_2 = start_p2p_pool_daemon(cfg_w2).await?;
+
+    let w1_addr = *worker_1.bound_sockets().first().ok_or("w1 socket")?;
+    let w2_addr = *worker_2.bound_sockets().first().ok_or("w2 socket")?;
+
+    let coord_sock = tmp.path().join("coord.sock");
+    let mut cfg_coord = daemon_test_config(coord_sock.clone(), "aspen3", "carol");
+    cfg_coord.iroh_secret_key = Some(coord_key);
+    cfg_coord.executor_kind = P2pPoolExecutorKind::Auto;
+    cfg_coord.mantle_bin = mantle_bin;
+    cfg_coord.nix_store_bin = std::path::PathBuf::from("/nonexistent/nix-store");
+    cfg_coord.peers = vec![
+        PeerCliSpec::parse(&format!("{w1_id}@{w1_addr}"))?,
+        PeerCliSpec::parse(&format!("{w2_id}@{w2_addr}"))?,
+    ];
+    let coord = start_p2p_pool_daemon(cfg_coord).await?;
+
+    let ncl_src = br#"{
+  name = "kiln-p2p-iroh-quorum",
+  system = "x86_64-linux",
+  builder = "/bin/sh",
+  args = ["-c", "echo 'zero-nix-quorum-ok' > $out"],
+}"#;
+    let drv_hash = blake3_hash_hex(ncl_src);
+    let dispatch = send_unix_json(
+        &coord_sock,
+        &serde_json::json!({
+            "kind": "build_dispatch",
+            "drv_hash": drv_hash,
+            "drv_path": "kiln-p2p-iroh-quorum.ncl",
+            "nar_input_bytes": ncl_src.to_vec(),
+            "include_nar_bytes": true,
+        }),
+    )
+    .await?;
+
+    assert_eq!(
+        dispatch.get("kind").and_then(|v| v.as_str()),
+        Some("build_dispatched"),
+        "dispatch response: {dispatch}"
+    );
+    let output_path = dispatch
+        .get("output_path")
+        .and_then(|v| v.as_str())
+        .ok_or("missing output_path")?;
+    assert!(
+        output_path.starts_with("/mantle/store/"),
+        "expected /mantle/store/... logical output path, got {output_path}"
+    );
+    let verified: Vec<&str> = dispatch
+        .get("verified_builders")
+        .and_then(|v| v.as_array())
+        .ok_or("missing verified_builders")?
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(verified.len(), 2);
+    assert!(verified.contains(&"aspen1"));
+    assert!(verified.contains(&"aspen2"));
+
+    let nar_bytes: Vec<u8> = dispatch
+        .get("nar_bytes")
+        .and_then(|v| v.as_array())
+        .ok_or("missing nar_bytes")?
+        .iter()
+        .filter_map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
+        .collect();
+    assert_eq!(
+        dispatch.get("nar_bytes_len").and_then(|v| v.as_u64()),
+        Some(nar_bytes.len() as u64)
+    );
+    assert_eq!(
+        dispatch.get("blake3_digest").and_then(|v| v.as_str()),
+        Some(blake3_hash_hex(&nar_bytes).as_str())
+    );
+    assert!(
+        nar_bytes.starts_with(b"\x0d\x00\x00\x00\x00\x00\x00\x00nix-archive-1"),
+        "expected canonical nix-archive-1 NAR bytes"
+    );
+
+    coord.shutdown().await?;
+    worker_1.shutdown().await?;
+    worker_2.shutdown().await?;
     Ok(())
 }

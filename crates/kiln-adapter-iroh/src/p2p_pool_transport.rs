@@ -14,6 +14,7 @@ use std::fs;
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -388,13 +389,39 @@ impl NarBuildExecutor for NixStoreBuildExecutor {
     }
 }
 
+fn spawn_retry_etxtbsy(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    for attempt in 0..8u32 {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && attempt < 7 => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    cmd.spawn()
+}
+
+fn output_retry_etxtbsy(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    for attempt in 0..8u32 {
+        match cmd.output() {
+            Ok(out) => return Ok(out),
+            Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && attempt < 7 => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    cmd.output()
+}
+
 fn run_nix_store_import(bin: &PathBuf, nar_bytes: &[u8]) -> Result<Vec<String>, P2pPoolError> {
-    let mut child = Command::new(bin)
-        .arg("--import")
+    let mut cmd = Command::new(bin);
+    cmd.arg("--import")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    let mut child = spawn_retry_etxtbsy(&mut cmd)
         .map_err(|err| P2pPoolError::ExecutorFailed(format!("spawn nix-store --import: {err}")))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
@@ -424,13 +451,13 @@ fn run_nix_store_import(bin: &PathBuf, nar_bytes: &[u8]) -> Result<Vec<String>, 
 }
 
 fn run_nix_store_realise(bin: &PathBuf, drv_path: &str) -> Result<String, P2pPoolError> {
-    let output = Command::new(bin)
-        .arg("--realise")
+    let mut cmd = Command::new(bin);
+    cmd.arg("--realise")
         .arg(drv_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+        .stderr(Stdio::piped());
+    let output = output_retry_etxtbsy(&mut cmd)
         .map_err(|err| P2pPoolError::ExecutorFailed(format!("run nix-store --realise: {err}")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -463,13 +490,13 @@ fn run_nix_store_export(
             "nix-store --realise returned unsafe output path".to_owned(),
         ));
     }
-    let output = Command::new(bin)
-        .arg("--export")
+    let mut cmd = Command::new(bin);
+    cmd.arg("--export")
         .arg(output_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+        .stderr(Stdio::piped());
+    let output = output_retry_etxtbsy(&mut cmd)
         .map_err(|err| P2pPoolError::ExecutorFailed(format!("run nix-store --export: {err}")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -486,6 +513,471 @@ fn run_nix_store_export(
         });
     }
     Ok(output.stdout)
+}
+
+/// Build executor selection for `kiln pool daemon`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum P2pPoolExecutorKind {
+    #[default]
+    Auto,
+    Mantle,
+    Nix,
+}
+
+impl P2pPoolExecutorKind {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "auto" => Ok(Self::Auto),
+            "mantle" => Ok(Self::Mantle),
+            "nix" => Ok(Self::Nix),
+            other => Err(format!(
+                "invalid --executor '{other}': expected auto, mantle, or nix"
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Mantle => "mantle",
+            Self::Nix => "nix",
+        }
+    }
+}
+
+/// Serialize a realized filesystem entry (regular file, executable file, symlink, or
+/// recursively lexicographically sorted directory tree) into pure canonical Nix
+/// `nix-archive-1` NAR bytes (zero timestamps, zero uid/gid, bounded by `max_bytes`).
+pub fn encode_canonical_nar(root: &Path, max_bytes: usize) -> Result<Vec<u8>, P2pPoolError> {
+    let mut out = Vec::new();
+    write_nar_str(&mut out, b"nix-archive-1", max_bytes)?;
+    encode_nar_node(&mut out, root, max_bytes)?;
+    Ok(out)
+}
+
+fn write_nar_str(out: &mut Vec<u8>, data: &[u8], max_bytes: usize) -> Result<(), P2pPoolError> {
+    let pad = (8 - (data.len() % 8)) % 8;
+    let needed = 8usize
+        .checked_add(data.len())
+        .and_then(|n| n.checked_add(pad))
+        .ok_or(P2pPoolError::FrameTooLarge {
+            len: usize::MAX,
+            max: max_bytes,
+        })?;
+    let next_len = out
+        .len()
+        .checked_add(needed)
+        .ok_or(P2pPoolError::FrameTooLarge {
+            len: usize::MAX,
+            max: max_bytes,
+        })?;
+    if next_len > max_bytes {
+        return Err(P2pPoolError::FrameTooLarge {
+            len: next_len,
+            max: max_bytes,
+        });
+    }
+    let data_len_u64 = u64::try_from(data.len()).map_err(|_| P2pPoolError::FrameTooLarge {
+        len: data.len(),
+        max: max_bytes,
+    })?;
+    out.extend_from_slice(&data_len_u64.to_le_bytes());
+    out.extend_from_slice(data);
+    if pad > 0 {
+        out.resize(out.len().saturating_add(pad), 0u8);
+    }
+    Ok(())
+}
+
+fn encode_nar_node(out: &mut Vec<u8>, path: &Path, max_bytes: usize) -> Result<(), P2pPoolError> {
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        P2pPoolError::ExecutorFailed(format!("stat realized output {}: {err}", path.display()))
+    })?;
+    write_nar_str(out, b"(", max_bytes)?;
+    write_nar_str(out, b"type", max_bytes)?;
+    let ft = meta.file_type();
+    if ft.is_file() {
+        write_nar_str(out, b"regular", max_bytes)?;
+        if meta.permissions().mode() & 0o111 != 0 {
+            write_nar_str(out, b"executable", max_bytes)?;
+            write_nar_str(out, b"", max_bytes)?;
+        }
+        write_nar_str(out, b"contents", max_bytes)?;
+        let declared_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+        let projected = out.len().saturating_add(8).saturating_add(declared_len);
+        if projected > max_bytes {
+            return Err(P2pPoolError::FrameTooLarge {
+                len: projected,
+                max: max_bytes,
+            });
+        }
+        let contents = fs::read(path).map_err(|err| {
+            P2pPoolError::ExecutorFailed(format!("read realized file {}: {err}", path.display()))
+        })?;
+        write_nar_str(out, &contents, max_bytes)?;
+    } else if ft.is_symlink() {
+        write_nar_str(out, b"symlink", max_bytes)?;
+        write_nar_str(out, b"target", max_bytes)?;
+        let target = fs::read_link(path).map_err(|err| {
+            P2pPoolError::ExecutorFailed(format!("readlink {}: {err}", path.display()))
+        })?;
+        write_nar_str(out, target.as_os_str().as_bytes(), max_bytes)?;
+    } else if ft.is_dir() {
+        write_nar_str(out, b"directory", max_bytes)?;
+        let read_dir = fs::read_dir(path).map_err(|err| {
+            P2pPoolError::ExecutorFailed(format!("readdir {}: {err}", path.display()))
+        })?;
+        let mut entries: Vec<(Vec<u8>, PathBuf)> = Vec::new();
+        for entry_res in read_dir {
+            let entry = entry_res.map_err(|err| {
+                P2pPoolError::ExecutorFailed(format!("readdir entry {}: {err}", path.display()))
+            })?;
+            entries.push((entry.file_name().as_bytes().to_vec(), entry.path()));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name_bytes, entry_path) in entries {
+            write_nar_str(out, b"entry", max_bytes)?;
+            write_nar_str(out, b"(", max_bytes)?;
+            write_nar_str(out, b"name", max_bytes)?;
+            write_nar_str(out, &name_bytes, max_bytes)?;
+            write_nar_str(out, b"node", max_bytes)?;
+            encode_nar_node(out, &entry_path, max_bytes)?;
+            write_nar_str(out, b")", max_bytes)?;
+        }
+    } else {
+        return Err(P2pPoolError::ExecutorFailed(format!(
+            "unsupported special file type in realized output {}",
+            path.display()
+        )));
+    }
+    write_nar_str(out, b")", max_bytes)?;
+    Ok(())
+}
+
+static MANTLE_EXEC_WORK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempWorkDirGuard(PathBuf);
+
+impl Drop for TempWorkDirGuard {
+    fn drop(&mut self) {
+        make_tree_writable(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn make_tree_writable(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    if meta.is_dir() {
+        let mode = meta.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700));
+        }
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                make_tree_writable(&entry.path());
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct MantleBuildReportJson {
+    schema: String,
+    #[serde(default)]
+    outcomes: Vec<MantleBuildOutcomeJson>,
+    #[serde(default)]
+    failed: Vec<MantleBuildFailureJson>,
+}
+
+#[derive(Deserialize)]
+struct MantleBuildOutcomeJson {
+    #[serde(default)]
+    outputs: Vec<MantleBuildOutputJson>,
+}
+
+#[derive(Deserialize)]
+struct MantleBuildOutputJson {
+    path: String,
+    #[serde(default)]
+    artifact_attestation: Option<MantleArtifactAttestationJson>,
+}
+
+#[derive(Deserialize)]
+struct MantleArtifactAttestationJson {
+    #[serde(default)]
+    logical_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MantleBuildFailureJson {
+    #[serde(default)]
+    message: Option<String>,
+}
+
+/// Zero-Nix build executor invoking `mantle --state-dir <work>/state --store <work>/store build --json`
+/// and exporting the realized output as canonical deterministic `nix-archive-1` NAR bytes.
+#[derive(Clone, Debug)]
+pub struct MantleBuildExecutor {
+    mantle_bin: PathBuf,
+    max_export_bytes: usize,
+}
+
+impl Default for MantleBuildExecutor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MantleBuildExecutor {
+    pub fn new() -> Self {
+        Self {
+            mantle_bin: PathBuf::from("mantle"),
+            max_export_bytes: DEFAULT_MAX_P2P_POOL_FRAME_BYTES,
+        }
+    }
+
+    pub fn with_binary(mut self, mantle_bin: impl Into<PathBuf>) -> Self {
+        self.mantle_bin = mantle_bin.into();
+        self
+    }
+
+    pub fn with_max_export_bytes(mut self, max_export_bytes: usize) -> Self {
+        self.max_export_bytes = max_export_bytes;
+        self
+    }
+}
+
+impl NarBuildExecutor for MantleBuildExecutor {
+    fn execute_build<'a>(
+        &'a self,
+        drv_hash: &'a str,
+        drv_path: &'a str,
+        nar_input_bytes: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = Result<ExecutedNarBuild, P2pPoolError>> + Send + 'a>> {
+        let bin = self.mantle_bin.clone();
+        let max_export_bytes = self.max_export_bytes;
+        let drv_hash = drv_hash.to_owned();
+        let drv_path = drv_path.to_owned();
+        let nar_input_bytes = nar_input_bytes.to_vec();
+        Box::pin(async move {
+            if drv_hash.is_empty() || drv_path.is_empty() {
+                return Err(P2pPoolError::InvalidRequest(
+                    "drv_hash and drv_path must be non-empty".to_owned(),
+                ));
+            }
+            if drv_path.starts_with('-') || drv_path.contains('\0') {
+                return Err(P2pPoolError::InvalidRequest(
+                    "drv_path must not start with '-' or contain NUL".to_owned(),
+                ));
+            }
+            tokio::task::spawn_blocking(move || {
+                run_mantle_build_isolated(&bin, &drv_path, &nar_input_bytes, max_export_bytes)
+            })
+            .await
+            .map_err(|err| {
+                P2pPoolError::ExecutorFailed(format!("mantle build task join error: {err}"))
+            })?
+        })
+    }
+}
+
+fn run_mantle_build_isolated(
+    bin: &Path,
+    drv_path: &str,
+    nar_input_bytes: &[u8],
+    max_export_bytes: usize,
+) -> Result<ExecutedNarBuild, P2pPoolError> {
+    let seq = MANTLE_EXEC_WORK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let entropy = read_system_entropy_32().unwrap_or([0u8; 32]);
+    let suffix: String = blake3_hash_hex(&entropy).chars().take(12).collect();
+    let work_dir = std::env::temp_dir().join(format!(
+        "kiln-mantle-p2p-{}-{seq}-{suffix}",
+        std::process::id()
+    ));
+    let state_dir = work_dir.join("state");
+    let store_dir = work_dir.join("store");
+    fs::create_dir_all(&state_dir).map_err(|err| {
+        P2pPoolError::ExecutorFailed(format!(
+            "create mantle state dir {}: {err}",
+            state_dir.display()
+        ))
+    })?;
+    let _work_guard = TempWorkDirGuard(work_dir.clone());
+    fs::create_dir_all(&store_dir).map_err(|err| {
+        P2pPoolError::ExecutorFailed(format!(
+            "create mantle store dir {}: {err}",
+            store_dir.display()
+        ))
+    })?;
+
+    let ncl_file = if !nar_input_bytes.is_empty() {
+        let input_path = work_dir.join("input.ncl");
+        fs::write(&input_path, nar_input_bytes).map_err(|err| {
+            P2pPoolError::ExecutorFailed(format!(
+                "write mantle input.ncl {}: {err}",
+                input_path.display()
+            ))
+        })?;
+        input_path
+    } else {
+        let candidate_raw = drv_path.strip_prefix("mantle:").unwrap_or(drv_path);
+        if candidate_raw.is_empty()
+            || candidate_raw.starts_with('-')
+            || candidate_raw.contains('\0')
+            || !candidate_raw.ends_with(".ncl")
+        {
+            return Err(P2pPoolError::InvalidRequest(format!(
+                "mantle executor requires non-empty nar_input_bytes or an existing local .ncl drv_path (got '{drv_path}')"
+            )));
+        }
+        let candidate = PathBuf::from(candidate_raw);
+        if !candidate.is_file() {
+            return Err(P2pPoolError::InvalidRequest(format!(
+                "mantle derivation file does not exist: {}",
+                candidate.display()
+            )));
+        }
+        candidate
+    };
+
+    let mut cmd = Command::new(bin);
+    cmd.arg("--state-dir")
+        .arg(&state_dir)
+        .arg("--store")
+        .arg(&store_dir)
+        .arg("build")
+        .arg("--json")
+        .arg(&ncl_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = output_retry_etxtbsy(&mut cmd).map_err(|err| {
+        P2pPoolError::ExecutorFailed(format!("spawn mantle build ({}): {err}", bin.display()))
+    })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let failed_msg = serde_json::from_slice::<MantleBuildReportJson>(&output.stdout)
+            .ok()
+            .and_then(|r| r.failed.into_iter().find_map(|f| f.message));
+        let detail = match (failed_msg, stderr.trim()) {
+            (Some(msg), "") => msg,
+            (Some(msg), err_txt) => format!("{msg}; stderr: {err_txt}"),
+            (None, err_txt) if !err_txt.is_empty() => err_txt.to_owned(),
+            (None, _) => String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+        };
+        return Err(P2pPoolError::ExecutorFailed(format!(
+            "mantle build failed ({}): {detail}",
+            output.status
+        )));
+    }
+
+    let report: MantleBuildReportJson = serde_json::from_slice(&output.stdout).map_err(|err| {
+        P2pPoolError::ExecutorFailed(format!("parse mantle build --json report: {err}"))
+    })?;
+    if report.schema != "crunch-build-report-v1" {
+        return Err(P2pPoolError::ExecutorFailed(format!(
+            "unexpected mantle build report schema '{}'; expected 'crunch-build-report-v1'",
+            report.schema
+        )));
+    }
+    let first_output = report
+        .outcomes
+        .first()
+        .and_then(|outcome| outcome.outputs.first())
+        .ok_or_else(|| {
+            P2pPoolError::ExecutorFailed(
+                "mantle build report contained no realized output in outcomes[0].outputs[0]"
+                    .to_owned(),
+            )
+        })?;
+    if first_output.path.trim().is_empty() {
+        return Err(P2pPoolError::ExecutorFailed(
+            "mantle build report returned empty physical output path".to_owned(),
+        ));
+    }
+    let physical_path = PathBuf::from(&first_output.path);
+    if !physical_path.exists() {
+        return Err(P2pPoolError::ExecutorFailed(format!(
+            "realized mantle output path does not exist on disk: {}",
+            physical_path.display()
+        )));
+    }
+    let logical_path = first_output
+        .artifact_attestation
+        .as_ref()
+        .and_then(|att| att.logical_path.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&first_output.path)
+        .to_owned();
+
+    let nar_bytes = encode_canonical_nar(&physical_path, max_export_bytes)?;
+    Ok(ExecutedNarBuild {
+        output_path: logical_path,
+        nar_bytes,
+    })
+}
+
+fn starts_with_nix_nar_magic(bytes: &[u8]) -> bool {
+    // Raw `nix-archive-1` NAR header: u64 LE length 13 + "nix-archive-1"
+    const RAW_NAR_PREFIX: &[u8] = b"\x0d\x00\x00\x00\x00\x00\x00\x00nix-archive-1";
+    // `nix-store --export` stream header: u64 LE 1 + raw NAR header
+    const EXPORT_NAR_PREFIX: &[u8] =
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x0d\x00\x00\x00\x00\x00\x00\x00nix-archive-1";
+    bytes.starts_with(EXPORT_NAR_PREFIX) || bytes.starts_with(RAW_NAR_PREFIX)
+}
+
+fn is_mantle_derivation(drv_path: &str, nar_input_bytes: &[u8]) -> bool {
+    !starts_with_nix_nar_magic(nar_input_bytes)
+        && (drv_path.ends_with(".ncl") || drv_path.starts_with("mantle:"))
+}
+
+/// Hybrid auto-routing executor for `--executor auto`.
+///
+/// Routes `.ncl` / `mantle:` derivations directly to [`MantleBuildExecutor`] (zero `nix-store`
+/// dependency on zero-Nix OnixOS hosts) and legacy Nix `.drv` builds to [`NixStoreBuildExecutor`].
+#[derive(Clone, Debug, Default)]
+pub struct HybridBuildExecutor {
+    mantle: MantleBuildExecutor,
+    nix_store: NixStoreBuildExecutor,
+}
+
+impl HybridBuildExecutor {
+    pub fn new(mantle: MantleBuildExecutor, nix_store: NixStoreBuildExecutor) -> Self {
+        Self { mantle, nix_store }
+    }
+
+    pub fn mantle(&self) -> &MantleBuildExecutor {
+        &self.mantle
+    }
+
+    pub fn nix_store(&self) -> &NixStoreBuildExecutor {
+        &self.nix_store
+    }
+}
+
+impl NarBuildExecutor for HybridBuildExecutor {
+    fn execute_build<'a>(
+        &'a self,
+        drv_hash: &'a str,
+        drv_path: &'a str,
+        nar_input_bytes: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = Result<ExecutedNarBuild, P2pPoolError>> + Send + 'a>> {
+        if is_mantle_derivation(drv_path, nar_input_bytes) {
+            self.mantle
+                .execute_build(drv_hash, drv_path, nar_input_bytes)
+        } else {
+            self.nix_store
+                .execute_build(drv_hash, drv_path, nar_input_bytes)
+        }
+    }
 }
 
 /// Deterministic in-memory NAR build executor for reproducible unit and loopback E2E tests.
@@ -1566,8 +2058,8 @@ pub const DEFAULT_P2P_POOL_NAME: &str = "default";
 /// Persisted 32-byte Ed25519 Iroh secret key filename inside `--state-dir` / `$STATE_DIRECTORY`.
 pub const IROH_SECRET_KEY_FILENAME: &str = "iroh-secret.key";
 
-/// Maximum JSON-line RPC payload accepted on the daemon's local Unix domain socket (4 MiB).
-pub const MAX_DAEMON_UNIX_RPC_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum JSON-line RPC payload accepted on the daemon's local Unix domain socket (16 MiB).
+pub const MAX_DAEMON_UNIX_RPC_BYTES: usize = 16 * 1024 * 1024;
 
 /// Default periodic background Iroh peer reachability probe interval.
 pub const DEFAULT_PEER_PROBE_INTERVAL: Duration = Duration::from_secs(15);
@@ -1743,6 +2235,11 @@ pub struct P2pPoolDaemonConfig {
     pub relay_url: Option<String>,
     pub bind_ip: IpAddr,
     pub listen_port: u16,
+    pub peer_port: Option<u16>,
+    pub iroh_secret_key: Option<PathBuf>,
+    pub executor_kind: P2pPoolExecutorKind,
+    pub mantle_bin: PathBuf,
+    pub nix_store_bin: PathBuf,
     pub state_dir: Option<PathBuf>,
     pub peers_file: Option<PathBuf>,
     pub peers: Vec<PeerCliSpec>,
@@ -1767,6 +2264,11 @@ impl Default for P2pPoolDaemonConfig {
             relay_url: None,
             bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             listen_port: 0,
+            peer_port: None,
+            iroh_secret_key: None,
+            executor_kind: P2pPoolExecutorKind::Auto,
+            mantle_bin: PathBuf::from("mantle"),
+            nix_store_bin: PathBuf::from("nix-store"),
             state_dir: None,
             peers_file: None,
             peers: Vec::new(),
@@ -1791,6 +2293,20 @@ impl P2pPoolDaemonConfig {
         }
         if self.pool.trim().is_empty() {
             return Err("--pool must be non-empty".to_owned());
+        }
+        if self.peer_port == Some(0) {
+            return Err("--peer-port must be in 1..=65535".to_owned());
+        }
+        if let Some(ref key_path) = self.iroh_secret_key
+            && key_path.as_os_str().is_empty()
+        {
+            return Err("--iroh-secret-key must be non-empty".to_owned());
+        }
+        if self.mantle_bin.as_os_str().is_empty() {
+            return Err("--mantle-bin must be non-empty".to_owned());
+        }
+        if self.nix_store_bin.as_os_str().is_empty() {
+            return Err("--nix-store-bin must be non-empty".to_owned());
         }
         if self.admission_mode == P2pPoolAdmissionMode::Quorum && self.quorum_min_builders < 2 {
             return Err(
@@ -1827,6 +2343,73 @@ impl P2pPoolDaemonConfig {
             }),
         }
     }
+}
+
+fn hex_nibble_any_case(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex_32(trimmed_hex: &str) -> Option<[u8; 32]> {
+    if trimmed_hex.len() != 64 {
+        return None;
+    }
+    let bytes = trimmed_hex.as_bytes();
+    let mut out = [0u8; 32];
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let hi_idx = idx.checked_mul(2)?;
+        let lo_idx = hi_idx.checked_add(1)?;
+        let hi = hex_nibble_any_case(*bytes.get(hi_idx)?)?;
+        let lo = hex_nibble_any_case(*bytes.get(lo_idx)?)?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+/// Load an Ed25519 Iroh secret key **read-only** (never creating or mutating the file).
+///
+/// Supports both:
+/// - raw 32-byte binary key files (format of `<state_dir>/iroh-secret.key`), and
+/// - 64-character hex ASCII key files trimmed of leading/trailing whitespace/newline
+///   (format of `/var/lib/kiln-mantle/cas/iroh-secret.key` across the fleet).
+///
+/// Fails closed on unreadable files, wrong byte lengths, or invalid hex characters.
+pub fn load_iroh_secret_key_readonly(path: &Path) -> Result<SecretKey, P2pPoolError> {
+    let raw = fs::read(path).map_err(|err| {
+        P2pPoolError::Transport(format!(
+            "failed to read Iroh secret key {}: {err}",
+            path.display()
+        ))
+    })?;
+    if raw.len() == 32 {
+        let bytes: [u8; 32] = raw.try_into().map_err(|_| {
+            P2pPoolError::InvalidRequest(format!(
+                "Iroh secret key {} had unexpected length",
+                path.display()
+            ))
+        })?;
+        return Ok(SecretKey::from_bytes(&bytes));
+    }
+    let text = std::str::from_utf8(&raw).map_err(|_| {
+        P2pPoolError::InvalidRequest(format!(
+            "Iroh secret key {} must be 32 raw bytes or 64 hex chars (found {} non-UTF-8 bytes)",
+            path.display(),
+            raw.len()
+        ))
+    })?;
+    let trimmed = text.trim();
+    let bytes = decode_hex_32(trimmed).ok_or_else(|| {
+        P2pPoolError::InvalidRequest(format!(
+            "Iroh secret key {} must be 32 raw bytes or 64 valid hex chars (found {} trimmed chars)",
+            path.display(),
+            trimmed.len()
+        ))
+    })?;
+    Ok(SecretKey::from_bytes(&bytes))
 }
 
 /// Load a persisted 32-byte Ed25519 Iroh secret key from `<state_dir>/iroh-secret.key` or
@@ -2039,6 +2622,7 @@ struct DaemonRuntimeState {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum DaemonKilnSocketRequest {
     PoolStatus,
+    ProbePeers,
     LinkCreate {
         member_id: String,
         device_key: String,
@@ -2057,6 +2641,8 @@ enum DaemonKilnSocketRequest {
         drv_path: String,
         #[serde(default)]
         nar_input_bytes: Vec<u8>,
+        #[serde(default)]
+        include_nar_bytes: bool,
     },
     Shutdown,
 }
@@ -2070,6 +2656,8 @@ pub struct DaemonBuildDispatchReport {
     pub blake3_digest: String,
     pub verified_builders: Vec<String>,
     pub nar_bytes_len: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nar_bytes: Option<Vec<u8>>,
 }
 
 /// Request schema for `mantle-p2p-hook` Unix-socket RPC (`"op"` tag).
@@ -2304,7 +2892,12 @@ impl DaemonShared {
                 }
                 self.config.trusted_builder_keys.contains(&entry.builder_id)
                     || entry.endpoint_id.is_some_and(|ep| {
-                        self.config.trusted_builder_keys.contains(&ep.to_string())
+                        let ep_hex = ep.to_string();
+                        self.config.trusted_builder_keys.contains(&ep_hex)
+                            || self
+                                .config
+                                .trusted_builder_keys
+                                .contains(&format!("iroh://{ep_hex}"))
                     })
             })
             .filter_map(|entry| {
@@ -2357,77 +2950,82 @@ impl DaemonShared {
         }
     }
 
+    async fn build_pool_status_json(&self, now_secs: u64) -> serde_json::Value {
+        let quarantined = self.all_quarantined_set().await;
+        let (builder_id, owner_id, lending_cap, credit_ledger, kiln_active_codes) = {
+            let state = self.pool_state.lock().await;
+            let snap = state.status_snapshot();
+            let active = state.enrollment().active_code_count(now_secs);
+            (
+                snap.builder_id,
+                snap.owner_id,
+                snap.lending_cap,
+                snap.credit_ledger,
+                active,
+            )
+        };
+        let (active_peers, hook_active_codes) = {
+            let guard = self.runtime.lock().await;
+            let peers: Vec<serde_json::Value> = guard
+                .peers
+                .values()
+                .map(|peer| {
+                    let ep_str = peer
+                        .endpoint_id
+                        .map(|ep| ep.to_string())
+                        .unwrap_or_else(|| peer.builder_uri.clone());
+                    serde_json::json!({
+                        "builder_id": peer.builder_id,
+                        "owner_id": peer.owner_id,
+                        "endpoint_id": ep_str,
+                        "quarantined": quarantined.contains(&peer.builder_id),
+                        "reachable": peer.reachable,
+                    })
+                })
+                .collect();
+            let hook_active = guard
+                .hook_link_codes
+                .values()
+                .filter(|rec| {
+                    !rec.revoked && rec.redeemed_by.is_none() && now_secs <= rec.expires_at_unix
+                })
+                .count();
+            (peers, hook_active)
+        };
+        let listen_addrs: Vec<String> = self
+            .endpoint
+            .bound_sockets()
+            .into_iter()
+            .map(|sock| sock.to_string())
+            .collect();
+        let quarantined_builders: Vec<String> = quarantined.into_iter().collect();
+        serde_json::json!({
+            "kind": "pool_status",
+            "builder_id": builder_id,
+            "owner_id": owner_id,
+            "endpoint_id": self.endpoint.id().to_string(),
+            "listen_addrs": listen_addrs,
+            "executor": self.config.executor_kind.as_str(),
+            "active_peers": active_peers,
+            "quarantined_builders": quarantined_builders,
+            "lending_cap": {
+                "cpus": lending_cap.cpus,
+                "memory_mib": lending_cap.memory_mib,
+                "max_jobs": lending_cap.max_jobs,
+                "systemd_cpu_quota_percent": lending_cap.systemd_cpu_quota_percent,
+            },
+            "credit_ledger": credit_ledger,
+            "active_link_codes": kiln_active_codes.saturating_add(hook_active_codes),
+        })
+    }
+
     async fn handle_kiln_request(&self, req: DaemonKilnSocketRequest) -> serde_json::Value {
         let now_secs = self.clock.now_secs();
         match req {
-            DaemonKilnSocketRequest::PoolStatus => {
-                let quarantined = self.all_quarantined_set().await;
-                let (builder_id, owner_id, lending_cap, credit_ledger, kiln_active_codes) = {
-                    let state = self.pool_state.lock().await;
-                    let snap = state.status_snapshot();
-                    let active = state.enrollment().active_code_count(now_secs);
-                    (
-                        snap.builder_id,
-                        snap.owner_id,
-                        snap.lending_cap,
-                        snap.credit_ledger,
-                        active,
-                    )
-                };
-                let (active_peers, hook_active_codes) = {
-                    let guard = self.runtime.lock().await;
-                    let peers: Vec<serde_json::Value> = guard
-                        .peers
-                        .values()
-                        .map(|peer| {
-                            let ep_str = peer
-                                .endpoint_id
-                                .map(|ep| ep.to_string())
-                                .unwrap_or_else(|| peer.builder_uri.clone());
-                            serde_json::json!({
-                                "builder_id": peer.builder_id,
-                                "owner_id": peer.owner_id,
-                                "endpoint_id": ep_str,
-                                "quarantined": quarantined.contains(&peer.builder_id),
-                                "reachable": peer.reachable,
-                            })
-                        })
-                        .collect();
-                    let hook_active = guard
-                        .hook_link_codes
-                        .values()
-                        .filter(|rec| {
-                            !rec.revoked
-                                && rec.redeemed_by.is_none()
-                                && now_secs <= rec.expires_at_unix
-                        })
-                        .count();
-                    (peers, hook_active)
-                };
-                let listen_addrs: Vec<String> = self
-                    .endpoint
-                    .bound_sockets()
-                    .into_iter()
-                    .map(|sock| sock.to_string())
-                    .collect();
-                let quarantined_builders: Vec<String> = quarantined.into_iter().collect();
-                serde_json::json!({
-                    "kind": "pool_status",
-                    "builder_id": builder_id,
-                    "owner_id": owner_id,
-                    "endpoint_id": self.endpoint.id().to_string(),
-                    "listen_addrs": listen_addrs,
-                    "active_peers": active_peers,
-                    "quarantined_builders": quarantined_builders,
-                    "lending_cap": {
-                        "cpus": lending_cap.cpus,
-                        "memory_mib": lending_cap.memory_mib,
-                        "max_jobs": lending_cap.max_jobs,
-                        "systemd_cpu_quota_percent": lending_cap.systemd_cpu_quota_percent,
-                    },
-                    "credit_ledger": credit_ledger,
-                    "active_link_codes": kiln_active_codes.saturating_add(hook_active_codes),
-                })
+            DaemonKilnSocketRequest::PoolStatus => self.build_pool_status_json(now_secs).await,
+            DaemonKilnSocketRequest::ProbePeers => {
+                let _ = self.probe_peers().await;
+                self.build_pool_status_json(self.clock.now_secs()).await
             }
             DaemonKilnSocketRequest::QuarantineList => {
                 let quarantined_builders: Vec<String> =
@@ -2535,9 +3133,15 @@ impl DaemonShared {
                 drv_hash,
                 drv_path,
                 nar_input_bytes,
+                include_nar_bytes,
             } => {
-                self.handle_kiln_build_dispatch(&drv_hash, &drv_path, &nar_input_bytes)
-                    .await
+                self.handle_kiln_build_dispatch(
+                    &drv_hash,
+                    &drv_path,
+                    &nar_input_bytes,
+                    include_nar_bytes,
+                )
+                .await
             }
             DaemonKilnSocketRequest::Shutdown => {
                 self.shutdown_flag.store(true, Ordering::Release);
@@ -2555,9 +3159,14 @@ impl DaemonShared {
         drv_hash: &str,
         drv_path: &str,
         nar_input_bytes: &[u8],
+        include_nar_bytes: bool,
     ) -> serde_json::Value {
         let resolved_hash = if drv_hash.is_empty() {
-            blake3_hash_hex(drv_path.as_bytes())
+            if !nar_input_bytes.is_empty() {
+                blake3_hash_hex(nar_input_bytes)
+            } else {
+                blake3_hash_hex(drv_path.as_bytes())
+            }
         } else {
             drv_hash.to_owned()
         };
@@ -2594,15 +3203,23 @@ impl DaemonShared {
                     let members: Vec<String> =
                         candidates.iter().map(|p| p.owner_id.clone()).collect();
                     self.sync_coordinator_into_pool_state(members).await;
-                    serde_json::json!({
+                    let nar_bytes_len = res.artifact.nar_bytes.len();
+                    let mut obj = serde_json::json!({
                         "kind": "build_dispatched",
                         "drv_hash": resolved_hash,
                         "drv_path": drv_path,
                         "output_path": res.artifact.output_path,
                         "blake3_digest": res.blake3_digest,
                         "verified_builders": res.verified_builders,
-                        "nar_bytes_len": res.artifact.nar_bytes.len(),
-                    })
+                        "nar_bytes_len": nar_bytes_len,
+                    });
+                    if include_nar_bytes && let Some(map) = obj.as_object_mut() {
+                        map.insert(
+                            "nar_bytes".to_owned(),
+                            serde_json::json!(res.artifact.nar_bytes),
+                        );
+                    }
+                    obj
                 }
                 Err(P2pPoolError::EquivocationDetected {
                     builder_a,
@@ -2681,15 +3298,23 @@ impl DaemonShared {
                         let req_owner = state.owner_id().to_owned();
                         state.record_completed_build(&req_owner, &peer.owner_id, 1, 1_000);
                     }
-                    serde_json::json!({
+                    let nar_bytes_len = artifact.nar_bytes.len();
+                    let mut obj = serde_json::json!({
                         "kind": "build_dispatched",
                         "drv_hash": resolved_hash,
                         "drv_path": drv_path,
                         "output_path": artifact.output_path,
                         "blake3_digest": artifact.blake3_digest,
                         "verified_builders": vec![peer.builder_id.clone()],
-                        "nar_bytes_len": artifact.nar_bytes.len(),
-                    })
+                        "nar_bytes_len": nar_bytes_len,
+                    });
+                    if include_nar_bytes && let Some(map) = obj.as_object_mut() {
+                        map.insert(
+                            "nar_bytes".to_owned(),
+                            serde_json::json!(artifact.nar_bytes),
+                        );
+                    }
+                    obj
                 }
                 Err(err) => serde_json::json!({
                     "kind": "error",
@@ -2781,6 +3406,7 @@ impl DaemonShared {
                         "pool": self.config.pool,
                         "relay": self.config.relay_url,
                         "admission_mode": self.config.admission_mode.as_str(),
+                        "executor": self.config.executor_kind.as_str(),
                         "quorum_min_builders": self.config.quorum_min_builders,
                         "trusted_builder_keys": self.config.trusted_builder_keys.iter().cloned().collect::<Vec<_>>(),
                         "lend": lend_json,
@@ -3448,11 +4074,24 @@ impl P2pPoolDaemonHandle {
     }
 }
 
-/// Start a live Iroh QUIC + Unix-socket P2P Builder Pool daemon backed by [`NixStoreBuildExecutor`].
+/// Start a live Iroh QUIC + Unix-socket P2P Builder Pool daemon using the configured executor
+/// (`--executor auto|mantle|nix`, defaulting to [`HybridBuildExecutor`]).
 pub async fn start_p2p_pool_daemon(
     config: P2pPoolDaemonConfig,
 ) -> Result<P2pPoolDaemonHandle, P2pPoolError> {
-    start_p2p_pool_daemon_with_executor(config, Arc::new(NixStoreBuildExecutor::new())).await
+    let executor: Arc<dyn NarBuildExecutor> = match config.executor_kind {
+        P2pPoolExecutorKind::Auto => Arc::new(HybridBuildExecutor::new(
+            MantleBuildExecutor::new().with_binary(&config.mantle_bin),
+            NixStoreBuildExecutor::new().with_binary(&config.nix_store_bin),
+        )),
+        P2pPoolExecutorKind::Mantle => {
+            Arc::new(MantleBuildExecutor::new().with_binary(&config.mantle_bin))
+        }
+        P2pPoolExecutorKind::Nix => {
+            Arc::new(NixStoreBuildExecutor::new().with_binary(&config.nix_store_bin))
+        }
+    };
+    start_p2p_pool_daemon_with_executor(config, executor).await
 }
 
 /// Start a live Iroh QUIC + Unix-socket P2P Builder Pool daemon with an explicit [`NarBuildExecutor`].
@@ -3462,7 +4101,10 @@ pub async fn start_p2p_pool_daemon_with_executor(
 ) -> Result<P2pPoolDaemonHandle, P2pPoolError> {
     config.validate().map_err(P2pPoolError::InvalidRequest)?;
     let lending_cap = config.effective_lending_cap()?;
-    let secret_key = load_or_create_iroh_secret_key(config.state_dir.as_deref())?;
+    let secret_key = match config.iroh_secret_key.as_deref() {
+        Some(key_path) => load_iroh_secret_key_readonly(key_path)?,
+        None => load_or_create_iroh_secret_key(config.state_dir.as_deref())?,
+    };
 
     let parsed_relay = match &config.relay_url {
         Some(raw) => Some(raw.parse::<RelayUrl>().map_err(|err| {
@@ -3526,14 +4168,22 @@ pub async fn start_p2p_pool_daemon_with_executor(
                     peers_path.display()
                 ))
             })?;
-            if ep_id == local_endpoint_id {
+            if ep_id == local_endpoint_id || peer.host == builder_id {
                 continue;
             }
+            let resolved_port =
+                peer.pool_port
+                    .or(config.peer_port)
+                    .unwrap_or(if config.listen_port != 0 {
+                        config.listen_port
+                    } else {
+                        peer.iroh_port
+                    });
             let direct_addr = peer
                 .address
                 .parse::<IpAddr>()
                 .ok()
-                .map(|ip| SocketAddr::new(ip, peer.iroh_port));
+                .map(|ip| SocketAddr::new(ip, resolved_port));
             let target = build_peer_dial_target(ep_id, direct_addr, parsed_relay.as_ref());
             let mut systems = BTreeSet::new();
             let mut features = BTreeSet::new();
@@ -3582,7 +4232,9 @@ pub async fn start_p2p_pool_daemon_with_executor(
 
     // Apply `--peer=<endpoint_id>@<ip>:<port>` CLI overrides, skipping self.
     for spec in &config.peers {
-        if spec.endpoint_id == local_endpoint_id {
+        if spec.endpoint_id == local_endpoint_id
+            || spec.builder_id.as_deref() == Some(builder_id.as_str())
+        {
             continue;
         }
         let ep_str = spec.endpoint_id.to_string();
@@ -3901,5 +4553,203 @@ mod tests {
                 LendingCapError::JobsExceedCpus
             ))
         ));
+    }
+
+    #[test]
+    fn load_iroh_secret_key_readonly_supports_64_hex_and_32_raw_without_mutation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let raw_bytes: [u8; 32] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba,
+            0xdc, 0xfe, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+            0x66, 0x77, 0x88, 0x99,
+        ];
+        let expected_id = SecretKey::from_bytes(&raw_bytes).public();
+
+        let hex_str: String = raw_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let hex_path = tmp.path().join("cas-iroh-secret.key");
+        let hex_with_ws = format!("  {hex_str}\n");
+        std::fs::write(&hex_path, &hex_with_ws)?;
+        std::fs::set_permissions(&hex_path, std::fs::Permissions::from_mode(0o400))?;
+
+        let loaded_hex = load_iroh_secret_key_readonly(&hex_path)?;
+        assert_eq!(loaded_hex.public(), expected_id);
+        // Verify read-only: file contents and permissions untouched.
+        assert_eq!(std::fs::read_to_string(&hex_path)?, hex_with_ws);
+        assert_eq!(
+            std::fs::metadata(&hex_path)?.permissions().mode() & 0o777,
+            0o400
+        );
+
+        let raw_path = tmp.path().join("raw-iroh-secret.key");
+        std::fs::write(&raw_path, raw_bytes)?;
+        let loaded_raw = load_iroh_secret_key_readonly(&raw_path)?;
+        assert_eq!(loaded_raw.public(), expected_id);
+
+        // Fail-closed on invalid length, invalid hex, non-UTF-8 non-32-byte, and missing file.
+        let bad_len = tmp.path().join("bad-len.key");
+        std::fs::write(&bad_len, "abcd")?;
+        assert!(load_iroh_secret_key_readonly(&bad_len).is_err());
+
+        let bad_hex = tmp.path().join("bad-hex.key");
+        std::fs::write(&bad_hex, "z".repeat(64))?;
+        assert!(load_iroh_secret_key_readonly(&bad_hex).is_err());
+
+        let bad_bin = tmp.path().join("bad-bin.key");
+        std::fs::write(&bad_bin, [0xffu8; 31])?;
+        assert!(load_iroh_secret_key_readonly(&bad_bin).is_err());
+
+        assert!(load_iroh_secret_key_readonly(&tmp.path().join("missing.key")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_nar_encoder_is_deterministic_across_trees_and_enforces_bounds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir()?;
+        let tree_a = tmp.path().join("tree-a");
+        let tree_b = tmp.path().join("tree-b");
+
+        // Build tree_a in one order.
+        std::fs::create_dir_all(tree_a.join("bin"))?;
+        std::fs::create_dir_all(tree_a.join("share/doc"))?;
+        std::fs::write(tree_a.join("share/doc/readme.txt"), b"deterministic-nar\n")?;
+        std::fs::write(tree_a.join("bin/tool"), b"#!/bin/sh\necho ok\n")?;
+        std::fs::set_permissions(
+            tree_a.join("bin/tool"),
+            std::fs::Permissions::from_mode(0o755),
+        )?;
+        symlink("share/doc/readme.txt", tree_a.join("README"))?;
+
+        // Build tree_b in reverse insertion order.
+        std::fs::create_dir_all(tree_b.join("share/doc"))?;
+        symlink("share/doc/readme.txt", tree_b.join("README"))?;
+        std::fs::create_dir_all(tree_b.join("bin"))?;
+        std::fs::write(tree_b.join("bin/tool"), b"#!/bin/sh\necho ok\n")?;
+        std::fs::set_permissions(
+            tree_b.join("bin/tool"),
+            std::fs::Permissions::from_mode(0o755),
+        )?;
+        std::fs::write(tree_b.join("share/doc/readme.txt"), b"deterministic-nar\n")?;
+
+        let nar_a = encode_canonical_nar(&tree_a, DEFAULT_MAX_P2P_POOL_FRAME_BYTES)?;
+        let nar_b = encode_canonical_nar(&tree_b, DEFAULT_MAX_P2P_POOL_FRAME_BYTES)?;
+        assert_eq!(nar_a, nar_b);
+        assert_eq!(blake3_hash_hex(&nar_a), blake3_hash_hex(&nar_b));
+        assert!(starts_with_nix_nar_magic(&nar_a));
+
+        // Changing executable bit changes canonical NAR output.
+        std::fs::set_permissions(
+            tree_b.join("bin/tool"),
+            std::fs::Permissions::from_mode(0o644),
+        )?;
+        let nar_non_exec = encode_canonical_nar(&tree_b, DEFAULT_MAX_P2P_POOL_FRAME_BYTES)?;
+        assert_ne!(nar_a, nar_non_exec);
+
+        // Enforce strict max_bytes bound fail-closed.
+        assert!(matches!(
+            encode_canonical_nar(&tree_a, 32),
+            Err(P2pPoolError::FrameTooLarge { .. })
+        ));
+
+        // Differential check against `nix-store --dump` when available on host.
+        if let Ok(output) = Command::new("nix-store")
+            .arg("--dump")
+            .arg(&tree_a)
+            .output()
+            && output.status.success()
+        {
+            assert_eq!(
+                nar_a, output.stdout,
+                "canonical NAR encoder must match nix-store --dump bit-for-bit"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mantle_and_hybrid_executors_build_and_route_without_nix_store()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let fake_mantle = tmp.path().join("fake-mantle.sh");
+        let work_log = tmp.path().join("mantle-work.log");
+        let script = format!(
+            "#!/bin/sh\nset -eu\nstate_dir=\"$2\"\nstore_dir=\"$4\"\nncl_file=\"$7\"\n[ -d \"$state_dir\" ]\n[ -d \"$store_dir\" ]\necho \"$store_dir\" >> \"{}\"\nout_dir=\"$store_dir/177gxi892srzvsxabwhi5c1cgvjh4l6r-demo\"\nmkdir -p \"$out_dir/bin\"\ncat \"$ncl_file\" > \"$out_dir/source.ncl\"\nprintf '#!/bin/sh\\necho hi\\n' > \"$out_dir/bin/hello\"\nchmod 0755 \"$out_dir/bin/hello\"\nchmod 0555 \"$out_dir/bin\"\nchmod 0555 \"$out_dir\"\nprintf '{{\"schema\":\"crunch-build-report-v1\",\"outcomes\":[{{\"outputs\":[{{\"name\":\"out\",\"path\":\"%s\",\"artifact_attestation\":{{\"logical_path\":\"/mantle/store/177gxi892srzvsxabwhi5c1cgvjh4l6r-demo\"}}}}]}}]}}\\n' \"$out_dir\"\n",
+            work_log.display()
+        );
+        std::fs::write(&fake_mantle, script)?;
+        std::fs::set_permissions(&fake_mantle, std::fs::Permissions::from_mode(0o755))?;
+
+        let fake_nix = tmp.path().join("fake-nix-store.sh");
+        let nix_script = "#!/bin/sh\nset -eu\ncase \"$1\" in\n  --import) cat >/dev/null; echo '/nix/store/aaaa-in' ;;\n  --realise) echo '/nix/store/bbbb-out' ;;\n  --export) printf 'NIX-NAR-OUT' ;;\n  *) exit 1 ;;\nesac\n";
+        std::fs::write(&fake_nix, nix_script)?;
+        std::fs::set_permissions(&fake_nix, std::fs::Permissions::from_mode(0o755))?;
+
+        let hybrid = HybridBuildExecutor::new(
+            MantleBuildExecutor::new().with_binary(&fake_mantle),
+            NixStoreBuildExecutor::new().with_binary(&fake_nix),
+        );
+
+        let ncl_body = b"{ name = \"demo\", builder = \"/bin/sh\" }";
+        let built_1 = hybrid.execute_build("hash-1", "demo.ncl", ncl_body).await?;
+        let built_2 = hybrid
+            .execute_build("hash-1", "mantle:demo", ncl_body)
+            .await?;
+        assert_eq!(
+            built_1.output_path,
+            "/mantle/store/177gxi892srzvsxabwhi5c1cgvjh4l6r-demo"
+        );
+        assert_eq!(built_1.nar_bytes, built_2.nar_bytes);
+        assert!(starts_with_nix_nar_magic(&built_1.nar_bytes));
+
+        // Verify isolated temp workspaces (including read-only 0555 outputs) were cleaned up.
+        let recorded_dirs = std::fs::read_to_string(&work_log)?;
+        for line in recorded_dirs.lines() {
+            let store_path = Path::new(line.trim());
+            assert!(
+                !store_path.exists(),
+                "isolated temp store dir should be cleaned up: {}",
+                store_path.display()
+            );
+        }
+
+        // Legacy Nix `.drv` routes to NixStoreBuildExecutor.
+        let built_nix = hybrid
+            .execute_build(
+                "hash-nix",
+                "/nix/store/cccccccccccccccccccccccccccccccc-legacy.drv",
+                b"",
+            )
+            .await?;
+        assert_eq!(built_nix.output_path, "/nix/store/bbbb-out");
+        assert_eq!(built_nix.nar_bytes, b"NIX-NAR-OUT");
+
+        // Real `mantle` binary smoke check when present on host (zero nix-store).
+        if Command::new("mantle").arg("--version").output().is_ok() {
+            let real_hybrid = HybridBuildExecutor::new(
+                MantleBuildExecutor::new(),
+                NixStoreBuildExecutor::new().with_binary("/nonexistent/nix-store"),
+            );
+            let real_ncl = br#"{
+  name = "kiln-p2p-real-mantle-unit",
+  system = "x86_64-linux",
+  builder = "/bin/sh",
+  args = ["-c", "echo 'mantle-p2p-ok' > $out"],
+}"#;
+            let r1 = real_hybrid
+                .execute_build("real-hash", "mantle:real-unit", real_ncl)
+                .await?;
+            let r2 = real_hybrid
+                .execute_build("real-hash", "real-unit.ncl", real_ncl)
+                .await?;
+            assert!(r1.output_path.starts_with("/mantle/store/"));
+            assert_eq!(r1.output_path, r2.output_path);
+            assert_eq!(r1.nar_bytes, r2.nar_bytes);
+            assert!(starts_with_nix_nar_magic(&r1.nar_bytes));
+        }
+
+        Ok(())
     }
 }
