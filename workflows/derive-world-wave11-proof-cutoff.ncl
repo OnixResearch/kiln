@@ -38,7 +38,7 @@ let kamacite_cert_cmd =
   "%{prelude} if (cd \"$KAMACITE_DIR\" && run_logged \"$OUT_ROOT/arm-kamacite-cert.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p kamacite-core -p kamacite-cli) && grep -q 'test result: ok\\.' \"$OUT_ROOT/arm-kamacite-cert.log\"; then printf 'SEMANTIC_CUTOFF_PROOF=PASS\\n' > \"$OUT_ROOT/SEMANTIC_CUTOFF_PROOF.txt\"; else printf 'SEMANTIC_CUTOFF_PROOF=FAIL\\n' > \"$OUT_ROOT/SEMANTIC_CUTOFF_PROOF.txt\"; fi; cat \"$OUT_ROOT/SEMANTIC_CUTOFF_PROOF.txt\""
 in
 let vermilion_zero_z3_cmd =
-  "%{prelude} (cd \"$VERMILION_DIR\" && run_logged \"$OUT_ROOT/arm-vermilion-zero-z3.log\" nix build \"$VERMILION_DIR#vermilion\" --no-link); printf 'ARM_VERMILION_ZERO_Z3=PASS\\n'"
+  "%{prelude} (cd \"$VERMILION_DIR\" && run_logged \"$OUT_ROOT/arm-vermilion-zero-z3.log\" nix build \"$VERMILION_DIR#vermilion\" --no-link --print-out-paths); printf 'ARM_VERMILION_ZERO_Z3=PASS\\n'"
 in
 let octet_drift_cmd =
   "%{prelude} (cd \"$OCTET_DIR\" && run_logged \"$OUT_ROOT/arm-octet-drift.log\" nix develop \"$OCTET_DIR\" --command cargo test --locked -p octet-standards -p octet-architecture-ir); printf 'ARM_OCTET_DRIFT=PASS\\n'"
