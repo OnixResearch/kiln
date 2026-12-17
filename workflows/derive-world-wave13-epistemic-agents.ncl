@@ -27,7 +27,7 @@ let make_merge = S.make_merge in
 let make_condition = S.make_condition in
 let make_verdict_condition = fun id => S.make_verdict_condition id "WAVE13_VERDICT" in
 let prelude =
-  "set -eu; GIT_ROOT=\"${ONIX_GIT_ROOT:-/home/brittonr/git}\"; KILN_DIR=\"$GIT_ROOT/OnixResearch/kiln\"; MNEME_DIR=\"$GIT_ROOT/OnixResearch/mneme\"; MNEME_CORE_DIR=\"$GIT_ROOT/OnixResearch/mneme-core\"; ANIMUS_DIR=\"$GIT_ROOT/animus\"; TILE_DIR=\"$GIT_ROOT/tile\"; OUT_ROOT=\"${DERIVE_WORLD_OUT_ROOT:-/tmp/derive-world}/wave13\"; run_logged() { log=\"$1\"; shift; if ! \"$@\" >\"$log\" 2>&1; then tail -n 80 \"$log\" >&2; exit 1; fi; tail -n 10 \"$log\"; };"
+  "set -eu; GIT_ROOT=\"${ONIX_GIT_ROOT:-/home/brittonr/git}\"; KILN_DIR=\"$GIT_ROOT/OnixResearch/kiln\"; LATTICE_DIR=\"$GIT_ROOT/OnixResearch/lattice\"; MNEME_DIR=\"$GIT_ROOT/OnixResearch/mneme\"; MNEME_CORE_DIR=\"$GIT_ROOT/OnixResearch/mneme-core\"; ANIMUS_DIR=\"$GIT_ROOT/animus\"; TILE_DIR=\"$GIT_ROOT/tile\"; OUT_ROOT=\"${DERIVE_WORLD_OUT_ROOT:-/tmp/derive-world}/wave13\"; run_logged() { log=\"$1\"; shift; if ! \"$@\" >\"$log\" 2>&1; then tail -n 80 \"$log\" >&2; exit 1; fi; tail -n 10 \"$log\"; };"
 in
 let preflight_cmd =
   "%{prelude} rm -rf \"$OUT_ROOT\"; mkdir -p \"$OUT_ROOT\"; cairn change show derive-world-epistemic-agent-shell --root \"$MNEME_DIR\" > \"$OUT_ROOT/mneme-upstream.json\"; cairn change show derive-world-epistemic-agent-shell --root \"$KILN_DIR\" > \"$OUT_ROOT/kiln-wave13.json\"; printf 'WAVE13_PREFLIGHT=PASS\\n'"
@@ -36,13 +36,13 @@ let mneme_core_datalog_cmd =
   "%{prelude} (cd \"$MNEME_CORE_DIR\" && run_logged \"$OUT_ROOT/arm-mneme-core-datalog.log\" nix develop \"$MNEME_CORE_DIR\" --command cargo test --locked -p mneme-datalog -p mneme-retention -p mneme-recall -p mneme-api); printf 'ARM_MNEME_CORE_DATALOG=PASS\\n'"
 in
 let animus_op_brakes_cmd =
-  "%{prelude} if (cd \"$ANIMUS_DIR\" && run_logged \"$OUT_ROOT/arm-animus-op-brakes.log\" nix develop \"$ANIMUS_DIR\" --command cargo test --locked -p animus-core -p animus-runtime -p animus-std-agent-guardrail) && grep -q 'test result: ok\\.' \"$OUT_ROOT/arm-animus-op-brakes.log\"; then printf 'OP_BRAKE_GUARD=ENFORCED\\n' > \"$OUT_ROOT/OP_BRAKE_GUARD.txt\"; else printf 'OP_BRAKE_GUARD=BYPASSED\\n' > \"$OUT_ROOT/OP_BRAKE_GUARD.txt\"; fi; cat \"$OUT_ROOT/OP_BRAKE_GUARD.txt\""
+  "%{prelude} if (cd \"$ANIMUS_DIR\" && for fd in /proc/self/fd/*; do n=${fd##*/}; case \"$n\" in [012]|*[!0-9]*) ;; *) eval \"exec ${n}>&-\" 2>/dev/null || true ;; esac; done && run_logged \"$OUT_ROOT/arm-animus-op-brakes.log\" nix develop \"$ANIMUS_DIR\" --command cargo test --locked -p animus-core -p animus-runtime -p animus-std-agent-guardrail) && grep -q 'test result: ok\\.' \"$OUT_ROOT/arm-animus-op-brakes.log\"; then printf 'OP_BRAKE_GUARD=ENFORCED\\n' > \"$OUT_ROOT/OP_BRAKE_GUARD.txt\"; else printf 'OP_BRAKE_GUARD=BYPASSED\\n' > \"$OUT_ROOT/OP_BRAKE_GUARD.txt\"; fi; cat \"$OUT_ROOT/OP_BRAKE_GUARD.txt\""
 in
 let mneme_epistemic_diff_cmd =
   "%{prelude} (cd \"$MNEME_DIR\" && run_logged \"$OUT_ROOT/arm-mneme-epistemic.log\" nix develop \"$MNEME_DIR\" --command cargo test --locked -p mneme-cli --lib --bin mneme); printf 'ARM_MNEME_EPISTEMIC=PASS\\n'"
 in
 let tile_deterministic_cmd =
-  "%{prelude} (cd \"$TILE_DIR\" && run_logged \"$OUT_ROOT/arm-tile-sim.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p tile-sim -p tile-hermit -p tile-preserves); printf 'ARM_TILE_SIM=PASS\\n'"
+  "%{prelude} (cd \"$TILE_DIR\" && run_logged \"$OUT_ROOT/arm-tile-sim.log\" env CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=\"-C link-arg=-Wl,--allow-multiple-definition\" nix develop \"$LATTICE_DIR\" --command cargo test --locked -p tile-sim -p tile-hermit -p tile-preserves); printf 'ARM_TILE_SIM=PASS\\n'"
 in
 let verdict_cmd =
   "%{prelude} for f in \"$OUT_ROOT/mneme-upstream.json\" \"$OUT_ROOT/kiln-wave13.json\" \"$OUT_ROOT/arm-mneme-core-datalog.log\" \"$OUT_ROOT/arm-animus-op-brakes.log\" \"$OUT_ROOT/OP_BRAKE_GUARD.txt\" \"$OUT_ROOT/arm-mneme-epistemic.log\" \"$OUT_ROOT/arm-tile-sim.log\"; do test -s \"$f\"; done; grep -q 'OP_BRAKE_GUARD=ENFORCED' \"$OUT_ROOT/OP_BRAKE_GUARD.txt\"; printf 'WAVE13_VERDICT=PASS\\nwave=13\\narms=4/4\\nop_brake_guard=ENFORCED\\n' > \"$OUT_ROOT/WAVE13_VERDICT.txt\"; cat \"$OUT_ROOT/WAVE13_VERDICT.txt\""
