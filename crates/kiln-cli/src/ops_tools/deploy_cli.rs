@@ -100,6 +100,7 @@ pub struct DeployArgs {
     pub ssh_target: Option<String>,
     pub backend: String,
     pub clan_bin: String,
+    pub onix_bin: String,
     pub require_fence: bool,
     pub microvm_gate: bool,
     pub microvm_gate_cmd: Option<String>,
@@ -135,8 +136,10 @@ Options:
   --osc7501                   Emit Rex OSC 7501 status sequences to stderr
   --session ID                Agent session identifier recorded on the Kiln claim
   --ssh-target DEST           Override SSH destination while keeping <host> identity
-  --backend auto|clan|raw     Deploy backend (default: auto)
+  --backend auto|clan|raw|onix
+                              Deploy backend (default: auto)
   --clan-bin PATH             Path or name of clan CLI binary
+  --onix-bin PATH             Path or name of onix CLI binary (default: onix)
   --require-fence             Assert active Kiln claim with positive fence before switching
   --microvm-gate              Run pre-flight kiln microvm-gate before touching live hosts
   --microvm-gate-cmd CMD      Pre-flight closure verification command template
@@ -173,6 +176,9 @@ where
     let default_clan_bin = get_env("CLAN_BIN")
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| String::from("clan"));
+    let default_onix_bin = get_env("ONIX_BIN")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| String::from("onix"));
     let default_receipt_dir = get_env("KILN_DEPLOY_RECEIPT_DIR")
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| String::from(DEFAULT_RECEIPT_DIR));
@@ -205,6 +211,7 @@ where
         ssh_target: None,
         backend: String::from("auto"),
         clan_bin: default_clan_bin,
+        onix_bin: default_onix_bin,
         require_fence: false,
         microvm_gate: false,
         microvm_gate_cmd: None,
@@ -316,9 +323,9 @@ where
             }
             "--backend" => {
                 let v = next_val(arg, idx)?;
-                if !matches!(v.as_str(), "auto" | "clan" | "raw") {
+                if !matches!(v.as_str(), "auto" | "clan" | "raw" | "onix") {
                     return Err(DeployError::new(
-                        format!("invalid --backend {v:?}: expected auto, clan, or raw"),
+                        format!("invalid --backend {v:?}: expected auto, clan, raw, or onix"),
                         2,
                     ));
                 }
@@ -327,6 +334,10 @@ where
             }
             "--clan-bin" => {
                 args.clan_bin = next_val(arg, idx)?;
+                idx = idx.saturating_add(2);
+            }
+            "--onix-bin" => {
+                args.onix_bin = next_val(arg, idx)?;
                 idx = idx.saturating_add(2);
             }
             "--microvm-gate-cmd" => {
@@ -367,15 +378,18 @@ where
                         "--session" => args.session = val.to_owned(),
                         "--ssh-target" => args.ssh_target = Some(val.to_owned()),
                         "--backend" => {
-                            if !matches!(val, "auto" | "clan" | "raw") {
+                            if !matches!(val, "auto" | "clan" | "raw" | "onix") {
                                 return Err(DeployError::new(
-                                    format!("invalid --backend {val:?}: expected auto, clan, or raw"),
+                                    format!(
+                                        "invalid --backend {val:?}: expected auto, clan, raw, or onix"
+                                    ),
                                     2,
                                 ));
                             }
                             args.backend = val.to_owned();
                         }
                         "--clan-bin" => args.clan_bin = val.to_owned(),
+                        "--onix-bin" => args.onix_bin = val.to_owned(),
                         "--microvm-gate-cmd" => args.microvm_gate_cmd = Some(val.to_owned()),
                         "--receipt-dir" => args.receipt_dir = val.to_owned(),
                         "--fleet-hosts" => args.fleet_hosts = Some(val.to_owned()),

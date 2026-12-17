@@ -307,6 +307,11 @@ fn handle_http_conn(
 struct FakeRunner {
     build_rc: i32,
     build_stdout: String,
+    copy_rc: i32,
+    copy_stderr: String,
+    onix_rc: i32,
+    onix_stdout: String,
+    onix_stderr: String,
     prev_gen: String,
     pre_failed: Vec<String>,
     post_failed: Vec<String>,
@@ -328,6 +333,11 @@ impl FakeRunner {
         Self {
             build_rc: 0,
             build_stdout: String::from("/nix/store/new-gen-nixos-system-britton-desktop\n"),
+            copy_rc: 0,
+            copy_stderr: String::new(),
+            onix_rc: 0,
+            onix_stdout: String::from("activated OnixOS generation\n"),
+            onix_stderr: String::new(),
             prev_gen: String::from("/nix/store/prev-gen-nixos-system-britton-desktop"),
             pre_failed: Vec::new(),
             post_failed: Vec::new(),
@@ -370,9 +380,16 @@ impl CommandRunner for FakeRunner {
         }
         if first == "nix" && cmd.get(1).map(String::as_str) == Some("copy") {
             return CmdResult {
-                code: 0,
+                code: self.copy_rc,
                 stdout: String::new(),
-                stderr: String::new(),
+                stderr: self.copy_stderr.clone(),
+            };
+        }
+        if cmd.get(1).map(String::as_str) == Some("deploy") {
+            return CmdResult {
+                code: self.onix_rc,
+                stdout: self.onix_stdout.clone(),
+                stderr: self.onix_stderr.clone(),
             };
         }
         if first == "ssh" {
@@ -1413,5 +1430,492 @@ fn suicide_lint_blocks_switch_and_respects_allow_session_restart_override() -> R
         .lock()
         .map_err(|_| String::from("lock poisoned"))?;
     assert_eq!(guard.release_requests.len(), 2);
+    Ok(())
+}
+
+fn add_onixos_inventory(repo: &str) -> Result<PathBuf, String> {
+    let inv = Path::new(repo).join("onixos").join("inventory.ncl");
+    if let Some(parent) = inv.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir onixos: {e}"))?;
+    }
+    fs::write(&inv, "{ machines = {} }\n").map_err(|e| format!("write inventory.ncl: {e}"))?;
+    let add = Command::new("git")
+        .args(["-C", repo, "add", "onixos/inventory.ncl"])
+        .output()
+        .map_err(|e| format!("git add inventory.ncl: {e}"))?;
+    if !add.status.success() {
+        return Err(format!(
+            "git add failed: {}",
+            String::from_utf8_lossy(&add.stderr)
+        ));
+    }
+    let commit = Command::new("git")
+        .args(["-C", repo, "commit", "-m", "add onixos inventory"])
+        .output()
+        .map_err(|e| format!("git commit inventory.ncl: {e}"))?;
+    if !commit.status.success() {
+        return Err(format!(
+            "git commit failed: {}",
+            String::from_utf8_lossy(&commit.stderr)
+        ));
+    }
+    Ok(inv)
+}
+
+#[test]
+fn onix_backend_dry_run_plan_and_cmd_args_with_and_without_ssh_target() -> Result<(), String> {
+    let td = TempDir::new("onix-dry-run")?;
+    let repo = make_temp_git_repo(&td.0, "main", false)?;
+    let inv = add_onixos_inventory(&repo)?;
+    let inv_str = inv.to_string_lossy().into_owned();
+
+    // Direct command builder checks
+    assert_eq!(
+        build_onix_deploy_cmd(&repo, "spark-1", "/usr/bin/onix", None),
+        vec![
+            String::from("/usr/bin/onix"),
+            String::from("deploy"),
+            String::from("--inventory"),
+            inv_str.clone(),
+            String::from("-y"),
+            String::from("spark-1"),
+        ]
+    );
+    assert_eq!(
+        build_onix_deploy_cmd(&repo, "spark-1", "/usr/bin/onix", Some("root@10.0.0.9")),
+        vec![
+            String::from("/usr/bin/onix"),
+            String::from("deploy"),
+            String::from("--inventory"),
+            inv_str.clone(),
+            String::from("-y"),
+            String::from("--target-host"),
+            String::from("root@10.0.0.9"),
+            String::from("spark-1"),
+        ]
+    );
+
+    // Help text advertises auto|clan|raw|onix and --onix-bin
+    let help = deploy_cli::parse_args_with_env(&[String::from("--help")], |_| None)
+        .map_err(|e| e.message)?;
+    let ParseOutcome::Help(help_text) = help else {
+        return Err(String::from("expected help outcome"));
+    };
+    assert!(help_text.contains("auto|clan|raw|onix"));
+    assert!(help_text.contains("--onix-bin"));
+
+    let which_onix = |bin: &str| {
+        if bin == "onix" || bin == "/opt/bin/onix" {
+            Some(PathBuf::from("/opt/bin/onix"))
+        } else {
+            None
+        }
+    };
+    let denv = make_env(&which_onix);
+    let mut runner = FakeRunner::new();
+
+    // Without --ssh-target
+    let mut out1 = Vec::new();
+    let mut err1 = Vec::new();
+    let rc1 = run_with_env(
+        &[
+            String::from("spark-1"),
+            String::from("--repo"),
+            repo.clone(),
+            String::from("--backend"),
+            String::from("onix"),
+            String::from("--dry-run"),
+        ],
+        &mut runner,
+        &mut out1,
+        &mut err1,
+        &denv,
+    );
+    assert_eq!(rc1, 0, "stderr: {}", String::from_utf8_lossy(&err1));
+    let plan1 = String::from_utf8_lossy(&out1);
+    assert!(plan1.contains("DRY-RUN DEPLOY PLAN for host=spark-1 (backend=onix)"));
+    assert!(plan1.contains("pre-switch suicide lint via"));
+    assert!(plan1.contains("capture PREV_GEN & baseline failed units"));
+    assert!(plan1.contains(&format!(
+        "onix deploy (build + transfer + activate): /opt/bin/onix deploy --inventory {inv_str} -y spark-1"
+    )));
+    assert!(!plan1.contains("--target-host"));
+    assert!(!plan1.contains("nix-env -p /nix/var/nix/profiles/system"));
+    assert!(plan1.contains("smoke via"));
+
+    // With --ssh-target and explicit --onix-bin
+    let mut out2 = Vec::new();
+    let mut err2 = Vec::new();
+    let rc2 = run_with_env(
+        &[
+            String::from("spark-1"),
+            String::from("--repo"),
+            repo,
+            String::from("--backend=onix"),
+            String::from("--onix-bin=/opt/bin/onix"),
+            String::from("--ssh-target"),
+            String::from("root@10.0.0.9"),
+            String::from("--dry-run"),
+        ],
+        &mut runner,
+        &mut out2,
+        &mut err2,
+        &denv,
+    );
+    assert_eq!(rc2, 0, "stderr: {}", String::from_utf8_lossy(&err2));
+    let plan2 = String::from_utf8_lossy(&out2);
+    assert!(plan2.contains(&format!(
+        "onix deploy (build + transfer + activate): /opt/bin/onix deploy --inventory {inv_str} -y --target-host root@10.0.0.9 spark-1"
+    )));
+    assert!(plan2.contains("ssh -o BatchMode=yes root@10.0.0.9 sh -s"));
+    Ok(())
+}
+
+#[test]
+fn onix_backend_live_execution_preserves_claim_lint_smoke_and_receipt_lifecycle()
+-> Result<(), String> {
+    let td = TempDir::new("onix-live")?;
+    let repo = make_temp_git_repo(&td.0, "main", false)?;
+    let inv = add_onixos_inventory(&repo)?;
+    let receipt_dir = td.0.join("receipts");
+
+    let mut initial = MockKilnState::new();
+    initial.enable_control_plane = true;
+    let srv = MockKilnServer::start(initial)?;
+
+    let which_onix = |bin: &str| {
+        if bin == "onix" {
+            Some(PathBuf::from("/usr/local/bin/onix"))
+        } else {
+            None
+        }
+    };
+    let denv = make_env(&which_onix);
+
+    let mut runner = FakeRunner::new();
+    runner.prev_gen = String::from("/var/lib/onixos/generations/41");
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let rc = run_with_env(
+        &[
+            String::from("spark-1"),
+            String::from("--repo"),
+            repo.clone(),
+            String::from("--backend"),
+            String::from("onix"),
+            String::from("--ssh-target"),
+            String::from("root@10.0.0.9"),
+            String::from("--claims-url"),
+            srv.url.clone(),
+            String::from("--receipt-dir"),
+            receipt_dir.to_string_lossy().into_owned(),
+        ],
+        &mut runner,
+        &mut out,
+        &mut err,
+        &denv,
+    );
+    assert_eq!(rc, 0, "stderr: {}", String::from_utf8_lossy(&err));
+
+    let out_str = String::from_utf8_lossy(&out);
+    assert!(out_str.contains("CLAIMED spark-1 system"));
+    assert!(out_str.contains("PAUSED spark-1"));
+    assert!(out_str.contains("PREV_GEN /var/lib/onixos/generations/41"));
+    assert!(out_str.contains("activated OnixOS generation"));
+    assert!(out_str.contains("ALL CHECKS PASSED"));
+    assert!(out_str.contains("RESUMED spark-1"));
+    assert!(out_str.contains("RECEIPT "));
+    assert!(out_str.contains("RELEASED spark-1 system"));
+
+    // Verify exact ordering: suicide lint -> prev_gen -> onix deploy -> smoke
+    let lint_idx = runner
+        .calls
+        .iter()
+        .position(|(cmd, inp)| {
+            cmd.first().map(String::as_str) == Some("ssh")
+                && inp
+                    .as_deref()
+                    .is_some_and(|s| s.contains("SUICIDE_LINT_FAIL:"))
+        })
+        .ok_or_else(|| String::from("missing pre-switch suicide lint call"))?;
+    let prev_idx = runner
+        .calls
+        .iter()
+        .position(|(cmd, inp)| {
+            cmd.first().map(String::as_str) == Some("ssh")
+                && inp.as_deref().is_some_and(|s| s.contains("PRE_FAILED:"))
+        })
+        .ok_or_else(|| String::from("missing prev_gen call"))?;
+    let deploy_idx = runner
+        .calls
+        .iter()
+        .position(|(cmd, _)| {
+            cmd == &[
+                String::from("/usr/local/bin/onix"),
+                String::from("deploy"),
+                String::from("--inventory"),
+                inv.to_string_lossy().into_owned(),
+                String::from("-y"),
+                String::from("--target-host"),
+                String::from("root@10.0.0.9"),
+                String::from("spark-1"),
+            ]
+        })
+        .ok_or_else(|| format!("missing onix deploy call in {:?}", runner.calls))?;
+    let smoke_idx = runner
+        .calls
+        .iter()
+        .position(|(cmd, inp)| {
+            cmd.first().map(String::as_str) == Some("ssh")
+                && inp
+                    .as_deref()
+                    .is_some_and(|s| s.contains("systemctl --failed") && !s.contains("PRE_FAILED:"))
+        })
+        .ok_or_else(|| String::from("missing smoke call"))?;
+    assert!(lint_idx < prev_idx);
+    assert!(prev_idx < deploy_idx);
+    assert!(deploy_idx < smoke_idx);
+
+    // Ensure no NixOS nix-env/switch-to-configuration calls were made
+    let ran_nix_cmd = runner.calls.iter().any(|(cmd, inp)| {
+        cmd.first().map(String::as_str) == Some("nix")
+            || inp
+                .as_deref()
+                .is_some_and(|s| s.contains("switch-to-configuration"))
+    });
+    assert!(!ran_nix_cmd, "onix backend must not run nix or switch-to-configuration");
+
+    // Verify receipt was written with OnixOS prev_gen
+    let receipt_entries: Vec<PathBuf> = fs::read_dir(&receipt_dir)
+        .map_err(|e| format!("read_dir receipts: {e}"))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(receipt_entries.len(), 1);
+    let receipt_path = receipt_entries
+        .first()
+        .ok_or_else(|| String::from("missing receipt file"))?;
+    let receipt_json: Value = serde_json::from_str(
+        &fs::read_to_string(receipt_path).map_err(|e| format!("read receipt: {e}"))?,
+    )
+    .map_err(|e| format!("parse receipt: {e}"))?;
+    assert_eq!(
+        receipt_json.get("host").and_then(Value::as_str),
+        Some("spark-1")
+    );
+    assert_eq!(
+        receipt_json.get("prev_gen").and_then(Value::as_str),
+        Some("/var/lib/onixos/generations/41")
+    );
+    assert_eq!(
+        receipt_json.get("smoke_passed").and_then(Value::as_bool),
+        Some(true)
+    );
+
+    // Verify Kiln claim lifecycle
+    let guard = srv
+        .state
+        .0
+        .lock()
+        .map_err(|_| String::from("lock poisoned"))?;
+    assert_eq!(guard.acquire_requests.len(), 1);
+    assert_eq!(guard.pause_requests, vec!["spark-1"]);
+    assert_eq!(guard.resume_requests, vec!["spark-1"]);
+    assert_eq!(guard.release_requests.len(), 1);
+    drop(guard);
+
+    // Verify suicide lint failure blocks onix deploy and releases claim
+    let mut lint_fail_runner = FakeRunner::new();
+    lint_fail_runner.lint_rc = 1;
+    let mut out_lf = Vec::new();
+    let mut err_lf = Vec::new();
+    let rc_lf = run_with_env(
+        &[
+            String::from("spark-1"),
+            String::from("--repo"),
+            repo,
+            String::from("--backend"),
+            String::from("onix"),
+            String::from("--claims-url"),
+            srv.url.clone(),
+            String::from("--receipt-dir"),
+            receipt_dir.to_string_lossy().into_owned(),
+        ],
+        &mut lint_fail_runner,
+        &mut out_lf,
+        &mut err_lf,
+        &denv,
+    );
+    assert_eq!(rc_lf, 1);
+    assert!(
+        !lint_fail_runner
+            .calls
+            .iter()
+            .any(|(cmd, _)| cmd.get(1).map(String::as_str) == Some("deploy")),
+        "suicide lint failure must abort before invoking onix deploy"
+    );
+    let guard2 = srv
+        .state
+        .0
+        .lock()
+        .map_err(|_| String::from("lock poisoned"))?;
+    assert_eq!(guard2.release_requests.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn onix_backend_fails_closed_when_binary_or_inventory_missing() -> Result<(), String> {
+    let td = TempDir::new("onix-fail-closed")?;
+    let repo = make_temp_git_repo(&td.0, "main", false)?;
+    let mut runner = FakeRunner::new();
+
+    // 1. Missing `onix` binary -> exit 2
+    let denv_missing_bin = make_env(&no_which);
+    let mut out1 = Vec::new();
+    let mut err1 = Vec::new();
+    let rc1 = run_with_env(
+        &[
+            String::from("spark-1"),
+            String::from("--repo"),
+            repo.clone(),
+            String::from("--backend"),
+            String::from("onix"),
+            String::from("--dry-run"),
+        ],
+        &mut runner,
+        &mut out1,
+        &mut err1,
+        &denv_missing_bin,
+    );
+    assert_eq!(rc1, 2);
+    let err1_str = String::from_utf8_lossy(&err1);
+    assert!(err1_str.contains("--backend onix requested"));
+    assert!(err1_str.contains("\"onix\""));
+
+    // 2. Present `onix` binary, missing `<repo>/onixos/inventory.ncl` -> exit 2
+    let which_onix = |bin: &str| (bin == "onix").then(|| PathBuf::from("/usr/bin/onix"));
+    let denv_present_bin = make_env(&which_onix);
+    let mut out2 = Vec::new();
+    let mut err2 = Vec::new();
+    let rc2 = run_with_env(
+        &[
+            String::from("spark-1"),
+            String::from("--repo"),
+            repo,
+            String::from("--backend"),
+            String::from("onix"),
+            String::from("--dry-run"),
+        ],
+        &mut runner,
+        &mut out2,
+        &mut err2,
+        &denv_present_bin,
+    );
+    assert_eq!(rc2, 2);
+    let err2_str = String::from_utf8_lossy(&err2);
+    assert!(err2_str.contains("inventory.ncl"));
+    Ok(())
+}
+
+#[test]
+fn raw_backend_nix_copy_missing_nix_store_emits_onixos_hint() -> Result<(), String> {
+    let td = TempDir::new("raw-onixos-hint")?;
+    let repo = make_temp_git_repo(&td.0, "main", false)?;
+    let receipt_dir = td.0.join("receipts");
+    let srv = MockKilnServer::start(MockKilnState::new())?;
+    let denv = make_env(&no_which);
+
+    let mut runner = FakeRunner::new();
+    runner.copy_rc = 1;
+    runner.copy_stderr = String::from("sh: line 1: nix-store: command not found\nerror: cannot connect to 'root@spark-1'\n");
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let rc = run_with_env(
+        &[
+            String::from("spark-1"),
+            String::from("--repo"),
+            repo,
+            String::from("--backend"),
+            String::from("raw"),
+            String::from("--claims-url"),
+            srv.url.clone(),
+            String::from("--receipt-dir"),
+            receipt_dir.to_string_lossy().into_owned(),
+        ],
+        &mut runner,
+        &mut out,
+        &mut err,
+        &denv,
+    );
+    assert_eq!(rc, 1);
+    let err_str = String::from_utf8_lossy(&err);
+    assert!(
+        err_str.contains("Nix-free OnixOS host"),
+        "expected OnixOS hint in stderr: {err_str}"
+    );
+    assert!(
+        err_str.contains("--backend onix"),
+        "expected --backend onix hint in stderr: {err_str}"
+    );
+
+    let guard = srv
+        .state
+        .0
+        .lock()
+        .map_err(|_| String::from("lock poisoned"))?;
+    assert_eq!(guard.release_requests.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn onix_session_restart_lint_script_checks_active_host_units() -> Result<(), String> {
+    let td = TempDir::new("onix-lint-sh")?;
+    let unsafe_root = td.0.join("unsafe");
+    let safe_root = td.0.join("safe");
+    write_unit_file(
+        &unsafe_root,
+        "etc/systemd/user/rex.service",
+        "[Service]\nExecStart=/usr/bin/rex server run\n",
+    )?;
+    let out_bad = Command::new("sh")
+        .arg("-c")
+        .arg(
+            deploy_scripts::build_onix_session_restart_lint_script_with_current(
+                &unsafe_root.to_string_lossy(),
+            ),
+        )
+        .output()
+        .map_err(|e| format!("run onix lint bad: {e}"))?;
+    assert!(!out_bad.status.success());
+    let bad_err = String::from_utf8_lossy(&out_bad.stderr);
+    assert!(bad_err.contains("SUICIDE_LINT_FAIL:etc/systemd/user/rex.service"));
+    assert!(bad_err.contains("--allow-session-restart"));
+
+    write_unit_file(
+        &safe_root,
+        "etc/systemd/user/rex.service",
+        "[Unit]\nX-RestartIfChanged=false\n[Service]\nExecStart=/usr/bin/rex server run\n",
+    )?;
+    write_unit_file(
+        &safe_root,
+        "etc/systemd/system/sshd.service",
+        "[Service]\nX-StopIfChanged=false\nExecStart=/usr/sbin/sshd\n",
+    )?;
+    let out_good = Command::new("sh")
+        .arg("-c")
+        .arg(
+            deploy_scripts::build_onix_session_restart_lint_script_with_current(
+                &safe_root.to_string_lossy(),
+            ),
+        )
+        .output()
+        .map_err(|e| format!("run onix lint good: {e}"))?;
+    assert!(
+        out_good.status.success(),
+        "expected safe OnixOS units to pass: {}",
+        String::from_utf8_lossy(&out_good.stderr)
+    );
     Ok(())
 }

@@ -26,13 +26,15 @@ use super::deploy_scripts::{
     OSC_7501_APP, SWITCH_PARTIAL_FAILURE_EXIT_CODE, build_canary_slo_script,
     build_clan_update_cmd, build_deploy_guard_confirm_script, build_deploy_receipt,
     build_kiln_microvm_gate_cmd, build_microvm_gate_cmd, build_nix_build_cmd, build_nix_copy_cmd,
+    build_onix_deploy_cmd, build_onix_prev_gen_script, build_onix_session_restart_lint_script,
     build_post_switch_status_script, build_prev_gen_script, build_rollback_script,
     build_rollback_timer_arm_script, build_rollback_timer_disarm_script,
     build_session_restart_lint_script, build_smoke_script, build_ssh_command, build_switch_script,
     encode_osc7501, evaluate_switch_exit_4, format_dry_run_plan, make_deploy_id,
-    parse_gen_and_failed_units, parse_switch_warning_failed_units, resolve_fleet_canary_targets,
-    rollback_unit_name, ssh_destination, validate_host, validate_lease_minutes,
-    validate_rollback_timer_secs, validate_session, validate_slo_url, write_deploy_receipt,
+    onix_inventory_path, parse_gen_and_failed_units, parse_switch_warning_failed_units,
+    resolve_fleet_canary_targets, rollback_unit_name, ssh_destination, validate_host,
+    validate_lease_minutes, validate_rollback_timer_secs, validate_session, validate_slo_url,
+    write_deploy_receipt,
 };
 
 fn emit_osc(err: &mut dyn Write, enabled: bool, state: &str, msg: &str) {
@@ -257,7 +259,34 @@ pub fn run_with_env(
     };
 
     let clan_resolved = (denv.which_fn)(&args.clan_bin).map(|p| p.to_string_lossy().into_owned());
-    let effective_backend = if args.backend == "clan" {
+    let mut onix_resolved: Option<String> = None;
+    let effective_backend = if args.backend == "onix" {
+        let Some(resolved) =
+            (denv.which_fn)(&args.onix_bin).map(|p| p.to_string_lossy().into_owned())
+        else {
+            let msg = format!(
+                "--backend onix requested, but {:?} was not found on PATH",
+                args.onix_bin
+            );
+            let _ = writeln!(err, "ERROR: {msg}");
+            let _ = err.flush();
+            emit_osc(err, osc_enabled, "error", &msg);
+            return 2;
+        };
+        let inventory_path = onix_inventory_path(&args.repo);
+        if !inventory_path.is_file() {
+            let msg = format!(
+                "--backend onix requested, but OnixOS inventory was not found at {}",
+                inventory_path.display()
+            );
+            let _ = writeln!(err, "ERROR: {msg}");
+            let _ = err.flush();
+            emit_osc(err, osc_enabled, "error", &msg);
+            return 2;
+        }
+        onix_resolved = Some(resolved);
+        "onix"
+    } else if args.backend == "clan" {
         if clan_resolved.is_none() {
             let msg = format!(
                 "--backend clan requested, but {:?} was not found on PATH",
@@ -309,6 +338,16 @@ pub fn run_with_env(
     } else {
         None
     };
+    let onix_cmd = if effective_backend == "onix" {
+        Some(build_onix_deploy_cmd(
+            &args.repo,
+            &host,
+            onix_resolved.as_deref().unwrap_or(&args.onix_bin),
+            explicit_ssh_target.as_deref(),
+        ))
+    } else {
+        None
+    };
 
     let claim_payload = if args.no_claim {
         None
@@ -328,6 +367,7 @@ pub fn run_with_env(
             skip_smoke: args.skip_smoke,
             backend: effective_backend,
             clan_cmd: clan_cmd.as_deref(),
+            onix_cmd: onix_cmd.as_deref(),
             confirm_guard: args.confirm_guard,
             require_deploy_guard: args.require_deploy_guard,
             require_fence: args.require_fence,
@@ -343,13 +383,22 @@ pub fn run_with_env(
     }
 
     if args.check {
+        let (check_label, check_cmd) = if effective_backend == "onix"
+            && let Some(ref ocmd) = onix_cmd
+        {
+            let mut dry_onix = ocmd.clone();
+            dry_onix.insert(2.min(dry_onix.len()), String::from("--dry-run"));
+            ("onix deploy check", dry_onix)
+        } else {
+            ("nix build check", build_cmd.clone())
+        };
         emit_osc(
             err,
             osc_enabled,
             "working",
-            &format!("nix build check {host}"),
+            &format!("{check_label} {host}"),
         );
-        let build_res = runner.run(&build_cmd, None);
+        let build_res = runner.run(&check_cmd, None);
         if !build_res.stdout.is_empty() {
             let _ = out.write_all(build_res.stdout.as_bytes());
             let _ = out.flush();
@@ -359,10 +408,7 @@ pub fn run_with_env(
             let _ = err.flush();
         }
         if build_res.code != 0 {
-            let msg = format!(
-                "nix build check failed for {host} (exit {})",
-                build_res.code
-            );
+            let msg = format!("{check_label} failed for {host} (exit {})", build_res.code);
             let _ = writeln!(err, "ERROR: {msg}");
             let _ = err.flush();
             emit_osc(err, osc_enabled, "error", &msg);
@@ -390,6 +436,7 @@ pub fn run_with_env(
         effective_backend,
         build_cmd: &build_cmd,
         clan_cmd: clan_cmd.as_deref(),
+        onix_cmd: onix_cmd.as_deref(),
         kiln_resolved: kiln_resolved.as_deref(),
         slo_url: slo_url.as_deref(),
         claim_payload: claim_payload.as_ref(),
@@ -475,6 +522,8 @@ pub fn run_with_env(
                 args.backend.clone(),
                 String::from("--clan-bin"),
                 args.clan_bin.clone(),
+                String::from("--onix-bin"),
+                args.onix_bin.clone(),
             ];
             if args.remote_builders {
                 sec_argv.push(String::from("--remote-builders"));
@@ -550,6 +599,7 @@ struct PrimaryDeployCtx<'a, 'b> {
     effective_backend: &'a str,
     build_cmd: &'a [String],
     clan_cmd: Option<&'a [String]>,
+    onix_cmd: Option<&'a [String]>,
     kiln_resolved: Option<&'a str>,
     slo_url: Option<&'a str>,
     claim_payload: Option<&'a serde_json::Value>,
@@ -574,6 +624,7 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
     let effective_backend = ctx.effective_backend;
     let build_cmd = ctx.build_cmd;
     let clan_cmd = ctx.clan_cmd;
+    let onix_cmd = ctx.onix_cmd;
     let kiln_resolved = ctx.kiln_resolved;
     let slo_url = ctx.slo_url;
     let claim_payload = ctx.claim_payload;
@@ -753,6 +804,24 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
              out: &mut dyn Write,
              err: &mut dyn Write|
              -> ExecOutcome {
+                if effective_backend == "onix" {
+                    if has_claim && !args.no_pause {
+                        let _ = claims_client.report_status(
+                            host,
+                            None,
+                            Some(prev_gen_path),
+                            false,
+                            false,
+                            Some(reason),
+                        );
+                    }
+                    return ExecOutcome::DeployErr(DeployError::new(
+                        format!(
+                            "{reason} on {host} (OnixOS host; recover via OnixOS generation rollback, prev_gen={prev_gen_path})"
+                        ),
+                        if code == 0 { 1 } else { code },
+                    ));
+                }
                 if has_claim && !args.no_pause {
                     let _ = claims_client.report_status(
                         host,
@@ -862,7 +931,96 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
                     .map_err(ExecOutcome::DeployErr)
             };
 
-        let (prev_gen, pre_failed) = if effective_backend == "clan" {
+        let (prev_gen, pre_failed) = if effective_backend == "onix" {
+            let Some(ocmd) = onix_cmd else {
+                return Err(ExecOutcome::DeployErr(DeployError::new(
+                    "internal error: missing onix deploy command",
+                    1,
+                )));
+            };
+            run_microvm_gate(None, runner, out, err)?;
+            assert_fence_before_switch(claim_handle, renewer)?;
+            if args.allow_session_restart {
+                let _ = writeln!(
+                    err,
+                    "WARNING: skipping pre-switch session/transport suicide lint (--allow-session-restart)"
+                );
+                let _ = err.flush();
+            } else {
+                check_sig(trap)?;
+                let lint_res = run_ssh_script(
+                    runner,
+                    ssh_dest,
+                    &build_onix_session_restart_lint_script(),
+                    Some((out, err)),
+                );
+                check_sig(trap)?;
+                if lint_res.code != 0 {
+                    return Err(ExecOutcome::DeployErr(DeployError::new(
+                        format!(
+                            "pre-switch session/transport suicide lint failed on {host} (exit {}); pass --allow-session-restart to override or set `X-RestartIfChanged=false`",
+                            lint_res.code
+                        ),
+                        lint_res.code,
+                    )));
+                }
+            }
+            check_sig(trap)?;
+            let prev_res = run_ssh_script(runner, ssh_dest, &build_onix_prev_gen_script(), None);
+            if !prev_res.stderr.is_empty() {
+                let _ = err.write_all(prev_res.stderr.as_bytes());
+                let _ = err.flush();
+            }
+            check_sig(trap)?;
+            if prev_res.code != 0 {
+                return Err(ExecOutcome::DeployErr(DeployError::new(
+                    format!(
+                        "failed to capture PREV_GEN on {ssh_dest} (exit {})",
+                        prev_res.code
+                    ),
+                    prev_res.code,
+                )));
+            }
+            let (raw_pg, pf) = parse_gen_and_failed_units(&prev_res.stdout, "PRE_FAILED:");
+            let pg = if raw_pg.is_empty() {
+                String::from("onixos-unknown")
+            } else {
+                raw_pg
+            };
+            let _ = writeln!(out, "PREV_GEN {pg}");
+            if !pf.is_empty() {
+                let _ = writeln!(out, "PRE_FAILED {}", pf.join(", "));
+            }
+            let _ = out.flush();
+            check_sig(trap)?;
+            let onix_res = runner.run(ocmd, None);
+            if !onix_res.stdout.is_empty() {
+                let _ = out.write_all(onix_res.stdout.as_bytes());
+                let _ = out.flush();
+            }
+            if !onix_res.stderr.is_empty() {
+                let _ = err.write_all(onix_res.stderr.as_bytes());
+                let _ = err.flush();
+            }
+            check_sig(trap)?;
+            if onix_res.code != 0 {
+                if claim_handle.is_some() && !args.no_pause {
+                    let _ = claims_client.report_status(
+                        host,
+                        None,
+                        Some(&pg),
+                        false,
+                        false,
+                        Some(&format!("onix deploy failed (exit {})", onix_res.code)),
+                    );
+                }
+                return Err(ExecOutcome::DeployErr(DeployError::new(
+                    format!("onix deploy failed for {host} (exit {})", onix_res.code),
+                    onix_res.code,
+                )));
+            }
+            (pg, pf)
+        } else if effective_backend == "clan" {
             let Some(ccmd) = clan_cmd else {
                 return Err(ExecOutcome::DeployErr(DeployError::new(
                     "internal error: missing clan command",
@@ -950,6 +1108,20 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
                 }
                 check_sig(trap)?;
                 if copy_res.code != 0 {
+                    if copy_res.stderr.contains("nix-store: command not found") {
+                        let _ = writeln!(
+                            err,
+                            "HINT: target {ssh_dest} appears to be a Nix-free OnixOS host (`nix-store: command not found`); re-run with `--backend onix` (e.g. `onix-deploy {host} --backend onix`)"
+                        );
+                        let _ = err.flush();
+                        return Err(ExecOutcome::DeployErr(DeployError::new(
+                            format!(
+                                "nix copy to {ssh_dest} failed (exit {}): target appears to be a Nix-free OnixOS host; use --backend onix",
+                                copy_res.code
+                            ),
+                            copy_res.code,
+                        )));
+                    }
                     return Err(ExecOutcome::DeployErr(DeployError::new(
                         format!(
                             "nix copy to {ssh_dest} failed (exit {})",
@@ -1079,6 +1251,31 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
             );
             check_sig(trap)?;
             if smoke_res.code != 0 {
+                if effective_backend == "onix" {
+                    if claim_handle.is_some() && !args.no_pause {
+                        let _ = claims_client.report_status(
+                            host,
+                            None,
+                            Some(&prev_gen),
+                            false,
+                            false,
+                            Some(&format!("smoke failed (exit {})", smoke_res.code)),
+                        );
+                    }
+                    let _ = writeln!(
+                        err,
+                        "SMOKE FAILED on {host} (exit {}); OnixOS host requires generation rollback (prev_gen={prev_gen})",
+                        smoke_res.code
+                    );
+                    let _ = err.flush();
+                    return Err(ExecOutcome::DeployErr(DeployError::new(
+                        format!(
+                            "smoke failed on {host} (exit {}); OnixOS host requires generation rollback (prev_gen={prev_gen})",
+                            smoke_res.code
+                        ),
+                        smoke_res.code,
+                    )));
+                }
                 if claim_handle.is_some() && !args.no_pause {
                     let _ = claims_client.report_status(
                         host,

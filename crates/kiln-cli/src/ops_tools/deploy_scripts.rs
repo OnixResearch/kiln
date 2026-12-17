@@ -408,6 +408,37 @@ pub fn build_clan_update_cmd(
     cmd
 }
 
+/// Resolve the expected OnixOS inventory path (`<repo>/onixos/inventory.ncl`).
+#[must_use]
+pub fn onix_inventory_path(repo: &str) -> PathBuf {
+    expand_tilde(repo).join("onixos").join("inventory.ncl")
+}
+
+/// Build the native Nix-free OnixOS deploy command:
+/// `<onix_bin> deploy --inventory <repo>/onixos/inventory.ncl -y [--target-host <ssh_target>] <host>`.
+#[must_use]
+pub fn build_onix_deploy_cmd(
+    repo: &str,
+    host: &str,
+    onix_bin: &str,
+    ssh_target: Option<&str>,
+) -> Vec<String> {
+    let inventory = onix_inventory_path(repo).to_string_lossy().into_owned();
+    let mut cmd = vec![
+        onix_bin.to_owned(),
+        String::from("deploy"),
+        String::from("--inventory"),
+        inventory,
+        String::from("-y"),
+    ];
+    if let Some(target) = ssh_target {
+        cmd.push(String::from("--target-host"));
+        cmd.push(target.to_owned());
+    }
+    cmd.push(host.to_owned());
+    cmd
+}
+
 #[must_use]
 pub fn build_ssh_command(ssh_dest: &str) -> Vec<String> {
     vec![
@@ -455,6 +486,38 @@ pub fn build_prev_gen_script() -> String {
     String::from(
         "set -eu\n\
 readlink -f /nix/var/nix/profiles/system\n\
+systemctl --failed --no-legend --plain 2>/dev/null | awk 'NF {print \"PRE_FAILED:\" $1}' || true\n\
+ACTIVE_OR_FAILED=\"$(systemctl list-units --type=service --state=failed,activating --no-legend --plain 2>/dev/null || true)\"\n\
+if [ -n \"$ACTIVE_OR_FAILED\" ]; then\n\
+  printf \"%s\\n\" \"$ACTIVE_OR_FAILED\" | awk 'NF >= 4 && ($4 == \"failed\" || $4 == \"auto-restart\") {print \"PRE_FAILED:\" $1}' || true\n\
+  ACTIVATING_CANDIDATES=\"$(printf \"%s\\n\" \"$ACTIVE_OR_FAILED\" | awk 'NF >= 4 && $3 == \"activating\" && $4 != \"failed\" && $4 != \"auto-restart\" {print $1}' || true)\"\n\
+  if [ -n \"$ACTIVATING_CANDIDATES\" ]; then\n\
+    while IFS= read -r unit; do\n\
+      [ -n \"$unit\" ] || continue\n\
+      if systemctl show -p NRestarts -p Result --value \"$unit\" 2>/dev/null | awk '$0 == \"exit-code\" || ($0 ~ /^[0-9]+$/ && $0 + 0 > 0) {found=1} END {exit !found}'; then\n\
+        printf \"PRE_FAILED:%s\\n\" \"$unit\"\n\
+      fi\n\
+    done <<EOF_ACTIVATING\n\
+$ACTIVATING_CANDIDATES\n\
+EOF_ACTIVATING\n\
+  fi\n\
+fi\n",
+    )
+}
+
+/// Capture the active generation and baseline failed systemd units on a Nix-free OnixOS host
+/// (falling back from `/run/current-system` to `/nix/var/nix/profiles/system` or `onixos-unknown`).
+#[must_use]
+pub fn build_onix_prev_gen_script() -> String {
+    String::from(
+        "set -eu\n\
+if [ -e /run/current-system ]; then\n\
+  readlink -f /run/current-system\n\
+elif [ -e /nix/var/nix/profiles/system ]; then\n\
+  readlink -f /nix/var/nix/profiles/system\n\
+else\n\
+  printf '%s\\n' \"onixos-unknown\"\n\
+fi\n\
 systemctl --failed --no-legend --plain 2>/dev/null | awk 'NF {print \"PRE_FAILED:\" $1}' || true\n\
 ACTIVE_OR_FAILED=\"$(systemctl list-units --type=service --state=failed,activating --no-legend --plain 2>/dev/null || true)\"\n\
 if [ -n \"$ACTIVE_OR_FAILED\" ]; then\n\
@@ -992,6 +1055,100 @@ pub fn build_session_restart_lint_script_with_current(
     format!("{}\n", lines.join("\n"))
 }
 
+/// Build the target-side pre-switch suicide lint script for OnixOS deploys (where no local
+/// `/nix/store` target closure exists ahead of `onix deploy`), verifying critical session and
+/// transport units present on the active host carry `X-RestartIfChanged=false` (or
+/// `X-StopIfChanged=false` where permitted).
+#[must_use]
+pub fn build_onix_session_restart_lint_script() -> String {
+    build_onix_session_restart_lint_script_with_current(DEFAULT_CURRENT_SYSTEM)
+}
+
+/// Build the OnixOS pre-switch suicide lint script against an explicit system root
+/// (allowing deterministic POSIX `sh` fixture tests).
+#[must_use]
+pub fn build_onix_session_restart_lint_script_with_current(current_root: &str) -> String {
+    let q_cur = shell_quote(current_root);
+    let mut lines = vec![
+        String::from("set -eu"),
+        format!("CURRENT={q_cur}"),
+        String::from("if [ ! -d \"$CURRENT\" ]; then CURRENT=/; fi"),
+        String::from("render_unit() {"),
+        String::from("  root=\"$1\""),
+        String::from("  rel=\"$2\""),
+        String::from(
+            "  if [ \"$root\" = \"/\" ]; then unit_path=\"/${rel}\"; else unit_path=\"${root}/${rel}\"; fi",
+        ),
+        String::from("  if [ -r \"$unit_path\" ]; then"),
+        String::from("    cat \"$unit_path\""),
+        String::from("    printf '\\n'"),
+        String::from("  fi"),
+        String::from("  dropin_dir=\"${unit_path}.d\""),
+        String::from("  if [ -d \"$dropin_dir\" ]; then"),
+        String::from("    for conf in \"$dropin_dir\"/*.conf; do"),
+        String::from("      [ -r \"$conf\" ] || continue"),
+        String::from("      printf '# dropin:%s\\n' \"$(basename \"$conf\")\""),
+        String::from("      cat \"$conf\""),
+        String::from("      printf '\\n'"),
+        String::from("    done"),
+        String::from("  fi"),
+        String::from("}"),
+        String::from("unit_present() {"),
+        String::from("  root=\"$1\""),
+        String::from("  rel=\"$2\""),
+        String::from(
+            "  if [ \"$root\" = \"/\" ]; then unit_path=\"/${rel}\"; else unit_path=\"${root}/${rel}\"; fi",
+        ),
+        String::from("  if [ -r \"$unit_path\" ]; then return 0; fi"),
+        String::from("  if [ -d \"${unit_path}.d\" ]; then"),
+        String::from("    for conf in \"${unit_path}.d\"/*.conf; do"),
+        String::from("      [ -r \"$conf\" ] && return 0"),
+        String::from("    done"),
+        String::from("  fi"),
+        String::from("  return 1"),
+        String::from("}"),
+        String::from("check_unit() {"),
+        String::from("  rel=\"$1\""),
+        String::from("  allow_stop=\"$2\""),
+        String::from("  unit_name=\"$(basename \"$rel\")\""),
+        String::from("  if ! unit_present \"$CURRENT\" \"$rel\"; then"),
+        String::from("    return 0"),
+        String::from("  fi"),
+        String::from("  cur_content=\"$(render_unit \"$CURRENT\" \"$rel\")\""),
+        String::from(
+            "  if printf '%s\\n' \"$cur_content\" | awk -v allow_stop=\"$allow_stop\" 'BEGIN { r=\"\"; s=\"\" } /^[[:space:]]*X-RestartIfChanged[[:space:]]*=/ { v=$0; sub(/^[^=]*=[[:space:]]*/, \"\", v); sub(/[[:space:]]*(#.*)?$/, \"\", v); r=tolower(v) } /^[[:space:]]*X-StopIfChanged[[:space:]]*=/ { v=$0; sub(/^[^=]*=[[:space:]]*/, \"\", v); sub(/[[:space:]]*(#.*)?$/, \"\", v); s=tolower(v) } END { if (r == \"false\") exit 0; if (allow_stop == \"1\" && s == \"false\") exit 0; exit 1 }'; then",
+        ),
+        String::from("    return 0"),
+        String::from("  fi"),
+        String::from("  if [ \"$allow_stop\" = \"1\" ]; then"),
+        String::from("    req_dir=\"X-RestartIfChanged=false or X-StopIfChanged=false\""),
+        String::from("  else"),
+        String::from("    req_dir=\"X-RestartIfChanged=false\""),
+        String::from("  fi"),
+        String::from("  echo \"SUICIDE_LINT_FAIL:${rel}\" >&2"),
+        String::from(
+            "  echo \"ERROR: critical session/transport unit ${unit_name} (${rel}) in ${CURRENT} lacks ${req_dir} (pass --allow-session-restart to override)\" >&2",
+        ),
+        String::from("  return 1"),
+        String::from("}"),
+        String::from("FAILED=0"),
+    ];
+    for &(rel_path, allow_stop) in SESSION_TRANSPORT_UNITS {
+        let allow_flag = if allow_stop { "1" } else { "0" };
+        lines.push(format!(
+            "check_unit {} {allow_flag} || FAILED=1",
+            shell_quote(rel_path)
+        ));
+    }
+    lines.extend([
+        String::from("if [ \"$FAILED\" -ne 0 ]; then"),
+        String::from("  exit 1"),
+        String::from("fi"),
+        String::from("echo \"OK   session/transport suicide lint passed\""),
+    ]);
+    format!("{}\n", lines.join("\n"))
+}
+
 #[must_use]
 pub fn build_rollback_script(prev_gen: &str) -> String {
     let q = shell_quote(prev_gen);
@@ -1376,6 +1533,7 @@ pub struct DryRunPlanInput<'a> {
     pub skip_smoke: bool,
     pub backend: &'a str,
     pub clan_cmd: Option<&'a [String]>,
+    pub onix_cmd: Option<&'a [String]>,
     pub confirm_guard: bool,
     pub require_deploy_guard: bool,
     pub require_fence: bool,
@@ -1442,7 +1600,33 @@ pub fn format_dry_run_plan(input: &DryRunPlanInput<'_>) -> String {
 
     let ssh_cmd_str = shell_join(&build_ssh_command(input.ssh_dest));
     let mut step_num: usize = 3;
-    if input.backend == "clan"
+    if input.backend == "onix"
+        && let Some(onix_cmd) = input.onix_cmd
+    {
+        if let Some(gate) = input.microvm_gate_cmd {
+            lines.push(format!("{step_num}. microvm-gate: {gate}"));
+            step_num = step_num.saturating_add(1);
+        }
+        if input.allow_session_restart {
+            lines.push(format!(
+                "{step_num}. pre-switch suicide lint: skipped (--allow-session-restart)"
+            ));
+        } else {
+            lines.push(format!(
+                "{step_num}. pre-switch suicide lint via {ssh_cmd_str}: verify rex.service, sshd.service, tailscaled.service"
+            ));
+        }
+        step_num = step_num.saturating_add(1);
+        lines.push(format!(
+            "{step_num}. capture PREV_GEN & baseline failed units via {ssh_cmd_str}"
+        ));
+        step_num = step_num.saturating_add(1);
+        lines.push(format!(
+            "{step_num}. onix deploy (build + transfer + activate): {}",
+            shell_join(onix_cmd)
+        ));
+        step_num = step_num.saturating_add(1);
+    } else if input.backend == "clan"
         && let Some(clan_cmd) = input.clan_cmd
     {
         if let Some(gate) = input.microvm_gate_cmd {
@@ -1524,9 +1708,15 @@ pub fn format_dry_run_plan(input: &DryRunPlanInput<'_>) -> String {
             lines.push(format!("   {sline}"));
         }
         step_num = step_num.saturating_add(1);
-        lines.push(format!(
-            "{step_num}. auto-rollback on smoke failure: nix-env -p /nix/var/nix/profiles/system --set \"$PREV_GEN\" && \"$PREV_GEN/bin/switch-to-configuration\" switch"
-        ));
+        if input.backend == "onix" {
+            lines.push(format!(
+                "{step_num}. on smoke failure: halt and preserve OnixOS generation rollback path (no nix-env on Nix-free host)"
+            ));
+        } else {
+            lines.push(format!(
+                "{step_num}. auto-rollback on smoke failure: nix-env -p /nix/var/nix/profiles/system --set \"$PREV_GEN\" && \"$PREV_GEN/bin/switch-to-configuration\" switch"
+            ));
+        }
     }
 
     if input.slo_url.is_some() || !input.fleet_canary_targets.is_empty() {
@@ -1539,7 +1729,7 @@ pub fn format_dry_run_plan(input: &DryRunPlanInput<'_>) -> String {
         ));
     }
 
-    if input.rollback_timer_secs > 0 {
+    if input.rollback_timer_secs > 0 && input.backend != "onix" {
         step_num = step_num.saturating_add(1);
         lines.push(format!(
             "{step_num}. disarm dead-man rollback timer via {ssh_cmd_str}: systemctl stop onix-deploy-rollback-<id>.timer"
