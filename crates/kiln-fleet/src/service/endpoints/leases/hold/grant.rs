@@ -57,6 +57,10 @@ pub(in crate::gateway) struct ResolvedAcquirePayload {
     holder_pid: Option<u32>,
     #[serde(default)]
     rex_block_id: Option<String>,
+    #[serde(default)]
+    known_units: Vec<String>,
+    #[serde(default)]
+    leader_min_next_fence: Option<u64>,
 }
 
 /// Outcome of leader admission planning for `POST /v1/claims`.
@@ -115,6 +119,8 @@ impl crate::gateway::core::Service {
             .iter()
             .map(WireForeignClaim::from_core)
             .collect();
+        let known_units = set.units.known_units();
+        let leader_min_next_fence = self.current_claim_next_fence();
         let payload = ResolvedAcquirePayload {
             scopes: set
                 .scopes
@@ -134,6 +140,8 @@ impl crate::gateway::core::Service {
             foreign,
             holder_pid: body.holder_pid,
             rex_block_id: body.rex_block_id,
+            known_units,
+            leader_min_next_fence,
         };
         let encoded = serde_json::to_vec(&payload).map_err(|error| {
             crate::gateway::core::err_reply(
@@ -164,10 +172,15 @@ impl crate::gateway::core::Service {
         for item in payload.foreign {
             foreign.push(item.into_core()?);
         }
+        self.reconcile_next_fence_if_lagging(payload.leader_min_next_fence);
+        let mut units = crate::gateway::leases::scoping::manifest::resolve_units(None);
+        if !payload.known_units.is_empty() {
+            units.units = payload.known_units;
+        }
         let set = crate::gateway::leases::scoping::plan::ScopeSet {
             scopes,
             repo: payload.repo,
-            units: crate::gateway::leases::scoping::manifest::resolve_units(None),
+            units,
             shared_paths: payload.shared_paths,
             generated_paths: payload.generated_paths,
         };

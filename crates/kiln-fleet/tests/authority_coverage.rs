@@ -937,6 +937,22 @@ fn prepared_route_apply_targets() -> BTreeMap<&'static str, PreparedRouteSpec> {
             },
         ),
         (
+            "POST /v1/claims/release-session",
+            PreparedRouteSpec {
+                prepare_fn: "prepare_replicated_release_session",
+                single_node_fn: "release_session_claims",
+                apply_fn: "apply_resolved_release_session",
+            },
+        ),
+        (
+            "POST /v1/claims/liveness",
+            PreparedRouteSpec {
+                prepare_fn: "prepare_replicated_liveness",
+                single_node_fn: "report_claims_liveness",
+                apply_fn: "apply_resolved_liveness",
+            },
+        ),
+        (
             "POST /v1/claims/{}/renew",
             PreparedRouteSpec {
                 prepare_fn: "prepare_replicated_renew",
@@ -945,11 +961,35 @@ fn prepared_route_apply_targets() -> BTreeMap<&'static str, PreparedRouteSpec> {
             },
         ),
         (
+            "POST /v1/claims/{}/release",
+            PreparedRouteSpec {
+                prepare_fn: "prepare_replicated_release",
+                single_node_fn: "release",
+                apply_fn: "apply_resolved_release",
+            },
+        ),
+        (
             "POST /v1/claims/{}/widen",
             PreparedRouteSpec {
                 prepare_fn: "prepare_replicated_widen",
                 single_node_fn: "widen",
                 apply_fn: "apply_resolved_widen",
+            },
+        ),
+        (
+            "POST /v1/claims/{}/narrow",
+            PreparedRouteSpec {
+                prepare_fn: "prepare_replicated_narrow",
+                single_node_fn: "narrow",
+                apply_fn: "apply_resolved_narrow",
+            },
+        ),
+        (
+            "POST /v1/claims/{}/touched",
+            PreparedRouteSpec {
+                prepare_fn: "prepare_replicated_touched",
+                single_node_fn: "touch_claim",
+                apply_fn: "apply_resolved_touched",
             },
         ),
         (
@@ -1137,6 +1177,108 @@ fn audit_no_durable_writes(
     }
 }
 
+/// Expand `replicated_dispatch!(<kind> { ... });` invocations in `replicated.rs`
+/// into their synthetic wrapper bodies so static authority scanning audits every
+/// macro-generated handler with the same rigor as explicit `fn` definitions.
+fn expand_replicated_dispatch_macros(
+    src: &str,
+    out: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    let clean = strip_comments(src);
+    let needle = "replicated_dispatch!(";
+    let mut search_from = 0usize;
+    while let Some(rel) = clean.get(search_from..).and_then(|s| s.find(needle)) {
+        let paren_pos = search_from
+            .saturating_add(rel)
+            .saturating_add(needle.len().saturating_sub(1));
+        let Some(close_paren) = find_matching_delim(&clean, paren_pos, '(', ')') else {
+            return Err("unmatched `replicated_dispatch!(` in mux/replicated.rs".to_owned());
+        };
+        let inner = clean
+            .get(paren_pos.saturating_add(1)..close_paren)
+            .unwrap_or_default()
+            .trim();
+        let Some(brace_pos) = inner.find('{') else {
+            search_from = close_paren.saturating_add(1);
+            continue;
+        };
+        let Some(brace_end) = find_matching_delim(inner, brace_pos, '{', '}') else {
+            return Err("unmatched `{` inside `replicated_dispatch!`".to_owned());
+        };
+        let kind = inner.get(..brace_pos).unwrap_or_default().trim();
+        let entries = inner
+            .get(brace_pos.saturating_add(1)..brace_end)
+            .unwrap_or_default();
+        if kind == "prepared_principal_body" {
+            let tokens: Vec<String> = split_top_level(entries, ',')
+                .into_iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let mut idx = 0usize;
+            while idx < tokens.len() {
+                let Some(first) = tokens.get(idx) else {
+                    break;
+                };
+                let Some((lhs, prepare)) = first.split_once("=>") else {
+                    return Err(format!(
+                        "malformed prepared_principal_body entry `{first}` in replicated_dispatch!"
+                    ));
+                };
+                let Some(apply) = tokens.get(idx.saturating_add(1)) else {
+                    return Err(format!(
+                        "missing apply target for `{first}` in prepared_principal_body"
+                    ));
+                };
+                let fn_name = lhs.trim();
+                let prepare = prepare.trim();
+                let apply = apply.trim();
+                out.insert(
+                    fn_name.to_owned(),
+                    format!(
+                        "self.admit_replicated_prepared(c, || self.{prepare}(c), || self.{apply}(c))"
+                    ),
+                );
+                idx = idx.saturating_add(2);
+            }
+            search_from = close_paren.saturating_add(1);
+            continue;
+        }
+        for item in split_top_level(entries, ',') {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some((lhs, rhs)) = trimmed.split_once("=>") else {
+                continue;
+            };
+            let fn_name = lhs.trim();
+            let rhs = rhs.trim();
+            let body = match kind {
+                "machine_body" | "machine_id_body" | "principal_body" | "principal_id_body"
+                | "replicated_pane_body" => {
+                    format!("self.admit_replicated(c, |_| self.{rhs}(c));")
+                }
+                "fenced_principal_body" | "fenced_window_now" => {
+                    format!("self.require_leader_fence()?; self.{rhs}(c)")
+                }
+                "fenced_placement" => {
+                    let method = rhs.split('(').next().unwrap_or(rhs).trim();
+                    format!("self.require_leader_fence()?; self.{method}(c)")
+                }
+                other => {
+                    return Err(format!(
+                        "unrecognized replicated_dispatch! arm `{other}` in mux/replicated.rs"
+                    ));
+                }
+            };
+            out.insert(fn_name.to_owned(), body);
+        }
+        search_from = close_paren.saturating_add(1);
+    }
+    Ok(())
+}
+
 #[test]
 fn every_mutating_v1_route_is_replicated_or_explicitly_fenced() -> Result<(), String> {
     let (mutating_routes, mut violations) = expand_dispatch_v1_mutating_routes()?;
@@ -1169,7 +1311,8 @@ fn every_mutating_v1_route_is_replicated_or_explicitly_fenced() -> Result<(), St
     }
 
     let replicated_src = read_src("src/service/endpoints/core/mux/replicated.rs")?;
-    let replicated_fns = extract_fn_bodies(&replicated_src);
+    let mut replicated_fns = extract_fn_bodies(&replicated_src);
+    expand_replicated_dispatch_macros(&replicated_src, &mut replicated_fns)?;
     let apply_body = replicated_fns
         .get("apply_replicated")
         .ok_or_else(|| "apply_replicated missing from replicated.rs".to_owned())?;

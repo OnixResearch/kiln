@@ -1,6 +1,63 @@
 //! Host claim-holder liveness reporting and orphan reaping (`POST /v1/claims/liveness`).
 
+/// Leader-resolved claim liveness command committed to Raft (backward-compatible
+/// with raw `LivenessReportBody` entries already present in an existing Raft log).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct ResolvedLivenessPayload {
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    live_pids: Vec<u32>,
+    #[serde(default)]
+    live_rex_blocks: Vec<String>,
+    #[serde(default)]
+    grace_ms: Option<u64>,
+    #[serde(default)]
+    now_ms: Option<u64>,
+    #[serde(default)]
+    request_id: Option<String>,
+    #[serde(default)]
+    coordinator: Option<String>,
+}
+
 impl crate::gateway::core::Service {
+    /// Resolve `POST /v1/claims/liveness` on the leader before proposing to
+    /// Raft so standby voters share the leader's coordinator identity.
+    pub(in crate::gateway) fn prepare_replicated_liveness(
+        &self,
+        body: &[u8],
+    ) -> Result<Vec<u8>, crate::gateway::core::ReplyErr> {
+        let body: crate::gateway::leases::input::LivenessReportBody =
+            crate::gateway::core::diag::parse_body(body)?;
+        let payload = ResolvedLivenessPayload {
+            host: body.host,
+            live_pids: body.live_pids,
+            live_rex_blocks: body.live_rex_blocks,
+            grace_ms: body.grace_ms,
+            now_ms: body.now_ms,
+            request_id: body.request_id,
+            coordinator: Some(self.config.machine.clone()),
+        };
+        serde_json::to_vec(&payload).map_err(|error| {
+            crate::gateway::core::err_reply(
+                500,
+                "fleet_internal",
+                format!("cannot encode resolved liveness command: {error}"),
+            )
+        })
+    }
+
+    /// Deterministic replica apply for `POST /v1/claims/liveness`.
+    pub(in crate::gateway) fn apply_resolved_liveness(
+        &self,
+        machine: &str,
+        body: &[u8],
+        now_ms: u64,
+    ) -> crate::gateway::core::Handled {
+        let payload: ResolvedLivenessPayload = crate::gateway::core::diag::parse_body(body)?;
+        self.execute_report_claims_liveness(machine, payload, now_ms)
+    }
+
     // r[impl kiln.fleet.claims]
     pub(in crate::gateway) fn report_claims_liveness(
         &self,
@@ -10,7 +67,25 @@ impl crate::gateway::core::Service {
     ) -> crate::gateway::core::Handled {
         let body: crate::gateway::leases::input::LivenessReportBody =
             crate::gateway::core::diag::parse_body(body)?;
-        let host = body.host.unwrap_or_else(|| machine.to_owned());
+        let payload = ResolvedLivenessPayload {
+            host: body.host,
+            live_pids: body.live_pids,
+            live_rex_blocks: body.live_rex_blocks,
+            grace_ms: body.grace_ms,
+            now_ms: body.now_ms,
+            request_id: body.request_id,
+            coordinator: Some(self.config.machine.clone()),
+        };
+        self.execute_report_claims_liveness(machine, payload, now_ms)
+    }
+
+    fn execute_report_claims_liveness(
+        &self,
+        machine: &str,
+        payload: ResolvedLivenessPayload,
+        now_ms: u64,
+    ) -> crate::gateway::core::Handled {
+        let host = payload.host.unwrap_or_else(|| machine.to_owned());
         if host != machine && !self.is_effective_operator(machine) {
             return Err(crate::gateway::core::err_reply(
                 403,
@@ -18,18 +93,18 @@ impl crate::gateway::core::Service {
                 "only the host itself or an operator may report claim liveness for another host",
             ));
         }
-        let eval_now_ms = body.now_ms.unwrap_or(now_ms);
-        let grace_ms = body
+        let eval_now_ms = payload.now_ms.unwrap_or(now_ms);
+        let grace_ms = payload
             .grace_ms
             .unwrap_or(kiln_fleet_core::DEFAULT_ORPHAN_GRACE_MS);
         let idemp = self.check_idempotent(
             "claims_liveness",
             &host,
-            body.request_id.as_deref(),
+            payload.request_id.as_deref(),
             &serde_json::json!({
                 "host": &host,
-                "live_pids": &body.live_pids,
-                "live_rex_blocks": &body.live_rex_blocks,
+                "live_pids": &payload.live_pids,
+                "live_rex_blocks": &payload.live_rex_blocks,
                 "grace_ms": grace_ms,
                 "now_ms": eval_now_ms,
             }),
@@ -37,6 +112,10 @@ impl crate::gateway::core::Service {
         if let Some((_, _, Some(cached))) = idemp {
             return Ok(cached);
         }
+        let coordinator = payload
+            .coordinator
+            .as_deref()
+            .unwrap_or(self.config.machine.as_str());
 
         let mut pool = self.open("POST /v1/claims/liveness")?;
         let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
@@ -44,12 +123,12 @@ impl crate::gateway::core::Service {
             .fleet_claim(
                 kiln_fleet_core::ClaimCommand::ReportLiveness {
                     host: host.clone(),
-                    live_pids: body.live_pids,
-                    live_rex_blocks: body.live_rex_blocks,
+                    live_pids: payload.live_pids,
+                    live_rex_blocks: payload.live_rex_blocks,
                     grace_ms: Some(grace_ms),
                 },
                 eval_now_ms,
-                &self.config.machine,
+                coordinator,
                 &[],
             )
             .map_err(|error| crate::gateway::core::diag::store_error(&error))?;

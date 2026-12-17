@@ -4,7 +4,6 @@
 /// bounds and coordinator identity are captured ONCE on the leader before
 /// proposal so heterogeneous replicas compute identical expiry timestamps.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ResolvedRenewSessionPayload {
     session: String,
     tool: Option<String>,

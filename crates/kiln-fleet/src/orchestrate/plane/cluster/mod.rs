@@ -869,6 +869,16 @@ impl ClusterCoordinator {
         self.node.applied()
     }
 
+    /// Initiate a controlled Raft §3.10 leadership transfer from this leader to
+    /// remote voter `target_id`.
+    ///
+    /// # Errors
+    /// Returns an error if this node is not the current leader, is shutting
+    /// down, or `target_id` is not a configured remote voter.
+    pub fn transfer_leadership(&self, target_id: &str) -> Result<(), RaftClusterError> {
+        self.node.transfer_leadership(target_id)
+    }
+
     /// Partition or heal this voter (fault injection for tests).
     #[cfg(test)]
     pub(crate) fn set_isolated(&self, isolated: bool) {

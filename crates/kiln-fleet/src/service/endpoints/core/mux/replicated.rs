@@ -352,7 +352,7 @@ impl crate::gateway::core::Service {
         let m = c.principal.machine.as_str();
         self.admit_replicated_prepared(
             c,
-            || self.prepare_replicated_renew(id, &c.request.body),
+            || self.prepare_replicated_renew(m, id, &c.request.body),
             || self.renew_claim(m, id, &c.request.body, c.now_ms),
         )
     }
@@ -365,8 +365,71 @@ impl crate::gateway::core::Service {
         let m = c.principal.machine.as_str();
         self.admit_replicated_prepared(
             c,
-            || self.prepare_replicated_widen(id, &c.request.body, c.now_ms),
+            || self.prepare_replicated_widen(m, id, &c.request.body, c.now_ms),
             || self.widen(m, id, &c.request.body, c.now_ms),
+        )
+    }
+
+    pub(super) fn d_claim_release(
+        &self,
+        id: &str,
+        c: &super::DispatchCtx<'_>,
+    ) -> crate::gateway::core::Handled {
+        let m = c.principal.machine.as_str();
+        self.admit_replicated_prepared(
+            c,
+            || self.prepare_replicated_release(m, id, &c.request.body),
+            || self.release(m, id, &c.request.body, c.now_ms),
+        )
+    }
+
+    pub(super) fn d_claim_narrow(
+        &self,
+        id: &str,
+        c: &super::DispatchCtx<'_>,
+    ) -> crate::gateway::core::Handled {
+        let m = c.principal.machine.as_str();
+        self.admit_replicated_prepared(
+            c,
+            || self.prepare_replicated_narrow(m, id, &c.request.body),
+            || self.narrow(m, id, &c.request.body, c.now_ms),
+        )
+    }
+
+    pub(super) fn d_claim_touched(
+        &self,
+        id: &str,
+        c: &super::DispatchCtx<'_>,
+    ) -> crate::gateway::core::Handled {
+        let m = c.principal.machine.as_str();
+        self.admit_replicated_prepared(
+            c,
+            || self.prepare_replicated_touched(m, id, &c.request.body),
+            || self.touch_claim(m, id, &c.request.body, c.now_ms),
+        )
+    }
+
+    pub(super) fn d_claim_release_session(
+        &self,
+        c: &super::DispatchCtx<'_>,
+    ) -> crate::gateway::core::Handled {
+        let m = c.principal.machine.as_str();
+        self.admit_replicated_prepared(
+            c,
+            || self.prepare_replicated_release_session(&c.request.body),
+            || self.release_session_claims(m, &c.request.body, c.now_ms),
+        )
+    }
+
+    pub(super) fn d_claim_liveness(
+        &self,
+        c: &super::DispatchCtx<'_>,
+    ) -> crate::gateway::core::Handled {
+        let m = c.principal.machine.as_str();
+        self.admit_replicated_prepared(
+            c,
+            || self.prepare_replicated_liveness(&c.request.body),
+            || self.report_claims_liveness(m, &c.request.body, c.now_ms),
         )
     }
 
@@ -392,8 +455,6 @@ impl crate::gateway::core::Service {
     // --- Declarative replicated operator dispatchers ---
 
     replicated_dispatch!(machine_body {
-        d_claim_release_session => release_session_claims,
-        d_claim_liveness => report_claims_liveness,
         d_disruption_budgets_set => set_disruption_budgets,
         d_swarm_create => create_swarm,
         d_dispatch_pause => dispatch_pause,
@@ -407,9 +468,6 @@ impl crate::gateway::core::Service {
     });
 
     replicated_dispatch!(machine_id_body {
-        d_claim_release => release,
-        d_claim_narrow => narrow,
-        d_claim_touched => touch_claim,
         d_swarm_member => swarm_member,
         d_swarm_board => post_swarm_board,
         d_swarm_verdict => swarm_verdict,
@@ -707,7 +765,7 @@ impl crate::gateway::core::Service {
                 );
             };
             if let Some(entry) = authority.committed_entry()
-                && let Ok((applied_index, _)) = service.store.read_raft_applied_cursor()
+                && let Ok((applied_index, _)) = service.store.read_raft_applied_cursor_committed()
                 && entry.log_index <= applied_index
             {
                 return crate::http::Response::new(
@@ -946,15 +1004,15 @@ impl crate::gateway::core::Service {
                 self.apply_resolved_renew_session(machine, body, now_ms)
             }
             ("POST", ["claims", "release-session"]) => {
-                self.release_session_claims(machine, body, now_ms)
+                self.apply_resolved_release_session(machine, body, now_ms)
             }
-            ("POST", ["claims", "liveness"]) => self.report_claims_liveness(machine, body, now_ms),
+            ("POST", ["claims", "liveness"]) => self.apply_resolved_liveness(machine, body, now_ms),
             ("POST", ["claims", id, action]) => match *action {
                 "renew" => self.apply_resolved_renew(machine, id, body, now_ms),
-                "release" => self.release(machine, id, body, now_ms),
+                "release" => self.apply_resolved_release(machine, id, body, now_ms),
                 "widen" => self.apply_resolved_widen(machine, id, body, now_ms),
-                "narrow" => self.narrow(machine, id, body, now_ms),
-                "touched" => self.touch_claim(machine, id, body, now_ms),
+                "narrow" => self.apply_resolved_narrow(machine, id, body, now_ms),
+                "touched" => self.apply_resolved_touched(machine, id, body, now_ms),
                 _ => Err(no_route()),
             },
             ("POST", ["work", "admit"]) => self.admit_work(principal, body, now_ms),

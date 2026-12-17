@@ -205,7 +205,7 @@ fn agreed_leader(health: &[serde_json::Value]) -> Option<usize> {
 fn wait_for_ready_leader(planes: &[PlaneNode]) -> Result<(usize, Vec<serde_json::Value>), String> {
     let mut health = Vec::new();
     let mut ready_idx = None;
-    wait_for("cluster ready leader agreed", || {
+    let waited = wait_for("cluster ready leader agreed", || {
         health = cluster_health(planes).unwrap_or_default();
         if let Some(idx) = agreed_leader(&health)
             && planes
@@ -218,7 +218,10 @@ fn wait_for_ready_leader(planes: &[PlaneNode]) -> Result<(usize, Vec<serde_json:
         } else {
             false
         }
-    })?;
+    });
+    if let Err(err) = waited {
+        return Err(format!("{err}; last health={health:?}"));
+    }
     let idx = ready_idx.ok_or("no ready leader")?;
     Ok((idx, health))
 }
@@ -3217,5 +3220,387 @@ fn cluster_settings_accept_rfc1918_lan_ipv4_raft_and_iroh_peer_urls() -> Result<
     assert_eq!(settings.listen.to_string(), "192.168.1.252:9420");
     assert_eq!(settings.peers.len(), 2);
     assert_eq!(settings.peer_api_urls.len(), 3);
+    Ok(())
+}
+
+fn live_claim_pairs(plane: &PlaneNode) -> Result<Vec<(String, u64)>, String> {
+    let (status, body) = http_get_json(&plane.address, "/v1/claims")?;
+    if status != 200 {
+        return Err(format!("GET /v1/claims on {} answered {status}: {body}", plane.node_id));
+    }
+    let mut pairs = Vec::new();
+    for claim in at(&body, "/claims")
+        .as_array()
+        .ok_or_else(|| format!("claims array missing on {}: {body}", plane.node_id))?
+    {
+        let id = at(claim, "/identity")
+            .as_str()
+            .ok_or("claim identity missing")?
+            .to_owned();
+        let fence = at(claim, "/fence").as_u64().ok_or("claim fence missing")?;
+        pairs.push((id, fence));
+    }
+    pairs.sort();
+    Ok(pairs)
+}
+
+#[test]
+fn standby_voters_match_leader_claim_identities_fences_releases_and_controlled_failover()
+-> Result<(), String> {
+    let planes = start_planes()?;
+    let (leader_idx, initial_health) = wait_for_ready_leader(&planes)?;
+    let old_term = at(
+        initial_health.get(leader_idx).ok_or("leader health missing")?,
+        "/term",
+    )
+    .as_u64()
+    .ok_or("initial term missing")?;
+    let leader = planes.get(leader_idx).ok_or("leader plane missing")?;
+    let standby_indices: Vec<usize> = (0..planes.len()).filter(|&i| i != leader_idx).collect();
+    let target_idx = *standby_indices.first().ok_or("missing standby node B")?;
+    let target_node_id = planes
+        .get(target_idx)
+        .ok_or("missing target standby")?
+        .node_id
+        .clone();
+
+    // 1. Acquire 3 whole-machine deploy claims (distinct deploy sessions, since each
+    //    holder session is capped at 1 concurrent whole-machine claim) + 1 narrow repo claim.
+    let requests = [
+        serde_json::json!({
+            "scope": "aspen3 system",
+            "tool": "antigravity",
+            "session": "antigravity-deploy-aspen3",
+            "purpose": "deploy aspen3 generation",
+            "lease_minutes": 15,
+        }),
+        serde_json::json!({
+            "scope": "britton-desktop system",
+            "tool": "antigravity",
+            "session": "antigravity-deploy-britton-desktop",
+            "purpose": "deploy britton-desktop generation",
+            "lease_minutes": 15,
+        }),
+        serde_json::json!({
+            "scope": "aspen2 system",
+            "tool": "antigravity",
+            "session": "antigravity-deploy-aspen2",
+            "purpose": "deploy aspen2 generation",
+            "lease_minutes": 15,
+        }),
+        serde_json::json!({
+            "scope": "onix/kiln crates/kiln-fleet",
+            "tool": "antigravity",
+            "session": "antigravity-failover-check",
+            "purpose": "verify claim parity",
+            "lease_minutes": 15,
+        }),
+    ];
+    let mut granted_pairs: Vec<(String, u64)> = Vec::new();
+    for payload in &requests {
+        let (status, body) = http_post(&leader.address, "/v1/claims", payload)?;
+        assert_eq!(status, 201, "acquire failed: {body}");
+        let id = at(&body, "/claim/identity")
+            .as_str()
+            .ok_or("missing claim identity")?
+            .to_owned();
+        let fence = at(&body, "/claim/fence")
+            .as_u64()
+            .ok_or("missing claim fence")?;
+        granted_pairs.push((id, fence));
+    }
+    let max_pre_failover_fence = granted_pairs
+        .iter()
+        .map(|(_, fence)| *fence)
+        .max()
+        .ok_or("no granted fences")?;
+    let mut expected_sorted = granted_pairs.clone();
+    expected_sorted.sort();
+
+    // 2. Verify Node B and Node C (standbys) show the EXACT SAME identity & fence for every claim.
+    wait_for("all standbys converge with identical claim identities and fences", || {
+        planes
+            .iter()
+            .all(|plane| live_claim_pairs(plane).is_ok_and(|pairs| pairs == expected_sorted))
+    })?;
+    for plane in &planes {
+        assert_eq!(
+            live_claim_pairs(plane)?,
+            expected_sorted,
+            "standby {} diverged from leader claim identities/fences",
+            plane.node_id
+        );
+    }
+
+    // 3. Release all 4 claims on Node A (leader).
+    for (id, fence) in &granted_pairs {
+        let (status, body) = http_post(
+            &leader.address,
+            &format!("/v1/claims/{id}/release"),
+            &serde_json::json!({ "fence": fence, "note": "deploy complete" }),
+        )?;
+        assert_eq!(status, 200, "release {id} failed: {body}");
+        assert_eq!(at(&body, "/outcome"), "released", "{body}");
+    }
+
+    // 4. Verify Node B and Node C immediately reflect 0 open claims in GET /v1/claims.
+    wait_for("all standbys converge to 0 open claims after release", || {
+        planes
+            .iter()
+            .all(|plane| live_claim_pairs(plane).is_ok_and(|pairs| pairs.is_empty()))
+    })?;
+    for plane in &planes {
+        assert!(
+            live_claim_pairs(plane)?.is_empty(),
+            "standby {} still retained released claims",
+            plane.node_id
+        );
+    }
+
+    // 5. Controlled Raft §3.10 leadership transfer from Node A -> Node B (`aspen1`-style standby).
+    let leader_cluster = leader.service.cluster().ok_or("leader cluster missing")?;
+    leader_cluster
+        .transfer_leadership(&target_node_id)
+        .map_err(dbg)?;
+
+    let mut post_transfer_health = Vec::new();
+    wait_for("leadership transfers cleanly to target standby Node B", || {
+        post_transfer_health = cluster_health(&planes).unwrap_or_default();
+        agreed_leader(&post_transfer_health).is_some_and(|idx| {
+            planes.get(idx).is_some_and(|p| p.node_id == target_node_id)
+                && post_transfer_health
+                    .get(idx)
+                    .and_then(|c| at(c, "/term").as_u64())
+                    .is_some_and(|term| term > old_term)
+        })
+    })?;
+
+    let new_leader = planes.get(target_idx).ok_or("new leader plane missing")?;
+    assert!(
+        live_claim_pairs(new_leader)?.is_empty(),
+        "new leader {} must serve 0 open claims after failover",
+        new_leader.node_id
+    );
+
+    // Acquire a fresh whole-machine claim on the new leader and verify strictly monotonic fence + parity.
+    let (fresh_status, fresh_body) = http_post(
+        &new_leader.address,
+        "/v1/claims",
+        &serde_json::json!({
+            "scope": "britton-desktop system",
+            "tool": "antigravity",
+            "session": "post-failover-session",
+            "purpose": "fresh claim on new leader",
+            "lease_minutes": 15,
+        }),
+    )?;
+    assert_eq!(fresh_status, 201, "post-failover acquire failed: {fresh_body}");
+    let fresh_id = at(&fresh_body, "/claim/identity")
+        .as_str()
+        .ok_or("missing fresh identity")?
+        .to_owned();
+    let fresh_fence = at(&fresh_body, "/claim/fence")
+        .as_u64()
+        .ok_or("missing fresh fence")?;
+    assert!(
+        fresh_fence > max_pre_failover_fence,
+        "post-failover fence {fresh_fence} must be strictly greater than pre-failover fence {max_pre_failover_fence}"
+    );
+
+    let fresh_expected = vec![(fresh_id, fresh_fence)];
+    wait_for("all voters agree on fresh post-failover claim", || {
+        planes
+            .iter()
+            .all(|plane| live_claim_pairs(plane).is_ok_and(|pairs| pairs == fresh_expected))
+    })?;
+
+    for plane in planes {
+        stop_plane(plane)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn divergent_standby_self_heals_stale_release_and_lagging_next_fence() -> Result<(), String> {
+    let planes = start_planes()?;
+    let (leader_idx, _) = wait_for_ready_leader(&planes)?;
+    let leader = planes.get(leader_idx).ok_or("leader plane missing")?;
+    let standby_idx = (0..planes.len())
+        .find(|&i| i != leader_idx)
+        .ok_or("missing standby")?;
+    let standby = planes.get(standby_idx).ok_or("standby plane missing")?;
+
+    // Advance leader fence counter slightly so we can simulate a lagging standby.
+    for idx in 0..3_u32 {
+        let (st, created) = http_post(
+            &leader.address,
+            "/v1/claims",
+            &serde_json::json!({
+                "scope": format!("onix/kiln crates/warmup-{idx}"),
+                "tool": "omp",
+                "session": format!("warmup-{idx}"),
+                "purpose": "advance fence",
+                "lease_minutes": 5,
+            }),
+        )?;
+        assert_eq!(st, 201, "{created}");
+        let id = at(&created, "/claim/identity")
+            .as_str()
+            .ok_or("warmup id missing")?
+            .to_owned();
+        let fence = at(&created, "/claim/fence")
+            .as_u64()
+            .ok_or("warmup fence missing")?;
+        let (rel_st, rel_body) = http_post(
+            &leader.address,
+            &format!("/v1/claims/{id}/release"),
+            &serde_json::json!({ "fence": fence, "note": "warmup done" }),
+        )?;
+        assert_eq!(rel_st, 200, "{rel_body}");
+    }
+
+    // Acquire a whole-machine claim on leader and wait for replication.
+    let (st, created) = http_post(
+        &leader.address,
+        "/v1/claims",
+        &serde_json::json!({
+            "scope": "aspen2 system",
+            "tool": "antigravity",
+            "session": "drift-repro-session",
+            "purpose": "simulate pre-existing aspen3 drift",
+            "lease_minutes": 15,
+        }),
+    )?;
+    assert_eq!(st, 201, "{created}");
+    let leader_id = at(&created, "/claim/identity")
+        .as_str()
+        .ok_or("leader claim id missing")?
+        .to_owned();
+    let leader_fence = at(&created, "/claim/fence")
+        .as_u64()
+        .ok_or("leader claim fence missing")?;
+    let granted_ms = at(&created, "/claim/granted_ms")
+        .as_u64()
+        .ok_or("leader granted_ms missing")?;
+    assert!(leader_fence >= 4, "expected leader fence >= 4, got {leader_fence}");
+
+    wait_for("standby applies initial claim before drift injection", || {
+        live_claim_pairs(standby)
+            .is_ok_and(|pairs| pairs == vec![(leader_id.clone(), leader_fence)])
+    })?;
+
+    // Inject the exact pre-existing `aspen3` divergent SQLite state on `standby`:
+    // replace the claim row with an older standby-local fence/identity AND regress `next_fence`.
+    let drifted_fence = 1_u64;
+    let drifted_scope =
+        kiln_fleet_core::parse_scope("aspen2", "system").map_err(|err| err.message)?;
+    let drifted_holder = kiln_fleet_core::FleetAgent {
+        tool: "antigravity".to_owned(),
+        host: "britton-desktop".to_owned(),
+        session: "drift-repro-session".to_owned(),
+    };
+    let drifted_id = kiln_fleet_core::claims::claim_identity(
+        &drifted_scope,
+        &drifted_holder,
+        granted_ms,
+        drifted_fence,
+    )
+    .map_err(|err| err.message)?;
+    {
+        let mut conn = rusqlite::Connection::open(&standby.service.store.database)
+            .map_err(|err| format!("open standby sqlite: {err}"))?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|err| format!("begin drift inject tx: {err}"))?;
+        let raw_payload: String = tx
+            .query_row(
+                "SELECT payload_json FROM fleet_claims WHERE claim_id = ?1",
+                [leader_id.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|err| format!("read standby claim payload: {err}"))?;
+        let mut claim_doc: serde_json::Value =
+            serde_json::from_str(&raw_payload).map_err(|err| err.to_string())?;
+        if let Some(obj) = claim_doc.as_object_mut() {
+            obj.insert("identity".to_owned(), serde_json::json!(drifted_id.as_str()));
+            obj.insert("fence".to_owned(), serde_json::json!(drifted_fence));
+            obj.insert("initial_fence".to_owned(), serde_json::json!(drifted_fence));
+        }
+        let drifted_json = serde_json::to_string(&claim_doc).map_err(|err| err.to_string())?;
+        tx.execute(
+            "UPDATE fleet_claims SET claim_id = ?1, fence = ?2, payload_json = ?3 WHERE claim_id = ?4",
+            rusqlite::params![
+                drifted_id.as_str(),
+                i64::try_from(drifted_fence).unwrap_or(1),
+                drifted_json,
+                leader_id.as_str(),
+            ],
+        )
+        .map_err(|err| format!("rewrite standby claim row: {err}"))?;
+        tx.execute(
+            "UPDATE fleet_meta SET meta_value = '2' WHERE meta_key = 'next_fence'",
+            [],
+        )
+        .map_err(|err| format!("regress standby next_fence: {err}"))?;
+        tx.execute(
+            "UPDATE fleet_meta SET meta_value = CAST(CAST(meta_value AS INTEGER) + 1 AS TEXT) WHERE meta_key = 'state_version'",
+            [],
+        )
+        .map_err(|err| format!("bump standby state_version: {err}"))?;
+        tx.commit()
+            .map_err(|err| format!("commit drift inject tx: {err}"))?;
+    }
+    standby.service.store.invalidate_pools();
+    assert_eq!(
+        live_claim_pairs(standby)?,
+        vec![(drifted_id.as_str().to_owned(), drifted_fence)],
+        "standby should now hold the injected divergent claim row"
+    );
+
+    // Release the leader's claim: standby MUST self-heal by closing its divergent local row AND
+    // reconciling `next_fence` back up to the leader's floor!
+    let (rel_st, rel_body) = http_post(
+        &leader.address,
+        &format!("/v1/claims/{leader_id}/release"),
+        &serde_json::json!({ "fence": leader_fence, "note": "reconcile stale standby" }),
+    )?;
+    assert_eq!(rel_st, 200, "leader release failed: {rel_body}");
+
+    wait_for("divergent standby closes stale claim row on replicated release", || {
+        live_claim_pairs(standby).is_ok_and(|pairs| pairs.is_empty())
+    })?;
+
+    // Next fresh acquire on leader MUST converge to the exact same (identity, fence) on the healed standby!
+    let (next_st, next_body) = http_post(
+        &leader.address,
+        "/v1/claims",
+        &serde_json::json!({
+            "scope": "aspen2 system",
+            "tool": "antigravity",
+            "session": "post-heal-session",
+            "purpose": "verify fence parity after self-heal",
+            "lease_minutes": 15,
+        }),
+    )?;
+    assert_eq!(next_st, 201, "post-heal acquire failed: {next_body}");
+    let healed_id = at(&next_body, "/claim/identity")
+        .as_str()
+        .ok_or("healed id missing")?
+        .to_owned();
+    let healed_fence = at(&next_body, "/claim/fence")
+        .as_u64()
+        .ok_or("healed fence missing")?;
+    assert!(healed_fence > leader_fence);
+
+    let healed_expected = vec![(healed_id, healed_fence)];
+    wait_for("healed standby converges to exact leader identity and fence", || {
+        planes
+            .iter()
+            .all(|plane| live_claim_pairs(plane).is_ok_and(|pairs| pairs == healed_expected))
+    })?;
+
+    for plane in planes {
+        stop_plane(plane)?;
+    }
     Ok(())
 }

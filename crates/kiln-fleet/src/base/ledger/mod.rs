@@ -243,6 +243,177 @@ impl Store {
         Ok((applied_idx, applied_tok))
     }
 
+    /// Read the committed `(applied_index, applied_fencing_token)` cursor from
+    /// `raft_applied_cursor` WITHOUT running startup crash-recovery promotion of
+    /// `pending_index`.
+    ///
+    /// Live `replica_applier` MUST call this pure read-only helper instead of
+    /// [`Self::read_raft_applied_cursor`], because `KilnStateMachine::apply`
+    /// records `pending_index = log_index` immediately before invoking the
+    /// applier; running crash-recovery signature promotion during a live apply
+    /// would allow any concurrent non-Raft SQLite write to falsely promote
+    /// `pending_index` and silently skip the committed Raft entry.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if opening or querying the SQLite database fails.
+    pub fn read_raft_applied_cursor_committed(&self) -> Result<(u64, u64), String> {
+        if !self.database.exists() {
+            return Ok((0, 0));
+        }
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = rusqlite::Connection::open_with_flags(&self.database, flags).map_err(|err| {
+            format!(
+                "cannot open sqlite {} to read committed raft cursor: {err}",
+                self.database.display()
+            )
+        })?;
+        conn.busy_timeout(std::time::Duration::from_millis(READ_ONLY_BUSY_TIMEOUT_MS))
+            .map_err(|err| format!("cannot set raft cursor busy_timeout: {err}"))?;
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'raft_applied_cursor'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|err| format!("cannot query sqlite_master for raft_applied_cursor: {err}"))?;
+        if exists == 0 {
+            return Ok((0, 0));
+        }
+        match conn.query_row(
+            "SELECT applied_index, applied_fencing_token FROM raft_applied_cursor WHERE id = 1",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        ) {
+            Ok((idx, tok)) => Ok((
+                u64::try_from(idx).unwrap_or(0),
+                u64::try_from(tok).unwrap_or(0),
+            )),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok((0, 0)),
+            Err(err) => Err(format!("cannot read committed raft_applied_cursor: {err}")),
+        }
+    }
+
+    /// Monotonically advance `fleet_meta.next_fence` to at least `min_next_fence`
+    /// when a pre-existing lagging standby diverged below the leader's fence floor.
+    ///
+    /// On in-sync replicas (`local_next_fence >= min_next_fence`) this returns
+    /// `Ok(None)` via a read-only probe without acquiring a write lock. When
+    /// reconciliation advances `next_fence`, it bumps `fleet_meta.state_version`
+    /// and invalidates connection pools so cached open-claim views reload cleanly.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if inspecting or updating SQLite fails.
+    pub fn reconcile_claim_next_fence_at_least(
+        &self,
+        min_next_fence: u64,
+    ) -> Result<Option<(u64, u64)>, String> {
+        if min_next_fence <= 1 {
+            return Ok(None);
+        }
+        if !self.database.exists() {
+            let _init = self.open_fresh()?;
+        }
+        // Fast read-only probe so in-sync replicas never acquire a write lock.
+        let needs_reconcile = {
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let conn = rusqlite::Connection::open_with_flags(&self.database, flags).map_err(|err| {
+                format!(
+                    "cannot open sqlite {} to probe fleet next_fence: {err}",
+                    self.database.display()
+                )
+            })?;
+            conn.busy_timeout(std::time::Duration::from_millis(READ_ONLY_BUSY_TIMEOUT_MS))
+                .map_err(|err| format!("cannot set next_fence probe busy_timeout: {err}"))?;
+            let has_meta: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'fleet_meta'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|err| format!("cannot check fleet_meta table: {err}"))?;
+            if has_meta == 0 {
+                true
+            } else {
+                let current = match conn.query_row(
+                    "SELECT meta_value FROM fleet_meta WHERE meta_key = 'next_fence'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                ) {
+                    Ok(raw) => raw.parse::<u64>().unwrap_or(1),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => 1,
+                    Err(err) => return Err(format!("cannot read fleet_meta.next_fence: {err}")),
+                };
+                current < min_next_fence
+            }
+        };
+        if !needs_reconcile {
+            return Ok(None);
+        }
+        // Ensure normalized tables exist on a brand-new database before updating fleet_meta.
+        let _init = self.open_fresh()?;
+        let mut conn = rusqlite::Connection::open(&self.database).map_err(|err| {
+            format!(
+                "cannot open sqlite {} to reconcile fleet next_fence: {err}",
+                self.database.display()
+            )
+        })?;
+        conn.busy_timeout(std::time::Duration::from_millis(READ_ONLY_BUSY_TIMEOUT_MS))
+            .map_err(|err| format!("cannot set next_fence reconcile busy_timeout: {err}"))?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|err| format!("cannot begin next_fence reconcile transaction: {err}"))?;
+        let has_meta: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'fleet_meta'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|err| format!("cannot check fleet_meta table in tx: {err}"))?;
+        if has_meta == 0 {
+            return Ok(None);
+        }
+        let current = match tx.query_row(
+            "SELECT meta_value FROM fleet_meta WHERE meta_key = 'next_fence'",
+            [],
+            |row| row.get::<_, String>(0),
+        ) {
+            Ok(raw) => raw.parse::<u64>().unwrap_or(1),
+            Err(rusqlite::Error::QueryReturnedNoRows) => 1,
+            Err(err) => return Err(format!("cannot read fleet_meta.next_fence in tx: {err}")),
+        };
+        if current >= min_next_fence {
+            return Ok(None);
+        }
+        let state_version = match tx.query_row(
+            "SELECT meta_value FROM fleet_meta WHERE meta_key = 'state_version'",
+            [],
+            |row| row.get::<_, String>(0),
+        ) {
+            Ok(raw) => raw.parse::<u64>().unwrap_or(0),
+            Err(rusqlite::Error::QueryReturnedNoRows) => 0,
+            Err(err) => return Err(format!("cannot read fleet_meta.state_version in tx: {err}")),
+        };
+        let next_version = state_version.saturating_add(1);
+        tx.execute(
+            "INSERT INTO fleet_meta (meta_key, meta_value) VALUES ('next_fence', ?1)
+             ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value",
+            [min_next_fence.to_string()],
+        )
+        .map_err(|err| format!("cannot update fleet_meta.next_fence: {err}"))?;
+        tx.execute(
+            "INSERT INTO fleet_meta (meta_key, meta_value) VALUES ('state_version', ?1)
+             ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value",
+            [next_version.to_string()],
+        )
+        .map_err(|err| format!("cannot update fleet_meta.state_version: {err}"))?;
+        tx.commit()
+            .map_err(|err| format!("cannot commit fleet next_fence reconciliation: {err}"))?;
+        self.invalidate_pools();
+        Ok(Some((current, min_next_fence)))
+    }
+
     fn with_raft_cursor_tx<T>(
         &self,
         action: &str,

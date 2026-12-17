@@ -676,6 +676,22 @@ impl RaftNode {
         self.state_machine.applied_commits()
     }
 
+    pub(super) fn transfer_leadership(&self, target_id: &str) -> Result<(), RaftClusterError> {
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(RaftClusterError::Raft(
+                "cluster node is shutting down".to_owned(),
+            ));
+        }
+        if !self.has_peer(target_id) {
+            return Err(RaftClusterError::InvalidConfig(format!(
+                "leadership transfer target {target_id:?} is not a configured remote voter"
+            )));
+        }
+        self.runtime
+            .block_on(self.molten.transfer_leadership(target_id.to_owned()))
+            .map_err(map_runtime_error)
+    }
+
     #[cfg(test)]
     pub(super) fn set_isolated(&self, isolated: bool) {
         self.molten.set_isolated(isolated);
