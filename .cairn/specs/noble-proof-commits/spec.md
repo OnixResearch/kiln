@@ -1,0 +1,26 @@
+# Noble + Vermilion Proof-Carrying Commits Specification
+
+## Purpose
+
+Make broken proofs unrepresentable in `mantle-vcs` history by fusing code edits with Vermilion Lean 4 proof-tactic derivations, offline triple-kernel verification, and early-cutoff `.npkg` packaging.
+
+## Requirements
+
+### Requirement: Proof-carrying commits execute triple-kernel Lean and Verus verification offline
+
+r[derive.noble.proof_commit] Every `mantle.vcs.proof-commit.v1` derivation MUST execute `vermilion` VC translation, Verus checking, and triple-kernel Lean 4.35 replay (`nanoda_bin`, `con-ron --verified --jobs=1`, `leanchecker-paranoid --fresh`) inside an offline Mantle sandbox.
+
+### Requirement: Broken proofs are unrepresentable in materialized tree history
+
+r[derive.noble.unrepresentable_broken] Any `sorry`, unproved VC, or triple-kernel Lean/Verus rejection MUST prevent `tree_id` materialization so broken proofs cannot enter `mantle-vcs` history.
+
+### Requirement: Proof-only refactors trigger early cutoff on `.npkg` packaging and LMS/HSS signing
+
+r[derive.noble.floating_npkg_cutoff]
+- GIVEN a proof-carrying commit that refactors Lean tactics or Rust comments without altering the compiled `.text` bytes or `noble-pinned-spec-manifest/v2`
+- WHEN the floating `noble-pack` tip derivation evaluates
+- THEN `BLAKE3(.text + manifest)` matches the prior tip and early cutoff MUST reuse the existing `.npkg` and LMS/HSS signature without triggering a new key ceremony
+
+### Requirement: `noble-iroh-store` preserves full derivation-to-`.npkg` BLAKE3 chain provenance
+
+r[derive.noble.iroh_chain] Every `.npkg` stored in `noble-store-core` / `noble-iroh-store` MUST record its producing `drv_id`, `vermilion` tactic digest, and triple-kernel attestation digest without conflating package authentication with theorem replay.

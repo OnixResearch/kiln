@@ -1,11 +1,12 @@
 # Typed Lattice 9-node DAG for Derive-the-World Wave 15:
 # Zero-Trust P2P Nix/Mantle Builder Pool (fzakaria/potluck adaptation) —
 # dynamic build-hook + builders-use-substitutes = true + N-of-M quorum admission
-# (`crunch-nix-gateway-core::build_hook`), stateless speed-normalized decaying-credit
-# + `built_by` cache-warmth scheduler (`crunch-remote-core::p2p_pool`),
-# relay-first Iroh NAT dialer + 2s liveness eviction + 10m single-use link codes
-# (`kiln-adapter-iroh::nat_dialer`), `#![no_std]` lending caps & equivocation
-# quarantine (`kiln-fleet-core::p2p_builder_pool`), and `onix-core` NixOS Clan
+# (`crunch-nix-gateway-core::build_hook`, `mantle-p2p-hook` binary + `p2p_hook_runtime` E2E),
+# stateless speed-normalized decaying-credit + `built_by` cache-warmth scheduler
+# (`crunch-remote-core::p2p_pool`), relay-first Iroh NAT dialer + 2s liveness eviction +
+# 10m single-use link codes + live Iroh ALPN transport (`kiln-adapter-iroh::{nat_dialer,p2p_pool_transport}`,
+# `p2p_pool_iroh_e2e`) + `kiln pool` CLI (`onix-kiln-cli`), `#![no_std]` lending caps &
+# equivocation quarantine (`kiln-fleet-core::p2p_builder_pool`), and `onix-core` NixOS Clan
 # cgroup-capped `p2p-builder-pool` module.
 #
 # Cairn changes:
@@ -32,10 +33,10 @@ let preflight_cmd =
   "%{prelude} rm -rf \"$OUT_ROOT\"; mkdir -p \"$OUT_ROOT\"; cairn change show derive-world-p2p-builder-pool --root \"$MANTLE_DIR\" > \"$OUT_ROOT/mantle-wave15.json\"; cairn change show derive-world-p2p-builder-pool --root \"$KILN_DIR\" > \"$OUT_ROOT/kiln-wave15.json\"; printf 'WAVE15_PREFLIGHT=PASS\\n'"
 in
 let mantle_hook_pool_cmd =
-  "%{prelude} (cd \"$MANTLE_DIR\" && run_logged \"$OUT_ROOT/arm-mantle-hook-pool.log\" nix develop \"$MANTLE_DIR\" --command cargo test --locked -p crunch-nix-gateway-core -p crunch-remote-core -- build_hook p2p_pool); printf 'ARM_MANTLE_HOOK_POOL=PASS\\n'"
+  "%{prelude} (cd \"$MANTLE_DIR\" && run_logged \"$OUT_ROOT/arm-mantle-hook-pool.log\" nix develop \"$MANTLE_DIR\" --command bash -lc 'set -euo pipefail; cargo test --locked -p crunch-nix-gateway-core -p crunch-remote-core -- build_hook p2p_pool; cargo build --locked -p crunch-nix-gateway --bin mantle-p2p-hook; cargo test --locked -p crunch-nix-gateway --test p2p_hook_runtime'); printf 'ARM_MANTLE_HOOK_POOL=PASS\\n'"
 in
 let kiln_nat_dialer_cmd =
-  "%{prelude} (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-kiln-nat-dialer.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p kiln-adapter-iroh -- nat_dialer); printf 'ARM_KILN_NAT_DIALER=PASS\\n'"
+  "%{prelude} (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-kiln-nat-dialer.log\" nix develop \"$KILN_DIR\" --command bash -lc 'set -euo pipefail; cargo test --locked -p kiln-adapter-iroh --lib -- nat_dialer p2p_pool_transport; cargo test --locked -p kiln-adapter-iroh --test p2p_pool_iroh_e2e; cargo test --locked -p onix-kiln-cli --bin kiln -- pool::tests'); printf 'ARM_KILN_NAT_DIALER=PASS\\n'"
 in
 let kiln_fleet_quarantine_cmd =
   "%{prelude} if (cd \"$KILN_DIR\" && run_logged \"$OUT_ROOT/arm-kiln-fleet-quarantine.log\" nix develop \"$KILN_DIR\" --command cargo test --locked -p kiln-fleet-core -- p2p_builder_pool) && grep -q 'test result: ok\\.' \"$OUT_ROOT/arm-kiln-fleet-quarantine.log\"; then printf 'EQUIVOCATION_GUARD=ENFORCED\\n' > \"$OUT_ROOT/EQUIVOCATION_GUARD.txt\"; else printf 'EQUIVOCATION_GUARD=BYPASSED\\n' > \"$OUT_ROOT/EQUIVOCATION_GUARD.txt\"; fi; cat \"$OUT_ROOT/EQUIVOCATION_GUARD.txt\""
@@ -50,14 +51,14 @@ in
   {
     meta = {
       name = "derive-world-wave15-p2p-builder-pool",
-      description = "Wave 15 Zero-Trust P2P Builder Pool (Potluck adaptation) DAG: verifies Mantle build-hook wire/quorum admission + stateless decaying-credit built_by scheduler, Kiln relay-first NAT Iroh dialer + 10m single-use link codes + #![no_std] lending caps & equivocation quarantine, and onix-core Clan NixOS cgroup-capped builder-pool module.",
+      description = "Wave 15 Zero-Trust P2P Builder Pool (Potluck adaptation) DAG: verifies Mantle build-hook wire/quorum admission, mantle-p2p-hook runtime binary E2E & built_by credit scheduler, Kiln relay-first NAT Iroh dialer + live Iroh ALPN transport E2E + kiln pool CLI + #![no_std] lending caps & equivocation quarantine, and onix-core Clan NixOS cgroup-capped builder-pool module.",
       created = "2026-12-16T21:05:00+00:00",
-      modified = "2026-12-16T21:05:00+00:00",
+      modified = "2026-12-17T02:50:00+00:00",
     },
     nodes = [
       { id = 0, label = "Preflight Wave 15 Cairn Changes (mantle + kiln)", x = 0, y = 0, input_ports = [{ id = 0, label = "stdin", type_tag = "string" }], output_ports = [{ id = 1, label = "stdout", type_tag = "string" }, { id = 2, label = "stderr", type_tag = "string" }, { id = 3, label = "exit", type_tag = "exitcode" }] },
-      { id = 1, label = "Mantle Nix build-hook, Quorum Admission & built_by Credit Scheduler", x = 360, y = -240, input_ports = [{ id = 4, label = "stdin", type_tag = "string" }], output_ports = [{ id = 5, label = "stdout", type_tag = "string" }, { id = 6, label = "stderr", type_tag = "string" }, { id = 7, label = "exit", type_tag = "exitcode" }] },
-      { id = 2, label = "Kiln Relay-First Iroh NAT Dialer & 10m Device Link Codes", x = 360, y = -80, input_ports = [{ id = 8, label = "stdin", type_tag = "string" }], output_ports = [{ id = 9, label = "stdout", type_tag = "string" }, { id = 10, label = "stderr", type_tag = "string" }, { id = 11, label = "exit", type_tag = "exitcode" }] },
+      { id = 1, label = "Mantle mantle-p2p-hook Runtime Binary, Quorum Admission & built_by Credit Scheduler", x = 360, y = -240, input_ports = [{ id = 4, label = "stdin", type_tag = "string" }], output_ports = [{ id = 5, label = "stdout", type_tag = "string" }, { id = 6, label = "stderr", type_tag = "string" }, { id = 7, label = "exit", type_tag = "exitcode" }] },
+      { id = 2, label = "Kiln Iroh NAT Dialer, Live ALPN Pool Transport E2E & kiln pool CLI", x = 360, y = -80, input_ports = [{ id = 8, label = "stdin", type_tag = "string" }], output_ports = [{ id = 9, label = "stdout", type_tag = "string" }, { id = 10, label = "stderr", type_tag = "string" }, { id = 11, label = "exit", type_tag = "exitcode" }] },
       { id = 3, label = "Kiln #![no_std] Lending Caps & Bit-for-Bit Equivocation Quarantine", x = 360, y = 80, input_ports = [{ id = 12, label = "stdin", type_tag = "string" }], output_ports = [{ id = 13, label = "stdout", type_tag = "string" }, { id = 14, label = "stderr", type_tag = "string" }, { id = 15, label = "exit", type_tag = "exitcode" }] },
       { id = 4, label = "onix-core Clan/NixOS Cgroup-Capped p2p-builder-pool Module", x = 360, y = 240, input_ports = [{ id = 16, label = "stdin", type_tag = "string" }], output_ports = [{ id = 17, label = "stdout", type_tag = "string" }, { id = 18, label = "stderr", type_tag = "string" }, { id = 19, label = "exit", type_tag = "exitcode" }] },
       { id = 5, label = "Gate Equivocation Quarantine (ENFORCED vs BYPASSED)", x = 720, y = 80, input_ports = [{ id = 20, label = "value", type_tag = "any" }], output_ports = [{ id = 21, label = "enforced", type_tag = "any" }, { id = 22, label = "bypassed", type_tag = "any" }] },
