@@ -7,6 +7,9 @@ use alloc::vec::Vec;
 use super::MAX_TOUCHED_PATHS_PER_ENTRY;
 use super::batch_id::BatchId;
 use super::bisect::bisect_entries_fifo;
+use super::commutativity::{
+    CommutativityProof, MAX_COMMUTATIVITY_PROOFS, TransformDerivationRef,
+};
 use super::conflict::{ConflictLocation, ConflictTriage, classify_conflicts};
 use super::error::MergeTrainError;
 use super::events::{MergeTrainEvent, MergeTrainEventKind};
@@ -103,6 +106,13 @@ impl MergeTrainState {
                 pr_number,
                 touched_paths,
             } => self.handle_set_touched_paths(pr_number, touched_paths),
+            MergeTrainCommand::AttachDerivationRef {
+                pr_number,
+                derivation,
+            } => self.handle_attach_derivation_ref(pr_number, derivation),
+            MergeTrainCommand::RecordCommutativityProof { proof } => {
+                self.handle_record_commutativity_proof(proof)
+            }
         }
     }
 
@@ -189,6 +199,7 @@ impl MergeTrainState {
             enqueued_at_ms,
             touched_paths: Vec::new(),
             fifo_skips: 0,
+            derivation: None,
         });
         let position = self.queued.len();
         self.metrics.enqueued_total = self.metrics.enqueued_total.saturating_add(1);
@@ -399,6 +410,7 @@ impl MergeTrainState {
         }
 
         let previous_base_sha = self.target_base_sha.replace(new_base_sha.clone());
+        self.commutativity_proofs.clear();
         let mut effects = Vec::new();
         let had_in_flight = self.active_batch.is_some() || self.bisect.is_some();
         let mut cancelled_batch_id = None;
@@ -686,6 +698,77 @@ impl MergeTrainState {
         if let Some(entry) = self.queued.get_mut(entry_idx) {
             entry.touched_paths = canonical.into_iter().collect();
         }
+        self.invalidate_proofs_for_pr(pr_number);
+        Ok(CommandOutcome::default())
+    }
+
+    fn handle_attach_derivation_ref(
+        &mut self,
+        pr_number: u64,
+        derivation: TransformDerivationRef,
+    ) -> Result<CommandOutcome, MergeTrainError> {
+        derivation.validate()?;
+        let Some(entry) = self
+            .queued
+            .iter_mut()
+            .find(|entry| entry.pr_number == pr_number)
+        else {
+            return Err(MergeTrainError::EntryNotFound { pr_number });
+        };
+        entry.derivation = Some(derivation);
+        self.invalidate_proofs_for_pr(pr_number);
+        Ok(CommandOutcome::default())
+    }
+
+    fn handle_record_commutativity_proof(
+        &mut self,
+        proof: CommutativityProof,
+    ) -> Result<CommandOutcome, MergeTrainError> {
+        proof.validate()?;
+        match self.target_base_sha.as_deref() {
+            Some(expected) if expected == proof.base_sha.as_str() => {}
+            Some(expected) => {
+                return Err(MergeTrainError::StaleBatchBase {
+                    expected_base_sha: expected.to_string(),
+                    observed_base_sha: proof.base_sha,
+                });
+            }
+            None => {
+                return Err(MergeTrainError::InvalidInput {
+                    field: "target_base_sha".to_string(),
+                    reason:
+                        "target base SHA must be known before recording commutativity proofs"
+                            .to_string(),
+                });
+            }
+        }
+        if !self.queued.iter().any(|entry| entry.pr_number == proof.pr_a) {
+            return Err(MergeTrainError::EntryNotFound {
+                pr_number: proof.pr_a,
+            });
+        }
+        if !self.queued.iter().any(|entry| entry.pr_number == proof.pr_b) {
+            return Err(MergeTrainError::EntryNotFound {
+                pr_number: proof.pr_b,
+            });
+        }
+
+        let canonical_pair = proof.canonical_pair();
+        if let Some(existing) = self.commutativity_proofs.iter_mut().find(|existing| {
+            existing.base_sha == proof.base_sha && existing.canonical_pair() == canonical_pair
+        }) {
+            *existing = proof;
+            return Ok(CommandOutcome::default());
+        }
+        if self.commutativity_proofs.len() >= MAX_COMMUTATIVITY_PROOFS {
+            return Err(MergeTrainError::InvalidInput {
+                field: "commutativity_proofs".to_string(),
+                reason: format!(
+                    "commutativity proof count reached MAX_COMMUTATIVITY_PROOFS ({MAX_COMMUTATIVITY_PROOFS})"
+                ),
+            });
+        }
+        self.commutativity_proofs.push(proof);
         Ok(CommandOutcome::default())
     }
 }

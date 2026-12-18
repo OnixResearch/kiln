@@ -2,6 +2,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
+use super::commutativity::CommutativityProof;
 use super::error::MergeTrainError;
 use super::events::{MergeTrainEvent, MergeTrainMetrics};
 use super::policy::{MergeTrainPolicy, MergeTrainPolicySummary};
@@ -84,6 +85,8 @@ pub struct MergeTrainState {
     pub metrics: MergeTrainMetrics,
     #[serde(default)]
     pub recent_events: Vec<MergeTrainEvent>,
+    #[serde(default)]
+    pub commutativity_proofs: Vec<CommutativityProof>,
 }
 
 impl Default for MergeTrainState {
@@ -106,6 +109,7 @@ impl Default for MergeTrainState {
             bisect: None,
             metrics: MergeTrainMetrics::default(),
             recent_events: Vec::new(),
+            commutativity_proofs: Vec::new(),
         }
     }
 }
@@ -227,6 +231,11 @@ impl MergeTrainState {
 
     pub(super) fn event_repository(&self) -> String {
         self.repository.clone().unwrap_or_default()
+    }
+
+    pub(super) fn invalidate_proofs_for_pr(&mut self, pr_number: u64) {
+        self.commutativity_proofs
+            .retain(|proof| proof.pr_a != pr_number && proof.pr_b != pr_number);
     }
 
     /// Returns total active PRs across queued, in-flight batch, and bisection pools.

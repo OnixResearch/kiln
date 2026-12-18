@@ -296,7 +296,8 @@ where
                     // destruction happens after unlock. The slot is reused
                     // directly and never enters the free list.
                     let evict_bucket = guard.bucket(guard.nodes[tail as usize].hash);
-                    debug_assert!(guard.unlink_from_bucket(evict_bucket, tail));
+                    let unlinked = guard.unlink_from_bucket(evict_bucket, tail);
+                    debug_assert!(unlinked, "evicted LRU tail must be linked in its bucket");
                     guard.lru_unlink(tail);
                     if let Some(old) = guard.take_value(tail) {
                         deferred_values.push(old);
@@ -357,7 +358,8 @@ where
             drop(guard);
             return false;
         };
-        debug_assert!(guard.unlink_from_bucket(bucket, index));
+        let unlinked = guard.unlink_from_bucket(bucket, index);
+        debug_assert!(unlinked, "removed entry must be linked in its bucket");
         guard.lru_unlink(index);
         if let Some(old) = guard.take_value(index) {
             deferred_values.push(old);
@@ -426,7 +428,8 @@ where
                 let mut deferred_values = DeferredDrop::new();
                 let mut deferred_keys = DeferredDrop::new();
                 let bucket = guard.bucket(guard.nodes[tail as usize].hash);
-                debug_assert!(guard.unlink_from_bucket(bucket, tail));
+                let unlinked = guard.unlink_from_bucket(bucket, tail);
+                debug_assert!(unlinked, "trimmed LRU tail must be linked in its bucket");
                 guard.lru_unlink(tail);
                 if let Some(old) = guard.take_value(tail) {
                     deferred_values.push(old);
@@ -760,5 +763,70 @@ mod tests {
         }
         let total = cache.len();
         assert!(total <= 200, "multi-shard total capacity honored");
+    }
+
+    #[test]
+    fn forced_trim_unlinks_buckets_before_slot_reuse() {
+        const CAP: u32 = 8;
+        const ROUNDS: u32 = 4;
+        const ABSENT_KEY: u32 = 999;
+
+        let cache = Cache::new(safe_bounds(CAP, 0, 90, 85), 4, 1, |_| 0u64).expect("placed");
+        for round in 0..ROUNDS {
+            for key in 0..CAP {
+                assert!(cache.insert(key, format!("{round}:{key}")));
+            }
+            assert_eq!(cache.trim(true), CAP as usize);
+            assert!(cache.is_empty());
+            assert_eq!(cache.lookup(&0).expect("ok"), None);
+            assert_eq!(cache.lookup(&ABSENT_KEY).expect("ok"), None);
+        }
+        assert!(cache.insert(0, "reused".to_string()));
+        assert_eq!(cache.lookup(&0).expect("ok"), Some("reused".to_string()));
+        assert_eq!(cache.lookup(&ABSENT_KEY).expect("ok"), None);
+    }
+
+    #[test]
+    fn remove_unlinks_buckets_before_slot_reuse() {
+        const CAP: u32 = 4;
+        const ABSENT_KEY: u32 = 77;
+
+        let cache = Cache::new(safe_bounds(CAP, 0, 90, 85), 4, 1, |_| 0u64).expect("placed");
+        for key in 0..CAP {
+            assert!(cache.insert(key, key.to_string()));
+        }
+        for key in 0..CAP {
+            assert!(cache.remove(&key));
+            assert!(!cache.remove(&key), "second remove must observe absence");
+            assert_eq!(cache.lookup(&key).expect("ok"), None);
+        }
+        for key in 0..CAP {
+            assert!(cache.insert(key, format!("v2:{key}")));
+        }
+        for key in 0..CAP {
+            assert_eq!(cache.lookup(&key).expect("ok"), Some(format!("v2:{key}")));
+        }
+        assert_eq!(cache.lookup(&ABSENT_KEY).expect("ok"), None);
+    }
+
+    #[test]
+    fn eviction_unlinks_colliding_bucket_chain() {
+        const CAP: u32 = 3;
+        const TOTAL_KEYS: u32 = 12;
+
+        let cache = Cache::new(safe_bounds(CAP, 0, 90, 85), 4, 1, |_| 0u64).expect("placed");
+        for key in 0..TOTAL_KEYS {
+            assert!(cache.insert(key, key.to_string()));
+        }
+        assert_eq!(cache.len(), CAP as usize);
+        for evicted in 0..(TOTAL_KEYS - CAP) {
+            assert_eq!(cache.lookup(&evicted).expect("ok"), None);
+        }
+        for retained in (TOTAL_KEYS - CAP)..TOTAL_KEYS {
+            assert_eq!(
+                cache.lookup(&retained).expect("ok"),
+                Some(retained.to_string())
+            );
+        }
     }
 }

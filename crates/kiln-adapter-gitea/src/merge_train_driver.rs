@@ -391,7 +391,10 @@ impl GiteaJjMergeTrainDriver {
             .transition(command)
             .map_err(merge_train_error_to_port_failure)?;
 
-        if next_state.policy.grouping_mode == BatchGroupingMode::ConflictAware {
+        if matches!(
+            next_state.policy.grouping_mode,
+            BatchGroupingMode::ConflictAware | BatchGroupingMode::CommutativeParallel
+        ) {
             let touched_paths = self
                 .gitea
                 .fetch_pr_files(&self.owner, &self.repo, pr_number)?;
@@ -1371,6 +1374,7 @@ mod tests {
             enqueued_at_ms: NOW_MS,
             touched_paths: Vec::new(),
             fifo_skips: 0,
+            derivation: None,
         };
         let batch_id = BatchId::new("mtb-0001").unwrap_or_else(|err| unreachable!("{err}"));
         let full = MergeTrainBatch {
@@ -1382,6 +1386,7 @@ mod tests {
             planned_at_ms: NOW_MS,
             is_bisect_probe: false,
             conflict_iterations: 0,
+            commutative_batch_verified: false,
         };
         let left_probe = MergeTrainBatch {
             batch_id,
@@ -1392,6 +1397,7 @@ mod tests {
             planned_at_ms: NOW_MS,
             is_bisect_probe: true,
             conflict_iterations: 0,
+            commutative_batch_verified: false,
         };
         assert_eq!(
             excluded_prs_for_next_probe(&full, Some(&left_probe)),

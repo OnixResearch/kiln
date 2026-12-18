@@ -2,6 +2,7 @@
 
 mod admission;
 mod bisect;
+mod commutativity;
 mod conflict_aware;
 mod conflicts;
 mod serde_invariants;

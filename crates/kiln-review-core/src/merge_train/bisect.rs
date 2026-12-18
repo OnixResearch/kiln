@@ -140,6 +140,7 @@ impl MergeTrainState {
                 let Some(culprit) = batch.entries.into_iter().next() else {
                     return Ok(Vec::new());
                 };
+                self.invalidate_proofs_for_pr(culprit.pr_number);
                 self.metrics.bisect_ejected_total =
                     self.metrics.bisect_ejected_total.saturating_add(1);
                 self.record_event(
@@ -377,6 +378,7 @@ impl MergeTrainState {
             ),
             BisectPhase::PairProbeFirst { first, second } => {
                 // `[first]` failed individually: single culprit.
+                self.invalidate_proofs_for_pr(first.pr_number);
                 self.metrics.bisect_ejected_total =
                     self.metrics.bisect_ejected_total.saturating_add(1);
                 self.record_event(
@@ -475,6 +477,7 @@ impl MergeTrainState {
                     self.prepend_to_queue(deferred);
                     return Ok(Vec::new());
                 };
+                self.invalidate_proofs_for_pr(culprit.pr_number);
                 self.metrics.bisect_ejected_total =
                     self.metrics.bisect_ejected_total.saturating_add(1);
                 self.record_event(

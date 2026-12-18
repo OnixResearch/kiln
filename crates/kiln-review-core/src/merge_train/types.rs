@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
 use super::batch_id::BatchId;
+use super::commutativity::{CommutativityProof, TransformDerivationRef};
 use super::conflict::ConflictLocation;
 
 /// One admitted pull request waiting in or being tested by the merge train.
@@ -22,6 +23,8 @@ pub struct MergeTrainEntry {
     pub touched_paths: Vec<String>,
     #[serde(default)]
     pub fifo_skips: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derivation: Option<TransformDerivationRef>,
 }
 
 /// One speculative CI batch (normal or bisection probe) bound to an exact `base_sha`.
@@ -35,6 +38,8 @@ pub struct MergeTrainBatch {
     pub planned_at_ms: u64,
     pub is_bisect_probe: bool,
     pub conflict_iterations: u32,
+    #[serde(default)]
+    pub commutative_batch_verified: bool,
 }
 
 impl MergeTrainBatch {
@@ -178,6 +183,13 @@ pub enum MergeTrainCommand {
     SetTouchedPaths {
         pr_number: u64,
         touched_paths: Vec<String>,
+    },
+    AttachDerivationRef {
+        pr_number: u64,
+        derivation: TransformDerivationRef,
+    },
+    RecordCommutativityProof {
+        proof: CommutativityProof,
     },
 }
 

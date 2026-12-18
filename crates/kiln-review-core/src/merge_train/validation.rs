@@ -111,3 +111,26 @@ pub(super) fn validate_repo_path(field: &str, path: &str) -> Result<(), MergeTra
     }
     Ok(())
 }
+
+pub(super) fn validate_blake3_digest(field: &str, value: &str) -> Result<(), MergeTrainError> {
+    const BLAKE3_PREFIX: &str = "blake3:";
+    const BLAKE3_HEX_LEN: usize = 64;
+
+    let Some(hex) = value.strip_prefix(BLAKE3_PREFIX) else {
+        return Err(MergeTrainError::InvalidInput {
+            field: field.to_string(),
+            reason: "must start with 'blake3:' followed by 64 lowercase hex characters".to_string(),
+        });
+    };
+    if hex.len() != BLAKE3_HEX_LEN
+        || !hex
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(MergeTrainError::InvalidInput {
+            field: field.to_string(),
+            reason: "must start with 'blake3:' followed by 64 lowercase hex characters".to_string(),
+        });
+    }
+    Ok(())
+}

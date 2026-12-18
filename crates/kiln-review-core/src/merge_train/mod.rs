@@ -14,6 +14,7 @@ mod batch_id;
 mod batching;
 mod bisect;
 mod commands;
+mod commutativity;
 mod conflict;
 mod error;
 mod events;
@@ -26,6 +27,10 @@ mod validation;
 mod tests;
 
 pub use batch_id::{BatchId, compute_batch_id};
+pub use commutativity::{
+    BatchCommutativityVerdict, CommutativityProof, MAX_COMMUTATIVITY_PROOFS,
+    TransformDerivationRef, evaluate_batch_commutativity,
+};
 pub use conflict::{
     AllowlistRule, ConflictLocation, ConflictTriage, MechanicalAllowlist, PathMatchRule,
     classify_conflicts,

@@ -5,6 +5,10 @@ use alloc::vec::Vec;
 
 use super::batch_id::{BatchId, compute_batch_id};
 use super::bisect::bisect_entries_fifo;
+use super::commutativity::{
+    BatchCommutativityVerdict, collect_overlapping_non_mechanical_paths,
+    evaluate_batch_commutativity, find_matching_proof, non_mechanical_paths_disjoint,
+};
 use super::error::MergeTrainError;
 use super::events::{MergeTrainEvent, MergeTrainEventKind};
 use super::policy::BatchGroupingMode;
@@ -193,6 +197,110 @@ impl MergeTrainState {
                     reordered_count,
                 }
             }
+            BatchGroupingMode::CommutativeParallel => {
+                let max_batch_size = self.policy.max_batch_size;
+                let base_sha = self
+                    .target_base_sha
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|sha| !sha.is_empty());
+                let mut selected_indices = BTreeSet::new();
+                let mut selected_entries: Vec<&MergeTrainEntry> = Vec::new();
+                let mut has_skipped = false;
+                let mut reordered_count: u64 = 0;
+                let mut skipped_prs = Vec::new();
+                let mut barrier_pr = None;
+
+                // Always select index 0 (FIFO head-of-line anchor so front never starves).
+                if let Some(head) = self.queued.first() {
+                    selected_indices.insert(0usize);
+                    selected_entries.push(head);
+                }
+
+                for (idx, candidate) in self.queued.iter().enumerate().skip(1) {
+                    if selected_indices.len() >= max_batch_size {
+                        break;
+                    }
+
+                    let mut ov_paths = BTreeSet::new();
+                    let mut ov_prs = BTreeSet::new();
+                    let mut is_compatible = true;
+
+                    if let Some(base_sha) = base_sha {
+                        for selected in &selected_entries {
+                            let pair_ok = if let Some(proof) = find_matching_proof(
+                                &self.commutativity_proofs,
+                                selected.pr_number,
+                                candidate.pr_number,
+                                base_sha,
+                            ) {
+                                proof.is_commutative()
+                            } else {
+                                non_mechanical_paths_disjoint(
+                                    selected,
+                                    candidate,
+                                    &self.policy.mechanical_allowlist,
+                                )
+                            };
+
+                            if !pair_ok {
+                                is_compatible = false;
+                                ov_prs.insert(selected.pr_number);
+                                collect_overlapping_non_mechanical_paths(
+                                    selected,
+                                    candidate,
+                                    &self.policy.mechanical_allowlist,
+                                    &mut ov_paths,
+                                );
+                            }
+                        }
+                    } else {
+                        // Fail closed when target_base_sha is absent or empty: do not group
+                        // additional PRs into a commutative parallel batch.
+                        is_compatible = false;
+                        for selected in &selected_entries {
+                            ov_prs.insert(selected.pr_number);
+                            collect_overlapping_non_mechanical_paths(
+                                selected,
+                                candidate,
+                                &self.policy.mechanical_allowlist,
+                                &mut ov_paths,
+                            );
+                        }
+                    }
+
+                    if is_compatible {
+                        selected_indices.insert(idx);
+                        selected_entries.push(candidate);
+                        if has_skipped {
+                            reordered_count = reordered_count.saturating_add(1);
+                        }
+                    } else {
+                        has_skipped = true;
+                        // Anti-starvation barrier: once a skipped entry reaches max_fifo_skips,
+                        // stop scanning so no newer PR can jump past it.
+                        let is_barrier = candidate.fifo_skips >= self.policy.max_fifo_skips;
+                        skipped_prs.push(SkippedPrPreview {
+                            pr_number: candidate.pr_number,
+                            overlapping_paths: ov_paths.into_iter().collect(),
+                            overlapping_prs: ov_prs.into_iter().collect(),
+                            fifo_skips: candidate.fifo_skips,
+                            is_barrier,
+                        });
+                        if is_barrier {
+                            barrier_pr = Some(candidate.pr_number);
+                            break;
+                        }
+                    }
+                }
+
+                BatchSelectionPlan {
+                    selected_indices,
+                    skipped_prs,
+                    barrier_pr,
+                    reordered_count,
+                }
+            }
         }
     }
 
@@ -285,6 +393,29 @@ impl MergeTrainState {
             &entries,
             self.next_batch_seq,
         );
+        let mut commutative_batch_verified = false;
+        if !is_bisect_probe
+            && self.policy.grouping_mode == BatchGroupingMode::CommutativeParallel
+            && entries.len() > 1
+            && let BatchCommutativityVerdict::CommutativeParallelBatch {
+                early_cutoff_count, ..
+            } = evaluate_batch_commutativity(
+                &entries,
+                &self.commutativity_proofs,
+                &base_sha,
+                &self.policy.mechanical_allowlist,
+            )
+        {
+            commutative_batch_verified = true;
+            self.metrics.commutative_batches_planned_total = self
+                .metrics
+                .commutative_batches_planned_total
+                .saturating_add(1);
+            self.metrics.early_cutoff_reuses_total = self
+                .metrics
+                .early_cutoff_reuses_total
+                .saturating_add(u64::try_from(early_cutoff_count).unwrap_or(u64::MAX));
+        }
         let batch = MergeTrainBatch {
             batch_id,
             repository,
@@ -294,6 +425,7 @@ impl MergeTrainState {
             planned_at_ms,
             is_bisect_probe,
             conflict_iterations: 0,
+            commutative_batch_verified,
         };
         self.metrics.batch_ci_runs_total = self.metrics.batch_ci_runs_total.saturating_add(1);
         self.active_batch = Some(batch.clone());
@@ -324,6 +456,7 @@ impl MergeTrainState {
     ) -> MergeTrainEffect {
         let pr_numbers: Vec<u64> = entries.iter().map(|e| e.pr_number).collect();
         self.target_base_sha = Some(landed_sha.clone());
+        self.commutativity_proofs.clear();
         self.metrics.landed_total = self
             .metrics
             .landed_total
@@ -387,6 +520,7 @@ impl MergeTrainState {
         pr_number: u64,
         cancel_reason: &str,
     ) -> Vec<MergeTrainEffect> {
+        self.invalidate_proofs_for_pr(pr_number);
         if let Some(pos) = self.queued.iter().position(|e| e.pr_number == pr_number) {
             self.queued.remove(pos);
             return Vec::new();

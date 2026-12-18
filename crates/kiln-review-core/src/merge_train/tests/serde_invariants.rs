@@ -48,6 +48,7 @@ fn compute_batch_id_is_deterministic_and_sensitive_to_inputs() {
         enqueued_at_ms: 1_000,
         touched_paths: Vec::new(),
         fifo_skips: 0,
+        derivation: None,
     };
     let id1 = compute_batch_id(
         "OnixResearch/kiln",

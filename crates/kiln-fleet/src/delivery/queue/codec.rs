@@ -106,8 +106,11 @@ pub(super) fn initial_state() -> kiln_review_core::merge_train::MergeTrainState 
             total_wait_ms: 0,
             conflict_iterations_total: 0,
             conflict_aware_reorders_total: 0,
+            commutative_batches_planned_total: 0,
+            early_cutoff_reuses_total: 0,
         },
         recent_events: Vec::new(),
+        commutativity_proofs: Vec::new(),
     }
 }
 

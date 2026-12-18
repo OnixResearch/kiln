@@ -164,4 +164,8 @@ pub struct MergeTrainMetrics {
     pub total_wait_ms: u64,
     pub conflict_iterations_total: u64,
     pub conflict_aware_reorders_total: u64,
+    #[serde(default)]
+    pub commutative_batches_planned_total: u64,
+    #[serde(default)]
+    pub early_cutoff_reuses_total: u64,
 }

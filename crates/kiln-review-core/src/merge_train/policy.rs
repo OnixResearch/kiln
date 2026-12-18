@@ -23,6 +23,9 @@ pub enum BatchGroupingMode {
     StrictFifo,
     /// Group non-overlapping pull requests around the FIFO head while bounding skips per entry.
     ConflictAware,
+    /// Group pull requests that are pairwise proven commutative on `target_base_sha` or
+    /// strictly non-mechanical path-disjoint, preserving anti-starvation skip barriers.
+    CommutativeParallel,
 }
 
 const fn default_max_fifo_skips() -> u32 {
