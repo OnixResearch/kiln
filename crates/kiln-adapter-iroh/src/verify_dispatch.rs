@@ -6,20 +6,22 @@
 //!   - Deterministic KVM verifier selection ([`select_best_kvm_verifier`]) ranking
 //!     healthy, KVM-capable peers with sufficient disk headroom by highest store-root
 //!     overlap count (tie-broken by canonical `endpoint_id`).
-//!   - Fail-closed request, receipt, and canonical BLAKE3 validation
-//!     ([`VerifyJobRequest::validate`], [`compute_canonical_receipt_blake3`],
-//!     [`validate_verify_result`]).
+//!   - Exact `verify-host-boot-login.sh` `compute_receipt_b3` parity
+//!     ([`compute_canonical_receipt_blake3`]) stripping top-level `"receipt_blake3"`,
+//!     canonicalizing JSON with sorted keys, compact separators, and ASCII-escaped
+//!     non-ASCII (`\uXXXX`), and enforcing embedded `"generation_blake3"`, `"passed"`,
+//!     and `"receipt_blake3"` bindings ([`validate_verify_result`]).
 //! - **Hexagonal runner port**:
 //!   - [`VerifyRunnerPort`] decouples the `/onix/verify/1` QUIC transport from the
 //!     concrete QEMU/KVM verification engine.
 //! - **Async Iroh shell**:
 //!   - [`VerifyDispatchServer`] (`iroh::protocol::ProtocolHandler`) enforcing an
-//!     explicit `EndpointId` allowlist and streaming bounded serial log chunks live
-//!     over a bidirectional QUIC stream.
+//!     explicit `EndpointId` allowlist, slowloris request/idle timeouts, bounded
+//!     incremental frame reads, server-side receipt validation, and streaming serial logs.
 //!   - [`VerifyDispatchClient`] dialing `/onix/verify/1`, enforcing log/receipt byte
 //!     bounds, exact `generation_blake3` match, and canonical `receipt_blake3` integrity.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -31,13 +33,12 @@ use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-use crate::fleet_state_sync::{
-    canonical_json_bytes, parse_ed25519_public_key_hex, validate_nix_store_path,
-};
+use crate::fleet_state_sync::{parse_ed25519_public_key_hex, validate_nix_store_path};
 use crate::tree_cache::is_canonical_blake3_hex;
 
 /// Canonical Iroh ALPN for remote QEMU/KVM verification dispatch.
@@ -45,6 +46,8 @@ pub const VERIFY_ALPN: &[u8] = b"/onix/verify/1";
 
 /// Length-prefix frame header size in bytes (big-endian `u32`).
 pub const VERIFY_FRAME_HEADER_BYTES: usize = 4;
+/// Tight maximum byte size for an initial [`VerifyJobRequest`] frame (16 KiB).
+pub const MAX_VERIFY_REQUEST_BYTES: usize = 16 * 1024;
 /// Default maximum single JSON frame payload size (1 MiB).
 pub const DEFAULT_MAX_VERIFY_FRAME_BYTES: usize = 1024 * 1024;
 /// Default maximum aggregate streamed serial log bytes (2 MiB).
@@ -53,6 +56,10 @@ pub const DEFAULT_MAX_VERIFY_LOG_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_MAX_VERIFY_RECEIPT_BYTES: usize = 256 * 1024;
 /// Default RPC deadline per remote verification job (5 minutes).
 pub const DEFAULT_VERIFY_RPC_TIMEOUT: Duration = Duration::from_secs(300);
+/// Default short deadline for reading the initial [`VerifyJobRequest`] (slowloris guard).
+pub const DEFAULT_VERIFY_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default idle connection timeout when no verification streams are active.
+pub const DEFAULT_VERIFY_IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default maximum concurrent verification jobs per server.
 pub const DEFAULT_MAX_CONCURRENT_VERIFY_STREAMS: usize = 8;
 /// Maximum byte length of a hostname in [`VerifyJobRequest`].
@@ -60,12 +67,15 @@ pub const MAX_VERIFY_HOST_BYTES: usize = 128;
 
 const VERIFY_LOG_CHANNEL_CAPACITY: usize = 64;
 const PEER_DENIED_CLOSE_CODE: u32 = 403;
+const INITIAL_FRAME_ALLOC_CAP_BYTES: usize = 64 * 1024;
+const FRAME_READ_CHUNK_BYTES: usize = 16 * 1024;
 
 /// Fail-closed error type for KVM verifier selection and `/onix/verify/1` RPC dispatch.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerifyDispatchError {
     NoEligibleKvmVerifier,
+    InvalidBounds { reason: String },
     InvalidRequest { reason: String },
     InvalidReceipt { reason: String },
     GenerationBlake3Mismatch { requested: String, received: String },
@@ -89,6 +99,7 @@ impl fmt::Display for VerifyDispatchError {
                     "no healthy KVM-capable peer with sufficient disk headroom found"
                 )
             }
+            Self::InvalidBounds { reason } => write!(f, "invalid verify dispatch bounds: {reason}"),
             Self::InvalidRequest { reason } => write!(f, "invalid verify job request: {reason}"),
             Self::InvalidReceipt { reason } => write!(f, "invalid verify receipt: {reason}"),
             Self::GenerationBlake3Mismatch {
@@ -117,7 +128,9 @@ impl fmt::Display for VerifyDispatchError {
                     "verification receipt length {len} exceeds maximum {max} bytes"
                 )
             }
-            Self::RemoteError { message } => write!(f, "remote verifier returned error: {message}"),
+            Self::RemoteError { message } => {
+                write!(f, "remote verifier returned error: {message}")
+            }
             Self::StreamEndedWithoutCompletion => {
                 write!(
                     f,
@@ -228,7 +241,7 @@ impl VerifyJobRequest {
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'-' | b'.' | b'_'))
         {
             return Err(VerifyDispatchError::InvalidRequest {
-                reason: "host is empty, oversized, or contains unsafe characters".to_owned(),
+                reason: "host is empty, oversized, or contains disallowed characters".to_owned(),
             });
         }
         validate_nix_store_path(&self.generation_store_path, "generation_store_path").map_err(
@@ -280,23 +293,97 @@ pub struct VerifyDispatchOutcome {
     pub total_log_bytes: usize,
 }
 
-/// Compute the canonical lowercase 64-hex BLAKE3 digest of a JSON receipt string.
+/// Serialize a JSON value with exact Python `json.dumps(obj, separators=(",", ":"), sort_keys=True)`
+/// byte parity (sorted keys, compact separators, ASCII `\uXXXX` / surrogate escaping for non-ASCII).
+#[must_use]
+pub fn canonical_python_json_string(value: &JsonValue) -> String {
+    let mut out = String::new();
+    write_canonical_python_json(&mut out, value);
+    out
+}
+
+fn write_canonical_python_json(out: &mut String, value: &JsonValue) {
+    match value {
+        JsonValue::Null => out.push_str("null"),
+        JsonValue::Bool(true) => out.push_str("true"),
+        JsonValue::Bool(false) => out.push_str("false"),
+        JsonValue::Number(num) => out.push_str(&num.to_string()),
+        JsonValue::String(s) => write_python_escaped_json_string(out, s),
+        JsonValue::Array(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_canonical_python_json(out, item);
+            }
+            out.push(']');
+        }
+        JsonValue::Object(map) => {
+            let sorted: BTreeMap<&str, &JsonValue> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            out.push('{');
+            for (idx, (k, v)) in sorted.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_python_escaped_json_string(out, k);
+                out.push(':');
+                write_canonical_python_json(out, v);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn write_python_escaped_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = fmt::Write::write_fmt(out, format_args!("\\u{:04x}", c as u32));
+            }
+            c if (c as u32) <= 0x7f => out.push(c),
+            c => {
+                let mut utf16 = [0u16; 2];
+                for unit in c.encode_utf16(&mut utf16) {
+                    let _ = fmt::Write::write_fmt(out, format_args!("\\u{:04x}", *unit));
+                }
+            }
+        }
+    }
+    out.push('"');
+}
+
+/// Compute the canonical lowercase 64-hex BLAKE3 digest of a JSON receipt object
+/// with exact `verify-host-boot-login.sh` `compute_receipt_b3` parity.
 ///
-/// Parses `receipt_json`, recursively sorts all JSON object keys into canonical
-/// compact JSON bytes, and returns `blake3(canonical_receipt_bytes)`.
+/// Requires `receipt_json` to parse as a JSON object, strips any top-level
+/// `"receipt_blake3"` key, canonicalizes using `json.dumps(obj, separators=(",", ":"), sort_keys=True)`
+/// rules, and returns `blake3(canonical_bytes)`.
 ///
 /// # Errors
-/// Returns [`VerifyDispatchError::InvalidReceipt`] if `receipt_json` is not valid JSON.
+/// Returns [`VerifyDispatchError::InvalidReceipt`] if `receipt_json` is not a valid JSON object.
 pub fn compute_canonical_receipt_blake3(receipt_json: &str) -> Result<String, VerifyDispatchError> {
-    let parsed: serde_json::Value =
+    let parsed: JsonValue =
         serde_json::from_str(receipt_json).map_err(|err| VerifyDispatchError::InvalidReceipt {
             reason: format!("receipt_json is not valid JSON: {err}"),
         })?;
-    let canonical =
-        canonical_json_bytes(&parsed).map_err(|err| VerifyDispatchError::InvalidReceipt {
-            reason: err.to_string(),
-        })?;
-    Ok(blake3::hash(&canonical).to_hex().to_string())
+    let JsonValue::Object(mut obj) = parsed else {
+        return Err(VerifyDispatchError::InvalidReceipt {
+            reason: "receipt_json must be a top-level JSON object".to_owned(),
+        });
+    };
+    let _ = obj.remove("receipt_blake3");
+    let canonical = canonical_python_json_string(&JsonValue::Object(obj));
+    Ok(blake3::hash(canonical.as_bytes()).to_hex().to_string())
 }
 
 /// Fail-closed validation of a [`VerifyJobResult`] against its [`VerifyJobRequest`]
@@ -305,7 +392,12 @@ pub fn compute_canonical_receipt_blake3(receipt_json: &str) -> Result<String, Ve
 /// Enforces:
 /// 1. `result.receipt_json.len() <= max_receipt_bytes`
 /// 2. Canonical 64-hex `result.generation_blake3` matching `request.generation_blake3`
-/// 3. Canonical 64-hex `result.receipt_blake3` matching `blake3(canonical(receipt_json))`
+/// 3. Canonical 64-hex `result.receipt_blake3`
+/// 4. Top-level JSON object in `result.receipt_json`
+/// 5. Embedded `"receipt_blake3"` (if present) equals `result.receipt_blake3`
+/// 6. Embedded `"generation_blake3"` equals `request.generation_blake3`
+/// 7. Embedded `"passed"` boolean equals `result.passed`
+/// 8. `blake3(canonical_python_json(receipt_without_receipt_blake3)) == result.receipt_blake3`
 ///
 /// # Errors
 /// Returns [`VerifyDispatchError`] on any mismatch or bound violation.
@@ -336,11 +428,101 @@ pub fn validate_verify_result(
             reason: "result.receipt_blake3 is not canonical 64-hex BLAKE3".to_owned(),
         });
     }
-    let computed = compute_canonical_receipt_blake3(&result.receipt_json)?;
+
+    let parsed: JsonValue = serde_json::from_str(&result.receipt_json).map_err(|err| {
+        VerifyDispatchError::InvalidReceipt {
+            reason: format!("receipt_json is not valid JSON: {err}"),
+        }
+    })?;
+    let JsonValue::Object(mut obj) = parsed else {
+        return Err(VerifyDispatchError::InvalidReceipt {
+            reason: "receipt_json must be a top-level JSON object".to_owned(),
+        });
+    };
+
+    if let Some(embedded_b3) = obj.get("receipt_blake3") {
+        let Some(embedded_b3_str) = embedded_b3.as_str() else {
+            return Err(VerifyDispatchError::InvalidReceipt {
+                reason: "embedded receipt_blake3 must be a string".to_owned(),
+            });
+        };
+        if embedded_b3_str != result.receipt_blake3 {
+            return Err(VerifyDispatchError::ReceiptBlake3Mismatch {
+                claimed: result.receipt_blake3.clone(),
+                computed: embedded_b3_str.to_owned(),
+            });
+        }
+    }
+
+    let Some(embedded_gen) = obj.get("generation_blake3").and_then(JsonValue::as_str) else {
+        return Err(VerifyDispatchError::InvalidReceipt {
+            reason: "receipt_json missing string field 'generation_blake3'".to_owned(),
+        });
+    };
+    if embedded_gen != request.generation_blake3 {
+        return Err(VerifyDispatchError::GenerationBlake3Mismatch {
+            requested: request.generation_blake3.clone(),
+            received: embedded_gen.to_owned(),
+        });
+    }
+
+    let Some(embedded_passed) = obj.get("passed").and_then(JsonValue::as_bool) else {
+        return Err(VerifyDispatchError::InvalidReceipt {
+            reason: "receipt_json missing boolean field 'passed'".to_owned(),
+        });
+    };
+    if embedded_passed != result.passed {
+        return Err(VerifyDispatchError::InvalidReceipt {
+            reason: format!(
+                "receipt_json 'passed' ({embedded_passed}) does not match VerifyJobResult.passed ({})",
+                result.passed
+            ),
+        });
+    }
+
+    let _ = obj.remove("receipt_blake3");
+    let canonical = canonical_python_json_string(&JsonValue::Object(obj));
+    let computed = blake3::hash(canonical.as_bytes()).to_hex().to_string();
     if result.receipt_blake3 != computed {
         return Err(VerifyDispatchError::ReceiptBlake3Mismatch {
             claimed: result.receipt_blake3.clone(),
             computed,
+        });
+    }
+    Ok(())
+}
+
+fn validate_bounds_config(
+    max_frame_bytes: usize,
+    max_log_bytes: usize,
+    max_receipt_bytes: usize,
+    rpc_timeout: Duration,
+) -> Result<(), VerifyDispatchError> {
+    if max_frame_bytes == 0 {
+        return Err(VerifyDispatchError::InvalidBounds {
+            reason: "max_frame_bytes must be > 0".to_owned(),
+        });
+    }
+    if max_log_bytes == 0 {
+        return Err(VerifyDispatchError::InvalidBounds {
+            reason: "max_log_bytes must be > 0".to_owned(),
+        });
+    }
+    if max_receipt_bytes == 0 {
+        return Err(VerifyDispatchError::InvalidBounds {
+            reason: "max_receipt_bytes must be > 0".to_owned(),
+        });
+    }
+    if max_receipt_bytes >= max_frame_bytes {
+        return Err(VerifyDispatchError::InvalidBounds {
+            reason: format!(
+                "max_receipt_bytes ({max_receipt_bytes}) must be strictly less than max_frame_bytes ({max_frame_bytes})"
+            ),
+        });
+    }
+    if rpc_timeout.is_zero() {
+        return Err(VerifyDispatchError::InvalidBounds {
+            reason: "rpc_timeout must be non-zero".to_owned(),
         });
     }
     Ok(())
@@ -360,17 +542,22 @@ pub trait VerifyRunnerPort: Send + Sync + fmt::Debug {
     ) -> VerifyRunnerFuture<'a>;
 }
 
-/// Iroh [`ProtocolHandler`] serving `/onix/verify/1` with strict peer allowlisting
-/// and bounded streaming serial log output.
+/// Iroh [`ProtocolHandler`] serving `/onix/verify/1` with strict peer allowlisting,
+/// slowloris timeouts, bounded incremental frame reads, and streaming serial log output.
 #[derive(Clone)]
 pub struct VerifyDispatchServer {
     allowed_peers: Arc<BTreeSet<EndpointId>>,
     runner: Arc<dyn VerifyRunnerPort>,
+    max_request_bytes: usize,
     max_frame_bytes: usize,
     max_log_bytes: usize,
     max_receipt_bytes: usize,
+    request_read_timeout: Duration,
+    idle_connection_timeout: Duration,
     rpc_timeout: Duration,
     concurrency: Arc<Semaphore>,
+    #[cfg(test)]
+    skip_server_result_validation_for_test: bool,
 }
 
 impl fmt::Debug for VerifyDispatchServer {
@@ -378,9 +565,12 @@ impl fmt::Debug for VerifyDispatchServer {
         f.debug_struct("VerifyDispatchServer")
             .field("allowed_peer_count", &self.allowed_peers.len())
             .field("runner", &self.runner)
+            .field("max_request_bytes", &self.max_request_bytes)
             .field("max_frame_bytes", &self.max_frame_bytes)
             .field("max_log_bytes", &self.max_log_bytes)
             .field("max_receipt_bytes", &self.max_receipt_bytes)
+            .field("request_read_timeout", &self.request_read_timeout)
+            .field("idle_connection_timeout", &self.idle_connection_timeout)
             .field("rpc_timeout", &self.rpc_timeout)
             .finish_non_exhaustive()
     }
@@ -393,28 +583,112 @@ impl VerifyDispatchServer {
         Self {
             allowed_peers: Arc::new(allowed_peers),
             runner,
+            max_request_bytes: MAX_VERIFY_REQUEST_BYTES,
             max_frame_bytes: DEFAULT_MAX_VERIFY_FRAME_BYTES,
             max_log_bytes: DEFAULT_MAX_VERIFY_LOG_BYTES,
             max_receipt_bytes: DEFAULT_MAX_VERIFY_RECEIPT_BYTES,
+            request_read_timeout: DEFAULT_VERIFY_REQUEST_READ_TIMEOUT,
+            idle_connection_timeout: DEFAULT_VERIFY_IDLE_CONNECTION_TIMEOUT,
             rpc_timeout: DEFAULT_VERIFY_RPC_TIMEOUT,
             concurrency: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_VERIFY_STREAMS)),
+            #[cfg(test)]
+            skip_server_result_validation_for_test: false,
         }
     }
 
-    /// Override frame, log, receipt, and timeout bounds.
-    #[must_use]
+    /// Override frame, log, receipt, and timeout bounds fail-closed.
+    ///
+    /// # Errors
+    /// Returns [`VerifyDispatchError::InvalidBounds`] if any bound is zero or
+    /// `max_receipt_bytes >= max_frame_bytes`.
     pub fn with_bounds(
         mut self,
         max_frame_bytes: usize,
         max_log_bytes: usize,
         max_receipt_bytes: usize,
         rpc_timeout: Duration,
-    ) -> Self {
+    ) -> Result<Self, VerifyDispatchError> {
+        validate_bounds_config(
+            max_frame_bytes,
+            max_log_bytes,
+            max_receipt_bytes,
+            rpc_timeout,
+        )?;
         self.max_frame_bytes = max_frame_bytes;
+        self.max_request_bytes = MAX_VERIFY_REQUEST_BYTES.min(max_frame_bytes);
         self.max_log_bytes = max_log_bytes;
         self.max_receipt_bytes = max_receipt_bytes;
         self.rpc_timeout = rpc_timeout;
+        Ok(self)
+    }
+
+    /// Override slowloris request-read and idle-connection timeouts fail-closed.
+    ///
+    /// # Errors
+    /// Returns [`VerifyDispatchError::InvalidBounds`] if either timeout is zero.
+    pub fn with_slowloris_timeouts(
+        mut self,
+        request_read_timeout: Duration,
+        idle_connection_timeout: Duration,
+    ) -> Result<Self, VerifyDispatchError> {
+        if request_read_timeout.is_zero() || idle_connection_timeout.is_zero() {
+            return Err(VerifyDispatchError::InvalidBounds {
+                reason: "request_read_timeout and idle_connection_timeout must be non-zero"
+                    .to_owned(),
+            });
+        }
+        self.request_read_timeout = request_read_timeout;
+        self.idle_connection_timeout = idle_connection_timeout;
+        Ok(self)
+    }
+
+    #[cfg(test)]
+    fn with_unvalidated_server_results_for_test(mut self) -> Self {
+        self.skip_server_result_validation_for_test = true;
         self
+    }
+
+    async fn emit_log_chunk(
+        &self,
+        send: &mut SendStream,
+        chunk: String,
+        streamed_log_bytes: &mut usize,
+    ) -> Result<(), VerifyDispatchError> {
+        *streamed_log_bytes = streamed_log_bytes.saturating_add(chunk.len());
+        if *streamed_log_bytes > self.max_log_bytes {
+            let err = VerifyDispatchError::LogLimitExceeded {
+                received: *streamed_log_bytes,
+                max: self.max_log_bytes,
+            };
+            let _ = write_verify_frame(
+                send,
+                &VerifyStreamFrame::Error(err.to_string()),
+                self.max_frame_bytes,
+            )
+            .await;
+            let _ = finish_send(send);
+            return Err(err);
+        }
+
+        if let Err(err) = write_verify_frame(
+            send,
+            &VerifyStreamFrame::LogChunk(chunk),
+            self.max_frame_bytes,
+        )
+        .await
+        {
+            if matches!(err, VerifyDispatchError::FrameTooLarge { .. }) {
+                let _ = write_verify_frame(
+                    send,
+                    &VerifyStreamFrame::Error(err.to_string()),
+                    self.max_frame_bytes,
+                )
+                .await;
+                let _ = finish_send(send);
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     async fn handle_bi_stream(
@@ -422,35 +696,51 @@ impl VerifyDispatchServer {
         mut send: SendStream,
         mut recv: RecvStream,
     ) -> Result<(), VerifyDispatchError> {
-        let request =
-            match read_verify_frame::<VerifyJobRequest>(&mut recv, self.max_frame_bytes).await {
-                Ok(req) => match req.validate() {
-                    Ok(()) => req,
-                    Err(err) => {
-                        write_verify_frame(
-                            &mut send,
-                            &VerifyStreamFrame::Error(err.to_string()),
-                            self.max_frame_bytes,
-                        )
-                        .await?;
-                        finish_send(&mut send)?;
-                        return Ok(());
-                    }
-                },
+        let read_outcome = timeout(
+            self.request_read_timeout,
+            read_verify_frame::<VerifyJobRequest>(&mut recv, self.max_request_bytes),
+        )
+        .await;
+
+        let request = match read_outcome {
+            Err(_) => {
+                let err = VerifyDispatchError::Deadline;
+                let _ = write_verify_frame(
+                    &mut send,
+                    &VerifyStreamFrame::Error(err.to_string()),
+                    self.max_frame_bytes,
+                )
+                .await;
+                let _ = finish_send(&mut send);
+                return Err(err);
+            }
+            Ok(Ok(req)) => match req.validate() {
+                Ok(()) => req,
                 Err(err) => {
-                    let _ = write_verify_frame(
+                    write_verify_frame(
                         &mut send,
                         &VerifyStreamFrame::Error(err.to_string()),
                         self.max_frame_bytes,
                     )
-                    .await;
-                    let _ = finish_send(&mut send);
-                    return Err(err);
+                    .await?;
+                    finish_send(&mut send)?;
+                    return Ok(());
                 }
-            };
+            },
+            Ok(Err(err)) => {
+                let _ = write_verify_frame(
+                    &mut send,
+                    &VerifyStreamFrame::Error(err.to_string()),
+                    self.max_frame_bytes,
+                )
+                .await;
+                let _ = finish_send(&mut send);
+                return Err(err);
+            }
+        };
 
         let (log_tx, mut log_rx) = mpsc::channel::<String>(VERIFY_LOG_CHANNEL_CAPACITY);
-        let mut run_fut = self.runner.run_verify(request, log_tx);
+        let mut run_fut = self.runner.run_verify(request.clone(), log_tx);
         let mut streamed_log_bytes: usize = 0;
         let mut log_channel_open = true;
 
@@ -460,27 +750,7 @@ impl VerifyDispatchServer {
                 maybe_chunk = log_rx.recv(), if log_channel_open => {
                     match maybe_chunk {
                         Some(chunk) => {
-                            streamed_log_bytes = streamed_log_bytes.saturating_add(chunk.len());
-                            if streamed_log_bytes > self.max_log_bytes {
-                                let err = VerifyDispatchError::LogLimitExceeded {
-                                    received: streamed_log_bytes,
-                                    max: self.max_log_bytes,
-                                };
-                                write_verify_frame(
-                                    &mut send,
-                                    &VerifyStreamFrame::Error(err.to_string()),
-                                    self.max_frame_bytes,
-                                )
-                                .await?;
-                                finish_send(&mut send)?;
-                                return Err(err);
-                            }
-                            write_verify_frame(
-                                &mut send,
-                                &VerifyStreamFrame::LogChunk(chunk),
-                                self.max_frame_bytes,
-                            )
-                            .await?;
+                            self.emit_log_chunk(&mut send, chunk, &mut streamed_log_bytes).await?;
                         }
                         None => {
                             log_channel_open = false;
@@ -493,38 +763,27 @@ impl VerifyDispatchServer {
             }
         };
 
-        // Drain any log chunks buffered right before the runner resolved.
         while let Ok(chunk) = log_rx.try_recv() {
-            streamed_log_bytes = streamed_log_bytes.saturating_add(chunk.len());
-            if streamed_log_bytes > self.max_log_bytes {
-                let err = VerifyDispatchError::LogLimitExceeded {
-                    received: streamed_log_bytes,
-                    max: self.max_log_bytes,
-                };
-                write_verify_frame(
-                    &mut send,
-                    &VerifyStreamFrame::Error(err.to_string()),
-                    self.max_frame_bytes,
-                )
+            self.emit_log_chunk(&mut send, chunk, &mut streamed_log_bytes)
                 .await?;
-                finish_send(&mut send)?;
-                return Err(err);
-            }
-            write_verify_frame(
-                &mut send,
-                &VerifyStreamFrame::LogChunk(chunk),
-                self.max_frame_bytes,
-            )
-            .await?;
         }
 
         match run_result {
             Ok(result) => {
-                if result.receipt_json.len() > self.max_receipt_bytes {
-                    let err = VerifyDispatchError::ReceiptTooLarge {
-                        len: result.receipt_json.len(),
-                        max: self.max_receipt_bytes,
-                    };
+                let skip_validation = {
+                    #[cfg(test)]
+                    {
+                        self.skip_server_result_validation_for_test
+                    }
+                    #[cfg(not(test))]
+                    {
+                        false
+                    }
+                };
+                if !skip_validation
+                    && let Err(err) =
+                        validate_verify_result(&request, &result, self.max_receipt_bytes)
+                {
                     write_verify_frame(
                         &mut send,
                         &VerifyStreamFrame::Error(err.to_string()),
@@ -568,9 +827,15 @@ impl ProtocolHandler for VerifyDispatchServer {
         tokio::pin!(closed);
 
         loop {
+            let idle_sleep = tokio::time::sleep(self.idle_connection_timeout);
+            tokio::pin!(idle_sleep);
             tokio::select! {
                 _ = &mut closed => break,
                 _ = tasks.join_next(), if !tasks.is_empty() => {}
+                _ = &mut idle_sleep, if tasks.is_empty() => {
+                    connection.close(0u32.into(), b"idle timeout");
+                    break;
+                }
                 accepted = connection.accept_bi() => {
                     let Ok((send, recv)) = accepted else {
                         break;
@@ -645,25 +910,34 @@ impl VerifyDispatchClient {
         }
     }
 
-    /// Override frame, log, receipt, and timeout bounds.
-    #[must_use]
+    /// Override frame, log, receipt, and timeout bounds fail-closed.
+    ///
+    /// # Errors
+    /// Returns [`VerifyDispatchError::InvalidBounds`] if any bound is zero or
+    /// `max_receipt_bytes >= max_frame_bytes`.
     pub fn with_bounds(
         mut self,
         max_frame_bytes: usize,
         max_log_bytes: usize,
         max_receipt_bytes: usize,
         rpc_timeout: Duration,
-    ) -> Self {
+    ) -> Result<Self, VerifyDispatchError> {
+        validate_bounds_config(
+            max_frame_bytes,
+            max_log_bytes,
+            max_receipt_bytes,
+            rpc_timeout,
+        )?;
         self.max_frame_bytes = max_frame_bytes;
         self.max_log_bytes = max_log_bytes;
         self.max_receipt_bytes = max_receipt_bytes;
         self.rpc_timeout = rpc_timeout;
-        self
+        Ok(self)
     }
 
     /// Dispatch a [`VerifyJobRequest`] to `peer_addr` over `/onix/verify/1`,
     /// invoking `on_log` as each serial log chunk arrives and verifying the
-    /// final receipt fail-closed.
+    /// final receipt fail-closed. Always closes the QUIC connection before returning.
     ///
     /// # Errors
     /// Returns [`VerifyDispatchError`] on invalid request, peer rejection, log/receipt
@@ -688,60 +962,79 @@ impl VerifyDispatchClient {
                     detail: format!("connect failed: {err}"),
                 })?;
 
-            let (mut send, mut recv) =
-                connection
-                    .open_bi()
-                    .await
-                    .map_err(|err| VerifyDispatchError::Transport {
-                        detail: format!("open_bi failed: {err}"),
-                    })?;
-
-            write_verify_frame(&mut send, request, self.max_frame_bytes).await?;
-            finish_send(&mut send)?;
-
-            let mut streamed_logs = Vec::new();
-            let mut total_log_bytes: usize = 0;
-
-            let outcome = loop {
-                let maybe_frame = read_verify_frame_optional::<VerifyStreamFrame>(
-                    &mut recv,
-                    self.max_frame_bytes,
-                )
-                .await?;
-                let Some(frame) = maybe_frame else {
-                    return Err(VerifyDispatchError::StreamEndedWithoutCompletion);
-                };
-                match frame {
-                    VerifyStreamFrame::LogChunk(chunk) => {
-                        total_log_bytes = total_log_bytes.saturating_add(chunk.len());
-                        if total_log_bytes > self.max_log_bytes {
-                            return Err(VerifyDispatchError::LogLimitExceeded {
-                                received: total_log_bytes,
-                                max: self.max_log_bytes,
-                            });
-                        }
-                        on_log(&chunk);
-                        streamed_logs.push(chunk);
-                    }
-                    VerifyStreamFrame::Completed(result) => {
-                        validate_verify_result(request, &result, self.max_receipt_bytes)?;
-                        break VerifyDispatchOutcome {
-                            result,
-                            streamed_logs,
-                            total_log_bytes,
-                        };
-                    }
-                    VerifyStreamFrame::Error(message) => {
-                        return Err(VerifyDispatchError::RemoteError { message });
-                    }
-                }
-            };
-
-            connection.close(0u32.into(), b"done");
-            Ok(outcome)
+            let exchange_result = self
+                .exchange_on_connection(&connection, request, &mut on_log)
+                .await;
+            match &exchange_result {
+                Ok(_) => connection.close(0u32.into(), b"done"),
+                Err(_) => connection.close(1u32.into(), b"error"),
+            }
+            exchange_result
         })
         .await
         .map_err(|_| VerifyDispatchError::Deadline)?
+    }
+
+    async fn exchange_on_connection<F>(
+        &self,
+        connection: &Connection,
+        request: &VerifyJobRequest,
+        on_log: &mut F,
+    ) -> Result<VerifyDispatchOutcome, VerifyDispatchError>
+    where
+        F: FnMut(&str),
+    {
+        let (mut send, mut recv) =
+            connection
+                .open_bi()
+                .await
+                .map_err(|err| VerifyDispatchError::Transport {
+                    detail: format!("open_bi failed: {err}"),
+                })?;
+
+        write_verify_frame(
+            &mut send,
+            request,
+            self.max_frame_bytes.min(MAX_VERIFY_REQUEST_BYTES),
+        )
+        .await?;
+        finish_send(&mut send)?;
+
+        let mut streamed_logs = Vec::new();
+        let mut total_log_bytes: usize = 0;
+
+        loop {
+            let maybe_frame =
+                read_verify_frame_optional::<VerifyStreamFrame>(&mut recv, self.max_frame_bytes)
+                    .await?;
+            let Some(frame) = maybe_frame else {
+                return Err(VerifyDispatchError::StreamEndedWithoutCompletion);
+            };
+            match frame {
+                VerifyStreamFrame::LogChunk(chunk) => {
+                    total_log_bytes = total_log_bytes.saturating_add(chunk.len());
+                    if total_log_bytes > self.max_log_bytes {
+                        return Err(VerifyDispatchError::LogLimitExceeded {
+                            received: total_log_bytes,
+                            max: self.max_log_bytes,
+                        });
+                    }
+                    on_log(&chunk);
+                    streamed_logs.push(chunk);
+                }
+                VerifyStreamFrame::Completed(result) => {
+                    validate_verify_result(request, &result, self.max_receipt_bytes)?;
+                    return Ok(VerifyDispatchOutcome {
+                        result,
+                        streamed_logs,
+                        total_log_bytes,
+                    });
+                }
+                VerifyStreamFrame::Error(message) => {
+                    return Err(VerifyDispatchError::RemoteError { message });
+                }
+            }
+        }
     }
 }
 
@@ -805,7 +1098,11 @@ async fn read_verify_frame_optional<T: DeserializeOwned>(
             });
         };
         match recv.read(slice).await {
-            Ok(Some(0)) => continue,
+            Ok(Some(0)) => {
+                return Err(VerifyDispatchError::Transport {
+                    detail: "unexpected zero-byte QUIC read in frame header".to_owned(),
+                });
+            }
             Ok(Some(n)) => {
                 filled = filled.saturating_add(n);
             }
@@ -838,12 +1135,42 @@ async fn read_verify_frame_optional<T: DeserializeOwned>(
         });
     }
 
-    let mut body = vec![0u8; payload_len];
-    recv.read_exact(&mut body)
-        .await
-        .map_err(|err| VerifyDispatchError::Transport {
-            detail: format!("read frame body failed: {err}"),
-        })?;
+    // Incremental chunked read capped at 64 KiB initial reservation to prevent
+    // eager memory exhaustion from spoofed large length prefixes.
+    let mut body = Vec::with_capacity(payload_len.min(INITIAL_FRAME_ALLOC_CAP_BYTES));
+    let mut chunk_buf = [0u8; FRAME_READ_CHUNK_BYTES];
+    while body.len() < payload_len {
+        let remaining = payload_len.saturating_sub(body.len());
+        let to_read = remaining.min(FRAME_READ_CHUNK_BYTES);
+        let Some(buf_slice) = chunk_buf.get_mut(..to_read) else {
+            return Err(VerifyDispatchError::Transport {
+                detail: "internal chunk slice error".to_owned(),
+            });
+        };
+        match recv.read(buf_slice).await {
+            Ok(Some(0)) => {
+                return Err(VerifyDispatchError::Transport {
+                    detail: "unexpected zero-byte QUIC read in frame body".to_owned(),
+                });
+            }
+            Ok(Some(n)) => {
+                if let Some(read_bytes) = chunk_buf.get(..n) {
+                    body.extend_from_slice(read_bytes);
+                }
+            }
+            Ok(None) => {
+                return Err(VerifyDispatchError::Transport {
+                    detail: "unexpected EOF mid frame body".to_owned(),
+                });
+            }
+            Err(err) => {
+                return Err(VerifyDispatchError::Transport {
+                    detail: format!("read frame body failed: {err}"),
+                });
+            }
+        }
+    }
+
     let decoded =
         serde_json::from_slice(&body).map_err(|err| VerifyDispatchError::InvalidReceipt {
             reason: format!("frame JSON decode failed: {err}"),
@@ -874,6 +1201,60 @@ mod tests {
 
     fn key_hex(seed: u8) -> String {
         signing_key_public_hex(&SigningKey::from_bytes(&[seed; 32]))
+    }
+
+    fn build_real_v2_receipt_json(
+        host: &str,
+        gen_path: &str,
+        gen_blake3: &str,
+        passed: bool,
+    ) -> Result<(String, String), VerifyDispatchError> {
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "schema".to_owned(),
+            JsonValue::from("onixos.boot-login-gate.v2"),
+        );
+        obj.insert(
+            "overall".to_owned(),
+            JsonValue::from(if passed { "PASS" } else { "FAIL" }),
+        );
+        obj.insert("passed".to_owned(), JsonValue::from(passed));
+        obj.insert("failed_gates".to_owned(), JsonValue::Array(Vec::new()));
+        obj.insert("generation".to_owned(), JsonValue::from(gen_path));
+        obj.insert("generation_blake3".to_owned(), JsonValue::from(gen_blake3));
+        obj.insert("from_gen".to_owned(), JsonValue::Null);
+        obj.insert("booted_generation".to_owned(), JsonValue::from(gen_path));
+        obj.insert("machine".to_owned(), JsonValue::from(host));
+        obj.insert("user".to_owned(), JsonValue::from("brittonr"));
+        obj.insert(
+            "timestamp_utc".to_owned(),
+            JsonValue::from("2026-12-18T20:00:00Z"),
+        );
+        obj.insert(
+            "gates".to_owned(),
+            serde_json::json!({
+                "gate1_user_password_unit": { "passed": true },
+                "gate8_static_closure": { "passed": true, "note": "café ✓" }
+            }),
+        );
+
+        let pre_receipt_str =
+            serde_json::to_string(&JsonValue::Object(obj.clone())).map_err(|err| {
+                VerifyDispatchError::InvalidReceipt {
+                    reason: err.to_string(),
+                }
+            })?;
+        let receipt_b3 = compute_canonical_receipt_blake3(&pre_receipt_str)?;
+        obj.insert(
+            "receipt_blake3".to_owned(),
+            JsonValue::from(receipt_b3.clone()),
+        );
+        let full_json = serde_json::to_string_pretty(&JsonValue::Object(obj)).map_err(|err| {
+            VerifyDispatchError::InvalidReceipt {
+                reason: err.to_string(),
+            }
+        })?;
+        Ok((full_json, receipt_b3))
     }
 
     async fn bind_loopback_endpoint() -> Result<Endpoint, VerifyDispatchError> {
@@ -933,15 +1314,12 @@ mod tests {
                     .override_gen_blake3
                     .clone()
                     .unwrap_or_else(|| request.generation_blake3.clone());
-                let receipt_json = serde_json::json!({
-                    "schema": "onix.verify-receipt.v1",
-                    "host": request.host,
-                    "generation_store_path": request.generation_store_path,
-                    "generation_blake3": gen_blake3,
-                    "passed": true,
-                })
-                .to_string();
-                let mut receipt_blake3 = compute_canonical_receipt_blake3(&receipt_json)?;
+                let (receipt_json, mut receipt_blake3) = build_real_v2_receipt_json(
+                    &request.host,
+                    &request.generation_store_path,
+                    &gen_blake3,
+                    true,
+                )?;
                 if self.tamper_receipt_blake3 {
                     receipt_blake3 = hash_of("tampered-receipt");
                 }
@@ -953,6 +1331,124 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[test]
+    fn receipt_blake3_matches_python_verify_host_boot_login_v2_and_enforces_bindings()
+    -> Result<(), VerifyDispatchError> {
+        let gen_b3 = hash_of("aspen1-boot-login-v2");
+        let (receipt_json, receipt_b3) =
+            build_real_v2_receipt_json("aspen1", GEN_PATH, &gen_b3, true)?;
+
+        // Recomputing on the full receipt JSON (which contains embedded "receipt_blake3")
+        // strips "receipt_blake3" first and produces the exact same BLAKE3 digest!
+        let recomputed = compute_canonical_receipt_blake3(&receipt_json)?;
+        assert_eq!(recomputed, receipt_b3);
+
+        // Verify ASCII escaping parity with Python json.dumps(ensure_ascii=True):
+        // 'é' -> \u00e9, '✓' -> \u2713.
+        let sample_ascii = canonical_python_json_string(&serde_json::json!({
+            "b": "café ✓",
+            "a": 1
+        }));
+        assert_eq!(sample_ascii, r#"{"a":1,"b":"caf\u00e9 \u2713"}"#);
+
+        let request = VerifyJobRequest {
+            host: "aspen1".to_owned(),
+            generation_store_path: GEN_PATH.to_owned(),
+            generation_blake3: gen_b3.clone(),
+            from_gen_store_path: None,
+        };
+        let valid_result = VerifyJobResult {
+            passed: true,
+            receipt_blake3: receipt_b3.clone(),
+            generation_blake3: gen_b3.clone(),
+            receipt_json: receipt_json.clone(),
+        };
+        validate_verify_result(&request, &valid_result, DEFAULT_MAX_VERIFY_RECEIPT_BYTES)?;
+
+        // Reject non-object receipt JSON.
+        assert!(matches!(
+            compute_canonical_receipt_blake3("[1, 2, 3]"),
+            Err(VerifyDispatchError::InvalidReceipt { .. })
+        ));
+
+        // Reject mismatched embedded "passed" (receipt says false, result claims true).
+        let (failed_receipt_json, failed_receipt_b3) =
+            build_real_v2_receipt_json("aspen1", GEN_PATH, &gen_b3, false)?;
+        let spoofed_pass = VerifyJobResult {
+            passed: true,
+            receipt_blake3: failed_receipt_b3,
+            generation_blake3: gen_b3.clone(),
+            receipt_json: failed_receipt_json,
+        };
+        assert!(matches!(
+            validate_verify_result(&request, &spoofed_pass, DEFAULT_MAX_VERIFY_RECEIPT_BYTES),
+            Err(VerifyDispatchError::InvalidReceipt { .. })
+        ));
+
+        // Reject mismatched embedded "generation_blake3" inside receipt_json.
+        let (other_gen_json, other_gen_b3) =
+            build_real_v2_receipt_json("aspen1", GEN_PATH, &hash_of("other-gen"), true)?;
+        let spoofed_gen = VerifyJobResult {
+            passed: true,
+            receipt_blake3: other_gen_b3,
+            generation_blake3: gen_b3.clone(),
+            receipt_json: other_gen_json,
+        };
+        assert!(matches!(
+            validate_verify_result(&request, &spoofed_gen, DEFAULT_MAX_VERIFY_RECEIPT_BYTES),
+            Err(VerifyDispatchError::GenerationBlake3Mismatch { .. })
+        ));
+
+        // Reject mismatched embedded "receipt_blake3" inside receipt_json.
+        let bad_embedded_b3 = VerifyJobResult {
+            passed: true,
+            receipt_blake3: hash_of("different-b3"),
+            generation_blake3: gen_b3,
+            receipt_json,
+        };
+        assert!(matches!(
+            validate_verify_result(&request, &bad_embedded_b3, DEFAULT_MAX_VERIFY_RECEIPT_BYTES),
+            Err(VerifyDispatchError::ReceiptBlake3Mismatch { .. })
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn with_bounds_rejects_zero_and_receipt_not_smaller_than_frame() {
+        let runner = Arc::new(MockVerifyRunner {
+            invocations: Arc::new(AtomicUsize::new(0)),
+            override_gen_blake3: None,
+            tamper_receipt_blake3: false,
+            log_chunks: Vec::new(),
+        });
+        assert!(matches!(
+            VerifyDispatchServer::new(
+                BTreeSet::new(),
+                Arc::clone(&runner) as Arc<dyn VerifyRunnerPort>
+            )
+            .with_bounds(0, 1024, 512, Duration::from_secs(5)),
+            Err(VerifyDispatchError::InvalidBounds { .. })
+        ));
+        assert!(matches!(
+            VerifyDispatchServer::new(
+                BTreeSet::new(),
+                Arc::clone(&runner) as Arc<dyn VerifyRunnerPort>
+            )
+            .with_bounds(1024, 2048, 1024, Duration::from_secs(5)),
+            Err(VerifyDispatchError::InvalidBounds { .. })
+        ));
+        assert!(matches!(
+            VerifyDispatchServer::new(BTreeSet::new(), runner).with_bounds(
+                2048,
+                2048,
+                512,
+                Duration::ZERO
+            ),
+            Err(VerifyDispatchError::InvalidBounds { .. })
+        ));
     }
 
     #[test]
@@ -977,15 +1473,13 @@ mod tests {
         };
 
         let candidates = vec![
-            // Highest overlap, but no KVM -> excluded!
             VerifierPeerCandidate {
-                endpoint_id: id_c.clone(),
+                endpoint_id: id_c,
                 has_kvm: false,
                 disk_free_bytes: 50 * gib,
                 known_store_paths: required.clone(),
                 healthy: true,
             },
-            // Tie overlap (2), higher endpoint_id.
             VerifierPeerCandidate {
                 endpoint_id: high_id.clone(),
                 has_kvm: true,
@@ -998,7 +1492,6 @@ mod tests {
                 .collect(),
                 healthy: true,
             },
-            // Tie overlap (2), lower endpoint_id -> must win tie-break!
             VerifierPeerCandidate {
                 endpoint_id: low_id.clone(),
                 has_kvm: true,
@@ -1017,7 +1510,6 @@ mod tests {
         assert_eq!(selected.endpoint_id, low_id);
         assert_eq!(selected.overlap_count, 2);
 
-        // Fails closed if no KVM peer has enough disk headroom or health.
         let ineligible = vec![
             VerifierPeerCandidate {
                 endpoint_id: high_id,
@@ -1073,7 +1565,6 @@ mod tests {
             from_gen_store_path: Some(PREV_PATH.to_owned()),
         };
 
-        // 1. Allowlisted Peer A dispatches job, receives streamed logs & verified receipt.
         let client_a = VerifyDispatchClient::new(peer_a_ep.clone());
         let mut observed_logs = Vec::new();
         let outcome = client_a
@@ -1088,7 +1579,7 @@ mod tests {
         assert_eq!(outcome.streamed_logs, observed_logs);
         assert_eq!(invocations.load(Ordering::SeqCst), 1);
 
-        // 2. Unallowlisted Peer C is rejected fail-closed before runner executes.
+        // Unallowlisted Peer C is rejected fail-closed before runner executes.
         let client_c = VerifyDispatchClient::new(peer_c_ep.clone());
         let denied = client_c.dispatch_verify(addr_b, &request, |_| {}).await;
         assert!(denied.is_err());
@@ -1106,35 +1597,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn client_rejects_mismatched_generation_blake3_and_tampered_receipt_fail_closed()
+    async fn server_and_client_reject_bad_runner_results_and_slowloris_timeout()
     -> Result<(), VerifyDispatchError> {
         let client_ep = bind_loopback_endpoint().await?;
-        let bad_gen_server_ep = bind_loopback_endpoint().await?;
-        let bad_receipt_server_ep = bind_loopback_endpoint().await?;
+        let honest_server_ep = bind_loopback_endpoint().await?;
+        let rogue_gen_server_ep = bind_loopback_endpoint().await?;
+        let rogue_receipt_server_ep = bind_loopback_endpoint().await?;
 
         let mut allowed = BTreeSet::new();
         allowed.insert(client_ep.id());
 
-        let bad_gen_runner = Arc::new(MockVerifyRunner {
+        // 1. Honest server validates runner result BEFORE sending Completed -> returns RemoteError!
+        let bad_runner = Arc::new(MockVerifyRunner {
+            invocations: Arc::new(AtomicUsize::new(0)),
+            override_gen_blake3: Some(hash_of("wrong-generation")),
+            tamper_receipt_blake3: false,
+            log_chunks: vec!["[qemu] bad runner\n".to_owned()],
+        });
+        let honest_server = VerifyDispatchServer::new(allowed.clone(), bad_runner)
+            .with_slowloris_timeouts(Duration::from_millis(150), Duration::from_millis(250))?;
+        let router_honest = spawn_verify_dispatch_router(honest_server_ep.clone(), honest_server);
+
+        // 2. Malicious/rogue servers skipping server-side validation -> client MUST still reject!
+        let rogue_gen_runner = Arc::new(MockVerifyRunner {
             invocations: Arc::new(AtomicUsize::new(0)),
             override_gen_blake3: Some(hash_of("wrong-generation")),
             tamper_receipt_blake3: false,
             log_chunks: vec!["[qemu] mismatched gen\n".to_owned()],
         });
-        let router_bad_gen = spawn_verify_dispatch_router(
-            bad_gen_server_ep.clone(),
-            VerifyDispatchServer::new(allowed.clone(), bad_gen_runner),
+        let router_rogue_gen = spawn_verify_dispatch_router(
+            rogue_gen_server_ep.clone(),
+            VerifyDispatchServer::new(allowed.clone(), rogue_gen_runner)
+                .with_unvalidated_server_results_for_test(),
         );
 
-        let bad_receipt_runner = Arc::new(MockVerifyRunner {
+        let rogue_receipt_runner = Arc::new(MockVerifyRunner {
             invocations: Arc::new(AtomicUsize::new(0)),
             override_gen_blake3: None,
             tamper_receipt_blake3: true,
             log_chunks: vec!["[qemu] tampered receipt\n".to_owned()],
         });
-        let router_bad_receipt = spawn_verify_dispatch_router(
-            bad_receipt_server_ep.clone(),
-            VerifyDispatchServer::new(allowed, bad_receipt_runner),
+        let router_rogue_receipt = spawn_verify_dispatch_router(
+            rogue_receipt_server_ep.clone(),
+            VerifyDispatchServer::new(allowed, rogue_receipt_runner)
+                .with_unvalidated_server_results_for_test(),
         );
 
         let request = VerifyJobRequest {
@@ -1146,8 +1652,16 @@ mod tests {
 
         let client = VerifyDispatchClient::new(client_ep.clone());
 
+        let err_server_validated = client
+            .dispatch_verify(honest_server_ep.addr(), &request, |_| {})
+            .await;
+        assert!(matches!(
+            err_server_validated,
+            Err(VerifyDispatchError::RemoteError { .. })
+        ));
+
         let err_gen = client
-            .dispatch_verify(bad_gen_server_ep.addr(), &request, |_| {})
+            .dispatch_verify(rogue_gen_server_ep.addr(), &request, |_| {})
             .await;
         assert!(matches!(
             err_gen,
@@ -1155,15 +1669,52 @@ mod tests {
         ));
 
         let err_receipt = client
-            .dispatch_verify(bad_receipt_server_ep.addr(), &request, |_| {})
+            .dispatch_verify(rogue_receipt_server_ep.addr(), &request, |_| {})
             .await;
         assert!(matches!(
             err_receipt,
             Err(VerifyDispatchError::ReceiptBlake3Mismatch { .. })
         ));
 
-        let _ = router_bad_gen.shutdown().await;
-        let _ = router_bad_receipt.shutdown().await;
+        // 3. Slowloris regression test: write only 2 header bytes so QUIC opens the stream
+        // on the server and stalls -> server hits 150ms request_read_timeout and emits Error!
+        let conn = client_ep
+            .connect(honest_server_ep.addr(), VERIFY_ALPN)
+            .await
+            .map_err(|err| VerifyDispatchError::Transport {
+                detail: format!("connect failed: {err}"),
+            })?;
+        let (mut send, mut recv) =
+            conn.open_bi()
+                .await
+                .map_err(|err| VerifyDispatchError::Transport {
+                    detail: format!("open_bi failed: {err}"),
+                })?;
+        send.write_all(&[0u8, 0u8])
+            .await
+            .map_err(|err| VerifyDispatchError::Transport {
+                detail: format!("slowloris partial write failed: {err}"),
+            })?;
+        let slowloris_reply =
+            read_verify_frame::<VerifyStreamFrame>(&mut recv, DEFAULT_MAX_VERIFY_FRAME_BYTES)
+                .await?;
+        assert!(matches!(slowloris_reply, VerifyStreamFrame::Error(_)));
+        conn.close(0u32.into(), b"done");
+
+        // 4. Idle connection timeout regression test: connect and send nothing -> server closes!
+        let idle_conn = client_ep
+            .connect(honest_server_ep.addr(), VERIFY_ALPN)
+            .await
+            .map_err(|err| VerifyDispatchError::Transport {
+                detail: format!("idle connect failed: {err}"),
+            })?;
+        timeout(Duration::from_secs(2), idle_conn.closed())
+            .await
+            .map_err(|_| VerifyDispatchError::Deadline)?;
+
+        let _ = router_honest.shutdown().await;
+        let _ = router_rogue_gen.shutdown().await;
+        let _ = router_rogue_receipt.shutdown().await;
         client_ep.close().await;
         Ok(())
     }

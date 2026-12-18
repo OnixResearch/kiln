@@ -9,27 +9,30 @@
 //!     ([`SignedEnvelope`], [`sign_desired_generation`], [`verify_desired_generation`],
 //!     [`sign_live_telemetry`], [`verify_live_telemetry`]).
 //!   - Pre-ENOSPC disk headroom evaluator ([`evaluate_disk_health`]) that warns at
-//!     `>= 85%` used and blocks convergence at `>= 90%` used or `< min_free_bytes`.
-//!   - Fail-closed zero-SSH convergence planner ([`plan_host_convergence`]).
+//!     `>= 85%` used and blocks convergence at `>= 90%` used, `< min_free_bytes`,
+//!     zero total, or corrupted `disk_free_bytes > disk_total_bytes`.
+//!   - Fail-closed zero-SSH convergence planner ([`plan_host_convergence`]) with
+//!     replay/downgrade, clock-skew, telemetry-staleness, and host-binding checks.
 //! - **Async Iroh shell**:
-//!   - [`FleetStateMesh`] running `iroh::Endpoint` + `iroh_gossip::Gossip` +
-//!     `iroh_smol_kv::Client` over `iroh::protocol::Router`, syncing `/desired/<endpoint_id>`
-//!     and `/live/<endpoint_id>` across peers while rejecting unsigned, untrusted,
-//!     tampered, or expired records fail-closed.
+//!   - [`FleetStateMesh`] running `iroh::Endpoint`, allowlist-gated `iroh_gossip::Gossip`,
+//!     and bounded-expiry `iroh_smol_kv::Client` over `iroh::protocol::Router`, syncing
+//!     `/desired/<endpoint_id>` and `/live/<endpoint_id>` across explicitly allowlisted
+//!     peers while rejecting unsigned, untrusted, tampered, or expired records fail-closed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use iroh::address_lookup::MemoryLookup;
-use iroh::endpoint::presets;
-use iroh::protocol::Router;
+use iroh::endpoint::{Connection, presets};
+use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, Watcher};
 use iroh_gossip::{Gossip, TopicId};
-use iroh_smol_kv::{Client as KvClient, Config as KvConfig, WriteScope};
+use iroh_smol_kv::{Client as KvClient, Config as KvConfig, ExpiryConfig, WriteScope};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
@@ -56,6 +59,14 @@ pub const DEFAULT_MIN_FREE_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DISK_WARN_USED_PCT: u8 = 85;
 /// Disk usage percentage at or above which convergence is blocked to prevent ENOSPC.
 pub const DISK_CRITICAL_USED_PCT: u8 = 90;
+/// Default maximum future clock skew tolerated on `issued_ms` / `reported_ms` (60 seconds).
+pub const DEFAULT_MAX_FUTURE_SKEW_MS: u64 = 60_000;
+/// Default maximum age tolerated for host live telemetry before failing closed (5 minutes).
+pub const DEFAULT_MAX_TELEMETRY_AGE_MS: u64 = 300_000;
+/// Default bounded expiry horizon for `iroh-smol-kv` entries (1 hour).
+pub const DEFAULT_KV_EXPIRY_HORIZON: Duration = Duration::from_secs(3_600);
+/// Default expiry sweep interval for `iroh-smol-kv`.
+pub const DEFAULT_KV_EXPIRY_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Maximum serialized byte size of a signed fleet-state envelope stored in `iroh-smol-kv`.
 pub const MAX_SIGNED_ENVELOPE_BYTES: usize = 32 * 1024;
@@ -84,6 +95,7 @@ const ED25519_PUBLIC_KEY_HEX_LEN: usize = 64;
 const ED25519_SIGNATURE_HEX_LEN: usize = 128;
 const NIX_STORE_PREFIX: &str = "/nix/store/";
 const NIX_STORE_HASH_LEN: usize = 32;
+const PEER_DENIED_CLOSE_CODE: u32 = 403;
 
 /// Derive the default deterministic `iroh-gossip` [`TopicId`] bound to [`FLEET_STATE_ALPN`].
 #[must_use]
@@ -131,9 +143,39 @@ pub enum FleetStateError {
         now_ms: u64,
         expires_ms: u64,
     },
+    FutureIssuedTimestamp {
+        issued_ms: u64,
+        now_ms: u64,
+        max_future_skew_ms: u64,
+    },
+    DowngradeOrReplayRejected {
+        issued_ms: u64,
+        min_issued_ms: u64,
+    },
+    StaleTelemetry {
+        reported_ms: u64,
+        now_ms: u64,
+        max_telemetry_age_ms: u64,
+    },
+    TelemetryFromFuture {
+        reported_ms: u64,
+        now_ms: u64,
+        max_future_skew_ms: u64,
+    },
+    InvalidDiskMetrics {
+        disk_free_bytes: u64,
+        disk_total_bytes: u64,
+    },
+    HostMismatch {
+        desired_host: String,
+        live_host: String,
+    },
     EndpointMismatch {
         expected: String,
         actual: String,
+    },
+    PeerNotAllowlisted {
+        peer_id: String,
     },
     UntrustedAuthority {
         signer: String,
@@ -178,7 +220,7 @@ impl fmt::Display for FleetStateError {
             }
             Self::InvalidHostName => write!(
                 f,
-                "host name is empty, oversized, or contains unsafe characters"
+                "host name is empty, oversized, or contains disallowed characters"
             ),
             Self::InvalidConfigRev => write!(
                 f,
@@ -215,11 +257,59 @@ impl fmt::Display for FleetStateError {
                     "signed envelope expired at {expires_ms} (now_ms={now_ms})"
                 )
             }
+            Self::FutureIssuedTimestamp {
+                issued_ms,
+                now_ms,
+                max_future_skew_ms,
+            } => write!(
+                f,
+                "desired envelope issued_ms={issued_ms} exceeds now_ms={now_ms} + max_future_skew_ms={max_future_skew_ms}"
+            ),
+            Self::DowngradeOrReplayRejected {
+                issued_ms,
+                min_issued_ms,
+            } => write!(
+                f,
+                "desired envelope issued_ms={issued_ms} is older than minimum monotonic watermark {min_issued_ms}"
+            ),
+            Self::StaleTelemetry {
+                reported_ms,
+                now_ms,
+                max_telemetry_age_ms,
+            } => write!(
+                f,
+                "live telemetry reported_ms={reported_ms} is stale relative to now_ms={now_ms} (max age {max_telemetry_age_ms}ms)"
+            ),
+            Self::TelemetryFromFuture {
+                reported_ms,
+                now_ms,
+                max_future_skew_ms,
+            } => write!(
+                f,
+                "live telemetry reported_ms={reported_ms} exceeds now_ms={now_ms} + max_future_skew_ms={max_future_skew_ms}"
+            ),
+            Self::InvalidDiskMetrics {
+                disk_free_bytes,
+                disk_total_bytes,
+            } => write!(
+                f,
+                "invalid disk telemetry: disk_free_bytes={disk_free_bytes}, disk_total_bytes={disk_total_bytes}"
+            ),
+            Self::HostMismatch {
+                desired_host,
+                live_host,
+            } => write!(
+                f,
+                "desired host '{desired_host}' does not match live telemetry host '{live_host}'"
+            ),
             Self::EndpointMismatch { expected, actual } => {
                 write!(
                     f,
                     "envelope endpoint_id '{actual}' does not match expected '{expected}'"
                 )
+            }
+            Self::PeerNotAllowlisted { peer_id } => {
+                write!(f, "peer '{peer_id}' is not in fleet allowed_peers")
             }
             Self::UntrustedAuthority { signer } => {
                 write!(f, "signer '{signer}' is not in trusted_authority_keys")
@@ -370,6 +460,25 @@ pub enum ConvergenceAction {
     },
 }
 
+/// Typed input bundle for [`plan_host_convergence`].
+#[derive(Clone, Debug)]
+pub struct HostConvergenceInput<'a> {
+    pub self_endpoint_id: &'a str,
+    pub trusted_authority_keys: &'a BTreeSet<String>,
+    pub desired: &'a SignedEnvelope<DesiredHostGeneration>,
+    pub live: &'a LiveHostTelemetry,
+    pub raft_quorum_ok: bool,
+    pub earlier_waves_converged: bool,
+    pub now_ms: u64,
+    pub min_free_bytes: u64,
+    /// Optional monotonic watermark: reject desired envelopes with `issued_ms < min_issued_ms`.
+    pub min_issued_ms: Option<u64>,
+    /// Maximum allowed future clock skew for `issued_ms` and `reported_ms`.
+    pub max_future_skew_ms: u64,
+    /// Maximum allowed age for `live.reported_ms` relative to `now_ms`.
+    pub max_telemetry_age_ms: u64,
+}
+
 /// Validate a canonical `/nix/store/<32char>-<name>` store path.
 ///
 /// Enforces Nix base32 hash characters (`0123456789abcdfghijklmnpqrsvwxyz`),
@@ -455,7 +564,7 @@ pub fn parse_ed25519_public_key_hex(
     })
 }
 
-/// Encode 32 raw Ed25519 public key bytes as canonical lowercase 64-char hex.
+/// Encode bytes as canonical lowercase hex.
 #[must_use]
 pub fn encode_hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -669,10 +778,10 @@ impl DesiredHostGeneration {
 }
 
 impl LiveHostTelemetry {
-    /// Validate structural fields, store path, digests, and bounded map/list sizes.
+    /// Validate structural fields, store path, digests, disk consistency, and bounded sizes.
     ///
     /// # Errors
-    /// Returns [`FleetStateError`] on any malformed or oversized field.
+    /// Returns [`FleetStateError`] on any malformed, inconsistent, or oversized field.
     pub fn validate(&self) -> Result<(), FleetStateError> {
         if self.schema != LIVE_HOST_TELEMETRY_SCHEMA {
             return Err(FleetStateError::InvalidSchema {
@@ -686,6 +795,17 @@ impl LiveHostTelemetry {
         if !is_canonical_blake3_hex(&self.current_gen_blake3) {
             return Err(FleetStateError::InvalidDigest {
                 field: "live.current_gen_blake3".to_owned(),
+            });
+        }
+        if self.disk_total_bytes == 0 || self.disk_free_bytes > self.disk_total_bytes {
+            return Err(FleetStateError::InvalidDiskMetrics {
+                disk_free_bytes: self.disk_free_bytes,
+                disk_total_bytes: self.disk_total_bytes,
+            });
+        }
+        if self.reported_ms == 0 {
+            return Err(FleetStateError::InvalidTelemetryEntry {
+                field: "live.reported_ms".to_owned(),
             });
         }
         if self.running_pid_exe_hashes.len() > MAX_RUNNING_PID_HASHES {
@@ -808,7 +928,8 @@ pub fn verify_live_telemetry(
 
 /// Evaluate pre-ENOSPC disk headroom without division-by-zero or overflow.
 ///
-/// - `disk_total_bytes == 0` -> [`DiskHealthStatus::CriticalEnospcRisk`] (`blocks_convergence = true`).
+/// - `disk_total_bytes == 0` OR `disk_free_bytes > disk_total_bytes` ->
+///   [`DiskHealthStatus::CriticalEnospcRisk`] (`used_pct = 100`, `blocks_convergence = true`).
 /// - `used_pct >= 90%` OR `disk_free_bytes < min_free_bytes` ->
 ///   [`DiskHealthStatus::CriticalEnospcRisk`] (`blocks_convergence = true`).
 /// - `used_pct >= 85%` -> [`DiskHealthStatus::Warning`] (`blocks_convergence = false`).
@@ -828,6 +949,20 @@ pub fn evaluate_disk_health(
             min_free_bytes,
             blocks_convergence: true,
             reason: "disk_total_bytes is zero; blocking convergence fail-closed".to_owned(),
+        };
+    }
+
+    if disk_free_bytes > disk_total_bytes {
+        return DiskHealthReport {
+            status: DiskHealthStatus::CriticalEnospcRisk,
+            disk_free_bytes,
+            disk_total_bytes,
+            used_pct: 100,
+            min_free_bytes,
+            blocks_convergence: true,
+            reason: format!(
+                "invalid disk telemetry: disk_free_bytes ({disk_free_bytes}) exceeds disk_total_bytes ({disk_total_bytes}); blocking convergence fail-closed"
+            ),
         };
     }
 
@@ -887,8 +1022,9 @@ pub fn evaluate_disk_health(
 ///
 /// Enforces checks in strict order:
 /// 1. Verify Ed25519 signature under `trusted_authority_keys`, non-expiration,
-///    `endpoint_id == self_endpoint_id`, valid `/nix/store/<32char>-<name>`, and
-///    canonical 64-hex `generation_blake3` & `receipt_blake3` (and validate `live`).
+///    clock-skew / replay-downgrade watermark (`min_issued_ms`), `endpoint_id == self_endpoint_id`,
+///    valid `/nix/store/<32char>-<name>`, canonical 64-hex digests, host binding
+///    (`desired.host == live.host`), and live telemetry validity & freshness.
 /// 2. Already converged (`live.current_gen_blake3 == desired.generation_blake3`) ->
 ///    [`ConvergenceAction::AlreadyConverged`].
 /// 3. Pre-ENOSPC disk headroom gate -> [`ConvergenceAction::Blocked`] with
@@ -899,42 +1035,74 @@ pub fn evaluate_disk_health(
 ///
 /// # Errors
 /// Returns [`FleetStateError`] if step 1 fails closed.
-#[allow(clippy::too_many_arguments)]
 pub fn plan_host_convergence(
-    self_endpoint_id: &str,
-    trusted_authority_keys: &BTreeSet<String>,
-    desired: &SignedEnvelope<DesiredHostGeneration>,
-    live: &LiveHostTelemetry,
-    raft_quorum_ok: bool,
-    earlier_waves_converged: bool,
-    now_ms: u64,
-    min_free_bytes: u64,
+    input: &HostConvergenceInput<'_>,
 ) -> Result<ConvergenceAction, FleetStateError> {
-    let _ = parse_ed25519_public_key_hex(self_endpoint_id, "self_endpoint_id")?;
+    let _ = parse_ed25519_public_key_hex(input.self_endpoint_id, "self_endpoint_id")?;
 
-    // 1. Fail-closed cryptographic & structural verification.
-    verify_desired_generation(desired, trusted_authority_keys, now_ms)?;
-    if desired.payload.endpoint_id != self_endpoint_id {
-        return Err(FleetStateError::EndpointMismatch {
-            expected: self_endpoint_id.to_owned(),
-            actual: desired.payload.endpoint_id.clone(),
+    // 1. Fail-closed cryptographic, temporal, replay, and binding verification.
+    verify_desired_generation(input.desired, input.trusted_authority_keys, input.now_ms)?;
+    if input.desired.payload.issued_ms > input.now_ms.saturating_add(input.max_future_skew_ms) {
+        return Err(FleetStateError::FutureIssuedTimestamp {
+            issued_ms: input.desired.payload.issued_ms,
+            now_ms: input.now_ms,
+            max_future_skew_ms: input.max_future_skew_ms,
         });
     }
-    live.validate()?;
-    if live.endpoint_id != self_endpoint_id {
+    if let Some(min_issued_ms) = input.min_issued_ms
+        && input.desired.payload.issued_ms < min_issued_ms
+    {
+        return Err(FleetStateError::DowngradeOrReplayRejected {
+            issued_ms: input.desired.payload.issued_ms,
+            min_issued_ms,
+        });
+    }
+    if input.desired.payload.endpoint_id != input.self_endpoint_id {
         return Err(FleetStateError::EndpointMismatch {
-            expected: self_endpoint_id.to_owned(),
-            actual: live.endpoint_id.clone(),
+            expected: input.self_endpoint_id.to_owned(),
+            actual: input.desired.payload.endpoint_id.clone(),
+        });
+    }
+
+    input.live.validate()?;
+    if input.live.endpoint_id != input.self_endpoint_id {
+        return Err(FleetStateError::EndpointMismatch {
+            expected: input.self_endpoint_id.to_owned(),
+            actual: input.live.endpoint_id.clone(),
+        });
+    }
+    if input.desired.payload.host != input.live.host {
+        return Err(FleetStateError::HostMismatch {
+            desired_host: input.desired.payload.host.clone(),
+            live_host: input.live.host.clone(),
+        });
+    }
+    if input.live.reported_ms > input.now_ms.saturating_add(input.max_future_skew_ms) {
+        return Err(FleetStateError::TelemetryFromFuture {
+            reported_ms: input.live.reported_ms,
+            now_ms: input.now_ms,
+            max_future_skew_ms: input.max_future_skew_ms,
+        });
+    }
+    if input.now_ms.saturating_sub(input.live.reported_ms) > input.max_telemetry_age_ms {
+        return Err(FleetStateError::StaleTelemetry {
+            reported_ms: input.live.reported_ms,
+            now_ms: input.now_ms,
+            max_telemetry_age_ms: input.max_telemetry_age_ms,
         });
     }
 
     // 2. Already converged check.
-    if live.current_gen_blake3 == desired.payload.generation_blake3 {
+    if input.live.current_gen_blake3 == input.desired.payload.generation_blake3 {
         return Ok(ConvergenceAction::AlreadyConverged);
     }
 
     // 3. Pre-ENOSPC disk headroom gate.
-    let disk = evaluate_disk_health(live.disk_free_bytes, live.disk_total_bytes, min_free_bytes);
+    let disk = evaluate_disk_health(
+        input.live.disk_free_bytes,
+        input.live.disk_total_bytes,
+        input.min_free_bytes,
+    );
     if disk.blocks_convergence {
         return Ok(ConvergenceAction::Blocked {
             reason: ConvergenceBlockReason::DiskHeadroomInsufficient {
@@ -947,24 +1115,24 @@ pub fn plan_host_convergence(
     }
 
     // 4. Raft quorum & rollout-wave gate.
-    if !raft_quorum_ok {
+    if !input.raft_quorum_ok {
         return Ok(ConvergenceAction::Deferred {
             reason: ConvergenceDeferReason::RaftQuorumUnhealthy,
         });
     }
-    if !earlier_waves_converged {
+    if !input.earlier_waves_converged {
         return Ok(ConvergenceAction::Deferred {
             reason: ConvergenceDeferReason::EarlierWavesPending {
-                rollout_wave: desired.payload.rollout_wave,
+                rollout_wave: input.desired.payload.rollout_wave,
             },
         });
     }
 
     // 5. Admitted for zero-SSH pull convergence.
     Ok(ConvergenceAction::Converge {
-        generation_store_path: desired.payload.generation_store_path.clone(),
-        generation_blake3: desired.payload.generation_blake3.clone(),
-        receipt_blake3: desired.payload.receipt_blake3.clone(),
+        generation_store_path: input.desired.payload.generation_store_path.clone(),
+        generation_blake3: input.desired.payload.generation_blake3.clone(),
+        receipt_blake3: input.desired.payload.receipt_blake3.clone(),
     })
 }
 
@@ -973,30 +1141,41 @@ pub fn plan_host_convergence(
 pub struct FleetStateMeshConfig {
     pub topic_id: TopicId,
     pub trusted_authority_keys: BTreeSet<String>,
+    /// Explicit peer [`EndpointId`] allowlist enforced at the gossip `ProtocolHandler`
+    /// boundary and when reading replicated telemetry.
+    pub allowed_peers: BTreeSet<EndpointId>,
     pub relay_enabled: bool,
     pub bind_loopback_only: bool,
     pub anti_entropy_interval: Duration,
     pub fast_anti_entropy_interval: Duration,
+    /// Bounded expiry horizon for `iroh-smol-kv` entries.
+    pub kv_expiry_horizon: Duration,
 }
 
 impl FleetStateMeshConfig {
     /// Loopback configuration tuned for fast deterministic multi-peer tests.
     #[must_use]
-    pub fn loopback_test(topic_id: TopicId, trusted_authority_keys: BTreeSet<String>) -> Self {
+    pub fn loopback_test(
+        topic_id: TopicId,
+        trusted_authority_keys: BTreeSet<String>,
+        allowed_peers: BTreeSet<EndpointId>,
+    ) -> Self {
         Self {
             topic_id,
             trusted_authority_keys,
+            allowed_peers,
             relay_enabled: false,
             bind_loopback_only: true,
             anti_entropy_interval: Duration::from_millis(200),
             fast_anti_entropy_interval: Duration::from_millis(40),
+            kv_expiry_horizon: DEFAULT_KV_EXPIRY_HORIZON,
         }
     }
 
     /// Validate mesh configuration bounds without performing I/O.
     ///
     /// # Errors
-    /// Returns [`FleetStateError`] if authority keys or intervals are invalid.
+    /// Returns [`FleetStateError`] if authority keys, expiry, or intervals are invalid.
     pub fn validate(&self) -> Result<(), FleetStateError> {
         if self.trusted_authority_keys.is_empty() {
             return Err(FleetStateError::InvalidConfig {
@@ -1011,21 +1190,42 @@ impl FleetStateMeshConfig {
                 reason: "anti-entropy intervals must be non-zero".to_owned(),
             });
         }
+        if self.kv_expiry_horizon.is_zero() {
+            return Err(FleetStateError::InvalidConfig {
+                reason: "kv_expiry_horizon must be non-zero".to_owned(),
+            });
+        }
         Ok(())
     }
 }
 
-/// Live `iroh::Endpoint` + `iroh_gossip::Gossip` + `iroh_smol_kv::Client` mesh
-/// synchronizing signed `/desired/<endpoint_id>` and `/live/<endpoint_id>` state.
+#[derive(Clone, Debug)]
+struct AllowlistedGossipHandler {
+    allowed_peers: Arc<BTreeSet<EndpointId>>,
+    inner: Gossip,
+}
+
+impl ProtocolHandler for AllowlistedGossipHandler {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        if !self.allowed_peers.contains(&connection.remote_id()) {
+            connection.close(PEER_DENIED_CLOSE_CODE.into(), b"peer not allowlisted");
+            return Ok(());
+        }
+        self.inner.accept(connection).await
+    }
+}
+
+/// Live `iroh::Endpoint` + allowlist-gated `iroh_gossip::Gossip` + bounded-expiry
+/// `iroh_smol_kv::Client` mesh synchronizing signed `/desired/<endpoint_id>` and
+/// `/live/<endpoint_id>` state.
 pub struct FleetStateMesh {
     endpoint: Endpoint,
     router: Router,
-    #[allow(dead_code)]
-    gossip: Gossip,
     kv: KvClient,
     write_scope: WriteScope,
     host_signing_key: SigningKey,
     address_lookup: MemoryLookup,
+    allowed_peers: Arc<BTreeSet<EndpointId>>,
     config: FleetStateMeshConfig,
 }
 
@@ -1038,6 +1238,7 @@ impl fmt::Debug for FleetStateMesh {
                 "trusted_authority_count",
                 &self.config.trusted_authority_keys.len(),
             )
+            .field("allowed_peer_count", &self.allowed_peers.len())
             .finish_non_exhaustive()
     }
 }
@@ -1057,7 +1258,8 @@ impl FleetStateMesh {
     /// Bind a new [`FleetStateMesh`] node with an explicit Ed25519 [`SecretKey`].
     ///
     /// # Errors
-    /// Returns [`FleetStateError`] on invalid config or endpoint initialization failure.
+    /// Returns [`FleetStateError`] on invalid config, unallowlisted bootstrap peer, or
+    /// endpoint initialization failure.
     pub async fn bind_with_secret_key(
         secret_key: SecretKey,
         config: FleetStateMeshConfig,
@@ -1070,9 +1272,18 @@ impl FleetStateMesh {
             });
         }
 
+        let mut effective_allowlist = config.allowed_peers.clone();
+        effective_allowlist.insert(secret_key.public());
+        let allowed_peers = Arc::new(effective_allowlist);
+
         let address_lookup = MemoryLookup::new();
         let mut bootstrap_ids = BTreeSet::new();
         for addr in bootstrap {
+            if !allowed_peers.contains(&addr.id) {
+                return Err(FleetStateError::PeerNotAllowlisted {
+                    peer_id: addr.id.to_string(),
+                });
+            }
             address_lookup.add_endpoint_info(addr.clone());
             bootstrap_ids.insert(addr.id);
         }
@@ -1121,8 +1332,12 @@ impl FleetStateMesh {
         })??;
 
         let gossip = Gossip::builder().spawn(endpoint.clone());
+        let gossip_handler = AllowlistedGossipHandler {
+            allowed_peers: Arc::clone(&allowed_peers),
+            inner: gossip.clone(),
+        };
         let router = Router::builder(endpoint.clone())
-            .accept(iroh_gossip::ALPN, gossip.clone())
+            .accept(iroh_gossip::ALPN, gossip_handler)
             .spawn();
 
         let bootstrap_vec: Vec<EndpointId> = bootstrap_ids.into_iter().collect();
@@ -1136,7 +1351,10 @@ impl FleetStateMesh {
         let kv_config = KvConfig {
             anti_entropy_interval: config.anti_entropy_interval,
             fast_anti_entropy_interval: config.fast_anti_entropy_interval,
-            expiry: None,
+            expiry: Some(ExpiryConfig {
+                horizon: config.kv_expiry_horizon,
+                check_interval: DEFAULT_KV_EXPIRY_CHECK_INTERVAL,
+            }),
         };
         let kv = KvClient::local(topic, kv_config);
         let host_signing_key = ed25519_signing_key_from_iroh(&secret_key);
@@ -1145,11 +1363,11 @@ impl FleetStateMesh {
         Ok(Self {
             endpoint,
             router,
-            gossip,
             kv,
             write_scope,
             host_signing_key,
             address_lookup,
+            allowed_peers,
             config,
         })
     }
@@ -1172,12 +1390,18 @@ impl FleetStateMesh {
         self.endpoint.addr()
     }
 
-    /// Register a peer's [`EndpointAddr`] and join it on the gossip topic.
+    /// Register an allowlisted peer's [`EndpointAddr`] and join it on the gossip topic.
     ///
     /// # Errors
-    /// Returns [`FleetStateError::Transport`] if the gossip actor rejects the join.
+    /// Returns [`FleetStateError::PeerNotAllowlisted`] if the peer is not allowlisted,
+    /// or [`FleetStateError::Transport`] if the gossip actor rejects the join.
     pub async fn join_peer(&self, peer_addr: EndpointAddr) -> Result<(), FleetStateError> {
         let peer_id = peer_addr.id;
+        if !self.allowed_peers.contains(&peer_id) {
+            return Err(FleetStateError::PeerNotAllowlisted {
+                peer_id: peer_id.to_string(),
+            });
+        }
         self.address_lookup.add_endpoint_info(peer_addr);
         self.kv
             .join_peers([peer_id])
@@ -1293,11 +1517,12 @@ impl FleetStateMesh {
     }
 
     /// Collect all cryptographically verified host-signed live telemetry records
-    /// replicated across the mesh, keyed by host `endpoint_id`.
+    /// replicated across the mesh from allowlisted peers, keyed by host `endpoint_id`.
     ///
-    /// Enforces defense-in-depth: the KV writer scope `EndpointId`, the key path
-    /// `/live/<endpoint_id>`, `signer_public_key`, and `payload.endpoint_id` must
-    /// all match AND pass strict Ed25519 signature verification.
+    /// Enforces defense-in-depth: the KV writer scope `EndpointId` must be in
+    /// `allowed_peers`, the key path `/live/<endpoint_id>`, `signer_public_key`, and
+    /// `payload.endpoint_id` must all match, and the Ed25519 signature must pass
+    /// strict verification.
     ///
     /// # Errors
     /// Returns [`FleetStateError::Transport`] if iterating the local KV actor fails.
@@ -1315,6 +1540,9 @@ impl FleetStateMesh {
 
         let mut verified: BTreeMap<String, SignedEnvelope<LiveHostTelemetry>> = BTreeMap::new();
         for (writer_id, key_bytes, val_bytes) in raw_entries {
+            if !self.allowed_peers.contains(&writer_id) {
+                continue;
+            }
             let Ok(key_str) = std::str::from_utf8(&key_bytes) else {
                 continue;
             };
@@ -1494,8 +1722,30 @@ mod tests {
         TopicId::from_bytes(bytes)
     }
 
+    fn plan_input<'a>(
+        self_endpoint_id: &'a str,
+        trusted_authority_keys: &'a BTreeSet<String>,
+        desired: &'a SignedEnvelope<DesiredHostGeneration>,
+        live: &'a LiveHostTelemetry,
+        now_ms: u64,
+    ) -> HostConvergenceInput<'a> {
+        HostConvergenceInput {
+            self_endpoint_id,
+            trusted_authority_keys,
+            desired,
+            live,
+            raft_quorum_ok: true,
+            earlier_waves_converged: true,
+            now_ms,
+            min_free_bytes: DEFAULT_MIN_FREE_BYTES,
+            min_issued_ms: None,
+            max_future_skew_ms: DEFAULT_MAX_FUTURE_SKEW_MS,
+            max_telemetry_age_ms: DEFAULT_MAX_TELEMETRY_AGE_MS,
+        }
+    }
+
     #[test]
-    fn disk_health_gate_warns_at_85_and_blocks_at_90_or_low_free_and_zero_total() {
+    fn disk_health_gate_warns_at_85_and_fails_closed_on_90_low_free_zero_or_corrupt() {
         let gib = DEFAULT_MIN_FREE_BYTES;
         let total_100g = 100 * gib;
 
@@ -1523,10 +1773,46 @@ mod tests {
         assert_eq!(zero_total.status, DiskHealthStatus::CriticalEnospcRisk);
         assert_eq!(zero_total.used_pct, 100);
         assert!(zero_total.blocks_convergence);
+
+        // Regression test (Blocker 4): disk_free_bytes > disk_total_bytes must fail closed!
+        let corrupt = evaluate_disk_health(120 * gib, 100 * gib, gib);
+        assert_eq!(corrupt.status, DiskHealthStatus::CriticalEnospcRisk);
+        assert_eq!(corrupt.used_pct, 100);
+        assert!(corrupt.blocks_convergence);
     }
 
     #[test]
-    fn convergence_planner_enforces_strict_fail_closed_order() -> Result<(), FleetStateError> {
+    fn live_telemetry_rejects_corrupt_disk_and_zero_timestamp() {
+        let host_id = signing_key_public_hex(&authority_signing_key(3));
+        let gib = DEFAULT_MIN_FREE_BYTES;
+
+        let corrupt_disk = sample_live(&host_id, hash_of("g1"), 120 * gib, 100 * gib, 1_000);
+        assert_eq!(
+            corrupt_disk.validate(),
+            Err(FleetStateError::InvalidDiskMetrics {
+                disk_free_bytes: 120 * gib,
+                disk_total_bytes: 100 * gib,
+            })
+        );
+
+        let zero_total = sample_live(&host_id, hash_of("g1"), 0, 0, 1_000);
+        assert!(matches!(
+            zero_total.validate(),
+            Err(FleetStateError::InvalidDiskMetrics { .. })
+        ));
+
+        let zero_ts = sample_live(&host_id, hash_of("g1"), 50 * gib, 100 * gib, 0);
+        assert_eq!(
+            zero_ts.validate(),
+            Err(FleetStateError::InvalidTelemetryEntry {
+                field: "live.reported_ms".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn convergence_planner_enforces_strict_fail_closed_order_replay_skew_and_host_binding()
+    -> Result<(), FleetStateError> {
         let auth_key = authority_signing_key(7);
         let untrusted_key = authority_signing_key(9);
         let host_key = authority_signing_key(3);
@@ -1544,9 +1830,8 @@ mod tests {
         let live_old = sample_live(&host_id, hash_of("old-gen-v1"), 40 * gib, 100 * gib, now);
 
         // 1. Happy path -> Converge.
-        let action = plan_host_convergence(
-            &host_id, &trusted, &desired, &live_old, true, true, now, gib,
-        )?;
+        let action =
+            plan_host_convergence(&plan_input(&host_id, &trusted, &desired, &live_old, now))?;
         assert_eq!(
             action,
             ConvergenceAction::Converge {
@@ -1562,16 +1847,13 @@ mod tests {
             &untrusted_key,
         )?;
         assert!(matches!(
-            plan_host_convergence(
+            plan_host_convergence(&plan_input(
                 &host_id,
                 &trusted,
                 &untrusted_desired,
                 &live_old,
-                true,
-                true,
                 now,
-                gib,
-            ),
+            )),
             Err(FleetStateError::UntrustedAuthority { .. })
         ));
 
@@ -1579,9 +1861,7 @@ mod tests {
         let mut tampered = desired.clone();
         tampered.payload.rollout_wave = 99;
         assert_eq!(
-            plan_host_convergence(
-                &host_id, &trusted, &tampered, &live_old, true, true, now, gib,
-            ),
+            plan_host_convergence(&plan_input(&host_id, &trusted, &tampered, &live_old, now)),
             Err(FleetStateError::InvalidSignature)
         );
 
@@ -1591,23 +1871,95 @@ mod tests {
             hash_of("desired-gen-v2"),
             40 * gib,
             100 * gib,
-            now,
+            now + 60_000,
         );
         assert!(matches!(
-            plan_host_convergence(
+            plan_host_convergence(&plan_input(
                 &host_id,
                 &trusted,
                 &desired,
                 &live_same,
-                true,
-                true,
                 now + 60_000,
-                gib,
-            ),
+            )),
             Err(FleetStateError::EnvelopeExpired { .. })
         ));
 
-        // 5. Already converged beats disk headroom & quorum checks.
+        // 5. Downgrade / replay watermark rejects older issued_ms.
+        let mut downgrade_in = plan_input(&host_id, &trusted, &desired, &live_old, now);
+        downgrade_in.min_issued_ms = Some(now - 5_000);
+        assert_eq!(
+            plan_host_convergence(&downgrade_in),
+            Err(FleetStateError::DowngradeOrReplayRejected {
+                issued_ms: now - 10_000,
+                min_issued_ms: now - 5_000,
+            })
+        );
+
+        // 6. Future issued_ms beyond clock skew is rejected.
+        let future_desired = sign_desired_generation(
+            sample_desired(
+                &host_id,
+                now + DEFAULT_MAX_FUTURE_SKEW_MS + 1,
+                now + DEFAULT_MAX_FUTURE_SKEW_MS + 60_000,
+                1,
+            ),
+            &auth_key,
+        )?;
+        assert!(matches!(
+            plan_host_convergence(&plan_input(
+                &host_id,
+                &trusted,
+                &future_desired,
+                &live_old,
+                now,
+            )),
+            Err(FleetStateError::FutureIssuedTimestamp { .. })
+        ));
+
+        // 7. Host name mismatch between desired and live is rejected.
+        let mut wrong_host_live = live_old.clone();
+        wrong_host_live.host = "aspen2".to_owned();
+        assert_eq!(
+            plan_host_convergence(&plan_input(
+                &host_id,
+                &trusted,
+                &desired,
+                &wrong_host_live,
+                now,
+            )),
+            Err(FleetStateError::HostMismatch {
+                desired_host: "aspen1".to_owned(),
+                live_host: "aspen2".to_owned(),
+            })
+        );
+
+        // 8. Stale live telemetry is rejected fail-closed.
+        let stale_live = sample_live(
+            &host_id,
+            hash_of("old-gen-v1"),
+            40 * gib,
+            100 * gib,
+            now - DEFAULT_MAX_TELEMETRY_AGE_MS - 1,
+        );
+        assert!(matches!(
+            plan_host_convergence(&plan_input(&host_id, &trusted, &desired, &stale_live, now)),
+            Err(FleetStateError::StaleTelemetry { .. })
+        ));
+
+        // 9. Future live telemetry beyond skew is rejected fail-closed.
+        let future_live = sample_live(
+            &host_id,
+            hash_of("old-gen-v1"),
+            40 * gib,
+            100 * gib,
+            now + DEFAULT_MAX_FUTURE_SKEW_MS + 1,
+        );
+        assert!(matches!(
+            plan_host_convergence(&plan_input(&host_id, &trusted, &desired, &future_live, now,)),
+            Err(FleetStateError::TelemetryFromFuture { .. })
+        ));
+
+        // 10. Already converged beats disk headroom & quorum checks.
         let live_same_full_disk = sample_live(
             &host_id,
             hash_of("desired-gen-v2"),
@@ -1615,33 +1967,18 @@ mod tests {
             100 * gib,
             now,
         );
+        let mut converged_in = plan_input(&host_id, &trusted, &desired, &live_same_full_disk, now);
+        converged_in.raft_quorum_ok = false;
+        converged_in.earlier_waves_converged = false;
         assert_eq!(
-            plan_host_convergence(
-                &host_id,
-                &trusted,
-                &desired,
-                &live_same_full_disk,
-                false,
-                false,
-                now,
-                gib,
-            )?,
+            plan_host_convergence(&converged_in)?,
             ConvergenceAction::AlreadyConverged
         );
 
-        // 6. Pre-ENOSPC disk alarm blocks at 92% used (aspen1 incident prevention).
+        // 11. Pre-ENOSPC disk alarm blocks at 92% used (aspen1 incident prevention).
         let live_92pct = sample_live(&host_id, hash_of("old-gen-v1"), 8 * gib, 100 * gib, now);
         assert_eq!(
-            plan_host_convergence(
-                &host_id,
-                &trusted,
-                &desired,
-                &live_92pct,
-                true,
-                true,
-                now,
-                gib,
-            )?,
+            plan_host_convergence(&plan_input(&host_id, &trusted, &desired, &live_92pct, now))?,
             ConvergenceAction::Blocked {
                 reason: ConvergenceBlockReason::DiskHeadroomInsufficient {
                     disk_free_bytes: 8 * gib,
@@ -1652,7 +1989,7 @@ mod tests {
             }
         );
 
-        // 7. Pre-ENOSPC disk alarm blocks at <1 GiB free even when used_pct < 90%.
+        // 12. Pre-ENOSPC disk alarm blocks at <1 GiB free even when used_pct < 90%.
         let live_low_free = sample_live(
             &host_id,
             hash_of("old-gen-v1"),
@@ -1661,36 +1998,33 @@ mod tests {
             now,
         );
         assert!(matches!(
-            plan_host_convergence(
+            plan_host_convergence(&plan_input(
                 &host_id,
                 &trusted,
                 &desired,
                 &live_low_free,
-                true,
-                true,
                 now,
-                gib,
-            )?,
+            ))?,
             ConvergenceAction::Blocked {
                 reason: ConvergenceBlockReason::DiskHeadroomInsufficient { .. }
             }
         ));
 
-        // 8. Unhealthy Raft quorum defers convergence.
+        // 13. Unhealthy Raft quorum defers convergence.
+        let mut no_quorum = plan_input(&host_id, &trusted, &desired, &live_old, now);
+        no_quorum.raft_quorum_ok = false;
         assert_eq!(
-            plan_host_convergence(
-                &host_id, &trusted, &desired, &live_old, false, true, now, gib,
-            )?,
+            plan_host_convergence(&no_quorum)?,
             ConvergenceAction::Deferred {
                 reason: ConvergenceDeferReason::RaftQuorumUnhealthy,
             }
         );
 
-        // 9. Earlier waves not converged defers convergence.
+        // 14. Earlier waves not converged defers convergence.
+        let mut wave_pending = plan_input(&host_id, &trusted, &desired, &live_old, now);
+        wave_pending.earlier_waves_converged = false;
         assert_eq!(
-            plan_host_convergence(
-                &host_id, &trusted, &desired, &live_old, true, false, now, gib,
-            )?,
+            plan_host_convergence(&wave_pending)?,
             ConvergenceAction::Deferred {
                 reason: ConvergenceDeferReason::EarlierWavesPending { rollout_wave: 1 },
             }
@@ -1720,38 +2054,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn two_loopback_peers_sync_signed_desired_and_live_and_reject_tampered()
+    async fn allowlisted_loopback_peers_sync_and_reject_tampered_and_unallowlisted_peer()
     -> Result<(), FleetStateError> {
         let authority = authority_signing_key(42);
         let mut trusted = BTreeSet::new();
         trusted.insert(signing_key_public_hex(&authority));
 
+        let key_a = SecretKey::generate();
+        let key_b = SecretKey::generate();
+        let key_c = SecretKey::generate();
+
+        let mut allowed_ab = BTreeSet::new();
+        allowed_ab.insert(key_a.public());
+        allowed_ab.insert(key_b.public());
+
         let topic = test_topic(11);
-        let peer_a = FleetStateMesh::bind(
-            FleetStateMeshConfig::loopback_test(topic, trusted.clone()),
+        let peer_a = FleetStateMesh::bind_with_secret_key(
+            key_a,
+            FleetStateMeshConfig::loopback_test(topic, trusted.clone(), allowed_ab.clone()),
             &[],
         )
         .await?;
-        let peer_b = FleetStateMesh::bind(
-            FleetStateMeshConfig::loopback_test(topic, trusted.clone()),
+        let peer_b = FleetStateMesh::bind_with_secret_key(
+            key_b,
+            FleetStateMeshConfig::loopback_test(topic, trusted.clone(), allowed_ab),
             &[peer_a.endpoint_addr()],
         )
         .await?;
 
+        // Unallowlisted Peer C attempts to bootstrap to Peer A (Peer C allows A,
+        // but Peer A does NOT allow C).
+        let mut allowed_c = BTreeSet::new();
+        allowed_c.insert(peer_a.endpoint_id());
+        allowed_c.insert(key_c.public());
+        let peer_c = FleetStateMesh::bind_with_secret_key(
+            key_c,
+            FleetStateMeshConfig::loopback_test(topic, trusted.clone(), allowed_c),
+            &[peer_a.endpoint_addr()],
+        )
+        .await?;
+
+        // Peer A also refuses explicit join_peer for unallowlisted Peer C.
+        assert!(matches!(
+            peer_a.join_peer(peer_c.endpoint_addr()).await,
+            Err(FleetStateError::PeerNotAllowlisted { .. })
+        ));
+
         let now = current_unix_ms();
         let peer_b_id = peer_b.endpoint_id_hex();
+        let peer_c_id = peer_c.endpoint_id_hex();
         let desired_for_b = sign_desired_generation(
             sample_desired(&peer_b_id, now.saturating_sub(1_000), now + 120_000, 0),
             &authority,
         )?;
 
-        // Peer A publishes valid authority-signed desired generation for Peer B.
         peer_a
             .publish_desired_generation(&desired_for_b, now)
             .await?;
 
-        // Peer A also injects a tampered desired generation for a third endpoint AND an
-        // expired desired generation directly over the wire to prove fail-closed filtering.
+        // Inject a tampered desired generation and an expired desired generation directly.
         let victim_id = signing_key_public_hex(&authority_signing_key(88));
         let mut tampered_env = sign_desired_generation(
             sample_desired(&victim_id, now.saturating_sub(1_000), now + 120_000, 0),
@@ -1775,11 +2136,14 @@ mod tests {
             )
             .await?;
 
-        // Peer B publishes its own host-signed live telemetry (with 92% disk usage to
-        // verify end-to-end pre-ENOSPC blocking on the synced state).
+        // Peer B publishes its own host-signed live telemetry (92% disk usage).
         let gib = DEFAULT_MIN_FREE_BYTES;
         let live_b = sample_live(&peer_b_id, hash_of("old-gen-v1"), 8 * gib, 100 * gib, now);
         let signed_live_b = peer_b.publish_live_telemetry(live_b).await?;
+
+        // Unallowlisted Peer C publishes live telemetry attempting to join Peer A's mesh.
+        let live_c = sample_live(&peer_c_id, hash_of("rogue-gen"), 50 * gib, 100 * gib, now);
+        let _ = peer_c.publish_live_telemetry(live_c).await?;
 
         let (synced_desired_on_b, synced_live_on_a) =
             tokio::time::timeout(Duration::from_secs(10), async {
@@ -1797,15 +2161,13 @@ mod tests {
                 detail: "timed out waiting for 2-peer fleet-state replication".to_owned(),
             })??;
 
-        // Valid signed envelopes replicated cleanly across live QUIC.
         assert_eq!(synced_desired_on_b.get(&peer_b_id), Some(&desired_for_b));
         assert_eq!(synced_live_on_a.get(&peer_b_id), Some(&signed_live_b));
-
-        // Tampered and expired envelopes were rejected fail-closed!
         assert!(!synced_desired_on_b.contains_key(&victim_id));
         assert!(!synced_desired_on_b.contains_key(&expired_id));
+        // Unallowlisted Peer C telemetry must never appear in Peer A's verified live view!
+        assert!(!synced_live_on_a.contains_key(&peer_c_id));
 
-        // End-to-end convergence plan on Peer B's replicated state blocks due to 92% disk.
         let Some(replicated_desired) = synced_desired_on_b.get(&peer_b_id) else {
             return Err(FleetStateError::Transport {
                 detail: "missing replicated desired state".to_owned(),
@@ -1816,16 +2178,13 @@ mod tests {
                 detail: "missing replicated live telemetry".to_owned(),
             });
         };
-        let planned = plan_host_convergence(
+        let planned = plan_host_convergence(&plan_input(
             &peer_b_id,
             &trusted,
             replicated_desired,
             &replicated_live.payload,
-            true,
-            true,
             now,
-            gib,
-        )?;
+        ))?;
         assert_eq!(
             planned,
             ConvergenceAction::Blocked {
@@ -1838,6 +2197,7 @@ mod tests {
             }
         );
 
+        peer_c.shutdown().await?;
         peer_b.shutdown().await?;
         peer_a.shutdown().await?;
         Ok(())

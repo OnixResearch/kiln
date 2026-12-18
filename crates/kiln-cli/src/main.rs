@@ -25,6 +25,7 @@ const COMMAND_EVIDENCE: &str = "evidence";
 const COMMAND_HOST_QUALIFY: &str = "host-qualify";
 const COMMAND_NATIVE_GIT: &str = "native-git";
 const COMMAND_DISK_GC: &str = "disk-gc";
+const COMMAND_IROH_CONVERGE: &str = "iroh-converge";
 pub(crate) const COMMAND_NATIVE_GIT_WORKER: &str = "__native-git-worker";
 const COMMAND_HELP: &str = "help";
 const FLAG_HELP: &str = "--help";
@@ -60,6 +61,8 @@ Fleet & CI:
       run live Mantle host preflight or sandboxed builds via kiln-adapter-mantle
   ship <service> --store-path </mantle/store/...> --binary-blake3 <64-hex> --host <host> [options]
       plan, verify, and atomically stage a Nix-free Mantle service bundle deployment
+  iroh-converge <plan|inspect-disk> [options]
+      evaluate signed zero-SSH Iroh fleet convergence plans and pre-ENOSPC disk headroom
 
 Verification & Core:
   demo
@@ -246,6 +249,7 @@ fn run_cli(
         COMMAND_HOST_QUALIFY => run_host_qualify(arguments),
         COMMAND_NATIVE_GIT => nativegit::supervise(arguments, context),
         COMMAND_DISK_GC => run_disk_gc(arguments),
+        COMMAND_IROH_CONVERGE => run_iroh_converge(arguments),
         COMMAND_NATIVE_GIT_WORKER => nativegit::worker_command(arguments),
         _ => Err(format!("unsupported command: {command}")),
     };
@@ -259,6 +263,12 @@ fn run_cli(
 fn run_disk_gc(arguments: impl Iterator<Item = String>) -> Result<String, String> {
     let args: Vec<String> = arguments.collect();
     std::process::exit(onix_kiln_cli::ops_tools::disk_gc::run_subcommand(&args));
+}
+
+fn run_iroh_converge(arguments: impl Iterator<Item = String>) -> Result<String, String> {
+    let args: Vec<String> = arguments.collect();
+    onix_kiln_cli::ops_tools::iroh_converge::run_from_args(&args)
+        .map_err(|err| format!("kiln iroh-converge: {err}"))
 }
 
 fn run_fleet(

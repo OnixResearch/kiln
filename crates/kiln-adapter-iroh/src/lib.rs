@@ -18,18 +18,20 @@ pub mod tree_cache;
 pub mod verify_dispatch;
 
 pub use fleet_state_sync::{
-    ConvergenceAction, ConvergenceBlockReason, ConvergenceDeferReason, DEFAULT_MIN_FREE_BYTES,
-    DEPLOY_ALPN, DESIRED_HOST_GENERATION_SCHEMA, DESIRED_KEY_PREFIX, DISK_CRITICAL_USED_PCT,
-    DISK_WARN_USED_PCT, DesiredHostGeneration, DiskHealthReport, DiskHealthStatus,
-    FLEET_STATE_ALPN, FleetStateError, FleetStateMesh, FleetStateMeshConfig,
-    LIVE_HOST_TELEMETRY_SCHEMA, LIVE_KEY_PREFIX, LiveHostTelemetry, MAX_SIGNED_ENVELOPE_BYTES,
-    SIGNED_ENVELOPE_DOMAIN_DESIRED, SIGNED_ENVELOPE_DOMAIN_LIVE, SignedEnvelope,
-    canonical_json_bytes, current_unix_ms, default_fleet_state_topic_id, desired_state_key,
-    ed25519_public_key_hex_from_seed, ed25519_signing_key_from_iroh, encode_hex_lower,
-    evaluate_disk_health, live_telemetry_key, parse_ed25519_public_key_hex, parse_endpoint_id,
-    plan_host_convergence, sign_desired_generation, sign_desired_generation_from_seed,
-    sign_live_telemetry, signing_key_public_hex, validate_nix_store_path,
-    verify_desired_generation, verify_live_telemetry,
+    ConvergenceAction, ConvergenceBlockReason, ConvergenceDeferReason,
+    DEFAULT_KV_EXPIRY_CHECK_INTERVAL, DEFAULT_KV_EXPIRY_HORIZON, DEFAULT_MAX_FUTURE_SKEW_MS,
+    DEFAULT_MAX_TELEMETRY_AGE_MS, DEFAULT_MIN_FREE_BYTES, DEPLOY_ALPN,
+    DESIRED_HOST_GENERATION_SCHEMA, DESIRED_KEY_PREFIX, DISK_CRITICAL_USED_PCT, DISK_WARN_USED_PCT,
+    DesiredHostGeneration, DiskHealthReport, DiskHealthStatus, FLEET_STATE_ALPN, FleetStateError,
+    FleetStateMesh, FleetStateMeshConfig, HostConvergenceInput, LIVE_HOST_TELEMETRY_SCHEMA,
+    LIVE_KEY_PREFIX, LiveHostTelemetry, MAX_SIGNED_ENVELOPE_BYTES, SIGNED_ENVELOPE_DOMAIN_DESIRED,
+    SIGNED_ENVELOPE_DOMAIN_LIVE, SignedEnvelope, canonical_json_bytes, current_unix_ms,
+    default_fleet_state_topic_id, desired_state_key, ed25519_public_key_hex_from_seed,
+    ed25519_signing_key_from_iroh, encode_hex_lower, evaluate_disk_health, live_telemetry_key,
+    parse_ed25519_public_key_hex, parse_endpoint_id, plan_host_convergence,
+    sign_desired_generation, sign_desired_generation_from_seed, sign_live_telemetry,
+    signing_key_public_hex, validate_nix_store_path, verify_desired_generation,
+    verify_live_telemetry,
 };
 
 pub use eval_cache_mesh::{
@@ -110,10 +112,12 @@ pub use tree_cache::{
 };
 pub use verify_dispatch::{
     DEFAULT_MAX_CONCURRENT_VERIFY_STREAMS, DEFAULT_MAX_VERIFY_FRAME_BYTES,
-    DEFAULT_MAX_VERIFY_LOG_BYTES, DEFAULT_MAX_VERIFY_RECEIPT_BYTES, DEFAULT_VERIFY_RPC_TIMEOUT,
-    SelectedKvmVerifier, VERIFY_ALPN, VERIFY_FRAME_HEADER_BYTES, VerifierPeerCandidate,
-    VerifyDispatchClient, VerifyDispatchError, VerifyDispatchOutcome, VerifyDispatchServer,
-    VerifyJobRequest, VerifyJobResult, VerifyRunnerFuture, VerifyRunnerPort, VerifyStreamFrame,
+    DEFAULT_MAX_VERIFY_LOG_BYTES, DEFAULT_MAX_VERIFY_RECEIPT_BYTES,
+    DEFAULT_VERIFY_IDLE_CONNECTION_TIMEOUT, DEFAULT_VERIFY_REQUEST_READ_TIMEOUT,
+    DEFAULT_VERIFY_RPC_TIMEOUT, MAX_VERIFY_REQUEST_BYTES, SelectedKvmVerifier, VERIFY_ALPN,
+    VERIFY_FRAME_HEADER_BYTES, VerifierPeerCandidate, VerifyDispatchClient, VerifyDispatchError,
+    VerifyDispatchOutcome, VerifyDispatchServer, VerifyJobRequest, VerifyJobResult,
+    VerifyRunnerFuture, VerifyRunnerPort, VerifyStreamFrame, canonical_python_json_string,
     compute_canonical_receipt_blake3, select_best_kvm_verifier, spawn_verify_dispatch_router,
     validate_verify_result,
 };

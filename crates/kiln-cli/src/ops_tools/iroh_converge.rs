@@ -1,18 +1,21 @@
 //! Zero-SSH Iroh fleet convergence dry-run/planner and live telemetry inspection
-//! helpers (`iroh_converge`).
+//! helpers (`kiln iroh-converge`).
 //!
-//! Parses `/etc/kiln/iroh-fleet.json`, evaluates authority-signed desired generations
+//! Parses real `/etc/kiln/iroh-fleet.json` (`onix.iroh-fleet.v1`) manifests emitted
+//! by `onixos/services/iroh-fleet.ncl`, evaluates authority-signed desired generations
 //! against host live telemetry via [`kiln_adapter_iroh::plan_host_convergence`] and
 //! [`kiln_adapter_iroh::evaluate_disk_health`], and renders deterministic JSON reports.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs;
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 use kiln_adapter_iroh::{
-    ConvergenceAction, DEFAULT_MIN_FREE_BYTES, DesiredHostGeneration, DiskHealthReport,
-    DiskHealthStatus, FleetStateError, LiveHostTelemetry, SignedEnvelope, current_unix_ms,
+    ConvergenceAction, DEFAULT_MAX_FUTURE_SKEW_MS, DEFAULT_MAX_TELEMETRY_AGE_MS,
+    DEFAULT_MIN_FREE_BYTES, DesiredHostGeneration, DiskHealthReport, DiskHealthStatus,
+    FleetStateError, HostConvergenceInput, LiveHostTelemetry, SignedEnvelope, current_unix_ms,
     evaluate_disk_health, parse_ed25519_public_key_hex, plan_host_convergence,
 };
 use serde::{Deserialize, Serialize};
@@ -28,6 +31,7 @@ pub const IROH_FLEET_DISK_SUMMARY_SCHEMA: &str = "kiln.iroh-fleet-disk-summary.v
 
 const MAX_FLEET_CONFIG_BYTES: usize = 256 * 1024;
 const MAX_FLEET_PEERS: usize = 256;
+const MAX_ALPNS: usize = 64;
 const MAX_HOST_BYTES: usize = 128;
 
 const HELP_TEXT: &str = "\
@@ -36,8 +40,10 @@ usage: kiln iroh-converge <subcommand> [options]
 Inspect Iroh fleet convergence plans and pre-ENOSPC disk headroom reports.
 
 subcommands:
-  plan --desired <file> --live <file> [--fleet <path>] [--raft-quorum-ok true|false]
-       [--earlier-waves-converged true|false] [--now-ms <u64>]
+  plan --desired <file> --live <file> [--fleet <path>]
+       [--authority-key <64-hex>]... [--authority-keys-file <path>]
+       [--raft-quorum-ok true|false] [--earlier-waves-converged true|false]
+       [--min-issued-ms <u64>] [--now-ms <u64>]
   inspect-disk --live <file> [--min-free-bytes <u64>]
   -h, --help";
 
@@ -77,31 +83,124 @@ impl From<FleetStateError> for IrohConvergeError {
     }
 }
 
-/// One fleet peer descriptor inside `/etc/kiln/iroh-fleet.json`.
+/// Host-local capabilities block inside `/etc/kiln/iroh-fleet.json`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IrohFleetCapabilities {
+    #[serde(default)]
+    pub verify_kvm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_blobs_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_alpn: Option<String>,
+}
+
+/// Canonical Onix ALPN registry entry inside `/etc/kiln/iroh-fleet.json`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IrohAlpnEntry {
+    pub alpn: String,
+    pub udp_port: u16,
+    pub service: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// One fleet peer descriptor inside `/etc/kiln/iroh-fleet.json` (`onix.iroh-fleet.v1`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IrohFleetPeerConfig {
     pub host: String,
-    pub endpoint_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lan_address: Option<String>,
+    pub endpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kiln_endpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mantle_endpoint_id: Option<String>,
+    #[serde(
+        default,
+        alias = "lan_address",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub lan_ipv4: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iroh_port: Option<u16>,
-    #[serde(default)]
-    pub has_kvm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, alias = "has_kvm")]
+    pub verify_kvm: bool,
     #[serde(default)]
     pub raft_voter: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_blobs_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_alpn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoints: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub rollout_wave: u32,
 }
 
-/// Host-local fleet membership and authority configuration (`/etc/kiln/iroh-fleet.json`).
+impl IrohFleetPeerConfig {
+    /// Resolve this peer's primary Kiln Ed25519 `EndpointId` fail-closed.
+    ///
+    /// If both `endpoint_id` and `kiln_endpoint_id` are set, they must match.
+    ///
+    /// # Errors
+    /// Returns [`IrohConvergeError::InvalidConfig`] if missing, mismatched, or invalid.
+    pub fn effective_endpoint_id(&self) -> Result<&str, IrohConvergeError> {
+        let resolved = match (&self.endpoint_id, &self.kiln_endpoint_id) {
+            (Some(a), Some(b)) => {
+                if a != b {
+                    return Err(IrohConvergeError::InvalidConfig {
+                        reason: format!(
+                            "peer '{}' has mismatched endpoint_id and kiln_endpoint_id",
+                            self.host
+                        ),
+                    });
+                }
+                a.as_str()
+            }
+            (Some(a), None) => a.as_str(),
+            (None, Some(b)) => b.as_str(),
+            (None, None) => {
+                return Err(IrohConvergeError::InvalidConfig {
+                    reason: format!(
+                        "peer '{}' must specify endpoint_id or kiln_endpoint_id",
+                        self.host
+                    ),
+                });
+            }
+        };
+        let _ = parse_ed25519_public_key_hex(resolved, "peer.endpoint_id")?;
+        Ok(resolved)
+    }
+}
+
+/// Host-local fleet membership and registry configuration (`/etc/kiln/iroh-fleet.json`).
+///
+/// Natively accepts the real `onix.iroh-fleet.v1` JSON emitted by
+/// `onixos/services/iroh-fleet.ncl` as well as optional convergence overrides
+/// (`self_endpoint_id`, `trusted_authority_keys`, `min_free_bytes`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IrohFleetConfig {
     pub schema: String,
-    pub self_host: String,
-    pub self_endpoint_id: String,
+    #[serde(alias = "self_host")]
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_endpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_underlay: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_required: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_subnet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<IrohFleetCapabilities>,
+    #[serde(default)]
+    pub alpns: Vec<IrohAlpnEntry>,
+    #[serde(default)]
     pub trusted_authority_keys: Vec<String>,
     #[serde(default = "default_min_free_bytes")]
     pub min_free_bytes: u64,
@@ -114,13 +213,78 @@ fn default_min_free_bytes() -> u64 {
 }
 
 impl IrohFleetConfig {
-    /// Return the deduplicated trusted authority key set for convergence verification.
-    #[must_use]
-    pub fn trusted_authority_set(&self) -> BTreeSet<String> {
-        self.trusted_authority_keys.iter().cloned().collect()
+    /// Resolve this host's canonical 64-hex Ed25519 `EndpointId`.
+    ///
+    /// Uses explicit `self_endpoint_id` when present (checking consistency with any
+    /// peer matching `self.host`), otherwise resolves from the peer in `peers` whose
+    /// `host == self.host`.
+    ///
+    /// # Errors
+    /// Returns [`IrohConvergeError::InvalidConfig`] if no matching valid endpoint ID exists.
+    pub fn resolve_self_endpoint_id(&self) -> Result<String, IrohConvergeError> {
+        let peer_match = self
+            .peers
+            .iter()
+            .find(|peer| peer.host == self.host)
+            .map(IrohFleetPeerConfig::effective_endpoint_id)
+            .transpose()?;
+
+        match (&self.self_endpoint_id, peer_match) {
+            (Some(explicit), Some(from_peer)) => {
+                let _ = parse_ed25519_public_key_hex(explicit, "self_endpoint_id")?;
+                if explicit != from_peer {
+                    return Err(IrohConvergeError::InvalidConfig {
+                        reason: format!(
+                            "self_endpoint_id does not match peer entry for host '{}'",
+                            self.host
+                        ),
+                    });
+                }
+                Ok(explicit.clone())
+            }
+            (Some(explicit), None) => {
+                let _ = parse_ed25519_public_key_hex(explicit, "self_endpoint_id")?;
+                Ok(explicit.clone())
+            }
+            (None, Some(from_peer)) => Ok(from_peer.to_owned()),
+            (None, None) => Err(IrohConvergeError::InvalidConfig {
+                reason: format!(
+                    "cannot resolve self endpoint_id: neither self_endpoint_id nor a peer entry matching host '{}' is present",
+                    self.host
+                ),
+            }),
+        }
     }
 
-    /// Fail-closed validation of schema, endpoint IDs, authority keys, and peer uniqueness.
+    /// Return the deduplicated trusted authority key set combining config keys and
+    /// any caller-supplied keys.
+    ///
+    /// # Errors
+    /// Returns [`IrohConvergeError::InvalidConfig`] if any key is invalid or the combined
+    /// authority set is empty.
+    pub fn resolved_authority_set(
+        &self,
+        extra_authority_keys: &[String],
+    ) -> Result<BTreeSet<String>, IrohConvergeError> {
+        let mut keys = BTreeSet::new();
+        for key in self
+            .trusted_authority_keys
+            .iter()
+            .chain(extra_authority_keys.iter())
+        {
+            let _ = parse_ed25519_public_key_hex(key, "trusted_authority_keys")?;
+            keys.insert(key.clone());
+        }
+        if keys.is_empty() {
+            return Err(IrohConvergeError::InvalidConfig {
+                reason: "no trusted authority keys configured (provide trusted_authority_keys in config or --authority-key / --authority-keys-file)".to_owned(),
+            });
+        }
+        Ok(keys)
+    }
+
+    /// Fail-closed validation of schema, host identity, ALPN bounds, optional authority
+    /// keys, and peer uniqueness.
     ///
     /// # Errors
     /// Returns [`IrohConvergeError::InvalidConfig`] on any invalid field.
@@ -133,18 +297,18 @@ impl IrohFleetConfig {
                 ),
             });
         }
-        validate_host_identifier(&self.self_host, "self_host")?;
-        let _ = parse_ed25519_public_key_hex(&self.self_endpoint_id, "self_endpoint_id")?;
-
-        if self.trusted_authority_keys.is_empty() {
+        validate_host_identifier(&self.host, "host")?;
+        if self.alpns.len() > MAX_ALPNS {
             return Err(IrohConvergeError::InvalidConfig {
-                reason: "trusted_authority_keys must not be empty".to_owned(),
+                reason: format!(
+                    "alpn count {} exceeds maximum {MAX_ALPNS}",
+                    self.alpns.len()
+                ),
             });
         }
         for key in &self.trusted_authority_keys {
             let _ = parse_ed25519_public_key_hex(key, "trusted_authority_keys")?;
         }
-
         if self.peers.len() > MAX_FLEET_PEERS {
             return Err(IrohConvergeError::InvalidConfig {
                 reason: format!(
@@ -155,15 +319,26 @@ impl IrohFleetConfig {
         }
 
         let mut seen_endpoints = BTreeSet::new();
+        let mut seen_hosts = BTreeSet::new();
         for peer in &self.peers {
             validate_host_identifier(&peer.host, "peer.host")?;
-            let _ = parse_ed25519_public_key_hex(&peer.endpoint_id, "peer.endpoint_id")?;
-            if !seen_endpoints.insert(peer.endpoint_id.as_str()) {
+            if !seen_hosts.insert(peer.host.as_str()) {
                 return Err(IrohConvergeError::InvalidConfig {
-                    reason: format!("duplicate peer endpoint_id '{}'", peer.endpoint_id),
+                    reason: format!("duplicate peer host '{}'", peer.host),
                 });
             }
+            let endpoint_id = peer.effective_endpoint_id()?;
+            if !seen_endpoints.insert(endpoint_id) {
+                return Err(IrohConvergeError::InvalidConfig {
+                    reason: format!("duplicate peer endpoint_id '{endpoint_id}'"),
+                });
+            }
+            if let Some(mantle_id) = &peer.mantle_endpoint_id {
+                let _ = parse_ed25519_public_key_hex(mantle_id, "peer.mantle_endpoint_id")?;
+            }
         }
+
+        let _ = self.resolve_self_endpoint_id()?;
         Ok(())
     }
 }
@@ -176,7 +351,9 @@ fn validate_host_identifier(host: &str, field: &str) -> Result<(), IrohConvergeE
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'-' | b'.' | b'_'))
     {
         return Err(IrohConvergeError::InvalidConfig {
-            reason: format!("field '{field}' is empty, oversized, or contains unsafe characters"),
+            reason: format!(
+                "field '{field}' is empty, oversized, or contains disallowed characters"
+            ),
         });
     }
     Ok(())
@@ -202,24 +379,63 @@ pub fn parse_iroh_fleet_config(raw: &str) -> Result<IrohFleetConfig, IrohConverg
     Ok(config)
 }
 
-/// Load and validate `/etc/kiln/iroh-fleet.json` from disk.
+/// Load and validate `/etc/kiln/iroh-fleet.json` from disk using a bounded read.
 ///
 /// # Errors
-/// Returns [`IrohConvergeError`] on I/O or validation failure.
+/// Returns [`IrohConvergeError`] on I/O, size limit, or validation failure.
 pub fn load_iroh_fleet_config(path: &Path) -> Result<IrohFleetConfig, IrohConvergeError> {
     let raw = read_bounded_utf8(path)?;
     parse_iroh_fleet_config(&raw)
+}
+
+/// Parse a trusted authority keys file (either a JSON array of 64-hex strings or
+/// newline-delimited 64-hex strings with optional `#` comments).
+///
+/// # Errors
+/// Returns [`IrohConvergeError`] if empty or containing any invalid key.
+pub fn parse_authority_keys_content(raw: &str) -> Result<Vec<String>, IrohConvergeError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(IrohConvergeError::InvalidConfig {
+            reason: "authority keys file is empty".to_owned(),
+        });
+    }
+    let keys: Vec<String> = if trimmed.starts_with('[') {
+        serde_json::from_str(trimmed).map_err(|err| IrohConvergeError::InvalidJson {
+            context: "authority keys file".to_owned(),
+            detail: err.to_string(),
+        })?
+    } else {
+        trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(ToOwned::to_owned)
+            .collect()
+    };
+    if keys.is_empty() {
+        return Err(IrohConvergeError::InvalidConfig {
+            reason: "authority keys file contains no keys".to_owned(),
+        });
+    }
+    for key in &keys {
+        let _ = parse_ed25519_public_key_hex(key, "authority_keys_file")?;
+    }
+    Ok(keys)
 }
 
 /// Pure inputs for evaluating a zero-SSH convergence dry-run/plan report.
 #[derive(Clone, Debug)]
 pub struct IrohConvergePlanInput<'a> {
     pub fleet: &'a IrohFleetConfig,
+    /// Optional additional trusted Ed25519 authority keys (merged with `fleet.trusted_authority_keys`).
+    pub extra_authority_keys: &'a [String],
     pub desired: &'a SignedEnvelope<DesiredHostGeneration>,
     pub live: &'a LiveHostTelemetry,
     pub raft_quorum_ok: bool,
     pub earlier_waves_converged: bool,
     pub now_ms: u64,
+    pub min_issued_ms: Option<u64>,
 }
 
 /// Structured JSON convergence dry-run/plan & live telemetry inspection report.
@@ -262,22 +478,30 @@ pub struct FleetDiskHealthSummary {
 /// Pure FCIS evaluation of a host's convergence plan and disk headroom report.
 ///
 /// # Errors
-/// Returns [`IrohConvergeError`] if config, signature, expiry, or endpoint checks fail.
+/// Returns [`IrohConvergeError`] if config, authority trust, signature, expiry,
+/// staleness, or endpoint checks fail.
 pub fn evaluate_convergence_plan(
     input: &IrohConvergePlanInput<'_>,
 ) -> Result<IrohConvergePlanReport, IrohConvergeError> {
     input.fleet.validate()?;
-    let trusted = input.fleet.trusted_authority_set();
-    let action = plan_host_convergence(
-        &input.fleet.self_endpoint_id,
-        &trusted,
-        input.desired,
-        input.live,
-        input.raft_quorum_ok,
-        input.earlier_waves_converged,
-        input.now_ms,
-        input.fleet.min_free_bytes,
-    )?;
+    let self_endpoint_id = input.fleet.resolve_self_endpoint_id()?;
+    let trusted = input
+        .fleet
+        .resolved_authority_set(input.extra_authority_keys)?;
+
+    let action = plan_host_convergence(&HostConvergenceInput {
+        self_endpoint_id: &self_endpoint_id,
+        trusted_authority_keys: &trusted,
+        desired: input.desired,
+        live: input.live,
+        raft_quorum_ok: input.raft_quorum_ok,
+        earlier_waves_converged: input.earlier_waves_converged,
+        now_ms: input.now_ms,
+        min_free_bytes: input.fleet.min_free_bytes,
+        min_issued_ms: input.min_issued_ms,
+        max_future_skew_ms: DEFAULT_MAX_FUTURE_SKEW_MS,
+        max_telemetry_age_ms: DEFAULT_MAX_TELEMETRY_AGE_MS,
+    })?;
 
     let disk_health = evaluate_disk_health(
         input.live.disk_free_bytes,
@@ -287,8 +511,8 @@ pub fn evaluate_convergence_plan(
 
     Ok(IrohConvergePlanReport {
         schema: IROH_CONVERGE_REPORT_SCHEMA.to_owned(),
-        host: input.fleet.self_host.clone(),
-        endpoint_id: input.fleet.self_endpoint_id.clone(),
+        host: input.fleet.host.clone(),
+        endpoint_id: self_endpoint_id,
         evaluated_at_ms: input.now_ms,
         desired_config_rev: input.desired.payload.config_rev.clone(),
         desired_rollout_wave: input.desired.payload.rollout_wave,
@@ -359,7 +583,7 @@ pub fn render_convergence_plan_json(
     })
 }
 
-/// Execute the `iroh-converge` CLI subcommand and return rendered output.
+/// Execute the `kiln iroh-converge` CLI subcommand and return rendered output.
 ///
 /// # Errors
 /// Returns [`IrohConvergeError`] on invalid arguments, I/O errors, or fail-closed
@@ -384,9 +608,12 @@ fn run_plan_subcommand(args: &[String]) -> Result<String, IrohConvergeError> {
     let mut fleet_path = DEFAULT_IROH_FLEET_CONFIG_PATH.to_owned();
     let mut desired_path: Option<String> = None;
     let mut live_path: Option<String> = None;
+    let mut extra_authority_keys: Vec<String> = Vec::new();
+    let mut authority_keys_file: Option<String> = None;
     let mut raft_quorum_ok = true;
     let mut earlier_waves_converged = true;
     let mut now_ms: Option<u64> = None;
+    let mut min_issued_ms: Option<u64> = None;
 
     let mut idx = 0usize;
     while let Some(arg) = args.get(idx) {
@@ -400,6 +627,12 @@ fn run_plan_subcommand(args: &[String]) -> Result<String, IrohConvergeError> {
             }
             "--live" => {
                 live_path = Some(next_arg(args, &mut idx, "--live")?);
+            }
+            "--authority-key" => {
+                extra_authority_keys.push(next_arg(args, &mut idx, "--authority-key")?);
+            }
+            "--authority-keys-file" => {
+                authority_keys_file = Some(next_arg(args, &mut idx, "--authority-keys-file")?);
             }
             "--raft-quorum-ok" => {
                 let raw = next_arg(args, &mut idx, "--raft-quorum-ok")?;
@@ -418,6 +651,18 @@ fn run_plan_subcommand(args: &[String]) -> Result<String, IrohConvergeError> {
                         })?,
                 );
             }
+            "--min-issued-ms" => {
+                let raw = next_arg(args, &mut idx, "--min-issued-ms")?;
+                min_issued_ms =
+                    Some(
+                        raw.parse::<u64>()
+                            .map_err(|_| IrohConvergeError::InvalidArgs {
+                                reason: format!(
+                                    "--min-issued-ms expects an unsigned integer, got '{raw}'"
+                                ),
+                            })?,
+                    );
+            }
             other => {
                 return Err(IrohConvergeError::InvalidArgs {
                     reason: format!("unexpected argument '{other}'"),
@@ -433,6 +678,12 @@ fn run_plan_subcommand(args: &[String]) -> Result<String, IrohConvergeError> {
     let live_file = live_path.ok_or_else(|| IrohConvergeError::InvalidArgs {
         reason: "missing required --live <file>".to_owned(),
     })?;
+
+    if let Some(trust_file) = authority_keys_file {
+        let trust_raw = read_bounded_utf8(Path::new(&trust_file))?;
+        let mut parsed_keys = parse_authority_keys_content(&trust_raw)?;
+        extra_authority_keys.append(&mut parsed_keys);
+    }
 
     let fleet = load_iroh_fleet_config(Path::new(&fleet_path))?;
     let desired_raw = read_bounded_utf8(Path::new(&desired_file))?;
@@ -450,11 +701,13 @@ fn run_plan_subcommand(args: &[String]) -> Result<String, IrohConvergeError> {
 
     let report = evaluate_convergence_plan(&IrohConvergePlanInput {
         fleet: &fleet,
+        extra_authority_keys: &extra_authority_keys,
         desired: &desired,
         live: &live,
         raft_quorum_ok,
         earlier_waves_converged,
         now_ms: now_ms.unwrap_or_else(current_unix_ms),
+        min_issued_ms,
     })?;
     render_convergence_plan_json(&report)
 }
@@ -526,11 +779,21 @@ fn parse_bool_flag(flag: &str, raw: &str) -> Result<bool, IrohConvergeError> {
     }
 }
 
+/// Read a UTF-8 file with a strict `MAX_FLEET_CONFIG_BYTES + 1` streaming byte cap
+/// so oversized files never cause unbounded allocation.
 fn read_bounded_utf8(path: &Path) -> Result<String, IrohConvergeError> {
-    let bytes = fs::read(path).map_err(|err| IrohConvergeError::Io {
+    let file = File::open(path).map_err(|err| IrohConvergeError::Io {
         path: path.display().to_string(),
         detail: err.to_string(),
     })?;
+    let limit = u64::try_from(MAX_FLEET_CONFIG_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|err| IrohConvergeError::Io {
+            path: path.display().to_string(),
+            detail: err.to_string(),
+        })?;
     if bytes.len() > MAX_FLEET_CONFIG_BYTES {
         return Err(IrohConvergeError::InputTooLarge {
             len: bytes.len(),
@@ -545,7 +808,7 @@ fn read_bounded_utf8(path: &Path) -> Result<String, IrohConvergeError> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::fs;
 
     use kiln_adapter_iroh::{
         ConvergenceBlockReason, ConvergenceDeferReason, DESIRED_HOST_GENERATION_SCHEMA,
@@ -554,6 +817,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::ops_tools::common::test_helpers::ScopedTempDir;
 
     const CURRENT_GEN: &str =
         "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-aspen1-25.05";
@@ -564,22 +828,88 @@ mod tests {
         blake3::hash(label.as_bytes()).to_hex().to_string()
     }
 
-    fn sample_fleet_json(self_id: &str, authority_id: &str, peer_id: &str) -> String {
+    /// Real `onix.iroh-fleet.v1` JSON matching `onixos/services/iroh-fleet.ncl:364-406`.
+    fn real_onixos_iroh_fleet_json(
+        aspen1_kiln_id: &str,
+        aspen1_mantle_id: &str,
+        desktop_kiln_id: &str,
+        desktop_mantle_id: &str,
+    ) -> String {
         serde_json::json!({
-            "schema": IROH_FLEET_CONFIG_SCHEMA,
-            "self_host": "aspen1",
-            "self_endpoint_id": self_id,
-            "trusted_authority_keys": [authority_id],
-            "min_free_bytes": DEFAULT_MIN_FREE_BYTES,
+            "schema": "onix.iroh-fleet.v1",
+            "transport_underlay": "direct-lan-iroh",
+            "tailscale_required": false,
+            "host": "aspen1",
+            "lan_subnet": "192.168.1.0/24",
+            "capabilities": {
+                "verify_kvm": false,
+                "store_blobs_port": 7781,
+                "vault_alpn": "/onix/vault/1"
+            },
+            "alpns": [
+                {
+                    "alpn": "/onix/kiln-rpc/1",
+                    "udp_port": 9421,
+                    "service": "kiln-fleet",
+                    "description": "Kiln fleet RPC"
+                },
+                {
+                    "alpn": "/onix/fleet-state/1",
+                    "udp_port": 9425,
+                    "service": "kiln-fleet",
+                    "description": "Signed fleet state sync"
+                },
+                {
+                    "alpn": "/onix/verify/1",
+                    "udp_port": 9426,
+                    "service": "kiln-fleet",
+                    "description": "Remote KVM verification dispatch"
+                }
+            ],
             "peers": [
                 {
                     "host": "britton-desktop",
-                    "endpoint_id": peer_id,
-                    "lan_address": "192.168.1.252",
-                    "iroh_port": 9421,
-                    "has_kvm": true,
+                    "lan_ipv4": "192.168.1.252",
+                    "endpoint_id": desktop_kiln_id,
+                    "kiln_endpoint_id": desktop_kiln_id,
+                    "mantle_endpoint_id": desktop_mantle_id,
+                    "role": "coordinator",
                     "raft_voter": true,
-                    "rollout_wave": 0
+                    "verify_kvm": true,
+                    "store_blobs_port": 7781,
+                    "vault_alpn": "/onix/vault/1",
+                    "endpoints": {
+                        "kiln_rpc": format!("iroh://{desktop_kiln_id}@192.168.1.252:9421"),
+                        "kiln_raft": "192.168.1.252:9420",
+                        "mantle_cas": format!("iroh://{desktop_mantle_id}@192.168.1.252:7781"),
+                        "vault": format!("iroh://{desktop_kiln_id}@192.168.1.252:8444"),
+                        "store_blobs": format!("iroh://{desktop_mantle_id}@192.168.1.252:7782"),
+                        "fleet_state": format!("iroh://{desktop_kiln_id}@192.168.1.252:9425"),
+                        "verify": format!("iroh://{desktop_kiln_id}@192.168.1.252:9426"),
+                        "eval_cache": format!("iroh://{desktop_kiln_id}@192.168.1.252:9427")
+                    }
+                },
+                {
+                    "host": "aspen1",
+                    "lan_ipv4": "192.168.1.239",
+                    "endpoint_id": aspen1_kiln_id,
+                    "kiln_endpoint_id": aspen1_kiln_id,
+                    "mantle_endpoint_id": aspen1_mantle_id,
+                    "role": "worker",
+                    "raft_voter": true,
+                    "verify_kvm": false,
+                    "store_blobs_port": 7781,
+                    "vault_alpn": "/onix/vault/1",
+                    "endpoints": {
+                        "kiln_rpc": format!("iroh://{aspen1_kiln_id}@192.168.1.239:9421"),
+                        "kiln_raft": "192.168.1.239:9420",
+                        "mantle_cas": format!("iroh://{aspen1_mantle_id}@192.168.1.239:7781"),
+                        "vault": format!("iroh://{aspen1_kiln_id}@192.168.1.239:8444"),
+                        "store_blobs": format!("iroh://{aspen1_mantle_id}@192.168.1.239:7782"),
+                        "fleet_state": format!("iroh://{aspen1_kiln_id}@192.168.1.239:9425"),
+                        "verify": format!("iroh://{aspen1_kiln_id}@192.168.1.239:9426"),
+                        "eval_cache": format!("iroh://{aspen1_kiln_id}@192.168.1.239:9427")
+                    }
                 }
             ]
         })
@@ -591,6 +921,7 @@ mod tests {
         gen_blake3: String,
         disk_free_bytes: u64,
         disk_total_bytes: u64,
+        reported_ms: u64,
     ) -> LiveHostTelemetry {
         let mut running = BTreeMap::new();
         running.insert("kiln-fleet".to_owned(), hash_of("kiln-fleet-bin"));
@@ -605,27 +936,41 @@ mod tests {
             disk_total_bytes,
             failed_units: Vec::new(),
             raft_commit_index: Some(128),
-            reported_ms: 1_700_000_000_000,
+            reported_ms,
         }
     }
 
     #[test]
-    fn parse_iroh_fleet_config_validates_schema_authorities_and_duplicate_peers()
+    fn parses_real_onixos_iroh_fleet_v1_schema_and_resolves_self_endpoint()
     -> Result<(), IrohConvergeError> {
-        let self_id = ed25519_public_key_hex_from_seed(&[1u8; 32]);
-        let auth_id = ed25519_public_key_hex_from_seed(&[2u8; 32]);
-        let peer_id = ed25519_public_key_hex_from_seed(&[3u8; 32]);
+        let aspen1_kiln = ed25519_public_key_hex_from_seed(&[1u8; 32]);
+        let aspen1_mantle = ed25519_public_key_hex_from_seed(&[2u8; 32]);
+        let desktop_kiln = ed25519_public_key_hex_from_seed(&[3u8; 32]);
+        let desktop_mantle = ed25519_public_key_hex_from_seed(&[4u8; 32]);
 
-        let valid_raw = sample_fleet_json(&self_id, &auth_id, &peer_id);
-        let parsed = parse_iroh_fleet_config(&valid_raw)?;
-        assert_eq!(parsed.self_host, "aspen1");
-        assert_eq!(parsed.peers.len(), 1);
+        let raw = real_onixos_iroh_fleet_json(
+            &aspen1_kiln,
+            &aspen1_mantle,
+            &desktop_kiln,
+            &desktop_mantle,
+        );
+        let parsed = parse_iroh_fleet_config(&raw)?;
+        assert_eq!(parsed.host, "aspen1");
+        assert_eq!(
+            parsed.transport_underlay.as_deref(),
+            Some("direct-lan-iroh")
+        );
+        assert_eq!(parsed.tailscale_required, Some(false));
+        assert_eq!(parsed.alpns.len(), 3);
+        assert_eq!(parsed.peers.len(), 2);
+        // Resolves self endpoint_id automatically from matching peer!
+        assert_eq!(parsed.resolve_self_endpoint_id()?, aspen1_kiln);
 
+        // Fails closed when schema is wrong.
         let bad_schema = serde_json::json!({
             "schema": "wrong.schema.v0",
-            "self_host": "aspen1",
-            "self_endpoint_id": self_id,
-            "trusted_authority_keys": [auth_id],
+            "host": "aspen1",
+            "self_endpoint_id": aspen1_kiln,
             "peers": []
         })
         .to_string();
@@ -634,32 +979,24 @@ mod tests {
             Err(IrohConvergeError::InvalidConfig { .. })
         ));
 
-        let empty_auth = serde_json::json!({
-            "schema": IROH_FLEET_CONFIG_SCHEMA,
-            "self_host": "aspen1",
-            "self_endpoint_id": self_id,
-            "trusted_authority_keys": [],
-            "peers": []
-        })
-        .to_string();
-        assert!(matches!(
-            parse_iroh_fleet_config(&empty_auth),
-            Err(IrohConvergeError::InvalidConfig { .. })
-        ));
-
+        // Fails closed on duplicate peer endpoint_ids.
         let dup_peers = serde_json::json!({
             "schema": IROH_FLEET_CONFIG_SCHEMA,
-            "self_host": "aspen1",
-            "self_endpoint_id": self_id,
-            "trusted_authority_keys": [auth_id],
+            "host": "aspen1",
             "peers": [
-                { "host": "p1", "endpoint_id": peer_id },
-                { "host": "p2", "endpoint_id": peer_id }
+                { "host": "aspen1", "endpoint_id": aspen1_kiln },
+                { "host": "aspen2", "endpoint_id": aspen1_kiln }
             ]
         })
         .to_string();
         assert!(matches!(
             parse_iroh_fleet_config(&dup_peers),
+            Err(IrohConvergeError::InvalidConfig { .. })
+        ));
+
+        // Fails closed if no trusted authority key is provided at plan time.
+        assert!(matches!(
+            parsed.resolved_authority_set(&[]),
             Err(IrohConvergeError::InvalidConfig { .. })
         ));
 
@@ -669,18 +1006,26 @@ mod tests {
     #[test]
     fn evaluate_convergence_plan_and_fleet_disk_summary_render_json()
     -> Result<(), IrohConvergeError> {
-        let self_id = ed25519_public_key_hex_from_seed(&[10u8; 32]);
+        let aspen1_kiln = ed25519_public_key_hex_from_seed(&[10u8; 32]);
+        let aspen1_mantle = ed25519_public_key_hex_from_seed(&[11u8; 32]);
+        let desktop_kiln = ed25519_public_key_hex_from_seed(&[12u8; 32]);
+        let desktop_mantle = ed25519_public_key_hex_from_seed(&[13u8; 32]);
         let auth_seed = [20u8; 32];
         let auth_id = ed25519_public_key_hex_from_seed(&auth_seed);
-        let peer_id = ed25519_public_key_hex_from_seed(&[30u8; 32]);
 
-        let fleet = parse_iroh_fleet_config(&sample_fleet_json(&self_id, &auth_id, &peer_id))?;
+        let fleet = parse_iroh_fleet_config(&real_onixos_iroh_fleet_json(
+            &aspen1_kiln,
+            &aspen1_mantle,
+            &desktop_kiln,
+            &desktop_mantle,
+        ))?;
+        let extra_auth = vec![auth_id];
         let now = 1_700_000_010_000u64;
         let desired = sign_desired_generation_from_seed(
             DesiredHostGeneration {
                 schema: DESIRED_HOST_GENERATION_SCHEMA.to_owned(),
                 host: "aspen1".to_owned(),
-                endpoint_id: self_id.clone(),
+                endpoint_id: aspen1_kiln.clone(),
                 config_rev: "main-20261218".to_owned(),
                 generation_store_path: TARGET_GEN.to_owned(),
                 generation_blake3: hash_of("target-gen"),
@@ -695,14 +1040,16 @@ mod tests {
         let gib = DEFAULT_MIN_FREE_BYTES;
 
         // Healthy -> Converge.
-        let live_ok = sample_live(&self_id, hash_of("old-gen"), 40 * gib, 100 * gib);
+        let live_ok = sample_live(&aspen1_kiln, hash_of("old-gen"), 40 * gib, 100 * gib, now);
         let report_ok = evaluate_convergence_plan(&IrohConvergePlanInput {
             fleet: &fleet,
+            extra_authority_keys: &extra_auth,
             desired: &desired,
             live: &live_ok,
             raft_quorum_ok: true,
             earlier_waves_converged: true,
             now_ms: now,
+            min_issued_ms: None,
         })?;
         assert!(matches!(
             report_ok.action,
@@ -713,14 +1060,16 @@ mod tests {
         assert!(rendered.contains(IROH_CONVERGE_REPORT_SCHEMA));
 
         // 92% disk usage -> Blocked (CriticalEnospcRisk).
-        let live_full = sample_live(&self_id, hash_of("old-gen"), 8 * gib, 100 * gib);
+        let live_full = sample_live(&aspen1_kiln, hash_of("old-gen"), 8 * gib, 100 * gib, now);
         let report_blocked = evaluate_convergence_plan(&IrohConvergePlanInput {
             fleet: &fleet,
+            extra_authority_keys: &extra_auth,
             desired: &desired,
             live: &live_full,
             raft_quorum_ok: true,
             earlier_waves_converged: true,
             now_ms: now,
+            min_issued_ms: None,
         })?;
         assert!(matches!(
             report_blocked.action,
@@ -736,11 +1085,13 @@ mod tests {
         // Unhealthy quorum -> Deferred.
         let report_deferred = evaluate_convergence_plan(&IrohConvergePlanInput {
             fleet: &fleet,
+            extra_authority_keys: &extra_auth,
             desired: &desired,
             live: &live_ok,
             raft_quorum_ok: false,
             earlier_waves_converged: true,
             now_ms: now,
+            min_issued_ms: None,
         })?;
         assert_eq!(
             report_deferred.action,
@@ -759,11 +1110,14 @@ mod tests {
     }
 
     #[test]
-    fn cli_plan_and_inspect_disk_run_from_files() -> Result<(), IrohConvergeError> {
-        let self_id = ed25519_public_key_hex_from_seed(&[41u8; 32]);
-        let auth_seed = [42u8; 32];
+    fn cli_plan_authority_trust_file_and_bounded_file_read_regression()
+    -> Result<(), IrohConvergeError> {
+        let aspen1_kiln = ed25519_public_key_hex_from_seed(&[41u8; 32]);
+        let aspen1_mantle = ed25519_public_key_hex_from_seed(&[42u8; 32]);
+        let desktop_kiln = ed25519_public_key_hex_from_seed(&[43u8; 32]);
+        let desktop_mantle = ed25519_public_key_hex_from_seed(&[44u8; 32]);
+        let auth_seed = [45u8; 32];
         let auth_id = ed25519_public_key_hex_from_seed(&auth_seed);
-        let peer_id = ed25519_public_key_hex_from_seed(&[43u8; 32]);
         let now = 1_700_000_050_000u64;
         let gib = DEFAULT_MIN_FREE_BYTES;
 
@@ -771,7 +1125,7 @@ mod tests {
             DesiredHostGeneration {
                 schema: DESIRED_HOST_GENERATION_SCHEMA.to_owned(),
                 host: "aspen1".to_owned(),
-                endpoint_id: self_id.clone(),
+                endpoint_id: aspen1_kiln.clone(),
                 config_rev: "rev-cli-test".to_owned(),
                 generation_store_path: TARGET_GEN.to_owned(),
                 generation_blake3: hash_of("cli-target-gen"),
@@ -782,23 +1136,38 @@ mod tests {
             },
             &auth_seed,
         )?;
-        let live = sample_live(&self_id, hash_of("cli-old-gen"), 12 * gib, 100 * gib);
+        let live = sample_live(
+            &aspen1_kiln,
+            hash_of("cli-old-gen"),
+            12 * gib,
+            100 * gib,
+            now,
+        );
 
-        let dir =
-            std::env::temp_dir().join(format!("kiln-iroh-converge-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).map_err(|err| IrohConvergeError::Io {
-            path: dir.display().to_string(),
-            detail: err.to_string(),
-        })?;
-        let fleet_file = dir.join("iroh-fleet.json");
-        let desired_file = dir.join("desired.json");
-        let live_file = dir.join("live.json");
-
-        fs::write(&fleet_file, sample_fleet_json(&self_id, &auth_id, &peer_id)).map_err(|err| {
+        let dir = ScopedTempDir::new("kiln-iroh-converge-test", "cli").map_err(|err| {
             IrohConvergeError::Io {
-                path: fleet_file.display().to_string(),
-                detail: err.to_string(),
+                path: "tempdir".to_owned(),
+                detail: err,
             }
+        })?;
+        let fleet_file = dir.path.join("iroh-fleet.json");
+        let desired_file = dir.path.join("desired.json");
+        let live_file = dir.path.join("live.json");
+        let trust_file = dir.path.join("authorities.txt");
+        let oversized_file = dir.path.join("oversized.json");
+
+        fs::write(
+            &fleet_file,
+            real_onixos_iroh_fleet_json(
+                &aspen1_kiln,
+                &aspen1_mantle,
+                &desktop_kiln,
+                &desktop_mantle,
+            ),
+        )
+        .map_err(|err| IrohConvergeError::Io {
+            path: fleet_file.display().to_string(),
+            detail: err.to_string(),
         })?;
         let desired_json =
             serde_json::to_string(&desired).map_err(|err| IrohConvergeError::InvalidJson {
@@ -818,7 +1187,14 @@ mod tests {
             path: live_file.display().to_string(),
             detail: err.to_string(),
         })?;
+        fs::write(&trust_file, format!("# operator trust root\n{auth_id}\n")).map_err(|err| {
+            IrohConvergeError::Io {
+                path: trust_file.display().to_string(),
+                detail: err.to_string(),
+            }
+        })?;
 
+        // Test with --authority-keys-file against real onix.iroh-fleet.v1 manifest.
         let plan_args = vec![
             "plan".to_owned(),
             "--fleet".to_owned(),
@@ -827,6 +1203,8 @@ mod tests {
             desired_file.display().to_string(),
             "--live".to_owned(),
             live_file.display().to_string(),
+            "--authority-keys-file".to_owned(),
+            trust_file.display().to_string(),
             "--now-ms".to_owned(),
             now.to_string(),
         ];
@@ -836,11 +1214,28 @@ mod tests {
                 context: "plan output".to_owned(),
                 detail: err.to_string(),
             })?;
+        assert_eq!(parsed_report.endpoint_id, aspen1_kiln);
         assert_eq!(parsed_report.disk_health.status, DiskHealthStatus::Warning);
         assert!(matches!(
             parsed_report.action,
             ConvergenceAction::Converge { .. }
         ));
+
+        // Test with inline --authority-key flag too.
+        let inline_args = vec![
+            "plan".to_owned(),
+            "--fleet".to_owned(),
+            fleet_file.display().to_string(),
+            "--desired".to_owned(),
+            desired_file.display().to_string(),
+            "--live".to_owned(),
+            live_file.display().to_string(),
+            "--authority-key".to_owned(),
+            auth_id,
+            "--now-ms".to_owned(),
+            now.to_string(),
+        ];
+        assert!(run_from_args(&inline_args).is_ok());
 
         let disk_args = vec![
             "inspect-disk".to_owned(),
@@ -856,7 +1251,21 @@ mod tests {
         assert_eq!(parsed_disk.used_pct, 88);
         assert_eq!(parsed_disk.status, DiskHealthStatus::Warning);
 
-        let _ = fs::remove_dir_all(&dir);
+        // Regression test (Blocker 5): bounded read caps allocation at MAX_FLEET_CONFIG_BYTES + 1.
+        fs::write(&oversized_file, vec![b'x'; MAX_FLEET_CONFIG_BYTES + 4096]).map_err(|err| {
+            IrohConvergeError::Io {
+                path: oversized_file.display().to_string(),
+                detail: err.to_string(),
+            }
+        })?;
+        assert_eq!(
+            load_iroh_fleet_config(&oversized_file),
+            Err(IrohConvergeError::InputTooLarge {
+                len: MAX_FLEET_CONFIG_BYTES + 1,
+                max: MAX_FLEET_CONFIG_BYTES,
+            })
+        );
+
         Ok(())
     }
 }
