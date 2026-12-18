@@ -1954,38 +1954,104 @@ fn onix_session_restart_lint_script_checks_active_host_units() -> Result<(), Str
 }
 
 #[test]
-fn parse_systemd_exec_start_path_handles_structured_and_plain_formats() {
+fn parse_systemd_exec_start_path_handles_structured_plain_quotes_and_path_flags()
+-> Result<(), String> {
+    // Regression: argv[] flags containing `path=` (--config-path=...) must NOT overwrite header `path=`.
     assert_eq!(
         deploy_scripts::parse_systemd_exec_start_path(
-            "{ path=/nix/store/abc-kiln-fleet/bin/kiln-fleet ; argv[]=/nix/store/abc-kiln-fleet/bin/kiln-fleet run --unified ; ignore_errors=no ; pid=1234 }"
+            "{ path=/nix/store/abc-vault/bin/aspen-vault ; argv[]=/nix/store/abc-vault/bin/aspen-vault serve --config-path=/etc/vault.toml ; ignore_errors=no ; pid=1234 }"
         )
         .as_deref(),
-        Some("/nix/store/abc-kiln-fleet/bin/kiln-fleet")
+        Some("/nix/store/abc-vault/bin/aspen-vault")
+    );
+    // Regression: plain ExecStart with `--socket-path=...` must return the binary, not the flag value.
+    assert_eq!(
+        deploy_scripts::parse_systemd_exec_start_path(
+            "-+/nix/store/xyz-agent/bin/onix-creds-agent --socket-path=/run/foo.sock"
+        )
+        .as_deref(),
+        Some("/nix/store/xyz-agent/bin/onix-creds-agent")
+    );
+    // Quoted paths (both plain and structured) have surrounding quotes stripped.
+    assert_eq!(
+        deploy_scripts::parse_systemd_exec_start_path(
+            "\"/nix/store/abc/bin/my daemon\" --config-path=/etc/a.toml"
+        )
+        .as_deref(),
+        Some("/nix/store/abc/bin/my daemon")
     );
     assert_eq!(
         deploy_scripts::parse_systemd_exec_start_path(
-            "-+/nix/store/xyz-vault/bin/aspen-vault serve --port 8200"
+            "-'/nix/store/abc/bin/single-quoted' --flag"
         )
         .as_deref(),
-        Some("/nix/store/xyz-vault/bin/aspen-vault")
+        Some("/nix/store/abc/bin/single-quoted")
+    );
+    assert_eq!(
+        deploy_scripts::parse_systemd_exec_start_path(
+            "{ path=\"/nix/store/abc/bin/quoted-struct\" ; argv[]=/nix/store/abc/bin/quoted-struct --config-path=/etc/x }"
+        )
+        .as_deref(),
+        Some("/nix/store/abc/bin/quoted-struct")
     );
     assert_eq!(deploy_scripts::parse_systemd_exec_start_path("   \n  "), None);
+
+    // Verify shell `parse_exec_start_path` matches the exact same regressions under POSIX sh.
+    let helper_script = deploy_scripts::build_live_binary_identity_script(&[], 1, false, true);
+    let check_shell = |input: &str, expected: &str| -> Result<(), String> {
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "{helper_script}\nparse_exec_start_path \"$TEST_INPUT\"\n"
+            ))
+            .env("TEST_INPUT", input)
+            .output()
+            .map_err(|e| format!("run parse_exec_start_path: {e}"))?;
+        assert!(
+            out.status.success(),
+            "shell parser failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+        Ok(())
+    };
+    check_shell(
+        "{ path=/nix/store/abc-vault/bin/aspen-vault ; argv[]=/nix/store/abc-vault/bin/aspen-vault --config-path=/etc/vault.toml ; }",
+        "/nix/store/abc-vault/bin/aspen-vault",
+    )?;
+    check_shell(
+        "-+/nix/store/xyz-agent/bin/onix-creds-agent --socket-path=/run/foo.sock",
+        "/nix/store/xyz-agent/bin/onix-creds-agent",
+    )?;
+    check_shell(
+        "\"/nix/store/abc/bin/my daemon\" --config-path=/etc/a.toml",
+        "/nix/store/abc/bin/my daemon",
+    )?;
+    check_shell(
+        "-'/nix/store/abc/bin/single-quoted' --flag",
+        "/nix/store/abc/bin/single-quoted",
+    )?;
+    Ok(())
 }
 
 #[test]
 fn smoke_script_verifies_live_binary_identity_restarts_once_and_fails_closed() -> Result<(), String>
 {
-    let smoke = build_smoke_script("aspen3", &[], false);
+    let smoke_post = build_smoke_script("aspen3", &[], false, true);
+    let smoke_ro = build_smoke_script("aspen3", &[], false, false);
     for unit in deploy_scripts::LIVE_BINARY_IDENTITY_UNITS {
         assert!(
-            smoke.contains(unit),
+            smoke_post.contains(unit),
             "smoke script must check live binary identity for {unit}"
         );
     }
-    assert!(smoke.contains("systemctl is-active --quiet"));
-    assert!(smoke.contains("systemctl show -p ExecStart --value"));
-    assert!(smoke.contains("systemctl show -p MainPID --value"));
-    assert!(smoke.contains("systemctl restart"));
+    assert!(smoke_post.contains("BIN_VERIFY_ALLOW_RESTART=1"));
+    assert!(smoke_ro.contains("BIN_VERIFY_ALLOW_RESTART=0"));
+    assert!(smoke_post.contains("systemctl show -p LoadState -p ActiveState --value --"));
+    assert!(smoke_post.contains("systemctl show -p ExecStart --value --"));
+    assert!(smoke_post.contains("systemctl show -p MainPID --value --"));
+    assert!(smoke_post.contains("systemctl restart --"));
+    assert!(smoke_post.contains("readlink -e --"));
 
     let td = TempDir::new("bin-identity")?;
     let mock_bin = td.0.join("bin");
@@ -1996,13 +2062,18 @@ fn smoke_script_verifies_live_binary_identity_restarts_once_and_fails_closed() -
 
     let old_bin = bins_dir.join("kiln-fleet-old");
     let new_bin = bins_dir.join("kiln-fleet-new");
-    fs::write(&old_bin, "old").map_err(|e| format!("write old_bin: {e}"))?;
-    fs::write(&new_bin, "new").map_err(|e| format!("write new_bin: {e}"))?;
+    let wrapper_bin = bins_dir.join("kiln-fleet-wrapper");
+    fs::write(&old_bin, b"\x7fELF-old").map_err(|e| format!("write old_bin: {e}"))?;
+    fs::write(&new_bin, b"\x7fELF-new").map_err(|e| format!("write new_bin: {e}"))?;
+    fs::write(&wrapper_bin, "#!/bin/sh\necho custom wrapper\n")
+        .map_err(|e| format!("write wrapper_bin: {e}"))?;
 
     let pid_old_dir = proc_root.join("1001");
     let pid_new_dir = proc_root.join("2002");
+    let pid_unreadable_dir = proc_root.join("3003");
     fs::create_dir_all(&pid_old_dir).map_err(|e| format!("mkdir proc 1001: {e}"))?;
     fs::create_dir_all(&pid_new_dir).map_err(|e| format!("mkdir proc 2002: {e}"))?;
+    fs::create_dir_all(&pid_unreadable_dir).map_err(|e| format!("mkdir proc 3003: {e}"))?;
 
     #[cfg(unix)]
     {
@@ -2013,37 +2084,64 @@ fn smoke_script_verifies_live_binary_identity_restarts_once_and_fails_closed() -
     }
 
     let state_file = td.0.join("restarted.count");
+    let poll_file = td.0.join("poll.count");
     let mode_file = td.0.join("mock.mode");
     let mock_sc = mock_bin.join("systemctl");
     let mock_script = format!(
         "#!/bin/sh\n\
          STATE_FILE=\"{}\"\n\
+         POLL_FILE=\"{}\"\n\
          MODE=\"$(cat \"{}\" 2>/dev/null || echo match)\"\n\
          cmd=\"$1\"; shift\n\
          case \"$cmd\" in\n\
            is-active)\n\
-             unit=\"$2\"\n\
+             # Expect --quiet -- <unit>\n\
+             unit=\"$3\"\n\
              if [ \"$unit\" = \"kiln-fleet.service\" ]; then exit 0; fi\n\
              exit 3\n\
              ;;\n\
            show)\n\
-             prop=\"$2\"\n\
-             unit=\"$4\"\n\
-             if [ \"$prop\" = \"ExecStart\" ]; then\n\
-               printf '{{ path={} ; argv[]={} run ; ignore_errors=no }}\\n'\n\
-               exit 0\n\
-             fi\n\
-             if [ \"$prop\" = \"MainPID\" ]; then\n\
-               restarts=\"$(cat \"$STATE_FILE\" 2>/dev/null || echo 0)\"\n\
-               if [ \"$MODE\" = \"match\" ]; then\n\
-                 echo 2002\n\
-               elif [ \"$MODE\" = \"recover\" ]; then\n\
-                 if [ \"$restarts\" -ge 1 ]; then echo 2002; else echo 1001; fi\n\
-               else\n\
-                 echo 1001\n\
-               fi\n\
-               exit 0\n\
-             fi\n\
+             # Extract last argument (after `--`) as unit name\n\
+             unit=\"\"; for a in \"$@\"; do unit=\"$a\"; done\n\
+             case \"$*\" in\n\
+               *LoadState*ActiveState*)\n\
+                 if [ \"$unit\" != \"kiln-fleet.service\" ]; then\n\
+                   printf 'not-found\\ninactive\\n'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$MODE\" = \"failed\" ]; then\n\
+                   printf 'loaded\\nfailed\\n'\n\
+                 elif [ \"$MODE\" = \"activating\" ]; then\n\
+                   p=\"$(cat \"$POLL_FILE\" 2>/dev/null || echo 0)\"\n\
+                   echo $((p + 1)) > \"$POLL_FILE\"\n\
+                   if [ \"$p\" -ge 1 ]; then printf 'loaded\\nactive\\n'; else printf 'loaded\\nactivating\\n'; fi\n\
+                 else\n\
+                   printf 'loaded\\nactive\\n'\n\
+                 fi\n\
+                 exit 0\n\
+                 ;;\n\
+               *ExecStart*)\n\
+                 if [ \"$MODE\" = \"wrapper\" ]; then\n\
+                   printf '{{ path={} ; argv[]={} --config-path=/etc/x ; ignore_errors=no }}\\n'\n\
+                 else\n\
+                   printf '{{ path={} ; argv[]={} run --config-path=/etc/kiln.toml ; ignore_errors=no }}\\n'\n\
+                 fi\n\
+                 exit 0\n\
+                 ;;\n\
+               *MainPID*)\n\
+                 restarts=\"$(cat \"$STATE_FILE\" 2>/dev/null || echo 0)\"\n\
+                 if [ \"$MODE\" = \"match\" ] || [ \"$MODE\" = \"activating\" ]; then\n\
+                   echo 2002\n\
+                 elif [ \"$MODE\" = \"unreadable\" ]; then\n\
+                   echo 3003\n\
+                 elif [ \"$MODE\" = \"recover\" ]; then\n\
+                   if [ \"$restarts\" -ge 1 ]; then echo 2002; else echo 1001; fi\n\
+                 else\n\
+                   echo 1001\n\
+                 fi\n\
+                 exit 0\n\
+                 ;;\n\
+             esac\n\
              ;;\n\
            restart)\n\
              n=\"$(cat \"$STATE_FILE\" 2>/dev/null || echo 0)\"\n\
@@ -2053,7 +2151,10 @@ fn smoke_script_verifies_live_binary_identity_restarts_once_and_fails_closed() -
          esac\n\
          exit 0\n",
         state_file.display(),
+        poll_file.display(),
         mode_file.display(),
+        wrapper_bin.display(),
+        wrapper_bin.display(),
         new_bin.display(),
         new_bin.display(),
     );
@@ -2068,6 +2169,13 @@ fn smoke_script_verifies_live_binary_identity_restarts_once_and_fails_closed() -
     let verify_script = deploy_scripts::build_live_binary_identity_script(
         deploy_scripts::LIVE_BINARY_IDENTITY_UNITS,
         2,
+        true,
+        true,
+    );
+    let verify_script_readonly = deploy_scripts::build_live_binary_identity_script(
+        deploy_scripts::LIVE_BINARY_IDENTITY_UNITS,
+        2,
+        false,
         true,
     );
     let base_path = env::var("PATH").unwrap_or_else(|_| String::from("/bin:/usr/bin"));
@@ -2149,6 +2257,81 @@ fn smoke_script_verifies_live_binary_identity_restarts_once_and_fails_closed() -
         String::from_utf8_lossy(&out3.stderr)
             .contains("binary-identity mismatch persisted for kiln-fleet.service")
     );
+
+    // Case 4 (Regression #3): Read-only `--smoke-only` mode MUST fail closed WITHOUT restarting.
+    fs::write(&mode_file, "recover").map_err(|e| format!("write mode ro: {e}"))?;
+    let _ = fs::remove_file(&state_file);
+    let out4 = Command::new("sh")
+        .arg("-c")
+        .arg(&verify_script_readonly)
+        .env("PATH", &test_path)
+        .env("ONIX_DEPLOY_PROC_ROOT", &proc_root)
+        .output()
+        .map_err(|e| format!("run readonly case: {e}"))?;
+    assert!(!out4.status.success(), "read-only smoke must fail on mismatch");
+    assert!(
+        !state_file.exists(),
+        "read-only --smoke-only MUST NOT call systemctl restart"
+    );
+    assert!(
+        String::from_utf8_lossy(&out4.stderr).contains("read-only smoke mode; restart suppressed")
+    );
+
+    // Case 5 (Regression #3): Unreadable `/proc/<pid>/exe` reports explicit diagnostic without restart.
+    fs::write(&mode_file, "unreadable").map_err(|e| format!("write mode unreadable: {e}"))?;
+    let _ = fs::remove_file(&state_file);
+    let out5 = Command::new("sh")
+        .arg("-c")
+        .arg(&verify_script)
+        .env("PATH", &test_path)
+        .env("ONIX_DEPLOY_PROC_ROOT", &proc_root)
+        .output()
+        .map_err(|e| format!("run unreadable case: {e}"))?;
+    assert!(!out5.status.success());
+    assert!(!state_file.exists(), "must not restart when /proc/pid/exe is unreadable");
+    assert!(String::from_utf8_lossy(&out5.stderr).contains("cannot read"));
+
+    // Case 6 (Regression #6): `failed` unit fails closed; `activating` waits and passes; `#!` wrapper skips cleanly.
+    fs::write(&mode_file, "failed").map_err(|e| format!("write mode failed: {e}"))?;
+    let out6 = Command::new("sh")
+        .arg("-c")
+        .arg(&verify_script)
+        .env("PATH", &test_path)
+        .env("ONIX_DEPLOY_PROC_ROOT", &proc_root)
+        .output()
+        .map_err(|e| format!("run failed case: {e}"))?;
+    assert!(!out6.status.success());
+    assert!(String::from_utf8_lossy(&out6.stderr).contains("failed state"));
+
+    fs::write(&mode_file, "activating").map_err(|e| format!("write mode activating: {e}"))?;
+    let _ = fs::remove_file(&poll_file);
+    let out7 = Command::new("sh")
+        .arg("-c")
+        .arg(&verify_script)
+        .env("PATH", &test_path)
+        .env("ONIX_DEPLOY_PROC_ROOT", &proc_root)
+        .output()
+        .map_err(|e| format!("run activating case: {e}"))?;
+    assert!(
+        out7.status.success(),
+        "activating unit should settle to active and pass: {}",
+        String::from_utf8_lossy(&out7.stderr)
+    );
+
+    fs::write(&mode_file, "wrapper").map_err(|e| format!("write mode wrapper: {e}"))?;
+    let out8 = Command::new("sh")
+        .arg("-c")
+        .arg(&verify_script)
+        .env("PATH", &test_path)
+        .env("ONIX_DEPLOY_PROC_ROOT", &proc_root)
+        .output()
+        .map_err(|e| format!("run wrapper case: {e}"))?;
+    assert!(
+        out8.status.success(),
+        "#! wrapper script should warn and skip instead of falsely failing: {}",
+        String::from_utf8_lossy(&out8.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out8.stderr).contains("#! wrapper script"));
     Ok(())
 }
 
@@ -2176,6 +2359,8 @@ fn sample_healthy_raft_snapshot() -> deploy_scripts::RaftClusterSnapshot {
         ],
         has_quorum: true,
         leader_ready: true,
+        control_plane_healthy: Some(true),
+        isolated: false,
         apply_halted: None,
         per_host_health: health,
     }
@@ -2464,7 +2649,7 @@ fn raft_rolling_dry_run_live_order_and_inter_step_quorum_gate_abort() -> Result<
             String::from("--raft-rolling"),
             String::from("--fleet-canary"),
             String::from("--repo"),
-            repo,
+            repo.clone(),
         ],
         &mut runner_halt,
         &mut out_conflict,
@@ -2472,5 +2657,225 @@ fn raft_rolling_dry_run_live_order_and_inter_step_quorum_gate_abort() -> Result<
         &denv,
     );
     assert_eq!(rc_conflict, 2);
+
+    // 5. Explicit empty `--raft-hosts ""` or `" , "` MUST fail closed with exit 2 (never expand to all voters).
+    for bad_hosts in ["", " , "] {
+        let mut out_empty = Vec::new();
+        let mut err_empty = Vec::new();
+        let rc_empty = run_with_env(
+            &[
+                String::from("--raft-rolling"),
+                String::from("--raft-hosts"),
+                String::from(bad_hosts),
+                String::from("--repo"),
+                repo.clone(),
+                String::from("--claims-url"),
+                srv_ok.url.clone(),
+                String::from("--dry-run"),
+            ],
+            &mut runner_halt,
+            &mut out_empty,
+            &mut err_empty,
+            &denv,
+        );
+        assert_eq!(
+            rc_empty, 2,
+            "expected exit 2 for --raft-hosts {bad_hosts:?}, stderr: {}",
+            String::from_utf8_lossy(&err_empty)
+        );
+        assert!(String::from_utf8_lossy(&err_empty).contains("invalid --raft-hosts"));
+    }
+
+    // 6. Mid-rollout leadership transfer re-plans remaining hosts (followers first, NEW leader last).
+    let mut st_xfer = MockKilnState::new();
+    let leader_bd = json!({
+        "machine": "britton-desktop",
+        "control_plane": {
+            "healthy": true,
+            "cluster": {
+                "enabled": true,
+                "node_id": "britton-desktop",
+                "role": "leader",
+                "leader_id": "britton-desktop",
+                "leader_ready": true,
+                "has_quorum": true,
+                "voters": ["britton-desktop", "aspen3", "aspen1"]
+            }
+        }
+    });
+    let leader_aspen3 = json!({
+        "machine": "britton-desktop",
+        "control_plane": {
+            "healthy": true,
+            "cluster": {
+                "enabled": true,
+                "node_id": "britton-desktop",
+                "role": "follower",
+                "leader_id": "aspen3",
+                "leader_ready": false,
+                "has_quorum": true,
+                "voters": ["britton-desktop", "aspen3", "aspen1"]
+            }
+        }
+    });
+    // Initial plan sees britton-desktop as leader; after upgrading aspen1, leadership transfers to aspen3.
+    st_xfer.health_responses.push_back(leader_bd);
+    st_xfer.default_health_response = Some(leader_aspen3);
+    st_xfer.default_machines_response = Some(json!({
+        "machines": [
+            {"machine": "britton-desktop", "health": "available"},
+            {"machine": "aspen3", "health": "available"},
+            {"machine": "aspen1", "health": "available"}
+        ]
+    }));
+    let srv_xfer = MockKilnServer::start(st_xfer)?;
+    let mut runner_xfer = FakeRunner::new();
+    let mut out_xfer = Vec::new();
+    let mut err_xfer = Vec::new();
+    let rc_xfer = run_with_env(
+        &[
+            String::from("--raft-rolling"),
+            String::from("--repo"),
+            repo,
+            String::from("--backend"),
+            String::from("raw"),
+            String::from("--claims-url"),
+            srv_xfer.url.clone(),
+            String::from("--receipt-dir"),
+            receipt_dir.to_string_lossy().into_owned(),
+        ],
+        &mut runner_xfer,
+        &mut out_xfer,
+        &mut err_xfer,
+        &denv,
+    );
+    assert_eq!(rc_xfer, 0, "stderr: {}", String::from_utf8_lossy(&err_xfer));
+    let xfer_out = String::from_utf8_lossy(&out_xfer);
+    assert!(xfer_out.contains(
+        "RAFT_ROLLING_REPLAN previous_leader=britton-desktop new_leader=aspen3 remaining=britton-desktop,aspen3"
+    ));
+    assert!(xfer_out.contains("RAFT_ROLLING_COMPLETE order=aspen1,britton-desktop,aspen3"));
+    {
+        let guard = srv_xfer
+            .state
+            .0
+            .lock()
+            .map_err(|_| String::from("lock poisoned"))?;
+        let scopes: Vec<String> = guard
+            .acquire_requests
+            .iter()
+            .filter_map(|v| v.get("scope").and_then(Value::as_str).map(ToOwned::to_owned))
+            .collect();
+        assert_eq!(
+            scopes,
+            vec![
+                String::from("aspen1 system"),
+                String::from("britton-desktop system"),
+                String::from("aspen3 system"),
+            ],
+            "after leadership transfer to aspen3, britton-desktop (now follower) must deploy before new leader aspen3"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn raft_snapshot_fails_closed_on_unhealthy_cp_isolated_and_merges_health_with_and()
+-> Result<(), String> {
+    let machines_all_ok = json!({
+        "machines": [
+            {"machine": "britton-desktop", "health": "available"},
+            {"machine": "aspen3", "health": "available"},
+            {"machine": "aspen1", "health": "available"}
+        ]
+    });
+
+    // 1. control_plane.healthy = false MUST fail closed even when /v1/machines lists self_node as available.
+    let cp_unhealthy = json!({
+        "machine": "britton-desktop",
+        "control_plane": {
+            "healthy": false,
+            "cluster": {
+                "enabled": true,
+                "node_id": "britton-desktop",
+                "role": "leader",
+                "leader_id": "britton-desktop",
+                "leader_ready": true,
+                "has_quorum": true,
+                "voters": ["britton-desktop", "aspen3", "aspen1"]
+            }
+        }
+    });
+    let snap_cp = parse_raft_cluster_snapshot(&cp_unhealthy, Some(&machines_all_ok))
+        .map_err(|e| e.message)?;
+    assert_eq!(snap_cp.control_plane_healthy, Some(false));
+    assert_eq!(
+        snap_cp
+            .per_host_health
+            .get("britton-desktop")
+            .map(|h| h.healthy),
+        Some(false),
+        "self_node health must be logical-AND merged with control_plane.healthy"
+    );
+    let err_cp = plan_raft_rolling_deploy(&[], &snap_cp)
+        .err()
+        .ok_or_else(|| String::from("expected control_plane.healthy=false to fail closed"))?;
+    assert!(err_cp.message.contains("control_plane.healthy=false"));
+
+    // 2. cluster.isolated = true MUST fail closed even when /v1/machines lists self_node as available.
+    let isolated_health = json!({
+        "machine": "britton-desktop",
+        "control_plane": {
+            "healthy": true,
+            "cluster": {
+                "enabled": true,
+                "node_id": "britton-desktop",
+                "role": "leader",
+                "leader_id": "britton-desktop",
+                "leader_ready": true,
+                "has_quorum": true,
+                "isolated": true,
+                "voters": ["britton-desktop", "aspen3", "aspen1"]
+            }
+        }
+    });
+    let snap_iso = parse_raft_cluster_snapshot(&isolated_health, Some(&machines_all_ok))
+        .map_err(|e| e.message)?;
+    assert!(snap_iso.isolated);
+    let err_iso = plan_raft_rolling_deploy(&[], &snap_iso)
+        .err()
+        .ok_or_else(|| String::from("expected cluster.isolated=true to fail closed"))?;
+    assert!(err_iso.message.contains("isolated"));
+
+    // 3. Logical AND merging: unhealthy in per_host_health must NEVER be overwritten by /v1/machines available.
+    let mixed_health = json!({
+        "machine": "britton-desktop",
+        "control_plane": {
+            "healthy": true,
+            "cluster": {
+                "enabled": true,
+                "node_id": "britton-desktop",
+                "role": "leader",
+                "leader_id": "britton-desktop",
+                "leader_ready": true,
+                "has_quorum": true,
+                "voters": ["britton-desktop", "aspen3", "aspen1"],
+                "per_host_health": {
+                    "aspen1": { "healthy": false, "detail": "raft_lag" }
+                }
+            }
+        }
+    });
+    let snap_mixed = parse_raft_cluster_snapshot(&mixed_health, Some(&machines_all_ok))
+        .map_err(|e| e.message)?;
+    assert_eq!(
+        snap_mixed.per_host_health.get("aspen1").map(|h| h.healthy),
+        Some(false)
+    );
+    let err_mixed = plan_raft_rolling_deploy(&[], &snap_mixed)
+        .err()
+        .ok_or_else(|| String::from("expected unhealthy aspen1 to remain unhealthy after merge"))?;
+    assert!(err_mixed.message.contains("aspen1"));
+    assert!(err_mixed.message.contains("raft_lag"));
     Ok(())
 }

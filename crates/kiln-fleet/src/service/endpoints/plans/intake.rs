@@ -659,6 +659,7 @@ fn encode_chunked_cairn_sync_batches(
             continue;
         }
         let mut current_works = Vec::new();
+        let mut current_encoded: Option<Vec<u8>> = None;
         for work_entry in plan.works {
             let mut trial_works = current_works.clone();
             trial_works.push(work_entry.clone());
@@ -666,22 +667,22 @@ fn encode_chunked_cairn_sync_batches(
                 encode_cairn_sync_batch(actor, plan.repository.clone(), trial_works)?;
             if trial_encoded.len() <= max_bytes || current_works.is_empty() {
                 current_works.push(work_entry);
+                current_encoded = Some(trial_encoded);
             } else {
-                let flushed = std::mem::take(&mut current_works);
-                batches.push(encode_cairn_sync_batch(
+                if let Some(encoded) = current_encoded.take() {
+                    batches.push(encoded);
+                }
+                current_works.clear();
+                current_works.push(work_entry);
+                current_encoded = Some(encode_cairn_sync_batch(
                     actor,
                     plan.repository.clone(),
-                    flushed,
+                    current_works.clone(),
                 )?);
-                current_works.push(work_entry);
             }
         }
-        if !current_works.is_empty() {
-            batches.push(encode_cairn_sync_batch(
-                actor,
-                plan.repository,
-                current_works,
-            )?);
+        if let Some(encoded) = current_encoded.take() {
+            batches.push(encoded);
         }
     }
     Ok(batches)

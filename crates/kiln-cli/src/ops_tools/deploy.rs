@@ -196,8 +196,9 @@ fn fetch_raft_cluster_snapshot(claims_url: &str) -> Result<RaftClusterSnapshot, 
 fn wait_for_raft_rolling_step_gate(
     claims_url: &str,
     completed_host: &str,
+    trap: &SignalTrap,
     denv: &DeployEnv<'_>,
-) -> Result<RaftClusterSnapshot, DeployError> {
+) -> Result<RaftClusterSnapshot, ExecOutcome> {
     let max_attempts = denv
         .raft_gate_attempts
         .unwrap_or(DEFAULT_RAFT_GATE_ATTEMPTS)
@@ -208,6 +209,7 @@ fn wait_for_raft_rolling_step_gate(
         1,
     );
     for attempt in 0..max_attempts {
+        check_sig(trap)?;
         match fetch_raft_cluster_snapshot(claims_url)
             .and_then(|snap| check_raft_rolling_step_gate(completed_host, &snap).map(|()| snap))
         {
@@ -215,12 +217,19 @@ fn wait_for_raft_rolling_step_gate(
             Err(err) => {
                 last_err = err;
                 if attempt.saturating_add(1) < max_attempts && delay_ms > 0 {
-                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    // Sleep in bounded slices so SIGINT/SIGTERM interrupts promptly.
+                    let mut remaining_ms = delay_ms;
+                    while remaining_ms > 0 {
+                        check_sig(trap)?;
+                        let slice_ms = remaining_ms.min(200);
+                        std::thread::sleep(Duration::from_millis(slice_ms));
+                        remaining_ms = remaining_ms.saturating_sub(slice_ms);
+                    }
                 }
             }
         }
     }
-    Err(last_err)
+    Err(ExecOutcome::DeployErr(last_err))
 }
 
 fn build_single_host_forwarded_argv(
@@ -421,9 +430,50 @@ fn execute_raft_rolling(
         return 0;
     }
 
+    let trap = SignalTrap::install(denv.install_signals);
     let total_steps = plan.steps.len();
-    for (idx, step) in plan.steps.iter().enumerate() {
-        let step_num = idx.saturating_add(1);
+    let mut remaining_hosts: Vec<String> = plan.steps.iter().map(|s| s.host.clone()).collect();
+    let mut current_snap = initial_snapshot;
+    let mut current_leader = plan.leader.clone();
+    let mut completed_order: Vec<String> = Vec::with_capacity(total_steps);
+
+    while !remaining_hosts.is_empty() {
+        if let Err(sig) = trap.check() {
+            let note = format!("raft-rolling aborted by signal {sig}");
+            let _ = writeln!(err, "ERROR: {note}");
+            let _ = err.flush();
+            emit_osc(err, osc_enabled, "error", &note);
+            return 128i32.saturating_add(sig);
+        }
+
+        // Re-plan remaining hosts against the latest Raft topology snapshot so any
+        // mid-rollout leadership transfer automatically moves the new leader to last
+        // (and fails closed if quorum/health degraded).
+        let active_plan = match plan_raft_rolling_deploy(&remaining_hosts, &current_snap) {
+            Ok(p) => p,
+            Err(exc) => {
+                let _ = writeln!(err, "ERROR: {exc}");
+                let _ = err.flush();
+                emit_osc(err, osc_enabled, "error", &exc.message);
+                return exc.exit_code;
+            }
+        };
+        if active_plan.leader != current_leader {
+            let reordered: Vec<&str> = active_plan.steps.iter().map(|s| s.host.as_str()).collect();
+            let _ = writeln!(
+                out,
+                "RAFT_ROLLING_REPLAN previous_leader={} new_leader={} remaining={}",
+                current_leader,
+                active_plan.leader,
+                reordered.join(",")
+            );
+            let _ = out.flush();
+            current_leader = active_plan.leader.clone();
+        }
+        let Some(step) = active_plan.steps.first().cloned() else {
+            break;
+        };
+        let step_num = completed_order.len().saturating_add(1);
         let _ = writeln!(
             out,
             "RAFT_ROLLING_STEP {step_num}/{total_steps} host={} role={}",
@@ -456,7 +506,7 @@ fn execute_raft_rolling(
             return step_rc;
         }
 
-        match wait_for_raft_rolling_step_gate(&args.claims_url, &step.host, denv) {
+        match wait_for_raft_rolling_step_gate(&args.claims_url, &step.host, &trap, denv) {
             Ok(post_snap) => {
                 let post_leader = post_snap.leader.as_deref().unwrap_or("unknown");
                 let _ = writeln!(
@@ -465,18 +515,29 @@ fn execute_raft_rolling(
                     step.host
                 );
                 let _ = out.flush();
+                current_snap = post_snap;
+                completed_order.push(step.host.clone());
+                remaining_hosts.retain(|h| h != &step.host);
             }
-            Err(exc) => {
+            Err(ExecOutcome::SignalAbort(sig)) => {
+                let note = format!("raft-rolling aborted by signal {sig}");
+                let _ = writeln!(err, "ERROR: {note}");
+                let _ = err.flush();
+                emit_osc(err, osc_enabled, "error", &note);
+                return 128i32.saturating_add(sig);
+            }
+            Err(ExecOutcome::DeployErr(exc)) => {
                 let _ = writeln!(err, "ERROR: {exc}");
                 let _ = err.flush();
                 emit_osc(err, osc_enabled, "error", &exc.message);
                 return exc.exit_code;
             }
+            Err(ExecOutcome::Ok) => {}
         }
     }
+    drop(trap);
 
-    let order: Vec<&str> = plan.steps.iter().map(|s| s.host.as_str()).collect();
-    let _ = writeln!(out, "RAFT_ROLLING_COMPLETE order={}", order.join(","));
+    let _ = writeln!(out, "RAFT_ROLLING_COMPLETE order={}", completed_order.join(","));
     let _ = out.flush();
     emit_osc(err, osc_enabled, "done", "raft-rolling deploy complete");
     0
@@ -587,7 +648,7 @@ pub fn run_with_env(
         let smoke_res = run_ssh_script(
             runner,
             &ssh_dest,
-            &build_smoke_script(&host, &[], false),
+            &build_smoke_script(&host, &[], false, false),
             Some((out, err)),
         );
         if smoke_res.code != 0 {
@@ -1599,7 +1660,7 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
             let smoke_res = run_ssh_script(
                 runner,
                 ssh_dest,
-                &build_smoke_script(host, &pre_failed, !explicit_confirm_guard),
+                &build_smoke_script(host, &pre_failed, !explicit_confirm_guard, true),
                 Some((out, err)),
             );
             check_sig(trap)?;

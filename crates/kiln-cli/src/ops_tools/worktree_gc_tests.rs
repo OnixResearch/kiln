@@ -484,7 +484,7 @@ fn new_rust_repo_wires_mantle_rust_cache_cleanly_and_respects_opt_out() -> Resul
     let roots_dir = tmp.join("roots");
     let wt_root = tmp.join("wt-root");
 
-    // Fake wrapper binary + fake local daemon socket file.
+    // Fake wrapper binary + fake local daemon socket file + fake policy file.
     let fake_wrapper = tmp.join("bin").join("mantle-rustc-wrapper");
     if let Some(p) = fake_wrapper.parent() {
         fs::create_dir_all(p).map_err(|e| format!("mkdir fake bin: {e}"))?;
@@ -492,9 +492,12 @@ fn new_rust_repo_wires_mantle_rust_cache_cleanly_and_respects_opt_out() -> Resul
     fs::write(&fake_wrapper, "fake wrapper\n").map_err(|e| format!("write fake wrapper: {e}"))?;
     let fake_sock = tmp.join("mantle-rust-cache.sock");
     fs::write(&fake_sock, "").map_err(|e| format!("write fake sock: {e}"))?;
+    let fake_policy = tmp.join("mantle-rust-cache-policy.json");
+    fs::write(&fake_policy, "{}\n").map_err(|e| format!("write fake policy: {e}"))?;
 
     let env_lookup = |key: &str| match key {
         "KILN_MANTLE_RUST_CACHE_SOCKET" => Some(fake_sock.as_os_str().to_owned()),
+        "MANTLE_RUST_CACHE_POLICY" => Some(fake_policy.as_os_str().to_owned()),
         _ => None,
     };
     let which_lookup = |bin: &str| (bin == RUSTC_WRAPPER_BIN).then(|| fake_wrapper.clone());
@@ -536,7 +539,11 @@ fn new_rust_repo_wires_mantle_rust_cache_cleanly_and_respects_opt_out() -> Resul
     )));
     assert!(cfg_text.contains("[env]"));
     assert!(cfg_text.contains(&format!(
-        "MANTLE_RUST_CACHE_SOCK = \"{}\"",
+        "MANTLE_RUST_CACHE_POLICY = \"{}\"",
+        fake_policy.to_string_lossy()
+    )));
+    assert!(cfg_text.contains(&format!(
+        "MANTLE_RUST_CACHE_SOCKET = \"{}\"",
         fake_sock.to_string_lossy()
     )));
 
@@ -567,6 +574,10 @@ fn new_rust_repo_wires_mantle_rust_cache_cleanly_and_respects_opt_out() -> Resul
     assert_eq!(
         rc_obj.get("socket").and_then(Value::as_str),
         Some(fake_sock.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        rc_obj.get("policy").and_then(Value::as_str),
+        Some(fake_policy.to_string_lossy().as_ref())
     );
     assert_eq!(
         rc_obj.get("config_path").and_then(Value::as_str),
@@ -662,9 +673,12 @@ fn new_rust_repo_preserves_existing_cargo_config_and_emits_env_hints() -> Result
     fs::write(&fake_wrapper, "fake\n").map_err(|e| format!("write wrapper: {e}"))?;
     let fake_sock = tmp.join("daemon.sock");
     fs::write(&fake_sock, "").map_err(|e| format!("write sock: {e}"))?;
+    let fake_policy = tmp.join("policy.json");
+    fs::write(&fake_policy, "{}\n").map_err(|e| format!("write policy: {e}"))?;
 
     let env_lookup = |key: &str| match key {
-        "MANTLE_RUST_CACHE_SOCK" => Some(fake_sock.as_os_str().to_owned()),
+        "MANTLE_RUST_CACHE_SOCKET" => Some(fake_sock.as_os_str().to_owned()),
+        "MANTLE_RUST_CACHE_POLICY" => Some(fake_policy.as_os_str().to_owned()),
         _ => None,
     };
     let which_lookup = |bin: &str| (bin == RUSTC_WRAPPER_BIN).then(|| fake_wrapper.clone());
@@ -717,7 +731,13 @@ fn new_rust_repo_preserves_existing_cargo_config_and_emits_env_hints() -> Result
     );
     assert_eq!(
         payload
-            .pointer("/rust_cache/env_hints/MANTLE_RUST_CACHE_SOCK")
+            .pointer("/rust_cache/env_hints/MANTLE_RUST_CACHE_POLICY")
+            .and_then(Value::as_str),
+        Some(fake_policy.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        payload
+            .pointer("/rust_cache/env_hints/MANTLE_RUST_CACHE_SOCKET")
             .and_then(Value::as_str),
         Some(fake_sock.to_string_lossy().as_ref())
     );
@@ -753,40 +773,200 @@ fn new_rust_repo_preserves_existing_cargo_config_and_emits_env_hints() -> Result
     let err_str = String::from_utf8_lossy(&err_human);
     assert!(err_str.contains("skipped_existing_cargo_config"));
     assert!(err_str.contains("RUSTC_WRAPPER="));
-    assert!(err_str.contains("MANTLE_RUST_CACHE_SOCK="));
+    assert!(err_str.contains("MANTLE_RUST_CACHE_POLICY="));
+    assert!(err_str.contains("MANTLE_RUST_CACHE_SOCKET="));
     Ok(())
 }
 
 #[test]
-fn detect_rust_cache_prefers_kiln_env_then_mantle_env() -> Result<(), String> {
+fn detect_rust_cache_prefers_kiln_then_socket_then_sock_and_requires_policy() -> Result<(), String>
+{
     let td = temp_dir("detect-precedence")?;
     let sock_a = td.path.join("a.sock");
     let sock_b = td.path.join("b.sock");
+    let sock_c = td.path.join("c.sock");
+    let policy = td.path.join("policy.json");
     fs::write(&sock_a, "").map_err(|e| format!("write a.sock: {e}"))?;
     fs::write(&sock_b, "").map_err(|e| format!("write b.sock: {e}"))?;
+    fs::write(&sock_c, "").map_err(|e| format!("write c.sock: {e}"))?;
+    fs::write(&policy, "{}\n").map_err(|e| format!("write policy: {e}"))?;
     let wrapper = td.path.join("mantle-rustc-wrapper");
 
-    let det_both = detect_rust_cache_with(
+    let det_all = detect_rust_cache_with(
         |k| match k {
             "KILN_MANTLE_RUST_CACHE_SOCKET" => Some(sock_a.as_os_str().to_owned()),
-            "MANTLE_RUST_CACHE_SOCK" => Some(sock_b.as_os_str().to_owned()),
+            "MANTLE_RUST_CACHE_SOCKET" => Some(sock_b.as_os_str().to_owned()),
+            "MANTLE_RUST_CACHE_SOCK" => Some(sock_c.as_os_str().to_owned()),
+            "MANTLE_RUST_CACHE_POLICY" => Some(policy.as_os_str().to_owned()),
             _ => None,
         },
         |_| Some(wrapper.clone()),
     );
-    assert_eq!(det_both.socket, Some(sock_a));
-    assert_eq!(det_both.wrapper, Some(wrapper.clone()));
+    assert_eq!(det_all.socket, Some(sock_a.clone()));
+    assert_eq!(det_all.policy, Some(policy.clone()));
+    assert_eq!(det_all.wrapper, Some(wrapper.clone()));
 
-    // Missing KILN socket falls through to existing MANTLE socket.
+    // Missing KILN socket falls through to MANTLE_RUST_CACHE_SOCKET, then MANTLE_RUST_CACHE_SOCK.
     let missing = td.path.join("missing.sock");
-    let det_fallback = detect_rust_cache_with(
+    let det_mid = detect_rust_cache_with(
         |k| match k {
             "KILN_MANTLE_RUST_CACHE_SOCKET" => Some(missing.as_os_str().to_owned()),
-            "MANTLE_RUST_CACHE_SOCK" => Some(sock_b.as_os_str().to_owned()),
+            "MANTLE_RUST_CACHE_SOCKET" => Some(sock_b.as_os_str().to_owned()),
+            "MANTLE_RUST_CACHE_SOCK" => Some(sock_c.as_os_str().to_owned()),
+            "MANTLE_RUST_CACHE_POLICY" => Some(missing.as_os_str().to_owned()),
             _ => None,
         },
         |_| Some(wrapper.clone()),
     );
-    assert_eq!(det_fallback.socket, Some(sock_b));
+    assert_eq!(det_mid.socket, Some(sock_b));
+    assert_eq!(det_mid.policy, None);
+
+    let det_legacy = detect_rust_cache_with(
+        |k| match k {
+            "MANTLE_RUST_CACHE_SOCKET" => Some(missing.as_os_str().to_owned()),
+            "MANTLE_RUST_CACHE_SOCK" => Some(sock_c.as_os_str().to_owned()),
+            "MANTLE_RUST_CACHE_POLICY" => Some(policy.as_os_str().to_owned()),
+            _ => None,
+        },
+        |_| Some(wrapper.clone()),
+    );
+    assert_eq!(det_legacy.socket, Some(sock_c));
+    assert_eq!(det_legacy.policy, Some(policy));
+
+    // Missing policy must NOT enable rust cache in a Rust worktree.
+    let wt_dir = td.path.join("wt-no-policy");
+    fs::create_dir_all(&wt_dir).map_err(|e| format!("mkdir wt-no-policy: {e}"))?;
+    fs::write(wt_dir.join("Cargo.toml"), "[package]\nname = \"x\"\n")
+        .map_err(|e| format!("write Cargo.toml: {e}"))?;
+    let setup = configure_worktree_rust_cache_with(
+        &wt_dir,
+        false,
+        |k| match k {
+            "MANTLE_RUST_CACHE_SOCKET" => Some(sock_a.as_os_str().to_owned()),
+            "MANTLE_RUST_CACHE_POLICY" => Some(missing.as_os_str().to_owned()),
+            _ => None,
+        },
+        |_| Some(wrapper.clone()),
+    );
+    assert!(!setup.enabled);
+    assert_eq!(setup.status, "skipped_missing_policy");
+    assert!(!wt_dir.join(".cargo").exists());
+    Ok(())
+}
+
+#[test]
+fn rust_cache_refuses_symlinks_escapes_toml_controls_and_rejects_extra_positionals()
+-> Result<(), String> {
+    let td = temp_dir("safety")?;
+    let tmp = &td.path;
+    let (_, clone_dir) = init_rust_repo(tmp, "OnixResearch", "safe-crate", None)?;
+
+    let fake_wrapper = tmp.join("mantle-rustc-wrapper");
+    let fake_sock = tmp.join("daemon.sock");
+    let fake_policy = tmp.join("policy.json");
+    fs::write(&fake_wrapper, "fake").map_err(|e| format!("write wrapper: {e}"))?;
+    fs::write(&fake_sock, "").map_err(|e| format!("write sock: {e}"))?;
+    fs::write(&fake_policy, "{}").map_err(|e| format!("write policy: {e}"))?;
+    let env_lookup = |k: &str| match k {
+        "MANTLE_RUST_CACHE_SOCKET" => Some(fake_sock.as_os_str().to_owned()),
+        "MANTLE_RUST_CACHE_POLICY" => Some(fake_policy.as_os_str().to_owned()),
+        _ => None,
+    };
+    let which_lookup = |bin: &str| (bin == RUSTC_WRAPPER_BIN).then(|| fake_wrapper.clone());
+
+    let exclude_path = PathBuf::from(git_ok(
+        &clone_dir,
+        &["rev-parse", "--git-path", "info/exclude"],
+    )?);
+    let exclude_full = if exclude_path.is_absolute() {
+        exclude_path
+    } else {
+        clone_dir.join(exclude_path)
+    };
+    let exclude_before = fs::read_to_string(&exclude_full).unwrap_or_default();
+
+    // 1. Symlink `.cargo` directory must be skipped WITHOUT mutating info/exclude.
+    let wt_sym_dir = tmp.join("wt-sym-dir");
+    git_ok(
+        &clone_dir,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            &wt_sym_dir.to_string_lossy(),
+            "origin/main",
+        ],
+    )?;
+    let external_dir = tmp.join("outside-target");
+    fs::create_dir_all(&external_dir).map_err(|e| format!("mkdir outside: {e}"))?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&external_dir, wt_sym_dir.join(".cargo"))
+        .map_err(|e| format!("symlink .cargo: {e}"))?;
+
+    let setup_sym =
+        configure_worktree_rust_cache_with(&wt_sym_dir, false, env_lookup, which_lookup);
+    assert!(!setup_sym.enabled);
+    assert_eq!(setup_sym.status, "skipped_unsafe_cargo_dir");
+    assert!(!external_dir.join("config.toml").exists());
+    assert_eq!(
+        fs::read_to_string(&exclude_full).unwrap_or_default(),
+        exclude_before,
+        "info/exclude must NOT be mutated when .cargo is a symlink"
+    );
+
+    // 2. Broken symlink `.cargo/config.toml` must be treated as existing and NOT clobbered.
+    let wt_broken = tmp.join("wt-broken-symlink");
+    git_ok(
+        &clone_dir,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            &wt_broken.to_string_lossy(),
+            "origin/main",
+        ],
+    )?;
+    fs::create_dir_all(wt_broken.join(".cargo")).map_err(|e| format!("mkdir .cargo: {e}"))?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        tmp.join("nonexistent-target.toml"),
+        wt_broken.join(".cargo").join("config.toml"),
+    )
+    .map_err(|e| format!("symlink broken config: {e}"))?;
+
+    let setup_broken =
+        configure_worktree_rust_cache_with(&wt_broken, false, env_lookup, which_lookup);
+    assert!(!setup_broken.enabled);
+    assert_eq!(setup_broken.status, "skipped_existing_cargo_config");
+    assert_eq!(
+        fs::read_to_string(&exclude_full).unwrap_or_default(),
+        exclude_before,
+        "info/exclude must NOT be mutated when .cargo/config.toml is a broken symlink"
+    );
+
+    // 3. TOML basic string escaping covers all ASCII control chars (0x00..=0x1F, 0x7F).
+    let escaped = format_toml_basic_string("a\x00b\x07c\x08d\x0Ce\x1Bf\x7Fg\"\\");
+    assert_eq!(escaped, "\"a\\u0000b\\u0007c\\bd\\fe\\u001Bf\\u007Fg\\\"\\\\\"");
+
+    // 4. Extra trailing positional arguments in `new` are rejected.
+    let mut out_extra = Vec::new();
+    let mut err_extra = Vec::new();
+    let rc_extra = run_with_io(
+        &[
+            String::from("new"),
+            String::from("OnixResearch/safe-crate"),
+            String::from("slug-1"),
+            String::from("HEAD"),
+            String::from("unexpected-extra"),
+        ],
+        &mut out_extra,
+        &mut err_extra,
+    );
+    assert_eq!(rc_extra, 2);
+    assert!(
+        String::from_utf8_lossy(&err_extra).contains("unexpected positional"),
+        "stderr: {}",
+        String::from_utf8_lossy(&err_extra)
+    );
     Ok(())
 }

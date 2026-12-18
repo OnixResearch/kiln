@@ -18,6 +18,7 @@ use super::common::{expand_tilde, resolve_path_lossy, shell_quote, which_on_path
 
 pub const DEFAULT_ROOTS: &[&str] = &["~/git/onix-core", "~/git/OnixResearch"];
 pub const DEFAULT_RUST_CACHE_SOCKET: &str = "/run/mantle-rust-cache/daemon.sock";
+pub const DEFAULT_RUST_CACHE_POLICY: &str = "/etc/kiln/mantle-rust-cache-policy.json";
 pub const RUSTC_WRAPPER_BIN: &str = "mantle-rustc-wrapper";
 
 /// Resolve the user's home directory from `$HOME`.
@@ -1067,11 +1068,12 @@ fn infer_repo_from_cwd() -> Option<String> {
     None
 }
 
-/// Detected local `mantle-rust-cache` wrapper binary and daemon socket.
+/// Detected local `mantle-rust-cache` wrapper binary, daemon socket, and policy file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustCacheDetection {
     pub wrapper: Option<PathBuf>,
     pub socket: Option<PathBuf>,
+    pub policy: Option<PathBuf>,
 }
 
 /// Structured result of automatic LAN Rust compiler cache setup for a new worktree.
@@ -1081,18 +1083,25 @@ pub struct RustCacheSetup {
     pub status: String,
     pub wrapper: Option<String>,
     pub socket: Option<String>,
+    pub policy: Option<String>,
     pub config_path: Option<String>,
     pub exclude_path: Option<String>,
     pub env_hints: BTreeMap<String, String>,
 }
 
 impl RustCacheSetup {
-    fn inactive(status: impl Into<String>, wrapper: Option<String>, socket: Option<String>) -> Self {
+    fn inactive(
+        status: impl Into<String>,
+        wrapper: Option<String>,
+        socket: Option<String>,
+        policy: Option<String>,
+    ) -> Self {
         Self {
             enabled: false,
             status: status.into(),
             wrapper,
             socket,
+            policy,
             config_path: None,
             exclude_path: None,
             env_hints: BTreeMap::new(),
@@ -1114,8 +1123,9 @@ impl RustCacheSetup {
     }
 }
 
-/// Detect `mantle-rustc-wrapper` and an active local `mantle-rust-cache` socket
-/// using injectable env and `PATH` lookup hooks for deterministic testing.
+/// Detect `mantle-rustc-wrapper`, an active local `mantle-rust-cache` daemon socket,
+/// and the `MANTLE_RUST_CACHE_POLICY` file using injectable env and `PATH` lookup
+/// hooks for deterministic testing.
 #[must_use]
 pub fn detect_rust_cache_with<E, W>(get_env: E, which_fn: W) -> RustCacheDetection
 where
@@ -1123,8 +1133,9 @@ where
     W: Fn(&str) -> Option<PathBuf>,
 {
     let wrapper = which_fn(RUSTC_WRAPPER_BIN);
-    let env_candidates: Vec<PathBuf> = [
+    let socket_candidates: Vec<PathBuf> = [
         get_env("KILN_MANTLE_RUST_CACHE_SOCKET"),
+        get_env("MANTLE_RUST_CACHE_SOCKET"),
         get_env("MANTLE_RUST_CACHE_SOCK"),
     ]
     .into_iter()
@@ -1132,31 +1143,54 @@ where
     .filter(|v| !v.is_empty())
     .map(PathBuf::from)
     .collect();
-    let socket = if env_candidates.is_empty() {
+    let socket = if socket_candidates.is_empty() {
         let default_sock = PathBuf::from(DEFAULT_RUST_CACHE_SOCKET);
         default_sock.exists().then_some(default_sock)
     } else {
-        env_candidates.into_iter().find(|p| p.exists())
+        socket_candidates.into_iter().find(|p| p.exists())
     };
-    RustCacheDetection { wrapper, socket }
+    let policy_env = get_env("MANTLE_RUST_CACHE_POLICY")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let policy = match policy_env {
+        Some(p) => p.is_file().then_some(p),
+        None => {
+            let default_policy = PathBuf::from(DEFAULT_RUST_CACHE_POLICY);
+            default_policy.is_file().then_some(default_policy)
+        }
+    };
+    RustCacheDetection {
+        wrapper,
+        socket,
+        policy,
+    }
 }
 
-/// Detect `mantle-rustc-wrapper` on `PATH` and an active local `mantle-rust-cache` socket.
+/// Detect `mantle-rustc-wrapper` on `PATH`, an active local `mantle-rust-cache` socket,
+/// and the `mantle-rust-cache` policy JSON file.
 #[must_use]
 pub fn detect_rust_cache() -> RustCacheDetection {
     detect_rust_cache_with(|k| env::var_os(k), which_on_path)
 }
 
-fn format_toml_basic_string(raw: &str) -> String {
+/// Format a TOML basic string, escaping quotes, backslashes, and all ASCII control
+/// characters (`0x00..=0x1F`, `0x7F`).
+#[must_use]
+pub fn format_toml_basic_string(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().saturating_add(2));
     out.push('"');
     for ch in raw.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
+            '\x08' => out.push_str("\\b"),
             '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\x0C' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) <= 0x1F || c == '\x7F' => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
             other => out.push(other),
         }
     }
@@ -1164,10 +1198,12 @@ fn format_toml_basic_string(raw: &str) -> String {
     out
 }
 
-/// Render minimal `.cargo/config.toml` wiring `mantle-rustc-wrapper` and `MANTLE_RUST_CACHE_SOCK`.
+/// Render minimal `.cargo/config.toml` wiring `mantle-rustc-wrapper`,
+/// `MANTLE_RUST_CACHE_POLICY`, and `MANTLE_RUST_CACHE_SOCKET`.
 #[must_use]
-pub fn render_cargo_rust_cache_config(wrapper: &Path, socket: &Path) -> String {
+pub fn render_cargo_rust_cache_config(wrapper: &Path, socket: &Path, policy: &Path) -> String {
     let wrapper_str = format_toml_basic_string(&wrapper.to_string_lossy());
+    let policy_str = format_toml_basic_string(&policy.to_string_lossy());
     let socket_str = format_toml_basic_string(&socket.to_string_lossy());
     format!(
         "# Auto-configured by onix-worktree-gc new for local mantle-rust-cache.\n\
@@ -1175,10 +1211,18 @@ pub fn render_cargo_rust_cache_config(wrapper: &Path, socket: &Path) -> String {
          [build]\n\
          rustc-wrapper = {wrapper_str}\n\n\
          [env]\n\
-         MANTLE_RUST_CACHE_SOCK = {socket_str}\n"
+         MANTLE_RUST_CACHE_POLICY = {policy_str}\n\
+         MANTLE_RUST_CACHE_SOCKET = {socket_str}\n"
     )
 }
 
+/// Ensure `entry` is present in the repository's git `info/exclude` file.
+///
+/// Note: Git resolves `info/exclude` to the common git directory shared across
+/// linked worktrees (`git rev-parse --git-path info/exclude`). Because Git never
+/// ignores tracked files, excluding `/.cargo/config.toml` affects only untracked
+/// local configs; callers must still verify `.cargo` and `.cargo/config*` are
+/// safe to write before mutating `info/exclude`.
 fn ensure_git_info_exclude_entry(worktree_path: &Path, entry: &str) -> Result<PathBuf, String> {
     let res = run_git(worktree_path, &["rev-parse", "--git-path", "info/exclude"]);
     if res.code != 0 {
@@ -1243,7 +1287,8 @@ fn ensure_git_info_exclude_entry(worktree_path: &Path, entry: &str) -> Result<Pa
 }
 
 /// Configure local LAN Rust compiler cache inside a newly created worktree
-/// without dirtying `git status` or overwriting any existing `.cargo/config.toml`.
+/// without dirtying `git status`, following symlinks, or overwriting any existing
+/// `.cargo/config.toml` / `.cargo/config`.
 pub fn configure_worktree_rust_cache_with<E, W>(
     worktree_path: &Path,
     no_rust_cache: bool,
@@ -1255,10 +1300,10 @@ where
     W: Fn(&str) -> Option<PathBuf>,
 {
     if no_rust_cache {
-        return RustCacheSetup::inactive("disabled_by_flag", None, None);
+        return RustCacheSetup::inactive("disabled_by_flag", None, None, None);
     }
     if !worktree_path.join("Cargo.toml").is_file() {
-        return RustCacheSetup::inactive("skipped_not_rust_repo", None, None);
+        return RustCacheSetup::inactive("skipped_not_rust_repo", None, None, None);
     }
 
     let detected = detect_rust_cache_with(get_env, which_fn);
@@ -1270,29 +1315,80 @@ where
         .socket
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned());
-    let (Some(wrapper_path), Some(socket_path)) = (detected.wrapper, detected.socket) else {
-        let status = match (wrapper_str.is_some(), socket_str.is_some()) {
-            (false, false) => "skipped_unavailable",
-            (false, true) => "skipped_missing_wrapper",
-            (true, false) => "skipped_missing_socket",
-            (true, true) => "skipped_unavailable",
+    let policy_str = detected
+        .policy
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    let (Some(wrapper_path), Some(socket_path), Some(policy_path)) =
+        (detected.wrapper, detected.socket, detected.policy)
+    else {
+        let status = match (
+            wrapper_str.is_some(),
+            socket_str.is_some(),
+            policy_str.is_some(),
+        ) {
+            (false, false, false) => "skipped_unavailable",
+            (false, _, _) => "skipped_missing_wrapper",
+            (true, false, _) => "skipped_missing_socket",
+            (true, true, false) => "skipped_missing_policy",
+            (true, true, true) => "skipped_unavailable",
         };
-        return RustCacheSetup::inactive(status, wrapper_str, socket_str);
+        return RustCacheSetup::inactive(status, wrapper_str, socket_str, policy_str);
     };
 
     let mut env_hints = BTreeMap::new();
     if let Some(ref w) = wrapper_str {
         env_hints.insert(String::from("RUSTC_WRAPPER"), w.clone());
     }
+    if let Some(ref p) = policy_str {
+        env_hints.insert(String::from("MANTLE_RUST_CACHE_POLICY"), p.clone());
+    }
     if let Some(ref s) = socket_str {
-        env_hints.insert(String::from("MANTLE_RUST_CACHE_SOCK"), s.clone());
+        env_hints.insert(String::from("MANTLE_RUST_CACHE_SOCKET"), s.clone());
     }
 
     let cargo_dir = worktree_path.join(".cargo");
     let config_toml = cargo_dir.join("config.toml");
     let legacy_config = cargo_dir.join("config");
-    if config_toml.exists() || legacy_config.exists() {
-        let existing_path = if config_toml.exists() {
+
+    // Inspect `.cargo`, `.cargo/config.toml`, and `.cargo/config` via `symlink_metadata`
+    // BEFORE mutating `info/exclude` so symlinks, broken symlinks, or non-dir `.cargo`
+    // never cause unintended writes or exclude mutations.
+    let cargo_dir_existed = match fs::symlink_metadata(&cargo_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return RustCacheSetup {
+                    enabled: false,
+                    status: String::from("skipped_unsafe_cargo_dir"),
+                    wrapper: wrapper_str,
+                    socket: socket_str,
+                    policy: policy_str,
+                    config_path: Some(cargo_dir.to_string_lossy().into_owned()),
+                    exclude_path: None,
+                    env_hints,
+                };
+            }
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return RustCacheSetup {
+                enabled: false,
+                status: format!("error_stat_cargo_dir: {err}"),
+                wrapper: wrapper_str,
+                socket: socket_str,
+                policy: policy_str,
+                config_path: None,
+                exclude_path: None,
+                env_hints,
+            };
+        }
+    };
+
+    let config_toml_present = fs::symlink_metadata(&config_toml).is_ok();
+    let legacy_config_present = fs::symlink_metadata(&legacy_config).is_ok();
+    if config_toml_present || legacy_config_present {
+        let existing_path = if config_toml_present {
             config_toml
         } else {
             legacy_config
@@ -1302,7 +1398,23 @@ where
             status: String::from("skipped_existing_cargo_config"),
             wrapper: wrapper_str,
             socket: socket_str,
+            policy: policy_str,
             config_path: Some(existing_path.to_string_lossy().into_owned()),
+            exclude_path: None,
+            env_hints,
+        };
+    }
+
+    // Create `.cargo` before mutating `info/exclude` (empty dir is never shown by git status)
+    // so a mkdir failure never mutates repo-shared `info/exclude`.
+    if !cargo_dir_existed && let Err(err) = fs::create_dir(&cargo_dir) {
+        return RustCacheSetup {
+            enabled: false,
+            status: format!("error_mkdir: {err}"),
+            wrapper: wrapper_str,
+            socket: socket_str,
+            policy: policy_str,
+            config_path: None,
             exclude_path: None,
             env_hints,
         };
@@ -1312,11 +1424,15 @@ where
     let exclude_path = match ensure_git_info_exclude_entry(worktree_path, "/.cargo/config.toml") {
         Ok(p) => p,
         Err(err) => {
+            if !cargo_dir_existed {
+                let _ = fs::remove_dir(&cargo_dir);
+            }
             return RustCacheSetup {
                 enabled: false,
                 status: format!("error_exclude: {err}"),
                 wrapper: wrapper_str,
                 socket: socket_str,
+                policy: policy_str,
                 config_path: None,
                 exclude_path: None,
                 env_hints,
@@ -1324,20 +1440,13 @@ where
         }
     };
 
-    let cargo_dir_existed = cargo_dir.exists();
-    if let Err(err) = fs::create_dir_all(&cargo_dir) {
-        return RustCacheSetup {
-            enabled: false,
-            status: format!("error_mkdir: {err}"),
-            wrapper: wrapper_str,
-            socket: socket_str,
-            config_path: None,
-            exclude_path: Some(exclude_path.to_string_lossy().into_owned()),
-            env_hints,
-        };
-    }
-    let rendered = render_cargo_rust_cache_config(&wrapper_path, &socket_path);
-    if let Err(err) = fs::write(&config_toml, rendered) {
+    let rendered = render_cargo_rust_cache_config(&wrapper_path, &socket_path, &policy_path);
+    let write_res = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&config_toml)
+        .and_then(|mut f| f.write_all(rendered.as_bytes()));
+    if let Err(err) = write_res {
         if !cargo_dir_existed {
             let _ = fs::remove_dir(&cargo_dir);
         }
@@ -1346,6 +1455,7 @@ where
             status: format!("error_write: {err}"),
             wrapper: wrapper_str,
             socket: socket_str,
+            policy: policy_str,
             config_path: None,
             exclude_path: Some(exclude_path.to_string_lossy().into_owned()),
             env_hints,
@@ -1357,6 +1467,7 @@ where
         status: String::from("configured"),
         wrapper: wrapper_str,
         socket: socket_str,
+        policy: policy_str,
         config_path: Some(config_toml.to_string_lossy().into_owned()),
         exclude_path: Some(exclude_path.to_string_lossy().into_owned()),
         env_hints,
@@ -1492,6 +1603,10 @@ where
                     "note: rust_cache_status=skipped_existing_cargo_config (existing .cargo/config.toml preserved)"
                 );
             }
+        } else if rust_cache.status.starts_with("error_")
+            || rust_cache.status == "skipped_unsafe_cargo_dir"
+        {
+            let _ = writeln!(err, "warning: rust_cache_status={}", rust_cache.status);
         }
     }
     0
@@ -1735,12 +1850,22 @@ fn parse_new_args(args: &[&str]) -> Result<ParsedCli, String> {
     //   new <org/repo> <slug> [base_ref]
     //   new <slug> [--repo <org/repo>] [--base <ref>]
     let (repo, slug, base_ref) = if let Some(r) = repo_flag {
+        let max_pos = if base_flag.is_some() { 1 } else { 2 };
+        if positionals.len() > max_pos {
+            let extra = positionals.get(max_pos..).unwrap_or(&[]).join(" ");
+            return Err(format!("unexpected positional argument(s) for new: {extra}"));
+        }
         let Some(s) = positionals.first().cloned() else {
             return Err(String::from("new requires <slug>"));
         };
         let b = base_flag.or_else(|| positionals.get(1).cloned());
         (r, s, b)
     } else if positionals.len() >= 2 {
+        let max_pos = if base_flag.is_some() { 2 } else { 3 };
+        if positionals.len() > max_pos {
+            let extra = positionals.get(max_pos..).unwrap_or(&[]).join(" ");
+            return Err(format!("unexpected positional argument(s) for new: {extra}"));
+        }
         let r = positionals.first().cloned().unwrap_or_default();
         let s = positionals.get(1).cloned().unwrap_or_default();
         let b = base_flag.or_else(|| positionals.get(2).cloned());

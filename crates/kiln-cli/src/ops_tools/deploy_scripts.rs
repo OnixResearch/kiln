@@ -1197,35 +1197,58 @@ pub fn build_deploy_guard_confirm_script(require_guard: bool, include_header: bo
     format!("{}\n", lines.join("\n"))
 }
 
+fn strip_matching_quotes(s: &str) -> &str {
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        s.get(1..s.len().saturating_sub(1)).unwrap_or(s)
+    } else {
+        s
+    }
+}
+
 /// Parse the executable binary path from `systemctl show -p ExecStart --value <unit>`.
 ///
-/// Handles systemd's structured `{ path=/nix/store/.../bin/foo ; argv[]=... }` output
-/// as well as plain `/path/to/bin args...` strings with optional systemd prefix chars
-/// (`@`, `-`, `:`, `+`, `!`).
+/// Structured systemd entries are recognized ONLY when a trimmed line starts with `{`,
+/// anchored to its leading `{ path=<bin> ; ... }` header so `argv[]` flags such as
+/// `--config-path=...` or `--socket-path=...` never overwrite the binary path.
+/// Plain `ExecStart` lines strip leading systemd prefix characters (`@`, `-`, `:`, `+`, `!`)
+/// and surrounding single/double quotes.
 #[must_use]
 pub fn parse_systemd_exec_start_path(raw: &str) -> Option<String> {
     let mut found: Option<String> = None;
     for line in raw.lines() {
-        let mut rest = line.trim();
-        if rest.is_empty() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        if rest.contains("path=") {
-            while let Some(pos) = rest.find("path=") {
-                let after = rest.get(pos.saturating_add(5)..).unwrap_or("");
-                let end = after.find(';').unwrap_or(after.len());
-                let val = after.get(..end).unwrap_or("").trim();
+        if let Some(after_brace) = trimmed.strip_prefix('{') {
+            let after_ws = after_brace.trim_start();
+            if let Some(after_path) = after_ws.strip_prefix("path=") {
+                let end = after_path
+                    .find([';', '}'])
+                    .unwrap_or(after_path.len());
+                let raw_val = after_path.get(..end).unwrap_or("").trim();
+                let val = strip_matching_quotes(raw_val).trim();
                 if !val.is_empty() {
                     found = Some(val.to_owned());
                 }
-                rest = after.get(end..).unwrap_or("");
             }
-        } else if found.is_none()
-            && let Some(first) = rest.split_whitespace().next()
-        {
-            let stripped = first.trim_start_matches(['@', ':', '+', '!', '-']);
-            if !stripped.is_empty() {
-                found = Some(stripped.to_owned());
+        } else if found.is_none() {
+            let after_prefix = trimmed.trim_start_matches(['@', ':', '+', '!', '-']);
+            let tok = if let Some(rest) = after_prefix.strip_prefix('"') {
+                let end = rest.find('"').unwrap_or(rest.len());
+                rest.get(..end).unwrap_or(rest)
+            } else if let Some(rest) = after_prefix.strip_prefix('\'') {
+                let end = rest.find('\'').unwrap_or(rest.len());
+                rest.get(..end).unwrap_or(rest)
+            } else {
+                after_prefix.split_whitespace().next().unwrap_or("")
+            };
+            let cleaned = strip_matching_quotes(tok)
+                .trim_start_matches(['@', ':', '+', '!', '-']);
+            if !cleaned.is_empty() {
+                found = Some(cleaned.to_owned());
             }
         }
     }
@@ -1233,42 +1256,88 @@ pub fn parse_systemd_exec_start_path(raw: &str) -> Option<String> {
 }
 
 /// Build the post-switch live binary identity verification script for critical long-lived
-/// systemd units. For each active unit, verifies `readlink -f /proc/$MAINPID/exe` matches
-/// the resolved `ExecStart` binary path; on mismatch (the systemd auto-restart race),
-/// restarts the unit ONCE, waits up to `restart_timeout_secs` for active state, and
-/// fails closed (non-zero exit) if the mismatch persists.
+/// systemd units.
+///
+/// For each unit:
+/// - Queries `LoadState` and `ActiveState`: skips `not-found`/`inactive`/`deactivating`,
+///   waits boundedly for `activating`/`reloading`, and fails closed on `failed`.
+/// - Parses the unit's configured `ExecStart` binary path (anchored to `{ path=... ;`
+///   for structured output, never scanning `argv[]`) and resolves it with `readlink -e`.
+/// - Safely handles `#!` wrapper scripts (resolving `/nix/store/...` `exec` ELF target
+///   or warning and skipping instead of falsely triggering rollback).
+/// - Compares against `/proc/$MAINPID/exe` (explicitly reporting unreadable `/proc/<pid>/exe`
+///   such as EACCES in non-root `--smoke-only` runs).
+/// - On mismatch:
+///   - If `allow_restart` is `false` (`--smoke-only` read-only mode), fails closed without
+///     calling `systemctl restart`.
+///   - If `allow_restart` is `true` (post-switch deploy), restarts the unit ONCE, waits up
+///     to `restart_timeout_secs`, re-verifies live exe, and fails closed if mismatch persists.
 #[must_use]
 pub fn build_live_binary_identity_script(
     units: &[&str],
     restart_timeout_secs: u64,
+    allow_restart: bool,
     include_header: bool,
 ) -> String {
+    let allow_restart_flag = if allow_restart { "1" } else { "0" };
     let mut lines: Vec<String> = Vec::new();
     if include_header {
         lines.push(String::from("set -eu"));
     }
     lines.extend([
         String::from("PROC_ROOT=\"${ONIX_DEPLOY_PROC_ROOT:-/proc}\""),
+        format!("BIN_VERIFY_ALLOW_RESTART={allow_restart_flag}"),
         String::from("parse_exec_start_path() {"),
         String::from("  printf '%s\\n' \"$1\" | awk '"),
         String::from("    {"),
-        String::from("      rest = $0"),
-        String::from("      if (index(rest, \"path=\") > 0) {"),
-        String::from("        while (match(rest, /path=[^;]+/)) {"),
-        String::from("          val = substr(rest, RSTART + 5, RLENGTH - 5)"),
+        String::from("      line = $0"),
+        String::from("      sub(/^[[:space:]]+/, \"\", line)"),
+        String::from("      if (line == \"\") next"),
+        String::from("      if (substr(line, 1, 1) == \"{\") {"),
+        String::from("        if (match(line, /^\\{[[:space:]]*path=[^;\\}]+/)) {"),
+        String::from("          val = substr(line, RSTART, RLENGTH)"),
+        String::from("          sub(/^\\{[[:space:]]*path=/, \"\", val)"),
         String::from("          sub(/^[[:space:]]+/, \"\", val)"),
         String::from("          sub(/[[:space:]]+$/, \"\", val)"),
+        String::from("          if (length(val) >= 2 && ((substr(val, 1, 1) == \"\\\"\" && substr(val, length(val), 1) == \"\\\"\") || (substr(val, 1, 1) == \"\\047\" && substr(val, length(val), 1) == \"\\047\"))) {"),
+        String::from("            val = substr(val, 2, length(val) - 2)"),
+        String::from("          }"),
         String::from("          if (val != \"\") found = val"),
-        String::from("          rest = substr(rest, RSTART + RLENGTH)"),
         String::from("        }"),
-        String::from("      } else if ($1 != \"\" && found == \"\") {"),
-        String::from("        tok = $1"),
+        String::from("      } else if (found == \"\") {"),
+        String::from("        sub(/^[@:+!-]+/, \"\", line)"),
+        String::from("        if (substr(line, 1, 1) == \"\\\"\") {"),
+        String::from("          rest = substr(line, 2)"),
+        String::from("          q = index(rest, \"\\\"\")"),
+        String::from("          tok = (q > 0) ? substr(rest, 1, q - 1) : rest"),
+        String::from("        } else if (substr(line, 1, 1) == \"\\047\") {"),
+        String::from("          rest = substr(line, 2)"),
+        String::from("          q = index(rest, \"\\047\")"),
+        String::from("          tok = (q > 0) ? substr(rest, 1, q - 1) : rest"),
+        String::from("        } else {"),
+        String::from("          split(line, parts, /[[:space:]]+/)"),
+        String::from("          tok = parts[1]"),
+        String::from("        }"),
         String::from("        sub(/^[@:+!-]+/, \"\", tok)"),
         String::from("        if (tok != \"\") found = tok"),
         String::from("      }"),
         String::from("    }"),
         String::from("    END { if (found != \"\") print found }"),
         String::from("  '"),
+        String::from("}"),
+        String::from("read_proc_exe() {"),
+        String::from("  exe_link=\"${PROC_ROOT}/$1/exe\""),
+        String::from("  resolved=\"$(readlink -e -- \"$exe_link\" 2>/dev/null || true)\""),
+        String::from("  if [ -n \"$resolved\" ]; then"),
+        String::from("    printf '%s' \"$resolved\""),
+        String::from("    return 0"),
+        String::from("  fi"),
+        String::from("  raw_link=\"$(readlink -- \"$exe_link\" 2>/dev/null || true)\""),
+        String::from("  if [ -n \"$raw_link\" ]; then"),
+        String::from("    printf '%s' \"$raw_link\""),
+        String::from("    return 0"),
+        String::from("  fi"),
+        String::from("  return 1"),
         String::from("}"),
         String::from("verify_live_binary_unit() {"),
         String::from("  unit=\"$1\""),
@@ -1278,11 +1347,46 @@ pub fn build_live_binary_identity_script(
         String::from("  case \"$timeout_secs\" in"),
         format!("    ''|*[!0-9]*) timeout_secs={restart_timeout_secs} ;;"),
         String::from("  esac"),
-        String::from("  if ! systemctl is-active --quiet \"$unit\" 2>/dev/null; then"),
+        String::from("  if ! command -v systemctl >/dev/null 2>&1; then"),
         String::from("    return 0"),
         String::from("  fi"),
+        String::from("  state_waited=0"),
+        String::from("  while :; do"),
         String::from(
-            "  exec_raw=\"$(systemctl show -p ExecStart --value \"$unit\" 2>/dev/null || true)\"",
+            "    states=\"$(systemctl show -p LoadState -p ActiveState --value -- \"$unit\" 2>/dev/null || true)\"",
+        ),
+        String::from("    load_state=\"$(printf '%s\\n' \"$states\" | sed -n '1p')\""),
+        String::from("    active_state=\"$(printf '%s\\n' \"$states\" | sed -n '2p')\""),
+        String::from("    if [ -z \"$load_state\" ] && [ -z \"$active_state\" ]; then"),
+        String::from("      return 0"),
+        String::from("    fi"),
+        String::from("    case \"$load_state\" in"),
+        String::from("      not-found|masked) return 0 ;;"),
+        String::from("    esac"),
+        String::from("    case \"$active_state\" in"),
+        String::from("      inactive|deactivating) return 0 ;;"),
+        String::from("      failed)"),
+        String::from(
+            "        echo \"ERROR: binary-identity check failed for $unit: unit is in failed state\" >&2",
+        ),
+        String::from("        return 1"),
+        String::from("        ;;"),
+        String::from("      active) break ;;"),
+        String::from("      activating|reloading)"),
+        String::from("        if [ \"$state_waited\" -ge \"$timeout_secs\" ]; then"),
+        String::from(
+            "          echo \"ERROR: binary-identity check timed out after ${timeout_secs}s while $unit remained in state=${active_state}\" >&2",
+        ),
+        String::from("          return 1"),
+        String::from("        fi"),
+        String::from("        sleep 1"),
+        String::from("        state_waited=$((state_waited + 1))"),
+        String::from("        ;;"),
+        String::from("      *) return 0 ;;"),
+        String::from("    esac"),
+        String::from("  done"),
+        String::from(
+            "  exec_raw=\"$(systemctl show -p ExecStart --value -- \"$unit\" 2>/dev/null || true)\"",
         ),
         String::from("  expected_raw=\"$(parse_exec_start_path \"$exec_raw\")\""),
         String::from("  if [ -z \"$expected_raw\" ]; then"),
@@ -1291,11 +1395,59 @@ pub fn build_live_binary_identity_script(
         ),
         String::from("    return 0"),
         String::from("  fi"),
+        String::from("  expected_bin=\"$(readlink -e -- \"$expected_raw\" 2>/dev/null || true)\""),
+        String::from("  if [ -z \"$expected_bin\" ]; then"),
         String::from(
-            "  expected_bin=\"$(readlink -f \"$expected_raw\" 2>/dev/null || printf '%s' \"$expected_raw\")\"",
+            "    echo \"ERROR: binary-identity check failed for $unit: ExecStart path $expected_raw does not exist or cannot be resolved\" >&2",
         ),
+        String::from("    return 1"),
+        String::from("  fi"),
+        String::from("  first_two=\"$(dd if=\"$expected_bin\" bs=1 count=2 2>/dev/null || true)\""),
+        String::from("  if [ \"$first_two\" = \"#!\" ]; then"),
+        String::from("    exec_target=\"$(awk '"),
+        String::from("      /^[[:space:]]*exec[[:space:]]+/ {"),
+        String::from("        line = $0"),
+        String::from("        sub(/^[[:space:]]*exec[[:space:]]+/, \"\", line)"),
+        String::from("        while (line ~ /^-[a-zA-Z]/) {"),
+        String::from("          if (line ~ /^-a[[:space:]]+/) {"),
+        String::from("            sub(/^-a[[:space:]]+/, \"\", line)"),
+        String::from("            if (substr(line, 1, 1) == \"\\\"\") { sub(/^\"[^\"]*\"[[:space:]]*/, \"\", line) }"),
+        String::from("            else if (substr(line, 1, 1) == \"\\047\") { sub(/^\\047[^\\047]*\\047[[:space:]]*/, \"\", line) }"),
+        String::from("            else { sub(/^[^[:space:]]+[[:space:]]*/, \"\", line) }"),
+        String::from("          } else {"),
+        String::from("            sub(/^-[a-zA-Z]+[[:space:]]*/, \"\", line)"),
+        String::from("          }"),
+        String::from("        }"),
+        String::from("        if (substr(line, 1, 1) == \"\\\"\") {"),
+        String::from("          rest = substr(line, 2); q = index(rest, \"\\\"\"); tok = (q > 0) ? substr(rest, 1, q - 1) : rest"),
+        String::from("        } else if (substr(line, 1, 1) == \"\\047\") {"),
+        String::from("          rest = substr(line, 2); q = index(rest, \"\\047\"); tok = (q > 0) ? substr(rest, 1, q - 1) : rest"),
+        String::from("        } else {"),
+        String::from("          split(line, parts, /[[:space:]]+/); tok = parts[1]"),
+        String::from("        }"),
+        String::from("        if (tok ~ /^\\/nix\\/store\\//) target = tok"),
+        String::from("      }"),
+        String::from("      END { if (target != \"\") print target }"),
+        String::from("    ' \"$expected_bin\" 2>/dev/null || true)\""),
+        String::from("    resolved_target=\"\""),
+        String::from("    if [ -n \"$exec_target\" ]; then"),
+        String::from("      resolved_target=\"$(readlink -e -- \"$exec_target\" 2>/dev/null || true)\""),
+        String::from("    fi"),
+        String::from("    target_two=\"\""),
+        String::from("    if [ -n \"$resolved_target\" ]; then"),
+        String::from("      target_two=\"$(dd if=\"$resolved_target\" bs=1 count=2 2>/dev/null || true)\""),
+        String::from("    fi"),
+        String::from("    if [ -n \"$resolved_target\" ] && [ \"$target_two\" != \"#!\" ]; then"),
+        String::from("      expected_bin=\"$resolved_target\""),
+        String::from("    else"),
         String::from(
-            "  main_pid=\"$(systemctl show -p MainPID --value \"$unit\" 2>/dev/null || true)\"",
+            "      echo \"WARN binary-identity: $unit ExecStart ($expected_bin) is a #! wrapper script; skipping ELF exe comparison\" >&2",
+        ),
+        String::from("      return 0"),
+        String::from("    fi"),
+        String::from("  fi"),
+        String::from(
+            "  main_pid=\"$(systemctl show -p MainPID --value -- \"$unit\" 2>/dev/null || true)\"",
         ),
         String::from("  case \"$main_pid\" in"),
         String::from("    ''|0|*[!0-9]*)"),
@@ -1305,17 +1457,26 @@ pub fn build_live_binary_identity_script(
         String::from("      return 1"),
         String::from("      ;;"),
         String::from("  esac"),
+        String::from("  if ! live_bin=\"$(read_proc_exe \"$main_pid\")\"; then"),
         String::from(
-            "  live_bin=\"$(readlink -f \"${PROC_ROOT}/${main_pid}/exe\" 2>/dev/null || true)\"",
+            "    echo \"ERROR: binary-identity check cannot read ${PROC_ROOT}/${main_pid}/exe for $unit (insufficient permissions/EACCES or process exited)\" >&2",
         ),
+        String::from("    return 1"),
+        String::from("  fi"),
         String::from("  if [ \"$live_bin\" = \"$expected_bin\" ]; then"),
         String::from("    echo \"OK   live binary identity verified for $unit ($live_bin)\""),
         String::from("    return 0"),
         String::from("  fi"),
+        String::from("  if [ \"$BIN_VERIFY_ALLOW_RESTART\" != \"1\" ]; then"),
         String::from(
-            "  echo \"WARN binary-identity mismatch for $unit (pid=$main_pid): live=${live_bin:-unknown} expected=${expected_bin}; restarting $unit once\" >&2",
+            "    echo \"ERROR: binary-identity mismatch for $unit (pid=$main_pid): live=${live_bin} expected=${expected_bin} (read-only smoke mode; restart suppressed)\" >&2",
         ),
-        String::from("  if ! systemctl restart \"$unit\"; then"),
+        String::from("    return 1"),
+        String::from("  fi"),
+        String::from(
+            "  echo \"WARN binary-identity mismatch for $unit (pid=$main_pid): live=${live_bin} expected=${expected_bin}; restarting $unit once\" >&2",
+        ),
+        String::from("  if ! systemctl restart -- \"$unit\"; then"),
         String::from(
             "    echo \"ERROR: systemctl restart $unit failed during binary-identity recovery\" >&2",
         ),
@@ -1323,17 +1484,14 @@ pub fn build_live_binary_identity_script(
         String::from("  fi"),
         String::from("  waited=0"),
         String::from("  while [ \"$waited\" -le \"$timeout_secs\" ]; do"),
-        String::from("    if systemctl is-active --quiet \"$unit\" 2>/dev/null; then"),
+        String::from("    if systemctl is-active --quiet -- \"$unit\" 2>/dev/null; then"),
         String::from(
-            "      new_pid=\"$(systemctl show -p MainPID --value \"$unit\" 2>/dev/null || true)\"",
+            "      new_pid=\"$(systemctl show -p MainPID --value -- \"$unit\" 2>/dev/null || true)\"",
         ),
         String::from("      case \"$new_pid\" in"),
         String::from("        ''|0|*[!0-9]*) ;;"),
         String::from("        *)"),
-        String::from(
-            "          new_live=\"$(readlink -f \"${PROC_ROOT}/${new_pid}/exe\" 2>/dev/null || true)\"",
-        ),
-        String::from("          if [ -n \"$new_live\" ]; then"),
+        String::from("          if new_live=\"$(read_proc_exe \"$new_pid\")\"; then"),
         String::from("            if [ \"$new_live\" = \"$expected_bin\" ]; then"),
         String::from(
             "              echo \"OK   live binary identity verified for $unit after restart ($new_live)\"",
@@ -1371,11 +1529,13 @@ pub fn build_smoke_script(
     host: &str,
     ignore_failed: &[String],
     auto_confirm_guard: bool,
+    allow_restart: bool,
 ) -> String {
     let mut lines = vec![String::from("set -eu")];
     for bl in build_live_binary_identity_script(
         LIVE_BINARY_IDENTITY_UNITS,
         LIVE_BINARY_RESTART_TIMEOUT_SECS,
+        allow_restart,
         false,
     )
     .lines()
@@ -1559,8 +1719,39 @@ pub struct RaftClusterSnapshot {
     pub voters: Vec<String>,
     pub has_quorum: bool,
     pub leader_ready: bool,
+    pub control_plane_healthy: Option<bool>,
+    pub isolated: bool,
     pub apply_halted: Option<String>,
     pub per_host_health: BTreeMap<String, RaftHostHealth>,
+}
+
+/// Merge incoming host health into `map` using logical AND so an `unhealthy`
+/// verdict from any source is NEVER overwritten by a `healthy` verdict.
+fn merge_host_health(
+    map: &mut BTreeMap<String, RaftHostHealth>,
+    host: String,
+    incoming: RaftHostHealth,
+) {
+    match map.get_mut(&host) {
+        Some(existing) => {
+            let combined_healthy = existing.healthy && incoming.healthy;
+            let combined_detail = if combined_healthy {
+                None
+            } else {
+                match (existing.detail.take(), incoming.detail) {
+                    (Some(a), Some(b)) if a != b => Some(format!("{a}; {b}")),
+                    (Some(a), _) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => Some(String::from("unhealthy")),
+                }
+            };
+            existing.healthy = combined_healthy;
+            existing.detail = combined_detail;
+        }
+        None => {
+            map.insert(host, incoming);
+        }
+    }
 }
 
 /// Cluster role of a host inside a planned `--raft-rolling` sequence.
@@ -1617,15 +1808,23 @@ pub fn resolve_raft_target_hosts(
         }
     }
     if let Some(raw) = raft_hosts_raw {
+        let mut added_from_flag = 0usize;
         for part in raw.split(',') {
             let item = part.trim();
             if item.is_empty() {
                 continue;
             }
             let validated = validate_host(item)?;
+            added_from_flag = added_from_flag.saturating_add(1);
             if seen.insert(validated.clone()) {
                 targets.push(validated);
             }
+        }
+        if added_from_flag == 0 {
+            return Err(DeployError::new(
+                format!("invalid --raft-hosts {raw:?}: must specify at least one host"),
+                2,
+            ));
         }
     }
     Ok(targets)
@@ -1673,6 +1872,14 @@ pub fn parse_raft_cluster_snapshot(
     } else {
         true
     };
+    let control_plane_healthy = health_json
+        .pointer("/control_plane/healthy")
+        .or_else(|| health_json.get("healthy"))
+        .and_then(Value::as_bool);
+    let isolated = cluster
+        .get("isolated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let apply_halted = cluster
         .get("apply_halted")
         .and_then(Value::as_str)
@@ -1769,7 +1976,7 @@ pub fn parse_raft_cluster_snapshot(
                 }
                 _ => RaftHostHealth::unhealthy("invalid health entry"),
             };
-            per_host_health.insert(host.clone(), entry);
+            merge_host_health(&mut per_host_health, host.clone(), entry);
         }
     }
 
@@ -1812,29 +2019,27 @@ pub fn parse_raft_cluster_snapshot(
                     .map(ToOwned::to_owned)
                     .or_else(|| Some(String::from("unhealthy")))
             };
-            per_host_health.insert(name.to_owned(), RaftHostHealth { healthy: ok, detail });
+            merge_host_health(
+                &mut per_host_health,
+                name.to_owned(),
+                RaftHostHealth { healthy: ok, detail },
+            );
         }
     }
 
-    // 3. Record health of the reporting node itself if not already populated.
+    // 3. Merge health of the reporting node itself with logical AND (never overwriting
+    // an unhealthy verdict, and always propagating control_plane.healthy / isolated).
     if let Some(self_node) = cluster
         .get("node_id")
         .or_else(|| health_json.get("machine"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        && !per_host_health.contains_key(self_node)
     {
-        let cp_healthy = health_json
-            .pointer("/control_plane/healthy")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let isolated = cluster
-            .get("isolated")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let ok = cp_healthy && !isolated && apply_halted.is_none();
-        per_host_health.insert(
+        let cp_ok = control_plane_healthy != Some(false);
+        let ok = cp_ok && !isolated && apply_halted.is_none();
+        merge_host_health(
+            &mut per_host_health,
             self_node.to_owned(),
             RaftHostHealth {
                 healthy: ok,
@@ -1857,6 +2062,8 @@ pub fn parse_raft_cluster_snapshot(
         voters,
         has_quorum,
         leader_ready,
+        control_plane_healthy,
+        isolated,
         apply_halted,
         per_host_health,
     })
@@ -1866,6 +2073,18 @@ fn validate_raft_cluster_healthy(
     snapshot: &RaftClusterSnapshot,
     context: &str,
 ) -> Result<(String, Vec<String>), DeployError> {
+    if snapshot.control_plane_healthy == Some(false) {
+        return Err(DeployError::new(
+            format!("{context}: control plane reports unhealthy (control_plane.healthy=false)"),
+            1,
+        ));
+    }
+    if snapshot.isolated {
+        return Err(DeployError::new(
+            format!("{context}: Raft voter is isolated (cluster.isolated=true)"),
+            1,
+        ));
+    }
     if !snapshot.has_quorum {
         return Err(DeployError::new(
             format!("{context}: Raft cluster does not have quorum (has_quorum=false)"),
@@ -2463,7 +2682,7 @@ pub fn format_dry_run_plan(input: &DryRunPlanInput<'_>) -> String {
         lines.push(format!("{step_num}. smoke: skipped (--skip-smoke)"));
     } else {
         lines.push(format!("{step_num}. smoke via {ssh_cmd_str}:"));
-        for sline in build_smoke_script(input.host, &[], false).trim().lines() {
+        for sline in build_smoke_script(input.host, &[], false, true).trim().lines() {
             lines.push(format!("   {sline}"));
         }
         step_num = step_num.saturating_add(1);
