@@ -42,18 +42,11 @@ impl GitRefObserver {
     pub const fn new(git: std::path::PathBuf) -> Self {
         Self { git }
     }
-}
 
-impl RefObserver for GitRefObserver {
-    fn observe(
-        &self,
-        remote: &str,
-        ref_name: &str,
-        cancel: &std::sync::atomic::AtomicBool,
-    ) -> Result<Option<String>, String> {
+    fn build_ls_remote_child(&self, remote: &str, ref_name: &str) -> crate::exec::Child {
         let mut child = crate::exec::Child::new(
             &self.git,
-            std::path::Path::new("."),
+            std::path::Path::new("/"),
             LS_REMOTE_TIMEOUT_MS,
             LS_REMOTE_MAX_OUTPUT_BYTES,
         )
@@ -63,7 +56,19 @@ impl RefObserver for GitRefObserver {
                 child = child.env(key, value);
             }
         }
-        let finished = run_cancellable(child.args(["ls-remote", remote, ref_name]), cancel)?;
+        child.args(["ls-remote", remote, ref_name])
+    }
+}
+
+impl RefObserver for GitRefObserver {
+    fn observe(
+        &self,
+        remote: &str,
+        ref_name: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<String>, String> {
+        let child = self.build_ls_remote_child(remote, ref_name);
+        let finished = run_cancellable(child, cancel)?;
         if !finished.succeeded() {
             return Err(format!(
                 "git ls-remote failed: {}",
@@ -261,7 +266,7 @@ pub async fn run_poller(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_ls_remote;
+    use super::{GitRefObserver, RefObserver, parse_ls_remote};
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -280,5 +285,82 @@ mod tests {
     fn rejects_malformed_revisions() {
         assert!(parse_ls_remote("XYZ\trefs/heads/main\n", "refs/heads/main").is_err());
         assert!(parse_ls_remote("abc123\trefs/heads/main\n", "refs/heads/main").is_err());
+    }
+
+    #[test]
+    fn ls_remote_child_runs_in_root_cwd_to_avoid_transient_cwd_errors() {
+        let observer = GitRefObserver::new(std::path::PathBuf::from("git"));
+        let child = observer.build_ls_remote_child("https://example.invalid/repo.git", "refs/heads/main");
+        assert_eq!(child.current_dir, std::path::PathBuf::from("/"));
+        assert_eq!(
+            child.args,
+            vec![
+                std::ffi::OsString::from("ls-remote"),
+                std::ffi::OsString::from("https://example.invalid/repo.git"),
+                std::ffi::OsString::from("refs/heads/main"),
+            ]
+        );
+        assert!(
+            child.environment.iter().any(|(k, v)| {
+                k == std::ffi::OsStr::new("GIT_TERMINAL_PROMPT")
+                    && v == std::ffi::OsStr::new("0")
+            }),
+            "expected GIT_TERMINAL_PROMPT=0 in {:?}",
+            child.environment
+        );
+    }
+
+    #[test]
+    fn observe_reads_real_local_repo_using_root_cwd() -> Result<(), String> {
+        let unique = format!(
+            "kiln-observer-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&root).map_err(|err| format!("mkdir temp: {err}"))?;
+        let run_git = |args: &[&str]| -> Result<String, String> {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .output()
+                .map_err(|err| format!("spawn git {args:?}: {err}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "git {args:?} failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        };
+        let res = (|| -> Result<(), String> {
+            run_git(&["init", "--initial-branch=main"])?;
+            run_git(&["config", "user.email", "test@onix.invalid"])?;
+            run_git(&["config", "user.name", "Onix Test"])?;
+            std::fs::write(root.join("README.md"), "ok\n")
+                .map_err(|err| format!("write README: {err}"))?;
+            run_git(&["add", "README.md"])?;
+            run_git(&["commit", "-m", "initial"])?;
+            let head = run_git(&["rev-parse", "HEAD"])?;
+
+            let git_bin = std::env::var_os("PATH")
+                .into_iter()
+                .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+                .map(|dir| dir.join("git"))
+                .find(|candidate| candidate.is_file())
+                .ok_or_else(|| "git executable not found on PATH".to_owned())?;
+            let observer = GitRefObserver::new(git_bin);
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let observed = observer.observe(&root.to_string_lossy(), "refs/heads/main", &cancel)?;
+            assert_eq!(observed, Some(head));
+            let missing = observer.observe(&root.to_string_lossy(), "refs/heads/missing", &cancel)?;
+            assert_eq!(missing, None);
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&root);
+        res
     }
 }

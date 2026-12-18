@@ -395,3 +395,398 @@ fn integration_classification_apply_fail_closed_and_new() -> Result<(), String> 
     assert_ne!(rc_bad, 0);
     Ok(())
 }
+
+fn init_rust_repo(
+    tmp: &Path,
+    org: &str,
+    repo: &str,
+    existing_cargo_config: Option<&str>,
+) -> Result<(PathBuf, PathBuf), String> {
+    let (bare, clone_dir) = init_bare_and_clone(
+        tmp,
+        org,
+        repo,
+        Some(&format!("https://github.com/{org}/{repo}.git")),
+    )?;
+    fs::write(
+        clone_dir.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .map_err(|e| format!("write Cargo.toml: {e}"))?;
+    git_ok(&clone_dir, &["add", "Cargo.toml"])?;
+    if let Some(cfg) = existing_cargo_config {
+        let cargo_dir = clone_dir.join(".cargo");
+        fs::create_dir_all(&cargo_dir).map_err(|e| format!("mkdir .cargo: {e}"))?;
+        fs::write(cargo_dir.join("config.toml"), cfg)
+            .map_err(|e| format!("write existing .cargo/config.toml: {e}"))?;
+        git_ok(&clone_dir, &["add", ".cargo/config.toml"])?;
+    }
+    git_ok(&clone_dir, &["commit", "-m", "add cargo manifest"])?;
+    git_ok(&clone_dir, &["push", "origin", "main"])?;
+    Ok((bare, clone_dir))
+}
+
+#[test]
+fn new_subcommand_accepts_double_dash_separator_end_to_end() -> Result<(), String> {
+    let td = temp_dir("double-dash")?;
+    let tmp = &td.path;
+    let (_, _repo) = init_bare_and_clone(
+        tmp,
+        "OnixResearch",
+        "kiln",
+        Some("https://github.com/OnixResearch/kiln.git"),
+    )?;
+    let roots_dir = tmp.join("roots");
+    let wt_root = tmp.join("wt-root");
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let rc = run_with_io_and_env(
+        &[
+            String::from("new"),
+            String::from("--json"),
+            String::from("--worktree-root"),
+            wt_root.to_string_lossy().into_owned(),
+            String::from("--roots"),
+            roots_dir.to_string_lossy().into_owned(),
+            String::from("--"),
+            String::from("OnixResearch/kiln"),
+            String::from("dash-sep-wt"),
+            String::from("origin/main"),
+        ],
+        |_| None,
+        |_| None,
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(rc, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    let payload: Value =
+        serde_json::from_slice(&out).map_err(|e| format!("parse json output: {e}"))?;
+    assert_eq!(payload.get("status").and_then(Value::as_str), Some("created"));
+    assert_eq!(
+        payload.get("base_ref").and_then(Value::as_str),
+        Some("origin/main")
+    );
+    assert_eq!(
+        payload.get("rust_cache_status").and_then(Value::as_str),
+        Some("skipped_not_rust_repo")
+    );
+    let expected = wt_root.join("OnixResearch").join("kiln").join("dash-sep-wt");
+    assert!(expected.join(".git").is_file());
+    Ok(())
+}
+
+#[test]
+fn new_rust_repo_wires_mantle_rust_cache_cleanly_and_respects_opt_out() -> Result<(), String> {
+    let td = temp_dir("rust-cache")?;
+    let tmp = &td.path;
+    let (_, _rust_repo) = init_rust_repo(tmp, "OnixResearch", "demo-crate", None)?;
+    let roots_dir = tmp.join("roots");
+    let wt_root = tmp.join("wt-root");
+
+    // Fake wrapper binary + fake local daemon socket file.
+    let fake_wrapper = tmp.join("bin").join("mantle-rustc-wrapper");
+    if let Some(p) = fake_wrapper.parent() {
+        fs::create_dir_all(p).map_err(|e| format!("mkdir fake bin: {e}"))?;
+    }
+    fs::write(&fake_wrapper, "fake wrapper\n").map_err(|e| format!("write fake wrapper: {e}"))?;
+    let fake_sock = tmp.join("mantle-rust-cache.sock");
+    fs::write(&fake_sock, "").map_err(|e| format!("write fake sock: {e}"))?;
+
+    let env_lookup = |key: &str| match key {
+        "KILN_MANTLE_RUST_CACHE_SOCKET" => Some(fake_sock.as_os_str().to_owned()),
+        _ => None,
+    };
+    let which_lookup = |bin: &str| (bin == RUSTC_WRAPPER_BIN).then(|| fake_wrapper.clone());
+
+    // 1. Default behavior: configures `.cargo/config.toml`, excludes it, and keeps `git status` 100% clean.
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let rc = run_with_io_and_env(
+        &[
+            String::from("new"),
+            String::from("OnixResearch/demo-crate"),
+            String::from("with-cache"),
+            String::from("origin/main"),
+            String::from("--worktree-root"),
+            wt_root.to_string_lossy().into_owned(),
+            String::from("--roots"),
+            roots_dir.to_string_lossy().into_owned(),
+            String::from("--json"),
+        ],
+        env_lookup,
+        which_lookup,
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(rc, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    let payload: Value = serde_json::from_slice(&out).map_err(|e| format!("parse json: {e}"))?;
+    let wt_path = wt_root
+        .join("OnixResearch")
+        .join("demo-crate")
+        .join("with-cache");
+    let cargo_cfg = wt_path.join(".cargo").join("config.toml");
+    assert!(cargo_cfg.is_file(), "expected .cargo/config.toml to be written");
+
+    let cfg_text = fs::read_to_string(&cargo_cfg).map_err(|e| format!("read cargo config: {e}"))?;
+    assert!(cfg_text.contains("[build]"));
+    assert!(cfg_text.contains(&format!(
+        "rustc-wrapper = \"{}\"",
+        fake_wrapper.to_string_lossy()
+    )));
+    assert!(cfg_text.contains("[env]"));
+    assert!(cfg_text.contains(&format!(
+        "MANTLE_RUST_CACHE_SOCK = \"{}\"",
+        fake_sock.to_string_lossy()
+    )));
+
+    // Critical invariant: `git status --porcelain=v1 -uall` MUST stay 100% clean!
+    let status_out = git_ok(&wt_path, &["status", "--porcelain=v1", "-uall"])?;
+    assert!(
+        status_out.is_empty(),
+        "expected completely clean git status after wiring rust cache, got: {status_out:?}"
+    );
+
+    assert_eq!(
+        payload.get("rust_cache_status").and_then(Value::as_str),
+        Some("configured")
+    );
+    let rc_obj = payload
+        .get("rust_cache")
+        .and_then(Value::as_object)
+        .ok_or_else(|| String::from("missing rust_cache object"))?;
+    assert_eq!(rc_obj.get("enabled").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        rc_obj.get("status").and_then(Value::as_str),
+        Some("configured")
+    );
+    assert_eq!(
+        rc_obj.get("wrapper").and_then(Value::as_str),
+        Some(fake_wrapper.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        rc_obj.get("socket").and_then(Value::as_str),
+        Some(fake_sock.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        rc_obj.get("config_path").and_then(Value::as_str),
+        Some(cargo_cfg.to_string_lossy().as_ref())
+    );
+
+    // Creating a second worktree must NOT duplicate the exclude entry.
+    let mut out2 = Vec::new();
+    let mut err2 = Vec::new();
+    let rc2 = run_with_io_and_env(
+        &[
+            String::from("new"),
+            String::from("OnixResearch/demo-crate"),
+            String::from("with-cache-2"),
+            String::from("origin/main"),
+            String::from("--worktree-root"),
+            wt_root.to_string_lossy().into_owned(),
+            String::from("--roots"),
+            roots_dir.to_string_lossy().into_owned(),
+            String::from("--json"),
+        ],
+        env_lookup,
+        which_lookup,
+        &mut out2,
+        &mut err2,
+    );
+    assert_eq!(rc2, 0, "stderr: {}", String::from_utf8_lossy(&err2));
+    let exclude_path_str = rc_obj
+        .get("exclude_path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| String::from("missing exclude_path"))?;
+    let exclude_text =
+        fs::read_to_string(exclude_path_str).map_err(|e| format!("read exclude file: {e}"))?;
+    assert_eq!(
+        exclude_text
+            .lines()
+            .filter(|l| l.trim() == "/.cargo/config.toml")
+            .count(),
+        1,
+        "exclude entry must not be duplicated"
+    );
+
+    // 2. Opt-out via `--no-rust-cache` must NOT create `.cargo/config.toml`.
+    let mut out_no = Vec::new();
+    let mut err_no = Vec::new();
+    let rc_no = run_with_io_and_env(
+        &[
+            String::from("new"),
+            String::from("OnixResearch/demo-crate"),
+            String::from("no-cache"),
+            String::from("origin/main"),
+            String::from("--no-rust-cache"),
+            String::from("--worktree-root"),
+            wt_root.to_string_lossy().into_owned(),
+            String::from("--roots"),
+            roots_dir.to_string_lossy().into_owned(),
+            String::from("--json"),
+        ],
+        env_lookup,
+        which_lookup,
+        &mut out_no,
+        &mut err_no,
+    );
+    assert_eq!(rc_no, 0, "stderr: {}", String::from_utf8_lossy(&err_no));
+    let payload_no: Value =
+        serde_json::from_slice(&out_no).map_err(|e| format!("parse no-cache json: {e}"))?;
+    assert_eq!(
+        payload_no.get("rust_cache_status").and_then(Value::as_str),
+        Some("disabled_by_flag")
+    );
+    assert_eq!(
+        payload_no.pointer("/rust_cache/enabled").and_then(Value::as_bool),
+        Some(false)
+    );
+    let no_cache_wt = wt_root
+        .join("OnixResearch")
+        .join("demo-crate")
+        .join("no-cache");
+    assert!(!no_cache_wt.join(".cargo").join("config.toml").exists());
+    Ok(())
+}
+
+#[test]
+fn new_rust_repo_preserves_existing_cargo_config_and_emits_env_hints() -> Result<(), String> {
+    let td = temp_dir("existing-cargo-cfg")?;
+    let tmp = &td.path;
+    let tracked_cfg = "[build]\njobs = 4\n";
+    let (_, _rust_repo) = init_rust_repo(tmp, "OnixResearch", "has-cfg", Some(tracked_cfg))?;
+    let roots_dir = tmp.join("roots");
+    let wt_root = tmp.join("wt-root");
+
+    let fake_wrapper = tmp.join("mantle-rustc-wrapper");
+    fs::write(&fake_wrapper, "fake\n").map_err(|e| format!("write wrapper: {e}"))?;
+    let fake_sock = tmp.join("daemon.sock");
+    fs::write(&fake_sock, "").map_err(|e| format!("write sock: {e}"))?;
+
+    let env_lookup = |key: &str| match key {
+        "MANTLE_RUST_CACHE_SOCK" => Some(fake_sock.as_os_str().to_owned()),
+        _ => None,
+    };
+    let which_lookup = |bin: &str| (bin == RUSTC_WRAPPER_BIN).then(|| fake_wrapper.clone());
+
+    // JSON mode
+    let mut out_json = Vec::new();
+    let mut err_json = Vec::new();
+    let rc_json = run_with_io_and_env(
+        &[
+            String::from("new"),
+            String::from("OnixResearch/has-cfg"),
+            String::from("keep-cfg-json"),
+            String::from("origin/main"),
+            String::from("--worktree-root"),
+            wt_root.to_string_lossy().into_owned(),
+            String::from("--roots"),
+            roots_dir.to_string_lossy().into_owned(),
+            String::from("--json"),
+        ],
+        env_lookup,
+        which_lookup,
+        &mut out_json,
+        &mut err_json,
+    );
+    assert_eq!(rc_json, 0, "stderr: {}", String::from_utf8_lossy(&err_json));
+    let wt_json = wt_root
+        .join("OnixResearch")
+        .join("has-cfg")
+        .join("keep-cfg-json");
+    let preserved = fs::read_to_string(wt_json.join(".cargo").join("config.toml"))
+        .map_err(|e| format!("read preserved config: {e}"))?;
+    assert_eq!(preserved, tracked_cfg, "tracked .cargo/config.toml must not be overwritten");
+    assert!(git_ok(&wt_json, &["status", "--porcelain=v1", "-uall"])?.is_empty());
+
+    let payload: Value =
+        serde_json::from_slice(&out_json).map_err(|e| format!("parse json: {e}"))?;
+    assert_eq!(
+        payload.get("rust_cache_status").and_then(Value::as_str),
+        Some("skipped_existing_cargo_config")
+    );
+    assert_eq!(
+        payload.pointer("/rust_cache/enabled").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        payload
+            .pointer("/rust_cache/env_hints/RUSTC_WRAPPER")
+            .and_then(Value::as_str),
+        Some(fake_wrapper.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        payload
+            .pointer("/rust_cache/env_hints/MANTLE_RUST_CACHE_SOCK")
+            .and_then(Value::as_str),
+        Some(fake_sock.to_string_lossy().as_ref())
+    );
+
+    // Human mode emits worktree path on stdout and export hint on stderr
+    let mut out_human = Vec::new();
+    let mut err_human = Vec::new();
+    let rc_human = run_with_io_and_env(
+        &[
+            String::from("new"),
+            String::from("OnixResearch/has-cfg"),
+            String::from("keep-cfg-human"),
+            String::from("origin/main"),
+            String::from("--worktree-root"),
+            wt_root.to_string_lossy().into_owned(),
+            String::from("--roots"),
+            roots_dir.to_string_lossy().into_owned(),
+        ],
+        env_lookup,
+        which_lookup,
+        &mut out_human,
+        &mut err_human,
+    );
+    assert_eq!(rc_human, 0);
+    let wt_human = wt_root
+        .join("OnixResearch")
+        .join("has-cfg")
+        .join("keep-cfg-human");
+    assert_eq!(
+        String::from_utf8_lossy(&out_human).trim(),
+        wt_human.to_string_lossy()
+    );
+    let err_str = String::from_utf8_lossy(&err_human);
+    assert!(err_str.contains("skipped_existing_cargo_config"));
+    assert!(err_str.contains("RUSTC_WRAPPER="));
+    assert!(err_str.contains("MANTLE_RUST_CACHE_SOCK="));
+    Ok(())
+}
+
+#[test]
+fn detect_rust_cache_prefers_kiln_env_then_mantle_env() -> Result<(), String> {
+    let td = temp_dir("detect-precedence")?;
+    let sock_a = td.path.join("a.sock");
+    let sock_b = td.path.join("b.sock");
+    fs::write(&sock_a, "").map_err(|e| format!("write a.sock: {e}"))?;
+    fs::write(&sock_b, "").map_err(|e| format!("write b.sock: {e}"))?;
+    let wrapper = td.path.join("mantle-rustc-wrapper");
+
+    let det_both = detect_rust_cache_with(
+        |k| match k {
+            "KILN_MANTLE_RUST_CACHE_SOCKET" => Some(sock_a.as_os_str().to_owned()),
+            "MANTLE_RUST_CACHE_SOCK" => Some(sock_b.as_os_str().to_owned()),
+            _ => None,
+        },
+        |_| Some(wrapper.clone()),
+    );
+    assert_eq!(det_both.socket, Some(sock_a));
+    assert_eq!(det_both.wrapper, Some(wrapper.clone()));
+
+    // Missing KILN socket falls through to existing MANTLE socket.
+    let missing = td.path.join("missing.sock");
+    let det_fallback = detect_rust_cache_with(
+        |k| match k {
+            "KILN_MANTLE_RUST_CACHE_SOCKET" => Some(missing.as_os_str().to_owned()),
+            "MANTLE_RUST_CACHE_SOCK" => Some(sock_b.as_os_str().to_owned()),
+            _ => None,
+        },
+        |_| Some(wrapper.clone()),
+    );
+    assert_eq!(det_fallback.socket, Some(sock_b));
+    Ok(())
+}

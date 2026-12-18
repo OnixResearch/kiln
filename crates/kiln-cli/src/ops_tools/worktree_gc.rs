@@ -14,9 +14,11 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::common::{expand_tilde, resolve_path_lossy};
+use super::common::{expand_tilde, resolve_path_lossy, shell_quote, which_on_path};
 
 pub const DEFAULT_ROOTS: &[&str] = &["~/git/onix-core", "~/git/OnixResearch"];
+pub const DEFAULT_RUST_CACHE_SOCKET: &str = "/run/mantle-rust-cache/daemon.sock";
+pub const RUSTC_WRAPPER_BIN: &str = "mantle-rustc-wrapper";
 
 /// Resolve the user's home directory from `$HOME`.
 #[must_use]
@@ -1065,6 +1067,302 @@ fn infer_repo_from_cwd() -> Option<String> {
     None
 }
 
+/// Detected local `mantle-rust-cache` wrapper binary and daemon socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RustCacheDetection {
+    pub wrapper: Option<PathBuf>,
+    pub socket: Option<PathBuf>,
+}
+
+/// Structured result of automatic LAN Rust compiler cache setup for a new worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RustCacheSetup {
+    pub enabled: bool,
+    pub status: String,
+    pub wrapper: Option<String>,
+    pub socket: Option<String>,
+    pub config_path: Option<String>,
+    pub exclude_path: Option<String>,
+    pub env_hints: BTreeMap<String, String>,
+}
+
+impl RustCacheSetup {
+    fn inactive(status: impl Into<String>, wrapper: Option<String>, socket: Option<String>) -> Self {
+        Self {
+            enabled: false,
+            status: status.into(),
+            wrapper,
+            socket,
+            config_path: None,
+            exclude_path: None,
+            env_hints: BTreeMap::new(),
+        }
+    }
+
+    /// Format exportable shell environment hints when `env_hints` is populated.
+    #[must_use]
+    pub fn export_hint_command(&self) -> Option<String> {
+        if self.env_hints.is_empty() {
+            return None;
+        }
+        let assignments: Vec<String> = self
+            .env_hints
+            .iter()
+            .map(|(k, v)| format!("{k}={}", shell_quote(v)))
+            .collect();
+        Some(format!("export {}", assignments.join(" ")))
+    }
+}
+
+/// Detect `mantle-rustc-wrapper` and an active local `mantle-rust-cache` socket
+/// using injectable env and `PATH` lookup hooks for deterministic testing.
+#[must_use]
+pub fn detect_rust_cache_with<E, W>(get_env: E, which_fn: W) -> RustCacheDetection
+where
+    E: Fn(&str) -> Option<std::ffi::OsString>,
+    W: Fn(&str) -> Option<PathBuf>,
+{
+    let wrapper = which_fn(RUSTC_WRAPPER_BIN);
+    let env_candidates: Vec<PathBuf> = [
+        get_env("KILN_MANTLE_RUST_CACHE_SOCKET"),
+        get_env("MANTLE_RUST_CACHE_SOCK"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|v| !v.is_empty())
+    .map(PathBuf::from)
+    .collect();
+    let socket = if env_candidates.is_empty() {
+        let default_sock = PathBuf::from(DEFAULT_RUST_CACHE_SOCKET);
+        default_sock.exists().then_some(default_sock)
+    } else {
+        env_candidates.into_iter().find(|p| p.exists())
+    };
+    RustCacheDetection { wrapper, socket }
+}
+
+/// Detect `mantle-rustc-wrapper` on `PATH` and an active local `mantle-rust-cache` socket.
+#[must_use]
+pub fn detect_rust_cache() -> RustCacheDetection {
+    detect_rust_cache_with(|k| env::var_os(k), which_on_path)
+}
+
+fn format_toml_basic_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().saturating_add(2));
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Render minimal `.cargo/config.toml` wiring `mantle-rustc-wrapper` and `MANTLE_RUST_CACHE_SOCK`.
+#[must_use]
+pub fn render_cargo_rust_cache_config(wrapper: &Path, socket: &Path) -> String {
+    let wrapper_str = format_toml_basic_string(&wrapper.to_string_lossy());
+    let socket_str = format_toml_basic_string(&socket.to_string_lossy());
+    format!(
+        "# Auto-configured by onix-worktree-gc new for local mantle-rust-cache.\n\
+         # Excluded via git info/exclude so working tree status remains clean.\n\
+         [build]\n\
+         rustc-wrapper = {wrapper_str}\n\n\
+         [env]\n\
+         MANTLE_RUST_CACHE_SOCK = {socket_str}\n"
+    )
+}
+
+fn ensure_git_info_exclude_entry(worktree_path: &Path, entry: &str) -> Result<PathBuf, String> {
+    let res = run_git(worktree_path, &["rev-parse", "--git-path", "info/exclude"]);
+    if res.code != 0 {
+        let detail = if res.stderr.trim().is_empty() {
+            format!("git rev-parse --git-path info/exclude exited {}", res.code)
+        } else {
+            res.stderr.trim().to_owned()
+        };
+        return Err(detail);
+    }
+    let raw_exclude = res.stdout.trim();
+    if raw_exclude.is_empty() {
+        return Err(String::from(
+            "git rev-parse --git-path info/exclude returned empty path",
+        ));
+    }
+    let candidate = PathBuf::from(raw_exclude);
+    let exclude_path = if candidate.is_absolute() {
+        candidate
+    } else {
+        worktree_path.join(candidate)
+    };
+    if let Some(parent) = exclude_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create exclude parent directory {}: {e}",
+                parent.display()
+            )
+        })?;
+    }
+    let existing = match fs::read_to_string(&exclude_path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => {
+            return Err(format!(
+                "failed to read git exclude file {}: {err}",
+                exclude_path.display()
+            ));
+        }
+    };
+    let trimmed_entry = entry.trim();
+    let alt_entry = trimmed_entry.trim_start_matches('/');
+    let already_present = existing.lines().any(|line| {
+        let l = line.trim();
+        l == trimmed_entry || l == alt_entry
+    });
+    if !already_present {
+        let mut updated = existing;
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(trimmed_entry);
+        updated.push('\n');
+        fs::write(&exclude_path, updated).map_err(|e| {
+            format!(
+                "failed to update git exclude file {}: {e}",
+                exclude_path.display()
+            )
+        })?;
+    }
+    Ok(resolve_path_lossy(&exclude_path))
+}
+
+/// Configure local LAN Rust compiler cache inside a newly created worktree
+/// without dirtying `git status` or overwriting any existing `.cargo/config.toml`.
+pub fn configure_worktree_rust_cache_with<E, W>(
+    worktree_path: &Path,
+    no_rust_cache: bool,
+    get_env: E,
+    which_fn: W,
+) -> RustCacheSetup
+where
+    E: Fn(&str) -> Option<std::ffi::OsString>,
+    W: Fn(&str) -> Option<PathBuf>,
+{
+    if no_rust_cache {
+        return RustCacheSetup::inactive("disabled_by_flag", None, None);
+    }
+    if !worktree_path.join("Cargo.toml").is_file() {
+        return RustCacheSetup::inactive("skipped_not_rust_repo", None, None);
+    }
+
+    let detected = detect_rust_cache_with(get_env, which_fn);
+    let wrapper_str = detected
+        .wrapper
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    let socket_str = detected
+        .socket
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    let (Some(wrapper_path), Some(socket_path)) = (detected.wrapper, detected.socket) else {
+        let status = match (wrapper_str.is_some(), socket_str.is_some()) {
+            (false, false) => "skipped_unavailable",
+            (false, true) => "skipped_missing_wrapper",
+            (true, false) => "skipped_missing_socket",
+            (true, true) => "skipped_unavailable",
+        };
+        return RustCacheSetup::inactive(status, wrapper_str, socket_str);
+    };
+
+    let mut env_hints = BTreeMap::new();
+    if let Some(ref w) = wrapper_str {
+        env_hints.insert(String::from("RUSTC_WRAPPER"), w.clone());
+    }
+    if let Some(ref s) = socket_str {
+        env_hints.insert(String::from("MANTLE_RUST_CACHE_SOCK"), s.clone());
+    }
+
+    let cargo_dir = worktree_path.join(".cargo");
+    let config_toml = cargo_dir.join("config.toml");
+    let legacy_config = cargo_dir.join("config");
+    if config_toml.exists() || legacy_config.exists() {
+        let existing_path = if config_toml.exists() {
+            config_toml
+        } else {
+            legacy_config
+        };
+        return RustCacheSetup {
+            enabled: false,
+            status: String::from("skipped_existing_cargo_config"),
+            wrapper: wrapper_str,
+            socket: socket_str,
+            config_path: Some(existing_path.to_string_lossy().into_owned()),
+            exclude_path: None,
+            env_hints,
+        };
+    }
+
+    // Add exclude entry before writing `.cargo/config.toml` so git status never sees it untracked.
+    let exclude_path = match ensure_git_info_exclude_entry(worktree_path, "/.cargo/config.toml") {
+        Ok(p) => p,
+        Err(err) => {
+            return RustCacheSetup {
+                enabled: false,
+                status: format!("error_exclude: {err}"),
+                wrapper: wrapper_str,
+                socket: socket_str,
+                config_path: None,
+                exclude_path: None,
+                env_hints,
+            };
+        }
+    };
+
+    let cargo_dir_existed = cargo_dir.exists();
+    if let Err(err) = fs::create_dir_all(&cargo_dir) {
+        return RustCacheSetup {
+            enabled: false,
+            status: format!("error_mkdir: {err}"),
+            wrapper: wrapper_str,
+            socket: socket_str,
+            config_path: None,
+            exclude_path: Some(exclude_path.to_string_lossy().into_owned()),
+            env_hints,
+        };
+    }
+    let rendered = render_cargo_rust_cache_config(&wrapper_path, &socket_path);
+    if let Err(err) = fs::write(&config_toml, rendered) {
+        if !cargo_dir_existed {
+            let _ = fs::remove_dir(&cargo_dir);
+        }
+        return RustCacheSetup {
+            enabled: false,
+            status: format!("error_write: {err}"),
+            wrapper: wrapper_str,
+            socket: socket_str,
+            config_path: None,
+            exclude_path: Some(exclude_path.to_string_lossy().into_owned()),
+            env_hints,
+        };
+    }
+
+    RustCacheSetup {
+        enabled: true,
+        status: String::from("configured"),
+        wrapper: wrapper_str,
+        socket: socket_str,
+        config_path: Some(config_toml.to_string_lossy().into_owned()),
+        exclude_path: Some(exclude_path.to_string_lossy().into_owned()),
+        env_hints,
+    }
+}
+
 /// Arguments for creating a new ephemeral worktree via `onix-worktree-gc new`.
 #[derive(Debug, Clone)]
 pub struct NewWorktreeArgs<'a> {
@@ -1074,10 +1372,26 @@ pub struct NewWorktreeArgs<'a> {
     pub worktree_root: Option<&'a str>,
     pub roots: &'a [PathBuf],
     pub json_output: bool,
+    pub no_rust_cache: bool,
 }
 
 /// Create a clean ephemeral worktree at `<worktree_root>/<org>/<repo>/<slug>`.
 pub fn cmd_new(opts: &NewWorktreeArgs<'_>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    cmd_new_with(opts, |k| env::var_os(k), which_on_path, out, err)
+}
+
+/// Create a clean ephemeral worktree with injectable environment and PATH lookups for testing.
+pub fn cmd_new_with<E, W>(
+    opts: &NewWorktreeArgs<'_>,
+    get_env: E,
+    which_fn: W,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32
+where
+    E: Fn(&str) -> Option<std::ffi::OsString>,
+    W: Fn(&str) -> Option<PathBuf>,
+{
     let (org, repo, clean_slug) = match validate_new_args(opts.repo_arg, opts.slug) {
         Ok(parts) => parts,
         Err(msg) => {
@@ -1103,8 +1417,8 @@ pub fn cmd_new(opts: &NewWorktreeArgs<'_>, out: &mut dyn Write, err: &mut dyn Wr
         .worktree_root
         .map(ToOwned::to_owned)
         .or_else(|| {
-            env::var("ONIX_WORKTREE_ROOT")
-                .ok()
+            get_env("ONIX_WORKTREE_ROOT")
+                .map(|v| v.to_string_lossy().into_owned())
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or_else(|| String::from(DEFAULT_WORKTREE_ROOT));
@@ -1149,18 +1463,36 @@ pub fn cmd_new(opts: &NewWorktreeArgs<'_>, out: &mut dyn Write, err: &mut dyn Wr
         return 1;
     }
 
+    let rust_cache =
+        configure_worktree_rust_cache_with(&dest, opts.no_rust_cache, &get_env, &which_fn);
+
     if opts.json_output {
         let payload = serde_json::json!({
             "status": "created",
             "canonical_repo": canonical.to_string_lossy(),
             "worktree_path": dest.to_string_lossy(),
             "base_ref": git_ref,
+            "rust_cache_status": rust_cache.status,
+            "rust_cache": rust_cache,
         });
         if let Ok(text) = serde_json::to_string_pretty(&payload) {
             let _ = writeln!(out, "{text}");
         }
     } else {
         let _ = writeln!(out, "{}", dest.display());
+        if rust_cache.status == "skipped_existing_cargo_config" {
+            if let Some(hint) = rust_cache.export_hint_command() {
+                let _ = writeln!(
+                    err,
+                    "note: rust_cache_status=skipped_existing_cargo_config (existing .cargo/config.toml preserved); to use LAN cache run: {hint}"
+                );
+            } else {
+                let _ = writeln!(
+                    err,
+                    "note: rust_cache_status=skipped_existing_cargo_config (existing .cargo/config.toml preserved)"
+                );
+            }
+        }
     }
     0
 }
@@ -1182,6 +1514,7 @@ enum ParsedCli {
         worktree_root: Option<String>,
         roots: Vec<PathBuf>,
         json: bool,
+        no_rust_cache: bool,
     },
 }
 
@@ -1191,9 +1524,10 @@ usage: onix-worktree-gc [scan|new] [OPTIONS]
 Subcommands:
   scan [--apply] [--json] [--roots DIR... | --root DIR] [--claims-url URL] [--ignore-claims]
       Audit (dry-run by default) and optionally prune safe worktrees.
-  new <org/repo> <slug> [base_ref] [--worktree-root DIR] [--roots DIR...] [--json]
-  new <slug> [--repo <org/repo>] [--base REF] [--root DIR] [--roots DIR...] [--json]
+  new <org/repo> <slug> [base_ref] [--worktree-root DIR] [--roots DIR...] [--no-rust-cache] [--json]
+  new <slug> [--repo <org/repo>] [--base REF] [--root DIR] [--roots DIR...] [--no-rust-cache] [--json]
       Create an ephemeral worktree under $ONIX_WORKTREE_ROOT/<org>/<repo>/<slug>.
+      Auto-wires mantle-rustc-wrapper + mantle-rust-cache in Rust repos without dirtying git status.
 ";
 
 fn default_roots_vec() -> Vec<PathBuf> {
@@ -1313,6 +1647,7 @@ fn parse_new_args(args: &[&str]) -> Result<ParsedCli, String> {
     let mut worktree_root: Option<String> = None;
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut json = false;
+    let mut no_rust_cache = false;
     let mut positionals: Vec<String> = Vec::new();
     let mut idx = 0usize;
 
@@ -1321,6 +1656,10 @@ fn parse_new_args(args: &[&str]) -> Result<ParsedCli, String> {
             "-h" | "--help" => return Ok(ParsedCli::Help(String::from(HELP_TEXT))),
             "--json" => {
                 json = true;
+                idx = idx.saturating_add(1);
+            }
+            "--no-rust-cache" => {
+                no_rust_cache = true;
                 idx = idx.saturating_add(1);
             }
             "--repo" => {
@@ -1358,6 +1697,12 @@ fn parse_new_args(args: &[&str]) -> Result<ParsedCli, String> {
                 if added == 0 {
                     return Err(String::from("--roots requires at least one path"));
                 }
+            }
+            "--" => {
+                if let Some(rest) = args.get(idx.saturating_add(1)..) {
+                    positionals.extend(rest.iter().map(|val| (*val).to_owned()));
+                }
+                break;
             }
             other => {
                 if let Some(val) = other.strip_prefix("--repo=") {
@@ -1418,11 +1763,27 @@ fn parse_new_args(args: &[&str]) -> Result<ParsedCli, String> {
         worktree_root,
         roots,
         json,
+        no_rust_cache,
     })
 }
 
 /// Entrypoint testable with explicit args and output streams.
 pub fn run_with_io(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    run_with_io_and_env(argv, |k| env::var_os(k), which_on_path, out, err)
+}
+
+/// Entrypoint testable with explicit args, injectable env/PATH lookups, and output streams.
+pub fn run_with_io_and_env<E, W>(
+    argv: &[String],
+    get_env: E,
+    which_fn: W,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32
+where
+    E: Fn(&str) -> Option<std::ffi::OsString>,
+    W: Fn(&str) -> Option<PathBuf>,
+{
     let parsed = match parse_cli(argv) {
         Ok(p) => p,
         Err(msg) => {
@@ -1443,7 +1804,8 @@ pub fn run_with_io(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) ->
             worktree_root,
             roots,
             json,
-        } => cmd_new(
+            no_rust_cache,
+        } => cmd_new_with(
             &NewWorktreeArgs {
                 repo_arg: &repo,
                 slug: &slug,
@@ -1451,7 +1813,10 @@ pub fn run_with_io(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) ->
                 worktree_root: worktree_root.as_deref(),
                 roots: &roots,
                 json_output: json,
+                no_rust_cache,
             },
+            get_env,
+            which_fn,
             out,
             err,
         ),
@@ -1542,5 +1907,39 @@ mod portable_path_tests {
                 PathBuf::from("/srv/repos/OnixResearch"),
             ]
         );
+    }
+
+    #[test]
+    fn parse_new_args_accepts_double_dash_separator() -> Result<(), String> {
+        let parsed = parse_new_args(&[
+            "--json",
+            "--no-rust-cache",
+            "--worktree-root",
+            "/tmp/wt",
+            "--",
+            "onixcomputer/onix-core",
+            "speculative-abc",
+            "cad5e819",
+        ]);
+        match parsed {
+            Ok(ParsedCli::New {
+                repo,
+                slug,
+                base_ref,
+                worktree_root,
+                json,
+                no_rust_cache,
+                ..
+            }) => {
+                assert_eq!(repo, "onixcomputer/onix-core");
+                assert_eq!(slug, "speculative-abc");
+                assert_eq!(base_ref.as_deref(), Some("cad5e819"));
+                assert_eq!(worktree_root.as_deref(), Some("/tmp/wt"));
+                assert!(json);
+                assert!(no_rust_cache);
+                Ok(())
+            }
+            other => Err(format!("expected ParsedCli::New, got {other:?}")),
+        }
     }
 }

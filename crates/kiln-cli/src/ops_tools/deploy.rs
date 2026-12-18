@@ -23,18 +23,19 @@ pub use super::deploy_cli::{
 };
 use super::deploy_scripts::{
     DeployError, DeployReceiptInput, DryRunPlanInput, HTTP_TIMEOUT_SECS, MAX_AGENT_FIELD_BYTES,
-    OSC_7501_APP, SWITCH_PARTIAL_FAILURE_EXIT_CODE, build_canary_slo_script,
+    OSC_7501_APP, RaftClusterSnapshot, SWITCH_PARTIAL_FAILURE_EXIT_CODE, build_canary_slo_script,
     build_clan_update_cmd, build_deploy_guard_confirm_script, build_deploy_receipt,
     build_kiln_microvm_gate_cmd, build_microvm_gate_cmd, build_nix_build_cmd, build_nix_copy_cmd,
     build_onix_deploy_cmd, build_onix_prev_gen_script, build_onix_session_restart_lint_script,
     build_post_switch_status_script, build_prev_gen_script, build_rollback_script,
     build_rollback_timer_arm_script, build_rollback_timer_disarm_script,
     build_session_restart_lint_script, build_smoke_script, build_ssh_command, build_switch_script,
-    encode_osc7501, evaluate_switch_exit_4, format_dry_run_plan, make_deploy_id,
-    onix_inventory_path, parse_gen_and_failed_units, parse_switch_warning_failed_units,
-    resolve_fleet_canary_targets, rollback_unit_name, ssh_destination, validate_host,
-    validate_lease_minutes, validate_rollback_timer_secs, validate_session, validate_slo_url,
-    write_deploy_receipt,
+    check_raft_rolling_step_gate, encode_osc7501, evaluate_switch_exit_4, format_dry_run_plan,
+    format_raft_rolling_dry_run_plan, make_deploy_id, onix_inventory_path,
+    parse_gen_and_failed_units, parse_raft_cluster_snapshot, parse_switch_warning_failed_units,
+    plan_raft_rolling_deploy, resolve_fleet_canary_targets, resolve_raft_target_hosts,
+    rollback_unit_name, ssh_destination, validate_host, validate_lease_minutes,
+    validate_rollback_timer_secs, validate_session, validate_slo_url, write_deploy_receipt,
 };
 
 fn emit_osc(err: &mut dyn Write, enabled: bool, state: &str, msg: &str) {
@@ -119,6 +120,8 @@ pub struct DeployEnv<'a> {
     pub which_fn: &'a dyn Fn(&str) -> Option<PathBuf>,
     pub renew_interval_seconds: Option<f64>,
     pub renew_retry_seconds: Option<f64>,
+    pub raft_gate_attempts: Option<usize>,
+    pub raft_gate_delay_ms: Option<u64>,
 }
 
 impl std::fmt::Debug for DeployEnv<'_> {
@@ -129,8 +132,354 @@ impl std::fmt::Debug for DeployEnv<'_> {
             .field("stderr_is_tty", &self.stderr_is_tty)
             .field("renew_interval_seconds", &self.renew_interval_seconds)
             .field("renew_retry_seconds", &self.renew_retry_seconds)
+            .field("raft_gate_attempts", &self.raft_gate_attempts)
+            .field("raft_gate_delay_ms", &self.raft_gate_delay_ms)
             .finish()
     }
+}
+
+const DEFAULT_RAFT_GATE_ATTEMPTS: usize = 15;
+const DEFAULT_RAFT_GATE_DELAY_MS: u64 = 2_000;
+
+fn http_get_json_optional(url: &str, timeout: Duration) -> Result<Option<serde_json::Value>, DeployError> {
+    let agent = ureq::AgentBuilder::new().timeout(timeout).build();
+    match agent.get(url).set("Accept", "application/json").call() {
+        Ok(resp) => {
+            let status = resp.status();
+            let text = resp.into_string().map_err(|e| {
+                DeployError::new(format!("failed reading response from {url}: {e}"), 1)
+            })?;
+            if !(200..300).contains(&status) {
+                return Err(DeployError::new(
+                    format!("GET {url} returned HTTP {status}"),
+                    1,
+                ));
+            }
+            let val: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+                DeployError::new(format!("invalid JSON from {url}: {e}"), 1)
+            })?;
+            Ok(Some(val))
+        }
+        Err(ureq::Error::Status(404, _)) => Ok(None),
+        Err(ureq::Error::Status(code, _)) => Err(DeployError::new(
+            format!("GET {url} returned HTTP {code}"),
+            1,
+        )),
+        Err(ureq::Error::Transport(err)) => Err(DeployError::new(
+            format!("cannot reach Kiln control plane endpoint {url}: {err}"),
+            1,
+        )),
+    }
+}
+
+fn fetch_raft_cluster_snapshot(claims_url: &str) -> Result<RaftClusterSnapshot, DeployError> {
+    let base = claims_url.trim_end_matches('/');
+    let timeout = Duration::from_secs(HTTP_TIMEOUT_SECS);
+    let health_url = format!("{base}/v1/health");
+    let health_json = match http_get_json_optional(&health_url, timeout)? {
+        Some(v) => v,
+        None => {
+            let status_url = format!("{base}/v1/status");
+            http_get_json_optional(&status_url, timeout)?.ok_or_else(|| {
+                DeployError::new(
+                    format!("Kiln Raft topology endpoints {health_url} and {status_url} returned HTTP 404"),
+                    1,
+                )
+            })?
+        }
+    };
+    let machines_url = format!("{base}/v1/machines");
+    let machines_json = http_get_json_optional(&machines_url, timeout)?;
+    parse_raft_cluster_snapshot(&health_json, machines_json.as_ref())
+}
+
+fn wait_for_raft_rolling_step_gate(
+    claims_url: &str,
+    completed_host: &str,
+    denv: &DeployEnv<'_>,
+) -> Result<RaftClusterSnapshot, DeployError> {
+    let max_attempts = denv
+        .raft_gate_attempts
+        .unwrap_or(DEFAULT_RAFT_GATE_ATTEMPTS)
+        .max(1);
+    let delay_ms = denv.raft_gate_delay_ms.unwrap_or(DEFAULT_RAFT_GATE_DELAY_MS);
+    let mut last_err = DeployError::new(
+        format!("raft-rolling post-step gate did not complete for {completed_host}"),
+        1,
+    );
+    for attempt in 0..max_attempts {
+        match fetch_raft_cluster_snapshot(claims_url)
+            .and_then(|snap| check_raft_rolling_step_gate(completed_host, &snap).map(|()| snap))
+        {
+            Ok(snap) => return Ok(snap),
+            Err(err) => {
+                last_err = err;
+                if attempt.saturating_add(1) < max_attempts && delay_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn build_single_host_forwarded_argv(
+    args: &DeployArgs,
+    target_host: &str,
+    step_session: &str,
+    lease_minutes: i64,
+    rollback_timer_secs: u64,
+    include_ssh_target: bool,
+) -> Vec<String> {
+    let mut step_argv = vec![
+        target_host.to_owned(),
+        String::from("--repo"),
+        args.repo.clone(),
+        String::from("--lease-minutes"),
+        lease_minutes.to_string(),
+        String::from("--claims-url"),
+        args.claims_url.clone(),
+        String::from("--session"),
+        step_session.to_owned(),
+        String::from("--backend"),
+        args.backend.clone(),
+        String::from("--clan-bin"),
+        args.clan_bin.clone(),
+        String::from("--onix-bin"),
+        args.onix_bin.clone(),
+    ];
+    if include_ssh_target && let Some(ref target) = args.ssh_target {
+        step_argv.push(String::from("--ssh-target"));
+        step_argv.push(target.clone());
+    }
+    if args.remote_builders {
+        step_argv.push(String::from("--remote-builders"));
+    }
+    if args.allow_dirty {
+        step_argv.push(String::from("--allow-dirty"));
+    }
+    if args.allow_branch {
+        step_argv.push(String::from("--allow-branch"));
+    }
+    if args.no_claim {
+        step_argv.push(String::from("--no-claim"));
+    }
+    if args.no_pause {
+        step_argv.push(String::from("--no-pause"));
+    }
+    if args.skip_smoke {
+        step_argv.push(String::from("--skip-smoke"));
+    }
+    if args.confirm_guard {
+        step_argv.push(String::from("--confirm-guard"));
+    }
+    if args.require_deploy_guard {
+        step_argv.push(String::from("--require-deploy-guard"));
+    }
+    if args.require_fence {
+        step_argv.push(String::from("--require-fence"));
+    }
+    if args.osc7501 {
+        step_argv.push(String::from("--osc7501"));
+    }
+    if args.microvm_gate {
+        step_argv.push(String::from("--microvm-gate"));
+    }
+    if let Some(ref gate_cmd) = args.microvm_gate_cmd {
+        step_argv.push(String::from("--microvm-gate-cmd"));
+        step_argv.push(gate_cmd.clone());
+    }
+    if let Some(ref url) = args.slo_url {
+        step_argv.push(String::from("--slo-url"));
+        step_argv.push(url.clone());
+    }
+    if args.allow_session_restart {
+        step_argv.push(String::from("--allow-session-restart"));
+    }
+    step_argv.push(String::from("--rollback-timer-secs"));
+    step_argv.push(rollback_timer_secs.to_string());
+    step_argv.push(String::from("--receipt-dir"));
+    step_argv.push(args.receipt_dir.clone());
+    step_argv
+}
+
+fn execute_raft_rolling(
+    args: &DeployArgs,
+    osc_enabled: bool,
+    runner: &mut dyn CommandRunner,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    denv: &DeployEnv<'_>,
+) -> i32 {
+    let validated = (|| -> Result<(String, i64, u64, Vec<String>), DeployError> {
+        let s = validate_session(&args.session)?;
+        let l = validate_lease_minutes(args.lease_minutes)?;
+        let rts = validate_rollback_timer_secs(args.rollback_timer_secs)?;
+        if args.fleet_canary {
+            return Err(DeployError::new(
+                "--raft-rolling cannot be combined with --fleet-canary",
+                2,
+            ));
+        }
+        if args.smoke_only {
+            return Err(DeployError::new(
+                "--raft-rolling cannot be combined with --smoke-only",
+                2,
+            ));
+        }
+        if args.check {
+            return Err(DeployError::new(
+                "--raft-rolling cannot be combined with --check",
+                2,
+            ));
+        }
+        if args.require_fence && args.no_claim {
+            return Err(DeployError::new(
+                "--require-fence cannot be combined with --no-claim",
+                2,
+            ));
+        }
+        if args.microvm_gate && args.microvm_gate_cmd.is_some() {
+            return Err(DeployError::new(
+                "--microvm-gate cannot be combined with --microvm-gate-cmd",
+                2,
+            ));
+        }
+        if let Some(u) = args.slo_url.as_deref() {
+            let _ = validate_slo_url(u)?;
+        }
+        let targets = resolve_raft_target_hosts(&args.host, args.raft_hosts.as_deref())?;
+        Ok((s, l, rts, targets))
+    })();
+
+    let (session, lease_minutes, rollback_timer_secs, target_hosts) = match validated {
+        Ok(v) => v,
+        Err(exc) => {
+            let _ = writeln!(err, "ERROR: {exc}");
+            let _ = err.flush();
+            emit_osc(err, osc_enabled, "error", &exc.message);
+            return exc.exit_code;
+        }
+    };
+
+    let preflight = match run_preflight(&args.repo, args.allow_dirty, args.allow_branch, runner) {
+        Ok(p) => p,
+        Err(exc) => {
+            let _ = writeln!(err, "ERROR: {exc}");
+            let _ = err.flush();
+            emit_osc(err, osc_enabled, "error", &exc.message);
+            return exc.exit_code;
+        }
+    };
+
+    let clan_resolved = (denv.which_fn)(&args.clan_bin);
+    let effective_backend = if args.backend == "onix" {
+        "onix"
+    } else if args.backend == "clan" || (args.backend == "auto" && clan_resolved.is_some()) {
+        "clan"
+    } else {
+        "raw"
+    };
+
+    let initial_snapshot = match fetch_raft_cluster_snapshot(&args.claims_url) {
+        Ok(s) => s,
+        Err(exc) => {
+            let _ = writeln!(err, "ERROR: {exc}");
+            let _ = err.flush();
+            emit_osc(err, osc_enabled, "error", &exc.message);
+            return exc.exit_code;
+        }
+    };
+
+    let plan = match plan_raft_rolling_deploy(&target_hosts, &initial_snapshot) {
+        Ok(p) => p,
+        Err(exc) => {
+            let _ = writeln!(err, "ERROR: {exc}");
+            let _ = err.flush();
+            emit_osc(err, osc_enabled, "error", &exc.message);
+            return exc.exit_code;
+        }
+    };
+
+    if plan.steps.len() > 1 && args.ssh_target.is_some() {
+        let msg = "--ssh-target cannot be used with multi-host --raft-rolling";
+        let _ = writeln!(err, "ERROR: {msg}");
+        let _ = err.flush();
+        emit_osc(err, osc_enabled, "error", msg);
+        return 2;
+    }
+
+    if args.dry_run {
+        let rendered = format_raft_rolling_dry_run_plan(
+            &plan,
+            &preflight,
+            &args.claims_url,
+            effective_backend,
+        );
+        let _ = out.write_all(rendered.as_bytes());
+        let _ = out.flush();
+        return 0;
+    }
+
+    let total_steps = plan.steps.len();
+    for (idx, step) in plan.steps.iter().enumerate() {
+        let step_num = idx.saturating_add(1);
+        let _ = writeln!(
+            out,
+            "RAFT_ROLLING_STEP {step_num}/{total_steps} host={} role={}",
+            step.host,
+            step.role.as_str()
+        );
+        let _ = out.flush();
+        let raw_step_session = format!("{session}-{}", step.host);
+        let step_session = raw_step_session
+            .get(..MAX_AGENT_FIELD_BYTES)
+            .unwrap_or(&raw_step_session);
+        let step_argv = build_single_host_forwarded_argv(
+            args,
+            &step.host,
+            step_session,
+            lease_minutes,
+            rollback_timer_secs,
+            total_steps == 1,
+        );
+        let step_rc = run_with_env(&step_argv, runner, out, err, denv);
+        if step_rc != 0 {
+            let msg = format!(
+                "raft-rolling halted on {} [role={}] (exit {step_rc})",
+                step.host,
+                step.role.as_str()
+            );
+            let _ = writeln!(err, "ERROR: {msg}");
+            let _ = err.flush();
+            emit_osc(err, osc_enabled, "error", &msg);
+            return step_rc;
+        }
+
+        match wait_for_raft_rolling_step_gate(&args.claims_url, &step.host, denv) {
+            Ok(post_snap) => {
+                let post_leader = post_snap.leader.as_deref().unwrap_or("unknown");
+                let _ = writeln!(
+                    out,
+                    "RAFT_ROLLING_GATE_PASSED host={} has_quorum=true leader={post_leader}",
+                    step.host
+                );
+                let _ = out.flush();
+            }
+            Err(exc) => {
+                let _ = writeln!(err, "ERROR: {exc}");
+                let _ = err.flush();
+                emit_osc(err, osc_enabled, "error", &exc.message);
+                return exc.exit_code;
+            }
+        }
+    }
+
+    let order: Vec<&str> = plan.steps.iter().map(|s| s.host.as_str()).collect();
+    let _ = writeln!(out, "RAFT_ROLLING_COMPLETE order={}", order.join(","));
+    let _ = out.flush();
+    emit_osc(err, osc_enabled, "done", "raft-rolling deploy complete");
+    0
 }
 
 #[derive(Debug)]
@@ -166,6 +515,10 @@ pub fn run_with_env(
     };
 
     let osc_enabled = args.osc7501 || denv.stderr_is_tty;
+
+    if args.raft_rolling {
+        return execute_raft_rolling(&args, osc_enabled, runner, out, err, denv);
+    }
 
     let (host, session, lease_minutes, rollback_timer_secs, slo_url, fleet_canary_targets) =
         match (|| {
@@ -1466,6 +1819,8 @@ pub fn main_entry() -> ExitCode {
         which_fn: &which_on_path,
         renew_interval_seconds: None,
         renew_retry_seconds: None,
+        raft_gate_attempts: None,
+        raft_gate_delay_ms: None,
     };
     let code = run_with_env(&args, &mut runner, &mut stdout, &mut stderr, &denv);
     ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1))

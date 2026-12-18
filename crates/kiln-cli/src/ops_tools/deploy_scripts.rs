@@ -61,6 +61,14 @@ pub const OSC_7501_MAX_MSG_DECODED: usize = 2048;
 
 pub const SWITCH_PARTIAL_FAILURE_EXIT_CODE: i32 = 4;
 pub const CRITICAL_UNIT_PREFIXES: &[&str] = &["kiln-", "mantle-"];
+/// Critical long-lived units whose live process binary (`/proc/$MAINPID/exe`)
+/// is verified against systemd's configured `ExecStart` after switch.
+pub const LIVE_BINARY_IDENTITY_UNITS: &[&str] = &[
+    "kiln-fleet.service",
+    "aspen-vault.service",
+    "onix-creds-agent.service",
+];
+pub const LIVE_BINARY_RESTART_TIMEOUT_SECS: u64 = 30;
 pub const DEPLOY_RECEIPT_SCHEMA: &str = "kiln.deploy-receipt.v1";
 pub const DEFAULT_RECEIPT_DIR: &str = "~/.local/state/kiln-deploy/receipts";
 pub const DEFAULT_ROLLBACK_TIMER_SECS: u64 = 180;
@@ -1189,6 +1197,175 @@ pub fn build_deploy_guard_confirm_script(require_guard: bool, include_header: bo
     format!("{}\n", lines.join("\n"))
 }
 
+/// Parse the executable binary path from `systemctl show -p ExecStart --value <unit>`.
+///
+/// Handles systemd's structured `{ path=/nix/store/.../bin/foo ; argv[]=... }` output
+/// as well as plain `/path/to/bin args...` strings with optional systemd prefix chars
+/// (`@`, `-`, `:`, `+`, `!`).
+#[must_use]
+pub fn parse_systemd_exec_start_path(raw: &str) -> Option<String> {
+    let mut found: Option<String> = None;
+    for line in raw.lines() {
+        let mut rest = line.trim();
+        if rest.is_empty() {
+            continue;
+        }
+        if rest.contains("path=") {
+            while let Some(pos) = rest.find("path=") {
+                let after = rest.get(pos.saturating_add(5)..).unwrap_or("");
+                let end = after.find(';').unwrap_or(after.len());
+                let val = after.get(..end).unwrap_or("").trim();
+                if !val.is_empty() {
+                    found = Some(val.to_owned());
+                }
+                rest = after.get(end..).unwrap_or("");
+            }
+        } else if found.is_none()
+            && let Some(first) = rest.split_whitespace().next()
+        {
+            let stripped = first.trim_start_matches(['@', ':', '+', '!', '-']);
+            if !stripped.is_empty() {
+                found = Some(stripped.to_owned());
+            }
+        }
+    }
+    found
+}
+
+/// Build the post-switch live binary identity verification script for critical long-lived
+/// systemd units. For each active unit, verifies `readlink -f /proc/$MAINPID/exe` matches
+/// the resolved `ExecStart` binary path; on mismatch (the systemd auto-restart race),
+/// restarts the unit ONCE, waits up to `restart_timeout_secs` for active state, and
+/// fails closed (non-zero exit) if the mismatch persists.
+#[must_use]
+pub fn build_live_binary_identity_script(
+    units: &[&str],
+    restart_timeout_secs: u64,
+    include_header: bool,
+) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    if include_header {
+        lines.push(String::from("set -eu"));
+    }
+    lines.extend([
+        String::from("PROC_ROOT=\"${ONIX_DEPLOY_PROC_ROOT:-/proc}\""),
+        String::from("parse_exec_start_path() {"),
+        String::from("  printf '%s\\n' \"$1\" | awk '"),
+        String::from("    {"),
+        String::from("      rest = $0"),
+        String::from("      if (index(rest, \"path=\") > 0) {"),
+        String::from("        while (match(rest, /path=[^;]+/)) {"),
+        String::from("          val = substr(rest, RSTART + 5, RLENGTH - 5)"),
+        String::from("          sub(/^[[:space:]]+/, \"\", val)"),
+        String::from("          sub(/[[:space:]]+$/, \"\", val)"),
+        String::from("          if (val != \"\") found = val"),
+        String::from("          rest = substr(rest, RSTART + RLENGTH)"),
+        String::from("        }"),
+        String::from("      } else if ($1 != \"\" && found == \"\") {"),
+        String::from("        tok = $1"),
+        String::from("        sub(/^[@:+!-]+/, \"\", tok)"),
+        String::from("        if (tok != \"\") found = tok"),
+        String::from("      }"),
+        String::from("    }"),
+        String::from("    END { if (found != \"\") print found }"),
+        String::from("  '"),
+        String::from("}"),
+        String::from("verify_live_binary_unit() {"),
+        String::from("  unit=\"$1\""),
+        format!(
+            "  timeout_secs=\"${{ONIX_DEPLOY_BIN_VERIFY_TIMEOUT_SECS:-{restart_timeout_secs}}}\""
+        ),
+        String::from("  case \"$timeout_secs\" in"),
+        format!("    ''|*[!0-9]*) timeout_secs={restart_timeout_secs} ;;"),
+        String::from("  esac"),
+        String::from("  if ! systemctl is-active --quiet \"$unit\" 2>/dev/null; then"),
+        String::from("    return 0"),
+        String::from("  fi"),
+        String::from(
+            "  exec_raw=\"$(systemctl show -p ExecStart --value \"$unit\" 2>/dev/null || true)\"",
+        ),
+        String::from("  expected_raw=\"$(parse_exec_start_path \"$exec_raw\")\""),
+        String::from("  if [ -z \"$expected_raw\" ]; then"),
+        String::from(
+            "    echo \"WARN binary-identity: $unit is active but ExecStart path could not be parsed\" >&2",
+        ),
+        String::from("    return 0"),
+        String::from("  fi"),
+        String::from(
+            "  expected_bin=\"$(readlink -f \"$expected_raw\" 2>/dev/null || printf '%s' \"$expected_raw\")\"",
+        ),
+        String::from(
+            "  main_pid=\"$(systemctl show -p MainPID --value \"$unit\" 2>/dev/null || true)\"",
+        ),
+        String::from("  case \"$main_pid\" in"),
+        String::from("    ''|0|*[!0-9]*)"),
+        String::from(
+            "      echo \"ERROR: binary-identity check failed for $unit: active unit has invalid MainPID=${main_pid:-none}\" >&2",
+        ),
+        String::from("      return 1"),
+        String::from("      ;;"),
+        String::from("  esac"),
+        String::from(
+            "  live_bin=\"$(readlink -f \"${PROC_ROOT}/${main_pid}/exe\" 2>/dev/null || true)\"",
+        ),
+        String::from("  if [ \"$live_bin\" = \"$expected_bin\" ]; then"),
+        String::from("    echo \"OK   live binary identity verified for $unit ($live_bin)\""),
+        String::from("    return 0"),
+        String::from("  fi"),
+        String::from(
+            "  echo \"WARN binary-identity mismatch for $unit (pid=$main_pid): live=${live_bin:-unknown} expected=${expected_bin}; restarting $unit once\" >&2",
+        ),
+        String::from("  if ! systemctl restart \"$unit\"; then"),
+        String::from(
+            "    echo \"ERROR: systemctl restart $unit failed during binary-identity recovery\" >&2",
+        ),
+        String::from("    return 1"),
+        String::from("  fi"),
+        String::from("  waited=0"),
+        String::from("  while [ \"$waited\" -le \"$timeout_secs\" ]; do"),
+        String::from("    if systemctl is-active --quiet \"$unit\" 2>/dev/null; then"),
+        String::from(
+            "      new_pid=\"$(systemctl show -p MainPID --value \"$unit\" 2>/dev/null || true)\"",
+        ),
+        String::from("      case \"$new_pid\" in"),
+        String::from("        ''|0|*[!0-9]*) ;;"),
+        String::from("        *)"),
+        String::from(
+            "          new_live=\"$(readlink -f \"${PROC_ROOT}/${new_pid}/exe\" 2>/dev/null || true)\"",
+        ),
+        String::from("          if [ -n \"$new_live\" ]; then"),
+        String::from("            if [ \"$new_live\" = \"$expected_bin\" ]; then"),
+        String::from(
+            "              echo \"OK   live binary identity verified for $unit after restart ($new_live)\"",
+        ),
+        String::from("              return 0"),
+        String::from("            fi"),
+        String::from(
+            "            echo \"ERROR: binary-identity mismatch persisted for $unit after restart (pid=$new_pid): live=$new_live expected=$expected_bin\" >&2",
+        ),
+        String::from("            return 1"),
+        String::from("          fi"),
+        String::from("          ;;"),
+        String::from("      esac"),
+        String::from("    fi"),
+        String::from("    if [ \"$waited\" -ge \"$timeout_secs\" ]; then"),
+        String::from("      break"),
+        String::from("    fi"),
+        String::from("    sleep 1"),
+        String::from("    waited=$((waited + 1))"),
+        String::from("  done"),
+        String::from(
+            "  echo \"ERROR: binary-identity check timed out after ${timeout_secs}s waiting for $unit to become active with expected binary ($expected_bin)\" >&2",
+        ),
+        String::from("  return 1"),
+        String::from("}"),
+    ]);
+    for unit in units {
+        lines.push(format!("verify_live_binary_unit {}", shell_quote(unit)));
+    }
+    format!("{}\n", lines.join("\n"))
+}
+
 #[must_use]
 pub fn build_smoke_script(
     host: &str,
@@ -1196,6 +1373,15 @@ pub fn build_smoke_script(
     auto_confirm_guard: bool,
 ) -> String {
     let mut lines = vec![String::from("set -eu")];
+    for bl in build_live_binary_identity_script(
+        LIVE_BINARY_IDENTITY_UNITS,
+        LIVE_BINARY_RESTART_TIMEOUT_SECS,
+        false,
+    )
+    .lines()
+    {
+        lines.push(bl.to_owned());
+    }
     if host == "britton-desktop" {
         lines.extend(
             [
@@ -1337,6 +1523,579 @@ pub fn resolve_fleet_canary_targets(
     } else {
         Ok(Vec::new())
     }
+}
+
+/// Health state of a host/voter observed from the Kiln Fleet control plane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RaftHostHealth {
+    pub healthy: bool,
+    pub detail: Option<String>,
+}
+
+impl RaftHostHealth {
+    #[must_use]
+    pub fn healthy() -> Self {
+        Self {
+            healthy: true,
+            detail: None,
+        }
+    }
+
+    #[must_use]
+    pub fn unhealthy(detail: impl Into<String>) -> Self {
+        Self {
+            healthy: false,
+            detail: Some(detail.into()),
+        }
+    }
+}
+
+/// Pure snapshot of Raft cluster topology and voter health used to plan or gate
+/// `--raft-rolling` deployments without network/SSH dependencies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RaftClusterSnapshot {
+    pub leader: Option<String>,
+    pub ambiguous_leaders: Vec<String>,
+    pub voters: Vec<String>,
+    pub has_quorum: bool,
+    pub leader_ready: bool,
+    pub apply_halted: Option<String>,
+    pub per_host_health: BTreeMap<String, RaftHostHealth>,
+}
+
+/// Cluster role of a host inside a planned `--raft-rolling` sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RaftRollRole {
+    Follower,
+    NonVoter,
+    Leader,
+}
+
+impl RaftRollRole {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Follower => "follower",
+            Self::NonVoter => "non-voter",
+            Self::Leader => "leader",
+        }
+    }
+}
+
+/// One ordered host step inside a `--raft-rolling` rollout plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RaftRollStep {
+    pub host: String,
+    pub role: RaftRollRole,
+}
+
+/// Validated, deterministic followers-first, leader-last rolling deployment plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RaftRollingPlan {
+    pub leader: String,
+    pub voters: Vec<String>,
+    pub steps: Vec<RaftRollStep>,
+}
+
+/// Resolve optional explicit target hosts from positional `<host>` and `--raft-hosts CSV`.
+///
+/// Special placeholder names (`""`, `"all"`, `"cluster"`, `"raft"`) are treated as
+/// "select all voters from Raft cluster topology" when `--raft-hosts` is omitted.
+pub fn resolve_raft_target_hosts(
+    primary_host: &str,
+    raft_hosts_raw: Option<&str>,
+) -> Result<Vec<String>, DeployError> {
+    let mut seen = BTreeSet::new();
+    let mut targets = Vec::new();
+    let trimmed_primary = primary_host.trim();
+    if !trimmed_primary.is_empty()
+        && !matches!(trimmed_primary, "all" | "cluster" | "raft")
+    {
+        let validated = validate_host(trimmed_primary)?;
+        if seen.insert(validated.clone()) {
+            targets.push(validated);
+        }
+    }
+    if let Some(raw) = raft_hosts_raw {
+        for part in raw.split(',') {
+            let item = part.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let validated = validate_host(item)?;
+            if seen.insert(validated.clone()) {
+                targets.push(validated);
+            }
+        }
+    }
+    Ok(targets)
+}
+
+/// Parse Kiln Fleet `/v1/health` (or `/v1/status`) plus optional `/v1/machines` JSON
+/// into a [`RaftClusterSnapshot`].
+pub fn parse_raft_cluster_snapshot(
+    health_json: &Value,
+    machines_json: Option<&Value>,
+) -> Result<RaftClusterSnapshot, DeployError> {
+    let cluster = health_json
+        .pointer("/control_plane/cluster")
+        .or_else(|| health_json.get("cluster"))
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            DeployError::new(
+                "cannot parse Raft cluster topology: missing 'control_plane.cluster' or 'cluster' object",
+                1,
+            )
+        })?;
+
+    if cluster.get("enabled").and_then(Value::as_bool) == Some(false) {
+        return Err(DeployError::new(
+            "refusing --raft-rolling: Raft cluster mode is disabled on control plane",
+            1,
+        ));
+    }
+
+    let role = cluster
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let has_quorum = cluster
+        .get("has_quorum")
+        .or_else(|| cluster.get("quorum"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let leader_ready = if role == "leader" {
+        cluster
+            .get("leader_ready")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    } else {
+        true
+    };
+    let apply_halted = cluster
+        .get("apply_halted")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let mut leader = cluster
+        .get("leader_id")
+        .or_else(|| cluster.get("leader"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if leader.is_none() && role == "leader" {
+        leader = cluster
+            .get("node_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+    }
+
+    let ambiguous_leaders: Vec<String> = cluster
+        .get("ambiguous_leaders")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut voters_set = BTreeSet::new();
+    if let Some(arr) = cluster.get("voters").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(v) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                voters_set.insert(v.to_owned());
+            }
+        }
+    }
+    let voters: Vec<String> = voters_set.into_iter().collect();
+
+    let mut per_host_health: BTreeMap<String, RaftHostHealth> = BTreeMap::new();
+
+    // 1. Optional explicit per_host_health map on cluster or top-level status payload.
+    let explicit_health = cluster
+        .get("per_host_health")
+        .or_else(|| health_json.get("per_host_health"))
+        .and_then(Value::as_object);
+    if let Some(map) = explicit_health {
+        for (host, val) in map {
+            let entry = match val {
+                Value::Bool(ok) => RaftHostHealth {
+                    healthy: *ok,
+                    detail: (!*ok).then(|| String::from("unhealthy")),
+                },
+                Value::String(s) => {
+                    let ok = matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "available" | "healthy" | "ok"
+                    );
+                    RaftHostHealth {
+                        healthy: ok,
+                        detail: (!ok).then(|| s.clone()),
+                    }
+                }
+                Value::Object(obj) => {
+                    let ok = obj
+                        .get("healthy")
+                        .and_then(Value::as_bool)
+                        .or_else(|| {
+                            obj.get("health").and_then(Value::as_str).map(|s| {
+                                matches!(
+                                    s.to_ascii_lowercase().as_str(),
+                                    "available" | "healthy" | "ok"
+                                )
+                            })
+                        })
+                        .unwrap_or(false);
+                    let detail = obj
+                        .get("detail")
+                        .or_else(|| obj.get("reason"))
+                        .or_else(|| obj.get("health"))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    RaftHostHealth {
+                        healthy: ok,
+                        detail: if ok { None } else { detail },
+                    }
+                }
+                _ => RaftHostHealth::unhealthy("invalid health entry"),
+            };
+            per_host_health.insert(host.clone(), entry);
+        }
+    }
+
+    // 2. `/v1/machines` machine list (or embedded `machines` array on `/v1/status`).
+    let machines_arr = machines_json
+        .and_then(|v| v.get("machines").or(Some(v)))
+        .or_else(|| health_json.get("machines"))
+        .and_then(Value::as_array);
+    if let Some(arr) = machines_arr {
+        for entry in arr {
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            let Some(name) = obj
+                .get("machine")
+                .or_else(|| obj.get("host"))
+                .or_else(|| obj.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let health_str = obj.get("health").and_then(Value::as_str);
+            let ok = obj
+                .get("healthy")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| {
+                    health_str.is_some_and(|s| {
+                        matches!(
+                            s.to_ascii_lowercase().as_str(),
+                            "available" | "healthy" | "ok"
+                        )
+                    })
+                });
+            let detail = if ok {
+                None
+            } else {
+                health_str
+                    .map(ToOwned::to_owned)
+                    .or_else(|| Some(String::from("unhealthy")))
+            };
+            per_host_health.insert(name.to_owned(), RaftHostHealth { healthy: ok, detail });
+        }
+    }
+
+    // 3. Record health of the reporting node itself if not already populated.
+    if let Some(self_node) = cluster
+        .get("node_id")
+        .or_else(|| health_json.get("machine"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !per_host_health.contains_key(self_node)
+    {
+        let cp_healthy = health_json
+            .pointer("/control_plane/healthy")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let isolated = cluster
+            .get("isolated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let ok = cp_healthy && !isolated && apply_halted.is_none();
+        per_host_health.insert(
+            self_node.to_owned(),
+            RaftHostHealth {
+                healthy: ok,
+                detail: if ok {
+                    None
+                } else if isolated {
+                    Some(String::from("isolated"))
+                } else if let Some(ref halted) = apply_halted {
+                    Some(format!("apply_halted: {halted}"))
+                } else {
+                    Some(String::from("control_plane unhealthy"))
+                },
+            },
+        );
+    }
+
+    Ok(RaftClusterSnapshot {
+        leader,
+        ambiguous_leaders,
+        voters,
+        has_quorum,
+        leader_ready,
+        apply_halted,
+        per_host_health,
+    })
+}
+
+fn validate_raft_cluster_healthy(
+    snapshot: &RaftClusterSnapshot,
+    context: &str,
+) -> Result<(String, Vec<String>), DeployError> {
+    if !snapshot.has_quorum {
+        return Err(DeployError::new(
+            format!("{context}: Raft cluster does not have quorum (has_quorum=false)"),
+            1,
+        ));
+    }
+    if let Some(ref halted) = snapshot.apply_halted
+        && !halted.trim().is_empty()
+    {
+        return Err(DeployError::new(
+            format!("{context}: Raft apply is halted ({halted})"),
+            1,
+        ));
+    }
+    if !snapshot.leader_ready {
+        return Err(DeployError::new(
+            format!("{context}: Raft leader is not ready (leader_ready=false)"),
+            1,
+        ));
+    }
+    if !snapshot.ambiguous_leaders.is_empty() {
+        return Err(DeployError::new(
+            format!(
+                "{context}: ambiguous Raft leaders observed ({})",
+                snapshot.ambiguous_leaders.join(", ")
+            ),
+            1,
+        ));
+    }
+    let mut voters_set = BTreeSet::new();
+    for voter in &snapshot.voters {
+        let trimmed = voter.trim();
+        if !trimmed.is_empty() {
+            voters_set.insert(trimmed.to_owned());
+        }
+    }
+    if voters_set.is_empty() {
+        return Err(DeployError::new(
+            format!("{context}: Raft cluster topology has no voters"),
+            1,
+        ));
+    }
+    let Some(leader) = snapshot
+        .leader
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(DeployError::new(
+            format!("{context}: Raft cluster has no elected leader"),
+            1,
+        ));
+    };
+    if !voters_set.contains(leader) {
+        return Err(DeployError::new(
+            format!(
+                "{context}: reported Raft leader {leader:?} is not a member of voters ({:?})",
+                voters_set
+            ),
+            1,
+        ));
+    }
+    for voter in &voters_set {
+        match snapshot.per_host_health.get(voter) {
+            Some(h) if h.healthy => {}
+            Some(h) => {
+                let detail = h.detail.as_deref().unwrap_or("unhealthy");
+                return Err(DeployError::new(
+                    format!("{context}: Raft voter {voter} is unhealthy ({detail})"),
+                    1,
+                ));
+            }
+            None => {
+                return Err(DeployError::new(
+                    format!("{context}: Raft voter {voter} has no health report"),
+                    1,
+                ));
+            }
+        }
+    }
+    Ok((leader.to_owned(), voters_set.into_iter().collect()))
+}
+
+/// Pure deterministic planner for `--raft-rolling`:
+/// orders target hosts **followers-first, leader-last**, failing closed if
+/// `has_quorum` is false, any voter is unhealthy, or the leader is missing/ambiguous.
+pub fn plan_raft_rolling_deploy(
+    target_hosts: &[String],
+    snapshot: &RaftClusterSnapshot,
+) -> Result<RaftRollingPlan, DeployError> {
+    let (leader, voters) = validate_raft_cluster_healthy(snapshot, "refusing --raft-rolling")?;
+    let voter_set: BTreeSet<&str> = voters.iter().map(String::as_str).collect();
+
+    let requested: Vec<String> = if target_hosts.is_empty() {
+        voters.clone()
+    } else {
+        let mut seen = BTreeSet::new();
+        let mut deduped = Vec::new();
+        for host in target_hosts {
+            let validated = validate_host(host.trim())?;
+            if seen.insert(validated.clone()) {
+                deduped.push(validated);
+            }
+        }
+        deduped
+    };
+
+    if requested.is_empty() {
+        return Err(DeployError::new(
+            "refusing --raft-rolling: no target hosts to deploy",
+            2,
+        ));
+    }
+
+    let mut followers = Vec::new();
+    let mut non_voters = Vec::new();
+    let mut include_leader = false;
+
+    for host in requested {
+        if let Some(h) = snapshot.per_host_health.get(&host)
+            && !h.healthy
+        {
+            let detail = h.detail.as_deref().unwrap_or("unhealthy");
+            return Err(DeployError::new(
+                format!("refusing --raft-rolling: target host {host} is unhealthy ({detail})"),
+                1,
+            ));
+        }
+        if host == leader {
+            include_leader = true;
+        } else if voter_set.contains(host.as_str()) {
+            followers.push(host);
+        } else {
+            non_voters.push(host);
+        }
+    }
+
+    followers.sort();
+    non_voters.sort();
+
+    let mut steps = Vec::with_capacity(
+        followers
+            .len()
+            .saturating_add(non_voters.len())
+            .saturating_add(usize::from(include_leader)),
+    );
+    for host in followers {
+        steps.push(RaftRollStep {
+            host,
+            role: RaftRollRole::Follower,
+        });
+    }
+    for host in non_voters {
+        steps.push(RaftRollStep {
+            host,
+            role: RaftRollRole::NonVoter,
+        });
+    }
+    if include_leader {
+        steps.push(RaftRollStep {
+            host: leader.clone(),
+            role: RaftRollRole::Leader,
+        });
+    }
+
+    Ok(RaftRollingPlan {
+        leader,
+        voters,
+        steps,
+    })
+}
+
+/// Pure inter-step gate checked after upgrading `completed_host` and before advancing
+/// to the next follower or the leader.
+pub fn check_raft_rolling_step_gate(
+    completed_host: &str,
+    snapshot: &RaftClusterSnapshot,
+) -> Result<(), DeployError> {
+    let context = format!("raft-rolling post-step gate failed after {completed_host}");
+    let _ = validate_raft_cluster_healthy(snapshot, &context)?;
+    match snapshot.per_host_health.get(completed_host) {
+        Some(h) if h.healthy => Ok(()),
+        Some(h) => {
+            let detail = h.detail.as_deref().unwrap_or("unhealthy");
+            Err(DeployError::new(
+                format!("{context}: upgraded host {completed_host} is unhealthy ({detail})"),
+                1,
+            ))
+        }
+        None => Err(DeployError::new(
+            format!("{context}: upgraded host {completed_host} is not reporting healthy"),
+            1,
+        )),
+    }
+}
+
+/// Format a human-readable `--dry-run` plan for `--raft-rolling`.
+#[must_use]
+pub fn format_raft_rolling_dry_run_plan(
+    plan: &RaftRollingPlan,
+    preflight: &BTreeMap<String, String>,
+    claims_url: &str,
+    backend: &str,
+) -> String {
+    let repo = preflight.get("repo").map(String::as_str).unwrap_or("");
+    let branch = preflight.get("branch").map(String::as_str).unwrap_or("");
+    let dirty = preflight.get("dirty").map(String::as_str).unwrap_or("");
+    let order_csv: Vec<&str> = plan.steps.iter().map(|s| s.host.as_str()).collect();
+    let mut lines = vec![
+        format!(
+            "DRY-RUN RAFT-ROLLING DEPLOY PLAN (backend={backend}, leader={}, voters={})",
+            plan.leader,
+            plan.voters.join(",")
+        ),
+        format!("preflight: repo={repo} branch={branch} dirty={dirty}"),
+        format!(
+            "quorum-gate: GET {}/v1/health + /v1/machines (has_quorum=true, all voters healthy)",
+            claims_url.trim_end_matches('/')
+        ),
+        format!("order (followers-first, leader-last): {}", order_csv.join(" -> ")),
+    ];
+    for (idx, step) in plan.steps.iter().enumerate() {
+        let num = idx.saturating_add(1);
+        lines.push(format!(
+            "  {num}. deploy {} [role={}] -> post-step Raft quorum & host health gate",
+            step.host,
+            step.role.as_str()
+        ));
+    }
+    format!("{}\n", lines.join("\n"))
 }
 
 pub fn build_microvm_gate_cmd(

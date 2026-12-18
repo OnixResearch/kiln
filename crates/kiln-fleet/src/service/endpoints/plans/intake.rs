@@ -250,25 +250,38 @@ impl crate::gateway::core::Service {
         if plans.iter().all(|plan| plan.works.is_empty()) {
             return Ok(None);
         }
-        let payload = ResolvedSyncCairnsPayload {
-            repository: None,
-            include_incomplete: false,
-            actor: self.config.machine.clone(),
+        const MAX_REPLICATED_CAIRN_SYNC_BYTES: usize = 24 * 1024;
+        let encoded_batches = encode_chunked_cairn_sync_batches(
+            &self.config.machine,
             plans,
+            MAX_REPLICATED_CAIRN_SYNC_BYTES,
+        )?;
+        let mut combined = kiln_fleet_core::wire_types::ProjectsSyncCairnsResponse {
+            summaries: Vec::new(),
+            total_imported: 0,
+            total_skipped: 0,
+            total_failed: 0,
         };
-        let encoded = serde_json::to_vec(&payload)
-            .map_err(|err| format!("cannot encode auto-import cairn sync payload: {err}"))?;
-        let Some(response) =
-            self.replicate_internal("POST", "/v1/projects/sync-cairns", &encoded, now_ms)?
-        else {
-            return Ok(None);
-        };
-        if !(200..300).contains(&response.status) {
-            return Err(response.body.to_string());
+        let mut replicated_any = false;
+        for encoded in encoded_batches {
+            let Some(response) =
+                self.replicate_internal("POST", "/v1/projects/sync-cairns", &encoded, now_ms)?
+            else {
+                return Ok(if replicated_any { Some(combined) } else { None });
+            };
+            if !(200..300).contains(&response.status) {
+                return Err(response.body.to_string());
+            }
+            let parsed: kiln_fleet_core::wire_types::ProjectsSyncCairnsResponse =
+                serde_json::from_value(response.body)
+                    .map_err(|err| format!("cannot decode auto-import cairn sync response: {err}"))?;
+            replicated_any = true;
+            combined.total_imported = combined.total_imported.saturating_add(parsed.total_imported);
+            combined.total_skipped = combined.total_skipped.saturating_add(parsed.total_skipped);
+            combined.total_failed = combined.total_failed.saturating_add(parsed.total_failed);
+            combined.summaries.extend(parsed.summaries);
         }
-        let parsed = serde_json::from_value(response.body)
-            .map_err(|err| format!("cannot decode auto-import cairn sync response: {err}"))?;
-        Ok(Some(parsed))
+        Ok(if replicated_any { Some(combined) } else { None })
     }
 
     /// Deterministic replica apply for `POST /v1/projects/sync-cairns`: admits
@@ -608,5 +621,271 @@ impl crate::gateway::core::Service {
             }
         }
         Ok(cancelled_work)
+    }
+}
+
+fn encode_cairn_sync_batch(
+    actor: &str,
+    repository: String,
+    works: Vec<(String, kiln_impl_core::ImplementationWork)>,
+) -> Result<Vec<u8>, String> {
+    let payload = ResolvedSyncCairnsPayload {
+        repository: None,
+        include_incomplete: false,
+        actor: actor.to_owned(),
+        plans: vec![crate::cairn_dag_slurm::PlannedCairnSync {
+            repository,
+            total_scanned: works.len(),
+            works,
+            skipped: Vec::new(),
+            failed: Vec::new(),
+        }],
+    };
+    serde_json::to_vec(&payload)
+        .map_err(|err| format!("cannot encode auto-import cairn sync payload: {err}"))
+}
+
+/// Split leader-planned Cairn sync work items into serialized
+/// [`ResolvedSyncCairnsPayload`] batches that each fit within `max_bytes` so
+/// Raft replication never exceeds the replicated command size bound.
+fn encode_chunked_cairn_sync_batches(
+    actor: &str,
+    plans: Vec<crate::cairn_dag_slurm::PlannedCairnSync>,
+    max_bytes: usize,
+) -> Result<Vec<Vec<u8>>, String> {
+    let mut batches = Vec::new();
+    for plan in plans {
+        if plan.works.is_empty() {
+            continue;
+        }
+        let mut current_works = Vec::new();
+        for work_entry in plan.works {
+            let mut trial_works = current_works.clone();
+            trial_works.push(work_entry.clone());
+            let trial_encoded =
+                encode_cairn_sync_batch(actor, plan.repository.clone(), trial_works)?;
+            if trial_encoded.len() <= max_bytes || current_works.is_empty() {
+                current_works.push(work_entry);
+            } else {
+                let flushed = std::mem::take(&mut current_works);
+                batches.push(encode_cairn_sync_batch(
+                    actor,
+                    plan.repository.clone(),
+                    flushed,
+                )?);
+                current_works.push(work_entry);
+            }
+        }
+        if !current_works.is_empty() {
+            batches.push(encode_cairn_sync_batch(
+                actor,
+                plan.repository,
+                current_works,
+            )?);
+        }
+    }
+    Ok(batches)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ResolvedSyncCairnsPayload, encode_chunked_cairn_sync_batches};
+
+    fn sample_work(
+        repo: &str,
+        id: &str,
+        outcome_pad: usize,
+    ) -> Result<(String, kiln_impl_core::ImplementationWork), String> {
+        let mut outcome = format!("{id} done ");
+        outcome.extend(std::iter::repeat_n('x', outcome_pad));
+        let work = kiln_impl_core::ImplementationWork {
+            schema: kiln_impl_core::IMPLEMENTATION_WORK_SCHEMA.to_owned(),
+            revision: 1,
+            actor: "britton-desktop".to_owned(),
+            repository: repo.to_owned(),
+            project: repo.to_owned(),
+            base: Some(
+                kiln_types::ExternalRef::new("git", "commit", &"a".repeat(40))
+                    .map_err(|err| err.message)?,
+            ),
+            title: id.to_owned(),
+            requested_outcome: outcome,
+            acceptance: vec![kiln_impl_core::AcceptanceObligation {
+                id: "case".to_owned(),
+                statement: format!("{id} passes"),
+            }],
+            dependencies: Vec::new(),
+            permitted_paths: vec!["crates/kiln-fleet".to_owned()],
+            permitted_effects: std::collections::BTreeSet::new(),
+            verification_profile: crate::base::test_content_id('b')?,
+            budget: kiln_impl_core::WorkBudget {
+                attempts: 2,
+                minutes_per_attempt: 15,
+            },
+            terminal_policy: kiln_impl_core::TerminalPolicy::VerifiedPullRequest,
+            priority: 50,
+            aliases: vec![kiln_impl_core::SourceRef {
+                kind: kiln_impl_core::WorkSourceKind::CairnTask,
+                source: kiln_types::ExternalRef::new("cairn", "task", id)
+                    .map_err(|err| err.message)?,
+                native_id: id.to_owned(),
+                version: crate::base::test_content_id('c')?,
+            }],
+        };
+        Ok((id.to_owned(), work))
+    }
+
+    fn decode_batches(batches: &[Vec<u8>]) -> Result<Vec<ResolvedSyncCairnsPayload>, String> {
+        batches
+            .iter()
+            .map(|raw| {
+                serde_json::from_slice(raw)
+                    .map_err(|err| format!("decode batch failed: {err}"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn chunked_cairn_sync_skips_empty_plans() -> Result<(), String> {
+        let plans = vec![crate::cairn_dag_slurm::PlannedCairnSync {
+            repository: "onixresearch/kiln".to_owned(),
+            works: Vec::new(),
+            skipped: vec!["already-imported".to_owned()],
+            failed: Vec::new(),
+            total_scanned: 1,
+        }];
+        let batches = encode_chunked_cairn_sync_batches("britton-desktop", plans, 24 * 1024)?;
+        assert!(batches.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn chunked_cairn_sync_splits_at_exact_byte_boundary_and_preserves_order() -> Result<(), String>
+    {
+        let works = vec![
+            sample_work("onixresearch/kiln", "chg-1", 400)?,
+            sample_work("onixresearch/kiln", "chg-2", 400)?,
+            sample_work("onixresearch/kiln", "chg-3", 400)?,
+            sample_work("onixresearch/kiln", "chg-4", 400)?,
+            sample_work("onixresearch/kiln", "chg-5", 400)?,
+        ];
+        // Measure exact size of a 2-work batch to force deterministic 2+2+1 splitting.
+        let first_two = works
+            .get(..2)
+            .ok_or_else(|| "expected at least 2 sample works".to_owned())?
+            .to_vec();
+        let two_item_size = super::encode_cairn_sync_batch(
+            "britton-desktop",
+            "onixresearch/kiln".to_owned(),
+            first_two,
+        )?
+        .len();
+        let plan = crate::cairn_dag_slurm::PlannedCairnSync {
+            repository: "onixresearch/kiln".to_owned(),
+            works,
+            skipped: Vec::new(),
+            failed: Vec::new(),
+            total_scanned: 5,
+        };
+        let batches =
+            encode_chunked_cairn_sync_batches("britton-desktop", vec![plan], two_item_size)?;
+        assert_eq!(batches.len(), 3, "expected 2+2+1 split at exact boundary");
+        for batch in &batches {
+            assert!(
+                batch.len() <= two_item_size,
+                "batch size {} exceeded limit {two_item_size}",
+                batch.len()
+            );
+        }
+
+        let decoded = decode_batches(&batches)?;
+        let counts: Vec<usize> = decoded
+            .iter()
+            .map(|p| p.plans.iter().map(|pl| pl.works.len()).sum())
+            .collect();
+        assert_eq!(counts, vec![2, 2, 1]);
+        let ids: Vec<String> = decoded
+            .into_iter()
+            .flat_map(|p| p.plans)
+            .flat_map(|pl| pl.works)
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, vec!["chg-1", "chg-2", "chg-3", "chg-4", "chg-5"]);
+        Ok(())
+    }
+
+    #[test]
+    fn chunked_cairn_sync_isolates_oversized_single_entry_and_chunks_multiple_repos()
+    -> Result<(), String> {
+        let oversized = sample_work("onixresearch/kiln", "chg-huge", 3000)?;
+        let small_a = sample_work("onixresearch/kiln", "chg-a", 100)?;
+        let small_b = sample_work("onixresearch/kiln", "chg-b", 100)?;
+        let repo2_a = sample_work("onixcomputer/onix-core", "core-1", 100)?;
+
+        let plans = vec![
+            crate::cairn_dag_slurm::PlannedCairnSync {
+                repository: "onixresearch/kiln".to_owned(),
+                works: vec![oversized, small_a, small_b],
+                skipped: Vec::new(),
+                failed: Vec::new(),
+                total_scanned: 3,
+            },
+            crate::cairn_dag_slurm::PlannedCairnSync {
+                repository: "onixresearch/empty".to_owned(),
+                works: Vec::new(),
+                skipped: Vec::new(),
+                failed: Vec::new(),
+                total_scanned: 0,
+            },
+            crate::cairn_dag_slurm::PlannedCairnSync {
+                repository: "onixcomputer/onix-core".to_owned(),
+                works: vec![repo2_a],
+                skipped: Vec::new(),
+                failed: Vec::new(),
+                total_scanned: 1,
+            },
+        ];
+
+        // Limit big enough for two small items (~2 KiB) but smaller than `chg-huge`.
+        let limit = 2500;
+        let batches = encode_chunked_cairn_sync_batches("britton-desktop", plans, limit)?;
+        assert_eq!(batches.len(), 3);
+        let [b0, b1, b2] = batches.as_slice() else {
+            return Err(format!("expected 3 batches, got {}", batches.len()));
+        };
+        assert!(b0.len() > limit, "oversized entry emitted alone");
+        assert!(b1.len() <= limit);
+        assert!(b2.len() <= limit);
+
+        let decoded = decode_batches(&batches)?;
+        let grouped: Vec<(String, Vec<String>)> = decoded
+            .into_iter()
+            .flat_map(|p| {
+                assert_eq!(p.actor, "britton-desktop");
+                p.plans
+            })
+            .map(|pl| {
+                assert_eq!(pl.total_scanned, pl.works.len());
+                (
+                    pl.repository,
+                    pl.works.into_iter().map(|(id, _)| id).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            grouped,
+            vec![
+                ("onixresearch/kiln".to_owned(), vec!["chg-huge".to_owned()]),
+                (
+                    "onixresearch/kiln".to_owned(),
+                    vec!["chg-a".to_owned(), "chg-b".to_owned()]
+                ),
+                (
+                    "onixcomputer/onix-core".to_owned(),
+                    vec!["core-1".to_owned()]
+                ),
+            ]
+        );
+        Ok(())
     }
 }

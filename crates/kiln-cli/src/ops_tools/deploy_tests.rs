@@ -80,6 +80,11 @@ struct MockKilnState {
     status_reports: Vec<String>,
     slo_requests: Vec<String>,
     successful_renewals: usize,
+    health_responses: std::collections::VecDeque<Value>,
+    default_health_response: Option<Value>,
+    machines_responses: std::collections::VecDeque<Value>,
+    default_machines_response: Option<Value>,
+    health_request_count: usize,
 }
 
 impl MockKilnState {
@@ -99,6 +104,11 @@ impl MockKilnState {
             status_reports: Vec::new(),
             slo_requests: Vec::new(),
             successful_renewals: 0,
+            health_responses: std::collections::VecDeque::new(),
+            default_health_response: None,
+            machines_responses: std::collections::VecDeque::new(),
+            default_machines_response: None,
+            health_request_count: 0,
         }
     }
 }
@@ -189,6 +199,27 @@ fn handle_http_conn(
             st.slo_requests.push(path);
             let code = st.slo_status;
             (code, json!({"ok": code == 200}))
+        } else if method == "GET" && path == "/v1/health" {
+            st.health_request_count = st.health_request_count.saturating_add(1);
+            if let Some(resp) = st
+                .health_responses
+                .pop_front()
+                .or_else(|| st.default_health_response.clone())
+            {
+                (200, resp)
+            } else {
+                (404, json!({"error": "not found"}))
+            }
+        } else if method == "GET" && path == "/v1/machines" {
+            if let Some(resp) = st
+                .machines_responses
+                .pop_front()
+                .or_else(|| st.default_machines_response.clone())
+            {
+                (200, resp)
+            } else {
+                (404, json!({"error": "not found"}))
+            }
         } else if method == "POST" && path == "/v1/claims" {
             st.acquire_requests.push(body.clone());
             if let Some(ref conflict) = st.conflict_payload {
@@ -556,6 +587,8 @@ fn make_env<'a>(which_fn: &'a dyn Fn(&str) -> Option<PathBuf>) -> DeployEnv<'a> 
         which_fn,
         renew_interval_seconds: None,
         renew_retry_seconds: None,
+        raft_gate_attempts: Some(1),
+        raft_gate_delay_ms: Some(0),
     }
 }
 
@@ -1917,5 +1950,527 @@ fn onix_session_restart_lint_script_checks_active_host_units() -> Result<(), Str
         "expected safe OnixOS units to pass: {}",
         String::from_utf8_lossy(&out_good.stderr)
     );
+    Ok(())
+}
+
+#[test]
+fn parse_systemd_exec_start_path_handles_structured_and_plain_formats() {
+    assert_eq!(
+        deploy_scripts::parse_systemd_exec_start_path(
+            "{ path=/nix/store/abc-kiln-fleet/bin/kiln-fleet ; argv[]=/nix/store/abc-kiln-fleet/bin/kiln-fleet run --unified ; ignore_errors=no ; pid=1234 }"
+        )
+        .as_deref(),
+        Some("/nix/store/abc-kiln-fleet/bin/kiln-fleet")
+    );
+    assert_eq!(
+        deploy_scripts::parse_systemd_exec_start_path(
+            "-+/nix/store/xyz-vault/bin/aspen-vault serve --port 8200"
+        )
+        .as_deref(),
+        Some("/nix/store/xyz-vault/bin/aspen-vault")
+    );
+    assert_eq!(deploy_scripts::parse_systemd_exec_start_path("   \n  "), None);
+}
+
+#[test]
+fn smoke_script_verifies_live_binary_identity_restarts_once_and_fails_closed() -> Result<(), String>
+{
+    let smoke = build_smoke_script("aspen3", &[], false);
+    for unit in deploy_scripts::LIVE_BINARY_IDENTITY_UNITS {
+        assert!(
+            smoke.contains(unit),
+            "smoke script must check live binary identity for {unit}"
+        );
+    }
+    assert!(smoke.contains("systemctl is-active --quiet"));
+    assert!(smoke.contains("systemctl show -p ExecStart --value"));
+    assert!(smoke.contains("systemctl show -p MainPID --value"));
+    assert!(smoke.contains("systemctl restart"));
+
+    let td = TempDir::new("bin-identity")?;
+    let mock_bin = td.0.join("bin");
+    let proc_root = td.0.join("proc");
+    let bins_dir = td.0.join("store");
+    fs::create_dir_all(&mock_bin).map_err(|e| format!("mkdir bin: {e}"))?;
+    fs::create_dir_all(&bins_dir).map_err(|e| format!("mkdir store: {e}"))?;
+
+    let old_bin = bins_dir.join("kiln-fleet-old");
+    let new_bin = bins_dir.join("kiln-fleet-new");
+    fs::write(&old_bin, "old").map_err(|e| format!("write old_bin: {e}"))?;
+    fs::write(&new_bin, "new").map_err(|e| format!("write new_bin: {e}"))?;
+
+    let pid_old_dir = proc_root.join("1001");
+    let pid_new_dir = proc_root.join("2002");
+    fs::create_dir_all(&pid_old_dir).map_err(|e| format!("mkdir proc 1001: {e}"))?;
+    fs::create_dir_all(&pid_new_dir).map_err(|e| format!("mkdir proc 2002: {e}"))?;
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&old_bin, pid_old_dir.join("exe"))
+            .map_err(|e| format!("symlink old exe: {e}"))?;
+        std::os::unix::fs::symlink(&new_bin, pid_new_dir.join("exe"))
+            .map_err(|e| format!("symlink new exe: {e}"))?;
+    }
+
+    let state_file = td.0.join("restarted.count");
+    let mode_file = td.0.join("mock.mode");
+    let mock_sc = mock_bin.join("systemctl");
+    let mock_script = format!(
+        "#!/bin/sh\n\
+         STATE_FILE=\"{}\"\n\
+         MODE=\"$(cat \"{}\" 2>/dev/null || echo match)\"\n\
+         cmd=\"$1\"; shift\n\
+         case \"$cmd\" in\n\
+           is-active)\n\
+             unit=\"$2\"\n\
+             if [ \"$unit\" = \"kiln-fleet.service\" ]; then exit 0; fi\n\
+             exit 3\n\
+             ;;\n\
+           show)\n\
+             prop=\"$2\"\n\
+             unit=\"$4\"\n\
+             if [ \"$prop\" = \"ExecStart\" ]; then\n\
+               printf '{{ path={} ; argv[]={} run ; ignore_errors=no }}\\n'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$prop\" = \"MainPID\" ]; then\n\
+               restarts=\"$(cat \"$STATE_FILE\" 2>/dev/null || echo 0)\"\n\
+               if [ \"$MODE\" = \"match\" ]; then\n\
+                 echo 2002\n\
+               elif [ \"$MODE\" = \"recover\" ]; then\n\
+                 if [ \"$restarts\" -ge 1 ]; then echo 2002; else echo 1001; fi\n\
+               else\n\
+                 echo 1001\n\
+               fi\n\
+               exit 0\n\
+             fi\n\
+             ;;\n\
+           restart)\n\
+             n=\"$(cat \"$STATE_FILE\" 2>/dev/null || echo 0)\"\n\
+             echo $((n + 1)) > \"$STATE_FILE\"\n\
+             exit 0\n\
+             ;;\n\
+         esac\n\
+         exit 0\n",
+        state_file.display(),
+        mode_file.display(),
+        new_bin.display(),
+        new_bin.display(),
+    );
+    fs::write(&mock_sc, mock_script).map_err(|e| format!("write mock systemctl: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&mock_sc, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod mock systemctl: {e}"))?;
+    }
+
+    let verify_script = deploy_scripts::build_live_binary_identity_script(
+        deploy_scripts::LIVE_BINARY_IDENTITY_UNITS,
+        2,
+        true,
+    );
+    let base_path = env::var("PATH").unwrap_or_else(|_| String::from("/bin:/usr/bin"));
+    let test_path = format!("{}:{base_path}", mock_bin.display());
+
+    // Case 1: Matching live binary -> passes with zero restarts (and inactive units skipped).
+    fs::write(&mode_file, "match").map_err(|e| format!("write mode match: {e}"))?;
+    let _ = fs::remove_file(&state_file);
+    let out1 = Command::new("sh")
+        .arg("-c")
+        .arg(&verify_script)
+        .env("PATH", &test_path)
+        .env("ONIX_DEPLOY_PROC_ROOT", &proc_root)
+        .output()
+        .map_err(|e| format!("run match case: {e}"))?;
+    assert!(
+        out1.status.success(),
+        "expected match pass: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert!(!state_file.exists(), "must not restart when binary matches");
+    assert!(
+        String::from_utf8_lossy(&out1.stdout)
+            .contains("OK   live binary identity verified for kiln-fleet.service")
+    );
+
+    // Case 2: Mismatched binary recovers after single restart -> passes, restart count == 1.
+    fs::write(&mode_file, "recover").map_err(|e| format!("write mode recover: {e}"))?;
+    let _ = fs::remove_file(&state_file);
+    let out2 = Command::new("sh")
+        .arg("-c")
+        .arg(&verify_script)
+        .env("PATH", &test_path)
+        .env("ONIX_DEPLOY_PROC_ROOT", &proc_root)
+        .output()
+        .map_err(|e| format!("run recover case: {e}"))?;
+    assert!(
+        out2.status.success(),
+        "expected recovery pass: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&state_file)
+            .map_err(|e| format!("read restart count: {e}"))?
+            .trim(),
+        "1",
+        "must restart exactly once"
+    );
+    assert!(
+        String::from_utf8_lossy(&out2.stderr).contains("restarting kiln-fleet.service once")
+    );
+    assert!(
+        String::from_utf8_lossy(&out2.stdout)
+            .contains("OK   live binary identity verified for kiln-fleet.service after restart")
+    );
+
+    // Case 3: Persistent mismatch after restart -> fails closed (exit 1 -> triggers rollback).
+    fs::write(&mode_file, "persist").map_err(|e| format!("write mode persist: {e}"))?;
+    let _ = fs::remove_file(&state_file);
+    let out3 = Command::new("sh")
+        .arg("-c")
+        .arg(&verify_script)
+        .env("PATH", &test_path)
+        .env("ONIX_DEPLOY_PROC_ROOT", &proc_root)
+        .output()
+        .map_err(|e| format!("run persist case: {e}"))?;
+    assert!(
+        !out3.status.success(),
+        "persistent mismatch must fail closed"
+    );
+    assert_eq!(
+        fs::read_to_string(&state_file)
+            .map_err(|e| format!("read persist restart count: {e}"))?
+            .trim(),
+        "1",
+        "must restart at most once before failing closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&out3.stderr)
+            .contains("binary-identity mismatch persisted for kiln-fleet.service")
+    );
+    Ok(())
+}
+
+fn sample_healthy_raft_snapshot() -> deploy_scripts::RaftClusterSnapshot {
+    let mut health = std::collections::BTreeMap::new();
+    health.insert(
+        String::from("aspen1"),
+        deploy_scripts::RaftHostHealth::healthy(),
+    );
+    health.insert(
+        String::from("aspen3"),
+        deploy_scripts::RaftHostHealth::healthy(),
+    );
+    health.insert(
+        String::from("britton-desktop"),
+        deploy_scripts::RaftHostHealth::healthy(),
+    );
+    deploy_scripts::RaftClusterSnapshot {
+        leader: Some(String::from("britton-desktop")),
+        ambiguous_leaders: Vec::new(),
+        voters: vec![
+            String::from("britton-desktop"),
+            String::from("aspen3"),
+            String::from("aspen1"),
+        ],
+        has_quorum: true,
+        leader_ready: true,
+        apply_halted: None,
+        per_host_health: health,
+    }
+}
+
+#[test]
+fn raft_rolling_planner_orders_followers_first_leader_last_and_fails_closed() -> Result<(), String>
+{
+    let snap = sample_healthy_raft_snapshot();
+
+    // Followers-first, leader-last even when caller lists leader first.
+    let plan = plan_raft_rolling_deploy(
+        &[
+            String::from("britton-desktop"),
+            String::from("aspen3"),
+            String::from("aspen1"),
+        ],
+        &snap,
+    )
+    .map_err(|e| e.message)?;
+    assert_eq!(plan.leader, "britton-desktop");
+    assert_eq!(
+        plan.steps,
+        vec![
+            deploy_scripts::RaftRollStep {
+                host: String::from("aspen1"),
+                role: deploy_scripts::RaftRollRole::Follower,
+            },
+            deploy_scripts::RaftRollStep {
+                host: String::from("aspen3"),
+                role: deploy_scripts::RaftRollRole::Follower,
+            },
+            deploy_scripts::RaftRollStep {
+                host: String::from("britton-desktop"),
+                role: deploy_scripts::RaftRollRole::Leader,
+            },
+        ]
+    );
+
+    // Empty target list defaults to all voters in followers-first, leader-last order.
+    let default_plan = plan_raft_rolling_deploy(&[], &snap).map_err(|e| e.message)?;
+    assert_eq!(default_plan.steps, plan.steps);
+
+    // Single-host leader check: allowed when quorum holds & all voters healthy.
+    let single_leader =
+        plan_raft_rolling_deploy(&[String::from("britton-desktop")], &snap)
+            .map_err(|e| e.message)?;
+    assert_eq!(
+        single_leader.steps,
+        vec![deploy_scripts::RaftRollStep {
+            host: String::from("britton-desktop"),
+            role: deploy_scripts::RaftRollRole::Leader,
+        }]
+    );
+
+    // Single-host leader check FAILS CLOSED if any follower voter is degraded!
+    let mut degraded_follower = snap.clone();
+    degraded_follower.per_host_health.insert(
+        String::from("aspen1"),
+        deploy_scripts::RaftHostHealth::unhealthy("unreachable"),
+    );
+    let err_deg = plan_raft_rolling_deploy(&[String::from("britton-desktop")], &degraded_follower)
+        .err()
+        .ok_or_else(|| String::from("expected degraded voter abort"))?;
+    assert!(err_deg.message.contains("aspen1"));
+    assert!(err_deg.message.contains("unhealthy"));
+
+    // Quorum loss aborts fail closed.
+    let mut no_quorum = snap.clone();
+    no_quorum.has_quorum = false;
+    let err_q = plan_raft_rolling_deploy(&[], &no_quorum)
+        .err()
+        .ok_or_else(|| String::from("expected quorum loss abort"))?;
+    assert!(err_q.message.contains("has_quorum=false"));
+
+    // Missing leader aborts fail closed.
+    let mut no_leader = snap.clone();
+    no_leader.leader = None;
+    let err_nl = plan_raft_rolling_deploy(&[], &no_leader)
+        .err()
+        .ok_or_else(|| String::from("expected missing leader abort"))?;
+    assert!(err_nl.message.contains("no elected leader"));
+
+    // Ambiguous leaders abort fail closed.
+    let mut split = snap.clone();
+    split.ambiguous_leaders = vec![String::from("britton-desktop"), String::from("aspen3")];
+    let err_amb = plan_raft_rolling_deploy(&[], &split)
+        .err()
+        .ok_or_else(|| String::from("expected ambiguous leader abort"))?;
+    assert!(err_amb.message.contains("ambiguous"));
+
+    // Inter-step gate checks quorum + upgraded host health.
+    assert!(check_raft_rolling_step_gate("aspen1", &snap).is_ok());
+    assert!(check_raft_rolling_step_gate("aspen1", &no_quorum).is_err());
+    assert!(check_raft_rolling_step_gate("aspen1", &degraded_follower).is_err());
+    let mut missing_host = snap;
+    missing_host.per_host_health.remove("aspen1");
+    assert!(check_raft_rolling_step_gate("aspen1", &missing_host).is_err());
+    Ok(())
+}
+
+#[test]
+fn raft_rolling_dry_run_live_order_and_inter_step_quorum_gate_abort() -> Result<(), String> {
+    let td = TempDir::new("raft-rolling")?;
+    let repo = make_temp_git_repo(&td.0, "main", false)?;
+    let receipt_dir = td.0.join("receipts");
+
+    let healthy_cluster = json!({
+        "machine": "britton-desktop",
+        "control_plane": {
+            "healthy": true,
+            "cluster": {
+                "enabled": true,
+                "node_id": "britton-desktop",
+                "role": "leader",
+                "leader_id": "britton-desktop",
+                "leader_ready": true,
+                "has_quorum": true,
+                "voters": ["britton-desktop", "aspen3", "aspen1"]
+            }
+        }
+    });
+    let healthy_machines = json!({
+        "machines": [
+            {"machine": "britton-desktop", "health": "available"},
+            {"machine": "aspen3", "health": "available"},
+            {"machine": "aspen1", "health": "available"}
+        ]
+    });
+
+    // 1. Dry-run prints deterministic followers-first, leader-last rolling plan.
+    let mut st_ok = MockKilnState::new();
+    st_ok.default_health_response = Some(healthy_cluster.clone());
+    st_ok.default_machines_response = Some(healthy_machines.clone());
+    let srv_ok = MockKilnServer::start(st_ok)?;
+
+    let mut runner_dry = FakeRunner::new();
+    let denv = make_env(&no_which);
+    let mut out_dry = Vec::new();
+    let mut err_dry = Vec::new();
+    let rc_dry = run_with_env(
+        &[
+            String::from("--raft-rolling"),
+            String::from("--repo"),
+            repo.clone(),
+            String::from("--backend"),
+            String::from("raw"),
+            String::from("--claims-url"),
+            srv_ok.url.clone(),
+            String::from("--dry-run"),
+        ],
+        &mut runner_dry,
+        &mut out_dry,
+        &mut err_dry,
+        &denv,
+    );
+    assert_eq!(rc_dry, 0, "stderr: {}", String::from_utf8_lossy(&err_dry));
+    let dry_str = String::from_utf8_lossy(&out_dry);
+    assert!(dry_str.contains("DRY-RUN RAFT-ROLLING DEPLOY PLAN"));
+    assert!(dry_str.contains("aspen1 -> aspen3 -> britton-desktop"));
+    assert!(dry_str.contains("1. deploy aspen1 [role=follower]"));
+    assert!(dry_str.contains("2. deploy aspen3 [role=follower]"));
+    assert!(dry_str.contains("3. deploy britton-desktop [role=leader]"));
+
+    // 2. Live execution deploys followers first, leader last, gating quorum between each host.
+    let mut runner_live = FakeRunner::new();
+    let mut out_live = Vec::new();
+    let mut err_live = Vec::new();
+    let rc_live = run_with_env(
+        &[
+            String::from("britton-desktop"),
+            String::from("--raft-rolling"),
+            String::from("--raft-hosts"),
+            String::from("aspen3,aspen1"),
+            String::from("--repo"),
+            repo.clone(),
+            String::from("--backend"),
+            String::from("raw"),
+            String::from("--claims-url"),
+            srv_ok.url.clone(),
+            String::from("--receipt-dir"),
+            receipt_dir.to_string_lossy().into_owned(),
+        ],
+        &mut runner_live,
+        &mut out_live,
+        &mut err_live,
+        &denv,
+    );
+    assert_eq!(rc_live, 0, "stderr: {}", String::from_utf8_lossy(&err_live));
+    let live_str = String::from_utf8_lossy(&out_live);
+    assert!(live_str.contains("RAFT_ROLLING_COMPLETE order=aspen1,aspen3,britton-desktop"));
+    {
+        let guard = srv_ok
+            .state
+            .0
+            .lock()
+            .map_err(|_| String::from("lock poisoned"))?;
+        let scopes: Vec<String> = guard
+            .acquire_requests
+            .iter()
+            .filter_map(|v| v.get("scope").and_then(Value::as_str).map(ToOwned::to_owned))
+            .collect();
+        assert_eq!(
+            scopes,
+            vec![
+                String::from("aspen1 system"),
+                String::from("aspen3 system"),
+                String::from("britton-desktop system"),
+            ],
+            "hosts must be claimed and deployed strictly followers-first, leader-last"
+        );
+    }
+
+    // 3. Inter-step quorum loss after first follower HALTS before touching second follower or leader.
+    let mut st_halt = MockKilnState::new();
+    // 1st health check (initial plan) succeeds; 2nd health check (after aspen1) loses quorum.
+    st_halt.health_responses.push_back(healthy_cluster);
+    st_halt.health_responses.push_back(json!({
+        "machine": "britton-desktop",
+        "control_plane": {
+            "healthy": true,
+            "cluster": {
+                "enabled": true,
+                "node_id": "britton-desktop",
+                "role": "leader",
+                "leader_id": "britton-desktop",
+                "leader_ready": true,
+                "has_quorum": false,
+                "voters": ["britton-desktop", "aspen3", "aspen1"]
+            }
+        }
+    }));
+    st_halt.default_machines_response = Some(healthy_machines);
+    let srv_halt = MockKilnServer::start(st_halt)?;
+
+    let mut runner_halt = FakeRunner::new();
+    let mut out_halt = Vec::new();
+    let mut err_halt = Vec::new();
+    let rc_halt = run_with_env(
+        &[
+            String::from("--raft-rolling"),
+            String::from("--repo"),
+            repo.clone(),
+            String::from("--backend"),
+            String::from("raw"),
+            String::from("--claims-url"),
+            srv_halt.url.clone(),
+            String::from("--receipt-dir"),
+            receipt_dir.to_string_lossy().into_owned(),
+        ],
+        &mut runner_halt,
+        &mut out_halt,
+        &mut err_halt,
+        &denv,
+    );
+    assert_ne!(rc_halt, 0, "quorum loss after step 1 must halt rollout");
+    assert!(
+        String::from_utf8_lossy(&err_halt).contains("has_quorum=false"),
+        "stderr should cite quorum loss: {}",
+        String::from_utf8_lossy(&err_halt)
+    );
+    {
+        let guard = srv_halt
+            .state
+            .0
+            .lock()
+            .map_err(|_| String::from("lock poisoned"))?;
+        let scopes: Vec<String> = guard
+            .acquire_requests
+            .iter()
+            .filter_map(|v| v.get("scope").and_then(Value::as_str).map(ToOwned::to_owned))
+            .collect();
+        assert_eq!(
+            scopes,
+            vec![String::from("aspen1 system")],
+            "must NOT advance to aspen3 or leader britton-desktop after quorum loss"
+        );
+    }
+
+    // 4. Combining --raft-rolling with --fleet-canary fails closed (exit 2).
+    let mut out_conflict = Vec::new();
+    let mut err_conflict = Vec::new();
+    let rc_conflict = run_with_env(
+        &[
+            String::from("britton-desktop"),
+            String::from("--raft-rolling"),
+            String::from("--fleet-canary"),
+            String::from("--repo"),
+            repo,
+        ],
+        &mut runner_halt,
+        &mut out_conflict,
+        &mut err_conflict,
+        &denv,
+    );
+    assert_eq!(rc_conflict, 2);
     Ok(())
 }

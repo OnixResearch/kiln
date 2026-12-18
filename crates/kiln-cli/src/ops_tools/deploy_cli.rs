@@ -107,6 +107,8 @@ pub struct DeployArgs {
     pub receipt_dir: String,
     pub fleet_canary: bool,
     pub fleet_hosts: Option<String>,
+    pub raft_rolling: bool,
+    pub raft_hosts: Option<String>,
     pub slo_url: Option<String>,
     pub allow_session_restart: bool,
     pub rollback_timer_secs: u64,
@@ -114,6 +116,7 @@ pub struct DeployArgs {
 
 const HELP_TEXT: &str = "\
 usage: onix-deploy <host> [OPTIONS]
+       onix-deploy [host] --raft-rolling [--raft-hosts CSV] [OPTIONS]
 
 Deploy a NixOS host configuration safely with Kiln claims, smoke gate, and auto-rollback.
 
@@ -146,6 +149,8 @@ Options:
   --receipt-dir PATH          Directory for deterministic deploy provenance JSON receipts
   --fleet-canary, --fleet     Lockstep canary rollout to primary then secondary hosts
   --fleet-hosts CSV           Comma-separated secondary fleet hosts for --fleet-canary
+  --raft-rolling              Raft-aware rolling deploy: followers-first, leader-last with quorum gates
+  --raft-hosts CSV            Comma-separated target hosts for --raft-rolling (defaults to all voters)
   --slo-url URL               Optional HTTP(S) URL checked for HTTP 200 during SLO gate
   --allow-session-restart     Override pre-switch suicide lint for session/transport units
   --rollback-timer-secs N     Dead-man rollback timer seconds on target (0 disables, 10..=3600, default 180)
@@ -218,6 +223,8 @@ where
         receipt_dir: default_receipt_dir,
         fleet_canary: false,
         fleet_hosts: None,
+        raft_rolling: false,
+        raft_hosts: None,
         slo_url: None,
         allow_session_restart: false,
         rollback_timer_secs: default_rollback_timer_secs,
@@ -294,6 +301,10 @@ where
                 args.fleet_canary = true;
                 idx = idx.saturating_add(1);
             }
+            "--raft-rolling" => {
+                args.raft_rolling = true;
+                idx = idx.saturating_add(1);
+            }
             "--allow-session-restart" => {
                 args.allow_session_restart = true;
                 idx = idx.saturating_add(1);
@@ -352,6 +363,10 @@ where
                 args.fleet_hosts = Some(next_val(arg, idx)?);
                 idx = idx.saturating_add(2);
             }
+            "--raft-hosts" => {
+                args.raft_hosts = Some(next_val(arg, idx)?);
+                idx = idx.saturating_add(2);
+            }
             "--slo-url" => {
                 args.slo_url = Some(next_val(arg, idx)?);
                 idx = idx.saturating_add(2);
@@ -393,6 +408,7 @@ where
                         "--microvm-gate-cmd" => args.microvm_gate_cmd = Some(val.to_owned()),
                         "--receipt-dir" => args.receipt_dir = val.to_owned(),
                         "--fleet-hosts" => args.fleet_hosts = Some(val.to_owned()),
+                        "--raft-hosts" => args.raft_hosts = Some(val.to_owned()),
                         "--slo-url" => args.slo_url = Some(val.to_owned()),
                         "--rollback-timer-secs" => {
                             args.rollback_timer_secs = val.parse::<u64>().map_err(|_| {
@@ -428,13 +444,16 @@ where
         }
     }
 
-    let Some(h) = host else {
+    if let Some(h) = host {
+        args.host = h;
+    } else if args.raft_rolling {
+        args.host = String::new();
+    } else {
         return Err(DeployError::new(
             "missing required positional argument <host>",
             2,
         ));
-    };
-    args.host = h;
+    }
     Ok(ParseOutcome::Args(Box::new(args)))
 }
 
