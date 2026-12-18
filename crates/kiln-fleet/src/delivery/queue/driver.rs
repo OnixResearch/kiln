@@ -21,6 +21,12 @@ const STACK_GATE_RECEIPT_SCHEMA: &str = "kiln.speculative-gate-receipt.v1";
 const MAX_GATE_RECEIPT_BYTES: u64 = 256 * 1024;
 /// Maximum UTF-8 bytes of captured gate stdout/stderr retained inside a receipt.
 const MAX_GATE_SUMMARY_BYTES: usize = 4_096;
+/// Default maximum commutativity prover invocations performed in a single driver tick.
+pub const DEFAULT_MAX_COMMUTATIVITY_PROBES_PER_TICK: usize = 8;
+/// Hard ceiling for per-tick commutativity prover invocations.
+pub const MAX_COMMUTATIVITY_PROBES_PER_TICK_CEILING: usize = 64;
+/// Maximum cached non-commuting `(base_sha, pair, drv_lo, drv_hi)` entries retained in memory.
+const MAX_NON_COMMUTING_PROBE_CACHE: usize = 512;
 /// Process-wide sequence counter for unique temporary receipt filenames.
 static RECEIPT_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -1202,6 +1208,9 @@ impl SpeculativeTrainPort for SubprocessSpeculativePort {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MergeTrainStepReport {
     pub merge_train_batches_planned: usize,
+    pub commutativity_probes_attempted: usize,
+    pub commutativity_proofs_recorded: usize,
+    pub commutativity_probes_failed_closed: usize,
     pub speculative_synced: usize,
     pub materialized_stacks: Vec<kiln_types::ContentId>,
     pub gates_launched: Vec<kiln_types::ContentId>,
@@ -1222,6 +1231,10 @@ pub struct MergeTrainDriver {
     store: std::sync::Arc<super::ledger::MergeTrainStore>,
     port: std::sync::Arc<dyn SpeculativeTrainPort>,
     hooks: Vec<crate::config::MergeTrainHookConfig>,
+    prover: Option<std::sync::Arc<dyn super::prover::CommutativityProverPort>>,
+    commutativity_repo_root: Option<std::path::PathBuf>,
+    max_commutativity_probes_per_tick: usize,
+    non_commuting_probe_cache: BTreeSet<(String, (u64, u64), String, String)>,
 }
 
 impl MergeTrainDriver {
@@ -1232,7 +1245,43 @@ impl MergeTrainDriver {
         port: std::sync::Arc<dyn SpeculativeTrainPort>,
         hooks: Vec<crate::config::MergeTrainHookConfig>,
     ) -> Self {
-        Self { store, port, hooks }
+        Self {
+            store,
+            port,
+            hooks,
+            prover: None,
+            commutativity_repo_root: None,
+            max_commutativity_probes_per_tick: DEFAULT_MAX_COMMUTATIVITY_PROBES_PER_TICK,
+            non_commuting_probe_cache: BTreeSet::new(),
+        }
+    }
+
+    /// Attach an autonomous [`super::prover::CommutativityProverPort`] used to
+    /// prove overlapping queued PR derivations before batch planning.
+    #[must_use]
+    pub fn with_commutativity_prover(
+        mut self,
+        prover: std::sync::Arc<dyn super::prover::CommutativityProverPort>,
+    ) -> Self {
+        self.prover = Some(prover);
+        self
+    }
+
+    /// Configure the local repository root forwarded in
+    /// [`super::prover::CommutativityProbeRequest::repo_root`].
+    #[must_use]
+    pub fn with_commutativity_repo_root(mut self, repo_root: std::path::PathBuf) -> Self {
+        self.commutativity_repo_root = Some(repo_root);
+        self
+    }
+
+    /// Override the bounded number of commutativity probes attempted per tick
+    /// (clamped to `1..=MAX_COMMUTATIVITY_PROBES_PER_TICK_CEILING`).
+    #[must_use]
+    pub fn with_max_commutativity_probes_per_tick(mut self, max_probes: usize) -> Self {
+        self.max_commutativity_probes_per_tick =
+            max_probes.clamp(1, MAX_COMMUTATIVITY_PROBES_PER_TICK_CEILING);
+        self
     }
 
     /// Access the underlying durable store.
@@ -1283,7 +1332,7 @@ impl MergeTrainDriver {
     }
 
     fn advance_passive_ledger(
-        &self,
+        &mut self,
         now_ms: u64,
         report: &mut MergeTrainStepReport,
     ) -> Result<kiln_review_core::merge_train::MergeTrainState, String> {
@@ -1291,6 +1340,7 @@ impl MergeTrainDriver {
         if current.paused || current.target_base_sha.is_none() {
             return Ok(current);
         }
+        self.probe_unproved_commutativity_pairs(&current, now_ms, report);
         match self.store.apply(
             kiln_review_core::merge_train::MergeTrainCommand::Tick { now_ms },
             now_ms,
@@ -1319,6 +1369,205 @@ impl MergeTrainDriver {
             Err(error) => return Err(error.to_string()),
         }
         self.store.load_state()
+    }
+
+    fn probe_unproved_commutativity_pairs(
+        &mut self,
+        current: &kiln_review_core::merge_train::MergeTrainState,
+        now_ms: u64,
+        report: &mut MergeTrainStepReport,
+    ) {
+        let Some(prover) = self.prover.as_ref().map(std::sync::Arc::clone) else {
+            return;
+        };
+        if current.paused
+            || current.active_batch.is_some()
+            || current.bisect.is_some()
+            || current.queued.len() < 2
+        {
+            return;
+        }
+        let Some(base_sha) = current
+            .target_base_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|sha| !sha.is_empty())
+        else {
+            return;
+        };
+
+        self.non_commuting_probe_cache
+            .retain(|(cached_base, _, _, _)| cached_base == base_sha);
+
+        let mut proved_pairs: BTreeSet<(u64, u64)> = current
+            .commutativity_proofs
+            .iter()
+            .filter(|proof| proof.base_sha == base_sha)
+            .map(kiln_review_core::merge_train::CommutativityProof::canonical_pair)
+            .collect();
+
+        let mut probes_attempted: usize = 0;
+        let max_probes = self.max_commutativity_probes_per_tick;
+
+        // Prefix-growing order `(0,1), (0,2), (1,2), (0,3), (1,3), (2,3)...`
+        // maximizes complete pairwise coverage for the head of the queue within
+        // the per-tick probe cap.
+        'outer: for j in 1..current.queued.len() {
+            for i in 0..j {
+                if probes_attempted >= max_probes {
+                    break 'outer;
+                }
+                let (Some(left), Some(right)) = (current.queued.get(i), current.queued.get(j))
+                else {
+                    continue;
+                };
+                let (Some(left_drv), Some(right_drv)) = (&left.derivation, &right.derivation)
+                else {
+                    continue;
+                };
+                let pair = canonical_pr_pair(left.pr_number, right.pr_number);
+                if proved_pairs.contains(&pair) {
+                    continue;
+                }
+                if entries_are_non_mechanical_path_disjoint(
+                    left,
+                    right,
+                    &current.policy.mechanical_allowlist,
+                ) {
+                    continue;
+                }
+
+                let (drv_lo, drv_hi) = if left.pr_number <= right.pr_number {
+                    (
+                        left_drv.derivation_blake3.clone(),
+                        right_drv.derivation_blake3.clone(),
+                    )
+                } else {
+                    (
+                        right_drv.derivation_blake3.clone(),
+                        left_drv.derivation_blake3.clone(),
+                    )
+                };
+                let cache_key = (base_sha.to_owned(), pair, drv_lo, drv_hi);
+                if self.non_commuting_probe_cache.contains(&cache_key) {
+                    continue;
+                }
+
+                let request = super::prover::CommutativityProbeRequest {
+                    repo_root: self.commutativity_repo_root.clone(),
+                    base_ref: base_sha.to_owned(),
+                    left_pr: left.pr_number,
+                    right_pr: right.pr_number,
+                    left_entry_id: format!("pr-{}", left.pr_number),
+                    right_entry_id: format!("pr-{}", right.pr_number),
+                    left: left_drv.clone(),
+                    right: right_drv.clone(),
+                };
+
+                probes_attempted = probes_attempted.saturating_add(1);
+                report.commutativity_probes_attempted =
+                    report.commutativity_probes_attempted.saturating_add(1);
+
+                match prover.prove(&request) {
+                    Ok(super::prover::CommutativityProbeOutcome::Commutes(proof)) => {
+                        let binding_ok = proof.validate().is_ok()
+                            && proof.is_commutative()
+                            && proof.matches_pair(left.pr_number, right.pr_number)
+                            && proof.base_sha == base_sha;
+                        if !binding_ok {
+                            report.commutativity_probes_failed_closed =
+                                report.commutativity_probes_failed_closed.saturating_add(1);
+                            crate::log::warn(
+                                "merge_train.commutativity_probe_invalid_proof",
+                                serde_json::json!({
+                                    "pr_a": left.pr_number,
+                                    "pr_b": right.pr_number,
+                                    "base_sha": base_sha,
+                                }),
+                            );
+                            continue;
+                        }
+                        let proof_blake3 = proof.proof_blake3.clone();
+                        match self.store.apply(
+                            kiln_review_core::merge_train::MergeTrainCommand::RecordCommutativityProof {
+                                proof,
+                            },
+                            now_ms,
+                        ) {
+                            Ok(_) => {
+                                proved_pairs.insert(pair);
+                                report.commutativity_proofs_recorded =
+                                    report.commutativity_proofs_recorded.saturating_add(1);
+                                crate::log::info(
+                                    "merge_train.commutativity_proof_recorded",
+                                    serde_json::json!({
+                                        "pr_a": left.pr_number,
+                                        "pr_b": right.pr_number,
+                                        "base_sha": base_sha,
+                                        "proof_blake3": proof_blake3,
+                                    }),
+                                );
+                            }
+                            Err(error) => {
+                                report.commutativity_probes_failed_closed =
+                                    report.commutativity_probes_failed_closed.saturating_add(1);
+                                crate::log::warn(
+                                    "merge_train.commutativity_proof_record_failed",
+                                    serde_json::json!({
+                                        "pr_a": left.pr_number,
+                                        "pr_b": right.pr_number,
+                                        "base_sha": base_sha,
+                                        "error": error.to_string(),
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                    Ok(super::prover::CommutativityProbeOutcome::NonCommuting { reason }) => {
+                        report.commutativity_probes_failed_closed =
+                            report.commutativity_probes_failed_closed.saturating_add(1);
+                        if self.non_commuting_probe_cache.len() < MAX_NON_COMMUTING_PROBE_CACHE {
+                            self.non_commuting_probe_cache.insert(cache_key);
+                        }
+                        crate::log::warn(
+                            "merge_train.commutativity_probe_non_commuting",
+                            serde_json::json!({
+                                "pr_a": left.pr_number,
+                                "pr_b": right.pr_number,
+                                "base_sha": base_sha,
+                                "reason": reason,
+                            }),
+                        );
+                    }
+                    Ok(super::prover::CommutativityProbeOutcome::Inconclusive { reason }) => {
+                        report.commutativity_probes_failed_closed =
+                            report.commutativity_probes_failed_closed.saturating_add(1);
+                        crate::log::warn(
+                            "merge_train.commutativity_probe_inconclusive",
+                            serde_json::json!({
+                                "pr_a": left.pr_number,
+                                "pr_b": right.pr_number,
+                                "base_sha": base_sha,
+                                "reason": reason,
+                            }),
+                        );
+                    }
+                    Err(error) => {
+                        report.commutativity_probes_failed_closed =
+                            report.commutativity_probes_failed_closed.saturating_add(1);
+                        crate::log::warn(
+                            "merge_train.commutativity_probe_failed",
+                            serde_json::json!({
+                                "pr_a": left.pr_number,
+                                "pr_b": right.pr_number,
+                                "base_sha": base_sha,
+                                "error": error.to_string(),
+                            }),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn sync_queued_entries_into_speculative(
@@ -1866,10 +2115,44 @@ fn emit_driver_hook(
     }
 }
 
+const fn canonical_pr_pair(x: u64, y: u64) -> (u64, u64) {
+    if x <= y { (x, y) } else { (y, x) }
+}
+
+fn entries_are_non_mechanical_path_disjoint(
+    a: &kiln_review_core::merge_train::MergeTrainEntry,
+    b: &kiln_review_core::merge_train::MergeTrainEntry,
+    allowlist: &kiln_review_core::merge_train::MechanicalAllowlist,
+) -> bool {
+    if a.touched_paths.is_empty() || b.touched_paths.is_empty() {
+        return false;
+    }
+    let a_non_mech: BTreeSet<&str> = a
+        .touched_paths
+        .iter()
+        .map(String::as_str)
+        .filter(|path| allowlist.match_path(path).is_none())
+        .collect();
+    !b.touched_paths
+        .iter()
+        .map(String::as_str)
+        .filter(|path| allowlist.match_path(path).is_none())
+        .any(|path| a_non_mech.contains(path))
+}
+
 fn merge_step_reports(into: &mut MergeTrainStepReport, from: MergeTrainStepReport) {
     into.merge_train_batches_planned = into
         .merge_train_batches_planned
         .saturating_add(from.merge_train_batches_planned);
+    into.commutativity_probes_attempted = into
+        .commutativity_probes_attempted
+        .saturating_add(from.commutativity_probes_attempted);
+    into.commutativity_proofs_recorded = into
+        .commutativity_proofs_recorded
+        .saturating_add(from.commutativity_proofs_recorded);
+    into.commutativity_probes_failed_closed = into
+        .commutativity_probes_failed_closed
+        .saturating_add(from.commutativity_probes_failed_closed);
     into.speculative_synced = into
         .speculative_synced
         .saturating_add(from.speculative_synced);

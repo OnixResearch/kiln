@@ -1144,3 +1144,500 @@ fn failure_trace_sanitizes_host_whitespace_and_control_wrapped_blanks_for_kiln_s
         Some("unknown-holder")
     );
 }
+
+fn blake3_digest(ch: char) -> String {
+    format!("blake3:{}", ch.to_string().repeat(64))
+}
+
+fn make_derivation(
+    drv_char: char,
+    parent_char: char,
+    out_char: char,
+    early_cutoff_hit: bool,
+) -> kiln_review_core::merge_train::TransformDerivationRef {
+    kiln_review_core::merge_train::TransformDerivationRef {
+        derivation_blake3: blake3_digest(drv_char),
+        parent_tree_blake3: blake3_digest(parent_char),
+        output_tree_blake3: blake3_digest(out_char),
+        op_kind: "ast_refactor".to_owned(),
+        early_cutoff_hit,
+    }
+}
+
+fn configure_commutative_parallel_policy(
+    store: &super::MergeTrainStore,
+    now_ms: u64,
+) -> Result<(), String> {
+    let mut policy = kiln_review_core::merge_train::MergeTrainPolicy::autonomous_fast_flush();
+    policy.grouping_mode = kiln_review_core::merge_train::BatchGroupingMode::CommutativeParallel;
+    store
+        .update_policy(policy, now_ms)
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn enqueue_pr_with_derivation(
+    store: &super::MergeTrainStore,
+    pr_number: u64,
+    sha_char: char,
+    enqueued_at_ms: u64,
+    touched_paths: Vec<String>,
+    derivation: Option<kiln_review_core::merge_train::TransformDerivationRef>,
+) -> Result<(), String> {
+    let mut commands = vec![
+        kiln_review_core::merge_train::MergeTrainCommand::Enqueue {
+            pr_number,
+            repository: "OnixResearch/kiln".to_owned(),
+            target_branch: "dev".to_owned(),
+            head_sha: sha_char.to_string().repeat(40),
+            change_id: Some(format!("kzvqpl{pr_number}")),
+            author: format!("author-{pr_number}"),
+            reviewed: true,
+            last_green_ms: Some(enqueued_at_ms.saturating_sub(100)),
+            enqueued_at_ms,
+        },
+        kiln_review_core::merge_train::MergeTrainCommand::SetTouchedPaths {
+            pr_number,
+            touched_paths,
+        },
+    ];
+    if let Some(derivation) = derivation {
+        commands.push(
+            kiln_review_core::merge_train::MergeTrainCommand::AttachDerivationRef {
+                pr_number,
+                derivation,
+            },
+        );
+    }
+    store
+        .apply_sequence(commands, enqueued_at_ms)
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn driver_autonomously_proves_and_batches_overlapping_commuting_prs_in_parallel()
+-> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let store = std::sync::Arc::new(super::MergeTrainStore::open(
+        &dir.path().join("fleet.sqlite"),
+    )?);
+    configure_commutative_parallel_policy(&store, 9_000)?;
+    let base_sha = "1111111111111111111111111111111111111111";
+    store
+        .apply(
+            kiln_review_core::merge_train::MergeTrainCommand::TargetMoved {
+                target_branch: "dev".to_owned(),
+                new_base_sha: base_sha.to_owned(),
+                observed_at_ms: 9_000,
+            },
+            9_000,
+        )
+        .map_err(|error| error.to_string())?;
+
+    // Both PR 301 and PR 302 touch the exact same non-mechanical file, so without
+    // an autonomous commutativity proof they would be serialized.
+    enqueue_pr_with_derivation(
+        &store,
+        301,
+        'a',
+        10_000,
+        vec!["crates/shared/src/lib.rs".to_owned()],
+        Some(make_derivation('a', '0', '1', false)),
+    )?;
+    enqueue_pr_with_derivation(
+        &store,
+        302,
+        'b',
+        10_100,
+        vec!["crates/shared/src/lib.rs".to_owned()],
+        Some(make_derivation('b', '0', '2', true)),
+    )?;
+
+    let base_tree = blake3_digest('0');
+    let prover = std::sync::Arc::new(
+        super::FakeCommutativityProver::inconclusive_by_default()
+            .with_commuting_pair(301, 302, base_sha, &base_tree, false),
+    );
+    let port = std::sync::Arc::new(ScriptedTrainPort::new(&[]));
+    let mut driver = super::MergeTrainDriver::new(
+        std::sync::Arc::clone(&store),
+        std::sync::Arc::clone(&port) as std::sync::Arc<dyn super::SpeculativeTrainPort>,
+        Vec::new(),
+    )
+    .with_commutativity_prover(
+        std::sync::Arc::clone(&prover) as std::sync::Arc<dyn super::CommutativityProverPort>
+    );
+
+    let step_at = 10_000 + kiln_review_core::merge_train::DEFAULT_IDLE_FAST_FLUSH_MS;
+    let report = driver.step(step_at)?;
+    assert_eq!(report.commutativity_probes_attempted, 1);
+    assert_eq!(report.commutativity_proofs_recorded, 1);
+    assert_eq!(report.commutativity_probes_failed_closed, 0);
+    assert_eq!(report.merge_train_batches_planned, 1);
+    assert_eq!(prover.call_count(), 1);
+
+    let state = store.load_state()?;
+    assert_eq!(state.commutativity_proofs.len(), 1);
+    let active = state
+        .active_batch
+        .as_ref()
+        .ok_or_else(|| "expected parallel commutative batch to be planned".to_owned())?;
+    assert_eq!(active.pr_numbers(), vec![301, 302]);
+    assert!(
+        active.commutative_batch_verified,
+        "overlapping PRs proved by prover must be verified as a commutative parallel batch"
+    );
+    assert_eq!(state.metrics.commutative_batches_planned_total, 1);
+    assert_eq!(state.metrics.early_cutoff_reuses_total, 1);
+    Ok(())
+}
+
+#[test]
+fn driver_keeps_non_commuting_pair_serialized_while_admitting_unrelated_disjoint_pr()
+-> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let store = std::sync::Arc::new(super::MergeTrainStore::open(
+        &dir.path().join("fleet.sqlite"),
+    )?);
+    configure_commutative_parallel_policy(&store, 9_000)?;
+    let base_sha = "2222222222222222222222222222222222222222";
+    store
+        .apply(
+            kiln_review_core::merge_train::MergeTrainCommand::TargetMoved {
+                target_branch: "dev".to_owned(),
+                new_base_sha: base_sha.to_owned(),
+                observed_at_ms: 9_000,
+            },
+            9_000,
+        )
+        .map_err(|error| error.to_string())?;
+
+    // PR 401 and PR 402 overlap and do NOT commute; PR 403 is path-disjoint.
+    enqueue_pr_with_derivation(
+        &store,
+        401,
+        'a',
+        10_000,
+        vec!["crates/shared/src/lib.rs".to_owned()],
+        Some(make_derivation('a', '0', '1', false)),
+    )?;
+    enqueue_pr_with_derivation(
+        &store,
+        402,
+        'b',
+        10_100,
+        vec!["crates/shared/src/lib.rs".to_owned()],
+        Some(make_derivation('b', '0', '2', false)),
+    )?;
+    enqueue_pr_with_derivation(
+        &store,
+        403,
+        'c',
+        10_200,
+        vec!["crates/other/src/lib.rs".to_owned()],
+        Some(make_derivation('c', '0', '3', false)),
+    )?;
+
+    let prover = std::sync::Arc::new(
+        super::FakeCommutativityProver::inconclusive_by_default().with_pair_result(
+            401,
+            402,
+            Ok(super::CommutativityProbeOutcome::NonCommuting {
+                reason: "diverging edits on crates/shared/src/lib.rs".to_owned(),
+            }),
+        ),
+    );
+    let port = std::sync::Arc::new(ScriptedTrainPort::new(&[]));
+    let mut driver = super::MergeTrainDriver::new(
+        std::sync::Arc::clone(&store),
+        std::sync::Arc::clone(&port) as std::sync::Arc<dyn super::SpeculativeTrainPort>,
+        Vec::new(),
+    )
+    .with_commutativity_prover(
+        std::sync::Arc::clone(&prover) as std::sync::Arc<dyn super::CommutativityProverPort>
+    );
+
+    let step_at = 10_000 + kiln_review_core::merge_train::DEFAULT_IDLE_FAST_FLUSH_MS;
+    let report = driver.step(step_at)?;
+    // Only (401, 402) overlaps; (401, 403) and (402, 403) are already path-disjoint so skipped!
+    assert_eq!(report.commutativity_probes_attempted, 1);
+    assert_eq!(report.commutativity_proofs_recorded, 0);
+    assert_eq!(report.commutativity_probes_failed_closed, 1);
+    assert_eq!(report.merge_train_batches_planned, 1);
+
+    let state = store.load_state()?;
+    assert!(state.commutativity_proofs.is_empty());
+    let active = state
+        .active_batch
+        .as_ref()
+        .ok_or_else(|| "expected active batch with PR 401 and disjoint PR 403".to_owned())?;
+    assert_eq!(active.pr_numbers(), vec![401, 403]);
+    Ok(())
+}
+
+#[test]
+fn driver_fails_closed_on_prover_timeout_and_malformed_json_without_stalling_tick()
+-> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let base_sha = "3333333333333333333333333333333333333333";
+
+    // Case 1: Prover returns TimedOut error -> fails closed to serial ordering, tick succeeds.
+    {
+        let store = std::sync::Arc::new(super::MergeTrainStore::open(
+            &dir.path().join("timeout.sqlite"),
+        )?);
+        configure_commutative_parallel_policy(&store, 9_000)?;
+        store
+            .apply(
+                kiln_review_core::merge_train::MergeTrainCommand::TargetMoved {
+                    target_branch: "dev".to_owned(),
+                    new_base_sha: base_sha.to_owned(),
+                    observed_at_ms: 9_000,
+                },
+                9_000,
+            )
+            .map_err(|error| error.to_string())?;
+        enqueue_pr_with_derivation(
+            &store,
+            501,
+            'a',
+            10_000,
+            vec!["crates/shared/src/lib.rs".to_owned()],
+            Some(make_derivation('a', '0', '1', false)),
+        )?;
+        enqueue_pr_with_derivation(
+            &store,
+            502,
+            'b',
+            10_100,
+            vec!["crates/shared/src/lib.rs".to_owned()],
+            Some(make_derivation('b', '0', '2', false)),
+        )?;
+
+        let prover = std::sync::Arc::new(super::FakeCommutativityProver::new(Err(
+            super::CommutativityProverError::TimedOut { timeout_ms: 10_000 },
+        )));
+        let port = std::sync::Arc::new(ScriptedTrainPort::new(&[]));
+        let mut driver = super::MergeTrainDriver::new(
+            std::sync::Arc::clone(&store),
+            std::sync::Arc::clone(&port) as std::sync::Arc<dyn super::SpeculativeTrainPort>,
+            Vec::new(),
+        )
+        .with_commutativity_prover(
+            std::sync::Arc::clone(&prover) as std::sync::Arc<dyn super::CommutativityProverPort>
+        );
+
+        let report =
+            driver.step(10_000 + kiln_review_core::merge_train::DEFAULT_IDLE_FAST_FLUSH_MS)?;
+        assert_eq!(report.commutativity_probes_attempted, 1);
+        assert_eq!(report.commutativity_proofs_recorded, 0);
+        assert_eq!(report.commutativity_probes_failed_closed, 1);
+        assert_eq!(report.merge_train_batches_planned, 1);
+        let active = store
+            .status()?
+            .active_batch
+            .ok_or_else(|| "expected serial head PR 501 batch".to_owned())?;
+        assert_eq!(active.pr_numbers(), vec![501]);
+    }
+
+    // Case 2: SubprocessDrvcsProverPort returning malformed JSON -> fails closed cleanly.
+    {
+        let store = std::sync::Arc::new(super::MergeTrainStore::open(
+            &dir.path().join("malformed.sqlite"),
+        )?);
+        configure_commutative_parallel_policy(&store, 9_000)?;
+        store
+            .apply(
+                kiln_review_core::merge_train::MergeTrainCommand::TargetMoved {
+                    target_branch: "dev".to_owned(),
+                    new_base_sha: base_sha.to_owned(),
+                    observed_at_ms: 9_000,
+                },
+                9_000,
+            )
+            .map_err(|error| error.to_string())?;
+        enqueue_pr_with_derivation(
+            &store,
+            511,
+            'a',
+            10_000,
+            vec!["crates/shared/src/lib.rs".to_owned()],
+            Some(make_derivation('a', '0', '1', false)),
+        )?;
+        enqueue_pr_with_derivation(
+            &store,
+            512,
+            'b',
+            10_100,
+            vec!["crates/shared/src/lib.rs".to_owned()],
+            Some(make_derivation('b', '0', '2', false)),
+        )?;
+
+        let bad_prover_bin = dir.path().join("malformed-drvcs.nu");
+        write_nu_executable(
+            &bad_prover_bin,
+            "def --wrapped main [...args] { print \"{broken json\" }\n",
+        )?;
+        let prover = std::sync::Arc::new(super::SubprocessDrvcsProverPort::new(bad_prover_bin));
+        let port = std::sync::Arc::new(ScriptedTrainPort::new(&[]));
+        let mut driver = super::MergeTrainDriver::new(
+            std::sync::Arc::clone(&store),
+            std::sync::Arc::clone(&port) as std::sync::Arc<dyn super::SpeculativeTrainPort>,
+            Vec::new(),
+        )
+        .with_commutativity_prover(
+            std::sync::Arc::clone(&prover) as std::sync::Arc<dyn super::CommutativityProverPort>
+        );
+
+        let report =
+            driver.step(10_000 + kiln_review_core::merge_train::DEFAULT_IDLE_FAST_FLUSH_MS)?;
+        assert_eq!(report.commutativity_probes_attempted, 1);
+        assert_eq!(report.commutativity_proofs_recorded, 0);
+        assert_eq!(report.commutativity_probes_failed_closed, 1);
+        let active = store
+            .status()?
+            .active_batch
+            .ok_or_else(|| "expected serial head PR 511 batch".to_owned())?;
+        assert_eq!(active.pr_numbers(), vec![511]);
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct PendingTrainPort;
+
+impl super::SpeculativeTrainPort for PendingTrainPort {
+    fn materialize_branchfs_stack(
+        &self,
+        _stack_identity: &kiln_types::ContentId,
+        _base_revision: &kiln_types::ContentId,
+        _candidates: &[kiln_types::CandidateId],
+        _jj_changes: &[String],
+        _generation: u64,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn launch_speculative_gate(
+        &self,
+        _stack_identity: &kiln_types::ContentId,
+        _candidates: &[kiln_types::CandidateId],
+        _generation: u64,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn poll_speculative_gate(
+        &self,
+        _stack_identity: &kiln_types::ContentId,
+    ) -> Result<super::SpeculativeGateOutcome, String> {
+        Ok(super::SpeculativeGateOutcome::Pending)
+    }
+
+    fn land_jj_prefix(
+        &self,
+        _stack_identity: &kiln_types::ContentId,
+        base_revision: &kiln_types::ContentId,
+        _candidates: &[kiln_types::CandidateId],
+        _jj_changes: &[String],
+    ) -> Result<kiln_types::ContentId, String> {
+        Ok(base_revision.clone())
+    }
+
+    fn abort_branchfs_stack(
+        &self,
+        _stack_identity: &kiln_types::ContentId,
+        _reason: kiln_ci_core::speculative_train::AbortReason,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn driver_respects_per_tick_commutativity_probe_cap() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let store = std::sync::Arc::new(super::MergeTrainStore::open(
+        &dir.path().join("cap.sqlite"),
+    )?);
+    let mut policy = kiln_review_core::merge_train::MergeTrainPolicy::autonomous_fast_flush();
+    policy.grouping_mode = kiln_review_core::merge_train::BatchGroupingMode::CommutativeParallel;
+    // Keep batch_wait long and fast-flush disabled on these ticks so queue stays un-flushed
+    // while we verify exact per-tick probe capping across multiple overlapping PRs.
+    policy.idle_fast_flush_ms = None;
+    policy.max_batch_size = 8;
+    store
+        .update_policy(policy, 9_000)
+        .map_err(|error| error.to_string())?;
+
+    let base_sha = "4444444444444444444444444444444444444444";
+    store
+        .apply(
+            kiln_review_core::merge_train::MergeTrainCommand::TargetMoved {
+                target_branch: "dev".to_owned(),
+                new_base_sha: base_sha.to_owned(),
+                observed_at_ms: 9_000,
+            },
+            9_000,
+        )
+        .map_err(|error| error.to_string())?;
+
+    // 4 overlapping PRs => 6 unordered overlapping pairs.
+    for (idx, (pr, ch)) in [(601, 'a'), (602, 'b'), (603, 'c'), (604, 'd')]
+        .into_iter()
+        .enumerate()
+    {
+        enqueue_pr_with_derivation(
+            &store,
+            pr,
+            ch,
+            10_000 + idx as u64 * 10,
+            vec!["crates/shared/src/lib.rs".to_owned()],
+            Some(make_derivation(ch, '0', ch, false)),
+        )?;
+    }
+
+    let base_tree = blake3_digest('0');
+    let prover = std::sync::Arc::new(
+        super::FakeCommutativityProver::inconclusive_by_default()
+            .with_commuting_pair(601, 602, base_sha, &base_tree, false)
+            .with_commuting_pair(601, 603, base_sha, &base_tree, false)
+            .with_commuting_pair(602, 603, base_sha, &base_tree, false)
+            .with_commuting_pair(601, 604, base_sha, &base_tree, false)
+            .with_commuting_pair(602, 604, base_sha, &base_tree, false)
+            .with_commuting_pair(603, 604, base_sha, &base_tree, false),
+    );
+    let port = std::sync::Arc::new(PendingTrainPort);
+    let mut driver = super::MergeTrainDriver::new(
+        std::sync::Arc::clone(&store),
+        std::sync::Arc::clone(&port) as std::sync::Arc<dyn super::SpeculativeTrainPort>,
+        Vec::new(),
+    )
+    .with_commutativity_prover(
+        std::sync::Arc::clone(&prover) as std::sync::Arc<dyn super::CommutativityProverPort>
+    )
+    .with_max_commutativity_probes_per_tick(2);
+
+    // Tick 1: at most 2 probes executed even though 6 overlapping pairs exist.
+    let report1 = driver.step(10_500)?;
+    assert_eq!(report1.commutativity_probes_attempted, 2);
+    assert_eq!(report1.commutativity_proofs_recorded, 2);
+    assert_eq!(prover.call_count(), 2);
+    assert_eq!(store.load_state()?.commutativity_proofs.len(), 2);
+
+    // Tick 2: already-proved pairs are skipped and the next 2 pairs are proved.
+    let report2 = driver.step(10_600)?;
+    assert_eq!(report2.commutativity_probes_attempted, 2);
+    assert_eq!(report2.commutativity_proofs_recorded, 2);
+    assert_eq!(prover.call_count(), 4);
+    assert_eq!(store.load_state()?.commutativity_proofs.len(), 4);
+
+    // Verify prefix-growing order probed (601, 602), (601, 603), (602, 603), (601, 604).
+    let pairs: Vec<(u64, u64)> = prover
+        .recorded_requests()
+        .iter()
+        .map(super::CommutativityProbeRequest::canonical_pair)
+        .collect();
+    assert_eq!(pairs, vec![(601, 602), (601, 603), (602, 603), (601, 604)]);
+    Ok(())
+}

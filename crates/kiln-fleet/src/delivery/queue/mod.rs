@@ -11,6 +11,7 @@ mod failure_trace;
 #[cfg(test)]
 mod hooktests;
 mod ledger;
+mod prover;
 #[cfg(test)]
 mod storetests;
 
@@ -19,3 +20,4 @@ pub use self::driver::*;
 pub use self::events::*;
 pub use self::failure_trace::*;
 pub use self::ledger::*;
+pub use self::prover::*;
