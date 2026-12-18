@@ -7,6 +7,7 @@ pub mod deploy_cli;
 pub mod deploy_scripts;
 pub mod disk_gc;
 pub mod hot_ship;
+pub mod iroh_converge;
 pub mod worktree_gc;
 
 #[cfg(test)]

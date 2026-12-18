@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod eval_cache_mesh;
+pub mod fleet_state_sync;
 pub mod memo_archive;
 pub mod nat_dialer;
 pub mod p2p_pool_transport;
@@ -14,6 +15,22 @@ pub mod store_mesh;
 mod ticket;
 mod transport;
 pub mod tree_cache;
+pub mod verify_dispatch;
+
+pub use fleet_state_sync::{
+    ConvergenceAction, ConvergenceBlockReason, ConvergenceDeferReason, DEFAULT_MIN_FREE_BYTES,
+    DEPLOY_ALPN, DESIRED_HOST_GENERATION_SCHEMA, DESIRED_KEY_PREFIX, DISK_CRITICAL_USED_PCT,
+    DISK_WARN_USED_PCT, DesiredHostGeneration, DiskHealthReport, DiskHealthStatus,
+    FLEET_STATE_ALPN, FleetStateError, FleetStateMesh, FleetStateMeshConfig,
+    LIVE_HOST_TELEMETRY_SCHEMA, LIVE_KEY_PREFIX, LiveHostTelemetry, MAX_SIGNED_ENVELOPE_BYTES,
+    SIGNED_ENVELOPE_DOMAIN_DESIRED, SIGNED_ENVELOPE_DOMAIN_LIVE, SignedEnvelope,
+    canonical_json_bytes, current_unix_ms, default_fleet_state_topic_id, desired_state_key,
+    ed25519_public_key_hex_from_seed, ed25519_signing_key_from_iroh, encode_hex_lower,
+    evaluate_disk_health, live_telemetry_key, parse_ed25519_public_key_hex, parse_endpoint_id,
+    plan_host_convergence, sign_desired_generation, sign_desired_generation_from_seed,
+    sign_live_telemetry, signing_key_public_hex, validate_nix_store_path,
+    verify_desired_generation, verify_live_telemetry,
+};
 
 pub use eval_cache_mesh::{
     BoundedEvalCacheStore, DEFAULT_EVAL_CACHE_TIMEOUT, DEFAULT_MAX_CONCURRENT_EVAL_STREAMS,
@@ -75,7 +92,7 @@ pub use store_mesh::{
     StoreArtifactKey, StoreArtifactKind, StoreBlobTicket, StoreHaveAnnouncement,
     StoreLookupRequest, StoreLookupResponse, StoreMeshClock, StoreMeshConfig, StoreMeshError,
     StoreMeshNode, StoreMeshPeerPolicy, parse_blob_hash_hex, parse_canonical_endpoint_id,
-    topic_id_for_label, validate_nix_store_path,
+    topic_id_for_label, validate_nix_store_path as validate_store_mesh_nix_store_path,
 };
 pub use ticket::{
     MAX_TICKET_BYTES, RedactedEndpointTicket, decode_endpoint_ticket, encode_endpoint_ticket,
@@ -90,6 +107,15 @@ pub use tree_cache::{
     InMemoryTreeCacheServer, MAX_ANNOUNCED_DERIVATIONS, MAX_ANNOUNCED_PARENTS, MAX_PEER_ID_BYTES,
     MAX_TREE_CACHE_CHUNK_BYTES, TREE_CACHE_ALPN, TreeCacheError, TreeCacheRequest,
     TreeCacheResponse, TreeCacheResponseStatus, is_canonical_blake3_hex,
+};
+pub use verify_dispatch::{
+    DEFAULT_MAX_CONCURRENT_VERIFY_STREAMS, DEFAULT_MAX_VERIFY_FRAME_BYTES,
+    DEFAULT_MAX_VERIFY_LOG_BYTES, DEFAULT_MAX_VERIFY_RECEIPT_BYTES, DEFAULT_VERIFY_RPC_TIMEOUT,
+    SelectedKvmVerifier, VERIFY_ALPN, VERIFY_FRAME_HEADER_BYTES, VerifierPeerCandidate,
+    VerifyDispatchClient, VerifyDispatchError, VerifyDispatchOutcome, VerifyDispatchServer,
+    VerifyJobRequest, VerifyJobResult, VerifyRunnerFuture, VerifyRunnerPort, VerifyStreamFrame,
+    compute_canonical_receipt_blake3, select_best_kvm_verifier, spawn_verify_dispatch_router,
+    validate_verify_result,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
