@@ -3677,9 +3677,14 @@ dependencies = [
 name = "kiln-adapter-iroh"
 version = "0.1.0"
 dependencies = [
+ "bao-tree",
+ "blake3",
  "iroh",
+ "iroh-blobs",
+ "iroh-gossip",
  "iroh-mdns-address-lookup",
  "iroh-metrics",
+ "iroh-smol-kv",
  "iroh-tickets",
  "iroh-util",
  "irpc",
