@@ -1474,12 +1474,28 @@ fn driver_fails_closed_on_prover_timeout_and_malformed_json_without_stalling_tic
             Some(make_derivation('b', '0', '2', false)),
         )?;
 
-        let bad_prover_bin = dir.path().join("malformed-drvcs.nu");
-        write_nu_executable(
-            &bad_prover_bin,
+        let repo_root = dir.path().join("malformed-repo");
+        std::fs::create_dir_all(&repo_root).map_err(|error| error.to_string())?;
+        let drvs_dir = dir.path().join("malformed-drvs");
+        std::fs::create_dir_all(&drvs_dir).map_err(|error| error.to_string())?;
+        std::fs::write(drvs_dir.join(format!("{}.json", "a".repeat(64))), "{}\n")
+            .map_err(|error| error.to_string())?;
+        std::fs::write(drvs_dir.join(format!("{}.json", "b".repeat(64))), "{}\n")
+            .map_err(|error| error.to_string())?;
+
+        let nu_bin = find_program_in_path("nu")?;
+        let bad_prover_script = dir.path().join("malformed-drvcs.nu");
+        std::fs::write(
+            &bad_prover_script,
             "def --wrapped main [...args] { print \"{broken json\" }\n",
-        )?;
-        let prover = std::sync::Arc::new(super::SubprocessDrvcsProverPort::new(bad_prover_bin));
+        )
+        .map_err(|error| error.to_string())?;
+        let prover = std::sync::Arc::new(
+            super::SubprocessDrvcsProverPort::new(nu_bin)
+                .with_repo_root(repo_root)
+                .with_derivations_dir(drvs_dir)
+                .with_test_prefix_args([bad_prover_script]),
+        );
         let port = std::sync::Arc::new(ScriptedTrainPort::new(&[]));
         let mut driver = super::MergeTrainDriver::new(
             std::sync::Arc::clone(&store),
@@ -1639,5 +1655,239 @@ fn driver_respects_per_tick_commutativity_probe_cap() -> Result<(), String> {
         .map(super::CommutativityProbeRequest::canonical_pair)
         .collect();
     assert_eq!(pairs, vec![(601, 602), (601, 603), (602, 603), (601, 604)]);
+    Ok(())
+}
+
+#[test]
+fn driver_never_invokes_prover_outside_commutative_parallel_mode() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let base_sha = "5555555555555555555555555555555555555555";
+    let base_tree = blake3_digest('0');
+
+    for (label, mode) in [
+        (
+            "strict_fifo",
+            kiln_review_core::merge_train::BatchGroupingMode::StrictFifo,
+        ),
+        (
+            "conflict_aware",
+            kiln_review_core::merge_train::BatchGroupingMode::ConflictAware,
+        ),
+    ] {
+        let store = std::sync::Arc::new(super::MergeTrainStore::open(
+            &dir.path().join(format!("{label}.sqlite")),
+        )?);
+        let mut policy = kiln_review_core::merge_train::MergeTrainPolicy::autonomous_fast_flush();
+        policy.grouping_mode = mode;
+        store
+            .update_policy(policy, 9_000)
+            .map_err(|error| error.to_string())?;
+        store
+            .apply(
+                kiln_review_core::merge_train::MergeTrainCommand::TargetMoved {
+                    target_branch: "dev".to_owned(),
+                    new_base_sha: base_sha.to_owned(),
+                    observed_at_ms: 9_000,
+                },
+                9_000,
+            )
+            .map_err(|error| error.to_string())?;
+        enqueue_pr_with_derivation(
+            &store,
+            701,
+            'a',
+            10_000,
+            vec!["crates/shared/src/lib.rs".to_owned()],
+            Some(make_derivation('a', '0', '1', false)),
+        )?;
+        enqueue_pr_with_derivation(
+            &store,
+            702,
+            'b',
+            10_100,
+            vec!["crates/shared/src/lib.rs".to_owned()],
+            Some(make_derivation('b', '0', '2', false)),
+        )?;
+
+        let prover = std::sync::Arc::new(
+            super::FakeCommutativityProver::inconclusive_by_default()
+                .with_commuting_pair(701, 702, base_sha, &base_tree, false),
+        );
+        let port = std::sync::Arc::new(PendingTrainPort);
+        let mut driver = super::MergeTrainDriver::new(
+            std::sync::Arc::clone(&store),
+            std::sync::Arc::clone(&port) as std::sync::Arc<dyn super::SpeculativeTrainPort>,
+            Vec::new(),
+        )
+        .with_commutativity_prover(
+            std::sync::Arc::clone(&prover) as std::sync::Arc<dyn super::CommutativityProverPort>
+        );
+
+        let report =
+            driver.step(10_000 + kiln_review_core::merge_train::DEFAULT_IDLE_FAST_FLUSH_MS)?;
+        assert_eq!(
+            prover.call_count(),
+            0,
+            "mode {label} must never invoke commutativity prover"
+        );
+        assert_eq!(report.commutativity_probes_attempted, 0);
+        assert_eq!(report.commutativity_proofs_recorded, 0);
+        assert!(store.load_state()?.commutativity_proofs.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn driver_negative_cache_prevents_inconclusive_or_errored_head_pair_from_starving_later_pairs()
+-> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let store = std::sync::Arc::new(super::MergeTrainStore::open(
+        &dir.path().join("starvation.sqlite"),
+    )?);
+    let mut policy = kiln_review_core::merge_train::MergeTrainPolicy::autonomous_fast_flush();
+    policy.grouping_mode = kiln_review_core::merge_train::BatchGroupingMode::CommutativeParallel;
+    policy.idle_fast_flush_ms = None;
+    policy.max_batch_size = 8;
+    store
+        .update_policy(policy, 9_000)
+        .map_err(|error| error.to_string())?;
+
+    let base_sha = "6666666666666666666666666666666666666666";
+    let base_tree = blake3_digest('0');
+    store
+        .apply(
+            kiln_review_core::merge_train::MergeTrainCommand::TargetMoved {
+                target_branch: "dev".to_owned(),
+                new_base_sha: base_sha.to_owned(),
+                observed_at_ms: 9_000,
+            },
+            9_000,
+        )
+        .map_err(|error| error.to_string())?;
+
+    // 3 overlapping PRs: (801, 802) returns Inconclusive; (801, 803) commutes.
+    for (idx, (pr, ch)) in [(801, 'a'), (802, 'b'), (803, 'c')].into_iter().enumerate() {
+        enqueue_pr_with_derivation(
+            &store,
+            pr,
+            ch,
+            10_000 + idx as u64 * 10,
+            vec!["crates/shared/src/lib.rs".to_owned()],
+            Some(make_derivation(ch, '0', ch, false)),
+        )?;
+    }
+
+    let prover = std::sync::Arc::new(
+        super::FakeCommutativityProver::inconclusive_by_default()
+            .with_pair_result(
+                801,
+                802,
+                Ok(super::CommutativityProbeOutcome::Inconclusive {
+                    reason: "missing local derivation json".to_owned(),
+                }),
+            )
+            .with_commuting_pair(801, 803, base_sha, &base_tree, false),
+    );
+    let port = std::sync::Arc::new(PendingTrainPort);
+    let mut driver = super::MergeTrainDriver::new(
+        std::sync::Arc::clone(&store),
+        std::sync::Arc::clone(&port) as std::sync::Arc<dyn super::SpeculativeTrainPort>,
+        Vec::new(),
+    )
+    .with_commutativity_prover(
+        std::sync::Arc::clone(&prover) as std::sync::Arc<dyn super::CommutativityProverPort>
+    )
+    .with_max_commutativity_probes_per_tick(1);
+
+    // Tick 1 probes (801, 802) -> Inconclusive and caches it.
+    let r1 = driver.step(10_500)?;
+    assert_eq!(r1.commutativity_probes_attempted, 1);
+    assert_eq!(r1.commutativity_probes_failed_closed, 1);
+    assert_eq!(r1.commutativity_proofs_recorded, 0);
+
+    // Tick 2 skips cached (801, 802) and proves (801, 803) instead of starving!
+    let r2 = driver.step(10_600)?;
+    assert_eq!(r2.commutativity_probes_attempted, 1);
+    assert_eq!(r2.commutativity_proofs_recorded, 1);
+    let pairs: Vec<(u64, u64)> = prover
+        .recorded_requests()
+        .iter()
+        .map(super::CommutativityProbeRequest::canonical_pair)
+        .collect();
+    assert_eq!(pairs, vec![(801, 802), (801, 803)]);
+    Ok(())
+}
+
+#[test]
+fn driver_rejects_proof_with_mismatched_base_tree_blake3_at_driver_boundary() -> Result<(), String>
+{
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let store = std::sync::Arc::new(super::MergeTrainStore::open(
+        &dir.path().join("base-tree-mismatch.sqlite"),
+    )?);
+    configure_commutative_parallel_policy(&store, 9_000)?;
+    let base_sha = "7777777777777777777777777777777777777777";
+    store
+        .apply(
+            kiln_review_core::merge_train::MergeTrainCommand::TargetMoved {
+                target_branch: "dev".to_owned(),
+                new_base_sha: base_sha.to_owned(),
+                observed_at_ms: 9_000,
+            },
+            9_000,
+        )
+        .map_err(|error| error.to_string())?;
+
+    // Both derivations have parent_tree_blake3 = digest('0').
+    enqueue_pr_with_derivation(
+        &store,
+        901,
+        'a',
+        10_000,
+        vec!["crates/shared/src/lib.rs".to_owned()],
+        Some(make_derivation('a', '0', '1', false)),
+    )?;
+    enqueue_pr_with_derivation(
+        &store,
+        902,
+        'b',
+        10_100,
+        vec!["crates/shared/src/lib.rs".to_owned()],
+        Some(make_derivation('b', '0', '2', false)),
+    )?;
+
+    // Malicious/buggy prover returns a valid-looking proof bound to a DIFFERENT base_tree_blake3 ('9').
+    let wrong_base_tree = blake3_digest('9');
+    let prover = std::sync::Arc::new(
+        super::FakeCommutativityProver::inconclusive_by_default().with_commuting_pair(
+            901,
+            902,
+            base_sha,
+            &wrong_base_tree,
+            false,
+        ),
+    );
+    let port = std::sync::Arc::new(PendingTrainPort);
+    let mut driver = super::MergeTrainDriver::new(
+        std::sync::Arc::clone(&store),
+        std::sync::Arc::clone(&port) as std::sync::Arc<dyn super::SpeculativeTrainPort>,
+        Vec::new(),
+    )
+    .with_commutativity_prover(
+        std::sync::Arc::clone(&prover) as std::sync::Arc<dyn super::CommutativityProverPort>
+    );
+
+    let report = driver.step(10_000 + kiln_review_core::merge_train::DEFAULT_IDLE_FAST_FLUSH_MS)?;
+    assert_eq!(report.commutativity_probes_attempted, 1);
+    assert_eq!(report.commutativity_proofs_recorded, 0);
+    assert_eq!(report.commutativity_probes_failed_closed, 1);
+
+    let state = store.load_state()?;
+    assert!(state.commutativity_proofs.is_empty());
+    let active = state
+        .active_batch
+        .as_ref()
+        .ok_or_else(|| "expected serial head PR 901 batch".to_owned())?;
+    assert_eq!(active.pr_numbers(), vec![901]);
     Ok(())
 }

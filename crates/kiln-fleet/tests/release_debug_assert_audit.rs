@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 /// Explicit audit opt-out marker requiring a non-empty justification after the colon.
 const PURE_OPT_OUT_MARKER: &str = "debug-assert-pure-ok:";
 
-/// Method name prefixes treated as mutating side effects when called via `.method(...)`.
+/// Method / associated-function name prefixes treated as mutating side effects.
 const MUTATING_METHOD_PREFIXES: &[&str] = &[
     "unlink",
     "remove",
@@ -32,10 +32,29 @@ const MUTATING_METHOD_PREFIXES: &[&str] = &[
     "set_",
     "fetch_",
     "get_or_insert",
+    "resize_",
+    "sort_",
+    "dedup_",
+    "as_mut_",
 ];
 
-/// Exact method names treated as mutating side effects when called via `.method(...)`.
-const MUTATING_METHOD_EXACT: &[&str] = &["store", "take", "replace", "entry"];
+/// Exact method / associated-function names treated as mutating side effects.
+const MUTATING_METHOD_EXACT: &[&str] = &[
+    "store",
+    "take",
+    "replace",
+    "entry",
+    "compare_exchange",
+    "compare_exchange_weak",
+    "borrow_mut",
+    "get_mut",
+    "as_mut",
+    "resize",
+    "sort",
+    "dedup",
+    "splice",
+    "split_off",
+];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum TokenKind {
@@ -433,8 +452,14 @@ impl<'a> Lexer<'a> {
         let b1 = self.peek_at(1);
         let b2 = self.peek_at(2);
 
-        // 3-character compound assignments: <<= and >>=
+        // 3-character operators: inclusive range `..=` and shift-assign `<<=`, `>>=`.
         match (b0, b1, b2) {
+            (b'.', Some(b'.'), Some(b'=')) => {
+                let _ = self.bump_byte();
+                let _ = self.bump_byte();
+                let _ = self.bump_byte();
+                return Some(TokenKind::NonAssignOp);
+            }
             (b'<', Some(b'<'), Some(b'=')) => {
                 let _ = self.bump_byte();
                 let _ = self.bump_byte();
@@ -521,8 +546,30 @@ fn find_matching_delim(tokens: &[Token], open_idx: usize) -> Option<usize> {
     None
 }
 
+fn is_item_introducer_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "mod"
+            | "fn"
+            | "async"
+            | "unsafe"
+            | "extern"
+            | "const"
+            | "struct"
+            | "enum"
+            | "union"
+            | "trait"
+            | "impl"
+            | "type"
+            | "static"
+            | "use"
+            | "macro_rules"
+    )
+}
+
 /// Detect `#[cfg(test)]` attribute starting at `hash_idx` (`#`) and return the
-/// index immediately after the annotated item so test-only blocks are skipped.
+/// index immediately after the annotated item, struct field, enum variant, or
+/// match arm so test-only code is skipped without swallowing enclosing blocks.
 fn skip_cfg_test_item(tokens: &[Token], hash_idx: usize) -> Option<usize> {
     if !matches!(tokens.get(hash_idx).map(|t| &t.kind), Some(TokenKind::Hash)) {
         return None;
@@ -572,7 +619,27 @@ fn skip_cfg_test_item(tokens: &[Token], hash_idx: usize) -> Option<usize> {
         idx = find_matching_delim(tokens, idx.saturating_add(1))?.saturating_add(1);
     }
 
-    // Skip the annotated item through either its top-level `{ ... }` block or `;`.
+    // Peek past optional visibility (`pub` or `pub(...)`) to classify whether this
+    // attribute annotates a standalone item (always terminated by `;` or `{ ... }`)
+    // versus a comma-delimited field, enum variant, or match arm.
+    let mut head_idx = idx;
+    if matches!(
+        tokens.get(head_idx).map(|t| &t.kind),
+        Some(TokenKind::Ident(word)) if word == "pub"
+    ) {
+        head_idx = head_idx.saturating_add(1);
+        if matches!(
+            tokens.get(head_idx).map(|t| &t.kind),
+            Some(TokenKind::OpenDelim('('))
+        ) {
+            head_idx = find_matching_delim(tokens, head_idx)?.saturating_add(1);
+        }
+    }
+    let is_standalone_item = matches!(
+        tokens.get(head_idx).map(|t| &t.kind),
+        Some(TokenKind::Ident(word)) if is_item_introducer_keyword(word)
+    );
+
     while let Some(tok) = tokens.get(idx) {
         match tok.kind {
             TokenKind::OpenDelim('{') => {
@@ -584,6 +651,9 @@ fn skip_cfg_test_item(tokens: &[Token], hash_idx: usize) -> Option<usize> {
                 idx = close.saturating_add(1);
             }
             TokenKind::Semi => return Some(idx.saturating_add(1)),
+            TokenKind::Comma if !is_standalone_item => return Some(idx.saturating_add(1)),
+            // Never swallow the enclosing delimiter (e.g. final `#[cfg(test)]` field before `}`).
+            TokenKind::CloseDelim(_) => return Some(idx),
             _ => idx = idx.saturating_add(1),
         }
     }
@@ -650,23 +720,16 @@ fn split_top_level_args(inner: &[Token]) -> Vec<&[Token]> {
     args
 }
 
-/// Check if `tokens[dot_idx]` (`.`) is followed by a mutating method call
-/// (e.g. `.remove(...)` or `.remove::<T>(...)`).
-fn detect_mutating_method_call(tokens: &[Token], dot_idx: usize) -> Option<String> {
-    let TokenKind::Ident(method_name) = &tokens.get(dot_idx.saturating_add(1))?.kind else {
-        return None;
-    };
-
-    let is_mutating_name = MUTATING_METHOD_EXACT.contains(&method_name.as_str())
+fn is_mutating_callable_name(name: &str) -> bool {
+    MUTATING_METHOD_EXACT.contains(&name)
         || MUTATING_METHOD_PREFIXES
             .iter()
-            .any(|prefix| method_name.starts_with(prefix));
-    if !is_mutating_name {
-        return None;
-    }
+            .any(|prefix| name.starts_with(prefix))
+}
 
-    // Require call syntax: either `(` immediately or turbofish `::<...>` followed by `(`.
-    let mut after_name = dot_idx.saturating_add(2);
+/// Returns `true` if `tokens[name_idx]` is followed by call syntax `(` or `::<...>(`.
+fn has_call_parens_after(tokens: &[Token], name_idx: usize) -> bool {
+    let mut after_name = name_idx.saturating_add(1);
     if matches!(
         tokens.get(after_name).map(|t| &t.kind),
         Some(TokenKind::ColonColon)
@@ -691,15 +754,53 @@ fn detect_mutating_method_call(tokens: &[Token], dot_idx: usize) -> Option<Strin
             scan = scan.saturating_add(1);
         }
     }
-
-    if matches!(
+    matches!(
         tokens.get(after_name).map(|t| &t.kind),
         Some(TokenKind::OpenDelim('('))
-    ) {
+    )
+}
+
+/// Check if `tokens[dot_idx]` (`.`) is followed by a mutating method call
+/// (e.g. `.remove(...)` or `.remove::<T>(...)`).
+fn detect_mutating_method_call(tokens: &[Token], dot_idx: usize) -> Option<String> {
+    let name_idx = dot_idx.saturating_add(1);
+    let TokenKind::Ident(method_name) = &tokens.get(name_idx)?.kind else {
+        return None;
+    };
+    if is_mutating_callable_name(method_name) && has_call_parens_after(tokens, name_idx) {
         Some(format!("mutating method call `.{method_name}(...)`"))
     } else {
         None
     }
+}
+
+/// Check if `tokens[cc_idx]` (`::`) is followed by a mutating associated/path
+/// function call (e.g. `std::mem::swap(...)`, `mem::replace(...)`, `Vec::push(...)`).
+fn detect_mutating_path_call(tokens: &[Token], cc_idx: usize) -> Option<String> {
+    let name_idx = cc_idx.saturating_add(1);
+    let TokenKind::Ident(fn_name) = &tokens.get(name_idx)?.kind else {
+        return None;
+    };
+    if is_mutating_callable_name(fn_name) && has_call_parens_after(tokens, name_idx) {
+        Some(format!("mutating function call `::{fn_name}(...)`"))
+    } else {
+        None
+    }
+}
+
+/// Check if `tokens[amp_idx]` (`&`) introduces a mutable borrow `&mut` or `&'a mut`.
+fn is_mutable_borrow(tokens: &[Token], amp_idx: usize) -> bool {
+    let mut next_idx = amp_idx.saturating_add(1);
+    if matches!(
+        tokens.get(next_idx).map(|t| &t.kind),
+        Some(TokenKind::Lifetime)
+    ) {
+        next_idx = next_idx.saturating_add(1);
+    }
+    matches!(
+        tokens.get(next_idx).map(|t| &t.kind),
+        Some(TokenKind::Ident(word)) if word == "mut"
+    )
 }
 
 fn inspect_argument_tokens(
@@ -707,7 +808,7 @@ fn inspect_argument_tokens(
     allow_named_format_eq: bool,
 ) -> Option<(usize, String)> {
     // Track whether a `let` binding is active in the current statement/expression so
-    // `if let Some(x) = opt` or `{ let x = 1; ... }` is not flagged as assignment.
+    // `if let Some(x) = opt` or `let Foo { a } = foo;` is not flagged as assignment.
     let mut in_let_binding = false;
     let mut is_named_format_prefix = false;
     if allow_named_format_eq
@@ -725,7 +826,7 @@ fn inspect_argument_tokens(
             TokenKind::Ident(word) if word == "let" => {
                 in_let_binding = true;
             }
-            TokenKind::Semi | TokenKind::OpenDelim('{') | TokenKind::CloseDelim('}') => {
+            TokenKind::Semi => {
                 in_let_binding = false;
             }
             TokenKind::CompoundAssign(op) => {
@@ -741,10 +842,33 @@ fn inspect_argument_tokens(
                 }
                 return Some((tok.line, "assignment operator `=`".to_owned()));
             }
+            TokenKind::Other('&') if is_mutable_borrow(arg_tokens, idx) => {
+                return Some((tok.line, "mutable borrow `&mut`".to_owned()));
+            }
             TokenKind::Dot => {
                 if let Some(reason) = detect_mutating_method_call(arg_tokens, idx) {
                     return Some((tok.line, reason));
                 }
+            }
+            TokenKind::ColonColon => {
+                if let Some(reason) = detect_mutating_path_call(arg_tokens, idx) {
+                    return Some((tok.line, reason));
+                }
+            }
+            TokenKind::Ident(word)
+                if word.starts_with("unlink")
+                    && has_call_parens_after(arg_tokens, idx)
+                    && !matches!(
+                        idx.checked_sub(1)
+                            .and_then(|prev| arg_tokens.get(prev))
+                            .map(|t| &t.kind),
+                        Some(TokenKind::Dot | TokenKind::ColonColon)
+                    ) =>
+            {
+                return Some((
+                    tok.line,
+                    format!("mutating free function call `{word}(...)`"),
+                ));
             }
             _ => {}
         }
@@ -931,6 +1055,58 @@ fn scanner_catches_mutating_side_effects_in_debug_assert_macros() {
             "bare opt-out without justification is rejected",
             "// debug-assert-pure-ok:\nfn check() { debug_assert!(map.remove(&k).is_some()); }",
         ),
+        (
+            "mutable borrow &mut",
+            "fn check(v: &mut Vec<u8>) { debug_assert!(helper(&mut *v)); }",
+        ),
+        (
+            "std::mem::swap associated call",
+            "fn check() { debug_assert!({ std::mem::swap(&mut a, &mut b); true }); }",
+        ),
+        (
+            "mem::replace associated call",
+            "fn check() { debug_assert_eq!(mem::replace(slot, 0), 1); }",
+        ),
+        (
+            "mem::take associated call",
+            "fn check() { debug_assert!(mem::take(slot) == 1); }",
+        ),
+        (
+            "Vec::push associated call",
+            "fn check() { debug_assert!({ Vec::push(&mut v, 1); true }); }",
+        ),
+        (
+            "bare unlink free function",
+            "fn check() { debug_assert!(unlink_from_bucket(idx)); }",
+        ),
+        (
+            "compare_exchange atomic method",
+            "fn check() { debug_assert!(a.compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_ok()); }",
+        ),
+        (
+            "borrow_mut RefCell method",
+            "fn check() { debug_assert!(cell.borrow_mut().is_empty()); }",
+        ),
+        (
+            "get_mut / as_mut / resize / sort / dedup / splice / split_off",
+            "fn check() { debug_assert!(items.split_off(1).is_empty()); }",
+        ),
+        (
+            "cfg(test) struct field must not swallow following production fn",
+            "struct S { #[cfg(test)] pub test_only: u32 }\nfn prod() { debug_assert!(guard.unlink_from_bucket(idx)); }",
+        ),
+        (
+            "cfg(test) struct field with comma must not swallow following production fn",
+            "struct S { #[cfg(test)] test_only: u32, prod: u32 }\nfn prod() { debug_assert!(x += 1); }",
+        ),
+        (
+            "cfg(test) enum variant must not swallow following production fn",
+            "enum E { #[cfg(test)] TestOnly(u32), Prod }\nfn prod() { debug_assert!(map.remove(&k).is_some()); }",
+        ),
+        (
+            "assignment after struct-destructuring let is still caught",
+            "fn check(foo: Foo) { debug_assert!({ let Foo { a } = foo; x = a; x == a }); }",
+        ),
     ];
 
     for (label, code) in cases {
@@ -945,17 +1121,20 @@ fn scanner_catches_mutating_side_effects_in_debug_assert_macros() {
 #[test]
 fn scanner_allows_pure_reads_strings_comments_opt_outs_and_cfg_test() {
     let pure_source = r####"
-fn pure_checks<'a>(x: usize, y: usize, list: &[u8], obj: &Holder) {
+fn pure_checks<'a>(x: usize, y: usize, list: &[u8], obj: &Holder, foo: Foo) {
     debug_assert!(x == y);
     debug_assert!(x != y);
     debug_assert!(list.len() <= 16);
     debug_assert!(list.len() >= 0);
+    debug_assert!((0..=10).contains(&x));
+    debug_assert!(matches!(x, 0..=10));
     debug_assert_eq!(obj.store.len(), 1);
     debug_assert!(x == y, "remove(x) failed: x={val}", val = x);
     debug_assert!(matches!(Some(1), Some(v) if v == 1));
     debug_assert!({
+        let Foo { a } = foo;
         let snapshot = list.len();
-        snapshot <= 16
+        a <= snapshot && snapshot <= 16
     });
     let _msg = "debug_assert!(guard.unlink_from_bucket(idx))";
     let _raw = r#"debug_assert!(x += 1); debug_assert_eq!(map.remove(&k), Some(v));"#;

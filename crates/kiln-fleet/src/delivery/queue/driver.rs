@@ -25,8 +25,13 @@ const MAX_GATE_SUMMARY_BYTES: usize = 4_096;
 pub const DEFAULT_MAX_COMMUTATIVITY_PROBES_PER_TICK: usize = 8;
 /// Hard ceiling for per-tick commutativity prover invocations.
 pub const MAX_COMMUTATIVITY_PROBES_PER_TICK_CEILING: usize = 64;
-/// Maximum cached non-commuting `(base_sha, pair, drv_lo, drv_hi)` entries retained in memory.
-const MAX_NON_COMMUTING_PROBE_CACHE: usize = 512;
+/// Maximum cached negative `(base_sha, pair, drv_lo, drv_hi)` probe entries retained in memory.
+const MAX_NEGATIVE_PROBE_CACHE: usize = 512;
+/// Cooldown applied after a transient prover error so a failing head pair cannot starve later pairs.
+const TRANSIENT_PROBE_ERROR_COOLDOWN_MS: u64 = 30_000;
+
+/// Cache key identifying one unordered pair of derivations on a specific target base SHA.
+type NegativeProbeCacheKey = (String, (u64, u64), String, String);
 /// Process-wide sequence counter for unique temporary receipt filenames.
 static RECEIPT_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -1234,7 +1239,10 @@ pub struct MergeTrainDriver {
     prover: Option<std::sync::Arc<dyn super::prover::CommutativityProverPort>>,
     commutativity_repo_root: Option<std::path::PathBuf>,
     max_commutativity_probes_per_tick: usize,
-    non_commuting_probe_cache: BTreeSet<(String, (u64, u64), String, String)>,
+    /// Negative probe suppression cache mapping `(base_sha, pair, drv_lo, drv_hi)` to
+    /// `skip_until_ms` (`u64::MAX` for deterministic non-commuting/inconclusive results;
+    /// bounded cooldown for transient prover errors to prevent head-of-line starvation).
+    negative_probe_cache: std::collections::BTreeMap<NegativeProbeCacheKey, u64>,
 }
 
 impl MergeTrainDriver {
@@ -1252,7 +1260,7 @@ impl MergeTrainDriver {
             prover: None,
             commutativity_repo_root: None,
             max_commutativity_probes_per_tick: DEFAULT_MAX_COMMUTATIVITY_PROBES_PER_TICK,
-            non_commuting_probe_cache: BTreeSet::new(),
+            negative_probe_cache: std::collections::BTreeMap::new(),
         }
     }
 
@@ -1377,6 +1385,11 @@ impl MergeTrainDriver {
         now_ms: u64,
         report: &mut MergeTrainStepReport,
     ) {
+        if current.policy.grouping_mode
+            != kiln_review_core::merge_train::BatchGroupingMode::CommutativeParallel
+        {
+            return;
+        }
         let Some(prover) = self.prover.as_ref().map(std::sync::Arc::clone) else {
             return;
         };
@@ -1396,8 +1409,10 @@ impl MergeTrainDriver {
             return;
         };
 
-        self.non_commuting_probe_cache
-            .retain(|(cached_base, _, _, _)| cached_base == base_sha);
+        self.negative_probe_cache
+            .retain(|(cached_base, _, _, _), &mut skip_until_ms| {
+                cached_base == base_sha && (skip_until_ms == u64::MAX || now_ms < skip_until_ms)
+            });
 
         let mut proved_pairs: BTreeSet<(u64, u64)> = current
             .commutativity_proofs
@@ -1449,7 +1464,13 @@ impl MergeTrainDriver {
                     )
                 };
                 let cache_key = (base_sha.to_owned(), pair, drv_lo, drv_hi);
-                if self.non_commuting_probe_cache.contains(&cache_key) {
+                if self
+                    .negative_probe_cache
+                    .get(&cache_key)
+                    .is_some_and(|&skip_until_ms| {
+                        skip_until_ms == u64::MAX || now_ms < skip_until_ms
+                    })
+                {
                     continue;
                 }
 
@@ -1473,10 +1494,13 @@ impl MergeTrainDriver {
                         let binding_ok = proof.validate().is_ok()
                             && proof.is_commutative()
                             && proof.matches_pair(left.pr_number, right.pr_number)
-                            && proof.base_sha == base_sha;
+                            && proof.base_sha == base_sha
+                            && proof.base_tree_blake3 == left_drv.parent_tree_blake3
+                            && proof.base_tree_blake3 == right_drv.parent_tree_blake3;
                         if !binding_ok {
                             report.commutativity_probes_failed_closed =
                                 report.commutativity_probes_failed_closed.saturating_add(1);
+                            self.record_negative_probe_cache(cache_key, u64::MAX);
                             crate::log::warn(
                                 "merge_train.commutativity_probe_invalid_proof",
                                 serde_json::json!({
@@ -1526,9 +1550,7 @@ impl MergeTrainDriver {
                     Ok(super::prover::CommutativityProbeOutcome::NonCommuting { reason }) => {
                         report.commutativity_probes_failed_closed =
                             report.commutativity_probes_failed_closed.saturating_add(1);
-                        if self.non_commuting_probe_cache.len() < MAX_NON_COMMUTING_PROBE_CACHE {
-                            self.non_commuting_probe_cache.insert(cache_key);
-                        }
+                        self.record_negative_probe_cache(cache_key, u64::MAX);
                         crate::log::warn(
                             "merge_train.commutativity_probe_non_commuting",
                             serde_json::json!({
@@ -1542,6 +1564,7 @@ impl MergeTrainDriver {
                     Ok(super::prover::CommutativityProbeOutcome::Inconclusive { reason }) => {
                         report.commutativity_probes_failed_closed =
                             report.commutativity_probes_failed_closed.saturating_add(1);
+                        self.record_negative_probe_cache(cache_key, u64::MAX);
                         crate::log::warn(
                             "merge_train.commutativity_probe_inconclusive",
                             serde_json::json!({
@@ -1555,6 +1578,19 @@ impl MergeTrainDriver {
                     Err(error) => {
                         report.commutativity_probes_failed_closed =
                             report.commutativity_probes_failed_closed.saturating_add(1);
+                        let skip_until_ms = match error {
+                            super::prover::CommutativityProverError::InvalidRequest(_)
+                            | super::prover::CommutativityProverError::InvalidBinaryPath(_)
+                            | super::prover::CommutativityProverError::ProofMismatch(_)
+                            | super::prover::CommutativityProverError::InvalidOutput(_) => u64::MAX,
+                            super::prover::CommutativityProverError::SpawnFailed(_)
+                            | super::prover::CommutativityProverError::TimedOut { .. }
+                            | super::prover::CommutativityProverError::OutputTooLarge { .. }
+                            | super::prover::CommutativityProverError::NonZeroExit { .. } => {
+                                now_ms.saturating_add(TRANSIENT_PROBE_ERROR_COOLDOWN_MS)
+                            }
+                        };
+                        self.record_negative_probe_cache(cache_key, skip_until_ms);
                         crate::log::warn(
                             "merge_train.commutativity_probe_failed",
                             serde_json::json!({
@@ -1568,6 +1604,16 @@ impl MergeTrainDriver {
                 }
             }
         }
+    }
+
+    fn record_negative_probe_cache(&mut self, key: NegativeProbeCacheKey, skip_until_ms: u64) {
+        if self.negative_probe_cache.len() >= MAX_NEGATIVE_PROBE_CACHE
+            && !self.negative_probe_cache.contains_key(&key)
+            && let Some(oldest_key) = self.negative_probe_cache.keys().next().cloned()
+        {
+            self.negative_probe_cache.remove(&oldest_key);
+        }
+        self.negative_probe_cache.insert(key, skip_until_ms);
     }
 
     fn sync_queued_entries_into_speculative(
