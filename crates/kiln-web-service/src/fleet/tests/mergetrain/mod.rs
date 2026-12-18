@@ -36,10 +36,26 @@ const MERGE_TRAIN_ALLOWED: &[(&str, &str, &str)] = &[
         "/api/fleet/merge-train/flush",
         "/v1/merge-train/flush",
     ),
+    (
+        "POST",
+        "/api/fleet/merge-train/derivation",
+        "/v1/merge-train/derivation",
+    ),
+    (
+        "POST",
+        "/api/fleet/merge-train/proof",
+        "/v1/merge-train/proof",
+    ),
 ];
 
 const MERGE_TRAIN_REJECTED: &[(&str, &str)] = &[
     ("GET", "/api/fleet/merge-train/flush"),
+    ("GET", "/api/fleet/merge-train/derivation"),
+    ("GET", "/api/fleet/merge-train/proof"),
+    ("POST", "/api/fleet/merge-train/derivation?extra=1"),
+    ("POST", "/api/fleet/merge-train/derivation/extra"),
+    ("POST", "/api/fleet/merge-train/proof?extra=1"),
+    ("POST", "/api/fleet/merge-train/proof/extra"),
     ("PUT", "/api/fleet/merge-train/flush"),
     ("DELETE", "/api/fleet/merge-train/flush"),
     ("POST", "/api/fleet/merge-train/flush?"),
@@ -112,8 +128,8 @@ const CAIRN_DAG_REJECTED: &[(&str, &str)] = &[
 
 #[test]
 fn merge_train_flush_route_is_strictly_allowlisted() {
-    assert_eq!(kiln_fleet_core::routes::FLEET_RPC_SPECS.len(), 123);
-    assert_eq!(kiln_fleet_core::rpc_registry::FLEET_RPC_REGISTRY.len(), 123);
+    assert_eq!(kiln_fleet_core::routes::FLEET_RPC_SPECS.len(), 125);
+    assert_eq!(kiln_fleet_core::rpc_registry::FLEET_RPC_REGISTRY.len(), 125);
     let flush_spec = kiln_fleet_core::routes::FleetRpcId::MergeTrainFlush.spec();
     assert_eq!(flush_spec.path, "/v1/merge-train/flush");
     assert_eq!(

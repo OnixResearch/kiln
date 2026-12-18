@@ -55,6 +55,52 @@ pub struct MergeTrainDequeueRequest {
     pub reason: Option<alloc::string::String>,
 }
 
+/// Cryptographic transform derivation reference input attached on enqueue or
+/// `POST /v1/merge-train/derivation`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeTrainDerivationInput {
+    pub derivation_blake3: alloc::string::String,
+    pub parent_tree_blake3: alloc::string::String,
+    pub output_tree_blake3: alloc::string::String,
+    pub op_kind: alloc::string::String,
+    #[serde(default = "crate::support::false_flag")]
+    pub early_cutoff_hit: bool,
+}
+
+/// Request payload for `POST /v1/merge-train/derivation`.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeTrainAttachDerivationRequest {
+    pub pr_number: u64,
+    #[serde(
+        default = "crate::support::none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub actor: Option<alloc::string::String>,
+    pub derivation: MergeTrainDerivationInput,
+}
+
+/// Request payload for `POST /v1/merge-train/proof`.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeTrainRecordProofRequest {
+    #[serde(
+        default = "crate::support::none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub actor: Option<alloc::string::String>,
+    pub pr_a: u64,
+    pub pr_b: u64,
+    pub base_sha: alloc::string::String,
+    pub base_tree_blake3: alloc::string::String,
+    pub ab_tree_blake3: alloc::string::String,
+    pub ba_tree_blake3: alloc::string::String,
+    pub proof_blake3: alloc::string::String,
+    #[serde(default = "crate::support::false_flag")]
+    pub disjoint_paths: bool,
+}
+
 /// Cumulative merge train counters returned inside [`super::epsilon::MergeTrainStatusDto`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MergeTrainMetricsDto {

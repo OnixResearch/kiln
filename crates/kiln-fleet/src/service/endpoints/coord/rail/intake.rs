@@ -21,6 +21,8 @@ struct MergeTrainEnqueueBody {
     enqueued_at_ms: Option<u64>,
     #[serde(default = "crate::runtime::default_empty_vec")]
     touched_paths: Vec<String>,
+    #[serde(default = "crate::runtime::default_none")]
+    derivation: Option<kiln_fleet_core::wire_types::MergeTrainDerivationInput>,
 }
 
 struct EnqueueHookInput<'a> {
@@ -96,6 +98,7 @@ fn apply_merge_train_enqueue(
     command: kiln_review_core::merge_train::MergeTrainCommand,
     pr_number: u64,
     touched_paths: Vec<String>,
+    derivation: Option<kiln_review_core::merge_train::TransformDerivationRef>,
     now_ms: u64,
 ) -> Result<
     (
@@ -104,18 +107,29 @@ fn apply_merge_train_enqueue(
     ),
     crate::gateway::core::ReplyErr,
 > {
-    if touched_paths.is_empty() {
+    if touched_paths.is_empty() && derivation.is_none() {
         return store.apply(command, now_ms).map_err(|error| {
             crate::gateway::core::diag::mappers::merge_train_error_response(error).into()
         });
     }
-    let commands = vec![
-        command,
-        kiln_review_core::merge_train::MergeTrainCommand::SetTouchedPaths {
-            pr_number,
-            touched_paths,
-        },
-    ];
+    let mut commands = Vec::with_capacity(3);
+    commands.push(command);
+    if !touched_paths.is_empty() {
+        commands.push(
+            kiln_review_core::merge_train::MergeTrainCommand::SetTouchedPaths {
+                pr_number,
+                touched_paths,
+            },
+        );
+    }
+    if let Some(derivation) = derivation {
+        commands.push(
+            kiln_review_core::merge_train::MergeTrainCommand::AttachDerivationRef {
+                pr_number,
+                derivation,
+            },
+        );
+    }
     let (status, outcomes) = store
         .apply_sequence(commands, now_ms)
         .map_err(crate::gateway::core::diag::mappers::merge_train_error_response)?;
@@ -171,11 +185,13 @@ impl crate::gateway::core::Service {
             last_green_ms: parsed.last_green_ms,
             enqueued_at_ms,
         };
+        let derivation = parsed.derivation.map(super::into_derivation_ref);
         let (status, outcome) = apply_merge_train_enqueue(
             &self.merge_train,
             enqueue_command,
             parsed.pr_number,
             parsed.touched_paths,
+            derivation,
             now_ms,
         )?;
         emit_enqueued_hook(&EnqueueHookInput {

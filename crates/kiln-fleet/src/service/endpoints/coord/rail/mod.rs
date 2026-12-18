@@ -1,7 +1,19 @@
-//! Merge-train status, queue mutation, pause/resume, reorder, and flush endpoints.
+//! Merge-train status, queue mutation, pause/resume, reorder, flush, derivation, and proof endpoints.
 
 mod intake;
 mod ops;
+
+pub(super) fn into_derivation_ref(
+    input: kiln_fleet_core::wire_types::MergeTrainDerivationInput,
+) -> kiln_review_core::merge_train::TransformDerivationRef {
+    kiln_review_core::merge_train::TransformDerivationRef {
+        derivation_blake3: input.derivation_blake3,
+        parent_tree_blake3: input.parent_tree_blake3,
+        output_tree_blake3: input.output_tree_blake3,
+        op_kind: input.op_kind,
+        early_cutoff_hit: input.early_cutoff_hit,
+    }
+}
 
 pub(super) fn validate_merge_train_actor(
     raw: Option<&str>,

@@ -16,9 +16,10 @@ pub use beta::{
     ProjectsSyncCairnsRequest, ProjectsSyncCairnsResponse,
 };
 pub use delta::{
-    MergeTrainAllowlistRuleDto, MergeTrainDequeueRequest, MergeTrainFlushRequest,
-    MergeTrainMetricsDto, MergeTrainNextBatchPreviewDto, MergeTrainPathMatchRuleDto,
-    MergeTrainPauseRequest, MergeTrainPolicySummaryDto, MergeTrainResumeRequest,
+    MergeTrainAllowlistRuleDto, MergeTrainAttachDerivationRequest, MergeTrainDequeueRequest,
+    MergeTrainDerivationInput, MergeTrainFlushRequest, MergeTrainMetricsDto,
+    MergeTrainNextBatchPreviewDto, MergeTrainPathMatchRuleDto, MergeTrainPauseRequest,
+    MergeTrainPolicySummaryDto, MergeTrainRecordProofRequest, MergeTrainResumeRequest,
     MergeTrainSkippedPrPreviewDto,
 };
 pub use epsilon::{

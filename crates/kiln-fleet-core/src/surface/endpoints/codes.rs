@@ -93,6 +93,8 @@ pub enum FleetRpcId {
     MergeTrainResume,
     MergeTrainReorder,
     MergeTrainFlush,
+    MergeTrainAttachDerivation,
+    MergeTrainRecordProof,
     ProjectsList,
     ProjectsEnroll,
     ProjectsRemove,
@@ -128,7 +130,7 @@ pub enum FleetRpcId {
 
 impl FleetRpcId {
     /// Total number of registered Fleet `/v1/*` RPC routes.
-    pub const COUNT: usize = 123;
+    pub const COUNT: usize = 125;
 
     /// Canonical ordered list of every [`FleetRpcId`] variant.
     pub const ALL: [Self; Self::COUNT] = [
@@ -224,6 +226,8 @@ impl FleetRpcId {
         Self::MergeTrainResume,
         Self::MergeTrainReorder,
         Self::MergeTrainFlush,
+        Self::MergeTrainAttachDerivation,
+        Self::MergeTrainRecordProof,
         Self::ProjectsList,
         Self::ProjectsEnroll,
         Self::ProjectsRemove,

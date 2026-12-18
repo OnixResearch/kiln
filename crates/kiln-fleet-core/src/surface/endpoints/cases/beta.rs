@@ -186,6 +186,16 @@ fn multi_user_hc_and_dag_exact_routes_validate_cleanly() {
             "/v1/merge-train/flush/extra",
         ),
         (
+            super::super::codes::FleetRpcId::MergeTrainAttachDerivation,
+            "/v1/merge-train/derivation",
+            "/v1/merge-train/derivation/extra",
+        ),
+        (
+            super::super::codes::FleetRpcId::MergeTrainRecordProof,
+            "/v1/merge-train/proof",
+            "/v1/merge-train/proof/extra",
+        ),
+        (
             super::super::codes::FleetRpcId::ProjectsSyncCairns,
             "/v1/projects/sync-cairns",
             "/v1/projects/sync-cairns/extra",

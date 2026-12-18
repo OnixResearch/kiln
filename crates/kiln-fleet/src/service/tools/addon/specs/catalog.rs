@@ -1,4 +1,4 @@
-//! Compact declarative catalog of all 86 extended MCP operation schemas.
+//! Compact declarative catalog of all 88 extended MCP operation schemas.
 //!
 //! Each line has the form `name|description|schema`, where `schema` is:
 //! - `empty`: closed object with no properties
@@ -55,12 +55,14 @@ kiln_placement_guest_move_status|Inspect status of a live guest-move migration (
 kiln_swarms|List all Kiln-governed swarm runs (GET /v1/swarms).|empty
 kiln_swarm_graph|Inspect swarm mention and lineage graph (GET /v1/swarms/{id}/graph).|*swarm:hex;format:e:json,dot,mermaid
 kiln_merge_train_status|Inspect Merge Train queue, conflict groups, and pause state (GET /v1/merge-train/status).|empty
-kiln_merge_train_enqueue|Enqueue a PR candidate onto the Merge Train (POST /v1/merge-train/enqueue).|open:*pr_number:i1;*repository:s;target_branch:s;*head_sha:s;change_id:s;*author:s;actor:s;reviewed:b;last_green_ms:i0;touched_paths:[s]
+kiln_merge_train_enqueue|Enqueue a PR candidate onto the Merge Train (POST /v1/merge-train/enqueue).|open:*pr_number:i1;*repository:s;target_branch:s;*head_sha:s;change_id:s;*author:s;actor:s;reviewed:b;last_green_ms:i0;touched_paths:[s];derivation:derivation
 kiln_merge_train_dequeue|Remove a PR from the Merge Train (POST /v1/merge-train/dequeue).|*pr_number:i1;actor:s;reason:s
 kiln_merge_train_pause|Pause Merge Train batch evaluation (POST /v1/merge-train/pause).|actor:s;reason:s
 kiln_merge_train_resume|Resume Merge Train batch evaluation (POST /v1/merge-train/resume).|actor:s
 kiln_merge_train_reorder|Reorder a PR to a new queue position in the Merge Train (POST /v1/merge-train/reorder).|*pr_number:i1;*new_position:i0;actor:s
 kiln_merge_train_flush|Flush all queued entries from the Merge Train (POST /v1/merge-train/flush).|actor:s
+kiln_merge_train_attach_derivation|Attach a deterministic transform derivation reference to a queued Merge Train PR (POST /v1/merge-train/derivation).|*pr_number:i1;actor:s;*derivation:derivation
+kiln_merge_train_record_proof|Record a pairwise commutativity proof between two queued Merge Train PRs on the current base SHA (POST /v1/merge-train/proof).|actor:s;*pr_a:i1;*pr_b:i1;*base_sha:s;*base_tree_blake3:blake3;*ab_tree_blake3:blake3;*ba_tree_blake3:blake3;*proof_blake3:blake3;disjoint_paths:b
 kiln_projects|List enrolled Kiln projects and Cairn detection status (GET /v1/projects).|empty
 kiln_project_enroll|Enroll a repository in Kiln and auto-import its Cairns (POST /v1/projects/enroll).|*repository:s;project:s;checkout:s;mode:e:dispatchable,observe_only,paused;expected_rv:i0
 kiln_project_remove|Remove a dynamically enrolled project from Kiln (POST /v1/projects/remove).|*repository:s;cancel_queued_work:b;expected_rv:i0

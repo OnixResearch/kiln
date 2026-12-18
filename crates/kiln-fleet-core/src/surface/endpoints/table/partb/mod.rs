@@ -55,6 +55,8 @@ const fn try_spec_epsilon(tag: u8) -> Option<crate::rpc_registry::FleetRpcSpec> 
         epsilon::MERGE_TRAIN_RESUME_TAG => Some(epsilon::MERGE_TRAIN_RESUME),
         epsilon::MERGE_TRAIN_REORDER_TAG => Some(epsilon::MERGE_TRAIN_REORDER),
         epsilon::MERGE_TRAIN_FLUSH_TAG => Some(epsilon::MERGE_TRAIN_FLUSH),
+        epsilon::MERGE_TRAIN_ATTACH_DERIVATION_TAG => Some(epsilon::MERGE_TRAIN_ATTACH_DERIVATION),
+        epsilon::MERGE_TRAIN_RECORD_PROOF_TAG => Some(epsilon::MERGE_TRAIN_RECORD_PROOF),
         epsilon::PROJECTS_LIST_TAG => Some(epsilon::PROJECTS_LIST),
         epsilon::PROJECTS_ENROLL_TAG => Some(epsilon::PROJECTS_ENROLL),
         epsilon::PROJECTS_REMOVE_TAG => Some(epsilon::PROJECTS_REMOVE),

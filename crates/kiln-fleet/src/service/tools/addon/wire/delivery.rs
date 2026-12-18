@@ -28,6 +28,19 @@ const DELIVERY_STATIC_ROUTES: &[super::StaticRoute] = &[
         ],
     ),
     super::StaticRoute::post("kiln_merge_train_flush", "/v1/merge-train/flush", &[]),
+    super::StaticRoute::post(
+        "kiln_merge_train_record_proof",
+        "/v1/merge-train/proof",
+        &[
+            super::FieldCheck::U64("pr_a"),
+            super::FieldCheck::U64("pr_b"),
+            super::FieldCheck::Str("base_sha"),
+            super::FieldCheck::Str("base_tree_blake3"),
+            super::FieldCheck::Str("ab_tree_blake3"),
+            super::FieldCheck::Str("ba_tree_blake3"),
+            super::FieldCheck::Str("proof_blake3"),
+        ],
+    ),
     super::StaticRoute::get("kiln_projects", "/v1/projects"),
     super::StaticRoute::post(
         "kiln_project_enroll",
@@ -102,6 +115,30 @@ pub(super) fn handle(
     if let Some(route) = super::dispatch_static(name, arguments, DELIVERY_STATIC_ROUTES)? {
         return Ok(Some(route));
     }
+    if name == "kiln_merge_train_attach_derivation" {
+        super::super::check::require_field(
+            arguments,
+            name,
+            "pr_number",
+            "an integer",
+            super::super::check::opt_u64,
+        )?;
+        let derivation = super::super::check::require_object(
+            arguments,
+            name,
+            "derivation",
+            "a derivation object",
+        )?;
+        for key in [
+            "derivation_blake3",
+            "parent_tree_blake3",
+            "output_tree_blake3",
+            "op_kind",
+        ] {
+            super::super::check::require_str(derivation, name, key)?;
+        }
+        return super::json_post("/v1/merge-train/derivation".to_owned(), arguments.clone());
+    }
     cairn_reads(name, arguments)
 }
 
@@ -145,5 +182,97 @@ fn cairn_reads(
             ))
         }
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::handle;
+
+    #[test]
+    fn merge_train_attach_derivation_routes_valid_and_rejects_missing_fields() {
+        let digest_a = format!("blake3:{}", "a".repeat(64));
+        let digest_b = format!("blake3:{}", "b".repeat(64));
+        let digest_c = format!("blake3:{}", "c".repeat(64));
+        let args = serde_json::json!({
+            "pr_number": 42,
+            "actor": "operator@onix.dev",
+            "derivation": {
+                "derivation_blake3": digest_a,
+                "parent_tree_blake3": digest_b,
+                "output_tree_blake3": digest_c,
+                "op_kind": "rename_symbol",
+                "early_cutoff_hit": true,
+            }
+        });
+        let route = handle("kiln_merge_train_attach_derivation", &args);
+        assert!(matches!(
+            route,
+            Ok(Some(super::super::super::DispatchRoute::Json {
+                method: "POST",
+                ref path,
+                body: Some(ref body),
+                ..
+            })) if path == "/v1/merge-train/derivation" && body == &args
+        ));
+
+        for bad in [
+            serde_json::json!({ "derivation": { "derivation_blake3": digest_a, "parent_tree_blake3": digest_b, "output_tree_blake3": digest_c, "op_kind": "lint" } }),
+            serde_json::json!({ "pr_number": 42 }),
+            serde_json::json!({ "pr_number": 42, "derivation": "not-an-object" }),
+            serde_json::json!({ "pr_number": 42, "derivation": { "parent_tree_blake3": digest_b, "output_tree_blake3": digest_c, "op_kind": "lint" } }),
+        ] {
+            assert!(
+                handle("kiln_merge_train_attach_derivation", &bad).is_err(),
+                "expected error for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_train_record_proof_routes_valid_and_rejects_missing_fields() {
+        let d1 = format!("blake3:{}", "1".repeat(64));
+        let d2 = format!("blake3:{}", "2".repeat(64));
+        let d3 = format!("blake3:{}", "3".repeat(64));
+        let args = serde_json::json!({
+            "actor": "verifier@onix.dev",
+            "pr_a": 101,
+            "pr_b": 102,
+            "base_sha": "0123456789abcdef0123456789abcdef01234567",
+            "base_tree_blake3": d1,
+            "ab_tree_blake3": d2,
+            "ba_tree_blake3": d2,
+            "proof_blake3": d3,
+            "disjoint_paths": true,
+        });
+        let route = handle("kiln_merge_train_record_proof", &args);
+        assert!(matches!(
+            route,
+            Ok(Some(super::super::super::DispatchRoute::Json {
+                method: "POST",
+                ref path,
+                body: Some(ref body),
+                ..
+            })) if path == "/v1/merge-train/proof" && body == &args
+        ));
+
+        for missing in [
+            "pr_a",
+            "pr_b",
+            "base_sha",
+            "base_tree_blake3",
+            "ab_tree_blake3",
+            "ba_tree_blake3",
+            "proof_blake3",
+        ] {
+            let mut incomplete = args.clone();
+            if let Some(obj) = incomplete.as_object_mut() {
+                obj.remove(missing);
+            }
+            assert!(
+                handle("kiln_merge_train_record_proof", &incomplete).is_err(),
+                "expected error when missing {missing}"
+            );
+        }
     }
 }

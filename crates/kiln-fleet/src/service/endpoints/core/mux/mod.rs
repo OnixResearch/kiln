@@ -296,7 +296,8 @@ impl crate::gateway::core::Service {
                 "POST",
                 [
                     "merge-train",
-                    "enqueue" | "dequeue" | "pause" | "resume" | "reorder" | "flush",
+                    "enqueue" | "dequeue" | "pause" | "resume" | "reorder" | "flush" | "derivation"
+                    | "proof",
                 ],
             ) => self.d_rail_post(&segments, c),
             ("GET", ["cairn", "changes"]) => self.cairn_changes(c.request),

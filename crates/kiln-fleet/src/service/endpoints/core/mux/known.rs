@@ -48,7 +48,15 @@ fn has_root_or_ops_path(segments: &[&str]) -> bool {
             | ["compute", "scale", "plan" | "apply"]
             | [
                 "merge-train",
-                "status" | "enqueue" | "dequeue" | "pause" | "resume" | "reorder" | "flush",
+                "status"
+                    | "enqueue"
+                    | "dequeue"
+                    | "pause"
+                    | "resume"
+                    | "reorder"
+                    | "flush"
+                    | "derivation"
+                    | "proof",
             ]
             | ["work", "admit"]
             | [

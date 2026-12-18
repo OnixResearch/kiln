@@ -240,4 +240,88 @@ impl crate::gateway::core::Service {
         );
         Ok(super::merge_train_reply(&actor, machine, &status, &outcome))
     }
+
+    pub(in crate::gateway) fn merge_train_attach_derivation(
+        &self,
+        machine: &str,
+        body: &[u8],
+        now_ms: u64,
+    ) -> crate::gateway::core::Handled {
+        self.operator_or_token(machine)?;
+        let parsed: kiln_fleet_core::wire_types::MergeTrainAttachDerivationRequest =
+            crate::gateway::core::diag::parse_body(body)?;
+        let actor = super::validate_merge_train_actor(parsed.actor.as_deref())?;
+        let derivation = super::into_derivation_ref(parsed.derivation);
+        let derivation_blake3 = derivation.derivation_blake3.clone();
+        let op_kind = derivation.op_kind.clone();
+        let early_cutoff_hit = derivation.early_cutoff_hit;
+        let command = kiln_review_core::merge_train::MergeTrainCommand::AttachDerivationRef {
+            pr_number: parsed.pr_number,
+            derivation,
+        };
+        let (status, outcome) = self
+            .merge_train
+            .apply(command, now_ms)
+            .map_err(crate::gateway::core::diag::mappers::merge_train_error_response)?;
+        crate::log::info(
+            "api.merge_train_derivation_attached",
+            serde_json::json!({
+                "actor": actor,
+                "authenticated_as": machine,
+                "pr_number": parsed.pr_number,
+                "derivation_blake3": derivation_blake3,
+                "op_kind": op_kind,
+                "early_cutoff_hit": early_cutoff_hit,
+            }),
+        );
+        Ok(super::merge_train_reply(&actor, machine, &status, &outcome))
+    }
+
+    pub(in crate::gateway) fn merge_train_record_proof(
+        &self,
+        machine: &str,
+        body: &[u8],
+        now_ms: u64,
+    ) -> crate::gateway::core::Handled {
+        self.operator_or_token(machine)?;
+        let parsed: kiln_fleet_core::wire_types::MergeTrainRecordProofRequest =
+            crate::gateway::core::diag::parse_body(body)?;
+        let actor = super::validate_merge_train_actor(parsed.actor.as_deref())?;
+        let proof = kiln_review_core::merge_train::CommutativityProof {
+            pr_a: parsed.pr_a,
+            pr_b: parsed.pr_b,
+            base_sha: parsed.base_sha,
+            base_tree_blake3: parsed.base_tree_blake3,
+            ab_tree_blake3: parsed.ab_tree_blake3,
+            ba_tree_blake3: parsed.ba_tree_blake3,
+            proof_blake3: parsed.proof_blake3,
+            disjoint_paths: parsed.disjoint_paths,
+        };
+        let pr_a = proof.pr_a;
+        let pr_b = proof.pr_b;
+        let base_sha = proof.base_sha.clone();
+        let proof_blake3 = proof.proof_blake3.clone();
+        let disjoint_paths = proof.disjoint_paths;
+        let is_commutative = proof.is_commutative();
+        let command =
+            kiln_review_core::merge_train::MergeTrainCommand::RecordCommutativityProof { proof };
+        let (status, outcome) = self
+            .merge_train
+            .apply(command, now_ms)
+            .map_err(crate::gateway::core::diag::mappers::merge_train_error_response)?;
+        crate::log::info(
+            "api.merge_train_proof_recorded",
+            serde_json::json!({
+                "actor": actor,
+                "authenticated_as": machine,
+                "pr_a": pr_a,
+                "pr_b": pr_b,
+                "base_sha": base_sha,
+                "proof_blake3": proof_blake3,
+                "commutative": is_commutative,
+                "disjoint_paths": disjoint_paths,
+            }),
+        );
+        Ok(super::merge_train_reply(&actor, machine, &status, &outcome))
+    }
 }

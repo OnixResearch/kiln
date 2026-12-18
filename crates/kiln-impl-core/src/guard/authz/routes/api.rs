@@ -126,6 +126,8 @@ pub(super) const ENTRIES: &[crate::guard::authz::EntryPoint] = &[
     super::operator(super::FLEET_API, "POST /v1/merge-train/resume"),
     super::operator(super::FLEET_API, "POST /v1/merge-train/reorder"),
     super::operator(super::FLEET_API, "POST /v1/merge-train/flush"),
+    super::operator(super::FLEET_API, "POST /v1/merge-train/derivation"),
+    super::operator(super::FLEET_API, "POST /v1/merge-train/proof"),
     super::observe(super::FLEET_API, "GET /v1/projects"),
     super::operator(super::FLEET_API, "POST /v1/projects/enroll"),
     super::operator(super::FLEET_API, "POST /v1/projects/remove"),

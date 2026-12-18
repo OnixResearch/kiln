@@ -1,8 +1,8 @@
-//! JSON Schema definitions for all 86 extended MCP operations.
+//! JSON Schema definitions for all 88 extended MCP operations.
 
 mod catalog;
 
-const EXTENDED_OPERATION_COUNT: usize = 86;
+const EXTENDED_OPERATION_COUNT: usize = 88;
 
 fn prop_schema(spec: &str) -> serde_json::Value {
     if spec == "s" {
@@ -16,6 +16,40 @@ fn prop_schema(spec: &str) -> serde_json::Value {
     }
     if spec == "b" {
         return serde_json::json!({ "type": "boolean" });
+    }
+    if spec == "blake3" {
+        return serde_json::json!({
+            "type": "string",
+            "description": "BLAKE3 digest formatted as blake3:<64 lowercase hex>"
+        });
+    }
+    if spec == "derivation" {
+        return serde_json::json!({
+            "type": "object",
+            "properties": {
+                "derivation_blake3": {
+                    "type": "string",
+                    "description": "BLAKE3 digest of the derivation (blake3:<64 lowercase hex>)"
+                },
+                "parent_tree_blake3": {
+                    "type": "string",
+                    "description": "BLAKE3 digest of the parent tree (blake3:<64 lowercase hex>)"
+                },
+                "output_tree_blake3": {
+                    "type": "string",
+                    "description": "BLAKE3 digest of the output tree (blake3:<64 lowercase hex>)"
+                },
+                "op_kind": { "type": "string" },
+                "early_cutoff_hit": { "type": "boolean" }
+            },
+            "required": [
+                "derivation_blake3",
+                "parent_tree_blake3",
+                "output_tree_blake3",
+                "op_kind"
+            ],
+            "additionalProperties": false
+        });
     }
     if spec == "[s]" {
         return serde_json::json!({ "type": "array", "items": { "type": "string" } });
@@ -100,7 +134,7 @@ fn build_schema(spec: &str) -> serde_json::Value {
     }
 }
 
-/// Complete catalog of all 86 extended MCP operation schemas.
+/// Complete catalog of all 88 extended MCP operation schemas.
 pub(super) fn all() -> Vec<serde_json::Value> {
     let mut items = Vec::with_capacity(EXTENDED_OPERATION_COUNT);
     for line in catalog::CATALOG.lines() {

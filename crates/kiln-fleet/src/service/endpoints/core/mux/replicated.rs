@@ -464,6 +464,8 @@ impl crate::gateway::core::Service {
         d_merge_train_pause => merge_train_pause,
         d_merge_train_resume => merge_train_resume,
         d_merge_train_reorder => merge_train_reorder,
+        d_merge_train_attach_derivation => merge_train_attach_derivation,
+        d_merge_train_record_proof => merge_train_record_proof,
         d_remediate_apply => remediate_apply,
     });
 
@@ -1088,6 +1090,8 @@ impl crate::gateway::core::Service {
                 "resume" => self.merge_train_resume(machine, body, now_ms),
                 "reorder" => self.merge_train_reorder(machine, body, now_ms),
                 "flush" => self.merge_train_flush(principal, body, now_ms),
+                "derivation" => self.merge_train_attach_derivation(machine, body, now_ms),
+                "proof" => self.merge_train_record_proof(machine, body, now_ms),
                 _ => Err(no_route()),
             },
             ("POST", ["hc", "connections", action]) => match *action {

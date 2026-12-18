@@ -94,6 +94,8 @@ pub const FLEET_RPC_SPECS: [crate::rpc_registry::FleetRpcSpec;
     super::super::codes::FleetRpcId::MergeTrainResume.spec(),
     super::super::codes::FleetRpcId::MergeTrainReorder.spec(),
     super::super::codes::FleetRpcId::MergeTrainFlush.spec(),
+    super::super::codes::FleetRpcId::MergeTrainAttachDerivation.spec(),
+    super::super::codes::FleetRpcId::MergeTrainRecordProof.spec(),
     super::super::codes::FleetRpcId::ProjectsList.spec(),
     super::super::codes::FleetRpcId::ProjectsEnroll.spec(),
     super::super::codes::FleetRpcId::ProjectsRemove.spec(),

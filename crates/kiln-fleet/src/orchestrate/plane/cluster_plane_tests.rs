@@ -837,6 +837,8 @@ fn swarm_merge_train_decision_and_token_mutations_replicate_across_failover() ->
         "/v1/swarms".to_owned(),
         "/v1/merge-train/enqueue".to_owned(),
         "/v1/merge-train/pause".to_owned(),
+        "/v1/merge-train/derivation".to_owned(),
+        "/v1/merge-train/proof".to_owned(),
         "/v1/disruption-budgets".to_owned(),
         "/v1/tokens".to_owned(),
         "/v1/machines/britton-desktop/spec".to_owned(),
@@ -897,7 +899,7 @@ fn swarm_merge_train_decision_and_token_mutations_replicate_across_failover() ->
     )?;
     assert_eq!(status, 201, "{board_posted}");
 
-    // 2. Merge-train enqueue + pause.
+    // 2. Merge-train enqueue + derivation attach + proof commit + pause.
     let now_ms = (leader.service.clock)();
     let (status, enqueued) = http_post(
         &leader.address,
@@ -914,6 +916,43 @@ fn swarm_merge_train_decision_and_token_mutations_replicate_across_failover() ->
     )?;
     assert_eq!(status, 200, "{enqueued}");
     assert_eq!(at(&enqueued, "/cluster_commit/fencing_token"), old_token);
+    let derivation_digest = format!("blake3:{}", "c".repeat(64));
+    let (status, attached) = http_post(
+        &leader.address,
+        "/v1/merge-train/derivation",
+        &serde_json::json!({
+            "pr_number": 42,
+            "actor": "brittonr",
+            "derivation": {
+                "derivation_blake3": derivation_digest,
+                "parent_tree_blake3": format!("blake3:{}", "1".repeat(64)),
+                "output_tree_blake3": format!("blake3:{}", "2".repeat(64)),
+                "op_kind": "rename_symbol",
+                "early_cutoff_hit": true,
+            }
+        }),
+    )?;
+    assert_eq!(status, 200, "{attached}");
+    assert_eq!(at(&attached, "/cluster_commit/fencing_token"), old_token);
+    // Deterministic 400 (target_base_sha not yet known) still commits through Raft with receipt.
+    let (status, proof_resp) = http_post(
+        &leader.address,
+        "/v1/merge-train/proof",
+        &serde_json::json!({
+            "actor": "brittonr",
+            "pr_a": 42,
+            "pr_b": 43,
+            "base_sha": "a".repeat(40),
+            "base_tree_blake3": format!("blake3:{}", "1".repeat(64)),
+            "ab_tree_blake3": format!("blake3:{}", "9".repeat(64)),
+            "ba_tree_blake3": format!("blake3:{}", "9".repeat(64)),
+            "proof_blake3": format!("blake3:{}", "f".repeat(64)),
+            "disjoint_paths": true,
+        }),
+    )?;
+    assert_eq!(status, 400, "{proof_resp}");
+    assert_eq!(at(&proof_resp, "/code"), "merge_train_invalid_input");
+    assert_eq!(at(&proof_resp, "/cluster_commit/fencing_token"), old_token);
     let (status, paused) = http_post(
         &leader.address,
         "/v1/merge-train/pause",
@@ -1000,11 +1039,11 @@ fn swarm_merge_train_decision_and_token_mutations_replicate_across_failover() ->
         "plaintext API token leaked into raft.redb!"
     );
 
-    // Wait for all 3 planes to apply all 10 commits.
+    // Wait for all 3 planes to apply all 12 commits.
     wait_for("all 3 planes apply all replicated mutations", || {
         cluster_health(&planes).is_ok_and(|all| {
             all.iter()
-                .all(|c| at(c, "/applied_commits") == 10 && at(c, "/apply_halted").is_null())
+                .all(|c| at(c, "/applied_commits") == 12 && at(c, "/apply_halted").is_null())
         })
     })?;
 
@@ -1058,6 +1097,21 @@ fn swarm_merge_train_decision_and_token_mutations_replicate_across_failover() ->
     assert_eq!(
         at(&mt_status, "/queue/0/entry/pr_number"),
         42,
+        "{mt_status}"
+    );
+    assert_eq!(
+        at(&mt_status, "/queue/0/entry/derivation/derivation_blake3"),
+        derivation_digest,
+        "{mt_status}"
+    );
+    assert_eq!(
+        at(&mt_status, "/queue/0/entry/derivation/op_kind"),
+        "rename_symbol",
+        "{mt_status}"
+    );
+    assert_eq!(
+        at(&mt_status, "/queue/0/entry/derivation/early_cutoff_hit"),
+        true,
         "{mt_status}"
     );
 

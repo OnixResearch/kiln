@@ -110,6 +110,34 @@ pub(super) const MERGE_TRAIN_FLUSH: crate::rpc_registry::FleetRpcSpec =
         authority_route: "POST /v1/merge-train/flush",
     };
 
+pub(super) const MERGE_TRAIN_ATTACH_DERIVATION_TAG: u8 =
+    super::super::super::codes::FleetRpcId::MergeTrainAttachDerivation as u8;
+pub(super) const MERGE_TRAIN_ATTACH_DERIVATION: crate::rpc_registry::FleetRpcSpec =
+    crate::rpc_registry::FleetRpcSpec {
+        id: "fleet.merge_train.attach_derivation",
+        method: crate::rpc_registry::HttpMethod::Post,
+        path: "/v1/merge-train/derivation",
+        access: crate::rpc_registry::AccessTier::OperatorWrite,
+        cli_command: None,
+        mcp_tool: Some("kiln_merge_train_attach_derivation"),
+        web_proxy: crate::rpc_registry::WebProxyPolicy::ExactPath,
+        authority_route: "POST /v1/merge-train/derivation",
+    };
+
+pub(super) const MERGE_TRAIN_RECORD_PROOF_TAG: u8 =
+    super::super::super::codes::FleetRpcId::MergeTrainRecordProof as u8;
+pub(super) const MERGE_TRAIN_RECORD_PROOF: crate::rpc_registry::FleetRpcSpec =
+    crate::rpc_registry::FleetRpcSpec {
+        id: "fleet.merge_train.record_proof",
+        method: crate::rpc_registry::HttpMethod::Post,
+        path: "/v1/merge-train/proof",
+        access: crate::rpc_registry::AccessTier::OperatorWrite,
+        cli_command: None,
+        mcp_tool: Some("kiln_merge_train_record_proof"),
+        web_proxy: crate::rpc_registry::WebProxyPolicy::ExactPath,
+        authority_route: "POST /v1/merge-train/proof",
+    };
+
 pub(super) const PROJECTS_LIST_TAG: u8 = super::super::super::codes::FleetRpcId::ProjectsList as u8;
 pub(super) const PROJECTS_LIST: crate::rpc_registry::FleetRpcSpec =
     crate::rpc_registry::FleetRpcSpec {

@@ -4,7 +4,7 @@ fn registry_validates_cleanly() {
         super::super::check::validate_rpc_registry(super::super::model::FLEET_RPC_REGISTRY),
         Ok(())
     );
-    assert_eq!(super::super::model::FLEET_RPC_REGISTRY.len(), 123);
+    assert_eq!(super::super::model::FLEET_RPC_REGISTRY.len(), 125);
     assert_eq!(
         super::super::model::FLEET_RPC_REGISTRY.len(),
         crate::routes::FleetRpcId::COUNT
@@ -126,6 +126,16 @@ fn lookup_rpc_matches_tokens_remediate_and_merge_routes() {
         (post, "/v1/merge-train/resume", "fleet.merge_train.resume"),
         (post, "/v1/merge-train/reorder", "fleet.merge_train.reorder"),
         (post, "/v1/merge-train/flush", "fleet.merge_train.flush"),
+        (
+            post,
+            "/v1/merge-train/derivation",
+            "fleet.merge_train.attach_derivation",
+        ),
+        (
+            post,
+            "/v1/merge-train/proof",
+            "fleet.merge_train.record_proof",
+        ),
         (get, "/v1/projects", "fleet.projects.list"),
         (post, "/v1/projects/enroll", "fleet.projects.enroll"),
         (post, "/v1/projects/remove", "fleet.projects.remove"),
@@ -140,7 +150,12 @@ fn lookup_rpc_matches_tokens_remediate_and_merge_routes() {
             Some(expected_id)
         );
     }
-    for path in ["/v1/merge-train/flush", "/v1/projects/sync-cairns"] {
+    for path in [
+        "/v1/merge-train/flush",
+        "/v1/merge-train/derivation",
+        "/v1/merge-train/proof",
+        "/v1/projects/sync-cairns",
+    ] {
         let spec = super::super::resolve::lookup_rpc(post, path);
         assert_eq!(
             spec.map(|s| s.access),

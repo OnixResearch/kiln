@@ -21,6 +21,14 @@ fn lookup_mcp_tool_resolves_registered_tools() {
         ("kiln_touched", "fleet.claims.touched"),
         ("kiln_claim_units", "fleet.claims.units"),
         ("kiln_release_session", "fleet.claims.release_session"),
+        (
+            "kiln_merge_train_attach_derivation",
+            "fleet.merge_train.attach_derivation",
+        ),
+        (
+            "kiln_merge_train_record_proof",
+            "fleet.merge_train.record_proof",
+        ),
     ] {
         assert_eq!(
             super::super::resolve::lookup_mcp_tool(tool).map(|spec| spec.id),
@@ -123,6 +131,8 @@ fn web_proxy_admission_admits_allowed_routes() {
         (post, "/v1/merge-train/resume"),
         (post, "/v1/merge-train/reorder"),
         (post, "/v1/merge-train/flush"),
+        (post, "/v1/merge-train/derivation"),
+        (post, "/v1/merge-train/proof"),
         (get, "/v1/projects"),
         (post, "/v1/projects/enroll"),
         (post, "/v1/projects/remove"),
@@ -174,6 +184,8 @@ fn web_proxy_admission_admits_cairn_windows_slurm_and_rejects_denied() {
         (post, "/v1/attempts/att-1/handoff"),
         (post, "/v1/swarms"),
         (get, "/v1/merge-train/flush"),
+        (get, "/v1/merge-train/derivation"),
+        (get, "/v1/merge-train/proof"),
         (get, "/v1/projects/sync-cairns"),
         (get, "/v1/claims/renew-session"),
         (get, "/v1/slurm/cairn-dag/launch"),

@@ -181,6 +181,8 @@ const NEGATIVE_QUERY_CASES: &[(&str, &str, Option<&str>)] = &[
     ("POST", "/v1/hc/connections/remove", Some("unexpected=1")),
     ("GET", "/v1/merge-train/status", Some("unexpected=1")),
     ("POST", "/v1/merge-train/flush", Some("unexpected=1")),
+    ("POST", "/v1/merge-train/derivation", Some("unexpected=1")),
+    ("POST", "/v1/merge-train/proof", Some("unexpected=1")),
     ("GET", "/v1/windows", Some("connection=../escape")),
     ("GET", "/v1/windows", Some("owner=bad owner!")),
     (

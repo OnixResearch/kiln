@@ -142,6 +142,18 @@ pub(super) fn require_array(
     Ok(())
 }
 
+pub(super) fn require_object<'a>(
+    arguments: &'a serde_json::Value,
+    name: &str,
+    key: &str,
+    label: &str,
+) -> Result<&'a serde_json::Value, String> {
+    arguments
+        .get(key)
+        .filter(|value| value.is_object())
+        .ok_or_else(|| format!("{name} needs {label} {key}"))
+}
+
 pub(super) fn opt_str<'a>(arguments: &'a serde_json::Value, key: &str) -> Option<&'a str> {
     arguments.get(key).and_then(serde_json::Value::as_str)
 }

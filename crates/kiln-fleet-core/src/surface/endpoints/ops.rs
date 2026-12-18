@@ -62,7 +62,10 @@ impl super::codes::FleetRpcId {
             Self::RemediateApply | Self::ComputeScalePlan | Self::ComputeScaleApply => none,
             Self::MergeTrainStatus | Self::MergeTrainEnqueue | Self::MergeTrainDequeue => none,
             Self::MergeTrainPause | Self::MergeTrainResume | Self::MergeTrainReorder => none,
-            Self::MergeTrainFlush | Self::ProjectsList | Self::ProjectsEnroll => none,
+            Self::MergeTrainFlush
+            | Self::MergeTrainAttachDerivation
+            | Self::MergeTrainRecordProof => none,
+            Self::ProjectsList | Self::ProjectsEnroll => none,
             Self::ProjectsRemove | Self::ProjectsSyncCairns | Self::CairnChanges => none,
             Self::CairnDetail | Self::CairnCreate | Self::CairnArtifact => none,
             Self::CairnValidate | Self::CairnDepend | Self::CairnPromote => none,
@@ -128,7 +131,10 @@ impl super::codes::FleetRpcId {
             Self::RemediateApply | Self::ComputeScalePlan | Self::ComputeScaleApply => none,
             Self::MergeTrainStatus | Self::MergeTrainEnqueue | Self::MergeTrainDequeue => none,
             Self::MergeTrainPause | Self::MergeTrainResume | Self::MergeTrainReorder => none,
-            Self::MergeTrainFlush | Self::ProjectsList | Self::ProjectsEnroll => none,
+            Self::MergeTrainFlush
+            | Self::MergeTrainAttachDerivation
+            | Self::MergeTrainRecordProof => none,
+            Self::ProjectsList | Self::ProjectsEnroll => none,
             Self::ProjectsRemove | Self::ProjectsSyncCairns | Self::CairnCreate => none,
             Self::CairnArtifact | Self::CairnValidate | Self::CairnDepend => none,
             Self::CairnPromote | Self::CairnArchive | Self::Whoami => none,

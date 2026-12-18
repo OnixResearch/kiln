@@ -13,6 +13,8 @@ impl crate::gateway::core::Service {
             Some("resume") => self.d_merge_train_resume(c),
             Some("reorder") => self.d_merge_train_reorder(c),
             Some("flush") => self.d_merge_train_flush(c),
+            Some("derivation") => self.d_merge_train_attach_derivation(c),
+            Some("proof") => self.d_merge_train_record_proof(c),
             Some(_) | None => Err(super::replicated::no_route()),
         }
     }

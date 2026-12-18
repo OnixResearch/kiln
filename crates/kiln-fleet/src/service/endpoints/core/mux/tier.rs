@@ -98,6 +98,8 @@ fn is_token_admitted_rpc(spec_id: &str) -> bool {
             | "fleet.merge_train.resume"
             | "fleet.merge_train.reorder"
             | "fleet.merge_train.flush"
+            | "fleet.merge_train.attach_derivation"
+            | "fleet.merge_train.record_proof"
             | "fleet.projects.enroll"
             | "fleet.projects.remove"
             | "fleet.projects.sync_cairns"

@@ -186,5 +186,17 @@ fn rejects_invalid_config_and_scale_args_before_http_call() {
             "kiln_rollout_status",
             serde_json::json!({ "since_seq": null }),
         ),
+        (
+            "kiln_merge_train_attach_derivation",
+            serde_json::json!({ "pr_number": 42 }),
+        ),
+        (
+            "kiln_merge_train_attach_derivation",
+            serde_json::json!({ "pr_number": 42, "derivation": {} }),
+        ),
+        (
+            "kiln_merge_train_record_proof",
+            serde_json::json!({ "pr_a": 101, "pr_b": 102 }),
+        ),
     ]);
 }
