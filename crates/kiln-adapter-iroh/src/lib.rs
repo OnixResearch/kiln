@@ -63,16 +63,19 @@ pub use rpc::{
 };
 use serde::{Deserialize, Serialize};
 pub use store_mesh::{
-    BoundedStorePeerIndex, DEFAULT_IROH_FLEET_CONFIG_PATH, DEFAULT_MAX_CONCURRENT_LOOKUP_STREAMS,
-    DEFAULT_STORE_MESH_TIMEOUT, IndexedStoreArtifact, IrohFleetConfig, IrohFleetPeerRecord,
-    MAX_ALLOWED_PEERS, MAX_INDEX_ARTIFACTS, MAX_LIST_ARTIFACTS_LIMIT,
-    MAX_LOCAL_PUBLISHED_ARTIFACTS, MAX_PEERS_PER_ARTIFACT, MAX_STORE_BLOB_BYTES,
-    MAX_STORE_LOOKUP_FRAME_BYTES, MAX_STORE_PATH_BYTES, PeerOverlapRank, STORE_BLOBS_ALPN,
-    STORE_HAVE_GOSSIP_TOPIC_LABEL, STORE_HAVE_MAX_GOSSIP_BYTES, STORE_HAVE_SCHEMA,
-    STORE_LOOKUP_ALPN, StoreArtifactDescriptor, StoreArtifactKey, StoreArtifactKind,
-    StoreBlobTicket, StoreHaveAnnouncement, StoreLookupRequest, StoreLookupResponse,
-    StoreMeshConfig, StoreMeshError, StoreMeshNode, StoreMeshPeerPolicy, parse_blob_hash_hex,
-    parse_canonical_endpoint_id, topic_id_for_label, validate_nix_store_path,
+    BoundedStorePeerIndex, DEFAULT_GOSSIP_EXPIRY_CHECK_INTERVAL, DEFAULT_GOSSIP_EXPIRY_HORIZON,
+    DEFAULT_IROH_FLEET_CONFIG_PATH, DEFAULT_MAX_CONCURRENT_BLOB_CONNECTIONS,
+    DEFAULT_MAX_CONCURRENT_LOOKUP_STREAMS, DEFAULT_STORE_MESH_TIMEOUT, FleetEndpointSelector,
+    IndexedStoreArtifact, IrohFleetAlpnEntry, IrohFleetCapabilities, IrohFleetConfig,
+    IrohFleetPeerEndpoints, IrohFleetPeerRecord, MAX_ALLOWED_PEERS, MAX_INDEX_ARTIFACTS,
+    MAX_LIST_ARTIFACTS_LIMIT, MAX_LOCAL_PUBLISHED_ARTIFACTS, MAX_LOCAL_PUBLISHED_BYTES,
+    MAX_PEERS_PER_ARTIFACT, MAX_STORE_BLOB_BYTES, MAX_STORE_LOOKUP_FRAME_BYTES,
+    MAX_STORE_PATH_BYTES, PeerOverlapRank, STORE_BLOBS_ALPN, STORE_HAVE_GOSSIP_TOPIC_LABEL,
+    STORE_HAVE_MAX_GOSSIP_BYTES, STORE_HAVE_SCHEMA, STORE_LOOKUP_ALPN, StoreArtifactDescriptor,
+    StoreArtifactKey, StoreArtifactKind, StoreBlobTicket, StoreHaveAnnouncement,
+    StoreLookupRequest, StoreLookupResponse, StoreMeshClock, StoreMeshConfig, StoreMeshError,
+    StoreMeshNode, StoreMeshPeerPolicy, parse_blob_hash_hex, parse_canonical_endpoint_id,
+    topic_id_for_label, validate_nix_store_path,
 };
 pub use ticket::{
     MAX_TICKET_BYTES, RedactedEndpointTicket, decode_endpoint_ticket, encode_endpoint_ticket,

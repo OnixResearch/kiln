@@ -6,18 +6,23 @@
 //!   and [`EvalCacheDomain::MantleDrvcsProofV1`] (`"mantle-drvcs-commutativity-proof-v1"`).
 //! - Bounded in-memory / optional disk-backed [`BoundedEvalCacheStore`] enforcing
 //!   `MAX_EVAL_CACHE_ENTRIES = 512`, `MAX_EVAL_CACHE_ENTRY_BYTES = 16 MiB`, and
-//!   `MAX_EVAL_CACHE_TOTAL_BYTES = 128 MiB` with LRU eviction.
+//!   `MAX_EVAL_CACHE_TOTAL_BYTES = 128 MiB` with LRU eviction, symlink rejection,
+//!   bounded disk reads, unique `create_new` atomic persistence, and write-before-mutate
+//!   crash/error safety.
 //! - Live allowlist-gated [`EvalCacheMeshHandler`], [`EvalCacheMeshClient`], and
 //!   [`EvalCacheMeshNode`] over `iroh::Endpoint` + `iroh::protocol::Router` with
-//!   fail-closed verification of key identity, byte bounds, BLAKE3 digest, and JSON syntax.
+//!   immediate unallowlisted rejection, bounded slowloris-safe stream cleanup,
+//!   incremental wire reads, and fail-closed verification of key identity, byte bounds,
+//!   BLAKE3 digest (before JSON parsing), and JSON syntax.
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs;
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -62,10 +67,13 @@ pub const DEFAULT_EVAL_CACHE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_MAX_CONCURRENT_EVAL_STREAMS: usize = 32;
 
 const FRAME_LEN_BYTES: usize = 4;
+const INITIAL_STREAM_BUF_CAPACITY: usize = 64 * 1024;
+const DISK_ENVELOPE_OVERHEAD_BYTES: usize = 4096;
 const ENDPOINT_ADDR_INIT_TIMEOUT: Duration = Duration::from_secs(10);
-const DENIED_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const EVAL_CACHE_DENIED_CODE: u32 = 403;
 const EVAL_CACHE_DENIED_REASON: &[u8] = b"peer_not_allowlisted";
+
+static TEMP_FILE_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Typed cache domains partitioned within the eval-cache mesh.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
@@ -240,7 +248,8 @@ impl EvalCacheEntry {
         max_entry_bytes: usize,
     ) -> Result<Self, EvalCacheMeshError> {
         validate_digest(&key_blake3, "entry.key_blake3")?;
-        validate_json_payload(&json_bytes, max_entry_bytes)?;
+        validate_payload_size(&json_bytes, max_entry_bytes)?;
+        validate_json_syntax(&json_bytes)?;
         let payload_blake3 = blake3_hash_hex(&json_bytes);
         Ok(Self {
             domain,
@@ -250,11 +259,11 @@ impl EvalCacheEntry {
         })
     }
 
-    /// Re-verify digest, JSON validity, and byte bound fail-closed.
+    /// Re-verify bounds, BLAKE3 digest (before JSON parsing), and JSON syntax fail-closed.
     pub fn verify(&self, max_entry_bytes: usize) -> Result<(), EvalCacheMeshError> {
         validate_digest(&self.key_blake3, "entry.key_blake3")?;
         validate_digest(&self.payload_blake3, "entry.payload_blake3")?;
-        validate_json_payload(&self.json_bytes, max_entry_bytes)?;
+        validate_payload_size(&self.json_bytes, max_entry_bytes)?;
         let actual = blake3_hash_hex(&self.json_bytes);
         if actual != self.payload_blake3 {
             return Err(EvalCacheMeshError::DigestMismatch {
@@ -262,6 +271,7 @@ impl EvalCacheEntry {
                 actual,
             });
         }
+        validate_json_syntax(&self.json_bytes)?;
         Ok(())
     }
 }
@@ -308,6 +318,9 @@ pub enum EvalCacheLookupOutcome {
 }
 
 /// Pure fail-closed verification of a raw [`EvalCacheResponse`] against a request.
+///
+/// Enforces key match, byte bounds, exact BLAKE3 digest match **before** JSON
+/// parsing, and valid JSON syntax.
 pub fn verify_eval_cache_response(
     domain: EvalCacheDomain,
     requested_key_blake3: &str,
@@ -336,7 +349,8 @@ pub fn verify_eval_cache_response(
                     responded: key_blake3,
                 });
             }
-            validate_json_payload(&json_bytes, max_bytes)?;
+            validate_payload_size(&json_bytes, max_bytes)?;
+            // Cryptographically verify BLAKE3 BEFORE parsing untrusted JSON.
             let computed = blake3_hash_hex(&json_bytes);
             if computed != payload_blake3 {
                 return Err(EvalCacheMeshError::DigestMismatch {
@@ -344,6 +358,7 @@ pub fn verify_eval_cache_response(
                     actual: computed,
                 });
             }
+            validate_json_syntax(&json_bytes)?;
             Ok(EvalCacheLookupOutcome::Hit(EvalCacheEntry {
                 domain,
                 key_blake3,
@@ -444,7 +459,8 @@ impl BoundedEvalCacheStore {
     }
 
     /// Open a disk-backed store under `dir`, loading and cryptographically verifying any
-    /// existing entries (failing closed on corrupt/tampered files on disk).
+    /// existing entries (failing closed on symlinks, oversized files, misnamed files, or
+    /// tampered digests).
     pub fn open_disk(dir: PathBuf) -> Result<Self, EvalCacheMeshError> {
         Self::open_disk_with_limits(
             dir,
@@ -462,14 +478,30 @@ impl BoundedEvalCacheStore {
         max_total_bytes: usize,
     ) -> Result<Self, EvalCacheMeshError> {
         let mut store = Self::with_limits(max_entries, max_entry_bytes, max_total_bytes)?;
-        fs::create_dir_all(&dir).map_err(|err| EvalCacheMeshError::Io {
-            detail: err.to_string(),
-        })?;
+        ensure_real_directory(&dir)?;
+
+        let max_disk_file_bytes = max_entry_bytes.saturating_add(DISK_ENVELOPE_OVERHEAD_BYTES);
         for domain in EvalCacheDomain::all() {
             let domain_dir = dir.join(domain.as_str());
-            if !domain_dir.exists() {
-                continue;
+            match fs::symlink_metadata(&domain_dir) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        return Err(EvalCacheMeshError::Io {
+                            detail: format!(
+                                "domain path '{}' must be a real directory (symlinks rejected)",
+                                domain_dir.display()
+                            ),
+                        });
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(EvalCacheMeshError::Io {
+                        detail: err.to_string(),
+                    });
+                }
             }
+
             let read_dir = fs::read_dir(&domain_dir).map_err(|err| EvalCacheMeshError::Io {
                 detail: err.to_string(),
             })?;
@@ -484,10 +516,21 @@ impl BoundedEvalCacheStore {
                 }
             }
             file_paths.sort();
+
             for path in file_paths {
-                let raw = fs::read(&path).map_err(|err| EvalCacheMeshError::Io {
+                let meta = fs::symlink_metadata(&path).map_err(|err| EvalCacheMeshError::Io {
                     detail: err.to_string(),
                 })?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(EvalCacheMeshError::Io {
+                        detail: format!(
+                            "cache entry '{}' must be a regular file (symlinks rejected)",
+                            path.display()
+                        ),
+                    });
+                }
+
+                let raw = read_bounded_disk_file(&path, max_disk_file_bytes)?;
                 let envelope: DiskEntryEnvelope = serde_json::from_slice(&raw).map_err(|err| {
                     EvalCacheMeshError::InvalidJsonPayload {
                         detail: format!("corrupt disk cache file '{}': {err}", path.display()),
@@ -501,6 +544,14 @@ impl BoundedEvalCacheStore {
                         ),
                     });
                 }
+                let expected_stem = path.file_stem().and_then(|s| s.to_str());
+                if expected_stem != Some(envelope.key_blake3.as_str()) {
+                    return Err(EvalCacheMeshError::KeyMismatch {
+                        requested: expected_stem.unwrap_or("<missing>").to_owned(),
+                        responded: envelope.key_blake3,
+                    });
+                }
+
                 let entry = EvalCacheEntry {
                     domain: envelope.domain,
                     key_blake3: envelope.key_blake3,
@@ -508,7 +559,12 @@ impl BoundedEvalCacheStore {
                     json_bytes: envelope.json_utf8.into_bytes(),
                 };
                 entry.verify(store.max_entry_bytes)?;
-                store.insert_memory_only(entry)?;
+                let evicted = store.insert_memory_only(entry)?;
+                for evicted_key in evicted {
+                    let evicted_path =
+                        disk_entry_path(&dir, evicted_key.domain, &evicted_key.key_blake3);
+                    let _ = fs::remove_file(evicted_path);
+                }
             }
         }
         store.disk_dir = Some(dir);
@@ -551,15 +607,27 @@ impl BoundedEvalCacheStore {
     }
 
     /// Insert an already-constructed [`EvalCacheEntry`] after re-verifying digest, JSON, and bounds.
+    ///
+    /// Persists atomically to disk BEFORE mutating in-memory state or evicting existing
+    /// entries so disk I/O errors never leave memory and disk diverged.
     pub fn put_verified(&mut self, entry: EvalCacheEntry) -> Result<(), EvalCacheMeshError> {
         entry.verify(self.max_entry_bytes)?;
-        let evicted = self.insert_memory_only(entry.clone())?;
+        if let Some(root_dir) = &self.disk_dir {
+            persist_entry_atomic(root_dir, &entry)?;
+        }
+        let inserted_key = CacheKey {
+            domain: entry.domain,
+            key_blake3: entry.key_blake3.clone(),
+        };
+        let evicted = self.insert_memory_only(entry)?;
         if let Some(root_dir) = &self.disk_dir {
             for evicted_key in evicted {
-                let path = disk_entry_path(root_dir, evicted_key.domain, &evicted_key.key_blake3);
-                let _ = fs::remove_file(path);
+                if evicted_key != inserted_key {
+                    let path =
+                        disk_entry_path(root_dir, evicted_key.domain, &evicted_key.key_blake3);
+                    let _ = fs::remove_file(path);
+                }
             }
-            persist_entry_atomic(root_dir, &entry)?;
         }
         Ok(())
     }
@@ -684,6 +752,20 @@ impl EvalCacheMeshHandler {
         self
     }
 
+    /// Override the concurrent bi-stream limit (`1..=1024`).
+    pub fn with_max_concurrent_streams(
+        mut self,
+        max_streams: usize,
+    ) -> Result<Self, EvalCacheMeshError> {
+        if max_streams == 0 || max_streams > 1024 {
+            return Err(EvalCacheMeshError::InvalidBounds {
+                detail: "max_concurrent_streams must be in 1..=1024".to_owned(),
+            });
+        }
+        self.concurrency = Arc::new(Semaphore::new(max_streams));
+        Ok(self)
+    }
+
     /// Override the maximum entry size served by this handler (`<= MAX_EVAL_CACHE_ENTRY_BYTES`).
     pub fn with_max_entry_bytes(
         mut self,
@@ -728,21 +810,7 @@ impl ProtocolHandler for EvalCacheMeshHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let remote_id = conn.remote_id();
         if !self.policy.is_allowed(&remote_id) {
-            // Fail closed: never touch cache state. If the unallowlisted peer opens one
-            // stream within a tight bound, send an explicit `Denied` frame and close immediately.
-            let _ = timeout(DENIED_HANDSHAKE_TIMEOUT, async {
-                if let Ok((mut send, mut recv)) = conn.accept_bi().await {
-                    let _ = read_eval_request(&mut recv).await;
-                    let denied = EvalCacheResponse::Denied {
-                        reason: "peer_not_allowlisted".to_owned(),
-                    };
-                    let _ =
-                        write_eval_response(&mut send, &denied, MAX_EVAL_CACHE_ENTRY_BYTES).await;
-                    let _ = send.finish();
-                    let _ = send.stopped().await;
-                }
-            })
-            .await;
+            // Immediate fail-closed rejection: never accept streams, read payload, or wait.
             conn.close(
                 VarInt::from_u32(EVAL_CACHE_DENIED_CODE),
                 EVAL_CACHE_DENIED_REASON,
@@ -768,6 +836,7 @@ impl ProtocolHandler for EvalCacheMeshHandler {
                     };
                     let handler = self.clone();
                     tasks.spawn(async move {
+                        let _permit = permit;
                         let outcome = timeout(handler.rpc_timeout, async {
                             let response = match read_eval_request(&mut recv).await {
                                 Ok(req) => handler.handle_request(req),
@@ -780,18 +849,13 @@ impl ProtocolHandler for EvalCacheMeshHandler {
                             send.finish().map_err(|err| EvalCacheMeshError::Transport {
                                 detail: err.to_string(),
                             })?;
+                            let _ = send.stopped().await;
                             Ok::<(), EvalCacheMeshError>(())
                         })
                         .await;
-                        drop(permit);
-                        match outcome {
-                            Ok(Ok(())) => {
-                                let _ = send.stopped().await;
-                            }
-                            Ok(Err(_)) | Err(_) => {
-                                let _ = send.reset(0u32.into());
-                                let _ = recv.stop(0u32.into());
-                            }
+                        if !matches!(outcome, Ok(Ok(()))) {
+                            let _ = send.reset(0u32.into());
+                            let _ = recv.stop(0u32.into());
                         }
                     });
                 }
@@ -916,6 +980,7 @@ pub struct EvalCacheMeshConfig {
     pub bind_loopback_only: bool,
     pub relay_enabled: bool,
     pub rpc_timeout: Duration,
+    pub max_concurrent_streams: usize,
 }
 
 impl Default for EvalCacheMeshConfig {
@@ -924,6 +989,7 @@ impl Default for EvalCacheMeshConfig {
             bind_loopback_only: false,
             relay_enabled: false,
             rpc_timeout: DEFAULT_EVAL_CACHE_TIMEOUT,
+            max_concurrent_streams: DEFAULT_MAX_CONCURRENT_EVAL_STREAMS,
         }
     }
 }
@@ -1016,7 +1082,8 @@ impl EvalCacheMeshNode {
         let policy = Arc::new(policy);
         let store = Arc::new(RwLock::new(store));
         let handler = EvalCacheMeshHandler::new(Arc::clone(&store), Arc::clone(&policy))
-            .with_rpc_timeout(config.rpc_timeout);
+            .with_rpc_timeout(config.rpc_timeout)
+            .with_max_concurrent_streams(config.max_concurrent_streams)?;
         let router = Router::builder(endpoint.clone())
             .accept(EVAL_CACHE_ALPN, handler)
             .spawn();
@@ -1044,6 +1111,12 @@ impl EvalCacheMeshNode {
     #[must_use]
     pub fn endpoint_addr(&self) -> EndpointAddr {
         self.endpoint.addr()
+    }
+
+    /// Return the underlying [`Endpoint`].
+    #[must_use]
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
     }
 
     /// Return the underlying [`EvalCacheMeshClient`].
@@ -1164,12 +1237,7 @@ async fn read_eval_request(recv: &mut RecvStream) -> Result<EvalCacheRequest, Ev
             max: MAX_EVAL_CACHE_HEADER_BYTES,
         });
     }
-    let mut body = vec![0u8; len];
-    recv.read_exact(&mut body)
-        .await
-        .map_err(|err| EvalCacheMeshError::Transport {
-            detail: err.to_string(),
-        })?;
+    let body = read_exact_incremental(recv, len).await?;
     serde_json::from_slice(&body).map_err(|err| EvalCacheMeshError::ProtocolError {
         detail: err.to_string(),
     })
@@ -1273,12 +1341,7 @@ async fn read_eval_response(
             max: MAX_EVAL_CACHE_HEADER_BYTES,
         });
     }
-    let mut header_bytes = vec![0u8; header_len];
-    recv.read_exact(&mut header_bytes)
-        .await
-        .map_err(|err| EvalCacheMeshError::Transport {
-            detail: err.to_string(),
-        })?;
+    let header_bytes = read_exact_incremental(recv, header_len).await?;
     let header: WireResponseHeader =
         serde_json::from_slice(&header_bytes).map_err(|err| EvalCacheMeshError::ProtocolError {
             detail: err.to_string(),
@@ -1313,12 +1376,8 @@ async fn read_eval_response(
                     detail: "empty hit payload".to_owned(),
                 });
             }
-            let mut json_bytes = vec![0u8; payload_len];
-            recv.read_exact(&mut json_bytes).await.map_err(|err| {
-                EvalCacheMeshError::Transport {
-                    detail: err.to_string(),
-                }
-            })?;
+            // Read incrementally starting from <= 64 KiB capacity (never eager-allocate unverified wire lengths).
+            let json_bytes = read_exact_incremental(recv, payload_len).await?;
             Ok(EvalCacheResponse::Hit {
                 key_blake3,
                 payload_blake3,
@@ -1344,6 +1403,49 @@ async fn read_eval_response(
     }
 }
 
+async fn read_exact_incremental(
+    recv: &mut RecvStream,
+    expected_len: usize,
+) -> Result<Vec<u8>, EvalCacheMeshError> {
+    let mut out = Vec::with_capacity(expected_len.min(INITIAL_STREAM_BUF_CAPACITY));
+    let mut chunk = [0u8; 8192];
+    while out.len() < expected_len {
+        let remaining = expected_len.saturating_sub(out.len());
+        let to_read = remaining.min(chunk.len());
+        let Some(slice) = chunk.get_mut(..to_read) else {
+            return Err(EvalCacheMeshError::ProtocolError {
+                detail: "chunk slice calculation failed".to_owned(),
+            });
+        };
+        let Some(n) = recv
+            .read(slice)
+            .await
+            .map_err(|err| EvalCacheMeshError::Transport {
+                detail: err.to_string(),
+            })?
+        else {
+            return Err(EvalCacheMeshError::Transport {
+                detail: format!(
+                    "unexpected EOF after {} of {expected_len} payload bytes",
+                    out.len()
+                ),
+            });
+        };
+        if n == 0 {
+            return Err(EvalCacheMeshError::Transport {
+                detail: "zero-byte read before payload completion".to_owned(),
+            });
+        }
+        let Some(filled) = slice.get(..n) else {
+            return Err(EvalCacheMeshError::ProtocolError {
+                detail: "read length exceeded chunk buffer".to_owned(),
+            });
+        };
+        out.extend_from_slice(filled);
+    }
+    Ok(out)
+}
+
 fn validate_digest(value: &str, field: &'static str) -> Result<(), EvalCacheMeshError> {
     if !is_canonical_blake3_hex(value) {
         return Err(EvalCacheMeshError::InvalidDigest { field });
@@ -1351,7 +1453,7 @@ fn validate_digest(value: &str, field: &'static str) -> Result<(), EvalCacheMesh
     Ok(())
 }
 
-fn validate_json_payload(bytes: &[u8], max_bytes: usize) -> Result<(), EvalCacheMeshError> {
+fn validate_payload_size(bytes: &[u8], max_bytes: usize) -> Result<(), EvalCacheMeshError> {
     if bytes.is_empty() {
         return Err(EvalCacheMeshError::InvalidJsonPayload {
             detail: "payload is empty".to_owned(),
@@ -1363,6 +1465,10 @@ fn validate_json_payload(bytes: &[u8], max_bytes: usize) -> Result<(), EvalCache
             max: max_bytes,
         });
     }
+    Ok(())
+}
+
+fn validate_json_syntax(bytes: &[u8]) -> Result<(), EvalCacheMeshError> {
     let _parsed: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|err| EvalCacheMeshError::InvalidJsonPayload {
             detail: err.to_string(),
@@ -1370,16 +1476,87 @@ fn validate_json_payload(bytes: &[u8], max_bytes: usize) -> Result<(), EvalCache
     Ok(())
 }
 
+fn reject_if_symlink(path: &Path) -> Result<(), EvalCacheMeshError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(EvalCacheMeshError::Io {
+            detail: format!("symlink rejected at '{}'", path.display()),
+        }),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(EvalCacheMeshError::Io {
+            detail: err.to_string(),
+        }),
+    }
+}
+
+fn ensure_real_directory(dir: &Path) -> Result<(), EvalCacheMeshError> {
+    reject_if_symlink(dir)?;
+    fs::create_dir_all(dir).map_err(|err| EvalCacheMeshError::Io {
+        detail: err.to_string(),
+    })?;
+    let meta = fs::symlink_metadata(dir).map_err(|err| EvalCacheMeshError::Io {
+        detail: err.to_string(),
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(EvalCacheMeshError::Io {
+            detail: format!("path '{}' is not a real directory", dir.display()),
+        });
+    }
+    Ok(())
+}
+
+fn read_bounded_disk_file(
+    path: &Path,
+    max_file_bytes: usize,
+) -> Result<Vec<u8>, EvalCacheMeshError> {
+    reject_if_symlink(path)?;
+    let file = File::open(path).map_err(|err| EvalCacheMeshError::Io {
+        detail: err.to_string(),
+    })?;
+    let limit_u64 = u64::try_from(max_file_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut reader = file.take(limit_u64);
+    let mut buf = Vec::with_capacity(max_file_bytes.min(INITIAL_STREAM_BUF_CAPACITY));
+    reader
+        .read_to_end(&mut buf)
+        .map_err(|err| EvalCacheMeshError::Io {
+            detail: err.to_string(),
+        })?;
+    if buf.len() > max_file_bytes {
+        return Err(EvalCacheMeshError::PayloadTooLarge {
+            actual: buf.len(),
+            max: max_file_bytes,
+        });
+    }
+    Ok(buf)
+}
+
 fn disk_entry_path(root: &Path, domain: EvalCacheDomain, key_blake3: &str) -> PathBuf {
     root.join(domain.as_str())
         .join(format!("{key_blake3}.json"))
 }
 
+fn unique_temp_path(domain_dir: &Path, key_blake3: &str) -> PathBuf {
+    let seq = TEMP_FILE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let rand_bytes = SecretKey::generate().to_bytes();
+    let mut material = Vec::with_capacity(44);
+    material.extend_from_slice(&seq.to_le_bytes());
+    material.extend_from_slice(&std::process::id().to_le_bytes());
+    material.extend_from_slice(&rand_bytes);
+    let suffix_full = blake3_hash_hex(&material);
+    let suffix: String = suffix_full.chars().take(16).collect();
+    domain_dir.join(format!(".{key_blake3}.{suffix}.tmp"))
+}
+
 fn persist_entry_atomic(root: &Path, entry: &EvalCacheEntry) -> Result<(), EvalCacheMeshError> {
+    ensure_real_directory(root)?;
     let domain_dir = root.join(entry.domain.as_str());
-    fs::create_dir_all(&domain_dir).map_err(|err| EvalCacheMeshError::Io {
-        detail: err.to_string(),
-    })?;
+    ensure_real_directory(&domain_dir)?;
+
+    let final_path = disk_entry_path(root, entry.domain, &entry.key_blake3);
+    reject_if_symlink(&final_path)?;
+
     let json_utf8 = String::from_utf8(entry.json_bytes.clone()).map_err(|err| {
         EvalCacheMeshError::InvalidJsonPayload {
             detail: err.to_string(),
@@ -1394,22 +1571,38 @@ fn persist_entry_atomic(root: &Path, entry: &EvalCacheEntry) -> Result<(), EvalC
     let encoded = serde_json::to_vec(&envelope).map_err(|err| EvalCacheMeshError::Io {
         detail: err.to_string(),
     })?;
-    let final_path = disk_entry_path(root, entry.domain, &entry.key_blake3);
-    let tmp_path = domain_dir.join(format!(".{}.tmp", entry.key_blake3));
-    let mut file = fs::File::create(&tmp_path).map_err(|err| EvalCacheMeshError::Io {
-        detail: err.to_string(),
-    })?;
-    file.write_all(&encoded)
+
+    let tmp_path = unique_temp_path(&domain_dir, &entry.key_blake3);
+    reject_if_symlink(&tmp_path)?;
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
         .map_err(|err| EvalCacheMeshError::Io {
             detail: err.to_string(),
         })?;
-    file.sync_all().map_err(|err| EvalCacheMeshError::Io {
-        detail: err.to_string(),
-    })?;
-    fs::rename(&tmp_path, &final_path).map_err(|err| EvalCacheMeshError::Io {
-        detail: err.to_string(),
-    })?;
-    Ok(())
+
+    let write_and_rename = (|| -> Result<(), EvalCacheMeshError> {
+        file.write_all(&encoded)
+            .map_err(|err| EvalCacheMeshError::Io {
+                detail: err.to_string(),
+            })?;
+        file.sync_all().map_err(|err| EvalCacheMeshError::Io {
+            detail: err.to_string(),
+        })?;
+        drop(file);
+        reject_if_symlink(&final_path)?;
+        fs::rename(&tmp_path, &final_path).map_err(|err| EvalCacheMeshError::Io {
+            detail: err.to_string(),
+        })?;
+        Ok(())
+    })();
+
+    if write_and_rename.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_and_rename
 }
 
 async fn wait_for_endpoint_addrs(endpoint: &Endpoint) -> Result<(), EvalCacheMeshError> {
@@ -1439,7 +1632,7 @@ mod tests {
     }
 
     #[test]
-    fn bounded_store_enforces_lru_eviction_and_disk_integrity()
+    fn bounded_store_enforces_lru_hardened_disk_and_write_before_mutate()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut store = BoundedEvalCacheStore::with_limits(2, 1024, 2048)?;
         let k1 = key_hex(b"eval-1");
@@ -1496,27 +1689,153 @@ mod tests {
             Err(EvalCacheMeshError::InvalidJsonPayload { .. })
         ));
 
-        // Disk persistence round-trip and tamper detection.
+        // Verify BLAKE3 is checked BEFORE JSON syntax in verify_eval_cache_response.
+        let non_json_wrong_digest = verify_eval_cache_response(
+            EvalCacheDomain::OnixosNickelEvalV1,
+            &k1,
+            1024,
+            EvalCacheResponse::Hit {
+                key_blake3: k1.clone(),
+                payload_blake3: key_hex(b"wrong-digest"),
+                json_bytes: b"<<<invalid-json>>>".to_vec(),
+            },
+        );
+        assert!(matches!(
+            non_json_wrong_digest,
+            Err(EvalCacheMeshError::DigestMismatch { .. })
+        ));
+
+        // Symlink rejection guard rejects real OS symlinks (e.g. /proc/self/exe on Linux).
+        let proc_self_exe = Path::new("/proc/self/exe");
+        if fs::symlink_metadata(proc_self_exe).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            assert!(matches!(
+                reject_if_symlink(proc_self_exe),
+                Err(EvalCacheMeshError::Io { .. })
+            ));
+        }
+
+        // Disk persistence round-trip, write-before-mutate, eviction cleanup, oversized & misnamed guards.
         let temp_dir = tempfile::tempdir()?;
-        let mut disk = BoundedEvalCacheStore::open_disk(temp_dir.path().to_path_buf())?;
-        let persisted = disk.put_json_bytes(
+        let mut disk = BoundedEvalCacheStore::open_disk_with_limits(
+            temp_dir.path().to_path_buf(),
+            2,
+            1024,
+            2048,
+        )?;
+        let e1 = disk.put_json_bytes(
+            EvalCacheDomain::MantleDrvcsProofV1,
+            k1.clone(),
+            br#"{"commutes":true,"id":1}"#.to_vec(),
+        )?;
+        let e2 = disk.put_json_bytes(
+            EvalCacheDomain::MantleDrvcsProofV1,
+            k2.clone(),
+            br#"{"commutes":true,"id":2}"#.to_vec(),
+        )?;
+
+        // Write-before-mutate: block k3's final path with a non-empty directory so rename fails.
+        // Memory must NOT be mutated or evicted, and the unique temp file must be cleaned up!
+        let k3_final = disk_entry_path(temp_dir.path(), EvalCacheDomain::MantleDrvcsProofV1, &k3);
+        fs::create_dir_all(&k3_final)?;
+        fs::write(k3_final.join("blocker"), b"hold")?;
+        let blocked_res = disk.put_json_bytes(
+            EvalCacheDomain::MantleDrvcsProofV1,
+            k3.clone(),
+            br#"{"commutes":true,"id":3}"#.to_vec(),
+        );
+        assert!(matches!(blocked_res, Err(EvalCacheMeshError::Io { .. })));
+        // Neither e1 nor e2 was evicted from memory, and no leftover `.tmp` file remains.
+        assert_eq!(disk.len(), 2);
+        assert_eq!(
+            disk.peek(EvalCacheDomain::MantleDrvcsProofV1, &k1)?,
+            Some(e1)
+        );
+        assert_eq!(
+            disk.peek(EvalCacheDomain::MantleDrvcsProofV1, &k2)?,
+            Some(e2.clone())
+        );
+        let domain_dir = temp_dir
+            .path()
+            .join(EvalCacheDomain::MantleDrvcsProofV1.as_str());
+        for item in fs::read_dir(&domain_dir)? {
+            let entry = item?;
+            let name = entry.file_name();
+            assert!(!name.to_string_lossy().ends_with(".tmp"));
+        }
+        fs::remove_dir_all(&k3_final)?;
+
+        // Reopening with max_entries = 1 evicts the older disk entry AND deletes its file on disk.
+        let shrunk = BoundedEvalCacheStore::open_disk_with_limits(
+            temp_dir.path().to_path_buf(),
+            1,
+            1024,
+            2048,
+        )?;
+        assert_eq!(shrunk.len(), 1);
+        let remaining_json_files: Vec<_> = fs::read_dir(&domain_dir)?
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json"))
+            .collect();
+        assert_eq!(remaining_json_files.len(), 1);
+
+        // Misnamed disk file (`<k3>.json` containing key `<k2>`) fails closed on reopen.
+        let misnamed_dir = tempfile::tempdir()?;
+        let mut misnamed_store =
+            BoundedEvalCacheStore::open_disk(misnamed_dir.path().to_path_buf())?;
+        misnamed_store.put_json_bytes(
+            EvalCacheDomain::OnixosNickelEvalV1,
+            k2.clone(),
+            br#"{"ok":true}"#.to_vec(),
+        )?;
+        let src = disk_entry_path(
+            misnamed_dir.path(),
+            EvalCacheDomain::OnixosNickelEvalV1,
+            &k2,
+        );
+        let dst = disk_entry_path(
+            misnamed_dir.path(),
+            EvalCacheDomain::OnixosNickelEvalV1,
+            &k3,
+        );
+        fs::rename(&src, &dst)?;
+        assert!(matches!(
+            BoundedEvalCacheStore::open_disk(misnamed_dir.path().to_path_buf()),
+            Err(EvalCacheMeshError::KeyMismatch { .. })
+        ));
+
+        // Oversized disk file fails closed via bounded Read::take without unbounded allocation.
+        let big_dir = tempfile::tempdir()?;
+        let big_domain = big_dir
+            .path()
+            .join(EvalCacheDomain::OnixosNickelEvalV1.as_str());
+        fs::create_dir_all(&big_domain)?;
+        let big_file = disk_entry_path(big_dir.path(), EvalCacheDomain::OnixosNickelEvalV1, &k1);
+        fs::write(&big_file, vec![b' '; 6000])?;
+        assert!(matches!(
+            BoundedEvalCacheStore::open_disk_with_limits(
+                big_dir.path().to_path_buf(),
+                4,
+                512,
+                1024
+            ),
+            Err(EvalCacheMeshError::PayloadTooLarge { .. })
+        ));
+
+        // Tampered disk file fails closed with DigestMismatch.
+        let tamper_dir = tempfile::tempdir()?;
+        let mut tamper_store = BoundedEvalCacheStore::open_disk(tamper_dir.path().to_path_buf())?;
+        tamper_store.put_json_bytes(
             EvalCacheDomain::MantleDrvcsProofV1,
             k3.clone(),
             br#"{"commutes":true,"proof":"z3-verified"}"#.to_vec(),
         )?;
-        let reopened = BoundedEvalCacheStore::open_disk(temp_dir.path().to_path_buf())?;
-        assert_eq!(
-            reopened.peek(EvalCacheDomain::MantleDrvcsProofV1, &k3)?,
-            Some(persisted)
-        );
-
-        // Tamper the disk file's JSON without updating payload_blake3 -> open_disk fails closed.
-        let entry_path = disk_entry_path(temp_dir.path(), EvalCacheDomain::MantleDrvcsProofV1, &k3);
+        let entry_path =
+            disk_entry_path(tamper_dir.path(), EvalCacheDomain::MantleDrvcsProofV1, &k3);
         let original = fs::read_to_string(&entry_path)?;
         let tampered = original.replace("z3-verified", "forged-proof");
         fs::write(&entry_path, tampered)?;
         assert!(matches!(
-            BoundedEvalCacheStore::open_disk(temp_dir.path().to_path_buf()),
+            BoundedEvalCacheStore::open_disk(tamper_dir.path().to_path_buf()),
             Err(EvalCacheMeshError::DigestMismatch { .. })
         ));
         Ok(())
@@ -1540,8 +1859,38 @@ mod tests {
         }
     }
 
+    /// Rogue server advertising a 16 MiB payload length then immediately closing the stream
+    /// to verify the client does NOT eagerly allocate 16 MiB and fails cleanly on EOF.
+    #[derive(Clone, Debug)]
+    struct TruncatedHugeLengthServer {
+        key_blake3: String,
+    }
+
+    impl ProtocolHandler for TruncatedHugeLengthServer {
+        async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+            if let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                let _ = read_eval_request(&mut recv).await;
+                let header = WireResponseHeader::Hit {
+                    key_blake3: self.key_blake3.clone(),
+                    payload_blake3: self.key_blake3.clone(),
+                };
+                if let Ok(header_bytes) = serde_json::to_vec(&header)
+                    && let Ok(header_len) = u32::try_from(header_bytes.len())
+                {
+                    let _ = send.write_all(&header_len.to_be_bytes()).await;
+                    let _ = send.write_all(&header_bytes).await;
+                    let fake_len = u32::try_from(MAX_EVAL_CACHE_ENTRY_BYTES).unwrap_or(u32::MAX);
+                    let _ = send.write_all(&fake_len.to_be_bytes()).await;
+                    let _ = send.finish();
+                    let _ = send.stopped().await;
+                }
+            }
+            Ok(())
+        }
+    }
+
     #[tokio::test]
-    async fn loopback_eval_cache_hits_misses_allowlist_and_corrupt_payload_rejection()
+    async fn loopback_eval_cache_hits_misses_allowlist_slowloris_and_corrupt_rejection()
     -> Result<(), EvalCacheMeshError> {
         let key_a = SecretKey::generate();
         let key_b = SecretKey::generate();
@@ -1553,9 +1902,13 @@ mod tests {
         let fleet_policy = StoreMeshPeerPolicy::from_endpoint_ids([id_a, id_b])?;
         let peer_c_policy = StoreMeshPeerPolicy::from_endpoint_ids([id_a, id_b, id_c])?;
 
+        let mut cfg_a = EvalCacheMeshConfig::loopback();
+        cfg_a.rpc_timeout = Duration::from_secs(2);
+        cfg_a.max_concurrent_streams = 1;
+
         let node_a = EvalCacheMeshNode::bind_with_store(
             key_a,
-            EvalCacheMeshConfig::loopback(),
+            cfg_a,
             fleet_policy.clone(),
             BoundedEvalCacheStore::new(),
         )
@@ -1629,13 +1982,54 @@ mod tests {
                 })?;
             assert_eq!(
                 guard.peek(EvalCacheDomain::OnixosNickelEvalV1, &eval_key)?,
-                Some(published_eval)
+                Some(published_eval.clone())
             );
             assert_eq!(
                 guard.peek(EvalCacheDomain::MantleDrvcsProofV1, &proof_key)?,
                 Some(published_proof)
             );
         }
+
+        // Slowloris regression test: with max_concurrent_streams = 1 and rpc_timeout = 2s,
+        // Peer B opens a bi-stream, sends a valid request, and stalls without reading.
+        // Peer A must time out `send.stopped().await`, release the permit, and serve the next query!
+        let slow_conn = node_b
+            .endpoint()
+            .connect(node_a.endpoint_addr(), EVAL_CACHE_ALPN)
+            .await
+            .map_err(|err| EvalCacheMeshError::Transport {
+                detail: err.to_string(),
+            })?;
+        let (mut slow_send, _slow_recv_held_unpolled) =
+            slow_conn
+                .open_bi()
+                .await
+                .map_err(|err| EvalCacheMeshError::Transport {
+                    detail: err.to_string(),
+                })?;
+        write_eval_request(
+            &mut slow_send,
+            &EvalCacheRequest::Get {
+                domain: EvalCacheDomain::OnixosNickelEvalV1,
+                key_blake3: eval_key.clone(),
+            },
+        )
+        .await?;
+        slow_send
+            .finish()
+            .map_err(|err| EvalCacheMeshError::Transport {
+                detail: err.to_string(),
+            })?;
+        tokio::time::sleep(Duration::from_millis(2300)).await;
+        let recovered = node_b
+            .fetch_from_peer(
+                &node_a.endpoint_addr(),
+                EvalCacheDomain::OnixosNickelEvalV1,
+                &eval_key,
+                1024 * 1024,
+            )
+            .await?;
+        assert_eq!(recovered, EvalCacheLookupOutcome::Hit(published_eval));
 
         // Cache miss returns Miss cleanly (both missing key and cross-domain lookup).
         let miss_key = key_hex(b"missing-entry");
@@ -1659,7 +2053,17 @@ mod tests {
             .await?;
         assert_eq!(wrong_domain_miss, EvalCacheLookupOutcome::Miss);
 
-        // Unallowlisted Peer C is rejected fail-closed with RemoteDenied (or closed connection).
+        // Unallowlisted Peer C is immediately closed (without waiting for any bi-stream!).
+        let c_idle_conn = node_c
+            .endpoint()
+            .connect(node_a.endpoint_addr(), EVAL_CACHE_ALPN)
+            .await;
+        if let Ok(conn) = c_idle_conn {
+            // Peer A must close the idle unallowlisted connection immediately (< 1s).
+            let closed = timeout(Duration::from_secs(1), conn.closed()).await;
+            assert!(closed.is_ok());
+        }
+
         let c_res = node_c
             .fetch_from_peer(
                 &node_a.endpoint_addr(),
@@ -1738,6 +2142,52 @@ mod tests {
             rogue_key_err,
             Err(EvalCacheMeshError::KeyMismatch { .. })
         ));
+
+        // Truncated stream claiming 16 MiB payload fails cleanly on EOF without eager 16 MiB alloc.
+        let huge_key = key_hex(b"truncated-16mib");
+        let rogue_key = SecretKey::generate();
+        let rogue_id = rogue_key.public();
+        let rogue_ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .secret_key(rogue_key)
+            .bind_addr(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .map_err(|err| EvalCacheMeshError::Transport {
+                detail: err.to_string(),
+            })?
+            .bind()
+            .await
+            .map_err(|err| EvalCacheMeshError::Transport {
+                detail: err.to_string(),
+            })?;
+        wait_for_endpoint_addrs(&rogue_ep).await?;
+        let rogue_addr = rogue_ep.addr();
+        let rogue_router = Router::builder(rogue_ep)
+            .accept(
+                EVAL_CACHE_ALPN,
+                TruncatedHugeLengthServer {
+                    key_blake3: huge_key.clone(),
+                },
+            )
+            .spawn();
+        let client_vs_truncated = EvalCacheMeshNode::bind(
+            EvalCacheMeshConfig::loopback(),
+            StoreMeshPeerPolicy::from_endpoint_ids([rogue_id])?,
+        )
+        .await?;
+        let truncated_res = client_vs_truncated
+            .fetch_from_peer(
+                &rogue_addr,
+                EvalCacheDomain::OnixosNickelEvalV1,
+                &huge_key,
+                MAX_EVAL_CACHE_ENTRY_BYTES,
+            )
+            .await;
+        assert!(matches!(
+            truncated_res,
+            Err(EvalCacheMeshError::Transport { .. })
+        ));
+        let _ = rogue_router.shutdown().await;
+        client_vs_truncated.shutdown().await?;
 
         node_c.shutdown().await?;
         node_b.shutdown().await?;
