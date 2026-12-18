@@ -350,7 +350,7 @@ fn write_python_escaped_json_string(out: &mut String, s: &str) {
             c if (c as u32) < 0x20 => {
                 let _ = fmt::Write::write_fmt(out, format_args!("\\u{:04x}", c as u32));
             }
-            c if (c as u32) <= 0x7f => out.push(c),
+            c if (c as u32) <= 0x7e => out.push(c),
             c => {
                 let mut utf16 = [0u16; 2];
                 for unit in c.encode_utf16(&mut utf16) {
@@ -1345,13 +1345,13 @@ mod tests {
         let recomputed = compute_canonical_receipt_blake3(&receipt_json)?;
         assert_eq!(recomputed, receipt_b3);
 
-        // Verify ASCII escaping parity with Python json.dumps(ensure_ascii=True):
-        // 'é' -> \u00e9, '✓' -> \u2713.
+        // Verify ASCII escaping parity with CPython json.dumps(ensure_ascii=True):
+        // DEL (0x7f) -> \u007f, 'é' -> \u00e9, '✓' -> \u2713.
         let sample_ascii = canonical_python_json_string(&serde_json::json!({
-            "b": "café ✓",
+            "b": "café ✓\u{007f}",
             "a": 1
         }));
-        assert_eq!(sample_ascii, r#"{"a":1,"b":"caf\u00e9 \u2713"}"#);
+        assert_eq!(sample_ascii, r#"{"a":1,"b":"caf\u00e9 \u2713\u007f"}"#);
 
         let request = VerifyJobRequest {
             host: "aspen1".to_owned(),

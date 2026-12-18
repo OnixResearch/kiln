@@ -85,7 +85,6 @@ impl From<FleetStateError> for IrohConvergeError {
 
 /// Host-local capabilities block inside `/etc/kiln/iroh-fleet.json`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct IrohFleetCapabilities {
     #[serde(default)]
     pub verify_kvm: bool,
@@ -97,7 +96,6 @@ pub struct IrohFleetCapabilities {
 
 /// Canonical Onix ALPN registry entry inside `/etc/kiln/iroh-fleet.json`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct IrohAlpnEntry {
     pub alpn: String,
     pub udp_port: u16,
@@ -108,7 +106,6 @@ pub struct IrohAlpnEntry {
 
 /// One fleet peer descriptor inside `/etc/kiln/iroh-fleet.json` (`onix.iroh-fleet.v1`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct IrohFleetPeerConfig {
     pub host: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -133,6 +130,8 @@ pub struct IrohFleetPeerConfig {
     pub raft_voter: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_blobs_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_cas_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault_alpn: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,10 +179,10 @@ impl IrohFleetPeerConfig {
 /// Host-local fleet membership and registry configuration (`/etc/kiln/iroh-fleet.json`).
 ///
 /// Natively accepts the real `onix.iroh-fleet.v1` JSON emitted by
-/// `onixos/services/iroh-fleet.ncl` as well as optional convergence overrides
-/// (`self_endpoint_id`, `trusted_authority_keys`, `min_free_bytes`).
+/// `onixos/services/iroh-fleet.ncl` (tolerating forward-compatible optional fields)
+/// as well as optional convergence overrides (`self_endpoint_id`,
+/// `trusted_authority_keys`, `min_free_bytes`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct IrohFleetConfig {
     pub schema: String,
     #[serde(alias = "self_host")]
@@ -828,7 +827,9 @@ mod tests {
         blake3::hash(label.as_bytes()).to_hex().to_string()
     }
 
-    /// Real `onix.iroh-fleet.v1` JSON matching `onixos/services/iroh-fleet.ncl:364-406`.
+    /// Real `onix.iroh-fleet.v1` JSON matching Track D's finalized
+    /// `onixos/services/iroh-fleet.ncl` (11 locked ALPN ports + `http_cas_port: 5000`
+    /// on `aspen1` + forward-compatible optional fields).
     fn real_onixos_iroh_fleet_json(
         aspen1_kiln_id: &str,
         aspen1_mantle_id: &str,
@@ -841,10 +842,12 @@ mod tests {
             "tailscale_required": false,
             "host": "aspen1",
             "lan_subnet": "192.168.1.0/24",
+            "future_optional_metadata": { "wave": "100x" },
             "capabilities": {
                 "verify_kvm": false,
-                "store_blobs_port": 7781,
-                "vault_alpn": "/onix/vault/1"
+                "store_blobs_port": 9426,
+                "vault_alpn": "/onix/vault/1",
+                "future_cap_flag": true
             },
             "alpns": [
                 {
@@ -860,8 +863,20 @@ mod tests {
                     "description": "Signed fleet state sync"
                 },
                 {
-                    "alpn": "/onix/verify/1",
+                    "alpn": "/onix/store-blobs/1",
                     "udp_port": 9426,
+                    "service": "kiln-store-blobs",
+                    "description": "Iroh-blobs Nix store replication"
+                },
+                {
+                    "alpn": "/onix/eval-cache/1",
+                    "udp_port": 9427,
+                    "service": "kiln-eval-cache",
+                    "description": "Content-addressed eval cache"
+                },
+                {
+                    "alpn": "/onix/verify/1",
+                    "udp_port": 9428,
                     "service": "kiln-fleet",
                     "description": "Remote KVM verification dispatch"
                 }
@@ -876,17 +891,17 @@ mod tests {
                     "role": "coordinator",
                     "raft_voter": true,
                     "verify_kvm": true,
-                    "store_blobs_port": 7781,
+                    "store_blobs_port": 9426,
                     "vault_alpn": "/onix/vault/1",
                     "endpoints": {
                         "kiln_rpc": format!("iroh://{desktop_kiln_id}@192.168.1.252:9421"),
                         "kiln_raft": "192.168.1.252:9420",
                         "mantle_cas": format!("iroh://{desktop_mantle_id}@192.168.1.252:7781"),
                         "vault": format!("iroh://{desktop_kiln_id}@192.168.1.252:8444"),
-                        "store_blobs": format!("iroh://{desktop_mantle_id}@192.168.1.252:7782"),
                         "fleet_state": format!("iroh://{desktop_kiln_id}@192.168.1.252:9425"),
-                        "verify": format!("iroh://{desktop_kiln_id}@192.168.1.252:9426"),
-                        "eval_cache": format!("iroh://{desktop_kiln_id}@192.168.1.252:9427")
+                        "store_blobs": format!("iroh://{desktop_mantle_id}@192.168.1.252:9426"),
+                        "eval_cache": format!("iroh://{desktop_kiln_id}@192.168.1.252:9427"),
+                        "verify": format!("iroh://{desktop_kiln_id}@192.168.1.252:9428")
                     }
                 },
                 {
@@ -898,17 +913,19 @@ mod tests {
                     "role": "worker",
                     "raft_voter": true,
                     "verify_kvm": false,
-                    "store_blobs_port": 7781,
+                    "store_blobs_port": 9426,
+                    "http_cas_port": 5000,
                     "vault_alpn": "/onix/vault/1",
+                    "future_peer_hint": "ignored-safely",
                     "endpoints": {
                         "kiln_rpc": format!("iroh://{aspen1_kiln_id}@192.168.1.239:9421"),
                         "kiln_raft": "192.168.1.239:9420",
                         "mantle_cas": format!("iroh://{aspen1_mantle_id}@192.168.1.239:7781"),
                         "vault": format!("iroh://{aspen1_kiln_id}@192.168.1.239:8444"),
-                        "store_blobs": format!("iroh://{aspen1_mantle_id}@192.168.1.239:7782"),
                         "fleet_state": format!("iroh://{aspen1_kiln_id}@192.168.1.239:9425"),
-                        "verify": format!("iroh://{aspen1_kiln_id}@192.168.1.239:9426"),
-                        "eval_cache": format!("iroh://{aspen1_kiln_id}@192.168.1.239:9427")
+                        "store_blobs": format!("iroh://{aspen1_mantle_id}@192.168.1.239:9426"),
+                        "eval_cache": format!("iroh://{aspen1_kiln_id}@192.168.1.239:9427"),
+                        "verify": format!("iroh://{aspen1_kiln_id}@192.168.1.239:9428")
                     }
                 }
             ]
@@ -961,10 +978,13 @@ mod tests {
             Some("direct-lan-iroh")
         );
         assert_eq!(parsed.tailscale_required, Some(false));
-        assert_eq!(parsed.alpns.len(), 3);
+        assert_eq!(parsed.alpns.len(), 5);
         assert_eq!(parsed.peers.len(), 2);
-        // Resolves self endpoint_id automatically from matching peer!
+        // Resolves self endpoint_id automatically from matching peer and preserves http_cas_port!
         assert_eq!(parsed.resolve_self_endpoint_id()?, aspen1_kiln);
+        let aspen1_peer = parsed.peers.iter().find(|p| p.host == "aspen1");
+        assert_eq!(aspen1_peer.and_then(|p| p.http_cas_port), Some(5000));
+        assert_eq!(aspen1_peer.and_then(|p| p.store_blobs_port), Some(9426));
 
         // Fails closed when schema is wrong.
         let bad_schema = serde_json::json!({
