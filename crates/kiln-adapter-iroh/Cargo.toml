@@ -7,11 +7,9 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-bao-tree.workspace = true
 blake3.workspace = true
 ed25519-dalek.workspace = true
 iroh.workspace = true
-iroh-blobs.workspace = true
 iroh-gossip.workspace = true
 iroh-mdns-address-lookup.workspace = true
 iroh-metrics.workspace = true

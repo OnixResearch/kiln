@@ -1,9 +1,12 @@
 //! Authenticated Iroh transport for the existing native Lattice workflow contract.
 //! CI consumers use their existing Unix workflow port through a controller-local proxy.
+//!
+//! Note: The Nix store blob mesh (`/onix/store-blobs/1`, `/onix/store-lookup/1`,
+//! `onix.store-have.v1`) and BLAKE3 eval-cache/drvcs mesh (`/onix/eval-cache/1`) are owned
+//! by `OnixResearch/mantle` (`crates/mantle-iroh-mesh`).
 
 #![forbid(unsafe_code)]
 
-pub mod eval_cache_mesh;
 pub mod fleet_state_sync;
 pub mod memo_archive;
 pub mod nat_dialer;
@@ -11,7 +14,6 @@ pub mod p2p_pool_transport;
 mod profile;
 mod qlog;
 mod rpc;
-pub mod store_mesh;
 mod ticket;
 mod transport;
 pub mod tree_cache;
@@ -34,14 +36,6 @@ pub use fleet_state_sync::{
     verify_live_telemetry,
 };
 
-pub use eval_cache_mesh::{
-    BoundedEvalCacheStore, DEFAULT_EVAL_CACHE_TIMEOUT, DEFAULT_MAX_CONCURRENT_EVAL_STREAMS,
-    EVAL_CACHE_ALPN, EvalCacheDomain, EvalCacheEntry, EvalCacheLookupOutcome, EvalCacheMeshClient,
-    EvalCacheMeshConfig, EvalCacheMeshError, EvalCacheMeshHandler, EvalCacheMeshNode,
-    EvalCacheRequest, EvalCacheResponse, MANTLE_DRVCS_PROOF_DOMAIN_V1, MAX_EVAL_CACHE_ENTRIES,
-    MAX_EVAL_CACHE_ENTRY_BYTES, MAX_EVAL_CACHE_HEADER_BYTES, MAX_EVAL_CACHE_TOTAL_BYTES,
-    ONIXOS_NICKEL_EVAL_DOMAIN_V1, verify_eval_cache_response,
-};
 pub use memo_archive::{
     IROH_MEMOIZER_SCHEMA, IrohMemoEntry, IrohMemoizerBridge, MANTLE_CAS_PEERS_SCHEMA,
     MantleCasPeer, MantleCasPeersManifest, MemoArchiveError, MemoLookupVerdict,
@@ -81,21 +75,6 @@ pub use rpc::{
     WorkflowStreamReceiver, WorkflowStreamSender, spawn_in_process_rpc,
 };
 use serde::{Deserialize, Serialize};
-pub use store_mesh::{
-    BoundedStorePeerIndex, DEFAULT_GOSSIP_EXPIRY_CHECK_INTERVAL, DEFAULT_GOSSIP_EXPIRY_HORIZON,
-    DEFAULT_IROH_FLEET_CONFIG_PATH, DEFAULT_MAX_CONCURRENT_BLOB_CONNECTIONS,
-    DEFAULT_MAX_CONCURRENT_LOOKUP_STREAMS, DEFAULT_STORE_MESH_TIMEOUT, FleetEndpointSelector,
-    IndexedStoreArtifact, IrohFleetAlpnEntry, IrohFleetCapabilities, IrohFleetConfig,
-    IrohFleetPeerEndpoints, IrohFleetPeerRecord, MAX_ALLOWED_PEERS, MAX_INDEX_ARTIFACTS,
-    MAX_LIST_ARTIFACTS_LIMIT, MAX_LOCAL_PUBLISHED_ARTIFACTS, MAX_LOCAL_PUBLISHED_BYTES,
-    MAX_PEERS_PER_ARTIFACT, MAX_STORE_BLOB_BYTES, MAX_STORE_LOOKUP_FRAME_BYTES,
-    MAX_STORE_PATH_BYTES, PeerOverlapRank, STORE_BLOBS_ALPN, STORE_HAVE_GOSSIP_TOPIC_LABEL,
-    STORE_HAVE_MAX_GOSSIP_BYTES, STORE_HAVE_SCHEMA, STORE_LOOKUP_ALPN, StoreArtifactDescriptor,
-    StoreArtifactKey, StoreArtifactKind, StoreBlobTicket, StoreHaveAnnouncement,
-    StoreLookupRequest, StoreLookupResponse, StoreMeshClock, StoreMeshConfig, StoreMeshError,
-    StoreMeshNode, StoreMeshPeerPolicy, parse_blob_hash_hex, parse_canonical_endpoint_id,
-    topic_id_for_label, validate_nix_store_path as validate_store_mesh_nix_store_path,
-};
 pub use ticket::{
     MAX_TICKET_BYTES, RedactedEndpointTicket, decode_endpoint_ticket, encode_endpoint_ticket,
 };
