@@ -58,6 +58,7 @@ pub const MAX_CAS_JSON_OUTPUT_BYTES: usize = 1_048_576;
 const ED25519_PUBLIC_KEY_BYTES: usize = 32;
 const ED25519_PUBLIC_KEY_HEX_LEN: usize = 64;
 const BLAKE3_HEX_LEN: usize = 64;
+const SHA256_HEX_LEN: usize = 64;
 const NIX_BASE32_HASH_LEN: usize = 32;
 const NIX_SHA256_BASE32_LEN: usize = 52;
 const SRI_SHA256_BASE64_LEN: usize = 44;
@@ -131,6 +132,7 @@ pub enum MantleCasTransferError {
         count: usize,
         max: usize,
     },
+    ConflictingTrustOptions,
     OutputTooLarge {
         len: usize,
         max: usize,
@@ -236,6 +238,10 @@ impl fmt::Display for MantleCasTransferError {
                 f,
                 "trusted public key count {count} exceeds maximum bound of {max}"
             ),
+            Self::ConflictingTrustOptions => write!(
+                f,
+                "trust_unsigned cannot be combined with explicit trusted_public_keys"
+            ),
             Self::OutputTooLarge { len, max } => write!(
                 f,
                 "Mantle JSON output length {len} bytes exceeds maximum {max} bytes"
@@ -284,11 +290,30 @@ impl fmt::Display for MantleCasTransferError {
 impl std::error::Error for MantleCasTransferError {}
 
 /// Validated direct-LAN Ed25519-pinned Iroh CAS peer (`iroh://<64-hex>@<rfc1918-ipv4>:<port>`).
+///
+/// Serializes as its canonical URI string and deserializes strictly through
+/// [`DirectLanIrohPeer::parse`] so malformed, CGNAT, hostname, or port-0 peers
+/// can never bypass validation.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct DirectLanIrohPeer {
     endpoint_id: String,
     ip: Ipv4Addr,
     port: u16,
+}
+
+impl TryFrom<String> for DirectLanIrohPeer {
+    type Error = MantleCasTransferError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<DirectLanIrohPeer> for String {
+    fn from(peer: DirectLanIrohPeer) -> Self {
+        peer.to_uri()
+    }
 }
 
 impl DirectLanIrohPeer {
@@ -590,6 +615,9 @@ pub fn mantle_cas_pull_store_argv(
     request: &MantleCasPullStoreRequest,
 ) -> Result<Vec<OsString>, MantleCasTransferError> {
     validate_blake3_hex("object_blake3", &request.object_blake3)?;
+    if request.trust_unsigned && !request.trusted_public_keys.is_empty() {
+        return Err(MantleCasTransferError::ConflictingTrustOptions);
+    }
     if request.trusted_public_keys.len() > MAX_TRUSTED_PUBLIC_KEYS {
         return Err(MantleCasTransferError::TooManyTrustedPublicKeys {
             count: request.trusted_public_keys.len(),
@@ -1282,7 +1310,7 @@ fn validate_fixed_recursive_ca(
         if nix_b32.len() == NIX_SHA256_BASE32_LEN && nix_b32.bytes().all(is_nix_base32_byte) {
             return Ok(());
         }
-        if nix_b32.len() == BLAKE3_HEX_LEN
+        if nix_b32.len() == SHA256_HEX_LEN
             && nix_b32
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
@@ -1981,6 +2009,96 @@ mod tests {
             ),
             Err(MantleCasTransferError::ProcessFailed { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn direct_lan_peer_serde_enforces_validation_and_blocks_bypass()
+    -> Result<(), MantleCasTransferError> {
+        let eid = sample_valid_ed25519_hex(0x77);
+        let valid_uri = format!("iroh://{eid}@192.168.1.52:7781");
+        let peer = DirectLanIrohPeer::parse(&valid_uri)?;
+        let encoded = serde_json::to_string(&peer).map_err(|err| {
+            MantleCasTransferError::InvalidJsonOutput {
+                context: "test",
+                detail: err.to_string(),
+            }
+        })?;
+        assert_eq!(encoded, format!("\"{valid_uri}\""));
+        let decoded: DirectLanIrohPeer = serde_json::from_str(&encoded).map_err(|err| {
+            MantleCasTransferError::InvalidJsonOutput {
+                context: "test",
+                detail: err.to_string(),
+            }
+        })?;
+        assert_eq!(decoded, peer);
+
+        // Negative serde deserialization tests: CGNAT, port 0, DNS hostname, and raw struct bypass.
+        for bad_json in [
+            format!("\"iroh://{eid}@100.64.0.1:7781\""),
+            format!("\"iroh://{eid}@192.168.1.52:0\""),
+            format!("\"iroh://{eid}@aspen1.ts.net:7781\""),
+            "\"iroh://zz@192.168.1.52:7781\"".to_owned(),
+            "{\"endpoint_id\":\"zz\",\"ip\":\"100.64.0.1\",\"port\":0}".to_owned(),
+        ] {
+            let result = serde_json::from_str::<DirectLanIrohPeer>(&bad_json);
+            assert!(
+                result.is_err(),
+                "serde deserialization must reject {bad_json}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parses_exact_track1_mantle_store_add_path_cli_json_fixture()
+    -> Result<(), MantleCasTransferError> {
+        // Exact 5-field CLI JSON contract emitted by Track 1 (`tests/store_ingest_cli.rs`)
+        // for `greeting.txt` containing `hello world\n`.
+        let track1_json = serde_json::json!({
+            "store_path": "/nix/store/ajvyxdq3j8gyqvbn9iqffijwi7w9hjfb-greeting.txt",
+            "nar_hash": "sha256-NMo6xjCU0dV1H3QRAWkqePle7fEHRLCIEp/DJN/Q9gM=",
+            "nar_size": 128,
+            "blake3": "d74981efa70a0c880b8d8c1985d075dbcbf679b99a5f9914e5aaf96b831a9e24",
+            "ca": "fixed:r:sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73",
+        })
+        .to_string();
+
+        let parsed = parse_mantle_store_add_path_output(
+            track1_json.as_bytes(),
+            "greeting.txt",
+            NIX_COMPAT_STORE_PREFIX,
+        )?;
+        assert_eq!(
+            parsed.store_path,
+            "/nix/store/ajvyxdq3j8gyqvbn9iqffijwi7w9hjfb-greeting.txt"
+        );
+        assert_eq!(
+            parsed.nar_hash,
+            "sha256-NMo6xjCU0dV1H3QRAWkqePle7fEHRLCIEp/DJN/Q9gM="
+        );
+        assert_eq!(parsed.nar_size, 128);
+        assert_eq!(
+            parsed.blake3,
+            "d74981efa70a0c880b8d8c1985d075dbcbf679b99a5f9914e5aaf96b831a9e24"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cas_pull_store_rejects_contradictory_trust_unsigned_and_trusted_keys()
+    -> Result<(), MantleCasTransferError> {
+        let eid = sample_valid_ed25519_hex(0x88);
+        let peer = DirectLanIrohPeer::parse(&format!("iroh://{eid}@192.168.1.252:7781"))?;
+        let res = mantle_cas_pull_store_argv(&MantleCasPullStoreRequest {
+            peer,
+            object_blake3: sample_blake3_hex('a'),
+            store: MantleCasStoreOptions::default(),
+            trusted_public_keys: vec!["onix-1:QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=".into()],
+            trust_unsigned: true,
+            no_materialize: false,
+        });
+        assert_eq!(res, Err(MantleCasTransferError::ConflictingTrustOptions));
         Ok(())
     }
 }
