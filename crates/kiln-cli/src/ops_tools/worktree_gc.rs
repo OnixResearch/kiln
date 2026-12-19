@@ -5,11 +5,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Duration;
+
+fn write_fmt_best_effort(writer: &mut dyn Write, args: fmt::Arguments<'_>) {
+    if let Err(err) = writer.write_fmt(args) {
+        drop(err);
+    }
+}
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -380,22 +387,57 @@ pub fn parse_worktree_porcelain(output: &str) -> Vec<WorktreeEntry> {
     entries
 }
 
+/// Whether a repository currently holds an open Kiln claim.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum WorktreeClaimStatus {
+    Unclaimed,
+    Claimed,
+}
+
+/// Whether a secondary worktree's admin metadata and directory are healthy.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum WorktreeAdminHealth {
+    Healthy,
+    MissingOrPrunable,
+}
+
+/// Whether `scan_and_maybe_apply` enforces live Kiln claims or ignores them.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ClaimCheckPolicy {
+    Enforce,
+    Ignore,
+}
+
+/// Whether `scan_and_maybe_apply` runs in read-only dry-run mode or mutates worktrees.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum PruneExecutionMode {
+    DryRun,
+    Apply,
+}
+
+/// Whether `configure_worktree_rust_cache_with` attempts LAN cache auto-configuration.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum RustCacheMode {
+    AutoConfigure,
+    Disabled,
+}
+
 /// Classify a secondary worktree into one of the five canonical buckets.
 #[must_use]
 pub fn classify_worktree(
-    is_claimed: bool,
-    is_prunable_or_missing: bool,
+    claim_status: WorktreeClaimStatus,
+    admin_health: WorktreeAdminHealth,
     is_clean: Option<bool>,
     is_pushed_to_remote: Option<bool>,
     dirty_error: Option<&str>,
 ) -> (&'static str, String) {
-    if is_claimed {
+    if claim_status == WorktreeClaimStatus::Claimed {
         return (
             BUCKET_CLAIMED_SKIP,
             String::from("repo has an active Kiln claim"),
         );
     }
-    if is_prunable_or_missing {
+    if admin_health == WorktreeAdminHealth::MissingOrPrunable {
         return (
             BUCKET_BROKEN_ADMIN,
             String::from("worktree directory missing or prunable in git admin"),
@@ -487,7 +529,14 @@ pub fn validate_new_args(repo_arg: &str, slug: &str) -> Result<(String, String, 
 /// Format scan/apply results for human operators.
 #[must_use]
 pub fn format_human_report(report: &ScanReport) -> String {
-    let mut lines = Vec::new();
+    let mut lines = Vec::with_capacity(
+        report
+            .worktrees
+            .len()
+            .saturating_mul(4)
+            .saturating_add(ALL_BUCKETS.len().saturating_mul(2))
+            .saturating_add(16),
+    );
     let mode = if report.apply { "APPLY" } else { "DRY-RUN" };
     lines.push(format!("onix-worktree-gc ({mode})"));
     lines.push(format!("Roots: {}", report.roots.join(", ")));
@@ -697,6 +746,7 @@ pub fn discover_roots(roots: &[PathBuf]) -> (Vec<PathBuf>, BTreeSet<PathBuf>, Ve
         let mut children: Vec<PathBuf> =
             read_dir.filter_map(|e| e.ok().map(|x| x.path())).collect();
         children.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+        stray_non_git_dirs.reserve(children.len());
 
         for child in children {
             let Some(name) = child.file_name().and_then(|s| s.to_str()) else {
@@ -733,9 +783,10 @@ pub fn get_repo_remote_slugs(repo_path: &Path) -> Vec<String> {
     if res.code != 0 {
         return Vec::new();
     }
-    let mut slugs = Vec::new();
+    let lines: Vec<&str> = res.stdout.lines().collect();
+    let mut slugs = Vec::with_capacity(lines.len());
     let mut seen = BTreeSet::new();
-    for line in res.stdout.lines() {
+    for line in lines {
         let mut parts = line.split_whitespace();
         let (Some(remote_name), Some(remote_url)) = (parts.next(), parts.next()) else {
             continue;
@@ -805,9 +856,11 @@ fn is_under_root_top_level(wt_path: &Path, roots: &[PathBuf]) -> bool {
 pub fn scan_and_maybe_apply(
     roots: &[PathBuf],
     claims_url: &str,
-    ignore_claims: bool,
-    apply: bool,
+    claim_policy: ClaimCheckPolicy,
+    execution_mode: PruneExecutionMode,
 ) -> (i32, ScanReport) {
+    let ignore_claims = claim_policy == ClaimCheckPolicy::Ignore;
+    let apply = execution_mode == PruneExecutionMode::Apply;
     let expanded_root_strings: Vec<String> = roots
         .iter()
         .map(|r| {
@@ -867,7 +920,12 @@ pub fn scan_and_maybe_apply(
 
     for repo in &canonical_repos {
         let remote_slugs = get_repo_remote_slugs(repo);
-        let mut matched_claims = Vec::new();
+        let claim_capacity: usize = remote_slugs
+            .iter()
+            .filter_map(|slug| claims_by_repo.get(slug))
+            .map(Vec::len)
+            .sum();
+        let mut matched_claims = Vec::with_capacity(claim_capacity);
         let mut matched_slug = remote_slugs.first().cloned();
         for slug in &remote_slugs {
             if let Some(repo_claims) = claims_by_repo.get(slug) {
@@ -882,6 +940,7 @@ pub fn scan_and_maybe_apply(
             continue;
         }
         let entries = parse_worktree_porcelain(&wt_res.stdout);
+        items.reserve(entries.len());
 
         for entry in entries {
             if entry.is_main {
@@ -921,9 +980,19 @@ pub fn scan_and_maybe_apply(
                 }
             }
 
+            let claim_status = if is_claimed {
+                WorktreeClaimStatus::Claimed
+            } else {
+                WorktreeClaimStatus::Unclaimed
+            };
+            let admin_health = if missing_or_prunable {
+                WorktreeAdminHealth::MissingOrPrunable
+            } else {
+                WorktreeAdminHealth::Healthy
+            };
             let (bucket, reason) = classify_worktree(
-                is_claimed,
-                missing_or_prunable,
+                claim_status,
+                admin_health,
                 is_clean,
                 is_pushed,
                 dirty_err.as_deref(),
@@ -977,18 +1046,21 @@ pub fn scan_and_maybe_apply(
     }
 
     if apply {
-        let mut prune_errors: BTreeMap<String, String> = BTreeMap::new();
-        for repo in &repos_with_broken_admin_unclaimed {
-            let prune_res = run_git(repo, &["worktree", "prune"]);
-            if prune_res.code != 0 {
+        let prune_errors: BTreeMap<String, String> = repos_with_broken_admin_unclaimed
+            .iter()
+            .filter_map(|repo| {
+                let prune_res = run_git(repo, &["worktree", "prune"]);
+                if prune_res.code == 0 {
+                    return None;
+                }
                 let msg = if prune_res.stderr.trim().is_empty() {
                     format!("exit {}", prune_res.code)
                 } else {
                     prune_res.stderr.trim().to_owned()
                 };
-                prune_errors.insert(repo.to_string_lossy().into_owned(), msg);
-            }
-        }
+                Some((repo.to_string_lossy().into_owned(), msg))
+            })
+            .collect();
         if !prune_errors.is_empty() {
             for item in &mut items {
                 if item.bucket == BUCKET_BROKEN_ADMIN
@@ -1291,7 +1363,7 @@ fn ensure_git_info_exclude_entry(worktree_path: &Path, entry: &str) -> Result<Pa
 /// `.cargo/config.toml` / `.cargo/config`.
 pub fn configure_worktree_rust_cache_with<E, W>(
     worktree_path: &Path,
-    no_rust_cache: bool,
+    rust_cache_mode: RustCacheMode,
     get_env: E,
     which_fn: W,
 ) -> RustCacheSetup
@@ -1299,7 +1371,7 @@ where
     E: Fn(&str) -> Option<std::ffi::OsString>,
     W: Fn(&str) -> Option<PathBuf>,
 {
-    if no_rust_cache {
+    if rust_cache_mode == RustCacheMode::Disabled {
         return RustCacheSetup::inactive("disabled_by_flag", None, None, None);
     }
     if !worktree_path.join("Cargo.toml").is_file() {
@@ -1424,8 +1496,8 @@ where
     let exclude_path = match ensure_git_info_exclude_entry(worktree_path, "/.cargo/config.toml") {
         Ok(p) => p,
         Err(err) => {
-            if !cargo_dir_existed {
-                let _ = fs::remove_dir(&cargo_dir);
+            if !cargo_dir_existed && let Err(rm_err) = fs::remove_dir(&cargo_dir) {
+                drop(rm_err);
             }
             return RustCacheSetup {
                 enabled: false,
@@ -1447,8 +1519,8 @@ where
         .open(&config_toml)
         .and_then(|mut f| f.write_all(rendered.as_bytes()));
     if let Err(err) = write_res {
-        if !cargo_dir_existed {
-            let _ = fs::remove_dir(&cargo_dir);
+        if !cargo_dir_existed && let Err(rm_err) = fs::remove_dir(&cargo_dir) {
+            drop(rm_err);
         }
         return RustCacheSetup {
             enabled: false,
@@ -1506,7 +1578,7 @@ where
     let (org, repo, clean_slug) = match validate_new_args(opts.repo_arg, opts.slug) {
         Ok(parts) => parts,
         Err(msg) => {
-            let _ = writeln!(err, "error: {msg}");
+            write_fmt_best_effort(err, format_args!("error: {msg}\n"));
             return 2;
         }
     };
@@ -1517,9 +1589,11 @@ where
             .iter()
             .map(|r| r.to_string_lossy().into_owned())
             .collect();
-        let _ = writeln!(
+        write_fmt_best_effort(
             err,
-            "error: canonical checkout for {org}/{repo} not found under {root_strs:?}"
+            format_args!(
+                "error: canonical checkout for {org}/{repo} not found under {root_strs:?}\n"
+            ),
         );
         return 1;
     };
@@ -1541,17 +1615,22 @@ where
     };
     let dest = wt_root.join(&org).join(&repo).join(&clean_slug);
     if dest.exists() {
-        let _ = writeln!(err, "error: destination already exists: {}", dest.display());
+        write_fmt_best_effort(
+            err,
+            format_args!("error: destination already exists: {}\n", dest.display()),
+        );
         return 1;
     }
 
     if let Some(parent) = dest.parent()
         && let Err(e) = fs::create_dir_all(parent)
     {
-        let _ = writeln!(
+        write_fmt_best_effort(
             err,
-            "error: failed to create parent directory {}: {e}",
-            parent.display()
+            format_args!(
+                "error: failed to create parent directory {}: {e}\n",
+                parent.display()
+            ),
         );
         return 1;
     }
@@ -1570,12 +1649,17 @@ where
         } else {
             format!("git worktree add exited {}", res.code)
         };
-        let _ = writeln!(err, "error: {msg}");
+        write_fmt_best_effort(err, format_args!("error: {msg}\n"));
         return 1;
     }
 
+    let rust_cache_mode = if opts.no_rust_cache {
+        RustCacheMode::Disabled
+    } else {
+        RustCacheMode::AutoConfigure
+    };
     let rust_cache =
-        configure_worktree_rust_cache_with(&dest, opts.no_rust_cache, &get_env, &which_fn);
+        configure_worktree_rust_cache_with(&dest, rust_cache_mode, &get_env, &which_fn);
 
     if opts.json_output {
         let payload = serde_json::json!({
@@ -1587,26 +1671,33 @@ where
             "rust_cache": rust_cache,
         });
         if let Ok(text) = serde_json::to_string_pretty(&payload) {
-            let _ = writeln!(out, "{text}");
+            write_fmt_best_effort(out, format_args!("{text}\n"));
         }
     } else {
-        let _ = writeln!(out, "{}", dest.display());
+        write_fmt_best_effort(out, format_args!("{}\n", dest.display()));
         if rust_cache.status == "skipped_existing_cargo_config" {
             if let Some(hint) = rust_cache.export_hint_command() {
-                let _ = writeln!(
+                write_fmt_best_effort(
                     err,
-                    "note: rust_cache_status=skipped_existing_cargo_config (existing .cargo/config.toml preserved); to use LAN cache run: {hint}"
+                    format_args!(
+                        "note: rust_cache_status=skipped_existing_cargo_config (existing .cargo/config.toml preserved); to use LAN cache run: {hint}\n"
+                    ),
                 );
             } else {
-                let _ = writeln!(
+                write_fmt_best_effort(
                     err,
-                    "note: rust_cache_status=skipped_existing_cargo_config (existing .cargo/config.toml preserved)"
+                    format_args!(
+                        "note: rust_cache_status=skipped_existing_cargo_config (existing .cargo/config.toml preserved)\n"
+                    ),
                 );
             }
         } else if rust_cache.status.starts_with("error_")
             || rust_cache.status == "skipped_unsafe_cargo_dir"
         {
-            let _ = writeln!(err, "warning: rust_cache_status={}", rust_cache.status);
+            write_fmt_best_effort(
+                err,
+                format_args!("warning: rust_cache_status={}\n", rust_cache.status),
+            );
         }
     }
     0
@@ -1681,7 +1772,7 @@ fn parse_cli(raw_argv: &[String]) -> Result<ParsedCli, String> {
 fn parse_scan_args(args: &[&str]) -> Result<ParsedCli, String> {
     let mut apply = false;
     let mut json = false;
-    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut roots: Vec<PathBuf> = Vec::with_capacity(args.len());
     let mut claims_url = String::from(DEFAULT_CLAIMS_URL);
     let mut ignore_claims = false;
     let mut idx = 0usize;
@@ -1760,10 +1851,10 @@ fn parse_new_args(args: &[&str]) -> Result<ParsedCli, String> {
     let mut repo_flag: Option<String> = None;
     let mut base_flag: Option<String> = None;
     let mut worktree_root: Option<String> = None;
-    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut roots: Vec<PathBuf> = Vec::with_capacity(args.len());
     let mut json = false;
-    let mut no_rust_cache = false;
-    let mut positionals: Vec<String> = Vec::new();
+    let mut rust_cache_enabled = true;
+    let mut positionals: Vec<String> = Vec::with_capacity(args.len());
     let mut idx = 0usize;
 
     while let Some(&arg) = args.get(idx) {
@@ -1774,7 +1865,7 @@ fn parse_new_args(args: &[&str]) -> Result<ParsedCli, String> {
                 idx = idx.saturating_add(1);
             }
             "--no-rust-cache" => {
-                no_rust_cache = true;
+                rust_cache_enabled = false;
                 idx = idx.saturating_add(1);
             }
             "--repo" => {
@@ -1853,7 +1944,9 @@ fn parse_new_args(args: &[&str]) -> Result<ParsedCli, String> {
         let max_pos = if base_flag.is_some() { 1 } else { 2 };
         if positionals.len() > max_pos {
             let extra = positionals.get(max_pos..).unwrap_or(&[]).join(" ");
-            return Err(format!("unexpected positional argument(s) for new: {extra}"));
+            return Err(format!(
+                "unexpected positional argument(s) for new: {extra}"
+            ));
         }
         let Some(s) = positionals.first().cloned() else {
             return Err(String::from("new requires <slug>"));
@@ -1864,7 +1957,9 @@ fn parse_new_args(args: &[&str]) -> Result<ParsedCli, String> {
         let max_pos = if base_flag.is_some() { 2 } else { 3 };
         if positionals.len() > max_pos {
             let extra = positionals.get(max_pos..).unwrap_or(&[]).join(" ");
-            return Err(format!("unexpected positional argument(s) for new: {extra}"));
+            return Err(format!(
+                "unexpected positional argument(s) for new: {extra}"
+            ));
         }
         let r = positionals.first().cloned().unwrap_or_default();
         let s = positionals.get(1).cloned().unwrap_or_default();
@@ -1888,7 +1983,7 @@ fn parse_new_args(args: &[&str]) -> Result<ParsedCli, String> {
         worktree_root,
         roots,
         json,
-        no_rust_cache,
+        no_rust_cache: !rust_cache_enabled,
     })
 }
 
@@ -1912,14 +2007,14 @@ where
     let parsed = match parse_cli(argv) {
         Ok(p) => p,
         Err(msg) => {
-            let _ = writeln!(err, "error: {msg}");
+            write_fmt_best_effort(err, format_args!("error: {msg}\n"));
             return 2;
         }
     };
 
     match parsed {
         ParsedCli::Help(text) => {
-            let _ = write!(out, "{text}");
+            write_fmt_best_effort(out, format_args!("{text}"));
             0
         }
         ParsedCli::New {
@@ -1952,31 +2047,44 @@ where
             claims_url,
             ignore_claims,
         } => {
-            let (code, report) = scan_and_maybe_apply(&roots, &claims_url, ignore_claims, apply);
+            let claim_policy = if ignore_claims {
+                ClaimCheckPolicy::Ignore
+            } else {
+                ClaimCheckPolicy::Enforce
+            };
+            let execution_mode = if apply {
+                PruneExecutionMode::Apply
+            } else {
+                PruneExecutionMode::DryRun
+            };
+            let (code, report) =
+                scan_and_maybe_apply(&roots, &claims_url, claim_policy, execution_mode);
             if code == 2 {
                 if json {
                     if let Ok(text) = serde_json::to_string_pretty(&report) {
-                        let _ = writeln!(out, "{text}");
+                        write_fmt_best_effort(out, format_args!("{text}\n"));
                     }
                 } else if let Some(ref e) = report.error {
-                    let _ = writeln!(err, "error: {e}");
+                    write_fmt_best_effort(err, format_args!("error: {e}\n"));
                 }
                 return 2;
             }
             if report.claims_status == "unreachable" && !json {
-                let _ = writeln!(
+                write_fmt_best_effort(
                     err,
-                    "warning: Kiln claims endpoint {:?} unreachable ({}); dry-run proceeding without live claims.",
-                    claims_url,
-                    report.claims_error.as_deref().unwrap_or("unknown")
+                    format_args!(
+                        "warning: Kiln claims endpoint {:?} unreachable ({}); dry-run proceeding without live claims.\n",
+                        claims_url,
+                        report.claims_error.as_deref().unwrap_or("unknown")
+                    ),
                 );
             }
             if json {
                 if let Ok(text) = serde_json::to_string_pretty(&report) {
-                    let _ = writeln!(out, "{text}");
+                    write_fmt_best_effort(out, format_args!("{text}\n"));
                 }
             } else {
-                let _ = writeln!(out, "{}", format_human_report(&report));
+                write_fmt_best_effort(out, format_args!("{}\n", format_human_report(&report)));
             }
             code
         }

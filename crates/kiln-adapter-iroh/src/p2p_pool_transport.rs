@@ -37,12 +37,15 @@ use tokio::sync::{Mutex, Notify, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
+use crate::framed_wire::{
+    FramedWireError, decode_hex_32_lower, hex_nibble_lower, read_bounded_json_frame,
+    write_framed_json,
+};
 use crate::memo_archive::{blake3_hash_hex, load_mantle_cas_peers_manifest};
 use crate::nat_dialer::{
     DEVICE_LINK_CODE_TTL_SECS, DeviceEnrollmentRegistry, DeviceLinkCode, DialerError,
     LinkCodeError, ResilientPeerDialer, relay_only_endpoint_addr,
 };
-use crate::tree_cache::{BLAKE3_HEX_LEN, is_canonical_blake3_hex};
 
 /// Dedicated Iroh ALPN for the Wave 15 zero-trust P2P builder-pool RPC protocol.
 pub const P2P_BUILDER_POOL_ALPN: &[u8] = b"kiln/p2p-builder-pool/1";
@@ -1958,31 +1961,36 @@ impl QuorumBuildCoordinator {
     }
 }
 
+fn map_p2p_wire_error(err: FramedWireError, max_frame_bytes: usize) -> P2pPoolError {
+    match err {
+        FramedWireError::Serialize(msg) => P2pPoolError::InvalidRequest(msg),
+        FramedWireError::Deserialize(msg) => P2pPoolError::InvalidResponse(msg),
+        FramedWireError::FrameTooLarge { len, .. } => match usize::try_from(len) {
+            Ok(actual) => P2pPoolError::FrameTooLarge {
+                len: actual,
+                max: max_frame_bytes,
+            },
+            Err(_) => P2pPoolError::Transport(format!("frame length {len} exceeds platform usize")),
+        },
+        FramedWireError::Transport(msg) | FramedWireError::Protocol(msg) => {
+            P2pPoolError::Transport(msg)
+        }
+    }
+}
+
 /// Write a length-prefixed JSON frame onto a QUIC [`SendStream`].
 pub async fn write_framed_message<T: Serialize>(
     send: &mut SendStream,
     message: &T,
     max_frame_bytes: usize,
 ) -> Result<(), P2pPoolError> {
-    let payload =
-        serde_json::to_vec(message).map_err(|err| P2pPoolError::InvalidRequest(err.to_string()))?;
-    if payload.len() > max_frame_bytes {
-        return Err(P2pPoolError::FrameTooLarge {
-            len: payload.len(),
-            max: max_frame_bytes,
-        });
-    }
-    let len_u32 = u32::try_from(payload.len()).map_err(|_| P2pPoolError::FrameTooLarge {
-        len: payload.len(),
+    let max_u64 = u64::try_from(max_frame_bytes).map_err(|_| P2pPoolError::FrameTooLarge {
+        len: usize::MAX,
         max: max_frame_bytes,
     })?;
-    send.write_all(&len_u32.to_be_bytes())
+    write_framed_json(send, message, max_u64)
         .await
-        .map_err(|err| P2pPoolError::Transport(err.to_string()))?;
-    send.write_all(&payload)
-        .await
-        .map_err(|err| P2pPoolError::Transport(err.to_string()))?;
-    Ok(())
+        .map_err(|err| map_p2p_wire_error(err, max_frame_bytes))
 }
 
 /// Read a length-prefixed JSON frame from a QUIC [`RecvStream`], rejecting oversized or trailing frames.
@@ -1990,51 +1998,18 @@ pub async fn read_framed_message<T: DeserializeOwned>(
     recv: &mut RecvStream,
     max_frame_bytes: usize,
 ) -> Result<T, P2pPoolError> {
-    let mut header = [0u8; P2P_POOL_FRAME_HEADER_BYTES];
-    recv.read_exact(&mut header)
+    let max_u64 = u64::try_from(max_frame_bytes).map_err(|_| P2pPoolError::FrameTooLarge {
+        len: usize::MAX,
+        max: max_frame_bytes,
+    })?;
+    read_bounded_json_frame(recv, max_u64)
         .await
-        .map_err(|err| P2pPoolError::Transport(err.to_string()))?;
-    let payload_len =
-        usize::try_from(u32::from_be_bytes(header)).map_err(|_| P2pPoolError::FrameTooLarge {
-            len: usize::MAX,
-            max: max_frame_bytes,
-        })?;
-    if payload_len == 0 || payload_len > max_frame_bytes {
-        return Err(P2pPoolError::FrameTooLarge {
-            len: payload_len,
-            max: max_frame_bytes,
-        });
-    }
-    let mut body = vec![0u8; payload_len];
-    recv.read_exact(&mut body)
-        .await
-        .map_err(|err| P2pPoolError::Transport(err.to_string()))?;
-    serde_json::from_slice(&body).map_err(|err| P2pPoolError::InvalidResponse(err.to_string()))
+        .map_err(|err| map_p2p_wire_error(err, max_frame_bytes))
 }
 
 /// Parse a canonical 64-char lowercase hex BLAKE3 digest into 32 raw bytes.
 pub fn parse_blake3_hex(hex: &str) -> Option<[u8; 32]> {
-    if !is_canonical_blake3_hex(hex) || hex.len() != BLAKE3_HEX_LEN {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    let bytes = hex.as_bytes();
-    for (idx, slot) in out.iter_mut().enumerate() {
-        let hi_idx = idx.checked_mul(2)?;
-        let lo_idx = hi_idx.checked_add(1)?;
-        let hi = hex_nibble(*bytes.get(hi_idx)?)?;
-        let lo = hex_nibble(*bytes.get(lo_idx)?)?;
-        *slot = (hi << 4) | lo;
-    }
-    Some(out)
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
+    decode_hex_32_lower(hex)
 }
 
 fn parse_link_code_error(message: &str) -> Option<LinkCodeError> {
@@ -2346,12 +2321,7 @@ impl P2pPoolDaemonConfig {
 }
 
 fn hex_nibble_any_case(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+    hex_nibble_lower(byte.to_ascii_lowercase())
 }
 
 fn decode_hex_32(trimmed_hex: &str) -> Option<[u8; 32]> {

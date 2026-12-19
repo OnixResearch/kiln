@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod fleet_state_sync;
+pub(crate) mod framed_wire;
 pub mod memo_archive;
 pub mod nat_dialer;
 pub mod p2p_pool_transport;
@@ -27,7 +28,7 @@ pub use fleet_state_sync::{
     DesiredHostGeneration, DiskHealthReport, DiskHealthStatus, FLEET_STATE_ALPN, FleetStateError,
     FleetStateMesh, FleetStateMeshConfig, HostConvergenceInput, LIVE_HOST_TELEMETRY_SCHEMA,
     LIVE_KEY_PREFIX, LiveHostTelemetry, MAX_SIGNED_ENVELOPE_BYTES, SIGNED_ENVELOPE_DOMAIN_DESIRED,
-    SIGNED_ENVELOPE_DOMAIN_LIVE, SignedEnvelope, canonical_json_bytes, current_unix_ms,
+    SIGNED_ENVELOPE_DOMAIN_LIVE, SignedEnvelope, canonical_json_bytes,
     default_fleet_state_topic_id, desired_state_key, ed25519_public_key_hex_from_seed,
     ed25519_signing_key_from_iroh, encode_hex_lower, evaluate_disk_health, live_telemetry_key,
     parse_ed25519_public_key_hex, parse_endpoint_id, plan_host_convergence,

@@ -15,8 +15,8 @@ use std::path::Path;
 use kiln_adapter_iroh::{
     ConvergenceAction, DEFAULT_MAX_FUTURE_SKEW_MS, DEFAULT_MAX_TELEMETRY_AGE_MS,
     DEFAULT_MIN_FREE_BYTES, DesiredHostGeneration, DiskHealthReport, DiskHealthStatus,
-    FleetStateError, HostConvergenceInput, LiveHostTelemetry, SignedEnvelope, current_unix_ms,
-    evaluate_disk_health, parse_ed25519_public_key_hex, plan_host_convergence,
+    FleetStateError, HostConvergenceInput, LiveHostTelemetry, SignedEnvelope, evaluate_disk_health,
+    parse_ed25519_public_key_hex, plan_host_convergence,
 };
 use serde::{Deserialize, Serialize};
 
@@ -607,7 +607,7 @@ fn run_plan_subcommand(args: &[String]) -> Result<String, IrohConvergeError> {
     let mut fleet_path = DEFAULT_IROH_FLEET_CONFIG_PATH.to_owned();
     let mut desired_path: Option<String> = None;
     let mut live_path: Option<String> = None;
-    let mut extra_authority_keys: Vec<String> = Vec::new();
+    let mut extra_authority_keys: Vec<String> = Vec::with_capacity(args.len());
     let mut authority_keys_file: Option<String> = None;
     let mut raft_quorum_ok = true;
     let mut earlier_waves_converged = true;
@@ -698,6 +698,10 @@ fn run_plan_subcommand(args: &[String]) -> Result<String, IrohConvergeError> {
             detail: err.to_string(),
         })?;
 
+    let effective_now_ms = match now_ms {
+        Some(ts) => ts,
+        None => current_shell_unix_ms()?,
+    };
     let report = evaluate_convergence_plan(&IrohConvergePlanInput {
         fleet: &fleet,
         extra_authority_keys: &extra_authority_keys,
@@ -705,10 +709,21 @@ fn run_plan_subcommand(args: &[String]) -> Result<String, IrohConvergeError> {
         live: &live,
         raft_quorum_ok,
         earlier_waves_converged,
-        now_ms: now_ms.unwrap_or_else(current_unix_ms),
+        now_ms: effective_now_ms,
         min_issued_ms,
     })?;
     render_convergence_plan_json(&report)
+}
+
+fn current_shell_unix_ms() -> Result<u64, IrohConvergeError> {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|err| IrohConvergeError::InvalidArgs {
+            reason: format!("system clock precedes UNIX epoch: {err}"),
+        })?;
+    u64::try_from(elapsed.as_millis()).map_err(|_| IrohConvergeError::InvalidArgs {
+        reason: "system clock milliseconds overflow u64".to_owned(),
+    })
 }
 
 fn run_inspect_disk_subcommand(args: &[String]) -> Result<String, IrohConvergeError> {
@@ -785,7 +800,12 @@ fn read_bounded_utf8(path: &Path) -> Result<String, IrohConvergeError> {
         path: path.display().to_string(),
         detail: err.to_string(),
     })?;
-    let limit = u64::try_from(MAX_FLEET_CONFIG_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
+    let limit = u64::try_from(MAX_FLEET_CONFIG_BYTES.saturating_add(1)).map_err(|_| {
+        IrohConvergeError::InputTooLarge {
+            len: usize::MAX,
+            max: MAX_FLEET_CONFIG_BYTES,
+        }
+    })?;
     let mut bytes = Vec::new();
     file.take(limit)
         .read_to_end(&mut bytes)

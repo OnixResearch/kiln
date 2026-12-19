@@ -59,8 +59,9 @@ impl CommandRunner for DefaultRunner {
         };
         if let Some(text) = input_text
             && let Some(mut stdin) = child.stdin.take()
+            && let Err(err) = stdin.write_all(text.as_bytes())
         {
-            let _ = stdin.write_all(text.as_bytes());
+            drop(err);
         }
         match child.wait_with_output() {
             Ok(out) => CmdResult {
@@ -457,11 +458,25 @@ where
     Ok(ParseOutcome::Args(Box::new(args)))
 }
 
+/// Policy governing whether preflight accepts a dirty git working tree.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum DirtyTreePolicy {
+    Reject,
+    Allow,
+}
+
+/// Policy governing whether preflight accepts deploying from a non-`main` branch.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum BranchPolicy {
+    MainOnly,
+    AllowAny,
+}
+
 /// Run git repository preflight checks (repo exists, flake.nix present, main branch, clean tree).
 pub fn run_preflight(
     repo: &str,
-    allow_dirty: bool,
-    allow_branch: bool,
+    dirty_policy: DirtyTreePolicy,
+    branch_policy: BranchPolicy,
     runner: &mut dyn CommandRunner,
 ) -> Result<BTreeMap<String, String>, DeployError> {
     let repo_path = Path::new(repo);
@@ -523,7 +538,7 @@ pub fn run_preflight(
         ));
     }
     let branch = branch_res.stdout.trim().to_owned();
-    if branch != "main" && !allow_branch {
+    if branch != "main" && branch_policy == BranchPolicy::MainOnly {
         return Err(DeployError::new(
             format!(
                 "refusing deploy from branch {branch:?} (expected 'main'; pass --allow-branch to override)"
@@ -554,7 +569,7 @@ pub fn run_preflight(
         ));
     }
     let dirty = !status_res.stdout.trim().is_empty();
-    if dirty && !allow_dirty {
+    if dirty && dirty_policy == DirtyTreePolicy::Reject {
         return Err(DeployError::new(
             format!(
                 "refusing deploy from dirty working tree in {repo} (pass --allow-dirty to override)"

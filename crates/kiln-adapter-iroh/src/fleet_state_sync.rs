@@ -24,7 +24,7 @@ use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use iroh::address_lookup::MemoryLookup;
@@ -36,7 +36,7 @@ use iroh_smol_kv::{Client as KvClient, Config as KvConfig, ExpiryConfig, WriteSc
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
-use crate::tree_cache::is_canonical_blake3_hex;
+use crate::framed_wire::{hex_nibble_lower, is_canonical_blake3_hex};
 
 /// Canonical Iroh ALPN for signed fleet desired-state and live-telemetry sync.
 pub const FLEET_STATE_ALPN: &[u8] = b"/onix/fleet-state/1";
@@ -610,19 +610,11 @@ fn decode_hex_fixed<const N: usize>(hex: &str) -> Option<[u8; N]> {
     for (idx, slot) in out.iter_mut().enumerate() {
         let hi_idx = idx.checked_mul(2)?;
         let lo_idx = hi_idx.checked_add(1)?;
-        let hi = hex_nibble(*bytes.get(hi_idx)?)?;
-        let lo = hex_nibble(*bytes.get(lo_idx)?)?;
+        let hi = hex_nibble_lower(*bytes.get(hi_idx)?)?;
+        let lo = hex_nibble_lower(*bytes.get(lo_idx)?)?;
         *slot = (hi << 4) | lo;
     }
     Some(out)
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
 }
 
 fn validate_host_name(host: &str) -> Result<(), FleetStateError> {
@@ -661,37 +653,163 @@ fn validate_unit_name(name: &str, field: &str) -> Result<(), FleetStateError> {
     Ok(())
 }
 
+const MAX_JSON_CANONICAL_DEPTH: usize = 64;
+const MAX_VERIFIED_FLEET_HOSTS: usize = 512;
+
 /// Produce deterministic canonical JSON bytes (sorted object keys, compact encoding).
 ///
 /// # Errors
-/// Returns [`FleetStateError::Encoding`] if serialization fails.
+/// Returns [`FleetStateError::Encoding`] if serialization fails or JSON nesting exceeds [`MAX_JSON_CANONICAL_DEPTH`].
 pub fn canonical_json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, FleetStateError> {
     let raw = serde_json::to_value(value).map_err(|err| FleetStateError::Encoding {
         reason: err.to_string(),
     })?;
-    let canonical = canonicalize_json_value(raw);
+    let canonical = canonicalize_json_value(raw)?;
     serde_json::to_vec(&canonical).map_err(|err| FleetStateError::Encoding {
         reason: err.to_string(),
     })
 }
 
-fn canonicalize_json_value(value: JsonValue) -> JsonValue {
-    match value {
-        JsonValue::Object(map) => {
-            let sorted: BTreeMap<String, JsonValue> = map
-                .into_iter()
-                .map(|(k, v)| (k, canonicalize_json_value(v)))
-                .collect();
-            let mut out = JsonMap::with_capacity(sorted.len());
-            for (k, v) in sorted {
-                out.insert(k, v);
+enum CanonFrame {
+    Object {
+        pending: std::vec::IntoIter<(String, JsonValue)>,
+        current_key: String,
+        sorted: BTreeMap<String, JsonValue>,
+        max_entries: usize,
+    },
+    Array {
+        pending: std::vec::IntoIter<JsonValue>,
+        items: Vec<JsonValue>,
+        cap: usize,
+    },
+}
+
+enum CanonStep {
+    Descend(JsonValue),
+    Deliver(JsonValue),
+}
+
+fn canonicalize_json_value(root: JsonValue) -> Result<JsonValue, FleetStateError> {
+    let mut stack: Vec<CanonFrame> = Vec::with_capacity(MAX_JSON_CANONICAL_DEPTH);
+    let mut step = CanonStep::Descend(root);
+
+    loop {
+        match step {
+            CanonStep::Descend(JsonValue::Object(map)) => {
+                if map.is_empty() {
+                    step = CanonStep::Deliver(JsonValue::Object(JsonMap::new()));
+                    continue;
+                }
+                if stack.len() >= MAX_JSON_CANONICAL_DEPTH {
+                    return Err(FleetStateError::Encoding {
+                        reason: format!(
+                            "JSON nesting depth exceeds maximum {MAX_JSON_CANONICAL_DEPTH}"
+                        ),
+                    });
+                }
+                let max_entries = map.len();
+                let mut pairs = Vec::with_capacity(max_entries);
+                for pair in map {
+                    if pairs.len() < max_entries {
+                        pairs.push(pair);
+                    }
+                }
+                let mut pending = pairs.into_iter();
+                if let Some((first_key, first_val)) = pending.next() {
+                    stack.push(CanonFrame::Object {
+                        pending,
+                        current_key: first_key,
+                        sorted: BTreeMap::new(),
+                        max_entries,
+                    });
+                    step = CanonStep::Descend(first_val);
+                } else {
+                    step = CanonStep::Deliver(JsonValue::Object(JsonMap::new()));
+                }
             }
-            JsonValue::Object(out)
+            CanonStep::Descend(JsonValue::Array(arr)) => {
+                if arr.is_empty() {
+                    step = CanonStep::Deliver(JsonValue::Array(Vec::new()));
+                    continue;
+                }
+                if stack.len() >= MAX_JSON_CANONICAL_DEPTH {
+                    return Err(FleetStateError::Encoding {
+                        reason: format!(
+                            "JSON nesting depth exceeds maximum {MAX_JSON_CANONICAL_DEPTH}"
+                        ),
+                    });
+                }
+                let cap = arr.len();
+                let mut pending = arr.into_iter();
+                if let Some(first_val) = pending.next() {
+                    stack.push(CanonFrame::Array {
+                        pending,
+                        items: Vec::with_capacity(cap),
+                        cap,
+                    });
+                    step = CanonStep::Descend(first_val);
+                } else {
+                    step = CanonStep::Deliver(JsonValue::Array(Vec::new()));
+                }
+            }
+            CanonStep::Descend(other) => {
+                step = CanonStep::Deliver(other);
+            }
+            CanonStep::Deliver(ready) => match stack.pop() {
+                None => return Ok(ready),
+                Some(CanonFrame::Object {
+                    mut pending,
+                    current_key,
+                    mut sorted,
+                    max_entries,
+                }) => {
+                    if sorted.len() < max_entries {
+                        sorted.insert(current_key, ready);
+                    }
+                    if let Some((next_key, next_val)) = pending.next() {
+                        if stack.len() < MAX_JSON_CANONICAL_DEPTH {
+                            stack.push(CanonFrame::Object {
+                                pending,
+                                current_key: next_key,
+                                sorted,
+                                max_entries,
+                            });
+                        }
+                        step = CanonStep::Descend(next_val);
+                    } else {
+                        let out_cap = sorted.len();
+                        let mut out = JsonMap::with_capacity(out_cap);
+                        for (k, v) in sorted {
+                            if out.len() < out_cap {
+                                out.insert(k, v);
+                            }
+                        }
+                        step = CanonStep::Deliver(JsonValue::Object(out));
+                    }
+                }
+                Some(CanonFrame::Array {
+                    mut pending,
+                    mut items,
+                    cap,
+                }) => {
+                    if items.len() < cap {
+                        items.push(ready);
+                    }
+                    if let Some(next_val) = pending.next() {
+                        if stack.len() < MAX_JSON_CANONICAL_DEPTH {
+                            stack.push(CanonFrame::Array {
+                                pending,
+                                items,
+                                cap,
+                            });
+                        }
+                        step = CanonStep::Descend(next_val);
+                    } else {
+                        step = CanonStep::Deliver(JsonValue::Array(items));
+                    }
+                }
+            },
         }
-        JsonValue::Array(items) => {
-            JsonValue::Array(items.into_iter().map(canonicalize_json_value).collect())
-        }
-        other => other,
     }
 }
 
@@ -967,7 +1085,20 @@ pub fn evaluate_disk_health(
     }
 
     let used_bytes = disk_total_bytes.saturating_sub(disk_free_bytes);
-    let raw_pct = (u128::from(used_bytes).saturating_mul(100)) / u128::from(disk_total_bytes);
+    let Some(raw_pct) = u128::from(used_bytes)
+        .saturating_mul(100)
+        .checked_div(u128::from(disk_total_bytes))
+    else {
+        return DiskHealthReport {
+            status: DiskHealthStatus::CriticalEnospcRisk,
+            disk_free_bytes,
+            disk_total_bytes,
+            used_pct: 100,
+            min_free_bytes,
+            blocks_convergence: true,
+            reason: "disk_total_bytes is zero; blocking convergence fail-closed".to_owned(),
+        };
+    };
     let used_pct = u8::try_from(raw_pct.min(100)).unwrap_or(100);
 
     if used_pct >= DISK_CRITICAL_USED_PCT || disk_free_bytes < min_free_bytes {
@@ -1508,7 +1639,10 @@ impl FleetStateMesh {
                     )
                 }
             };
-            if replace {
+            if replace
+                && (verified.contains_key(target_endpoint)
+                    || verified.len() < MAX_VERIFIED_FLEET_HOSTS)
+            {
                 verified.insert(target_endpoint.to_owned(), envelope);
             }
         }
@@ -1568,7 +1702,10 @@ impl FleetStateMesh {
                 None => true,
                 Some(existing) => envelope.payload.reported_ms > existing.payload.reported_ms,
             };
-            if replace {
+            if replace
+                && (verified.contains_key(host_endpoint)
+                    || verified.len() < MAX_VERIFIED_FLEET_HOSTS)
+            {
                 verified.insert(host_endpoint.to_owned(), envelope);
             }
         }
@@ -1579,15 +1716,18 @@ impl FleetStateMesh {
     /// Gracefully shut down the `iroh-smol-kv` client and Iroh router.
     ///
     /// # Errors
-    /// Returns [`FleetStateError::Transport`] if router shutdown fails.
+    /// Returns [`FleetStateError::Transport`] if router or KV shutdown fails.
     pub async fn shutdown(self) -> Result<(), FleetStateError> {
-        let _ = self.kv.shutdown().await;
-        self.router
-            .shutdown()
-            .await
-            .map_err(|err| FleetStateError::Transport {
+        let kv_res = self.kv.shutdown().await;
+        let router_res = self.router.shutdown().await;
+        if let Err(err) = router_res {
+            return Err(FleetStateError::Transport {
                 detail: format!("router shutdown failed: {err}"),
-            })
+            });
+        }
+        kv_res.map_err(|err| FleetStateError::Transport {
+            detail: format!("kv shutdown failed: {err}"),
+        })
     }
 
     #[cfg(test)]
@@ -1628,18 +1768,6 @@ fn decode_bounded_envelope<T: for<'de> Deserialize<'de>>(
     serde_json::from_slice(bytes).map_err(|err| FleetStateError::Encoding {
         reason: err.to_string(),
     })
-}
-
-/// Return current wall-clock Unix time in milliseconds (saturating to `>= 1`).
-#[must_use]
-pub fn current_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(1, |duration| {
-            u64::try_from(duration.as_millis())
-                .unwrap_or(u64::MAX)
-                .max(1)
-        })
 }
 
 /// Parse a canonical 64-hex string into an Iroh [`EndpointId`].
@@ -2100,7 +2228,7 @@ mod tests {
             Err(FleetStateError::PeerNotAllowlisted { .. })
         ));
 
-        let now = current_unix_ms();
+        let now: u64 = 1_750_000_000_000;
         let peer_b_id = peer_b.endpoint_id_hex();
         let peer_c_id = peer_c.endpoint_id_hex();
         let desired_for_b = sign_desired_generation(

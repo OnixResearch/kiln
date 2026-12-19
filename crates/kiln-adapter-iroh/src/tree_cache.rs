@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 pub const DERIVATION_GRAPH_SCHEMA: &str = "kiln.iroh.derivation-graph.v1";
 /// Dedicated ALPN for lazy BLAKE3 `tree_id` binary-cache replication over Iroh.
 pub const TREE_CACHE_ALPN: &[u8] = b"kiln.mantle-vcs.tree-cache.v1";
-/// Canonical lowercase hex length of a BLAKE3 digest.
-pub const BLAKE3_HEX_LEN: usize = 64;
+pub use crate::framed_wire::{BLAKE3_HEX_LEN, is_canonical_blake3_hex};
+
 /// Maximum number of derivation nodes carried in one graph announcement.
 pub const MAX_ANNOUNCED_DERIVATIONS: usize = 512;
 /// Maximum number of parent `tree_id`s per announced derivation node.
@@ -28,15 +28,6 @@ pub const MAX_TREE_CACHE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_PEER_ID_BYTES: usize = 128;
 
 const ADMITTED_MODES: &[&str] = &["hermetic_recipe", "pijul_residual", "fod_inference"];
-
-/// Returns `true` iff `value` is a canonical lowercase 64-character hex BLAKE3 digest.
-#[must_use]
-pub fn is_canonical_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LEN
-        && value
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
 
 /// Fail-closed validation errors for Iroh derivation-graph replication and
 /// lazy BLAKE3 `tree_id` binary-cache exchanges.
@@ -120,7 +111,10 @@ impl fmt::Display for TreeCacheError {
             }
             Self::InvalidPeerId => write!(f, "publisher_peer_id is empty, oversized, or non-ASCII"),
             Self::EmptyAnnouncement => {
-                write!(f, "derivation graph announcement must contain at least one node")
+                write!(
+                    f,
+                    "derivation graph announcement must contain at least one node"
+                )
             }
             Self::TooManyDerivations { count, max } => {
                 write!(f, "announced derivation count {count} exceeds bound {max}")
@@ -135,7 +129,10 @@ impl fmt::Display for TreeCacheError {
                 write!(f, "duplicate derivation node drv_id '{drv_id}'")
             }
             Self::MissingHeadDerivation { head_drv_id } => {
-                write!(f, "head_drv_id '{head_drv_id}' is absent from announced nodes")
+                write!(
+                    f,
+                    "head_drv_id '{head_drv_id}' is absent from announced nodes"
+                )
             }
             Self::HeadTreeIdMismatch {
                 announced,
@@ -197,10 +194,16 @@ impl fmt::Display for TreeCacheError {
                 )
             }
             Self::NotFoundWithPayload => {
-                write!(f, "not_found tree cache response must not carry payload or digest")
+                write!(
+                    f,
+                    "not_found tree cache response must not carry payload or digest"
+                )
             }
             Self::MissingPayloadDigest => {
-                write!(f, "hit tree cache response must include a canonical payload_blake3")
+                write!(
+                    f,
+                    "hit tree cache response must include a canonical payload_blake3"
+                )
             }
         }
     }
@@ -299,10 +302,7 @@ impl DerivationGraphAnnouncement {
         }
         if self.publisher_peer_id.is_empty()
             || self.publisher_peer_id.len() > MAX_PEER_ID_BYTES
-            || !self
-                .publisher_peer_id
-                .bytes()
-                .all(|b| b.is_ascii_graphic())
+            || !self.publisher_peer_id.bytes().all(|b| b.is_ascii_graphic())
         {
             return Err(TreeCacheError::InvalidPeerId);
         }
@@ -571,17 +571,17 @@ impl InMemoryTreeCacheServer {
             return Ok(miss);
         };
 
-        let total_bytes = u64::try_from(bytes.len()).map_err(|_| TreeCacheError::ChunkTooLarge {
-            length: bytes.len(),
-            max: MAX_TREE_CACHE_CHUNK_BYTES,
-        })?;
-        let start = usize::try_from(request.offset).map_err(|_| {
-            TreeCacheError::InvalidChunkRange {
+        let total_bytes =
+            u64::try_from(bytes.len()).map_err(|_| TreeCacheError::ChunkTooLarge {
+                length: bytes.len(),
+                max: MAX_TREE_CACHE_CHUNK_BYTES,
+            })?;
+        let start =
+            usize::try_from(request.offset).map_err(|_| TreeCacheError::InvalidChunkRange {
                 offset: request.offset,
                 length: 0,
                 total_bytes,
-            }
-        })?;
+            })?;
         if start > bytes.len() {
             return Err(TreeCacheError::InvalidChunkRange {
                 offset: request.offset,
@@ -671,9 +671,11 @@ mod tests {
         assert_eq!(missing, vec![hex('4')]);
 
         let mut server = InMemoryTreeCacheServer::new();
-        assert!(server
-            .insert_tree(hex('4'), b"canonical-tree-archive-bytes".to_vec(), hex('d'))
-            .is_ok());
+        assert!(
+            server
+                .insert_tree(hex('4'), b"canonical-tree-archive-bytes".to_vec(), hex('d'))
+                .is_ok()
+        );
 
         let req = TreeCacheRequest::new(hex('4'), Some(hex('2')), 0, 1024)
             .unwrap_or_else(|_| unreachable!());
@@ -683,8 +685,8 @@ mod tests {
         assert!(resp.validate_against_request(&req).is_ok());
 
         // Missing tree returns clean NotFound.
-        let miss_req = TreeCacheRequest::new(hex('9'), None, 0, 1024)
-            .unwrap_or_else(|_| unreachable!());
+        let miss_req =
+            TreeCacheRequest::new(hex('9'), None, 0, 1024).unwrap_or_else(|_| unreachable!());
         let miss_resp = server.serve(&miss_req).unwrap_or_else(|_| unreachable!());
         assert_eq!(miss_resp.status, TreeCacheResponseStatus::NotFound);
         assert!(miss_resp.payload.is_empty());
@@ -731,8 +733,7 @@ mod tests {
         ));
 
         // Response with wrong tree_id or NotFound payload fails closed.
-        let req = TreeCacheRequest::new(hex('4'), None, 0, 1024)
-            .unwrap_or_else(|_| unreachable!());
+        let req = TreeCacheRequest::new(hex('4'), None, 0, 1024).unwrap_or_else(|_| unreachable!());
         let forged_resp = TreeCacheResponse {
             schema_version: DERIVATION_GRAPH_SCHEMA.to_owned(),
             tree_id: hex('5'),

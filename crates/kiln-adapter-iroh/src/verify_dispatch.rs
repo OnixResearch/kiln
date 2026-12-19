@@ -21,7 +21,7 @@
 //!   - [`VerifyDispatchClient`] dialing `/onix/verify/1`, enforcing log/receipt byte
 //!     bounds, exact `generation_blake3` match, and canonical `receipt_blake3` integrity.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -33,13 +33,16 @@ use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value as JsonValue;
+use serde_json::Value;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::fleet_state_sync::{parse_ed25519_public_key_hex, validate_nix_store_path};
-use crate::tree_cache::is_canonical_blake3_hex;
+use crate::framed_wire::{
+    FramedWireError, is_canonical_blake3_hex, read_bounded_json_frame,
+    read_bounded_json_frame_optional, reset_bidi_stream, write_framed_json,
+};
 
 /// Canonical Iroh ALPN for remote QEMU/KVM verification dispatch.
 pub const VERIFY_ALPN: &[u8] = b"/onix/verify/1";
@@ -64,11 +67,11 @@ pub const DEFAULT_VERIFY_IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs
 pub const DEFAULT_MAX_CONCURRENT_VERIFY_STREAMS: usize = 8;
 /// Maximum byte length of a hostname in [`VerifyJobRequest`].
 pub const MAX_VERIFY_HOST_BYTES: usize = 128;
+/// Maximum number of streamed log chunks buffered in one [`VerifyDispatchOutcome`].
+pub const MAX_VERIFY_LOG_CHUNKS: usize = 65_536;
 
 const VERIFY_LOG_CHANNEL_CAPACITY: usize = 64;
 const PEER_DENIED_CLOSE_CODE: u32 = 403;
-const INITIAL_FRAME_ALLOC_CAP_BYTES: usize = 64 * 1024;
-const FRAME_READ_CHUNK_BYTES: usize = 16 * 1024;
 
 /// Fail-closed error type for KVM verifier selection and `/onix/verify/1` RPC dispatch.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -80,9 +83,9 @@ pub enum VerifyDispatchError {
     InvalidReceipt { reason: String },
     GenerationBlake3Mismatch { requested: String, received: String },
     ReceiptBlake3Mismatch { claimed: String, computed: String },
-    FrameTooLarge { len: usize, max: usize },
+    FrameTooLarge { len: u64, max: u64 },
     LogLimitExceeded { received: usize, max: usize },
-    ReceiptTooLarge { len: usize, max: usize },
+    ReceiptTooLarge { len: u64, max: u64 },
     RemoteError { message: String },
     StreamEndedWithoutCompletion,
     RunnerFailed { message: String },
@@ -296,42 +299,72 @@ pub struct VerifyDispatchOutcome {
 /// Serialize a JSON value with exact Python `json.dumps(obj, separators=(",", ":"), sort_keys=True)`
 /// byte parity (sorted keys, compact separators, ASCII `\uXXXX` / surrogate escaping for non-ASCII).
 #[must_use]
-pub fn canonical_python_json_string(value: &JsonValue) -> String {
+pub fn canonical_python_json_string(value: &Value) -> String {
     let mut out = String::new();
     write_canonical_python_json(&mut out, value);
     out
 }
 
-fn write_canonical_python_json(out: &mut String, value: &JsonValue) {
-    match value {
-        JsonValue::Null => out.push_str("null"),
-        JsonValue::Bool(true) => out.push_str("true"),
-        JsonValue::Bool(false) => out.push_str("false"),
-        JsonValue::Number(num) => out.push_str(&num.to_string()),
-        JsonValue::String(s) => write_python_escaped_json_string(out, s),
-        JsonValue::Array(items) => {
-            out.push('[');
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                write_canonical_python_json(out, item);
-            }
-            out.push(']');
-        }
-        JsonValue::Object(map) => {
-            let sorted: BTreeMap<&str, &JsonValue> =
-                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-            out.push('{');
-            for (idx, (k, v)) in sorted.into_iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                write_python_escaped_json_string(out, k);
+fn write_canonical_python_json(out: &mut String, root: &Value) {
+    enum Step<'a> {
+        Value(&'a Value),
+        RawChar(char),
+        ObjectKey(&'a str),
+    }
+
+    let mut stack = Vec::with_capacity(32);
+    stack.push(Step::Value(root));
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::RawChar(ch) => out.push(ch),
+            Step::ObjectKey(key) => {
+                write_python_escaped_json_string(out, key);
                 out.push(':');
-                write_canonical_python_json(out, v);
             }
-            out.push('}');
+            Step::Value(value) => match value {
+                Value::Null => out.push_str("null"),
+                Value::Bool(true) => out.push_str("true"),
+                Value::Bool(false) => out.push_str("false"),
+                Value::Number(num) => out.push_str(&num.to_string()),
+                Value::String(s) => write_python_escaped_json_string(out, s),
+                Value::Array(items) => {
+                    out.push('[');
+                    stack.reserve(items.len().saturating_mul(2).saturating_add(1));
+                    stack.push(Step::RawChar(']'));
+                    for (idx, item) in items.iter().enumerate().rev() {
+                        stack.push(Step::Value(item));
+                        if idx > 0 {
+                            stack.push(Step::RawChar(','));
+                        }
+                    }
+                }
+                Value::Object(map) => {
+                    let mut entries: Vec<(&str, &Value)> =
+                        map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                    entries.sort_unstable_by_key(|(a, _)| *a);
+                    out.push('{');
+                    stack.reserve(entries.len().saturating_mul(3).saturating_add(1));
+                    stack.push(Step::RawChar('}'));
+                    for (idx, (k, v)) in entries.into_iter().enumerate().rev() {
+                        stack.push(Step::Value(v));
+                        stack.push(Step::ObjectKey(k));
+                        if idx > 0 {
+                            stack.push(Step::RawChar(','));
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+fn push_unicode_escape_u16(out: &mut String, unit: u16) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push_str("\\u");
+    for shift in [12u32, 8, 4, 0] {
+        let nibble = usize::from((unit >> shift) & 0x0f);
+        if let Some(&ch) = HEX.get(nibble) {
+            out.push(char::from(ch));
         }
     }
 }
@@ -348,13 +381,13 @@ fn write_python_escaped_json_string(out: &mut String, s: &str) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                let _ = fmt::Write::write_fmt(out, format_args!("\\u{:04x}", c as u32));
+                push_unicode_escape_u16(out, c as u16);
             }
             c if (c as u32) <= 0x7e => out.push(c),
             c => {
                 let mut utf16 = [0u16; 2];
                 for unit in c.encode_utf16(&mut utf16) {
-                    let _ = fmt::Write::write_fmt(out, format_args!("\\u{:04x}", *unit));
+                    push_unicode_escape_u16(out, *unit);
                 }
             }
         }
@@ -372,17 +405,17 @@ fn write_python_escaped_json_string(out: &mut String, s: &str) {
 /// # Errors
 /// Returns [`VerifyDispatchError::InvalidReceipt`] if `receipt_json` is not a valid JSON object.
 pub fn compute_canonical_receipt_blake3(receipt_json: &str) -> Result<String, VerifyDispatchError> {
-    let parsed: JsonValue =
+    let parsed: Value =
         serde_json::from_str(receipt_json).map_err(|err| VerifyDispatchError::InvalidReceipt {
             reason: format!("receipt_json is not valid JSON: {err}"),
         })?;
-    let JsonValue::Object(mut obj) = parsed else {
+    let Value::Object(mut obj) = parsed else {
         return Err(VerifyDispatchError::InvalidReceipt {
             reason: "receipt_json must be a top-level JSON object".to_owned(),
         });
     };
     let _ = obj.remove("receipt_blake3");
-    let canonical = canonical_python_json_string(&JsonValue::Object(obj));
+    let canonical = canonical_python_json_string(&Value::Object(obj));
     Ok(blake3::hash(canonical.as_bytes()).to_hex().to_string())
 }
 
@@ -404,11 +437,12 @@ pub fn compute_canonical_receipt_blake3(receipt_json: &str) -> Result<String, Ve
 pub fn validate_verify_result(
     request: &VerifyJobRequest,
     result: &VerifyJobResult,
-    max_receipt_bytes: usize,
+    max_receipt_bytes: u64,
 ) -> Result<(), VerifyDispatchError> {
-    if result.receipt_json.len() > max_receipt_bytes {
+    let receipt_len = result.receipt_json.len() as u64;
+    if receipt_len > max_receipt_bytes {
         return Err(VerifyDispatchError::ReceiptTooLarge {
-            len: result.receipt_json.len(),
+            len: receipt_len,
             max: max_receipt_bytes,
         });
     }
@@ -429,12 +463,12 @@ pub fn validate_verify_result(
         });
     }
 
-    let parsed: JsonValue = serde_json::from_str(&result.receipt_json).map_err(|err| {
+    let parsed: Value = serde_json::from_str(&result.receipt_json).map_err(|err| {
         VerifyDispatchError::InvalidReceipt {
             reason: format!("receipt_json is not valid JSON: {err}"),
         }
     })?;
-    let JsonValue::Object(mut obj) = parsed else {
+    let Value::Object(mut obj) = parsed else {
         return Err(VerifyDispatchError::InvalidReceipt {
             reason: "receipt_json must be a top-level JSON object".to_owned(),
         });
@@ -454,7 +488,7 @@ pub fn validate_verify_result(
         }
     }
 
-    let Some(embedded_gen) = obj.get("generation_blake3").and_then(JsonValue::as_str) else {
+    let Some(embedded_gen) = obj.get("generation_blake3").and_then(Value::as_str) else {
         return Err(VerifyDispatchError::InvalidReceipt {
             reason: "receipt_json missing string field 'generation_blake3'".to_owned(),
         });
@@ -466,7 +500,7 @@ pub fn validate_verify_result(
         });
     }
 
-    let Some(embedded_passed) = obj.get("passed").and_then(JsonValue::as_bool) else {
+    let Some(embedded_passed) = obj.get("passed").and_then(Value::as_bool) else {
         return Err(VerifyDispatchError::InvalidReceipt {
             reason: "receipt_json missing boolean field 'passed'".to_owned(),
         });
@@ -481,7 +515,7 @@ pub fn validate_verify_result(
     }
 
     let _ = obj.remove("receipt_blake3");
-    let canonical = canonical_python_json_string(&JsonValue::Object(obj));
+    let canonical = canonical_python_json_string(&Value::Object(obj));
     let computed = blake3::hash(canonical.as_bytes()).to_hex().to_string();
     if result.receipt_blake3 != computed {
         return Err(VerifyDispatchError::ReceiptBlake3Mismatch {
@@ -492,12 +526,21 @@ pub fn validate_verify_result(
     Ok(())
 }
 
+fn convert_bound_u64_to_usize(
+    value: u64,
+    field: &'static str,
+) -> Result<usize, VerifyDispatchError> {
+    usize::try_from(value).map_err(|_| VerifyDispatchError::InvalidBounds {
+        reason: format!("{field} ({value}) exceeds platform usize range"),
+    })
+}
+
 fn validate_bounds_config(
-    max_frame_bytes: usize,
-    max_log_bytes: usize,
-    max_receipt_bytes: usize,
+    max_frame_bytes: u64,
+    max_log_bytes: u64,
+    max_receipt_bytes: u64,
     rpc_timeout: Duration,
-) -> Result<(), VerifyDispatchError> {
+) -> Result<(usize, usize, usize), VerifyDispatchError> {
     if max_frame_bytes == 0 {
         return Err(VerifyDispatchError::InvalidBounds {
             reason: "max_frame_bytes must be > 0".to_owned(),
@@ -525,7 +568,10 @@ fn validate_bounds_config(
             reason: "rpc_timeout must be non-zero".to_owned(),
         });
     }
-    Ok(())
+    let frame_usize = convert_bound_u64_to_usize(max_frame_bytes, "max_frame_bytes")?;
+    let log_usize = convert_bound_u64_to_usize(max_log_bytes, "max_log_bytes")?;
+    let receipt_usize = convert_bound_u64_to_usize(max_receipt_bytes, "max_receipt_bytes")?;
+    Ok((frame_usize, log_usize, receipt_usize))
 }
 
 /// Boxed future returned by [`VerifyRunnerPort::run_verify`].
@@ -603,21 +649,21 @@ impl VerifyDispatchServer {
     /// `max_receipt_bytes >= max_frame_bytes`.
     pub fn with_bounds(
         mut self,
-        max_frame_bytes: usize,
-        max_log_bytes: usize,
-        max_receipt_bytes: usize,
+        max_frame_bytes: u64,
+        max_log_bytes: u64,
+        max_receipt_bytes: u64,
         rpc_timeout: Duration,
     ) -> Result<Self, VerifyDispatchError> {
-        validate_bounds_config(
+        let (frame_usize, log_usize, receipt_usize) = validate_bounds_config(
             max_frame_bytes,
             max_log_bytes,
             max_receipt_bytes,
             rpc_timeout,
         )?;
-        self.max_frame_bytes = max_frame_bytes;
-        self.max_request_bytes = MAX_VERIFY_REQUEST_BYTES.min(max_frame_bytes);
-        self.max_log_bytes = max_log_bytes;
-        self.max_receipt_bytes = max_receipt_bytes;
+        self.max_frame_bytes = frame_usize;
+        self.max_request_bytes = MAX_VERIFY_REQUEST_BYTES.min(frame_usize);
+        self.max_log_bytes = log_usize;
+        self.max_receipt_bytes = receipt_usize;
         self.rpc_timeout = rpc_timeout;
         Ok(self)
     }
@@ -648,6 +694,21 @@ impl VerifyDispatchServer {
         self
     }
 
+    async fn send_error_and_finish_best_effort(&self, send: &mut SendStream, message: String) {
+        if let Err(write_err) = write_verify_frame(
+            send,
+            &VerifyStreamFrame::Error(message),
+            self.max_frame_bytes,
+        )
+        .await
+        {
+            drop(write_err);
+        }
+        if let Err(finish_err) = finish_send(send) {
+            drop(finish_err);
+        }
+    }
+
     async fn emit_log_chunk(
         &self,
         send: &mut SendStream,
@@ -660,13 +721,8 @@ impl VerifyDispatchServer {
                 received: *streamed_log_bytes,
                 max: self.max_log_bytes,
             };
-            let _ = write_verify_frame(
-                send,
-                &VerifyStreamFrame::Error(err.to_string()),
-                self.max_frame_bytes,
-            )
-            .await;
-            let _ = finish_send(send);
+            self.send_error_and_finish_best_effort(send, err.to_string())
+                .await;
             return Err(err);
         }
 
@@ -678,13 +734,8 @@ impl VerifyDispatchServer {
         .await
         {
             if matches!(err, VerifyDispatchError::FrameTooLarge { .. }) {
-                let _ = write_verify_frame(
-                    send,
-                    &VerifyStreamFrame::Error(err.to_string()),
-                    self.max_frame_bytes,
-                )
-                .await;
-                let _ = finish_send(send);
+                self.send_error_and_finish_best_effort(send, err.to_string())
+                    .await;
             }
             return Err(err);
         }
@@ -705,13 +756,8 @@ impl VerifyDispatchServer {
         let request = match read_outcome {
             Err(_) => {
                 let err = VerifyDispatchError::Deadline;
-                let _ = write_verify_frame(
-                    &mut send,
-                    &VerifyStreamFrame::Error(err.to_string()),
-                    self.max_frame_bytes,
-                )
-                .await;
-                let _ = finish_send(&mut send);
+                self.send_error_and_finish_best_effort(&mut send, err.to_string())
+                    .await;
                 return Err(err);
             }
             Ok(Ok(req)) => match req.validate() {
@@ -728,13 +774,8 @@ impl VerifyDispatchServer {
                 }
             },
             Ok(Err(err)) => {
-                let _ = write_verify_frame(
-                    &mut send,
-                    &VerifyStreamFrame::Error(err.to_string()),
-                    self.max_frame_bytes,
-                )
-                .await;
-                let _ = finish_send(&mut send);
+                self.send_error_and_finish_best_effort(&mut send, err.to_string())
+                    .await;
                 return Err(err);
             }
         };
@@ -782,7 +823,7 @@ impl VerifyDispatchServer {
                 };
                 if !skip_validation
                     && let Err(err) =
-                        validate_verify_result(&request, &result, self.max_receipt_bytes)
+                        validate_verify_result(&request, &result, self.max_receipt_bytes as u64)
                 {
                     write_verify_frame(
                         &mut send,
@@ -843,8 +884,7 @@ impl ProtocolHandler for VerifyDispatchServer {
                     let Ok(permit) = self.concurrency.clone().try_acquire_owned() else {
                         let mut send = send;
                         let mut recv = recv;
-                        let _ = send.reset(0u32.into());
-                        let _ = recv.stop(0u32.into());
+                        reset_bidi_stream(&mut send, &mut recv);
                         continue;
                     };
                     let server = self.clone();
@@ -855,7 +895,7 @@ impl ProtocolHandler for VerifyDispatchServer {
                         )
                         .await;
                         drop(permit);
-                        let _ = outcome;
+                        if let Err(_elapsed) = outcome {}
                     });
                 }
             }
@@ -917,20 +957,20 @@ impl VerifyDispatchClient {
     /// `max_receipt_bytes >= max_frame_bytes`.
     pub fn with_bounds(
         mut self,
-        max_frame_bytes: usize,
-        max_log_bytes: usize,
-        max_receipt_bytes: usize,
+        max_frame_bytes: u64,
+        max_log_bytes: u64,
+        max_receipt_bytes: u64,
         rpc_timeout: Duration,
     ) -> Result<Self, VerifyDispatchError> {
-        validate_bounds_config(
+        let (frame_usize, log_usize, receipt_usize) = validate_bounds_config(
             max_frame_bytes,
             max_log_bytes,
             max_receipt_bytes,
             rpc_timeout,
         )?;
-        self.max_frame_bytes = max_frame_bytes;
-        self.max_log_bytes = max_log_bytes;
-        self.max_receipt_bytes = max_receipt_bytes;
+        self.max_frame_bytes = frame_usize;
+        self.max_log_bytes = log_usize;
+        self.max_receipt_bytes = receipt_usize;
         self.rpc_timeout = rpc_timeout;
         Ok(self)
     }
@@ -1019,11 +1059,17 @@ impl VerifyDispatchClient {
                             max: self.max_log_bytes,
                         });
                     }
+                    if streamed_logs.len() >= MAX_VERIFY_LOG_CHUNKS {
+                        return Err(VerifyDispatchError::LogLimitExceeded {
+                            received: streamed_logs.len().saturating_add(1),
+                            max: MAX_VERIFY_LOG_CHUNKS,
+                        });
+                    }
                     on_log(&chunk);
                     streamed_logs.push(chunk);
                 }
                 VerifyStreamFrame::Completed(result) => {
-                    validate_verify_result(request, &result, self.max_receipt_bytes)?;
+                    validate_verify_result(request, &result, self.max_receipt_bytes as u64)?;
                     return Ok(VerifyDispatchOutcome {
                         result,
                         streamed_logs,
@@ -1044,138 +1090,68 @@ fn finish_send(send: &mut SendStream) -> Result<(), VerifyDispatchError> {
     })
 }
 
+fn map_verify_wire_error(err: FramedWireError) -> VerifyDispatchError {
+    match err {
+        FramedWireError::Serialize(reason) => VerifyDispatchError::InvalidRequest { reason },
+        FramedWireError::Deserialize(detail) => VerifyDispatchError::InvalidReceipt {
+            reason: format!("frame JSON decode failed: {detail}"),
+        },
+        FramedWireError::FrameTooLarge { len, max } => {
+            VerifyDispatchError::FrameTooLarge { len, max }
+        }
+        FramedWireError::Transport(detail) | FramedWireError::Protocol(detail) => {
+            VerifyDispatchError::Transport { detail }
+        }
+    }
+}
+
 async fn write_verify_frame<T: Serialize>(
     send: &mut SendStream,
     message: &T,
     max_frame_bytes: usize,
 ) -> Result<(), VerifyDispatchError> {
-    let payload =
-        serde_json::to_vec(message).map_err(|err| VerifyDispatchError::InvalidRequest {
-            reason: err.to_string(),
+    let max_bytes_u64 =
+        u64::try_from(max_frame_bytes).map_err(|_| VerifyDispatchError::FrameTooLarge {
+            len: u64::MAX,
+            max: u64::MAX,
         })?;
-    if payload.len() > max_frame_bytes {
-        return Err(VerifyDispatchError::FrameTooLarge {
-            len: payload.len(),
-            max: max_frame_bytes,
-        });
-    }
-    let len_u32 = u32::try_from(payload.len()).map_err(|_| VerifyDispatchError::FrameTooLarge {
-        len: payload.len(),
-        max: max_frame_bytes,
-    })?;
-    send.write_all(&len_u32.to_be_bytes())
+    write_framed_json(send, message, max_bytes_u64)
         .await
-        .map_err(|err| VerifyDispatchError::Transport {
-            detail: format!("write frame header failed: {err}"),
-        })?;
-    send.write_all(&payload)
-        .await
-        .map_err(|err| VerifyDispatchError::Transport {
-            detail: format!("write frame body failed: {err}"),
-        })?;
-    Ok(())
+        .map_err(map_verify_wire_error)
 }
 
 async fn read_verify_frame<T: DeserializeOwned>(
     recv: &mut RecvStream,
     max_frame_bytes: usize,
 ) -> Result<T, VerifyDispatchError> {
-    read_verify_frame_optional(recv, max_frame_bytes)
-        .await?
-        .ok_or(VerifyDispatchError::StreamEndedWithoutCompletion)
+    let max_bytes_u64 =
+        u64::try_from(max_frame_bytes).map_err(|_| VerifyDispatchError::FrameTooLarge {
+            len: u64::MAX,
+            max: u64::MAX,
+        })?;
+    match read_bounded_json_frame(recv, max_bytes_u64).await {
+        Ok(frame) => Ok(frame),
+        Err(FramedWireError::Transport(detail))
+            if detail == "unexpected EOF before frame length header" =>
+        {
+            Err(VerifyDispatchError::StreamEndedWithoutCompletion)
+        }
+        Err(err) => Err(map_verify_wire_error(err)),
+    }
 }
 
 async fn read_verify_frame_optional<T: DeserializeOwned>(
     recv: &mut RecvStream,
     max_frame_bytes: usize,
 ) -> Result<Option<T>, VerifyDispatchError> {
-    let mut header = [0u8; VERIFY_FRAME_HEADER_BYTES];
-    let mut filled = 0usize;
-    while filled < VERIFY_FRAME_HEADER_BYTES {
-        let Some(slice) = header.get_mut(filled..) else {
-            return Err(VerifyDispatchError::Transport {
-                detail: "internal frame header slice error".to_owned(),
-            });
-        };
-        match recv.read(slice).await {
-            Ok(Some(0)) => {
-                return Err(VerifyDispatchError::Transport {
-                    detail: "unexpected zero-byte QUIC read in frame header".to_owned(),
-                });
-            }
-            Ok(Some(n)) => {
-                filled = filled.saturating_add(n);
-            }
-            Ok(None) => {
-                if filled == 0 {
-                    return Ok(None);
-                }
-                return Err(VerifyDispatchError::Transport {
-                    detail: "unexpected EOF mid frame header".to_owned(),
-                });
-            }
-            Err(err) => {
-                return Err(VerifyDispatchError::Transport {
-                    detail: format!("read frame header failed: {err}"),
-                });
-            }
-        }
-    }
-
-    let payload_len = usize::try_from(u32::from_be_bytes(header)).map_err(|_| {
-        VerifyDispatchError::FrameTooLarge {
-            len: usize::MAX,
-            max: max_frame_bytes,
-        }
-    })?;
-    if payload_len == 0 || payload_len > max_frame_bytes {
-        return Err(VerifyDispatchError::FrameTooLarge {
-            len: payload_len,
-            max: max_frame_bytes,
-        });
-    }
-
-    // Incremental chunked read capped at 64 KiB initial reservation to prevent
-    // eager memory exhaustion from spoofed large length prefixes.
-    let mut body = Vec::with_capacity(payload_len.min(INITIAL_FRAME_ALLOC_CAP_BYTES));
-    let mut chunk_buf = [0u8; FRAME_READ_CHUNK_BYTES];
-    while body.len() < payload_len {
-        let remaining = payload_len.saturating_sub(body.len());
-        let to_read = remaining.min(FRAME_READ_CHUNK_BYTES);
-        let Some(buf_slice) = chunk_buf.get_mut(..to_read) else {
-            return Err(VerifyDispatchError::Transport {
-                detail: "internal chunk slice error".to_owned(),
-            });
-        };
-        match recv.read(buf_slice).await {
-            Ok(Some(0)) => {
-                return Err(VerifyDispatchError::Transport {
-                    detail: "unexpected zero-byte QUIC read in frame body".to_owned(),
-                });
-            }
-            Ok(Some(n)) => {
-                if let Some(read_bytes) = chunk_buf.get(..n) {
-                    body.extend_from_slice(read_bytes);
-                }
-            }
-            Ok(None) => {
-                return Err(VerifyDispatchError::Transport {
-                    detail: "unexpected EOF mid frame body".to_owned(),
-                });
-            }
-            Err(err) => {
-                return Err(VerifyDispatchError::Transport {
-                    detail: format!("read frame body failed: {err}"),
-                });
-            }
-        }
-    }
-
-    let decoded =
-        serde_json::from_slice(&body).map_err(|err| VerifyDispatchError::InvalidReceipt {
-            reason: format!("frame JSON decode failed: {err}"),
+    let max_bytes_u64 =
+        u64::try_from(max_frame_bytes).map_err(|_| VerifyDispatchError::FrameTooLarge {
+            len: u64::MAX,
+            max: u64::MAX,
         })?;
-    Ok(Some(decoded))
+    read_bounded_json_frame_optional(recv, max_bytes_u64)
+        .await
+        .map_err(map_verify_wire_error)
 }
 
 #[cfg(test)]
@@ -1212,23 +1188,23 @@ mod tests {
         let mut obj = serde_json::Map::new();
         obj.insert(
             "schema".to_owned(),
-            JsonValue::from("onixos.boot-login-gate.v2"),
+            Value::from("onixos.boot-login-gate.v2"),
         );
         obj.insert(
             "overall".to_owned(),
-            JsonValue::from(if passed { "PASS" } else { "FAIL" }),
+            Value::from(if passed { "PASS" } else { "FAIL" }),
         );
-        obj.insert("passed".to_owned(), JsonValue::from(passed));
-        obj.insert("failed_gates".to_owned(), JsonValue::Array(Vec::new()));
-        obj.insert("generation".to_owned(), JsonValue::from(gen_path));
-        obj.insert("generation_blake3".to_owned(), JsonValue::from(gen_blake3));
-        obj.insert("from_gen".to_owned(), JsonValue::Null);
-        obj.insert("booted_generation".to_owned(), JsonValue::from(gen_path));
-        obj.insert("machine".to_owned(), JsonValue::from(host));
-        obj.insert("user".to_owned(), JsonValue::from("brittonr"));
+        obj.insert("passed".to_owned(), Value::from(passed));
+        obj.insert("failed_gates".to_owned(), Value::Array(Vec::new()));
+        obj.insert("generation".to_owned(), Value::from(gen_path));
+        obj.insert("generation_blake3".to_owned(), Value::from(gen_blake3));
+        obj.insert("from_gen".to_owned(), Value::Null);
+        obj.insert("booted_generation".to_owned(), Value::from(gen_path));
+        obj.insert("machine".to_owned(), Value::from(host));
+        obj.insert("user".to_owned(), Value::from("brittonr"));
         obj.insert(
             "timestamp_utc".to_owned(),
-            JsonValue::from("2026-12-18T20:00:00Z"),
+            Value::from("2026-12-18T20:00:00Z"),
         );
         obj.insert(
             "gates".to_owned(),
@@ -1239,17 +1215,14 @@ mod tests {
         );
 
         let pre_receipt_str =
-            serde_json::to_string(&JsonValue::Object(obj.clone())).map_err(|err| {
+            serde_json::to_string(&Value::Object(obj.clone())).map_err(|err| {
                 VerifyDispatchError::InvalidReceipt {
                     reason: err.to_string(),
                 }
             })?;
         let receipt_b3 = compute_canonical_receipt_blake3(&pre_receipt_str)?;
-        obj.insert(
-            "receipt_blake3".to_owned(),
-            JsonValue::from(receipt_b3.clone()),
-        );
-        let full_json = serde_json::to_string_pretty(&JsonValue::Object(obj)).map_err(|err| {
+        obj.insert("receipt_blake3".to_owned(), Value::from(receipt_b3.clone()));
+        let full_json = serde_json::to_string_pretty(&Value::Object(obj)).map_err(|err| {
             VerifyDispatchError::InvalidReceipt {
                 reason: err.to_string(),
             }
@@ -1365,7 +1338,11 @@ mod tests {
             generation_blake3: gen_b3.clone(),
             receipt_json: receipt_json.clone(),
         };
-        validate_verify_result(&request, &valid_result, DEFAULT_MAX_VERIFY_RECEIPT_BYTES)?;
+        validate_verify_result(
+            &request,
+            &valid_result,
+            DEFAULT_MAX_VERIFY_RECEIPT_BYTES as u64,
+        )?;
 
         // Reject non-object receipt JSON.
         assert!(matches!(
@@ -1383,7 +1360,11 @@ mod tests {
             receipt_json: failed_receipt_json,
         };
         assert!(matches!(
-            validate_verify_result(&request, &spoofed_pass, DEFAULT_MAX_VERIFY_RECEIPT_BYTES),
+            validate_verify_result(
+                &request,
+                &spoofed_pass,
+                DEFAULT_MAX_VERIFY_RECEIPT_BYTES as u64,
+            ),
             Err(VerifyDispatchError::InvalidReceipt { .. })
         ));
 
@@ -1397,7 +1378,11 @@ mod tests {
             receipt_json: other_gen_json,
         };
         assert!(matches!(
-            validate_verify_result(&request, &spoofed_gen, DEFAULT_MAX_VERIFY_RECEIPT_BYTES),
+            validate_verify_result(
+                &request,
+                &spoofed_gen,
+                DEFAULT_MAX_VERIFY_RECEIPT_BYTES as u64,
+            ),
             Err(VerifyDispatchError::GenerationBlake3Mismatch { .. })
         ));
 
@@ -1409,7 +1394,11 @@ mod tests {
             receipt_json,
         };
         assert!(matches!(
-            validate_verify_result(&request, &bad_embedded_b3, DEFAULT_MAX_VERIFY_RECEIPT_BYTES),
+            validate_verify_result(
+                &request,
+                &bad_embedded_b3,
+                DEFAULT_MAX_VERIFY_RECEIPT_BYTES as u64,
+            ),
             Err(VerifyDispatchError::ReceiptBlake3Mismatch { .. })
         ));
 

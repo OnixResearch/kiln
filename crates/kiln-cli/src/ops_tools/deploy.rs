@@ -19,7 +19,8 @@ use super::deploy_claims::{
     validate_fence_for_host,
 };
 pub use super::deploy_cli::{
-    CmdResult, CommandRunner, DefaultRunner, DeployArgs, ParseOutcome, parse_args, run_preflight,
+    BranchPolicy, CmdResult, CommandRunner, DefaultRunner, DeployArgs, DirtyTreePolicy,
+    ParseOutcome, parse_args, run_preflight,
 };
 use super::deploy_scripts::{
     DeployError, DeployReceiptInput, DryRunPlanInput, HTTP_TIMEOUT_SECS, MAX_AGENT_FIELD_BYTES,
@@ -141,7 +142,10 @@ impl std::fmt::Debug for DeployEnv<'_> {
 const DEFAULT_RAFT_GATE_ATTEMPTS: usize = 15;
 const DEFAULT_RAFT_GATE_DELAY_MS: u64 = 2_000;
 
-fn http_get_json_optional(url: &str, timeout: Duration) -> Result<Option<serde_json::Value>, DeployError> {
+fn http_get_json_optional(
+    url: &str,
+    timeout: Duration,
+) -> Result<Option<serde_json::Value>, DeployError> {
     let agent = ureq::AgentBuilder::new().timeout(timeout).build();
     match agent.get(url).set("Accept", "application/json").call() {
         Ok(resp) => {
@@ -155,9 +159,8 @@ fn http_get_json_optional(url: &str, timeout: Duration) -> Result<Option<serde_j
                     1,
                 ));
             }
-            let val: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
-                DeployError::new(format!("invalid JSON from {url}: {e}"), 1)
-            })?;
+            let val: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|e| DeployError::new(format!("invalid JSON from {url}: {e}"), 1))?;
             Ok(Some(val))
         }
         Err(ureq::Error::Status(404, _)) => Ok(None),
@@ -203,7 +206,9 @@ fn wait_for_raft_rolling_step_gate(
         .raft_gate_attempts
         .unwrap_or(DEFAULT_RAFT_GATE_ATTEMPTS)
         .max(1);
-    let delay_ms = denv.raft_gate_delay_ms.unwrap_or(DEFAULT_RAFT_GATE_DELAY_MS);
+    let delay_ms = denv
+        .raft_gate_delay_ms
+        .unwrap_or(DEFAULT_RAFT_GATE_DELAY_MS);
     let mut last_err = DeployError::new(
         format!("raft-rolling post-step gate did not complete for {completed_host}"),
         1,
@@ -371,7 +376,17 @@ fn execute_raft_rolling(
         }
     };
 
-    let preflight = match run_preflight(&args.repo, args.allow_dirty, args.allow_branch, runner) {
+    let dirty_policy = if args.allow_dirty {
+        DirtyTreePolicy::Allow
+    } else {
+        DirtyTreePolicy::Reject
+    };
+    let branch_policy = if args.allow_branch {
+        BranchPolicy::AllowAny
+    } else {
+        BranchPolicy::MainOnly
+    };
+    let preflight = match run_preflight(&args.repo, dirty_policy, branch_policy, runner) {
         Ok(p) => p,
         Err(exc) => {
             let _ = writeln!(err, "ERROR: {exc}");
@@ -537,7 +552,11 @@ fn execute_raft_rolling(
     }
     drop(trap);
 
-    let _ = writeln!(out, "RAFT_ROLLING_COMPLETE order={}", completed_order.join(","));
+    let _ = writeln!(
+        out,
+        "RAFT_ROLLING_COMPLETE order={}",
+        completed_order.join(",")
+    );
     let _ = out.flush();
     emit_osc(err, osc_enabled, "done", "raft-rolling deploy complete");
     0
@@ -656,13 +675,32 @@ pub fn run_with_env(
             let _ = writeln!(err, "ERROR: {msg}");
             let _ = err.flush();
             emit_osc(err, osc_enabled, "error", &msg);
-            return if smoke_res.code == 0 { 1 } else { smoke_res.code };
+            return if smoke_res.code == 0 {
+                1
+            } else {
+                smoke_res.code
+            };
         }
-        emit_osc(err, osc_enabled, "done", &format!("smoke passed for {host}"));
+        emit_osc(
+            err,
+            osc_enabled,
+            "done",
+            &format!("smoke passed for {host}"),
+        );
         return 0;
     }
 
-    let preflight = match run_preflight(&args.repo, args.allow_dirty, args.allow_branch, runner) {
+    let dirty_policy = if args.allow_dirty {
+        DirtyTreePolicy::Allow
+    } else {
+        DirtyTreePolicy::Reject
+    };
+    let branch_policy = if args.allow_branch {
+        BranchPolicy::AllowAny
+    } else {
+        BranchPolicy::MainOnly
+    };
+    let preflight = match run_preflight(&args.repo, dirty_policy, branch_policy, runner) {
         Ok(p) => p,
         Err(exc) => {
             let _ = writeln!(err, "ERROR: {exc}");
@@ -729,17 +767,17 @@ pub fn run_with_env(
             return 2;
         };
         dry_run_microvm_gate_cmd = Some(shell_join(&build_kiln_microvm_gate_cmd(
-            &kpath,
-            &host,
-            "<TARGET>",
+            &kpath, &host, "<TARGET>",
         )));
         kiln_resolved = Some(kpath);
     }
 
     let build_cmd = build_nix_build_cmd(&args.repo, &host, args.remote_builders);
-    let clan_target_host = explicit_ssh_target
-        .as_deref()
-        .or(if is_local { Some("root@localhost") } else { None });
+    let clan_target_host = explicit_ssh_target.as_deref().or(if is_local {
+        Some("root@localhost")
+    } else {
+        None
+    });
     let clan_cmd = if effective_backend == "clan" {
         Some(build_clan_update_cmd(
             &args.repo,
@@ -828,7 +866,12 @@ pub fn run_with_env(
             emit_osc(err, osc_enabled, "error", &msg);
             return build_res.code;
         }
-        emit_osc(err, osc_enabled, "done", &format!("check passed for {host}"));
+        emit_osc(
+            err,
+            osc_enabled,
+            "done",
+            &format!("check passed for {host}"),
+        );
         return 0;
     }
 
@@ -1097,145 +1140,127 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
             }
         }
 
-        let capture_prev_gen =
-            |runner: &mut dyn CommandRunner,
-             out: &mut dyn Write,
-             err: &mut dyn Write|
-             -> Result<(String, Vec<String>), ExecOutcome> {
-                check_sig(trap)?;
-                let prev_res = run_ssh_script(runner, ssh_dest, &build_prev_gen_script(), None);
-                if !prev_res.stderr.is_empty() {
-                    let _ = err.write_all(prev_res.stderr.as_bytes());
-                    let _ = err.flush();
-                }
-                check_sig(trap)?;
-                if prev_res.code != 0 {
-                    return Err(ExecOutcome::DeployErr(DeployError::new(
-                        format!(
-                            "failed to capture PREV_GEN on {ssh_dest} (exit {})",
-                            prev_res.code
-                        ),
-                        prev_res.code,
-                    )));
-                }
-                let (generation, baseline_failed) =
-                    parse_gen_and_failed_units(&prev_res.stdout, "PRE_FAILED:");
-                if !generation.starts_with("/nix/store/") {
-                    return Err(ExecOutcome::DeployErr(DeployError::new(
-                        format!("unexpected PREV_GEN path on {ssh_dest}: {:?}", prev_res.stdout),
-                        1,
-                    )));
-                }
-                let _ = writeln!(out, "PREV_GEN {generation}");
-                if !baseline_failed.is_empty() {
-                    let _ = writeln!(out, "PRE_FAILED {}", baseline_failed.join(", "));
-                }
-                let _ = out.flush();
-                Ok((generation, baseline_failed))
-            };
-
-        let arm_rollback_timer =
-            |prev_gen_path: &str,
-             armed: &mut bool,
-             runner: &mut dyn CommandRunner,
-             out: &mut dyn Write,
-             err: &mut dyn Write|
-             -> Result<(), ExecOutcome> {
-                if args.rollback_timer_secs == 0 {
-                    return Ok(());
-                }
-                check_sig(trap)?;
-                let arm_res = run_ssh_script(
-                    runner,
-                    ssh_dest,
-                    &build_rollback_timer_arm_script(
-                        prev_gen_path,
-                        &deploy_id,
-                        args.rollback_timer_secs,
-                    ),
-                    Some((out, err)),
-                );
-                check_sig(trap)?;
-                if arm_res.code != 0 {
-                    return Err(ExecOutcome::DeployErr(DeployError::new(
-                        format!(
-                            "failed to arm host-side dead-man rollback timer on {host} (exit {})",
-                            arm_res.code
-                        ),
-                        arm_res.code,
-                    )));
-                }
-                *armed = true;
-                Ok(())
-            };
-
-        let disarm_rollback_timer =
-            |armed: &mut bool,
-             strict: bool,
-             runner: &mut dyn CommandRunner,
-             out: &mut dyn Write,
-             err: &mut dyn Write|
-             -> Result<(), ExecOutcome> {
-                if !*armed {
-                    return Ok(());
-                }
-                let disarm_res = run_ssh_script(
-                    runner,
-                    ssh_dest,
-                    &build_rollback_timer_disarm_script(&deploy_id),
-                    Some((out, err)),
-                );
-                if disarm_res.code == 0 {
-                    *armed = false;
-                    return Ok(());
-                }
-                let unit = rollback_unit_name(&deploy_id);
-                if strict {
-                    return Err(ExecOutcome::DeployErr(DeployError::new(
-                        format!(
-                            "failed to disarm host-side rollback timer {unit}.timer on {host} (exit {})",
-                            disarm_res.code
-                        ),
-                        disarm_res.code,
-                    )));
-                }
-                let _ = writeln!(
-                    err,
-                    "WARNING: failed to disarm host-side rollback timer {unit}.timer on {host} (exit {})",
-                    disarm_res.code
-                );
+        let capture_prev_gen = |runner: &mut dyn CommandRunner,
+                                out: &mut dyn Write,
+                                err: &mut dyn Write|
+         -> Result<(String, Vec<String>), ExecOutcome> {
+            check_sig(trap)?;
+            let prev_res = run_ssh_script(runner, ssh_dest, &build_prev_gen_script(), None);
+            if !prev_res.stderr.is_empty() {
+                let _ = err.write_all(prev_res.stderr.as_bytes());
                 let _ = err.flush();
-                Ok(())
-            };
+            }
+            check_sig(trap)?;
+            if prev_res.code != 0 {
+                return Err(ExecOutcome::DeployErr(DeployError::new(
+                    format!(
+                        "failed to capture PREV_GEN on {ssh_dest} (exit {})",
+                        prev_res.code
+                    ),
+                    prev_res.code,
+                )));
+            }
+            let (generation, baseline_failed) =
+                parse_gen_and_failed_units(&prev_res.stdout, "PRE_FAILED:");
+            if !generation.starts_with("/nix/store/") {
+                return Err(ExecOutcome::DeployErr(DeployError::new(
+                    format!(
+                        "unexpected PREV_GEN path on {ssh_dest}: {:?}",
+                        prev_res.stdout
+                    ),
+                    1,
+                )));
+            }
+            let _ = writeln!(out, "PREV_GEN {generation}");
+            if !baseline_failed.is_empty() {
+                let _ = writeln!(out, "PRE_FAILED {}", baseline_failed.join(", "));
+            }
+            let _ = out.flush();
+            Ok((generation, baseline_failed))
+        };
 
-        let rollback_and_err =
-            |prev_gen_path: &str,
-             reason: &str,
-             code: i32,
-             has_claim: bool,
-             armed: &mut bool,
-             runner: &mut dyn CommandRunner,
-             out: &mut dyn Write,
-             err: &mut dyn Write|
-             -> ExecOutcome {
-                if effective_backend == "onix" {
-                    if has_claim && !args.no_pause {
-                        let _ = claims_client.report_status(
-                            host,
-                            None,
-                            Some(prev_gen_path),
-                            false,
-                            false,
-                            Some(reason),
-                        );
-                    }
-                    return ExecOutcome::DeployErr(DeployError::new(
-                        format!(
-                            "{reason} on {host} (OnixOS host; recover via OnixOS generation rollback, prev_gen={prev_gen_path})"
-                        ),
-                        if code == 0 { 1 } else { code },
-                    ));
-                }
+        let arm_rollback_timer = |prev_gen_path: &str,
+                                  armed: &mut bool,
+                                  runner: &mut dyn CommandRunner,
+                                  out: &mut dyn Write,
+                                  err: &mut dyn Write|
+         -> Result<(), ExecOutcome> {
+            if args.rollback_timer_secs == 0 {
+                return Ok(());
+            }
+            check_sig(trap)?;
+            let arm_res = run_ssh_script(
+                runner,
+                ssh_dest,
+                &build_rollback_timer_arm_script(
+                    prev_gen_path,
+                    &deploy_id,
+                    args.rollback_timer_secs,
+                ),
+                Some((out, err)),
+            );
+            check_sig(trap)?;
+            if arm_res.code != 0 {
+                return Err(ExecOutcome::DeployErr(DeployError::new(
+                    format!(
+                        "failed to arm host-side dead-man rollback timer on {host} (exit {})",
+                        arm_res.code
+                    ),
+                    arm_res.code,
+                )));
+            }
+            *armed = true;
+            Ok(())
+        };
+
+        let disarm_rollback_timer = |armed: &mut bool,
+                                     strict: bool,
+                                     runner: &mut dyn CommandRunner,
+                                     out: &mut dyn Write,
+                                     err: &mut dyn Write|
+         -> Result<(), ExecOutcome> {
+            if !*armed {
+                return Ok(());
+            }
+            let disarm_res = run_ssh_script(
+                runner,
+                ssh_dest,
+                &build_rollback_timer_disarm_script(&deploy_id),
+                Some((out, err)),
+            );
+            if disarm_res.code == 0 {
+                *armed = false;
+                return Ok(());
+            }
+            let unit = rollback_unit_name(&deploy_id);
+            if strict {
+                return Err(ExecOutcome::DeployErr(DeployError::new(
+                    format!(
+                        "failed to disarm host-side rollback timer {unit}.timer on {host} (exit {})",
+                        disarm_res.code
+                    ),
+                    disarm_res.code,
+                )));
+            }
+            let _ = writeln!(
+                err,
+                "WARNING: failed to disarm host-side rollback timer {unit}.timer on {host} (exit {})",
+                disarm_res.code
+            );
+            let _ = err.flush();
+            Ok(())
+        };
+
+        let rollback_and_err = |prev_gen_path: &str,
+                                reason: &str,
+                                code: i32,
+                                has_claim: bool,
+                                armed: &mut bool,
+                                runner: &mut dyn CommandRunner,
+                                out: &mut dyn Write,
+                                err: &mut dyn Write|
+         -> ExecOutcome {
+            if effective_backend == "onix" {
                 if has_claim && !args.no_pause {
                     let _ = claims_client.report_status(
                         host,
@@ -1243,107 +1268,121 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
                         Some(prev_gen_path),
                         false,
                         false,
-                        Some(&format!("{reason}; rolled back")),
+                        Some(reason),
                     );
                 }
-                let _ = writeln!(
-                    err,
-                    "ROLLBACK on {host}: {reason}; rolling back to {prev_gen_path}"
-                );
-                let _ = err.flush();
-                let rb_res = run_ssh_script(
-                    runner,
-                    ssh_dest,
-                    &build_rollback_script(prev_gen_path),
-                    Some((out, err)),
-                );
-                if rb_res.code != 0 {
-                    if *armed {
-                        let unit = rollback_unit_name(&deploy_id);
-                        let _ = writeln!(
-                            err,
-                            "WARNING: dead-man rollback timer {unit}.timer remains armed on {host} as fallback to {prev_gen_path}"
-                        );
-                        let _ = err.flush();
-                    }
-                    return ExecOutcome::DeployErr(DeployError::new(
-                        format!(
-                            "{reason} AND rollback to {prev_gen_path} failed on {host} (exit {})",
-                            rb_res.code
-                        ),
-                        rb_res.code,
-                    ));
-                }
-                let _ = disarm_rollback_timer(armed, false, runner, out, err);
-                ExecOutcome::DeployErr(DeployError::new(
-                    format!("{reason} on {host}; rolled back to {prev_gen_path}"),
+                return ExecOutcome::DeployErr(DeployError::new(
+                    format!(
+                        "{reason} on {host} (OnixOS host; recover via OnixOS generation rollback, prev_gen={prev_gen_path})"
+                    ),
                     if code == 0 { 1 } else { code },
-                ))
-            };
-
-        let run_microvm_gate =
-            |closure_path: Option<&str>,
-             runner: &mut dyn CommandRunner,
-             out: &mut dyn Write,
-             err: &mut dyn Write|
-             -> Result<(), ExecOutcome> {
-                check_sig(trap)?;
-                let gate_cmd = if args.microvm_gate {
-                    let Some(kbin) = kiln_resolved else {
-                        return Err(ExecOutcome::DeployErr(DeployError::new(
-                            "--microvm-gate requested, but 'kiln' was not resolved",
-                            2,
-                        )));
-                    };
-                    let Some(cp) = closure_path else {
-                        return Err(ExecOutcome::DeployErr(DeployError::new(
-                            "--microvm-gate requires a built NixOS closure path (use --backend raw)",
-                            2,
-                        )));
-                    };
-                    build_kiln_microvm_gate_cmd(kbin, host, cp)
-                } else if let Some(ref tmpl) = args.microvm_gate_cmd {
-                    build_microvm_gate_cmd(tmpl, host, closure_path)
-                        .map_err(ExecOutcome::DeployErr)?
-                } else {
-                    return Ok(());
-                };
-                let gate_res = runner.run(&gate_cmd, None);
-                if !gate_res.stdout.is_empty() {
-                    let _ = out.write_all(gate_res.stdout.as_bytes());
-                    let _ = out.flush();
-                }
-                if !gate_res.stderr.is_empty() {
-                    let _ = err.write_all(gate_res.stderr.as_bytes());
+                ));
+            }
+            if has_claim && !args.no_pause {
+                let _ = claims_client.report_status(
+                    host,
+                    None,
+                    Some(prev_gen_path),
+                    false,
+                    false,
+                    Some(&format!("{reason}; rolled back")),
+                );
+            }
+            let _ = writeln!(
+                err,
+                "ROLLBACK on {host}: {reason}; rolling back to {prev_gen_path}"
+            );
+            let _ = err.flush();
+            let rb_res = run_ssh_script(
+                runner,
+                ssh_dest,
+                &build_rollback_script(prev_gen_path),
+                Some((out, err)),
+            );
+            if rb_res.code != 0 {
+                if *armed {
+                    let unit = rollback_unit_name(&deploy_id);
+                    let _ = writeln!(
+                        err,
+                        "WARNING: dead-man rollback timer {unit}.timer remains armed on {host} as fallback to {prev_gen_path}"
+                    );
                     let _ = err.flush();
                 }
-                check_sig(trap)?;
-                if gate_res.code != 0 {
-                    return Err(ExecOutcome::DeployErr(DeployError::new(
-                        format!("microvm gate failed for {host} (exit {})", gate_res.code),
-                        gate_res.code,
-                    )));
-                }
-                let _ = writeln!(out, "MICROVM_GATE_PASSED {host}");
-                let _ = out.flush();
-                Ok(())
-            };
+                return ExecOutcome::DeployErr(DeployError::new(
+                    format!(
+                        "{reason} AND rollback to {prev_gen_path} failed on {host} (exit {})",
+                        rb_res.code
+                    ),
+                    rb_res.code,
+                ));
+            }
+            let _ = disarm_rollback_timer(armed, false, runner, out, err);
+            ExecOutcome::DeployErr(DeployError::new(
+                format!("{reason} on {host}; rolled back to {prev_gen_path}"),
+                if code == 0 { 1 } else { code },
+            ))
+        };
 
-        let assert_fence_before_switch =
-            |claim_handle: &Option<ClaimHandle>,
-             renewer: &Option<ClaimRenewer>|
-             -> Result<(), ExecOutcome> {
-                if !args.require_fence {
-                    return Ok(());
-                }
-                let active = renewer
-                    .as_ref()
-                    .map(ClaimRenewer::current_handle)
-                    .or_else(|| claim_handle.clone());
-                let stopped = renewer.as_ref().and_then(ClaimRenewer::stopped_reason);
-                validate_fence_for_host(active.as_ref(), host, stopped.as_deref())
-                    .map_err(ExecOutcome::DeployErr)
+        let run_microvm_gate = |closure_path: Option<&str>,
+                                runner: &mut dyn CommandRunner,
+                                out: &mut dyn Write,
+                                err: &mut dyn Write|
+         -> Result<(), ExecOutcome> {
+            check_sig(trap)?;
+            let gate_cmd = if args.microvm_gate {
+                let Some(kbin) = kiln_resolved else {
+                    return Err(ExecOutcome::DeployErr(DeployError::new(
+                        "--microvm-gate requested, but 'kiln' was not resolved",
+                        2,
+                    )));
+                };
+                let Some(cp) = closure_path else {
+                    return Err(ExecOutcome::DeployErr(DeployError::new(
+                        "--microvm-gate requires a built NixOS closure path (use --backend raw)",
+                        2,
+                    )));
+                };
+                build_kiln_microvm_gate_cmd(kbin, host, cp)
+            } else if let Some(ref tmpl) = args.microvm_gate_cmd {
+                build_microvm_gate_cmd(tmpl, host, closure_path).map_err(ExecOutcome::DeployErr)?
+            } else {
+                return Ok(());
             };
+            let gate_res = runner.run(&gate_cmd, None);
+            if !gate_res.stdout.is_empty() {
+                let _ = out.write_all(gate_res.stdout.as_bytes());
+                let _ = out.flush();
+            }
+            if !gate_res.stderr.is_empty() {
+                let _ = err.write_all(gate_res.stderr.as_bytes());
+                let _ = err.flush();
+            }
+            check_sig(trap)?;
+            if gate_res.code != 0 {
+                return Err(ExecOutcome::DeployErr(DeployError::new(
+                    format!("microvm gate failed for {host} (exit {})", gate_res.code),
+                    gate_res.code,
+                )));
+            }
+            let _ = writeln!(out, "MICROVM_GATE_PASSED {host}");
+            let _ = out.flush();
+            Ok(())
+        };
+
+        let assert_fence_before_switch = |claim_handle: &Option<ClaimHandle>,
+                                          renewer: &Option<ClaimRenewer>|
+         -> Result<(), ExecOutcome> {
+            if !args.require_fence {
+                return Ok(());
+            }
+            let active = renewer
+                .as_ref()
+                .map(ClaimRenewer::current_handle)
+                .or_else(|| claim_handle.clone());
+            let stopped = renewer.as_ref().and_then(ClaimRenewer::stopped_reason);
+            validate_fence_for_host(active.as_ref(), host, stopped.as_deref())
+                .map_err(ExecOutcome::DeployErr)
+        };
 
         let (prev_gen, pre_failed) = if effective_backend == "onix" {
             let Some(ocmd) = onix_cmd else {
@@ -1537,10 +1576,7 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
                         )));
                     }
                     return Err(ExecOutcome::DeployErr(DeployError::new(
-                        format!(
-                            "nix copy to {ssh_dest} failed (exit {})",
-                            copy_res.code
-                        ),
+                        format!("nix copy to {ssh_dest} failed (exit {})", copy_res.code),
                         copy_res.code,
                     )));
                 }
@@ -1697,7 +1733,10 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
                         Some(&prev_gen),
                         false,
                         false,
-                        Some(&format!("smoke failed (exit {}); rolled back", smoke_res.code)),
+                        Some(&format!(
+                            "smoke failed (exit {}); rolled back",
+                            smoke_res.code
+                        )),
                     );
                 }
                 let _ = writeln!(
@@ -1886,7 +1925,6 @@ pub fn main_entry() -> ExitCode {
     let code = run_with_env(&args, &mut runner, &mut stdout, &mut stderr, &denv);
     ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1))
 }
-
 
 #[cfg(test)]
 #[path = "deploy_tests.rs"]

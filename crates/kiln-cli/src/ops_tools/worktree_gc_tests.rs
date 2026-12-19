@@ -137,19 +137,49 @@ fn parse_remote_repo_slug_handles_transports() {
 
 #[test]
 fn classify_worktree_enforces_exact_precedence() {
-    let (b, _) = classify_worktree(true, true, Some(false), Some(false), None);
+    let (b, _) = classify_worktree(
+        WorktreeClaimStatus::Claimed,
+        WorktreeAdminHealth::MissingOrPrunable,
+        Some(false),
+        Some(false),
+        None,
+    );
     assert_eq!(b, BUCKET_CLAIMED_SKIP);
 
-    let (b, _) = classify_worktree(false, true, None, None, None);
+    let (b, _) = classify_worktree(
+        WorktreeClaimStatus::Unclaimed,
+        WorktreeAdminHealth::MissingOrPrunable,
+        None,
+        None,
+        None,
+    );
     assert_eq!(b, BUCKET_BROKEN_ADMIN);
 
-    let (b, _) = classify_worktree(false, false, Some(false), Some(true), None);
+    let (b, _) = classify_worktree(
+        WorktreeClaimStatus::Unclaimed,
+        WorktreeAdminHealth::Healthy,
+        Some(false),
+        Some(true),
+        None,
+    );
     assert_eq!(b, BUCKET_STALE_DIRTY);
 
-    let (b, _) = classify_worktree(false, false, Some(true), Some(false), None);
+    let (b, _) = classify_worktree(
+        WorktreeClaimStatus::Unclaimed,
+        WorktreeAdminHealth::Healthy,
+        Some(true),
+        Some(false),
+        None,
+    );
     assert_eq!(b, BUCKET_UNPUSHED);
 
-    let (b, _) = classify_worktree(false, false, Some(true), Some(true), None);
+    let (b, _) = classify_worktree(
+        WorktreeClaimStatus::Unclaimed,
+        WorktreeAdminHealth::Healthy,
+        Some(true),
+        Some(true),
+        None,
+    );
     assert_eq!(b, BUCKET_SAFE_PRUNE);
 }
 
@@ -462,7 +492,10 @@ fn new_subcommand_accepts_double_dash_separator_end_to_end() -> Result<(), Strin
     assert_eq!(rc, 0, "stderr: {}", String::from_utf8_lossy(&err));
     let payload: Value =
         serde_json::from_slice(&out).map_err(|e| format!("parse json output: {e}"))?;
-    assert_eq!(payload.get("status").and_then(Value::as_str), Some("created"));
+    assert_eq!(
+        payload.get("status").and_then(Value::as_str),
+        Some("created")
+    );
     assert_eq!(
         payload.get("base_ref").and_then(Value::as_str),
         Some("origin/main")
@@ -471,7 +504,10 @@ fn new_subcommand_accepts_double_dash_separator_end_to_end() -> Result<(), Strin
         payload.get("rust_cache_status").and_then(Value::as_str),
         Some("skipped_not_rust_repo")
     );
-    let expected = wt_root.join("OnixResearch").join("kiln").join("dash-sep-wt");
+    let expected = wt_root
+        .join("OnixResearch")
+        .join("kiln")
+        .join("dash-sep-wt");
     assert!(expected.join(".git").is_file());
     Ok(())
 }
@@ -529,7 +565,10 @@ fn new_rust_repo_wires_mantle_rust_cache_cleanly_and_respects_opt_out() -> Resul
         .join("demo-crate")
         .join("with-cache");
     let cargo_cfg = wt_path.join(".cargo").join("config.toml");
-    assert!(cargo_cfg.is_file(), "expected .cargo/config.toml to be written");
+    assert!(
+        cargo_cfg.is_file(),
+        "expected .cargo/config.toml to be written"
+    );
 
     let cfg_text = fs::read_to_string(&cargo_cfg).map_err(|e| format!("read cargo config: {e}"))?;
     assert!(cfg_text.contains("[build]"));
@@ -649,7 +688,9 @@ fn new_rust_repo_wires_mantle_rust_cache_cleanly_and_respects_opt_out() -> Resul
         Some("disabled_by_flag")
     );
     assert_eq!(
-        payload_no.pointer("/rust_cache/enabled").and_then(Value::as_bool),
+        payload_no
+            .pointer("/rust_cache/enabled")
+            .and_then(Value::as_bool),
         Some(false)
     );
     let no_cache_wt = wt_root
@@ -710,7 +751,10 @@ fn new_rust_repo_preserves_existing_cargo_config_and_emits_env_hints() -> Result
         .join("keep-cfg-json");
     let preserved = fs::read_to_string(wt_json.join(".cargo").join("config.toml"))
         .map_err(|e| format!("read preserved config: {e}"))?;
-    assert_eq!(preserved, tracked_cfg, "tracked .cargo/config.toml must not be overwritten");
+    assert_eq!(
+        preserved, tracked_cfg,
+        "tracked .cargo/config.toml must not be overwritten"
+    );
     assert!(git_ok(&wt_json, &["status", "--porcelain=v1", "-uall"])?.is_empty());
 
     let payload: Value =
@@ -720,7 +764,9 @@ fn new_rust_repo_preserves_existing_cargo_config_and_emits_env_hints() -> Result
         Some("skipped_existing_cargo_config")
     );
     assert_eq!(
-        payload.pointer("/rust_cache/enabled").and_then(Value::as_bool),
+        payload
+            .pointer("/rust_cache/enabled")
+            .and_then(Value::as_bool),
         Some(false)
     );
     assert_eq!(
@@ -840,7 +886,7 @@ fn detect_rust_cache_prefers_kiln_then_socket_then_sock_and_requires_policy() ->
         .map_err(|e| format!("write Cargo.toml: {e}"))?;
     let setup = configure_worktree_rust_cache_with(
         &wt_dir,
-        false,
+        RustCacheMode::AutoConfigure,
         |k| match k {
             "MANTLE_RUST_CACHE_SOCKET" => Some(sock_a.as_os_str().to_owned()),
             "MANTLE_RUST_CACHE_POLICY" => Some(missing.as_os_str().to_owned()),
@@ -903,8 +949,12 @@ fn rust_cache_refuses_symlinks_escapes_toml_controls_and_rejects_extra_positiona
     std::os::unix::fs::symlink(&external_dir, wt_sym_dir.join(".cargo"))
         .map_err(|e| format!("symlink .cargo: {e}"))?;
 
-    let setup_sym =
-        configure_worktree_rust_cache_with(&wt_sym_dir, false, env_lookup, which_lookup);
+    let setup_sym = configure_worktree_rust_cache_with(
+        &wt_sym_dir,
+        RustCacheMode::AutoConfigure,
+        env_lookup,
+        which_lookup,
+    );
     assert!(!setup_sym.enabled);
     assert_eq!(setup_sym.status, "skipped_unsafe_cargo_dir");
     assert!(!external_dir.join("config.toml").exists());
@@ -934,8 +984,12 @@ fn rust_cache_refuses_symlinks_escapes_toml_controls_and_rejects_extra_positiona
     )
     .map_err(|e| format!("symlink broken config: {e}"))?;
 
-    let setup_broken =
-        configure_worktree_rust_cache_with(&wt_broken, false, env_lookup, which_lookup);
+    let setup_broken = configure_worktree_rust_cache_with(
+        &wt_broken,
+        RustCacheMode::AutoConfigure,
+        env_lookup,
+        which_lookup,
+    );
     assert!(!setup_broken.enabled);
     assert_eq!(setup_broken.status, "skipped_existing_cargo_config");
     assert_eq!(
@@ -946,7 +1000,10 @@ fn rust_cache_refuses_symlinks_escapes_toml_controls_and_rejects_extra_positiona
 
     // 3. TOML basic string escaping covers all ASCII control chars (0x00..=0x1F, 0x7F).
     let escaped = format_toml_basic_string("a\x00b\x07c\x08d\x0Ce\x1Bf\x7Fg\"\\");
-    assert_eq!(escaped, "\"a\\u0000b\\u0007c\\bd\\fe\\u001Bf\\u007Fg\\\"\\\\\"");
+    assert_eq!(
+        escaped,
+        "\"a\\u0000b\\u0007c\\bd\\fe\\u001Bf\\u007Fg\\\"\\\\\""
+    );
 
     // 4. Extra trailing positional arguments in `new` are rejected.
     let mut out_extra = Vec::new();
