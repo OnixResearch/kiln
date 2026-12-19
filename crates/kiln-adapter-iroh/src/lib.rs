@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod aspen_world_bridge;
 pub mod fleet_state_sync;
 pub(crate) mod framed_wire;
 pub mod memo_archive;
@@ -20,6 +21,29 @@ mod transport;
 pub mod tree_cache;
 pub mod verify_dispatch;
 
+pub use aspen_world_bridge::{
+    ASPEN_QEMU_ALL_11_GATES_MASK, AspenBridgeError, AspenQemuGateReceiptWire,
+    AspenWorldPromotionWireBundle, BOOT_BLESS_POLICY_SCHEMA, CANONICAL_FLEET_NAMESPACES,
+    DEFAULT_VAULT_IROH_PORT, EXPECTED_KEXEC_WATCHDOG_SEC, EXPECTED_REBOOT_WATCHDOG_SEC,
+    EXPECTED_RUNTIME_WATCHDOG_SEC, FLEET_PROMOTION_PROOF_BUNDLE_SCHEMA,
+    FLEET_PROMOTION_PROOF_DOMAIN, FLEET_WORLD_DELTA_REQUEST_DOMAIN,
+    FLEET_WORLD_DELTA_REQUEST_SCHEMA, FleetPromotionProofBundle, FleetWorldDeltaRequest,
+    FleetWorldEpoch, GENERATION_CONTENT_DIGEST_DOMAIN, GENERATION_PREFLIGHT_PROOF_DOMAIN,
+    GENERATION_PREFLIGHT_REPORT_SCHEMA, GENESIS_WORLD_HEAD_BLAKE3, GenerationPreflightReport,
+    LOCAL_VAULT_HTTP_ENDPOINT, MAX_CONFIG_FILE_BYTES, MAX_PROOF_BUNDLE_BYTES,
+    MAX_SIGNING_KEY_FILE_BYTES, MAX_SYSTEMD_UNIT_BYTES, MAX_SYSTEMD_UNIT_FILES,
+    PreflightCheckResult, PreflightOptions, SYSTEMD_DAG_PROOF_DOMAIN, SYSTEMD_DAG_REPORT_SCHEMA,
+    SystemdCycle, SystemdDagEdge, SystemdDagReport, VAULT_ALPN, VAULT_FAILOVER_PLAN_DOMAIN,
+    VAULT_FAILOVER_PLAN_SCHEMA, VaultEndpointKind, VaultFailoverEndpoint, VaultFailoverPlan,
+    VaultQuorumMode, compute_generation_content_blake3, compute_promotion_proof_bundle_blake3,
+    load_and_verify_promotion_proof_bundle, load_and_verify_promotion_proof_bundle_integrity_only,
+    load_ed25519_signing_key_file, parse_strict_ed25519_public_key_hex,
+    sign_promotion_proof_bundle, systemd_escape_device_path, systemd_escape_mount_path,
+    validate_direct_lan_ipv4, verify_generation_preflight,
+    verify_generation_preflight_with_options, verify_promotion_proof_bundle,
+    verify_promotion_proof_bundle_against_generation, verify_promotion_proof_bundle_integrity_only,
+    verify_systemd_unit_dag,
+};
 pub use fleet_state_sync::{
     ConvergenceAction, ConvergenceBlockReason, ConvergenceDeferReason,
     DEFAULT_KV_EXPIRY_CHECK_INTERVAL, DEFAULT_KV_EXPIRY_HORIZON, DEFAULT_MAX_FUTURE_SKEW_MS,

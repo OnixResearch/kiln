@@ -26,6 +26,7 @@ const COMMAND_HOST_QUALIFY: &str = "host-qualify";
 const COMMAND_NATIVE_GIT: &str = "native-git";
 const COMMAND_DISK_GC: &str = "disk-gc";
 const COMMAND_IROH_CONVERGE: &str = "iroh-converge";
+const COMMAND_ASPEN_WORLD: &str = "aspen-world";
 const COMMAND_QUALITY_RATCHET: &str = "quality-ratchet";
 pub(crate) const COMMAND_NATIVE_GIT_WORKER: &str = "__native-git-worker";
 const COMMAND_HELP: &str = "help";
@@ -64,6 +65,8 @@ Fleet & CI:
       plan, verify, and atomically stage a Nix-free Mantle service bundle deployment
   iroh-converge <plan|inspect-disk> [options]
       evaluate signed zero-SSH Iroh fleet convergence plans and pre-ENOSPC disk headroom
+  aspen-world <verify-dag|verify-proof|vault-plan> [options]
+      verify systemd unit DAG deadlocks, generation preflight proof bundles, and direct-LAN Vault failover plans
 
 Verification & Core:
   demo
@@ -253,6 +256,14 @@ fn run_cli(
         COMMAND_NATIVE_GIT => nativegit::supervise(arguments, context),
         COMMAND_DISK_GC => run_disk_gc(arguments),
         COMMAND_IROH_CONVERGE => run_iroh_converge(arguments),
+        COMMAND_ASPEN_WORLD => {
+            let outcome = onix_kiln_cli::ops_tools::aspen_world_cmd::execute(arguments);
+            std::process::exit(emit_cli_outcome(
+                outcome.stdout,
+                outcome.stderr,
+                outcome.exit_code,
+            ));
+        }
         COMMAND_QUALITY_RATCHET => {
             let outcome = execute_quality_ratchet(arguments);
             std::process::exit(emit_cli_outcome(
