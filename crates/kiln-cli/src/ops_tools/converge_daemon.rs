@@ -76,6 +76,12 @@ pub const CONVERGE_DAEMON_REPORT_SCHEMA: &str = "kiln.iroh-converge-daemon.v1";
 pub const DEFAULT_GC_LOCK_PATH: &str = "/nix/var/onixos/gc.lock";
 /// Default NixOS system profile path updated before detached activation.
 pub const DEFAULT_SYSTEM_PROFILE_PATH: &str = "/nix/var/nix/profiles/system";
+/// Default NixOS system profiles directory used by [`ProfileSwitchBackend::NativeAtomicSymlink`].
+pub const DEFAULT_SYSTEM_PROFILES_DIR: &str = "/nix/var/nix/profiles";
+/// Default NixOS system profile name inside [`DEFAULT_SYSTEM_PROFILES_DIR`].
+pub const DEFAULT_SYSTEM_PROFILE_NAME: &str = "system";
+/// Default Nix store root directory on disk.
+pub const DEFAULT_NIX_STORE_DIR: &str = "/nix/store";
 /// Default symlink-safe pending-switch marker persisted before arming the dead-man rollback timer.
 pub const DEFAULT_PENDING_SWITCH_PATH: &str = "/var/lib/onixos-converged/pending-switch.json";
 
@@ -123,9 +129,12 @@ const MAX_CMD_CAPTURE_BYTES: usize = 256 * 1024;
 const MAX_COLLECTED_FAILED_UNITS_USIZE: usize = 128;
 const BLAKE3_HEX_LEN: usize = 64;
 const MAX_URI_BYTES: usize = 1_024;
+const MAX_PROFILE_NAME_BYTES: usize = 64;
+const MAX_PROFILE_DIR_ENTRIES: usize = 4_096;
 const DEADMAN_ROLLBACK_UNIT: &str = "onixos-converged-rollback-deadman";
 
 static WATERMARK_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static PROFILE_SWAP_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Fail-closed error type for the live pull-based convergence daemon.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -266,6 +275,108 @@ pub enum RaftQuorumPolicy {
 pub enum ReceiptEnforcement {
     Required { max_receipt_bytes: u64 },
     Optional,
+}
+
+/// Typed store-closure fetch backend for [`SystemConvergeHostPort`] (no raw `bool` flags).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "backend", rename_all = "snake_case")]
+pub enum ClosureFetchBackend {
+    /// Native Bao-verified `mantle-iroh-mesh` closure fetch (zero Nix daemon required).
+    MantleIrohMesh {
+        mantle_bin: PathBuf,
+        fleet_config: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_endpoint: Option<String>,
+    },
+    /// Legacy verified `nix copy --from` fallback (never passes `--no-check-sigs`).
+    NixCopy { source_uri: String },
+}
+
+impl ClosureFetchBackend {
+    /// Validate backend executable/config/peer parameters fail-closed.
+    ///
+    /// # Errors
+    /// Returns [`ConvergeDaemonError`] on invalid paths, peer keys, or source URIs.
+    pub fn validate(&self) -> Result<(), ConvergeDaemonError> {
+        match self {
+            Self::MantleIrohMesh {
+                mantle_bin,
+                fleet_config,
+                peer_endpoint,
+            } => {
+                validate_safe_path_argument(mantle_bin, "mantle_bin")?;
+                validate_safe_path_argument(fleet_config, "fleet_config")?;
+                if let Some(peer_ep) = peer_endpoint {
+                    let _vk = parse_ed25519_public_key_hex(peer_ep, "peer_endpoint")?;
+                }
+                Ok(())
+            }
+            Self::NixCopy { source_uri } => validate_nix_copy_source_uri(source_uri),
+        }
+    }
+}
+
+/// Typed system profile switch backend for [`SystemConvergeHostPort`] (no raw `bool` flags).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "backend", rename_all = "snake_case")]
+pub enum ProfileSwitchBackend {
+    /// Pure zero-Nix atomic symlink swap (`<profile>-<N>-link` + atomic rename onto `<profile>`).
+    NativeAtomicSymlink {
+        profile_dir: PathBuf,
+        profile_name: String,
+    },
+    /// Legacy `nix-env -p <profile_path> --set <store_path>` profile mutation.
+    NixEnvProfile {
+        nix_env_bin: PathBuf,
+        profile_path: PathBuf,
+    },
+}
+
+impl ProfileSwitchBackend {
+    /// Construct the default pure zero-Nix [`ProfileSwitchBackend::NativeAtomicSymlink`].
+    #[must_use]
+    pub fn default_native() -> Self {
+        Self::NativeAtomicSymlink {
+            profile_dir: PathBuf::from(DEFAULT_SYSTEM_PROFILES_DIR),
+            profile_name: DEFAULT_SYSTEM_PROFILE_NAME.to_owned(),
+        }
+    }
+
+    /// Validate profile switch backend parameters fail-closed.
+    ///
+    /// # Errors
+    /// Returns [`ConvergeDaemonError`] on invalid profile names or paths.
+    pub fn validate(&self) -> Result<(), ConvergeDaemonError> {
+        match self {
+            Self::NativeAtomicSymlink {
+                profile_dir,
+                profile_name,
+            } => {
+                validate_safe_path_argument(profile_dir, "profile_dir")?;
+                validate_profile_name(profile_name)
+            }
+            Self::NixEnvProfile {
+                nix_env_bin,
+                profile_path,
+            } => {
+                validate_safe_path_argument(nix_env_bin, "nix_env_bin")?;
+                validate_safe_path_argument(profile_path, "profile_path")
+            }
+        }
+    }
+}
+
+/// Result of an atomic zero-Nix profile generation swap or rollback.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProfileGenerationSwap {
+    pub profile_dir: PathBuf,
+    pub profile_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_gen_num: Option<u64>,
+    pub new_gen_num: u64,
+    pub new_gen_link_path: PathBuf,
+    pub profile_link_path: PathBuf,
+    pub target_gen_store_path: String,
 }
 
 /// RAII guard holding an exclusive `flock` on the host's GC lock file (`/nix/var/onixos/gc.lock`)
@@ -1817,6 +1928,588 @@ pub fn validate_nix_copy_source_uri(uri: &str) -> Result<(), ConvergeDaemonError
     Ok(())
 }
 
+fn validate_safe_path_argument(path: &Path, field: &str) -> Result<(), ConvergeDaemonError> {
+    let raw = path.to_string_lossy();
+    if raw.is_empty()
+        || raw.len() > MAX_URI_BYTES
+        || raw.starts_with('-')
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(ConvergeDaemonError::InvalidConfig {
+            reason: format!(
+                "invalid {field} '{}': must be non-empty, <= {MAX_URI_BYTES} bytes, not start with '-', and contain no whitespace or control characters",
+                path.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Validate a NixOS profile name (e.g. `"system"`) fail-closed against traversal, flags, or controls.
+///
+/// # Errors
+/// Returns [`ConvergeDaemonError::InvalidConfig`] if `profile_name` is invalid.
+pub fn validate_profile_name(profile_name: &str) -> Result<(), ConvergeDaemonError> {
+    if profile_name.is_empty()
+        || profile_name.len() > MAX_PROFILE_NAME_BYTES
+        || profile_name.starts_with('-')
+        || profile_name.starts_with('.')
+        || profile_name.contains("..")
+        || !profile_name
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'-' | b'_' | b'.'))
+    {
+        return Err(ConvergeDaemonError::InvalidConfig {
+            reason: format!(
+                "invalid profile_name '{profile_name}': must be 1..={MAX_PROFILE_NAME_BYTES} chars of [A-Za-z0-9._-], not starting with '-' or '.', and contain no '..'"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Parse a strict `<profile_name>-<N>-link` entry name where `<N>` is a positive canonical decimal integer.
+#[must_use]
+pub fn parse_profile_generation_link_name(profile_name: &str, entry_name: &str) -> Option<u64> {
+    let prefix = format!("{profile_name}-");
+    let rest = entry_name.strip_prefix(&prefix)?;
+    let digits = rest.strip_suffix("-link")?;
+    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok().filter(|n| *n > 0)
+}
+
+/// Resolve a validated `/nix/store/<32char>-<name>` path under `store_root` fail-closed.
+///
+/// # Errors
+/// Returns [`ConvergeDaemonError`] if `gen_store_path` is not a valid canonical Nix store path.
+pub fn resolve_store_path_on_disk(
+    store_root: &Path,
+    gen_store_path: &str,
+) -> Result<PathBuf, ConvergeDaemonError> {
+    validate_nix_store_path(gen_store_path, "gen_store_path")?;
+    let Some(leaf) = gen_store_path.strip_prefix("/nix/store/") else {
+        return Err(ConvergeDaemonError::InvalidConfig {
+            reason: format!("generation store path '{gen_store_path}' missing /nix/store/ prefix"),
+        });
+    };
+    Ok(store_root.join(leaf))
+}
+
+fn ensure_non_symlink_profile_dir(
+    profile_dir: &Path,
+    stage: &str,
+) -> Result<PathBuf, ConvergeDaemonError> {
+    let meta = fs::symlink_metadata(profile_dir).map_err(|err| ConvergeDaemonError::Io {
+        path: profile_dir.display().to_string(),
+        detail: err.to_string(),
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(ConvergeDaemonError::HostPort {
+            stage: stage.to_owned(),
+            detail: format!(
+                "refusing symlink or non-directory profile_dir '{}'",
+                profile_dir.display()
+            ),
+        });
+    }
+    if profile_dir.is_absolute() {
+        Ok(profile_dir.to_path_buf())
+    } else {
+        let cwd = std::env::current_dir().map_err(|err| ConvergeDaemonError::Io {
+            path: profile_dir.display().to_string(),
+            detail: err.to_string(),
+        })?;
+        Ok(cwd.join(profile_dir))
+    }
+}
+
+fn create_symlink_atomic(
+    abs_dir: &Path,
+    target: &str,
+    dest_path: &Path,
+    stage: &str,
+    timeout_ms: u64,
+) -> Result<(), ConvergeDaemonError> {
+    let ln_bin = resolve_executable_path("ln").ok_or_else(|| ConvergeDaemonError::HostPort {
+        stage: stage.to_owned(),
+        detail: "required executable 'ln' not found on PATH".to_owned(),
+    })?;
+    let dest_name = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| ConvergeDaemonError::InvalidConfig {
+            reason: format!("invalid symlink destination '{}'", dest_path.display()),
+        })?;
+    let nonce = PROFILE_SWAP_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = abs_dir.join(format!(".{dest_name}.tmp.{}.{nonce}", std::process::id()));
+    let tmp_str = tmp_path.to_string_lossy().into_owned();
+
+    let limits = ExecutionLimits {
+        timeout_ms: timeout_ms.max(1_000),
+        stdin_max_bytes: 4_096,
+        stdout_max_bytes: MAX_CMD_CAPTURE_BYTES,
+        stderr_max_bytes: MAX_CMD_CAPTURE_BYTES,
+        poll_interval_ms: 25,
+        teardown_timeout_ms: 5_000,
+    };
+    let outcome_policy = OutcomePolicy::new(vec![0], true, true).map_err(|err| {
+        ConvergeDaemonError::InvalidConfig {
+            reason: format!("invalid bounded-exec outcome policy: {err:?}"),
+        }
+    })?;
+    let output = bounded_exec::run(RunRequest {
+        command: CommandSpec {
+            program: ln_bin,
+            args: vec![
+                OsString::from("-s"),
+                OsString::from("--"),
+                OsString::from(target),
+                OsString::from(&tmp_str),
+            ],
+            current_dir: PathBuf::from("/"),
+            environment_mode: EnvironmentMode::Inherit,
+            environment: Vec::new(),
+            input: Input::Null,
+        },
+        limits,
+        termination_scope: TerminationScope::ProcessGroup,
+        outcome_policy,
+    })
+    .map_err(|err| ConvergeDaemonError::HostPort {
+        stage: stage.to_owned(),
+        detail: format!("failed to run 'ln -s' for '{}': {err}", dest_path.display()),
+    })?;
+
+    match output.disposition {
+        Disposition::Succeeded => {}
+        Disposition::TimedOut => {
+            if let Err(rm_err) = fs::remove_file(&tmp_path)
+                && rm_err.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!(
+                    "onixos-converged: warning: failed to remove timed-out tmp link '{}': {rm_err}",
+                    tmp_path.display()
+                );
+            }
+            return Err(ConvergeDaemonError::Timeout {
+                operation: format!("{stage}:ln"),
+                timeout_ms,
+            });
+        }
+        Disposition::ExitFailed | Disposition::Cancelled | Disposition::OutputLimitExceeded(_) => {
+            if let Err(rm_err) = fs::remove_file(&tmp_path)
+                && rm_err.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!(
+                    "onixos-converged: warning: failed to remove failed tmp link '{}': {rm_err}",
+                    tmp_path.display()
+                );
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr.bytes);
+            return Err(ConvergeDaemonError::HostPort {
+                stage: stage.to_owned(),
+                detail: format!(
+                    "'ln -s' failed (exit={:?}): {}",
+                    output.exit_code,
+                    stderr.trim()
+                ),
+            });
+        }
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, dest_path) {
+        if let Err(rm_err) = fs::remove_file(&tmp_path) {
+            eprintln!(
+                "onixos-converged: warning: failed to remove tmp link '{}' after rename error: {rm_err}",
+                tmp_path.display()
+            );
+        }
+        return Err(ConvergeDaemonError::Io {
+            path: dest_path.display().to_string(),
+            detail: err.to_string(),
+        });
+    }
+
+    if let Ok(dir_handle) = File::open(abs_dir)
+        && let Err(err) = dir_handle.sync_all()
+    {
+        return Err(ConvergeDaemonError::Io {
+            path: abs_dir.display().to_string(),
+            detail: format!("failed to fsync profile directory: {err}"),
+        });
+    }
+    Ok(())
+}
+
+fn read_active_profile_generation_num(
+    profile_dir: &Path,
+    profile_name: &str,
+    stage: &str,
+) -> Result<Option<u64>, ConvergeDaemonError> {
+    let profile_link_path = profile_dir.join(profile_name);
+    let meta = match fs::symlink_metadata(&profile_link_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(ConvergeDaemonError::Io {
+                path: profile_link_path.display().to_string(),
+                detail: err.to_string(),
+            });
+        }
+    };
+    if !meta.file_type().is_symlink() {
+        return Err(ConvergeDaemonError::HostPort {
+            stage: stage.to_owned(),
+            detail: format!(
+                "refusing non-symlink profile path '{}'",
+                profile_link_path.display()
+            ),
+        });
+    }
+    let link_target = fs::read_link(&profile_link_path).map_err(|err| ConvergeDaemonError::Io {
+        path: profile_link_path.display().to_string(),
+        detail: err.to_string(),
+    })?;
+    let Some(target_name) = link_target.file_name().and_then(|n| n.to_str()) else {
+        return Ok(None);
+    };
+    Ok(parse_profile_generation_link_name(
+        profile_name,
+        target_name,
+    ))
+}
+
+fn find_profile_generation_num_for_store_path(
+    profile_dir: &Path,
+    profile_name: &str,
+    store_path: &str,
+) -> Result<Option<u64>, ConvergeDaemonError> {
+    validate_profile_name(profile_name)?;
+    validate_nix_store_path(store_path, "store_path")?;
+    let abs_dir = ensure_non_symlink_profile_dir(profile_dir, "find_profile_generation")?;
+    let mut best_num: Option<u64> = None;
+    let mut entry_count: usize = 0;
+
+    let read_dir = fs::read_dir(&abs_dir).map_err(|err| ConvergeDaemonError::Io {
+        path: abs_dir.display().to_string(),
+        detail: err.to_string(),
+    })?;
+    for entry_res in read_dir {
+        entry_count = entry_count.saturating_add(1);
+        if entry_count > MAX_PROFILE_DIR_ENTRIES {
+            let max_u64 = u64::try_from(MAX_PROFILE_DIR_ENTRIES).map_err(|_| {
+                ConvergeDaemonError::InvalidConfig {
+                    reason: "MAX_PROFILE_DIR_ENTRIES overflow".to_owned(),
+                }
+            })?;
+            return Err(ConvergeDaemonError::InputTooLarge {
+                len: max_u64.saturating_add(1),
+                max: max_u64,
+            });
+        }
+        let entry = entry_res.map_err(|err| ConvergeDaemonError::Io {
+            path: abs_dir.display().to_string(),
+            detail: err.to_string(),
+        })?;
+        let Some(name_str) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(gen_num) = parse_profile_generation_link_name(profile_name, &name_str) else {
+            continue;
+        };
+        let entry_path = entry.path();
+        let meta = fs::symlink_metadata(&entry_path).map_err(|err| ConvergeDaemonError::Io {
+            path: entry_path.display().to_string(),
+            detail: err.to_string(),
+        })?;
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        let target = fs::read_link(&entry_path).map_err(|err| ConvergeDaemonError::Io {
+            path: entry_path.display().to_string(),
+            detail: err.to_string(),
+        })?;
+        if target.to_string_lossy() == store_path {
+            best_num = Some(best_num.map_or(gen_num, |prev| prev.max(gen_num)));
+        }
+    }
+    Ok(best_num)
+}
+
+/// Pure zero-Nix atomic profile generation swap against `/nix/store`.
+///
+/// Scans `profile_dir` (bounded to 4,096 entries) for `<profile_name>-<N>-link` symlinks,
+/// computes `next_gen = max_n.checked_add(1)`, validates `target_gen_store_path` via
+/// [`validate_nix_store_path`] and confirms it exists on disk, atomically creates
+/// `<profile_name>-<next_gen>-link`, and atomically flips `<profile_name>` via temp symlink
+/// + `rename` + directory fsync (zero `std::os::unix`, zero `nix-env`!).
+///
+/// # Errors
+/// Returns [`ConvergeDaemonError`] on invalid profile name/store path, symlinked `profile_dir`,
+/// non-symlink profile collision, missing store target, or I/O error.
+pub fn switch_profile_generation_atomic(
+    profile_dir: &Path,
+    profile_name: &str,
+    target_gen_store_path: &str,
+) -> Result<ProfileGenerationSwap, ConvergeDaemonError> {
+    switch_profile_generation_atomic_in_store(
+        profile_dir,
+        profile_name,
+        target_gen_store_path,
+        Path::new(DEFAULT_NIX_STORE_DIR),
+    )
+}
+
+/// Pure zero-Nix atomic profile generation swap validating target existence under `store_root`.
+///
+/// # Errors
+/// Returns [`ConvergeDaemonError`] on validation, symlink-safety, existence, or atomic swap failure.
+pub fn switch_profile_generation_atomic_in_store(
+    profile_dir: &Path,
+    profile_name: &str,
+    target_gen_store_path: &str,
+    store_root: &Path,
+) -> Result<ProfileGenerationSwap, ConvergeDaemonError> {
+    const STAGE: &str = "switch_profile_generation_atomic";
+    validate_profile_name(profile_name)?;
+    let abs_dir = ensure_non_symlink_profile_dir(profile_dir, STAGE)?;
+    let disk_target = resolve_store_path_on_disk(store_root, target_gen_store_path)?;
+    let target_meta =
+        fs::symlink_metadata(&disk_target).map_err(|err| ConvergeDaemonError::HostPort {
+            stage: STAGE.to_owned(),
+            detail: format!(
+                "target generation store path '{}' does not exist on disk at '{}': {err}",
+                target_gen_store_path,
+                disk_target.display()
+            ),
+        })?;
+    if target_meta.file_type().is_symlink() {
+        return Err(ConvergeDaemonError::HostPort {
+            stage: STAGE.to_owned(),
+            detail: format!(
+                "refusing symlink target generation store path '{}'",
+                disk_target.display()
+            ),
+        });
+    }
+
+    let mut max_n: Option<u64> = None;
+    let mut entry_count: usize = 0;
+    let read_dir = fs::read_dir(&abs_dir).map_err(|err| ConvergeDaemonError::Io {
+        path: abs_dir.display().to_string(),
+        detail: err.to_string(),
+    })?;
+    for entry_res in read_dir {
+        entry_count = entry_count.saturating_add(1);
+        if entry_count > MAX_PROFILE_DIR_ENTRIES {
+            let max_u64 = u64::try_from(MAX_PROFILE_DIR_ENTRIES).map_err(|_| {
+                ConvergeDaemonError::InvalidConfig {
+                    reason: "MAX_PROFILE_DIR_ENTRIES overflow".to_owned(),
+                }
+            })?;
+            return Err(ConvergeDaemonError::InputTooLarge {
+                len: max_u64.saturating_add(1),
+                max: max_u64,
+            });
+        }
+        let entry = entry_res.map_err(|err| ConvergeDaemonError::Io {
+            path: abs_dir.display().to_string(),
+            detail: err.to_string(),
+        })?;
+        let Some(name_str) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(gen_num) = parse_profile_generation_link_name(profile_name, &name_str) else {
+            continue;
+        };
+        let entry_path = entry.path();
+        let meta = fs::symlink_metadata(&entry_path).map_err(|err| ConvergeDaemonError::Io {
+            path: entry_path.display().to_string(),
+            detail: err.to_string(),
+        })?;
+        if !meta.file_type().is_symlink() {
+            return Err(ConvergeDaemonError::HostPort {
+                stage: STAGE.to_owned(),
+                detail: format!(
+                    "refusing non-symlink generation entry '{}'",
+                    entry_path.display()
+                ),
+            });
+        }
+        max_n = Some(max_n.map_or(gen_num, |prev| prev.max(gen_num)));
+    }
+
+    let prev_gen_num = read_active_profile_generation_num(&abs_dir, profile_name, STAGE)?;
+    let new_gen_num = match max_n {
+        Some(n) => n
+            .checked_add(1)
+            .ok_or_else(|| ConvergeDaemonError::InvalidConfig {
+                reason: "profile generation number overflowed u64".to_owned(),
+            })?,
+        None => 1,
+    };
+
+    let new_gen_link_name = format!("{profile_name}-{new_gen_num}-link");
+    let new_gen_link_path = abs_dir.join(&new_gen_link_name);
+    let profile_link_path = abs_dir.join(profile_name);
+
+    create_symlink_atomic(
+        &abs_dir,
+        target_gen_store_path,
+        &new_gen_link_path,
+        STAGE,
+        30_000,
+    )?;
+    create_symlink_atomic(
+        &abs_dir,
+        &new_gen_link_name,
+        &profile_link_path,
+        STAGE,
+        30_000,
+    )?;
+
+    Ok(ProfileGenerationSwap {
+        profile_dir: abs_dir,
+        profile_name: profile_name.to_owned(),
+        prev_gen_num,
+        new_gen_num,
+        new_gen_link_path,
+        profile_link_path,
+        target_gen_store_path: target_gen_store_path.to_owned(),
+    })
+}
+
+/// Pure zero-Nix atomic rollback flipping `<profile_name>` back to an existing
+/// `<profile_name>-<prev_gen_num>-link` symlink without invoking `nix-env`.
+///
+/// # Errors
+/// Returns [`ConvergeDaemonError`] on invalid profile name/gen number, missing or non-symlink
+/// target generation link, invalid target store path, or atomic rename failure.
+pub fn rollback_profile_generation_atomic(
+    profile_dir: &Path,
+    profile_name: &str,
+    prev_gen_num: u64,
+) -> Result<ProfileGenerationSwap, ConvergeDaemonError> {
+    const STAGE: &str = "rollback_profile_generation_atomic";
+    validate_profile_name(profile_name)?;
+    if prev_gen_num == 0 {
+        return Err(ConvergeDaemonError::InvalidConfig {
+            reason: "prev_gen_num must be >= 1".to_owned(),
+        });
+    }
+    let abs_dir = ensure_non_symlink_profile_dir(profile_dir, STAGE)?;
+    let target_link_name = format!("{profile_name}-{prev_gen_num}-link");
+    let target_link_path = abs_dir.join(&target_link_name);
+    let target_meta =
+        fs::symlink_metadata(&target_link_path).map_err(|err| ConvergeDaemonError::HostPort {
+            stage: STAGE.to_owned(),
+            detail: format!(
+                "rollback target link '{}' not found: {err}",
+                target_link_path.display()
+            ),
+        })?;
+    if !target_meta.file_type().is_symlink() {
+        return Err(ConvergeDaemonError::HostPort {
+            stage: STAGE.to_owned(),
+            detail: format!(
+                "refusing non-symlink rollback target '{}'",
+                target_link_path.display()
+            ),
+        });
+    }
+    let resolved_store_target =
+        fs::read_link(&target_link_path).map_err(|err| ConvergeDaemonError::Io {
+            path: target_link_path.display().to_string(),
+            detail: err.to_string(),
+        })?;
+    let target_gen_store_path = resolved_store_target.to_string_lossy().into_owned();
+    validate_nix_store_path(&target_gen_store_path, "rollback_gen_store_path")?;
+
+    let rolled_from = read_active_profile_generation_num(&abs_dir, profile_name, STAGE)?;
+    let profile_link_path = abs_dir.join(profile_name);
+    create_symlink_atomic(
+        &abs_dir,
+        &target_link_name,
+        &profile_link_path,
+        STAGE,
+        30_000,
+    )?;
+
+    Ok(ProfileGenerationSwap {
+        profile_dir: abs_dir,
+        profile_name: profile_name.to_owned(),
+        prev_gen_num: rolled_from,
+        new_gen_num: prev_gen_num,
+        new_gen_link_path: target_link_path,
+        profile_link_path,
+        target_gen_store_path,
+    })
+}
+
+fn parse_mantle_fetch_stdout_verified(
+    stdout: &str,
+    expected_store_path: &str,
+    expected_gen_blake3: &str,
+) -> Result<(), ConvergeDaemonError> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(stdout.trim()).map_err(|err| ConvergeDaemonError::HostPort {
+            stage: "fetch_store_closure.mantle_verify".to_owned(),
+            detail: format!("mantle-iroh-mesh stdout is not valid verification JSON: {err}"),
+        })?;
+    let Some(obj) = parsed.as_object() else {
+        return Err(ConvergeDaemonError::HostPort {
+            stage: "fetch_store_closure.mantle_verify".to_owned(),
+            detail: "mantle-iroh-mesh verification JSON must be a top-level object".to_owned(),
+        });
+    };
+    if let Some(verified_val) = obj.get("verified")
+        && verified_val.as_bool() != Some(true)
+    {
+        return Err(ConvergeDaemonError::HostPort {
+            stage: "fetch_store_closure.mantle_verify".to_owned(),
+            detail: "mantle-iroh-mesh reported verified != true".to_owned(),
+        });
+    }
+    if let Some(store_val) = obj.get("store_path") {
+        let Some(actual_store) = store_val.as_str() else {
+            return Err(ConvergeDaemonError::HostPort {
+                stage: "fetch_store_closure.mantle_verify".to_owned(),
+                detail: "mantle-iroh-mesh store_path field must be a string".to_owned(),
+            });
+        };
+        if actual_store != expected_store_path {
+            return Err(ConvergeDaemonError::HostPort {
+                stage: "fetch_store_closure.mantle_verify".to_owned(),
+                detail: format!(
+                    "mantle-iroh-mesh returned store_path '{actual_store}', expected '{expected_store_path}'"
+                ),
+            });
+        }
+    }
+    let actual_b3 = obj
+        .get("generation_blake3")
+        .or_else(|| obj.get("blake3"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ConvergeDaemonError::HostPort {
+            stage: "fetch_store_closure.mantle_verify".to_owned(),
+            detail: "mantle-iroh-mesh verification JSON missing 'generation_blake3'/'blake3'"
+                .to_owned(),
+        })?;
+    if actual_b3 != expected_gen_blake3 {
+        return Err(ConvergeDaemonError::HostPort {
+            stage: "fetch_store_closure.mantle_verify".to_owned(),
+            detail: format!(
+                "mantle-iroh-mesh generation_blake3 '{actual_b3}' does not match expected '{expected_gen_blake3}'"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Parse `systemctl --failed --no-legend --plain --no-pager` stdout into a bounded list of
 /// failed unit names.
 #[must_use]
@@ -1899,11 +2592,11 @@ pub fn load_local_raft_commit_index(path: &Path) -> Result<Option<u64>, Converge
 /// Real local-host adapter implementing [`ConvergeHostPort`] with:
 /// - exclusive `/nix/var/onixos/gc.lock` `flock` across fetch -> activate,
 /// - live failed-unit telemetry (`systemctl --failed`) and optional local Raft status file,
-/// - signature-verified `nix copy --from` (NO `--no-check-sigs`),
+/// - pluggable [`ClosureFetchBackend`] (native Bao-verified `mantle-iroh-mesh` OR verified `nix copy --from`),
+/// - pluggable [`ProfileSwitchBackend`] (pure zero-Nix [`ProfileSwitchBackend::NativeAtomicSymlink`] OR legacy `nix-env`),
 /// - bounded subprocess execution via `bounded-exec`,
 /// - dead-man `systemd-run --on-active` rollback timer armed BEFORE profile mutation and
 ///   disarmed ONLY after detached oneshot switch + post-switch health check succeed,
-/// - persistent boot profile update (`nix-env -p /nix/var/nix/profiles/system --set`),
 /// - detached `--service-type=oneshot` activation bounded by `TimeoutStartSec` + `RuntimeMaxSec`,
 /// - explicit `systemctl stop` of the forward switch unit before immediate rollback on failure.
 #[derive(Clone, Debug)]
@@ -1911,7 +2604,9 @@ pub struct SystemConvergeHostPort {
     pub host: String,
     pub endpoint_id: String,
     pub current_system_link: PathBuf,
-    pub system_profile_path: PathBuf,
+    pub store_root: PathBuf,
+    pub closure_fetch_backend: Option<ClosureFetchBackend>,
+    pub profile_switch_backend: ProfileSwitchBackend,
     pub gc_lock_path: PathBuf,
     pub pending_switch_path: PathBuf,
     pub root_fs_path: PathBuf,
@@ -1920,7 +2615,6 @@ pub struct SystemConvergeHostPort {
     pub max_receipt_bytes: u64,
     pub command_timeout_ms: u64,
     pub rollback_timer_secs: u64,
-    pub nix_copy_from: Option<String>,
 }
 
 impl SystemConvergeHostPort {
@@ -1937,7 +2631,7 @@ impl SystemConvergeHostPort {
             })?;
         let limits = ExecutionLimits {
             timeout_ms: self.command_timeout_ms,
-            stdin_max_bytes: 0,
+            stdin_max_bytes: 4_096,
             stdout_max_bytes: MAX_CMD_CAPTURE_BYTES,
             stderr_max_bytes: MAX_CMD_CAPTURE_BYTES,
             poll_interval_ms: 25,
@@ -2015,12 +2709,92 @@ impl SystemConvergeHostPort {
         Ok(parse_systemctl_failed_units(&stdout))
     }
 
+    fn apply_profile_switch(&self, gen_store_path: &str) -> Result<(), ConvergeDaemonError> {
+        self.profile_switch_backend.validate()?;
+        match &self.profile_switch_backend {
+            ProfileSwitchBackend::NativeAtomicSymlink {
+                profile_dir,
+                profile_name,
+            } => {
+                let _swap = switch_profile_generation_atomic_in_store(
+                    profile_dir,
+                    profile_name,
+                    gen_store_path,
+                    &self.store_root,
+                )?;
+                Ok(())
+            }
+            ProfileSwitchBackend::NixEnvProfile {
+                nix_env_bin,
+                profile_path,
+            } => {
+                let nix_env_str = nix_env_bin.to_string_lossy().into_owned();
+                let profile_str = profile_path.to_string_lossy().into_owned();
+                self.run_bounded_tool(
+                    "activate_generation.profile_set",
+                    &nix_env_str,
+                    &["-p", &profile_str, "--set", gen_store_path],
+                )
+            }
+        }
+    }
+
+    fn rollback_profile_switch(
+        &self,
+        stage: &str,
+        prev_gen_path: &str,
+        prev_gen_num: Option<u64>,
+    ) -> Result<(), ConvergeDaemonError> {
+        self.profile_switch_backend.validate()?;
+        match &self.profile_switch_backend {
+            ProfileSwitchBackend::NativeAtomicSymlink {
+                profile_dir,
+                profile_name,
+            } => {
+                let target_num = match prev_gen_num {
+                    Some(num) => Some(num),
+                    None => find_profile_generation_num_for_store_path(
+                        profile_dir,
+                        profile_name,
+                        prev_gen_path,
+                    )?,
+                };
+                if let Some(gen_num) = target_num {
+                    let _swap =
+                        rollback_profile_generation_atomic(profile_dir, profile_name, gen_num)?;
+                    Ok(())
+                } else {
+                    let _swap = switch_profile_generation_atomic_in_store(
+                        profile_dir,
+                        profile_name,
+                        prev_gen_path,
+                        &self.store_root,
+                    )?;
+                    Ok(())
+                }
+            }
+            ProfileSwitchBackend::NixEnvProfile {
+                nix_env_bin,
+                profile_path,
+            } => {
+                let nix_env_str = nix_env_bin.to_string_lossy().into_owned();
+                let profile_str = profile_path.to_string_lossy().into_owned();
+                self.run_bounded_tool(
+                    stage,
+                    &nix_env_str,
+                    &["-p", &profile_str, "--set", prev_gen_path],
+                )
+            }
+        }
+    }
+
     fn arm_deadman_rollback_timer(
         &self,
-        profile_str: &str,
         prev_gen_path: &str,
+        prev_gen_num: Option<u64>,
     ) -> Result<(), ConvergeDaemonError> {
-        let prev_switch_bin = Path::new(prev_gen_path).join("bin/switch-to-configuration");
+        let prev_disk = resolve_store_path_on_disk(&self.store_root, prev_gen_path)?;
+        let prev_switch_bin = prev_disk.join("bin/switch-to-configuration");
         if !prev_switch_bin.is_file() {
             return Err(ConvergeDaemonError::HostPort {
                 stage: "activate_generation.arm_deadman".to_owned(),
@@ -2030,11 +2804,45 @@ impl SystemConvergeHostPort {
                 ),
             });
         }
-        let nix_env_bin =
-            resolve_executable_path("nix-env").ok_or_else(|| ConvergeDaemonError::HostPort {
-                stage: "activate_generation.arm_deadman".to_owned(),
-                detail: "required executable 'nix-env' not found on PATH".to_owned(),
-            })?;
+        let exec_pre = match &self.profile_switch_backend {
+            ProfileSwitchBackend::NativeAtomicSymlink {
+                profile_dir,
+                profile_name,
+            } => {
+                let ln_bin =
+                    resolve_executable_path("ln").ok_or_else(|| ConvergeDaemonError::HostPort {
+                        stage: "activate_generation.arm_deadman".to_owned(),
+                        detail: "required executable 'ln' not found on PATH".to_owned(),
+                    })?;
+                let profile_link = profile_dir.join(profile_name);
+                let link_target = match prev_gen_num {
+                    Some(num) => format!("{profile_name}-{num}-link"),
+                    None => prev_gen_path.to_owned(),
+                };
+                format!(
+                    "--property=ExecStartPre={} -sfn -- {link_target} {}",
+                    ln_bin.display(),
+                    profile_link.display()
+                )
+            }
+            ProfileSwitchBackend::NixEnvProfile {
+                nix_env_bin,
+                profile_path,
+            } => {
+                let nix_env_str = nix_env_bin.to_string_lossy().into_owned();
+                let resolved = resolve_executable_path(&nix_env_str).ok_or_else(|| {
+                    ConvergeDaemonError::HostPort {
+                        stage: "activate_generation.arm_deadman".to_owned(),
+                        detail: format!("required executable '{nix_env_str}' not found on PATH"),
+                    }
+                })?;
+                format!(
+                    "--property=ExecStartPre={} -p {} --set {prev_gen_path}",
+                    resolved.display(),
+                    profile_path.display()
+                )
+            }
+        };
         // Clear any stale dead-man timer/service before arming.
         let timer_unit = format!("{DEADMAN_ROLLBACK_UNIT}.timer");
         let service_unit = format!("{DEADMAN_ROLLBACK_UNIT}.service");
@@ -2055,10 +2863,6 @@ impl SystemConvergeHostPort {
 
         let on_active = format!("--on-active={}s", self.rollback_timer_secs);
         let unit_arg = format!("--unit={DEADMAN_ROLLBACK_UNIT}");
-        let exec_pre = format!(
-            "--property=ExecStartPre={} -p {profile_str} --set {prev_gen_path}",
-            nix_env_bin.display()
-        );
         let prev_switch_str = prev_switch_bin.to_string_lossy().into_owned();
         self.run_bounded_tool(
             "activate_generation.arm_deadman",
@@ -2120,7 +2924,8 @@ impl SystemConvergeHostPort {
         unit_name: &str,
         gen_store_path: &str,
     ) -> Result<(), ConvergeDaemonError> {
-        let switch_bin = Path::new(gen_store_path).join("bin/switch-to-configuration");
+        let disk_gen = resolve_store_path_on_disk(&self.store_root, gen_store_path)?;
+        let switch_bin = disk_gen.join("bin/switch-to-configuration");
         if !switch_bin.is_file() {
             return Err(ConvergeDaemonError::HostPort {
                 stage: stage.to_owned(),
@@ -2170,16 +2975,16 @@ impl SystemConvergeHostPort {
 
     fn execute_immediate_rollback(
         &self,
-        profile_str: &str,
         prev_gen_path: &str,
+        prev_gen_num: Option<u64>,
         switch_unit: &str,
         rollback_unit: &str,
     ) -> String {
         self.stop_transient_switch_unit(switch_unit);
-        let rb_profile = self.run_bounded_tool(
+        let rb_profile = self.rollback_profile_switch(
             "activate_generation.rollback_profile",
-            "nix-env",
-            &["-p", profile_str, "--set", prev_gen_path],
+            prev_gen_path,
+            prev_gen_num,
         );
         let rb_switch = self.run_detached_switch(
             "activate_generation.rollback_switch",
@@ -2231,14 +3036,13 @@ impl ConvergeHostPort for SystemConvergeHostPort {
             return Ok(Some(PendingSwitchOutcome::StillSwitching { marker }));
         }
 
-        let profile_str = self.system_profile_path.to_string_lossy().into_owned();
         let short_id = marker.generation_blake3.get(..12).unwrap_or("target");
         let rollback_unit = format!("onixos-converged-rollback-{short_id}");
 
         if unit_state == "failed" {
             let note = self.execute_immediate_rollback(
-                &profile_str,
                 &marker.prev_gen_store_path,
+                None,
                 &marker.switch_unit,
                 &rollback_unit,
             );
@@ -2255,10 +3059,10 @@ impl ConvergeHostPort for SystemConvergeHostPort {
             })?;
         let current_gen = current_target.to_string_lossy().into_owned();
         if current_gen != marker.target_gen_store_path {
-            if let Err(err) = self.run_bounded_tool(
+            if let Err(err) = self.rollback_profile_switch(
                 "finalize_pending_switch.restore_profile",
-                "nix-env",
-                &["-p", &profile_str, "--set", &marker.prev_gen_store_path],
+                &marker.prev_gen_store_path,
+                None,
             ) {
                 eprintln!(
                     "onixos-converged: warning: failed to restore boot profile after aborted switch: {err}"
@@ -2281,8 +3085,8 @@ impl ConvergeHostPort for SystemConvergeHostPort {
         let failed_units = self.collect_failed_units()?;
         if !failed_units.is_empty() {
             let note = self.execute_immediate_rollback(
-                &profile_str,
                 &marker.prev_gen_store_path,
+                None,
                 &marker.switch_unit,
                 &rollback_unit,
             );
@@ -2350,31 +3154,74 @@ impl ConvergeHostPort for SystemConvergeHostPort {
         validate_nix_store_path(gen_store_path, "gen_store_path")?;
         validate_canonical_blake3_hex(gen_blake3, "gen_blake3")?;
 
-        if Path::new(gen_store_path).exists() {
+        let disk_path = resolve_store_path_on_disk(&self.store_root, gen_store_path)?;
+        if fs::metadata(&disk_path).is_ok() {
             return Ok(());
         }
-        let Some(source_uri) = &self.nix_copy_from else {
+        let Some(backend) = &self.closure_fetch_backend else {
             return Err(ConvergeDaemonError::HostPort {
                 stage: "fetch_store_closure".to_owned(),
                 detail: format!(
-                    "generation '{gen_store_path}' is not present locally and no --nix-copy-from source was configured"
+                    "generation '{gen_store_path}' is not present locally and no closure fetch backend was configured"
                 ),
             });
         };
-        validate_nix_copy_source_uri(source_uri)?;
+        backend.validate()?;
 
-        // Enforce Nix trusted-public-keys signature verification (NEVER pass --no-check-sigs).
-        self.run_bounded_tool(
-            "fetch_store_closure",
-            "nix",
-            &["copy", "--from", source_uri.as_str(), gen_store_path],
-        )?;
+        match backend {
+            ClosureFetchBackend::MantleIrohMesh {
+                mantle_bin,
+                fleet_config,
+                peer_endpoint,
+            } => {
+                if !fleet_config.is_file() {
+                    return Err(ConvergeDaemonError::HostPort {
+                        stage: "fetch_store_closure.mantle_iroh_mesh".to_owned(),
+                        detail: format!(
+                            "fleet_config '{}' does not exist or is not a file",
+                            fleet_config.display()
+                        ),
+                    });
+                }
+                let mantle_bin_str = mantle_bin.to_string_lossy().into_owned();
+                let fleet_cfg_str = fleet_config.to_string_lossy().into_owned();
+                let mut argv: Vec<&str> = vec![
+                    "fetch",
+                    "--fleet-config",
+                    &fleet_cfg_str,
+                    "--store-path",
+                    gen_store_path,
+                    "--expected-blake3",
+                    gen_blake3,
+                    "--json",
+                ];
+                if let Some(peer_ep) = peer_endpoint.as_deref() {
+                    argv.push("--peer");
+                    argv.push(peer_ep);
+                }
+                let stdout = self.run_bounded_tool_capture(
+                    "fetch_store_closure.mantle_iroh_mesh",
+                    &mantle_bin_str,
+                    &argv,
+                )?;
+                parse_mantle_fetch_stdout_verified(&stdout, gen_store_path, gen_blake3)?;
+            }
+            ClosureFetchBackend::NixCopy { source_uri } => {
+                // Enforce Nix trusted-public-keys signature verification (NEVER pass --no-check-sigs).
+                self.run_bounded_tool(
+                    "fetch_store_closure",
+                    "nix",
+                    &["copy", "--from", source_uri.as_str(), gen_store_path],
+                )?;
+            }
+        }
 
-        if !Path::new(gen_store_path).exists() {
+        if fs::metadata(&disk_path).is_err() {
             return Err(ConvergeDaemonError::HostPort {
                 stage: "fetch_store_closure".to_owned(),
                 detail: format!(
-                    "generation path '{gen_store_path}' missing after nix copy completed"
+                    "generation path '{gen_store_path}' missing at '{}' after closure fetch completed",
+                    disk_path.display()
                 ),
             });
         }
@@ -2398,7 +3245,18 @@ impl ConvergeHostPort for SystemConvergeHostPort {
         let prev_gen_path = prev_target.to_string_lossy().into_owned();
         validate_nix_store_path(&prev_gen_path, "previous_gen_store_path")?;
 
-        let profile_str = self.system_profile_path.to_string_lossy().into_owned();
+        let prev_gen_num = match &self.profile_switch_backend {
+            ProfileSwitchBackend::NativeAtomicSymlink {
+                profile_dir,
+                profile_name,
+            } => read_active_profile_generation_num(
+                profile_dir,
+                profile_name,
+                "activate_generation.snapshot_profile",
+            )?,
+            ProfileSwitchBackend::NixEnvProfile { .. } => None,
+        };
+
         let short_id = gen_blake3.get(..12).unwrap_or("target");
         let switch_unit = format!("onixos-converged-switch-{short_id}");
         let rollback_unit = format!("onixos-converged-rollback-{short_id}");
@@ -2406,7 +3264,7 @@ impl ConvergeHostPort for SystemConvergeHostPort {
         // 1. Arm a dead-man rollback timer BEFORE mutating the boot profile so even if
         //    switch-to-configuration restarts onixos-converged mid-flight, systemd restores
         //    both the boot profile and previous generation automatically.
-        if let Err(arm_err) = self.arm_deadman_rollback_timer(&profile_str, &prev_gen_path) {
+        if let Err(arm_err) = self.arm_deadman_rollback_timer(&prev_gen_path, prev_gen_num) {
             if let Err(clear_err) = clear_pending_switch_marker(&self.pending_switch_path) {
                 eprintln!(
                     "onixos-converged: warning: failed to clear pending switch marker after arm_deadman error: {clear_err}"
@@ -2415,12 +3273,8 @@ impl ConvergeHostPort for SystemConvergeHostPort {
             return Err(arm_err);
         }
 
-        // 2. Update boot profile so the generation persists across reboots.
-        if let Err(profile_err) = self.run_bounded_tool(
-            "activate_generation.profile_set",
-            "nix-env",
-            &["-p", &profile_str, "--set", gen_store_path],
-        ) {
+        // 2. Update boot profile so the generation persists across reboots (zero-Nix native or nix-env).
+        if let Err(profile_err) = self.apply_profile_switch(gen_store_path) {
             if let Err(disarm_err) = self.disarm_deadman_rollback_timer() {
                 eprintln!(
                     "onixos-converged: warning: failed to disarm deadman timer after profile error: {disarm_err}"
@@ -2470,8 +3324,8 @@ impl ConvergeHostPort for SystemConvergeHostPort {
         if let Err(activate_err) = post_check_res {
             // Stop the forward transient switch unit first so rollback can never race it.
             let rollback_note = self.execute_immediate_rollback(
-                &profile_str,
                 &prev_gen_path,
+                prev_gen_num,
                 &switch_unit,
                 &rollback_unit,
             );
@@ -2587,6 +3441,8 @@ fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<String, ConvergeDaem
 
 const DAEMON_HELP_TEXT: &str = "\
 usage: kiln iroh-converge daemon [options]
+       kiln iroh-converge daemon verify-serve [options]
+       kiln iroh-converge daemon verify-dispatch [options]
 
 Run the live zero-SSH pull-based fleet convergence daemon (onixos-converged).
 
@@ -2612,15 +3468,47 @@ options:
   --max-ticks <u64>              Stop cleanly after N ticks (omit to run until SIGINT/SIGTERM)
   --relay-enabled <bool>         Enable Iroh relay fallback (default: false)
   --loopback-only <bool>         Bind Iroh endpoint on 127.0.0.1 only (default: false)
+  --closure-backend <kind>       Closure fetch backend: mantle or nix-copy
+  --mantle-bin <path>            Path to mantle-iroh-mesh executable (for --closure-backend mantle)
+  --mantle-peer <64-hex>         Optional pinned peer Ed25519 endpoint ID for mantle fetch
   --nix-copy-from <uri>          Optional nix copy --from URI for missing store closures (verified)
+  --profile-backend <kind>       Profile switch backend: native (default, zero-Nix) or nix-env
+  --profile-dir <path>           System profile directory (default: /nix/var/nix/profiles)
+  --profile-name <name>          System profile name (default: system)
+  --nix-env-bin <path>           Path to nix-env executable (for --profile-backend nix-env)
   -h, --help";
 
-/// Execute the `kiln iroh-converge daemon` CLI subcommand and return JSON output.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CliClosureBackendChoice {
+    Mantle,
+    NixCopy,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CliProfileBackendChoice {
+    Native,
+    NixEnv,
+}
+
+/// Execute the `kiln iroh-converge daemon` CLI subcommand (plus `verify-serve` / `verify-dispatch`)
+/// and return JSON output.
 ///
 /// # Errors
 /// Returns [`IrohConvergeError`] on invalid arguments, config/manifest rejection, key mismatch,
 /// or daemon failure.
 pub fn run_daemon_from_args(args: &[String]) -> Result<String, IrohConvergeError> {
+    if let Some((first, rest)) = args.split_first() {
+        match first.as_str() {
+            "verify-serve" => {
+                return crate::ops_tools::verify_runner::run_verify_serve_from_args(rest);
+            }
+            "verify-dispatch" => {
+                return crate::ops_tools::verify_runner::run_verify_dispatch_from_args(rest);
+            }
+            _ => {}
+        }
+    }
+
     let mut fleet_path = PathBuf::from(DEFAULT_IROH_FLEET_CONFIG_PATH);
     let mut host_override: Option<String> = None;
     let mut secret_key_path: Option<PathBuf> = None;
@@ -2642,7 +3530,14 @@ pub fn run_daemon_from_args(args: &[String]) -> Result<String, IrohConvergeError
     let mut max_ticks: Option<u64> = None;
     let mut relay_enabled = false;
     let mut bind_loopback_only = false;
+    let mut closure_backend_choice: Option<CliClosureBackendChoice> = None;
+    let mut mantle_bin: Option<PathBuf> = None;
+    let mut mantle_peer: Option<String> = None;
     let mut nix_copy_from: Option<String> = None;
+    let mut profile_backend_choice = CliProfileBackendChoice::Native;
+    let mut profile_dir = PathBuf::from(DEFAULT_SYSTEM_PROFILES_DIR);
+    let mut profile_name = DEFAULT_SYSTEM_PROFILE_NAME.to_owned();
+    let mut nix_env_bin = PathBuf::from("nix-env");
 
     let mut idx = 0usize;
     while let Some(arg) = args.get(idx) {
@@ -2757,6 +3652,28 @@ pub fn run_daemon_from_args(args: &[String]) -> Result<String, IrohConvergeError
                 let raw = next_arg(args, &mut idx, "--loopback-only")?;
                 bind_loopback_only = parse_bool_flag("--loopback-only", &raw)?;
             }
+            "--closure-backend" => {
+                let raw = next_arg(args, &mut idx, "--closure-backend")?;
+                closure_backend_choice = Some(match raw.as_str() {
+                    "mantle" => CliClosureBackendChoice::Mantle,
+                    "nix-copy" => CliClosureBackendChoice::NixCopy,
+                    other => {
+                        return Err(IrohConvergeError::InvalidArgs {
+                            reason: format!(
+                                "invalid --closure-backend '{other}' (expected 'mantle' or 'nix-copy')"
+                            ),
+                        });
+                    }
+                });
+            }
+            "--mantle-bin" => {
+                mantle_bin = Some(PathBuf::from(next_arg(args, &mut idx, "--mantle-bin")?));
+            }
+            "--mantle-peer" => {
+                let peer = next_arg(args, &mut idx, "--mantle-peer")?;
+                let _vk = parse_ed25519_public_key_hex(&peer, "--mantle-peer")?;
+                mantle_peer = Some(peer);
+            }
             "--nix-copy-from" => {
                 let uri = next_arg(args, &mut idx, "--nix-copy-from")?;
                 validate_nix_copy_source_uri(&uri).map_err(|err| {
@@ -2765,6 +3682,33 @@ pub fn run_daemon_from_args(args: &[String]) -> Result<String, IrohConvergeError
                     }
                 })?;
                 nix_copy_from = Some(uri);
+            }
+            "--profile-backend" => {
+                let raw = next_arg(args, &mut idx, "--profile-backend")?;
+                profile_backend_choice = match raw.as_str() {
+                    "native" => CliProfileBackendChoice::Native,
+                    "nix-env" => CliProfileBackendChoice::NixEnv,
+                    other => {
+                        return Err(IrohConvergeError::InvalidArgs {
+                            reason: format!(
+                                "invalid --profile-backend '{other}' (expected 'native' or 'nix-env')"
+                            ),
+                        });
+                    }
+                };
+            }
+            "--profile-dir" => {
+                profile_dir = PathBuf::from(next_arg(args, &mut idx, "--profile-dir")?);
+            }
+            "--profile-name" => {
+                let name = next_arg(args, &mut idx, "--profile-name")?;
+                validate_profile_name(&name).map_err(|err| IrohConvergeError::InvalidArgs {
+                    reason: err.to_string(),
+                })?;
+                profile_name = name;
+            }
+            "--nix-env-bin" => {
+                nix_env_bin = PathBuf::from(next_arg(args, &mut idx, "--nix-env-bin")?);
             }
             other => {
                 return Err(IrohConvergeError::InvalidArgs {
@@ -2785,6 +3729,76 @@ pub fn run_daemon_from_args(args: &[String]) -> Result<String, IrohConvergeError
             reason: "--quorum-policy require-raft-commit requires --raft-status-file <path> (or explicitly pass --quorum-policy peer-health-majority)".to_owned(),
         });
     }
+
+    let has_mantle_flags = mantle_bin.is_some() || mantle_peer.is_some();
+    let closure_fetch_backend = match closure_backend_choice {
+        Some(CliClosureBackendChoice::Mantle) => {
+            if nix_copy_from.is_some() {
+                return Err(IrohConvergeError::InvalidArgs {
+                    reason: "cannot combine --closure-backend mantle with --nix-copy-from"
+                        .to_owned(),
+                });
+            }
+            Some(ClosureFetchBackend::MantleIrohMesh {
+                mantle_bin: mantle_bin.unwrap_or_else(|| PathBuf::from("mantle-iroh-mesh")),
+                fleet_config: fleet_path.clone(),
+                peer_endpoint: mantle_peer,
+            })
+        }
+        Some(CliClosureBackendChoice::NixCopy) => {
+            if has_mantle_flags {
+                return Err(IrohConvergeError::InvalidArgs {
+                    reason:
+                        "cannot combine --closure-backend nix-copy with --mantle-bin/--mantle-peer"
+                            .to_owned(),
+                });
+            }
+            let uri = nix_copy_from.ok_or_else(|| IrohConvergeError::InvalidArgs {
+                reason: "--closure-backend nix-copy requires --nix-copy-from <uri>".to_owned(),
+            })?;
+            Some(ClosureFetchBackend::NixCopy { source_uri: uri })
+        }
+        None => {
+            if has_mantle_flags && nix_copy_from.is_some() {
+                return Err(IrohConvergeError::InvalidArgs {
+                    reason: "cannot combine --mantle-bin/--mantle-peer with --nix-copy-from"
+                        .to_owned(),
+                });
+            }
+            if has_mantle_flags {
+                Some(ClosureFetchBackend::MantleIrohMesh {
+                    mantle_bin: mantle_bin.unwrap_or_else(|| PathBuf::from("mantle-iroh-mesh")),
+                    fleet_config: fleet_path.clone(),
+                    peer_endpoint: mantle_peer,
+                })
+            } else {
+                nix_copy_from.map(|source_uri| ClosureFetchBackend::NixCopy { source_uri })
+            }
+        }
+    };
+    if let Some(ref backend) = closure_fetch_backend {
+        backend
+            .validate()
+            .map_err(|err| IrohConvergeError::InvalidArgs {
+                reason: err.to_string(),
+            })?;
+    }
+
+    let profile_switch_backend = match profile_backend_choice {
+        CliProfileBackendChoice::Native => ProfileSwitchBackend::NativeAtomicSymlink {
+            profile_dir,
+            profile_name,
+        },
+        CliProfileBackendChoice::NixEnv => ProfileSwitchBackend::NixEnvProfile {
+            nix_env_bin,
+            profile_path: profile_dir.join(profile_name),
+        },
+    };
+    profile_switch_backend
+        .validate()
+        .map_err(|err| IrohConvergeError::InvalidArgs {
+            reason: err.to_string(),
+        })?;
 
     if let Some(trust_file) = authority_keys_file {
         let trust_raw =
@@ -2848,7 +3862,9 @@ pub fn run_daemon_from_args(args: &[String]) -> Result<String, IrohConvergeError
         host: effective_host,
         endpoint_id: self_endpoint_id,
         current_system_link: PathBuf::from("/run/current-system"),
-        system_profile_path: PathBuf::from(DEFAULT_SYSTEM_PROFILE_PATH),
+        store_root: PathBuf::from(DEFAULT_NIX_STORE_DIR),
+        closure_fetch_backend,
+        profile_switch_backend,
         gc_lock_path,
         pending_switch_path,
         root_fs_path: PathBuf::from("/"),
@@ -2857,7 +3873,6 @@ pub fn run_daemon_from_args(args: &[String]) -> Result<String, IrohConvergeError
         max_receipt_bytes: config.max_receipt_bytes,
         command_timeout_ms: config.command_timeout_ms,
         rollback_timer_secs: config.rollback_timer_secs,
-        nix_copy_from,
     };
 
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -3880,7 +4895,12 @@ mod tests {
             host: "aspen1".to_owned(),
             endpoint_id: ed25519_public_key_hex_from_seed(&[1u8; 32]),
             current_system_link: dir.path.join("current-system"),
-            system_profile_path: dir.path.join("system-profile"),
+            store_root: dir.path.join("nix-store"),
+            closure_fetch_backend: None,
+            profile_switch_backend: ProfileSwitchBackend::NativeAtomicSymlink {
+                profile_dir: dir.path.join("profiles"),
+                profile_name: "system".to_owned(),
+            },
             gc_lock_path: lock_path,
             pending_switch_path: pending_path,
             root_fs_path: dir.path.clone(),
@@ -3889,7 +4909,6 @@ mod tests {
             max_receipt_bytes: MAX_VERIFY_RECEIPT_BYTES_U64,
             command_timeout_ms: 5_000,
             rollback_timer_secs: DEFAULT_ROLLBACK_TIMER_SECS,
-            nix_copy_from: None,
         };
         assert_eq!(
             port.load_qemu_receipt(&gen_b3, &receipt.receipt_blake3)?,
@@ -4902,6 +5921,462 @@ mod tests {
 
         host_mesh.shutdown().await?;
         coord_mesh.shutdown().await?;
+        Ok(())
+    }
+
+    #[derive(Clone, Copy)]
+    enum MantleStubBehavior {
+        MaterializeAndVerify,
+        SkipMaterialize,
+        WrongBlake3,
+        NonZeroExit,
+    }
+
+    fn compile_mantle_fetch_stub(
+        dir: &Path,
+        name: &str,
+        store_root: &Path,
+        expected_peer: &str,
+        behavior: MantleStubBehavior,
+    ) -> Result<PathBuf, ConvergeDaemonError> {
+        let store_root_esc = store_root
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        let expected_peer_esc = expected_peer.replace('\\', "\\\\").replace('"', "\\\"");
+        let materialize_flag = matches!(
+            behavior,
+            MantleStubBehavior::MaterializeAndVerify | MantleStubBehavior::WrongBlake3
+        );
+        let corrupt_b3 = matches!(behavior, MantleStubBehavior::WrongBlake3);
+        let exit_code = match behavior {
+            MantleStubBehavior::NonZeroExit => 17,
+            _ => 0,
+        };
+
+        let rs_path = dir.join(format!("{name}.rs"));
+        let bin_path = dir.join(name);
+        let source = format!(
+            r#"
+use std::env;
+use std::fs;
+use std::path::Path;
+use std::process;
+
+fn main() {{
+    let args: Vec<String> = env::args().collect();
+    if args.get(1).map(String::as_str) != Some("fetch") {{
+        eprintln!("expected fetch subcommand");
+        process::exit(2);
+    }}
+    let mut store_path = String::new();
+    let mut expected_b3 = String::new();
+    let mut peer = String::new();
+    let mut saw_fleet = false;
+    let mut saw_json = false;
+    let mut i = 2usize;
+    while i < args.len() {{
+        match args[i].as_str() {{
+            "--fleet-config" => {{
+                i += 1;
+                if args.get(i).is_some() {{ saw_fleet = true; }}
+            }}
+            "--store-path" => {{
+                i += 1;
+                if let Some(v) = args.get(i) {{ store_path = v.clone(); }}
+            }}
+            "--expected-blake3" => {{
+                i += 1;
+                if let Some(v) = args.get(i) {{ expected_b3 = v.clone(); }}
+            }}
+            "--peer" => {{
+                i += 1;
+                if let Some(v) = args.get(i) {{ peer = v.clone(); }}
+            }}
+            "--json" => saw_json = true,
+            other => {{
+                eprintln!("unexpected flag: {{other}}");
+                process::exit(3);
+            }}
+        }}
+        i += 1;
+    }}
+    if !saw_fleet || !saw_json || store_path.is_empty() || expected_b3.is_empty() {{
+        eprintln!("missing required flags");
+        process::exit(4);
+    }}
+    if !"{expected_peer_esc}".is_empty() && peer != "{expected_peer_esc}" {{
+        eprintln!("peer mismatch: got '{{peer}}'");
+        process::exit(5);
+    }}
+    if {materialize_flag} {{
+        if let Some(leaf) = store_path.strip_prefix("/nix/store/") {{
+            let dest = Path::new("{store_root_esc}").join(leaf);
+            if fs::create_dir_all(&dest).is_err() {{
+                process::exit(6);
+            }}
+        }}
+    }}
+    let reported_b3 = if {corrupt_b3} {{
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    }} else {{
+        expected_b3.as_str()
+    }};
+    println!(
+        "{{{{ \"store_path\": \"{{}}\", \"generation_blake3\": \"{{}}\", \"verified\": true }}}}",
+        store_path, reported_b3
+    );
+    process::exit({exit_code});
+}}
+"#
+        );
+        fs::write(&rs_path, source).map_err(|err| ConvergeDaemonError::Io {
+            path: rs_path.display().to_string(),
+            detail: err.to_string(),
+        })?;
+        let out = std::process::Command::new("rustc")
+            .arg(&rs_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .map_err(|err| ConvergeDaemonError::Io {
+                path: bin_path.display().to_string(),
+                detail: format!("rustc failed: {err}"),
+            })?;
+        if !out.status.success() {
+            return Err(ConvergeDaemonError::InvalidConfig {
+                reason: format!(
+                    "failed to compile mantle stub: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            });
+        }
+        Ok(bin_path)
+    }
+
+    #[test]
+    fn native_atomic_profile_swap_advances_flips_rolls_back_and_rejects_corrupt_inputs_without_nix_env()
+    -> Result<(), ConvergeDaemonError> {
+        let dir = ScopedTempDir::new("kiln-converged-profile", "atomic").map_err(|detail| {
+            ConvergeDaemonError::Io {
+                path: "tempdir".to_owned(),
+                detail,
+            }
+        })?;
+        let profile_dir = dir.path.join("profiles");
+        let store_root = dir.path.join("nix-store");
+        fs::create_dir_all(&profile_dir).map_err(|err| ConvergeDaemonError::Io {
+            path: profile_dir.display().to_string(),
+            detail: err.to_string(),
+        })?;
+        let gen702_disk = resolve_store_path_on_disk(&store_root, CURRENT_GEN_PATH)?;
+        let gen703_disk = resolve_store_path_on_disk(&store_root, TARGET_GEN_PATH)?;
+        fs::create_dir_all(&gen702_disk).map_err(|err| ConvergeDaemonError::Io {
+            path: gen702_disk.display().to_string(),
+            detail: err.to_string(),
+        })?;
+        fs::create_dir_all(&gen703_disk).map_err(|err| ConvergeDaemonError::Io {
+            path: gen703_disk.display().to_string(),
+            detail: err.to_string(),
+        })?;
+
+        // Seed existing system-702-link -> CURRENT_GEN_PATH and system -> system-702-link.
+        let link_702 = profile_dir.join("system-702-link");
+        let link_system = profile_dir.join("system");
+        create_symlink_atomic(
+            &profile_dir,
+            CURRENT_GEN_PATH,
+            &link_702,
+            "test_seed",
+            5_000,
+        )?;
+        create_symlink_atomic(
+            &profile_dir,
+            "system-702-link",
+            &link_system,
+            "test_seed",
+            5_000,
+        )?;
+
+        // 1. Advance system-702-link -> system-703-link and atomically flip `system` (ZERO nix-env!).
+        let swap = switch_profile_generation_atomic_in_store(
+            &profile_dir,
+            "system",
+            TARGET_GEN_PATH,
+            &store_root,
+        )?;
+        assert_eq!(swap.prev_gen_num, Some(702));
+        assert_eq!(swap.new_gen_num, 703);
+        assert_eq!(swap.new_gen_link_path, profile_dir.join("system-703-link"));
+        assert_eq!(swap.profile_link_path, link_system);
+        assert_eq!(
+            fs::read_link(&swap.new_gen_link_path)
+                .map_err(|err| ConvergeDaemonError::Io {
+                    path: swap.new_gen_link_path.display().to_string(),
+                    detail: err.to_string(),
+                })?
+                .to_string_lossy(),
+            TARGET_GEN_PATH
+        );
+        assert_eq!(
+            fs::read_link(&link_system)
+                .map_err(|err| ConvergeDaemonError::Io {
+                    path: link_system.display().to_string(),
+                    detail: err.to_string(),
+                })?
+                .to_string_lossy(),
+            "system-703-link"
+        );
+
+        // 2. Roll back atomically to 702 without nix-env!
+        let rolled = rollback_profile_generation_atomic(&profile_dir, "system", 702)?;
+        assert_eq!(rolled.prev_gen_num, Some(703));
+        assert_eq!(rolled.new_gen_num, 702);
+        assert_eq!(rolled.target_gen_store_path, CURRENT_GEN_PATH);
+        assert_eq!(
+            fs::read_link(&link_system)
+                .map_err(|err| ConvergeDaemonError::Io {
+                    path: link_system.display().to_string(),
+                    detail: err.to_string(),
+                })?
+                .to_string_lossy(),
+            "system-702-link"
+        );
+
+        // 3. Reject corrupt / traversal / flag-like profile names fail-closed.
+        for bad_name in [
+            "",
+            "../escape",
+            "foo/bar",
+            "-system",
+            ".hidden",
+            "a..b",
+            "a b",
+        ] {
+            assert!(
+                switch_profile_generation_atomic_in_store(
+                    &profile_dir,
+                    bad_name,
+                    TARGET_GEN_PATH,
+                    &store_root,
+                )
+                .is_err(),
+                "expected invalid profile name '{bad_name}' to be rejected"
+            );
+        }
+
+        // 4. Reject nonexistent target store path (including direct switch_profile_generation_atomic).
+        let missing_gen = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-system-missing-25.05";
+        assert!(
+            switch_profile_generation_atomic_in_store(
+                &profile_dir,
+                "system",
+                missing_gen,
+                &store_root,
+            )
+            .is_err()
+        );
+        assert!(switch_profile_generation_atomic(&profile_dir, "system", missing_gen).is_err());
+
+        // 5. Reject symlinked profile_dir and non-symlink generation collision fail-closed.
+        let symlink_dir = dir.path.join("profiles-symlink");
+        create_symlink_atomic(
+            &dir.path,
+            &profile_dir.to_string_lossy(),
+            &symlink_dir,
+            "test_symlink_dir",
+            5_000,
+        )?;
+        assert!(
+            switch_profile_generation_atomic_in_store(
+                &symlink_dir,
+                "system",
+                TARGET_GEN_PATH,
+                &store_root,
+            )
+            .is_err()
+        );
+
+        let poison_entry = profile_dir.join("system-704-link");
+        fs::write(&poison_entry, b"not-a-symlink").map_err(|err| ConvergeDaemonError::Io {
+            path: poison_entry.display().to_string(),
+            detail: err.to_string(),
+        })?;
+        assert!(
+            switch_profile_generation_atomic_in_store(
+                &profile_dir,
+                "system",
+                TARGET_GEN_PATH,
+                &store_root,
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn closure_fetch_mantle_iroh_mesh_validates_invokes_argv_only_and_fails_closed()
+    -> Result<(), ConvergeDaemonError> {
+        let dir = ScopedTempDir::new("kiln-converged-mantle", "fetch").map_err(|detail| {
+            ConvergeDaemonError::Io {
+                path: "tempdir".to_owned(),
+                detail,
+            }
+        })?;
+        let store_root = dir.path.join("nix-store");
+        fs::create_dir_all(&store_root).map_err(|err| ConvergeDaemonError::Io {
+            path: store_root.display().to_string(),
+            detail: err.to_string(),
+        })?;
+        let fleet_cfg_path = dir.path.join("iroh-fleet.json");
+        fs::write(&fleet_cfg_path, r#"{"schema":"onix.iroh-fleet.v1"}"#).map_err(|err| {
+            ConvergeDaemonError::Io {
+                path: fleet_cfg_path.display().to_string(),
+                detail: err.to_string(),
+            }
+        })?;
+
+        let peer_ep = ed25519_public_key_hex_from_seed(&[7u8; 32]);
+        let gen_b3 = hash_of("mantle-target-gen");
+
+        let make_port = |backend: ClosureFetchBackend| SystemConvergeHostPort {
+            host: "aspen1".to_owned(),
+            endpoint_id: ed25519_public_key_hex_from_seed(&[1u8; 32]),
+            current_system_link: dir.path.join("current-system"),
+            store_root: store_root.clone(),
+            closure_fetch_backend: Some(backend),
+            profile_switch_backend: ProfileSwitchBackend::NativeAtomicSymlink {
+                profile_dir: dir.path.join("profiles"),
+                profile_name: "system".to_owned(),
+            },
+            gc_lock_path: dir.path.join("gc.lock"),
+            pending_switch_path: dir.path.join("pending.json"),
+            root_fs_path: dir.path.clone(),
+            receipt_dir: None,
+            raft_status_file: None,
+            max_receipt_bytes: MAX_VERIFY_RECEIPT_BYTES_U64,
+            command_timeout_ms: 10_000,
+            rollback_timer_secs: DEFAULT_ROLLBACK_TIMER_SECS,
+        };
+
+        // 1. Invalid peer endpoint or invalid store path fails closed BEFORE spawning anything.
+        let bad_peer_port = make_port(ClosureFetchBackend::MantleIrohMesh {
+            mantle_bin: dir.path.join("nonexistent"),
+            fleet_config: fleet_cfg_path.clone(),
+            peer_endpoint: Some("not-hex-peer".to_owned()),
+        });
+        assert!(
+            bad_peer_port
+                .fetch_store_closure(TARGET_GEN_PATH, &gen_b3)
+                .is_err()
+        );
+        assert!(
+            bad_peer_port
+                .fetch_store_closure("/tmp/not-a-nix-store-path", &gen_b3)
+                .is_err()
+        );
+
+        // 2. Stub exits 0 without materializing target store path -> fails closed!
+        let missing_stub = compile_mantle_fetch_stub(
+            &dir.path,
+            "mantle-skip",
+            &store_root,
+            &peer_ep,
+            MantleStubBehavior::SkipMaterialize,
+        )?;
+        let missing_port = make_port(ClosureFetchBackend::MantleIrohMesh {
+            mantle_bin: missing_stub,
+            fleet_config: fleet_cfg_path.clone(),
+            peer_endpoint: Some(peer_ep.clone()),
+        });
+        assert!(matches!(
+            missing_port.fetch_store_closure(TARGET_GEN_PATH, &gen_b3),
+            Err(ConvergeDaemonError::HostPort { .. })
+        ));
+
+        // 3. Stub exits non-zero -> fails closed!
+        let fail_stub = compile_mantle_fetch_stub(
+            &dir.path,
+            "mantle-fail",
+            &store_root,
+            &peer_ep,
+            MantleStubBehavior::NonZeroExit,
+        )?;
+        let fail_port = make_port(ClosureFetchBackend::MantleIrohMesh {
+            mantle_bin: fail_stub,
+            fleet_config: fleet_cfg_path.clone(),
+            peer_endpoint: Some(peer_ep.clone()),
+        });
+        assert!(matches!(
+            fail_port.fetch_store_closure(TARGET_GEN_PATH, &gen_b3),
+            Err(ConvergeDaemonError::HostPort { .. })
+        ));
+
+        // 4. Stub emits wrong generation_blake3 -> fails closed!
+        let wrong_b3_gen = "/nix/store/11111111111111111111111111111111-nixos-system-wrongb3-25.05";
+        let wrong_b3_stub = compile_mantle_fetch_stub(
+            &dir.path,
+            "mantle-wrong-b3",
+            &store_root,
+            &peer_ep,
+            MantleStubBehavior::WrongBlake3,
+        )?;
+        let wrong_b3_port = make_port(ClosureFetchBackend::MantleIrohMesh {
+            mantle_bin: wrong_b3_stub,
+            fleet_config: fleet_cfg_path.clone(),
+            peer_endpoint: Some(peer_ep.clone()),
+        });
+        assert!(matches!(
+            wrong_b3_port.fetch_store_closure(wrong_b3_gen, &gen_b3),
+            Err(ConvergeDaemonError::HostPort { .. })
+        ));
+
+        // 5. Happy path: stub validates argv-only flags, materializes store path, emits verified blake3!
+        let good_stub = compile_mantle_fetch_stub(
+            &dir.path,
+            "mantle-good",
+            &store_root,
+            &peer_ep,
+            MantleStubBehavior::MaterializeAndVerify,
+        )?;
+        let good_port = make_port(ClosureFetchBackend::MantleIrohMesh {
+            mantle_bin: good_stub,
+            fleet_config: fleet_cfg_path,
+            peer_endpoint: Some(peer_ep),
+        });
+        good_port.fetch_store_closure(TARGET_GEN_PATH, &gen_b3)?;
+        let expected_disk = resolve_store_path_on_disk(&store_root, TARGET_GEN_PATH)?;
+        assert!(expected_disk.is_dir());
+
+        // 6. CLI subcommand wiring + conflicting backend flags fail closed!
+        let serve_help = run_daemon_from_args(&["verify-serve".to_owned(), "--help".to_owned()])
+            .map_err(|err| ConvergeDaemonError::InvalidConfig {
+                reason: err.to_string(),
+            })?;
+        assert!(serve_help.contains("--onix-bin"));
+        let dispatch_help =
+            run_daemon_from_args(&["verify-dispatch".to_owned(), "--help".to_owned()]).map_err(
+                |err| ConvergeDaemonError::InvalidConfig {
+                    reason: err.to_string(),
+                },
+            )?;
+        assert!(dispatch_help.contains("--generation-blake3"));
+        assert!(
+            run_daemon_from_args(&[
+                "--iroh-secret-key".to_owned(),
+                dir.path.join("k").display().to_string(),
+                "--quorum-policy".to_owned(),
+                "peer-health-majority".to_owned(),
+                "--closure-backend".to_owned(),
+                "mantle".to_owned(),
+                "--nix-copy-from".to_owned(),
+                "https://cache.nixos.org".to_owned(),
+            ])
+            .is_err()
+        );
         Ok(())
     }
 }
