@@ -13,8 +13,10 @@ use bounded_exec::{
     TerminationScope, run as run_bounded,
 };
 use kiln_adapter_mantle::{
-    BoundedMantleRuntime, MantleAdapter, MantleAdapterLimits, MantleProfile, MantleRuntime,
-    MantleRuntimeBinding,
+    BoundedMantleRuntime, DirectLanIrohPeer, MAX_CAS_JSON_OUTPUT_BYTES, MantleAdapter,
+    MantleAdapterLimits, MantleCasPullStoreRequest, MantleCasPushStoreRequest,
+    MantleCasStoreOptions, MantleProfile, MantleRuntime, MantleRuntimeBinding,
+    MantleStoreAddPathRequest, mantle_cas_pull_store, mantle_cas_push_store, mantle_store_add_path,
 };
 use kiln_ci_core::build::{
     BuildCacheKind, BuildEffectPlan, BuildEvaluationObservation, BuildEvaluationOutcome,
@@ -51,7 +53,7 @@ const EXIT_FAILURE: i32 = 1;
 const EXIT_USAGE: i32 = 2;
 
 pub(crate) const USAGE: &str = "\
-usage: kiln mantle <doctor|build> [options]
+usage: kiln mantle <doctor|build|cas-push-store|cas-pull-store|add-path> [options]
 
 subcommands:
   doctor [--mantle PATH] [--bwrap PATH] [--store DIR] [--state-dir DIR] [--json]
@@ -59,13 +61,69 @@ subcommands:
   build --plan PATH [--mantle PATH] [--bwrap PATH] [--store DIR] [--state-dir DIR]
         [--store-prefix DIR] [--product NAME]... [--json]
       execute a sandboxed Mantle build through kiln-adapter-mantle (BuildPort::dispatch)
-      with exact BLAKE3 runtime verification and BuildEvaluationObservation admission";
+      with exact BLAKE3 runtime verification and BuildEvaluationObservation admission
+  cas-push-store --to iroh://<64-hex>@<rfc1918>[:<port>] [--mantle PATH] [--store DIR]
+                 [--state-dir DIR] [--store-prefix DIR] [--nix-compat] [--trust-unsigned]
+                 [--json] <STORE_PATH>...
+      push verified store closures over direct-LAN Iroh (/onix/mantle-cas/1)
+  cas-pull-store --from iroh://<64-hex>@<rfc1918>[:<port>] --object <64-hex>
+                 [--mantle PATH] [--store DIR] [--state-dir DIR] [--store-prefix DIR]
+                 [--nix-compat] [--trusted-public-key NAME:BASE64]... [--trust-unsigned]
+                 [--no-materialize] [--json]
+      pull and import a BLAKE3-verified store closure over direct-LAN Iroh (/onix/mantle-cas/1)
+  add-path --name NAME [--export] [--mantle PATH] [--store DIR] [--state-dir DIR]
+           [--store-prefix DIR] [--nix-compat] [--json] <PATH>
+      ingest a local path into the Mantle store natively (zero nix store add-path)";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Action {
     Help,
     Doctor(DoctorOptions),
     Build(BuildOptions),
+    CasPushStore(CasPushStoreOptions),
+    CasPullStore(CasPullStoreOptions),
+    AddPath(AddPathOptions),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CasPushStoreOptions {
+    pub(crate) to: String,
+    pub(crate) store_paths: Vec<String>,
+    pub(crate) mantle: Option<PathBuf>,
+    pub(crate) store: Option<PathBuf>,
+    pub(crate) state_dir: Option<PathBuf>,
+    pub(crate) store_prefix: Option<String>,
+    pub(crate) nix_compat: bool,
+    pub(crate) trust_unsigned: bool,
+    pub(crate) is_json: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CasPullStoreOptions {
+    pub(crate) from: String,
+    pub(crate) object_blake3: String,
+    pub(crate) mantle: Option<PathBuf>,
+    pub(crate) store: Option<PathBuf>,
+    pub(crate) state_dir: Option<PathBuf>,
+    pub(crate) store_prefix: Option<String>,
+    pub(crate) nix_compat: bool,
+    pub(crate) trusted_public_keys: Vec<String>,
+    pub(crate) trust_unsigned: bool,
+    pub(crate) no_materialize: bool,
+    pub(crate) is_json: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct AddPathOptions {
+    pub(crate) name: String,
+    pub(crate) source_path: PathBuf,
+    pub(crate) export: bool,
+    pub(crate) mantle: Option<PathBuf>,
+    pub(crate) store: Option<PathBuf>,
+    pub(crate) state_dir: Option<PathBuf>,
+    pub(crate) store_prefix: Option<String>,
+    pub(crate) nix_compat: bool,
+    pub(crate) is_json: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -140,6 +198,9 @@ pub(crate) fn parse_args(arguments: impl Iterator<Item = String>) -> Result<Acti
         }
         "doctor" => parse_doctor_args(iter),
         "build" => parse_build_args(iter),
+        "cas-push-store" => parse_cas_push_store_args(iter),
+        "cas-pull-store" => parse_cas_pull_store_args(iter),
+        "add-path" => parse_add_path_args(iter),
         _ => Err(ParseError::Usage(USAGE.to_owned())),
     }
 }
@@ -222,6 +283,162 @@ fn parse_build_args(mut iter: impl Iterator<Item = String>) -> Result<Action, Pa
     }))
 }
 
+fn parse_cas_push_store_args(mut iter: impl Iterator<Item = String>) -> Result<Action, ParseError> {
+    let mut to: Option<String> = None;
+    let mut mantle: Option<PathBuf> = None;
+    let mut store: Option<PathBuf> = None;
+    let mut state_dir: Option<PathBuf> = None;
+    let mut store_prefix: Option<String> = None;
+    let mut nix_compat = false;
+    let mut trust_unsigned = false;
+    let mut is_json = false;
+    let mut store_paths: Vec<String> = Vec::new();
+    let mut positional_only = false;
+
+    while let Some(arg) = iter.next() {
+        if !positional_only && arg == "--" {
+            positional_only = true;
+            continue;
+        }
+        if !positional_only && arg.starts_with('-') {
+            match arg.as_str() {
+                "--help" | "-h" => return Ok(Action::Help),
+                "--to" => set_string_once(&mut to, next_value(&mut iter)?)?,
+                "--mantle" => set_once(&mut mantle, next_value(&mut iter)?)?,
+                "--store" => set_once(&mut store, next_value(&mut iter)?)?,
+                "--state-dir" => set_once(&mut state_dir, next_value(&mut iter)?)?,
+                "--store-prefix" => set_string_once(&mut store_prefix, next_value(&mut iter)?)?,
+                "--nix-compat" => set_flag_once(&mut nix_compat)?,
+                "--trust-unsigned" => set_flag_once(&mut trust_unsigned)?,
+                "--json" => set_flag_once(&mut is_json)?,
+                _ => return Err(ParseError::Usage(USAGE.to_owned())),
+            }
+        } else {
+            store_paths.push(arg);
+        }
+    }
+
+    let Some(to) = to else {
+        return Err(ParseError::Usage(USAGE.to_owned()));
+    };
+    if store_paths.is_empty() {
+        return Err(ParseError::Usage(USAGE.to_owned()));
+    }
+    Ok(Action::CasPushStore(CasPushStoreOptions {
+        to,
+        store_paths,
+        mantle,
+        store,
+        state_dir,
+        store_prefix,
+        nix_compat,
+        trust_unsigned,
+        is_json,
+    }))
+}
+
+fn parse_cas_pull_store_args(mut iter: impl Iterator<Item = String>) -> Result<Action, ParseError> {
+    let mut from: Option<String> = None;
+    let mut object_blake3: Option<String> = None;
+    let mut mantle: Option<PathBuf> = None;
+    let mut store: Option<PathBuf> = None;
+    let mut state_dir: Option<PathBuf> = None;
+    let mut store_prefix: Option<String> = None;
+    let mut nix_compat = false;
+    let mut trusted_public_keys: Vec<String> = Vec::new();
+    let mut trust_unsigned = false;
+    let mut no_materialize = false;
+    let mut is_json = false;
+
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--help" | "-h" => return Ok(Action::Help),
+            "--from" => set_string_once(&mut from, next_value(&mut iter)?)?,
+            "--object" => set_string_once(&mut object_blake3, next_value(&mut iter)?)?,
+            "--mantle" => set_once(&mut mantle, next_value(&mut iter)?)?,
+            "--store" => set_once(&mut store, next_value(&mut iter)?)?,
+            "--state-dir" => set_once(&mut state_dir, next_value(&mut iter)?)?,
+            "--store-prefix" => set_string_once(&mut store_prefix, next_value(&mut iter)?)?,
+            "--nix-compat" => set_flag_once(&mut nix_compat)?,
+            "--trusted-public-key" | "--trusted-public-keys" => {
+                trusted_public_keys.push(next_value(&mut iter)?);
+            }
+            "--trust-unsigned" => set_flag_once(&mut trust_unsigned)?,
+            "--no-materialize" => set_flag_once(&mut no_materialize)?,
+            "--json" => set_flag_once(&mut is_json)?,
+            _ => return Err(ParseError::Usage(USAGE.to_owned())),
+        }
+    }
+
+    let (Some(from), Some(object_blake3)) = (from, object_blake3) else {
+        return Err(ParseError::Usage(USAGE.to_owned()));
+    };
+    Ok(Action::CasPullStore(CasPullStoreOptions {
+        from,
+        object_blake3,
+        mantle,
+        store,
+        state_dir,
+        store_prefix,
+        nix_compat,
+        trusted_public_keys,
+        trust_unsigned,
+        no_materialize,
+        is_json,
+    }))
+}
+
+fn parse_add_path_args(mut iter: impl Iterator<Item = String>) -> Result<Action, ParseError> {
+    let mut name: Option<String> = None;
+    let mut source_path: Option<PathBuf> = None;
+    let mut export = false;
+    let mut mantle: Option<PathBuf> = None;
+    let mut store: Option<PathBuf> = None;
+    let mut state_dir: Option<PathBuf> = None;
+    let mut store_prefix: Option<String> = None;
+    let mut nix_compat = false;
+    let mut is_json = false;
+    let mut positional_only = false;
+
+    while let Some(arg) = iter.next() {
+        if !positional_only && arg == "--" {
+            positional_only = true;
+            continue;
+        }
+        if !positional_only && arg.starts_with('-') {
+            match arg.as_str() {
+                "--help" | "-h" => return Ok(Action::Help),
+                "--name" => set_string_once(&mut name, next_value(&mut iter)?)?,
+                "--export" => set_flag_once(&mut export)?,
+                "--mantle" => set_once(&mut mantle, next_value(&mut iter)?)?,
+                "--store" => set_once(&mut store, next_value(&mut iter)?)?,
+                "--state-dir" => set_once(&mut state_dir, next_value(&mut iter)?)?,
+                "--store-prefix" => set_string_once(&mut store_prefix, next_value(&mut iter)?)?,
+                "--nix-compat" => set_flag_once(&mut nix_compat)?,
+                "--json" => set_flag_once(&mut is_json)?,
+                _ => return Err(ParseError::Usage(USAGE.to_owned())),
+            }
+        } else {
+            set_once(&mut source_path, arg)?;
+        }
+    }
+
+    let (Some(name), Some(source_path)) = (name, source_path) else {
+        return Err(ParseError::Usage(USAGE.to_owned()));
+    };
+    Ok(Action::AddPath(AddPathOptions {
+        name,
+        source_path,
+        export,
+        mantle,
+        store,
+        state_dir,
+        store_prefix,
+        nix_compat,
+        is_json,
+    }))
+}
+
 fn next_value(iter: &mut impl Iterator<Item = String>) -> Result<String, ParseError> {
     crate::init::next_non_flag_value(iter).ok_or_else(|| ParseError::Usage(USAGE.to_owned()))
 }
@@ -231,6 +448,22 @@ fn set_once(slot: &mut Option<PathBuf>, value: String) -> Result<(), ParseError>
         return Err(ParseError::Usage(USAGE.to_owned()));
     }
     *slot = Some(PathBuf::from(value));
+    Ok(())
+}
+
+fn set_string_once(slot: &mut Option<String>, value: String) -> Result<(), ParseError> {
+    if slot.is_some() {
+        return Err(ParseError::Usage(USAGE.to_owned()));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn set_flag_once(slot: &mut bool) -> Result<(), ParseError> {
+    if *slot {
+        return Err(ParseError::Usage(USAGE.to_owned()));
+    }
+    *slot = true;
     Ok(())
 }
 
@@ -428,6 +661,36 @@ pub(crate) fn run(
             }
             Err(message) => {
                 eprintln!("kiln mantle build: {message}");
+                EXIT_FAILURE
+            }
+        },
+        Action::CasPushStore(options) => match run_cas_push_store(&options, context) {
+            Ok(output) => {
+                println!("{output}");
+                EXIT_OK
+            }
+            Err(message) => {
+                eprintln!("kiln mantle cas-push-store: {message}");
+                EXIT_FAILURE
+            }
+        },
+        Action::CasPullStore(options) => match run_cas_pull_store(&options, context) {
+            Ok(output) => {
+                println!("{output}");
+                EXIT_OK
+            }
+            Err(message) => {
+                eprintln!("kiln mantle cas-pull-store: {message}");
+                EXIT_FAILURE
+            }
+        },
+        Action::AddPath(options) => match run_add_path(&options, context) {
+            Ok(output) => {
+                println!("{output}");
+                EXIT_OK
+            }
+            Err(message) => {
+                eprintln!("kiln mantle add-path: {message}");
                 EXIT_FAILURE
             }
         },
@@ -658,6 +921,150 @@ fn run_build(
     Ok((rendered, is_ok))
 }
 
+fn cas_transfer_limits() -> ExecutionLimits {
+    ExecutionLimits {
+        timeout_ms: BUILD_TIMEOUT_MS,
+        stdin_max_bytes: 1,
+        stdout_max_bytes: MAX_CAS_JSON_OUTPUT_BYTES,
+        stderr_max_bytes: MAX_STDERR_BYTES,
+        poll_interval_ms: POLL_INTERVAL_MS,
+        teardown_timeout_ms: TEARDOWN_TIMEOUT_MS,
+    }
+}
+
+fn resolve_cas_store_options(
+    flag_store: Option<&Path>,
+    flag_state: Option<&Path>,
+    store_prefix: Option<&str>,
+    nix_compat: bool,
+    context: &crate::runtime::ProcessContext,
+) -> Result<MantleCasStoreOptions, String> {
+    let store_dir = flag_store
+        .map(|path| resolve_absolute_path(path, context))
+        .transpose()?
+        .or_else(|| context.mantle_store.clone());
+    let state_dir = flag_state
+        .map(|path| resolve_absolute_path(path, context))
+        .transpose()?
+        .or_else(|| context.mantle_state.clone());
+    Ok(MantleCasStoreOptions {
+        store_dir,
+        state_dir,
+        store_prefix: store_prefix.map(str::to_owned),
+        nix_compat,
+    })
+}
+
+fn run_cas_push_store(
+    options: &CasPushStoreOptions,
+    context: &crate::runtime::ProcessContext,
+) -> Result<String, String> {
+    let peer = DirectLanIrohPeer::parse(&options.to).map_err(|err| err.to_string())?;
+    let mantle = resolve_tool(options.mantle.as_deref(), "mantle", context)?;
+    let cwd = context.current_dir().map_err(str::to_owned)?;
+    let store = resolve_cas_store_options(
+        options.store.as_deref(),
+        options.state_dir.as_deref(),
+        options.store_prefix.as_deref(),
+        options.nix_compat,
+        context,
+    )?;
+    let request = MantleCasPushStoreRequest {
+        peer,
+        store_paths: options.store_paths.clone(),
+        store,
+        trust_unsigned: options.trust_unsigned,
+    };
+    let mut runtime = BoundedMantleRuntime;
+    let summary =
+        mantle_cas_push_store(&mut runtime, &mantle, cwd, cas_transfer_limits(), &request)
+            .map_err(|err| err.to_string())?;
+    if options.is_json {
+        serde_json::to_string_pretty(&summary)
+            .map_err(|err| format!("failed to encode cas-push-store summary: {err}"))
+    } else {
+        Ok(format!(
+            "status: {}\npeer: {}\nobject: {}\nbytes: {}\nexported_paths: {}",
+            summary.status, summary.peer, summary.object, summary.bytes, summary.exported_paths
+        ))
+    }
+}
+
+fn run_cas_pull_store(
+    options: &CasPullStoreOptions,
+    context: &crate::runtime::ProcessContext,
+) -> Result<String, String> {
+    let peer = DirectLanIrohPeer::parse(&options.from).map_err(|err| err.to_string())?;
+    let mantle = resolve_tool(options.mantle.as_deref(), "mantle", context)?;
+    let cwd = context.current_dir().map_err(str::to_owned)?;
+    let store = resolve_cas_store_options(
+        options.store.as_deref(),
+        options.state_dir.as_deref(),
+        options.store_prefix.as_deref(),
+        options.nix_compat,
+        context,
+    )?;
+    let request = MantleCasPullStoreRequest {
+        peer,
+        object_blake3: options.object_blake3.clone(),
+        store,
+        trusted_public_keys: options.trusted_public_keys.clone(),
+        trust_unsigned: options.trust_unsigned,
+        no_materialize: options.no_materialize,
+    };
+    let mut runtime = BoundedMantleRuntime;
+    let summary =
+        mantle_cas_pull_store(&mut runtime, &mantle, cwd, cas_transfer_limits(), &request)
+            .map_err(|err| err.to_string())?;
+    if options.is_json {
+        serde_json::to_string_pretty(&summary)
+            .map_err(|err| format!("failed to encode cas-pull-store summary: {err}"))
+    } else {
+        Ok(format!(
+            "status: {}\nobject: {}\nbytes: {}\nimported: {}\nskipped_present: {}",
+            summary.status,
+            summary.object,
+            summary.bytes,
+            summary.imported,
+            summary.skipped_present
+        ))
+    }
+}
+
+fn run_add_path(
+    options: &AddPathOptions,
+    context: &crate::runtime::ProcessContext,
+) -> Result<String, String> {
+    kiln_adapter_mantle::validate_local_path(&options.source_path)
+        .map_err(|err| err.to_string())?;
+    let mantle = resolve_tool(options.mantle.as_deref(), "mantle", context)?;
+    let cwd = context.current_dir().map_err(str::to_owned)?;
+    let source_path = resolve_absolute_path(&options.source_path, context)?;
+    let store = resolve_cas_store_options(
+        options.store.as_deref(),
+        options.state_dir.as_deref(),
+        options.store_prefix.as_deref(),
+        options.nix_compat,
+        context,
+    )?;
+    let request = MantleStoreAddPathRequest {
+        name: options.name.clone(),
+        source_path,
+        export: options.export,
+        store,
+    };
+    let mut runtime = BoundedMantleRuntime;
+    let summary =
+        mantle_store_add_path(&mut runtime, &mantle, cwd, cas_transfer_limits(), &request)
+            .map_err(|err| err.to_string())?;
+    if options.is_json {
+        serde_json::to_string_pretty(&summary)
+            .map_err(|err| format!("failed to encode add-path summary: {err}"))
+    } else {
+        Ok(summary.store_path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -727,7 +1134,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    parse_args(bad.into_iter().map(str::to_owned)),
+                    parse_args(bad.iter().copied().map(str::to_owned)),
                     Err(ParseError::Usage(_))
                 ),
                 "expected usage error"
@@ -778,5 +1185,159 @@ mod tests {
             Some("/var/lib/kiln-mantle/store")
         );
         Ok(())
+    }
+
+    #[test]
+    fn parses_cas_transfer_and_add_path_arguments() {
+        let peer = "iroh://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef@192.168.1.252:7781";
+        let object = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert_eq!(
+            parse_args(
+                [
+                    "cas-push-store",
+                    "--to",
+                    peer,
+                    "--nix-compat",
+                    "--json",
+                    "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-gen",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+            ),
+            Ok(Action::CasPushStore(CasPushStoreOptions {
+                to: peer.to_owned(),
+                store_paths: vec!["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-gen".to_owned()],
+                mantle: None,
+                store: None,
+                state_dir: None,
+                store_prefix: None,
+                nix_compat: true,
+                trust_unsigned: false,
+                is_json: true,
+            }))
+        );
+
+        assert_eq!(
+            parse_args(
+                [
+                    "cas-pull-store",
+                    "--from",
+                    peer,
+                    "--object",
+                    object,
+                    "--trusted-public-key",
+                    "onix-1:QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=",
+                    "--no-materialize",
+                    "--json",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+            ),
+            Ok(Action::CasPullStore(CasPullStoreOptions {
+                from: peer.to_owned(),
+                object_blake3: object.to_owned(),
+                mantle: None,
+                store: None,
+                state_dir: None,
+                store_prefix: None,
+                nix_compat: false,
+                trusted_public_keys: vec![
+                    "onix-1:QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=".to_owned()
+                ],
+                trust_unsigned: false,
+                no_materialize: true,
+                is_json: true,
+            }))
+        );
+
+        assert_eq!(
+            parse_args(
+                [
+                    "add-path",
+                    "--name",
+                    "radicle-source",
+                    "--export",
+                    "--nix-compat",
+                    "--json",
+                    "/srv/src",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+            ),
+            Ok(Action::AddPath(AddPathOptions {
+                name: "radicle-source".to_owned(),
+                source_path: PathBuf::from("/srv/src"),
+                export: true,
+                mantle: None,
+                store: None,
+                state_dir: None,
+                store_prefix: None,
+                nix_compat: true,
+                is_json: true,
+            }))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_cas_transfer_and_add_path_arguments() {
+        for bad in [
+            vec!["cas-push-store"],
+            vec!["cas-push-store", "--to", "iroh://abc@192.168.1.252:7781"],
+            vec!["cas-pull-store", "--from", "iroh://abc@192.168.1.252:7781"],
+            vec!["cas-pull-store", "--object", "deadbeef"],
+            vec!["add-path", "--name", "foo"],
+            vec!["add-path", "/srv/src"],
+            vec!["add-path", "--name", "foo", "/srv/a", "/srv/b"],
+        ] {
+            assert!(
+                matches!(
+                    parse_args(bad.iter().copied().map(str::to_owned)),
+                    Err(ParseError::Usage(_))
+                ),
+                "expected usage error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cas_push_and_add_path_fail_closed_before_spawning_on_cgnat_or_traversal() {
+        let ctx = test_context(None, None);
+        let cgnat_err = run_cas_push_store(
+            &CasPushStoreOptions {
+                to: "iroh://3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29@100.100.103.95:7781".to_owned(),
+                store_paths: vec!["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-gen".to_owned()],
+                mantle: Some(PathBuf::from("/nonexistent/mantle")),
+                store: None,
+                state_dir: None,
+                store_prefix: None,
+                nix_compat: true,
+                trust_unsigned: false,
+                is_json: true,
+            },
+            &ctx,
+        );
+        assert!(
+            matches!(cgnat_err, Err(ref msg) if msg.contains("CGNAT")),
+            "expected CGNAT rejection, got {cgnat_err:?}"
+        );
+
+        let traversal_err = run_add_path(
+            &AddPathOptions {
+                name: "radicle-source".to_owned(),
+                source_path: PathBuf::from("../escape"),
+                export: false,
+                mantle: Some(PathBuf::from("/nonexistent/mantle")),
+                store: None,
+                state_dir: None,
+                store_prefix: None,
+                nix_compat: true,
+                is_json: true,
+            },
+            &ctx,
+        );
+        assert!(
+            matches!(traversal_err, Err(ref msg) if msg.contains("traversal")),
+            "expected traversal rejection, got {traversal_err:?}"
+        );
     }
 }

@@ -59,8 +59,8 @@ Fleet & CI:
       run, inspect, and manage the live Iroh QUIC zero-trust P2P Nix/Mantle builder pool
   ci --profile PATH --identity BLAKE3 <subcommand> [arguments]
       explicit, profile-pinned HTTPS developer CI client
-  mantle <doctor|build> [options]
-      run live Mantle host preflight or sandboxed builds via kiln-adapter-mantle
+  mantle <doctor|build|cas-push-store|cas-pull-store|add-path> [options]
+      run Mantle host preflight, builds, direct-LAN Iroh CAS transfers, and store add-path via kiln-adapter-mantle
   ship <service> --store-path </mantle/store/...> --binary-blake3 <64-hex> --host <host> [options]
       plan, verify, and atomically stage a Nix-free Mantle service bundle deployment
   iroh-converge <plan|inspect-disk> [options]

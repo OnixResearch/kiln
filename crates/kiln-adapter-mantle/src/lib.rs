@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
     deny(
@@ -8,6 +9,7 @@
 )]
 
 mod adapter;
+pub mod cas_transfer;
 pub mod causal_diff;
 pub mod commit_derivation;
 pub mod fleet_scheduler;
@@ -21,6 +23,19 @@ pub mod wasm_pack_commit;
 pub mod wire;
 
 pub use adapter::MantleAdapter;
+pub use cas_transfer::{
+    DEFAULT_MANTLE_CAS_IROH_PORT, DEFAULT_MANTLE_STORE_PREFIX, DirectLanIrohPeer,
+    MANTLE_CAS_IROH_ALPN, MAX_CAS_JSON_OUTPUT_BYTES, MAX_CAS_STORE_PATHS, MAX_LOCAL_PATH_BYTES,
+    MAX_PEER_URI_BYTES, MAX_STORE_NAME_BYTES, MAX_STORE_PATH_BYTES, MAX_TRUSTED_KEY_BYTES,
+    MAX_TRUSTED_PUBLIC_KEYS, MantleCasPullStoreRequest, MantleCasPullStoreSummary,
+    MantleCasPushStoreRequest, MantleCasPushStoreSummary, MantleCasStoreOptions,
+    MantleCasTransferError, MantleStoreAddPathRequest, MantleStoreAddPathSummary,
+    NIX_COMPAT_STORE_PREFIX, mantle_cas_pull_store, mantle_cas_pull_store_argv,
+    mantle_cas_push_store, mantle_cas_push_store_argv, mantle_store_add_path,
+    mantle_store_add_path_argv, parse_mantle_cas_pull_store_output,
+    parse_mantle_cas_push_store_output, parse_mantle_store_add_path_output, validate_blake3_hex,
+    validate_local_path, validate_store_name, validate_store_path, validate_store_prefix,
+};
 pub use causal_diff::{
     CacheMissCausalDiff, CausalDiffEntry, CausalDiffError, DerivationFingerprint, DiffSide,
     MAX_CAUSAL_DIFF_ENTRIES, MAX_FINGERPRINT_MAP_ENTRIES,
