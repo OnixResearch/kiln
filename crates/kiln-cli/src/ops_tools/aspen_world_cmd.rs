@@ -359,6 +359,24 @@ fn parse_vault_plan_args(args: &[String]) -> Result<AspenWorldCommand, String> {
     })
 }
 
+fn read_declarative_config_utf8_bounded(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let pre_meta = fs::symlink_metadata(path)
+        .map_err(|err| format!("failed to stat '{}': {err}", path.display()))?;
+    if pre_meta.file_type().is_symlink() {
+        let canonical = fs::canonicalize(path)
+            .map_err(|err| format!("failed to canonicalize '{}': {err}", path.display()))?;
+        if !canonical.starts_with("/nix/store") {
+            return Err(format!(
+                "refusing symlink '{}' resolving outside /nix/store ('{}')",
+                path.display(),
+                canonical.display()
+            ));
+        }
+        return read_regular_utf8_bounded(&canonical, max_bytes);
+    }
+    read_regular_utf8_bounded(path, max_bytes)
+}
+
 fn read_regular_utf8_bounded(path: &Path, max_bytes: u64) -> Result<String, String> {
     let pre_meta = fs::symlink_metadata(path)
         .map_err(|err| format!("failed to stat '{}': {err}", path.display()))?;
@@ -699,7 +717,7 @@ fn resolve_trusted_signers(
         let _ = set.insert(key.clone());
     }
     if let Some(manifest_path) = fleet_manifest {
-        let raw = read_regular_utf8_bounded(manifest_path, MAX_FLEET_MANIFEST_BYTES)?;
+        let raw = read_declarative_config_utf8_bounded(manifest_path, MAX_FLEET_MANIFEST_BYTES)?;
         let manifest = parse_fleet_manifest_json(&raw).map_err(|err| err.to_string())?;
         for key in &manifest.trusted_authority_keys {
             let _vk = parse_strict_ed25519_public_key_hex(key, "fleet.trusted_authority_keys")
@@ -868,7 +886,7 @@ fn run_vault_plan(
     from_epoch: &FleetWorldEpoch,
     output_format: OutputFormat,
 ) -> AspenWorldCliOutcome {
-    let raw = match read_regular_utf8_bounded(manifest_path, MAX_FLEET_MANIFEST_BYTES) {
+    let raw = match read_declarative_config_utf8_bounded(manifest_path, MAX_FLEET_MANIFEST_BYTES) {
         Ok(text) => text,
         Err(err) => {
             return AspenWorldCliOutcome {
