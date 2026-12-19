@@ -44,6 +44,7 @@ path = "src/bin/kiln-hot-ship.rs"
 blake3.workspace = true
 bounded-exec.workspace = true
 fs2.workspace = true
+iroh.workspace = true
 kiln-adapter-iroh = { path = "../kiln-adapter-iroh" }
 kiln-adapter-mantle.workspace = true
 kiln-codec.workspace = true
@@ -62,6 +63,7 @@ git2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 signal-hook = "0.3.18"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 toml.workspace = true
 ureq = { version = "=2.12.1", default-features = false, features = ["tls", "json"] }
 url.workspace = true

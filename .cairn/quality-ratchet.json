@@ -1,0 +1,132 @@
+{
+  "schema": "onix.quality-ratchet.v1",
+  "repo": "OnixResearch/kiln",
+  "vein_large_cluster_min_lines": 40,
+  "scopes": {
+    "kiln_adapter_iroh_framed_wire": {
+      "path_prefix": "crates/kiln-adapter-iroh/src/framed_wire.rs",
+      "octet_tier1_max": 0,
+      "octet_tier2_max": 0,
+      "octet_lint_ceilings": {
+        "no_unwrap": 0,
+        "no_recursion": 0,
+        "ignored_result": 0,
+        "unchecked_division": 0,
+        "unchecked_narrowing": 0,
+        "platform_dependent_cast": 0,
+        "unbounded_collection_growth": 0,
+        "fallible_int_fallback": 0,
+        "sentinel_fallback": 0,
+        "raw_bool_parameter": 0,
+        "usize_in_public_api": 0
+      },
+      "vein_algo_equiv_max": 0,
+      "vein_large_seam_max": 0,
+      "bug_class_allow_max": 0
+    },
+    "kiln_adapter_iroh_fleet_state_sync": {
+      "path_prefix": "crates/kiln-adapter-iroh/src/fleet_state_sync.rs",
+      "octet_tier1_max": 0,
+      "octet_tier2_max": 2,
+      "octet_lint_ceilings": {
+        "no_unwrap": 0,
+        "no_recursion": 0,
+        "ignored_result": 0,
+        "unchecked_division": 0,
+        "unchecked_narrowing": 0,
+        "platform_dependent_cast": 0,
+        "fallible_int_fallback": 0,
+        "sentinel_fallback": 0,
+        "raw_bool_parameter": 0,
+        "usize_in_public_api": 0
+      },
+      "vein_algo_equiv_max": 0,
+      "vein_large_seam_max": 0,
+      "bug_class_allow_max": 0
+    },
+    "kiln_adapter_iroh_verify_dispatch": {
+      "path_prefix": "crates/kiln-adapter-iroh/src/verify_dispatch.rs",
+      "octet_tier1_max": 0,
+      "octet_tier2_max": 0,
+      "octet_lint_ceilings": {
+        "no_unwrap": 0,
+        "no_recursion": 0,
+        "ignored_result": 0,
+        "unchecked_division": 0,
+        "unchecked_narrowing": 0,
+        "platform_dependent_cast": 0,
+        "unbounded_collection_growth": 0,
+        "fallible_int_fallback": 0,
+        "sentinel_fallback": 0,
+        "raw_bool_parameter": 0,
+        "usize_in_public_api": 0
+      },
+      "vein_algo_equiv_max": 0,
+      "vein_large_seam_max": 0,
+      "bug_class_allow_max": 0
+    },
+    "kiln_cli_iroh_converge": {
+      "path_prefix": "crates/kiln-cli/src/ops_tools/iroh_converge.rs",
+      "octet_tier1_max": 0,
+      "octet_tier2_max": 0,
+      "octet_lint_ceilings": {
+        "no_unwrap": 0,
+        "no_recursion": 0,
+        "ignored_result": 0,
+        "unchecked_division": 0,
+        "unchecked_narrowing": 0,
+        "platform_dependent_cast": 0,
+        "unbounded_collection_growth": 0,
+        "fallible_int_fallback": 0,
+        "sentinel_fallback": 0,
+        "raw_bool_parameter": 0,
+        "usize_in_public_api": 0
+      },
+      "vein_algo_equiv_max": 0,
+      "vein_large_seam_max": 0,
+      "bug_class_allow_max": 0
+    },
+    "kiln_cli_converge_daemon": {
+      "path_prefix": "crates/kiln-cli/src/ops_tools/converge_daemon.rs",
+      "octet_tier1_max": 0,
+      "octet_tier2_max": 0,
+      "octet_lint_ceilings": {
+        "no_unwrap": 0,
+        "no_recursion": 0,
+        "ignored_result": 0,
+        "unchecked_division": 0,
+        "unchecked_narrowing": 0,
+        "platform_dependent_cast": 0,
+        "unbounded_collection_growth": 0,
+        "fallible_int_fallback": 0,
+        "sentinel_fallback": 0,
+        "raw_bool_parameter": 0,
+        "usize_in_public_api": 0
+      },
+      "vein_algo_equiv_max": 0,
+      "vein_large_seam_max": 0,
+      "bug_class_allow_max": 0
+    },
+    "kiln_cli_quality_ratchet": {
+      "path_prefix": "crates/kiln-cli/src/gc_tools/quality_ratchet.rs",
+      "octet_tier1_max": 0,
+      "octet_tier2_max": 0,
+      "octet_lint_ceilings": {
+        "no_unwrap": 0,
+        "no_recursion": 0,
+        "ignored_result": 0,
+        "unchecked_division": 0,
+        "unchecked_narrowing": 0,
+        "platform_dependent_cast": 0,
+        "unbounded_collection_growth": 0,
+        "fallible_int_fallback": 0,
+        "sentinel_fallback": 0,
+        "raw_bool_parameter": 0,
+        "usize_in_public_api": 0
+      },
+      "vein_algo_equiv_max": 0,
+      "vein_large_seam_max": 0,
+      "bug_class_allow_max": 0
+    }
+  }
+}

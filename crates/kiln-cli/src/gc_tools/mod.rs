@@ -1,6 +1,7 @@
 //! Pure-Rust GC scoring, decision logging, Underclass review, and workflow helpers.
 
 pub mod decision_log;
+pub mod quality_ratchet;
 pub mod score;
 pub mod score_lexer;
 pub mod underclass_review;

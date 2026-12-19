@@ -45,6 +45,11 @@ subcommands:
        [--raft-quorum-ok true|false] [--earlier-waves-converged true|false]
        [--min-issued-ms <u64>] [--now-ms <u64>]
   inspect-disk --live <file> [--min-free-bytes <u64>]
+  daemon [--fleet <path>] [--host <name>] --iroh-secret-key <path>
+         [--authority-key <64-hex>]... [--authority-keys-file <path>]
+         [--receipt-dir <path>] [--require-qemu-receipt true|false]
+         [--watermark-file <path>] [--nix-copy-from <uri>]
+         [--poll-interval-ms <u64>] [--max-ticks <u64>]
   -h, --help";
 
 /// Fail-closed error type for Iroh fleet config parsing and convergence planning.
@@ -597,6 +602,7 @@ pub fn run_from_args(args: &[String]) -> Result<String, IrohConvergeError> {
         "-h" | "--help" | "help" => Ok(HELP_TEXT.to_owned()),
         "plan" => run_plan_subcommand(rest),
         "inspect-disk" => run_inspect_disk_subcommand(rest),
+        "daemon" => crate::ops_tools::converge_daemon::run_daemon_from_args(rest),
         other => Err(IrohConvergeError::InvalidArgs {
             reason: format!("unknown subcommand '{other}'"),
         }),
@@ -774,7 +780,11 @@ fn run_inspect_disk_subcommand(args: &[String]) -> Result<String, IrohConvergeEr
     })
 }
 
-fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, IrohConvergeError> {
+pub(crate) fn next_arg(
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+) -> Result<String, IrohConvergeError> {
     *idx = idx.saturating_add(1);
     args.get(*idx)
         .cloned()
@@ -783,7 +793,7 @@ fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, Iroh
         })
 }
 
-fn parse_bool_flag(flag: &str, raw: &str) -> Result<bool, IrohConvergeError> {
+pub(crate) fn parse_bool_flag(flag: &str, raw: &str) -> Result<bool, IrohConvergeError> {
     match raw {
         "true" => Ok(true),
         "false" => Ok(false),

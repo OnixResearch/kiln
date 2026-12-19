@@ -1,6 +1,7 @@
 //! Pure-Rust operations CLIs (`onix-worktree-gc`, `onix-deploy`, `kiln-hot-ship`, `kiln disk-gc`).
 
 pub mod common;
+pub mod converge_daemon;
 pub mod deploy;
 pub mod deploy_claims;
 pub mod deploy_cli;
