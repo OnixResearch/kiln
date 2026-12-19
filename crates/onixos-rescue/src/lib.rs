@@ -1,0 +1,43 @@
+//! Static zero-store OnixOS rescue daemon speaking `/onix/rescue/1` over Iroh QUIC.
+//!
+//! # Architecture (Hexagonal / FCIS)
+//!
+//! - [`protocol`]: Pure fail-closed wire contract (`RescueRequest`, `RescueResponse`,
+//!   `BlessedGenerationState`, `RollbackAttemptsState`, and constants).
+//! - [`allowlist`]: Symlink-safe, bounded Ed25519 allowlist and Iroh secret-key loaders.
+//! - [`host`]: Hexagonal [`RescueHostPort`] trait, pure [`RescueService`] orchestration,
+//!   and live [`SystemRescueHostPort`] (`fs2` non-blocking GC lock, `bounded-exec`,
+//!   symlink-safe atomic rollback guard, and real GRUB/bootctl entry verification).
+//! - [`transport`]: Bounded 4-byte length-prefixed JSON framing (64 KiB cap, incremental
+//!   reads, slowloris per-stream timeout, bounded concurrency semaphore), [`RescueServer`]
+//!   (`iroh::protocol::ProtocolHandler`, close code 403 on unallowlisted peer), and
+//!   [`RescueClient`].
+
+#![forbid(unsafe_code)]
+
+pub mod allowlist;
+pub mod host;
+pub mod protocol;
+pub mod transport;
+
+pub use allowlist::{
+    load_allowlist_from_file, load_secret_key_from_file, parse_allowlist_json,
+    parse_secret_key_bytes,
+};
+pub use host::{
+    BootEntryMatch, ExecutionMode, GcExecOutcome, HostStatusSnapshot, RescueHostPort,
+    RescueService, SystemRescueHostConfig, SystemRescueHostPort,
+};
+pub use protocol::{
+    BlessedGenerationState, DEFAULT_ALLOWLIST_PATH, DEFAULT_BLESSED_GENERATION_PATH,
+    DEFAULT_BOOT_ENTRIES_DIR, DEFAULT_CURRENT_SYSTEM_PATH, DEFAULT_GC_LOCK_PATH,
+    DEFAULT_GRUB_CFG_PATH, DEFAULT_IDLE_CONNECTION_TIMEOUT_SECS, DEFAULT_MAX_CONCURRENT_STREAMS,
+    DEFAULT_REQUEST_READ_TIMEOUT_SECS, DEFAULT_RESCUE_UDP_PORT, DEFAULT_ROLLBACK_ATTEMPTS_PATH,
+    DEFAULT_RPC_TIMEOUT_SECS, DEFAULT_SECRET_KEY_PATH, DEFAULT_SYSTEM_PROFILE_NAME,
+    DEFAULT_SYSTEM_PROFILES_DIR, MAX_ALLOWLIST_FILE_BYTES, MAX_ALLOWLIST_PEERS, MAX_BOOT_CFG_BYTES,
+    MAX_BOOT_ENTRY_FILES, MAX_PROFILE_LINKS, MAX_RESCUE_FRAME_BYTES, MAX_ROLLBACK_ATTEMPTS,
+    MAX_STATE_FILE_BYTES, PEER_DENIED_CLOSE_CODE, RESCUE_ALPN, RescueError, RescueGcPayload,
+    RescueRebootPayload, RescueRequest, RescueResponse, RescueRollbackPayload, RescueStatusPayload,
+    RollbackAttemptsState,
+};
+pub use transport::{RescueClient, RescueServer, RescueServerConfig, spawn_rescue_router};

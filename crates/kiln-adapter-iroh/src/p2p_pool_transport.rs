@@ -789,6 +789,13 @@ impl NarBuildExecutor for MantleBuildExecutor {
     }
 }
 
+fn derive_mantle_work_dir_suffix(
+    entropy: Result<[u8; 32], P2pPoolError>,
+) -> Result<String, P2pPoolError> {
+    let bytes = entropy?;
+    Ok(blake3_hash_hex(&bytes).chars().take(12).collect())
+}
+
 fn run_mantle_build_isolated(
     bin: &Path,
     drv_path: &str,
@@ -796,8 +803,7 @@ fn run_mantle_build_isolated(
     max_export_bytes: usize,
 ) -> Result<ExecutedNarBuild, P2pPoolError> {
     let seq = MANTLE_EXEC_WORK_SEQ.fetch_add(1, Ordering::Relaxed);
-    let entropy = read_system_entropy_32().unwrap_or([0u8; 32]);
-    let suffix: String = blake3_hash_hex(&entropy).chars().take(12).collect();
+    let suffix = derive_mantle_work_dir_suffix(read_system_entropy_32())?;
     let work_dir = std::env::temp_dir().join(format!(
         "kiln-mantle-p2p-{}-{seq}-{suffix}",
         std::process::id()
@@ -4720,5 +4726,21 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn mantle_work_dir_suffix_fails_closed_when_entropy_unavailable() {
+        let zero_suffix: String = blake3_hash_hex(&[0u8; 32]).chars().take(12).collect();
+        let err = derive_mantle_work_dir_suffix(Err(P2pPoolError::Transport(
+            "entropy source unavailable".to_owned(),
+        )));
+        assert!(matches!(err, Err(P2pPoolError::Transport(_))));
+
+        let ok_suffix = derive_mantle_work_dir_suffix(Ok([0x42u8; 32]));
+        assert!(ok_suffix.is_ok());
+        if let Ok(suffix) = ok_suffix {
+            assert_eq!(suffix.len(), 12);
+            assert_ne!(suffix, zero_suffix);
+        }
     }
 }

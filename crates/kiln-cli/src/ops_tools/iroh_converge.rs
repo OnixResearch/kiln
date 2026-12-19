@@ -6,7 +6,6 @@
 //! against host live telemetry via [`kiln_adapter_iroh::plan_host_convergence`] and
 //! [`kiln_adapter_iroh::evaluate_disk_health`], and renders deterministic JSON reports.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
@@ -14,25 +13,28 @@ use std::path::Path;
 
 use kiln_adapter_iroh::{
     ConvergenceAction, DEFAULT_MAX_FUTURE_SKEW_MS, DEFAULT_MAX_TELEMETRY_AGE_MS,
-    DEFAULT_MIN_FREE_BYTES, DesiredHostGeneration, DiskHealthReport, DiskHealthStatus,
-    FleetStateError, HostConvergenceInput, LiveHostTelemetry, SignedEnvelope, evaluate_disk_health,
-    parse_ed25519_public_key_hex, plan_host_convergence,
+    DesiredHostGeneration, FleetStateError, HostConvergenceInput, LiveHostTelemetry,
+    SignedEnvelope, plan_host_convergence,
+};
+pub use onix_fleet_wire_core::{
+    DEFAULT_IROH_FLEET_MANIFEST_PATH as DEFAULT_IROH_FLEET_CONFIG_PATH, FleetEndpointSelector,
+    FleetManifestError, FleetPeerRecord, FleetPeerRecord as IrohFleetPeerConfig,
+    IROH_FLEET_MANIFEST_SCHEMA as IROH_FLEET_CONFIG_SCHEMA, IrohAlpnEntry, IrohFleetCapabilities,
+    IrohFleetConfig,
+};
+use onix_fleet_wire_core::{
+    DEFAULT_MIN_FREE_BYTES, DiskHealthReport, DiskHealthStatus, MAX_TRUSTED_AUTHORITY_KEYS,
+    evaluate_disk_health, parse_ed25519_public_key_hex, parse_fleet_manifest_json,
 };
 use serde::{Deserialize, Serialize};
 
-/// Canonical default path for the host's Iroh fleet configuration manifest.
-pub const DEFAULT_IROH_FLEET_CONFIG_PATH: &str = "/etc/kiln/iroh-fleet.json";
-/// Expected schema version inside `/etc/kiln/iroh-fleet.json`.
-pub const IROH_FLEET_CONFIG_SCHEMA: &str = "onix.iroh-fleet.v1";
 /// Schema identifier for rendered JSON convergence plans.
 pub const IROH_CONVERGE_REPORT_SCHEMA: &str = "kiln.iroh-converge-plan.v1";
 /// Schema identifier for rendered fleet-wide disk headroom summaries.
 pub const IROH_FLEET_DISK_SUMMARY_SCHEMA: &str = "kiln.iroh-fleet-disk-summary.v1";
 
 const MAX_FLEET_CONFIG_BYTES: usize = 256 * 1024;
-const MAX_FLEET_PEERS: usize = 256;
-const MAX_ALPNS: usize = 64;
-const MAX_HOST_BYTES: usize = 128;
+const MAX_TRUSTED_AUTHORITY_KEYS_USIZE: usize = 256;
 
 const HELP_TEXT: &str = "\
 usage: kiln iroh-converge <subcommand> [options]
@@ -88,299 +90,38 @@ impl From<FleetStateError> for IrohConvergeError {
     }
 }
 
-/// Host-local capabilities block inside `/etc/kiln/iroh-fleet.json`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct IrohFleetCapabilities {
-    #[serde(default)]
-    pub verify_kvm: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub store_blobs_port: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vault_alpn: Option<String>,
-}
-
-/// Canonical Onix ALPN registry entry inside `/etc/kiln/iroh-fleet.json`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct IrohAlpnEntry {
-    pub alpn: String,
-    pub udp_port: u16,
-    pub service: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-}
-
-/// One fleet peer descriptor inside `/etc/kiln/iroh-fleet.json` (`onix.iroh-fleet.v1`).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct IrohFleetPeerConfig {
-    pub host: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub endpoint_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kiln_endpoint_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mantle_endpoint_id: Option<String>,
-    #[serde(
-        default,
-        alias = "lan_address",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub lan_ipv4: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub iroh_port: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub role: Option<String>,
-    #[serde(default, alias = "has_kvm")]
-    pub verify_kvm: bool,
-    #[serde(default)]
-    pub raft_voter: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub store_blobs_port: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub http_cas_port: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vault_alpn: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub endpoints: Option<BTreeMap<String, String>>,
-    #[serde(default)]
-    pub rollout_wave: u32,
-}
-
-impl IrohFleetPeerConfig {
-    /// Resolve this peer's primary Kiln Ed25519 `EndpointId` fail-closed.
-    ///
-    /// If both `endpoint_id` and `kiln_endpoint_id` are set, they must match.
-    ///
-    /// # Errors
-    /// Returns [`IrohConvergeError::InvalidConfig`] if missing, mismatched, or invalid.
-    pub fn effective_endpoint_id(&self) -> Result<&str, IrohConvergeError> {
-        let resolved = match (&self.endpoint_id, &self.kiln_endpoint_id) {
-            (Some(a), Some(b)) => {
-                if a != b {
-                    return Err(IrohConvergeError::InvalidConfig {
-                        reason: format!(
-                            "peer '{}' has mismatched endpoint_id and kiln_endpoint_id",
-                            self.host
-                        ),
-                    });
+impl From<FleetManifestError> for IrohConvergeError {
+    fn from(err: FleetManifestError) -> Self {
+        match err {
+            FleetManifestError::InputTooLarge { len, max } => {
+                match (
+                    len.and_then(|v| usize::try_from(v).ok()),
+                    usize::try_from(max).ok(),
+                ) {
+                    (Some(len), Some(max)) => Self::InputTooLarge { len, max },
+                    _ => Self::InvalidConfig {
+                        reason: format!("fleet manifest exceeds maximum {max} bytes"),
+                    },
                 }
-                a.as_str()
             }
-            (Some(a), None) => a.as_str(),
-            (None, Some(b)) => b.as_str(),
-            (None, None) => {
-                return Err(IrohConvergeError::InvalidConfig {
-                    reason: format!(
-                        "peer '{}' must specify endpoint_id or kiln_endpoint_id",
-                        self.host
-                    ),
-                });
-            }
-        };
-        let _ = parse_ed25519_public_key_hex(resolved, "peer.endpoint_id")?;
-        Ok(resolved)
+            FleetManifestError::InvalidJson { detail } => Self::InvalidJson {
+                context: "iroh-fleet.json".to_owned(),
+                detail,
+            },
+            other => Self::InvalidConfig {
+                reason: other.to_string(),
+            },
+        }
     }
 }
 
-/// Host-local fleet membership and registry configuration (`/etc/kiln/iroh-fleet.json`).
-///
-/// Natively accepts the real `onix.iroh-fleet.v1` JSON emitted by
-/// `onixos/services/iroh-fleet.ncl` (tolerating forward-compatible optional fields)
-/// as well as optional convergence overrides (`self_endpoint_id`,
-/// `trusted_authority_keys`, `min_free_bytes`).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct IrohFleetConfig {
-    pub schema: String,
-    #[serde(alias = "self_host")]
-    pub host: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub self_endpoint_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transport_underlay: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tailscale_required: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lan_subnet: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capabilities: Option<IrohFleetCapabilities>,
-    #[serde(default)]
-    pub alpns: Vec<IrohAlpnEntry>,
-    #[serde(default)]
-    pub trusted_authority_keys: Vec<String>,
-    #[serde(default = "default_min_free_bytes")]
-    pub min_free_bytes: u64,
-    #[serde(default)]
-    pub peers: Vec<IrohFleetPeerConfig>,
-}
-
-fn default_min_free_bytes() -> u64 {
-    DEFAULT_MIN_FREE_BYTES
-}
-
-impl IrohFleetConfig {
-    /// Resolve this host's canonical 64-hex Ed25519 `EndpointId`.
-    ///
-    /// Uses explicit `self_endpoint_id` when present (checking consistency with any
-    /// peer matching `self.host`), otherwise resolves from the peer in `peers` whose
-    /// `host == self.host`.
-    ///
-    /// # Errors
-    /// Returns [`IrohConvergeError::InvalidConfig`] if no matching valid endpoint ID exists.
-    pub fn resolve_self_endpoint_id(&self) -> Result<String, IrohConvergeError> {
-        let peer_match = self
-            .peers
-            .iter()
-            .find(|peer| peer.host == self.host)
-            .map(IrohFleetPeerConfig::effective_endpoint_id)
-            .transpose()?;
-
-        match (&self.self_endpoint_id, peer_match) {
-            (Some(explicit), Some(from_peer)) => {
-                let _ = parse_ed25519_public_key_hex(explicit, "self_endpoint_id")?;
-                if explicit != from_peer {
-                    return Err(IrohConvergeError::InvalidConfig {
-                        reason: format!(
-                            "self_endpoint_id does not match peer entry for host '{}'",
-                            self.host
-                        ),
-                    });
-                }
-                Ok(explicit.clone())
-            }
-            (Some(explicit), None) => {
-                let _ = parse_ed25519_public_key_hex(explicit, "self_endpoint_id")?;
-                Ok(explicit.clone())
-            }
-            (None, Some(from_peer)) => Ok(from_peer.to_owned()),
-            (None, None) => Err(IrohConvergeError::InvalidConfig {
-                reason: format!(
-                    "cannot resolve self endpoint_id: neither self_endpoint_id nor a peer entry matching host '{}' is present",
-                    self.host
-                ),
-            }),
-        }
-    }
-
-    /// Return the deduplicated trusted authority key set combining config keys and
-    /// any caller-supplied keys.
-    ///
-    /// # Errors
-    /// Returns [`IrohConvergeError::InvalidConfig`] if any key is invalid or the combined
-    /// authority set is empty.
-    pub fn resolved_authority_set(
-        &self,
-        extra_authority_keys: &[String],
-    ) -> Result<BTreeSet<String>, IrohConvergeError> {
-        let mut keys = BTreeSet::new();
-        for key in self
-            .trusted_authority_keys
-            .iter()
-            .chain(extra_authority_keys.iter())
-        {
-            let _ = parse_ed25519_public_key_hex(key, "trusted_authority_keys")?;
-            keys.insert(key.clone());
-        }
-        if keys.is_empty() {
-            return Err(IrohConvergeError::InvalidConfig {
-                reason: "no trusted authority keys configured (provide trusted_authority_keys in config or --authority-key / --authority-keys-file)".to_owned(),
-            });
-        }
-        Ok(keys)
-    }
-
-    /// Fail-closed validation of schema, host identity, ALPN bounds, optional authority
-    /// keys, and peer uniqueness.
-    ///
-    /// # Errors
-    /// Returns [`IrohConvergeError::InvalidConfig`] on any invalid field.
-    pub fn validate(&self) -> Result<(), IrohConvergeError> {
-        if self.schema != IROH_FLEET_CONFIG_SCHEMA {
-            return Err(IrohConvergeError::InvalidConfig {
-                reason: format!(
-                    "schema '{}' does not match expected '{IROH_FLEET_CONFIG_SCHEMA}'",
-                    self.schema
-                ),
-            });
-        }
-        validate_host_identifier(&self.host, "host")?;
-        if self.alpns.len() > MAX_ALPNS {
-            return Err(IrohConvergeError::InvalidConfig {
-                reason: format!(
-                    "alpn count {} exceeds maximum {MAX_ALPNS}",
-                    self.alpns.len()
-                ),
-            });
-        }
-        for key in &self.trusted_authority_keys {
-            let _ = parse_ed25519_public_key_hex(key, "trusted_authority_keys")?;
-        }
-        if self.peers.len() > MAX_FLEET_PEERS {
-            return Err(IrohConvergeError::InvalidConfig {
-                reason: format!(
-                    "peer count {} exceeds maximum {MAX_FLEET_PEERS}",
-                    self.peers.len()
-                ),
-            });
-        }
-
-        let mut seen_endpoints = BTreeSet::new();
-        let mut seen_hosts = BTreeSet::new();
-        for peer in &self.peers {
-            validate_host_identifier(&peer.host, "peer.host")?;
-            if !seen_hosts.insert(peer.host.as_str()) {
-                return Err(IrohConvergeError::InvalidConfig {
-                    reason: format!("duplicate peer host '{}'", peer.host),
-                });
-            }
-            let endpoint_id = peer.effective_endpoint_id()?;
-            if !seen_endpoints.insert(endpoint_id) {
-                return Err(IrohConvergeError::InvalidConfig {
-                    reason: format!("duplicate peer endpoint_id '{endpoint_id}'"),
-                });
-            }
-            if let Some(mantle_id) = &peer.mantle_endpoint_id {
-                let _ = parse_ed25519_public_key_hex(mantle_id, "peer.mantle_endpoint_id")?;
-            }
-        }
-
-        let _ = self.resolve_self_endpoint_id()?;
-        Ok(())
-    }
-}
-
-fn validate_host_identifier(host: &str, field: &str) -> Result<(), IrohConvergeError> {
-    if host.is_empty()
-        || host.len() > MAX_HOST_BYTES
-        || !host
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'-' | b'.' | b'_'))
-    {
-        return Err(IrohConvergeError::InvalidConfig {
-            reason: format!(
-                "field '{field}' is empty, oversized, or contains disallowed characters"
-            ),
-        });
-    }
-    Ok(())
-}
-
-/// Parse and validate `/etc/kiln/iroh-fleet.json` content fail-closed.
+/// Parse and validate `/etc/kiln/iroh-fleet.json` content fail-closed via
+/// [`onix_fleet_wire_core::parse_fleet_manifest_json`].
 ///
 /// # Errors
 /// Returns [`IrohConvergeError`] if oversized, malformed JSON, or invalid config.
 pub fn parse_iroh_fleet_config(raw: &str) -> Result<IrohFleetConfig, IrohConvergeError> {
-    if raw.len() > MAX_FLEET_CONFIG_BYTES {
-        return Err(IrohConvergeError::InputTooLarge {
-            len: raw.len(),
-            max: MAX_FLEET_CONFIG_BYTES,
-        });
-    }
-    let config: IrohFleetConfig =
-        serde_json::from_str(raw).map_err(|err| IrohConvergeError::InvalidJson {
-            context: "iroh-fleet.json".to_owned(),
-            detail: err.to_string(),
-        })?;
-    config.validate()?;
-    Ok(config)
+    parse_fleet_manifest_json(raw).map_err(IrohConvergeError::from)
 }
 
 /// Load and validate `/etc/kiln/iroh-fleet.json` from disk using a bounded read.
@@ -396,7 +137,8 @@ pub fn load_iroh_fleet_config(path: &Path) -> Result<IrohFleetConfig, IrohConver
 /// newline-delimited 64-hex strings with optional `#` comments).
 ///
 /// # Errors
-/// Returns [`IrohConvergeError`] if empty or containing any invalid key.
+/// Returns [`IrohConvergeError`] if empty, exceeding [`MAX_TRUSTED_AUTHORITY_KEYS`],
+/// or containing any invalid Ed25519 key.
 pub fn parse_authority_keys_content(raw: &str) -> Result<Vec<String>, IrohConvergeError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -422,8 +164,16 @@ pub fn parse_authority_keys_content(raw: &str) -> Result<Vec<String>, IrohConver
             reason: "authority keys file contains no keys".to_owned(),
         });
     }
+    if keys.len() > MAX_TRUSTED_AUTHORITY_KEYS_USIZE {
+        return Err(IrohConvergeError::InvalidConfig {
+            reason: format!(
+                "authority keys count {} exceeds maximum {MAX_TRUSTED_AUTHORITY_KEYS}",
+                keys.len()
+            ),
+        });
+    }
     for key in &keys {
-        let _ = parse_ed25519_public_key_hex(key, "authority_keys_file")?;
+        let _verified = parse_ed25519_public_key_hex(key, "authority_keys_file")?;
     }
     Ok(keys)
 }
@@ -837,6 +587,7 @@ fn read_bounded_utf8(path: &Path) -> Result<String, IrohConvergeError> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fs;
 
     use kiln_adapter_iroh::{
@@ -1045,9 +796,13 @@ mod tests {
         ));
 
         // Fails closed if no trusted authority key is provided at plan time.
-        assert!(matches!(
+        assert_eq!(
             parsed.resolved_authority_set(&[]),
-            Err(IrohConvergeError::InvalidConfig { .. })
+            Err(FleetManifestError::NoTrustedAuthorityKeys)
+        );
+        assert!(matches!(
+            IrohConvergeError::from(FleetManifestError::NoTrustedAuthorityKeys),
+            IrohConvergeError::InvalidConfig { .. }
         ));
 
         Ok(())

@@ -59,6 +59,7 @@ kiln-implementer.workspace = true
 kiln-adapter-cairn.workspace = true
 kiln-adapter-egglog.workspace = true
 kiln-web-service = { path = "../kiln-web-service" }
+onix-fleet-wire-core = { path = "../onix-fleet-wire-core" }
 git2.workspace = true
 serde.workspace = true
 serde_json.workspace = true

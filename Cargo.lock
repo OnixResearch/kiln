@@ -5808,6 +5808,7 @@ dependencies = [
  "kiln-standalone",
  "kiln-types",
  "kiln-web-service",
+ "onix-fleet-wire-core",
  "serde",
  "serde_json",
  "signal-hook",
@@ -5842,6 +5843,20 @@ dependencies = [
  "radicle-oid",
  "tempfile",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "onixos-rescue"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bounded-exec",
+ "fs2",
+ "iroh",
+ "onix-fleet-wire-core",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
