@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 pub const DERIVATION_GRAPH_SCHEMA: &str = "kiln.iroh.derivation-graph.v1";
 /// Dedicated ALPN for lazy BLAKE3 `tree_id` binary-cache replication over Iroh.
 pub const TREE_CACHE_ALPN: &[u8] = b"kiln.mantle-vcs.tree-cache.v1";
-pub use crate::framed_wire::{BLAKE3_HEX_LEN, is_canonical_blake3_hex};
+pub use onix_fleet_wire_core::hex::{BLAKE3_HEX_LEN, is_canonical_blake3_hex};
 
 /// Maximum number of derivation nodes carried in one graph announcement.
 pub const MAX_ANNOUNCED_DERIVATIONS: usize = 512;

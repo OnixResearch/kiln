@@ -5,6 +5,7 @@ members = [
   "crates/kiln-review-core",
   "crates/kiln-impl-core",
   "crates/kiln-fleet-core",
+  "crates/onix-fleet-wire-core",
   "crates/kiln-http-shell",
   "crates/kiln-forge-shell",
   "crates/kiln-core",
@@ -77,6 +78,7 @@ default-members = [
   "crates/kiln-review-core",
   "crates/kiln-impl-core",
   "crates/kiln-fleet-core",
+  "crates/onix-fleet-wire-core",
   "crates/kiln-http-shell",
   "crates/kiln-forge-shell",
   "crates/kiln-core",
@@ -258,6 +260,7 @@ kiln-ci-core = { path = "crates/kiln-ci-core" }
 kiln-review-core = { path = "crates/kiln-review-core" }
 kiln-impl-core = { path = "crates/kiln-impl-core" }
 kiln-fleet-core = { path = "crates/kiln-fleet-core" }
+onix-fleet-wire-core = { path = "crates/onix-fleet-wire-core" }
 kiln-http-shell = { path = "crates/kiln-http-shell" }
 kiln-forge-shell = { path = "crates/kiln-forge-shell" }
 kiln-core = { package = "onix-kiln-core", path = "crates/kiln-core" }
@@ -332,6 +335,7 @@ default_scope = [
   "-p", "kiln-review-core",
   "-p", "kiln-impl-core",
   "-p", "kiln-fleet-core",
+  "-p", "onix-fleet-wire-core",
   "-p", "kiln-http-shell",
   "-p", "kiln-forge-shell",
   "-p", "onix-kiln-core",

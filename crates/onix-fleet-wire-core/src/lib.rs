@@ -1,0 +1,38 @@
+//! Pure, zero-async, `#![forbid(unsafe_code)]` wire contract primitives shared
+//! across OnixOS and Kiln Iroh fleet services.
+//!
+//! This crate intentionally carries zero async runtime, zero OS/Unix dependencies,
+//! and zero ambient clock reads so that every validator, parser, and canonicalizer
+//! is 100% deterministic and fail-closed.
+
+#![forbid(unsafe_code)]
+
+pub mod canonical_json;
+pub mod disk_headroom;
+pub mod fleet_manifest;
+pub mod hex;
+pub mod store_path;
+
+pub use canonical_json::{
+    CanonicalJsonError, MAX_CANONICAL_JSON_DEPTH, canonical_python_json_string,
+    compute_canonical_receipt_blake3, try_canonical_python_json_string,
+};
+pub use disk_headroom::{
+    DEFAULT_MIN_FREE_BYTES, DISK_CRITICAL_USED_PCT, DISK_WARN_USED_PCT, DiskHealthReport,
+    DiskHealthStatus, evaluate_disk_health,
+};
+pub use fleet_manifest::{
+    DEFAULT_IROH_FLEET_MANIFEST_PATH, FleetEndpointSelector, FleetManifestError, FleetPeerRecord,
+    IROH_FLEET_MANIFEST_SCHEMA, IrohAlpnEntry, IrohFleetCapabilities, IrohFleetConfig,
+    MAX_FLEET_ALPNS, MAX_FLEET_MANIFEST_BYTES, MAX_FLEET_PEERS, MAX_HOST_NAME_BYTES,
+    MAX_PEER_ENDPOINTS, MAX_TRUSTED_AUTHORITY_KEYS, parse_ed25519_public_key_hex,
+    parse_fleet_manifest_json,
+};
+pub use hex::{
+    BLAKE3_HEX_LEN, blake3_hash_hex, decode_hex_32_lower, decode_hex_64_lower, encode_hex_lower,
+    hex_nibble_lower, is_canonical_blake3_hex,
+};
+pub use store_path::{
+    MAX_STORE_PATH_BYTES, NIX_STORE_HASH_LEN, NIX_STORE_PREFIX, StorePathError,
+    validate_nix_store_path,
+};

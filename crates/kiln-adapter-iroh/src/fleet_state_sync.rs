@@ -33,10 +33,14 @@ use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, Watcher};
 use iroh_gossip::{Gossip, TopicId};
 use iroh_smol_kv::{Client as KvClient, Config as KvConfig, ExpiryConfig, WriteScope};
+pub use onix_fleet_wire_core::disk_headroom::{
+    DEFAULT_MIN_FREE_BYTES, DISK_CRITICAL_USED_PCT, DISK_WARN_USED_PCT, DiskHealthReport,
+    DiskHealthStatus, evaluate_disk_health,
+};
+pub use onix_fleet_wire_core::hex::encode_hex_lower;
+use onix_fleet_wire_core::hex::{decode_hex_64_lower, is_canonical_blake3_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
-
-use crate::framed_wire::{hex_nibble_lower, is_canonical_blake3_hex};
 
 /// Canonical Iroh ALPN for signed fleet desired-state and live-telemetry sync.
 pub const FLEET_STATE_ALPN: &[u8] = b"/onix/fleet-state/1";
@@ -53,12 +57,6 @@ pub const SIGNED_ENVELOPE_DOMAIN_DESIRED: &[u8] = b"onix.fleet-state.desired-gen
 /// Domain-separation prefix for Ed25519 signatures over [`LiveHostTelemetry`].
 pub const SIGNED_ENVELOPE_DOMAIN_LIVE: &[u8] = b"onix.fleet-state.live-telemetry.v1\0";
 
-/// Default minimum free disk bytes required before convergence (1 GiB).
-pub const DEFAULT_MIN_FREE_BYTES: u64 = 1024 * 1024 * 1024;
-/// Disk usage percentage at or above which a warning is emitted.
-pub const DISK_WARN_USED_PCT: u8 = 85;
-/// Disk usage percentage at or above which convergence is blocked to prevent ENOSPC.
-pub const DISK_CRITICAL_USED_PCT: u8 = 90;
 /// Default maximum future clock skew tolerated on `issued_ms` / `reported_ms` (60 seconds).
 pub const DEFAULT_MAX_FUTURE_SKEW_MS: u64 = 60_000;
 /// Default maximum age tolerated for host live telemetry before failing closed (5 minutes).
@@ -75,7 +73,7 @@ pub const MAX_HOST_NAME_BYTES: usize = 128;
 /// Maximum byte length of a `config_rev` identifier.
 pub const MAX_CONFIG_REV_BYTES: usize = 128;
 /// Maximum byte length of a Nix store path.
-pub const MAX_STORE_PATH_BYTES: usize = 512;
+pub const MAX_STORE_PATH_BYTES: usize = onix_fleet_wire_core::store_path::MAX_STORE_PATH_BYTES;
 /// Maximum number of `running_pid_exe_hashes` entries per telemetry record.
 pub const MAX_RUNNING_PID_HASHES: usize = 256;
 /// Maximum number of `failed_units` entries per telemetry record.
@@ -91,10 +89,7 @@ pub const DESIRED_KEY_PREFIX: &str = "/desired/";
 /// Key prefix for live host telemetry envelopes in `iroh-smol-kv`.
 pub const LIVE_KEY_PREFIX: &str = "/live/";
 
-const ED25519_PUBLIC_KEY_HEX_LEN: usize = 64;
 const ED25519_SIGNATURE_HEX_LEN: usize = 128;
-const NIX_STORE_PREFIX: &str = "/nix/store/";
-const NIX_STORE_HASH_LEN: usize = 32;
 const PEER_DENIED_CLOSE_CODE: u32 = 403;
 
 /// Derive the default deterministic `iroh-gossip` [`TopicId`] bound to [`FLEET_STATE_ALPN`].
@@ -401,27 +396,6 @@ pub struct LiveHostTelemetry {
     pub reported_ms: u64,
 }
 
-/// Disk headroom classification returned by [`evaluate_disk_health`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DiskHealthStatus {
-    Healthy,
-    Warning,
-    CriticalEnospcRisk,
-}
-
-/// Pre-ENOSPC disk headroom assessment for a host.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct DiskHealthReport {
-    pub status: DiskHealthStatus,
-    pub disk_free_bytes: u64,
-    pub disk_total_bytes: u64,
-    pub used_pct: u8,
-    pub min_free_bytes: u64,
-    pub blocks_convergence: bool,
-    pub reason: String,
-}
-
 /// Reason convergence was blocked by local safety gates.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -488,54 +462,11 @@ pub struct HostConvergenceInput<'a> {
 /// # Errors
 /// Returns [`FleetStateError::InvalidStorePath`] if the store path violates format rules.
 pub fn validate_nix_store_path(path: &str, field: &str) -> Result<(), FleetStateError> {
-    if path.len() > MAX_STORE_PATH_BYTES {
-        return Err(FleetStateError::InvalidStorePath {
+    onix_fleet_wire_core::store_path::validate_nix_store_path(path).map_err(|_| {
+        FleetStateError::InvalidStorePath {
             field: field.to_owned(),
-        });
-    }
-    let Some(rest) = path.strip_prefix(NIX_STORE_PREFIX) else {
-        return Err(FleetStateError::InvalidStorePath {
-            field: field.to_owned(),
-        });
-    };
-    if rest.contains('/') || rest.contains("..") {
-        return Err(FleetStateError::InvalidStorePath {
-            field: field.to_owned(),
-        });
-    }
-    let Some((hash_part, name_part)) = rest.split_once('-') else {
-        return Err(FleetStateError::InvalidStorePath {
-            field: field.to_owned(),
-        });
-    };
-    if hash_part.len() != NIX_STORE_HASH_LEN || !hash_part.bytes().all(is_nix_base32_byte) {
-        return Err(FleetStateError::InvalidStorePath {
-            field: field.to_owned(),
-        });
-    }
-    if name_part.is_empty()
-        || name_part.starts_with('.')
-        || !name_part.bytes().all(is_valid_store_name_byte)
-    {
-        return Err(FleetStateError::InvalidStorePath {
-            field: field.to_owned(),
-        });
-    }
-    Ok(())
-}
-
-fn is_nix_base32_byte(b: u8) -> bool {
-    matches!(
-        b,
-        b'0'..=b'9' | b'a'..=b'd' | b'f'..=b'n' | b'p'..=b's' | b'v'..=b'z'
-    )
-}
-
-fn is_valid_store_name_byte(b: u8) -> bool {
-    matches!(
-        b,
-        b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'+' | b'-' | b'.' | b'_' | b'?' | b'='
-    )
+        }
+    })
 }
 
 /// Validate a canonical lowercase 64-hex Ed25519 public key / Iroh [`EndpointId`].
@@ -546,40 +477,11 @@ pub fn parse_ed25519_public_key_hex(
     hex_str: &str,
     field: &str,
 ) -> Result<VerifyingKey, FleetStateError> {
-    if hex_str.len() != ED25519_PUBLIC_KEY_HEX_LEN
-        || !hex_str
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return Err(FleetStateError::InvalidEndpointId {
+    onix_fleet_wire_core::fleet_manifest::parse_ed25519_public_key_hex(hex_str, field).map_err(
+        |_| FleetStateError::InvalidEndpointId {
             field: field.to_owned(),
-        });
-    }
-    let bytes =
-        decode_hex_fixed::<32>(hex_str).ok_or_else(|| FleetStateError::InvalidEndpointId {
-            field: field.to_owned(),
-        })?;
-    VerifyingKey::from_bytes(&bytes).map_err(|_| FleetStateError::InvalidEndpointId {
-        field: field.to_owned(),
-    })
-}
-
-/// Encode bytes as canonical lowercase hex.
-#[must_use]
-pub fn encode_hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-    for &byte in bytes {
-        let hi = usize::from(byte >> 4);
-        let lo = usize::from(byte & 0x0f);
-        if let Some(&c) = HEX.get(hi) {
-            out.push(char::from(c));
-        }
-        if let Some(&c) = HEX.get(lo) {
-            out.push(char::from(c));
-        }
-    }
-    out
+        },
+    )
 }
 
 /// Return the canonical lowercase 64-hex verifying key string for an Ed25519 [`SigningKey`].
@@ -598,23 +500,6 @@ pub fn ed25519_public_key_hex_from_seed(seed: &[u8; 32]) -> String {
 #[must_use]
 pub fn ed25519_signing_key_from_iroh(secret_key: &SecretKey) -> SigningKey {
     SigningKey::from_bytes(&secret_key.to_bytes())
-}
-
-fn decode_hex_fixed<const N: usize>(hex: &str) -> Option<[u8; N]> {
-    let expected_len = N.checked_mul(2)?;
-    if hex.len() != expected_len {
-        return None;
-    }
-    let mut out = [0u8; N];
-    let bytes = hex.as_bytes();
-    for (idx, slot) in out.iter_mut().enumerate() {
-        let hi_idx = idx.checked_mul(2)?;
-        let lo_idx = hi_idx.checked_add(1)?;
-        let hi = hex_nibble_lower(*bytes.get(hi_idx)?)?;
-        let lo = hex_nibble_lower(*bytes.get(lo_idx)?)?;
-        *slot = (hi << 4) | lo;
-    }
-    Some(out)
 }
 
 fn validate_host_name(host: &str) -> Result<(), FleetStateError> {
@@ -849,7 +734,7 @@ fn verify_envelope_signature<T: Serialize>(
     {
         return Err(FleetStateError::InvalidSignatureEncoding);
     }
-    let sig_bytes = decode_hex_fixed::<64>(&envelope.signature_hex)
+    let sig_bytes = decode_hex_64_lower(&envelope.signature_hex)
         .ok_or(FleetStateError::InvalidSignatureEncoding)?;
     let signature = Signature::from_bytes(&sig_bytes);
     let preimage = signing_preimage(domain, &envelope.payload)?;
@@ -1042,111 +927,6 @@ pub fn verify_live_telemetry(
     let _ = verify_envelope_signature(SIGNED_ENVELOPE_DOMAIN_LIVE, envelope)?;
     envelope.payload.validate()?;
     Ok(())
-}
-
-/// Evaluate pre-ENOSPC disk headroom without division-by-zero or overflow.
-///
-/// - `disk_total_bytes == 0` OR `disk_free_bytes > disk_total_bytes` ->
-///   [`DiskHealthStatus::CriticalEnospcRisk`] (`used_pct = 100`, `blocks_convergence = true`).
-/// - `used_pct >= 90%` OR `disk_free_bytes < min_free_bytes` ->
-///   [`DiskHealthStatus::CriticalEnospcRisk`] (`blocks_convergence = true`).
-/// - `used_pct >= 85%` -> [`DiskHealthStatus::Warning`] (`blocks_convergence = false`).
-/// - Otherwise -> [`DiskHealthStatus::Healthy`] (`blocks_convergence = false`).
-#[must_use]
-pub fn evaluate_disk_health(
-    disk_free_bytes: u64,
-    disk_total_bytes: u64,
-    min_free_bytes: u64,
-) -> DiskHealthReport {
-    if disk_total_bytes == 0 {
-        return DiskHealthReport {
-            status: DiskHealthStatus::CriticalEnospcRisk,
-            disk_free_bytes,
-            disk_total_bytes,
-            used_pct: 100,
-            min_free_bytes,
-            blocks_convergence: true,
-            reason: "disk_total_bytes is zero; blocking convergence fail-closed".to_owned(),
-        };
-    }
-
-    if disk_free_bytes > disk_total_bytes {
-        return DiskHealthReport {
-            status: DiskHealthStatus::CriticalEnospcRisk,
-            disk_free_bytes,
-            disk_total_bytes,
-            used_pct: 100,
-            min_free_bytes,
-            blocks_convergence: true,
-            reason: format!(
-                "invalid disk telemetry: disk_free_bytes ({disk_free_bytes}) exceeds disk_total_bytes ({disk_total_bytes}); blocking convergence fail-closed"
-            ),
-        };
-    }
-
-    let used_bytes = disk_total_bytes.saturating_sub(disk_free_bytes);
-    let Some(raw_pct) = u128::from(used_bytes)
-        .saturating_mul(100)
-        .checked_div(u128::from(disk_total_bytes))
-    else {
-        return DiskHealthReport {
-            status: DiskHealthStatus::CriticalEnospcRisk,
-            disk_free_bytes,
-            disk_total_bytes,
-            used_pct: 100,
-            min_free_bytes,
-            blocks_convergence: true,
-            reason: "disk_total_bytes is zero; blocking convergence fail-closed".to_owned(),
-        };
-    };
-    let used_pct = u8::try_from(raw_pct.min(100)).unwrap_or(100);
-
-    if used_pct >= DISK_CRITICAL_USED_PCT || disk_free_bytes < min_free_bytes {
-        let reason = if used_pct >= DISK_CRITICAL_USED_PCT && disk_free_bytes < min_free_bytes {
-            format!(
-                "critical ENOSPC risk: disk {used_pct}% used (>= {DISK_CRITICAL_USED_PCT}%) and {disk_free_bytes}B free (< {min_free_bytes}B)"
-            )
-        } else if used_pct >= DISK_CRITICAL_USED_PCT {
-            format!("critical ENOSPC risk: disk {used_pct}% used (>= {DISK_CRITICAL_USED_PCT}%)")
-        } else {
-            format!(
-                "critical ENOSPC risk: {disk_free_bytes}B free is below minimum {min_free_bytes}B"
-            )
-        };
-        return DiskHealthReport {
-            status: DiskHealthStatus::CriticalEnospcRisk,
-            disk_free_bytes,
-            disk_total_bytes,
-            used_pct,
-            min_free_bytes,
-            blocks_convergence: true,
-            reason,
-        };
-    }
-
-    if used_pct >= DISK_WARN_USED_PCT {
-        return DiskHealthReport {
-            status: DiskHealthStatus::Warning,
-            disk_free_bytes,
-            disk_total_bytes,
-            used_pct,
-            min_free_bytes,
-            blocks_convergence: false,
-            reason: format!(
-                "disk headroom warning: {used_pct}% used (>= {DISK_WARN_USED_PCT}%), {disk_free_bytes}B free"
-            ),
-        };
-    }
-
-    DiskHealthReport {
-        status: DiskHealthStatus::Healthy,
-        disk_free_bytes,
-        disk_total_bytes,
-        used_pct,
-        min_free_bytes,
-        blocks_convergence: false,
-        reason: format!("disk healthy: {used_pct}% used, {disk_free_bytes}B free"),
-    }
 }
 
 /// Pure fail-closed zero-SSH convergence planner for a single host.

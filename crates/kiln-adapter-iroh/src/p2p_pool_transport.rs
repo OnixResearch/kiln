@@ -37,11 +37,10 @@ use tokio::sync::{Mutex, Notify, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
-use crate::framed_wire::{
-    FramedWireError, decode_hex_32_lower, hex_nibble_lower, read_bounded_json_frame,
-    write_framed_json,
-};
-use crate::memo_archive::{blake3_hash_hex, load_mantle_cas_peers_manifest};
+use onix_fleet_wire_core::hex::{blake3_hash_hex, decode_hex_32_lower, hex_nibble_lower};
+
+use crate::framed_wire::{FramedWireError, read_bounded_json_frame, write_framed_json};
+use crate::memo_archive::load_mantle_cas_peers_manifest;
 use crate::nat_dialer::{
     DEVICE_LINK_CODE_TTL_SECS, DeviceEnrollmentRegistry, DeviceLinkCode, DialerError,
     LinkCodeError, ResilientPeerDialer, relay_only_endpoint_addr,

@@ -12,9 +12,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
+pub use onix_fleet_wire_core::hex::blake3_hash_hex;
+use onix_fleet_wire_core::hex::{BLAKE3_HEX_LEN, is_canonical_blake3_hex};
 use serde::{Deserialize, Serialize};
 
-use crate::tree_cache::{BLAKE3_HEX_LEN, MAX_PEER_ID_BYTES, is_canonical_blake3_hex};
+use crate::tree_cache::MAX_PEER_ID_BYTES;
 
 /// Canonical schema version for `/etc/kiln/mantle-cas-peers.json`.
 pub const MANTLE_CAS_PEERS_SCHEMA: &str = "kiln.mantle-cas-peers.v1";
@@ -125,12 +127,17 @@ impl fmt::Display for MemoArchiveError {
                 write!(f, "invalid schema '{actual}'; expected '{expected}'")
             }
             Self::InvalidTransport { actual } => {
-                write!(f, "invalid transport '{actual}'; expected '{IROH_ONLY_TRANSPORT}'")
+                write!(
+                    f,
+                    "invalid transport '{actual}'; expected '{IROH_ONLY_TRANSPORT}'"
+                )
             }
             Self::InvalidStorePrefix { actual } => {
                 write!(f, "invalid store_prefix '{actual}'; must be absolute")
             }
-            Self::EmptyPeerList => write!(f, "mantle CAS peer manifest must contain at least one peer"),
+            Self::EmptyPeerList => {
+                write!(f, "mantle CAS peer manifest must contain at least one peer")
+            }
             Self::TooManyPeers { count, max } => {
                 write!(f, "peer count {count} exceeds bound {max}")
             }
@@ -143,14 +150,20 @@ impl fmt::Display for MemoArchiveError {
                 "peer '{host}' endpoint '{endpoint}' must be iroh://<64 lowercase hex>"
             ),
             Self::UnknownPeerHost { host } => {
-                write!(f, "peer host '{host}' is not enrolled in mantle-cas-peers manifest")
+                write!(
+                    f,
+                    "peer host '{host}' is not enrolled in mantle-cas-peers manifest"
+                )
             }
             Self::InvalidDigest { field } => write!(
                 f,
                 "field '{field}' must be a canonical lowercase {BLAKE3_HEX_LEN}-hex BLAKE3 digest"
             ),
             Self::InvalidIdentifier { field } => {
-                write!(f, "field '{field}' is empty, oversized, or contains invalid characters")
+                write!(
+                    f,
+                    "field '{field}' is empty, oversized, or contains invalid characters"
+                )
             }
             Self::BoundExceeded {
                 collection,
@@ -166,12 +179,18 @@ impl fmt::Display for MemoArchiveError {
                 f,
                 "memo equivocation for ({node_key_digest}, {input_digest}): '{existing_output_digest}' vs '{conflicting_output_digest}'"
             ),
-            Self::EmptyArchive => write!(f, "scoped-claim archive pack must contain at least one claim"),
+            Self::EmptyArchive => write!(
+                f,
+                "scoped-claim archive pack must contain at least one claim"
+            ),
             Self::DuplicateClaimId { claim_id } => {
                 write!(f, "duplicate scoped-claim id '{claim_id}'")
             }
             Self::MissingPayloadBlob { blob_blake3 } => {
-                write!(f, "deduplicated payload blob '{blob_blake3}' is missing from pack")
+                write!(
+                    f,
+                    "deduplicated payload blob '{blob_blake3}' is missing from pack"
+                )
             }
             Self::PayloadTamperDetected {
                 subject,
@@ -295,7 +314,9 @@ impl MantleCasPeersManifest {
                 actual: self.schema.clone(),
             });
         }
-        if !self.store_prefix.starts_with('/') || self.store_prefix.len() > MAX_ARCHIVE_IDENTIFIER_BYTES {
+        if !self.store_prefix.starts_with('/')
+            || self.store_prefix.len() > MAX_ARCHIVE_IDENTIFIER_BYTES
+        {
             return Err(MemoArchiveError::InvalidStorePrefix {
                 actual: self.store_prefix.clone(),
             });
@@ -533,8 +554,7 @@ impl IrohMemoizerBridge {
         if let Some(out_digest) = observed_output_digest {
             for (peer_host, table) in &self.by_peer {
                 for entry in table.values() {
-                    if entry.node_key_digest == node_key_digest
-                        && entry.output_digest == out_digest
+                    if entry.node_key_digest == node_key_digest && entry.output_digest == out_digest
                     {
                         return Ok(MemoLookupVerdict::EarlyCutoffConverged {
                             served_by_peer: peer_host.clone(),
@@ -675,7 +695,8 @@ impl ScopedClaimArchivePack {
             logical_bytes,
             stored_blob_bytes,
         };
-        let pack_blake3 = compute_pack_digest(&repo_id, &archive_id, &root_tree_id, &entries, &blobs);
+        let pack_blake3 =
+            compute_pack_digest(&repo_id, &archive_id, &root_tree_id, &entries, &blobs);
         let content_ref = format!("{LOCKED_B3_PREFIX}{pack_blake3}");
 
         let pack = Self {
@@ -796,7 +817,10 @@ impl ScopedClaimArchivePack {
 
     /// Losslessly reconstructs the exact original payload bytes for `claim_id`
     /// after verifying full pack integrity.
-    pub fn extract_claim_payload(&self, claim_id: &str) -> Result<Option<Vec<u8>>, MemoArchiveError> {
+    pub fn extract_claim_payload(
+        &self,
+        claim_id: &str,
+    ) -> Result<Option<Vec<u8>>, MemoArchiveError> {
         self.verify_integrity()?;
         let Some(entry) = self.entries.iter().find(|e| e.claim_id == claim_id) else {
             return Ok(None);
@@ -825,7 +849,10 @@ impl ScopedClaimArchiveStore {
 
     /// Verifies and persists a `ScopedClaimArchivePack`, returning its locked `b3:` content ref.
     // r[impl derive.w5.specs_refinement_archive]
-    pub fn persist_pack(&mut self, pack: &ScopedClaimArchivePack) -> Result<String, MemoArchiveError> {
+    pub fn persist_pack(
+        &mut self,
+        pack: &ScopedClaimArchivePack,
+    ) -> Result<String, MemoArchiveError> {
         pack.verify_integrity()?;
         let bytes = serde_json::to_vec(pack).map_err(|err| MemoArchiveError::JsonError {
             detail: err.to_string(),
@@ -978,322 +1005,6 @@ fn validate_digest(value: &str, field: &'static str) -> Result<(), MemoArchiveEr
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Zero-dependency, `#![forbid(unsafe_code)]`, index-free pure-Rust BLAKE3-256
-// ---------------------------------------------------------------------------
-
-const BLAKE3_IV: [u32; 8] = [
-    0x6A09_E667,
-    0xBB67_AE85,
-    0x3C6E_F372,
-    0xA54F_F53A,
-    0x510E_527F,
-    0x9B05_688C,
-    0x1F83_D9AB,
-    0x5BE0_CD19,
-];
-
-const FLAG_CHUNK_START: u32 = 1 << 0;
-const FLAG_CHUNK_END: u32 = 1 << 1;
-const FLAG_PARENT: u32 = 1 << 2;
-const FLAG_ROOT: u32 = 1 << 3;
-const CHUNK_LEN: usize = 1024;
-const BLOCK_LEN: usize = 64;
-
-/// Computes the canonical lowercase 64-hex BLAKE3-256 digest of `input`.
-#[must_use]
-pub fn blake3_hash_hex(input: &[u8]) -> String {
-    let bytes = blake3_hash_bytes(input);
-    let mut out = String::with_capacity(BLAKE3_HEX_LEN);
-    const HEX: [u8; 16] = *b"0123456789abcdef";
-    for byte in bytes {
-        let hi = usize::from(byte >> 4);
-        let lo = usize::from(byte & 0x0f);
-        if let (Some(&c1), Some(&c2)) = (HEX.get(hi), HEX.get(lo)) {
-            out.push(char::from(c1));
-            out.push(char::from(c2));
-        }
-    }
-    out
-}
-
-fn blake3_hash_bytes(input: &[u8]) -> [u8; 32] {
-    if input.is_empty() {
-        let block = [0u32; 16];
-        let state = compress(
-            BLAKE3_IV,
-            block,
-            0,
-            0,
-            FLAG_CHUNK_START | FLAG_CHUNK_END | FLAG_ROOT,
-        );
-        return first_8_words_to_bytes(state);
-    }
-
-    let mut cv_stack: Vec<[u32; 8]> = Vec::new();
-    let mut chunk_counter: u64 = 0;
-    let total_chunks = input.len().div_ceil(CHUNK_LEN);
-
-    for (idx, chunk) in input.chunks(CHUNK_LEN).enumerate() {
-        let is_only_chunk = total_chunks == 1;
-        let is_last_chunk = idx.saturating_add(1) == total_chunks;
-        let chunk_cv = if is_only_chunk {
-            return hash_single_chunk_root(chunk, 0);
-        } else {
-            hash_chunk_cv(chunk, chunk_counter)
-        };
-        chunk_counter = chunk_counter.saturating_add(1);
-
-        if is_last_chunk {
-            let mut right_cv = chunk_cv;
-            while let Some(left_cv) = cv_stack.pop() {
-                if cv_stack.is_empty() {
-                    return parent_root(left_cv, right_cv);
-                }
-                right_cv = parent_cv(left_cv, right_cv);
-            }
-            return words8_to_bytes(right_cv);
-        }
-
-        let mut new_cv = chunk_cv;
-        let mut total = chunk_counter;
-        while total & 1 == 0 {
-            if let Some(left_cv) = cv_stack.pop() {
-                new_cv = parent_cv(left_cv, new_cv);
-            }
-            total >>= 1;
-        }
-        cv_stack.push(new_cv);
-    }
-
-    words8_to_bytes(BLAKE3_IV)
-}
-
-fn hash_single_chunk_root(chunk: &[u8], chunk_counter: u64) -> [u8; 32] {
-    let mut cv = BLAKE3_IV;
-    let blocks = chunk.len().div_ceil(BLOCK_LEN);
-    for (block_idx, block_bytes) in chunk.chunks(BLOCK_LEN).enumerate() {
-        let mut flags = 0u32;
-        if block_idx == 0 {
-            flags |= FLAG_CHUNK_START;
-        }
-        let is_last = block_idx.saturating_add(1) == blocks;
-        if is_last {
-            flags |= FLAG_CHUNK_END | FLAG_ROOT;
-        }
-        let words = block_bytes_to_words(block_bytes);
-        let len_u32 = u32::try_from(block_bytes.len()).unwrap_or(0);
-        let state = compress(cv, words, chunk_counter, len_u32, flags);
-        if is_last {
-            return first_8_words_to_bytes(state);
-        }
-        cv = first_8_words(state);
-    }
-    words8_to_bytes(cv)
-}
-
-fn hash_chunk_cv(chunk: &[u8], chunk_counter: u64) -> [u32; 8] {
-    let mut cv = BLAKE3_IV;
-    let blocks = chunk.len().div_ceil(BLOCK_LEN);
-    for (block_idx, block_bytes) in chunk.chunks(BLOCK_LEN).enumerate() {
-        let mut flags = 0u32;
-        if block_idx == 0 {
-            flags |= FLAG_CHUNK_START;
-        }
-        if block_idx.saturating_add(1) == blocks {
-            flags |= FLAG_CHUNK_END;
-        }
-        let words = block_bytes_to_words(block_bytes);
-        let len_u32 = u32::try_from(block_bytes.len()).unwrap_or(0);
-        let state = compress(cv, words, chunk_counter, len_u32, flags);
-        cv = first_8_words(state);
-    }
-    cv
-}
-
-fn parent_block(left: [u32; 8], right: [u32; 8]) -> [u32; 16] {
-    let [l0, l1, l2, l3, l4, l5, l6, l7] = left;
-    let [r0, r1, r2, r3, r4, r5, r6, r7] = right;
-    [
-        l0, l1, l2, l3, l4, l5, l6, l7, r0, r1, r2, r3, r4, r5, r6, r7,
-    ]
-}
-
-fn parent_cv(left: [u32; 8], right: [u32; 8]) -> [u32; 8] {
-    let state = compress(BLAKE3_IV, parent_block(left, right), 0, 64, FLAG_PARENT);
-    first_8_words(state)
-}
-
-fn parent_root(left: [u32; 8], right: [u32; 8]) -> [u8; 32] {
-    let state = compress(
-        BLAKE3_IV,
-        parent_block(left, right),
-        0,
-        64,
-        FLAG_PARENT | FLAG_ROOT,
-    );
-    first_8_words_to_bytes(state)
-}
-
-fn block_bytes_to_words(block_bytes: &[u8]) -> [u32; 16] {
-    let mut padded = [0u8; BLOCK_LEN];
-    for (dst, &src) in padded.iter_mut().zip(block_bytes.iter()) {
-        *dst = src;
-    }
-    let mut words = [0u32; 16];
-    for (dst, chunk) in words.iter_mut().zip(padded.chunks_exact(4)) {
-        if let [b0, b1, b2, b3] = chunk {
-            *dst = u32::from_le_bytes([*b0, *b1, *b2, *b3]);
-        }
-    }
-    words
-}
-
-fn first_8_words(state: [u32; 16]) -> [u32; 8] {
-    let [s0, s1, s2, s3, s4, s5, s6, s7, ..] = state;
-    [s0, s1, s2, s3, s4, s5, s6, s7]
-}
-
-fn first_8_words_to_bytes(state: [u32; 16]) -> [u8; 32] {
-    words8_to_bytes(first_8_words(state))
-}
-
-fn words8_to_bytes(words: [u32; 8]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    for (dst_chunk, word) in out.chunks_exact_mut(4).zip(words.iter()) {
-        dst_chunk.copy_from_slice(&word.to_le_bytes());
-    }
-    out
-}
-
-#[inline]
-fn g(a: &mut u32, b: &mut u32, c: &mut u32, d: &mut u32, mx: u32, my: u32) {
-    *a = a.wrapping_add(*b).wrapping_add(mx);
-    *d = (*d ^ *a).rotate_right(16);
-    *c = c.wrapping_add(*d);
-    *b = (*b ^ *c).rotate_right(12);
-    *a = a.wrapping_add(*b).wrapping_add(my);
-    *d = (*d ^ *a).rotate_right(8);
-    *c = c.wrapping_add(*d);
-    *b = (*b ^ *c).rotate_right(7);
-}
-
-fn round(s: &mut [u32; 16], m: &[u32; 16]) {
-    let [
-        mut v0,
-        mut v1,
-        mut v2,
-        mut v3,
-        mut v4,
-        mut v5,
-        mut v6,
-        mut v7,
-        mut v8,
-        mut v9,
-        mut v10,
-        mut v11,
-        mut v12,
-        mut v13,
-        mut v14,
-        mut v15,
-    ] = *s;
-    let [
-        m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15,
-    ] = *m;
-
-    g(&mut v0, &mut v4, &mut v8, &mut v12, m0, m1);
-    g(&mut v1, &mut v5, &mut v9, &mut v13, m2, m3);
-    g(&mut v2, &mut v6, &mut v10, &mut v14, m4, m5);
-    g(&mut v3, &mut v7, &mut v11, &mut v15, m6, m7);
-
-    g(&mut v0, &mut v5, &mut v10, &mut v15, m8, m9);
-    g(&mut v1, &mut v6, &mut v11, &mut v12, m10, m11);
-    g(&mut v2, &mut v7, &mut v8, &mut v13, m12, m13);
-    g(&mut v3, &mut v4, &mut v9, &mut v14, m14, m15);
-
-    *s = [
-        v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
-    ];
-}
-
-fn permute(m: [u32; 16]) -> [u32; 16] {
-    let [
-        m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15,
-    ] = m;
-    [
-        m2, m6, m3, m10, m7, m0, m4, m13, m1, m11, m12, m5, m9, m14, m15, m8,
-    ]
-}
-
-fn compress(
-    cv: [u32; 8],
-    block_words: [u32; 16],
-    counter: u64,
-    block_len: u32,
-    flags: u32,
-) -> [u32; 16] {
-    let [c0, c1, c2, c3, c4, c5, c6, c7] = cv;
-    let [iv0, iv1, iv2, iv3, ..] = BLAKE3_IV;
-    let counter_low = u32::try_from(counter & 0xFFFF_FFFF).unwrap_or(0);
-    let counter_high = u32::try_from(counter >> 32).unwrap_or(0);
-
-    let mut state = [
-        c0,
-        c1,
-        c2,
-        c3,
-        c4,
-        c5,
-        c6,
-        c7,
-        iv0,
-        iv1,
-        iv2,
-        iv3,
-        counter_low,
-        counter_high,
-        block_len,
-        flags,
-    ];
-    let mut m = block_words;
-
-    round(&mut state, &m);
-    m = permute(m);
-    round(&mut state, &m);
-    m = permute(m);
-    round(&mut state, &m);
-    m = permute(m);
-    round(&mut state, &m);
-    m = permute(m);
-    round(&mut state, &m);
-    m = permute(m);
-    round(&mut state, &m);
-    m = permute(m);
-    round(&mut state, &m);
-
-    let [
-        s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15,
-    ] = state;
-    [
-        s0 ^ s8,
-        s1 ^ s9,
-        s2 ^ s10,
-        s3 ^ s11,
-        s4 ^ s12,
-        s5 ^ s13,
-        s6 ^ s14,
-        s7 ^ s15,
-        s8 ^ c0,
-        s9 ^ c1,
-        s10 ^ c2,
-        s11 ^ c3,
-        s12 ^ c4,
-        s13 ^ c5,
-        s14 ^ c6,
-        s15 ^ c7,
-    ]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1365,9 +1076,8 @@ mod tests {
             blake3_hash_hex(b"abc"),
             "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
         );
-        let seq = |n: u32| -> Vec<u8> {
-            (0..n).map(|i| u8::try_from(i % 251).unwrap_or(0)).collect()
-        };
+        let seq =
+            |n: u32| -> Vec<u8> { (0..n).map(|i| u8::try_from(i % 251).unwrap_or(0)).collect() };
         assert_eq!(
             blake3_hash_hex(&seq(1024)),
             "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"
@@ -1460,7 +1170,10 @@ mod tests {
             artifact_digest: hex64('8'),
             origin_peer_host: "aspen3".to_owned(),
         });
-        assert!(matches!(equiv, Err(MemoArchiveError::MemoEquivocation { .. })));
+        assert!(matches!(
+            equiv,
+            Err(MemoArchiveError::MemoEquivocation { .. })
+        ));
     }
 
     #[test]
@@ -1519,8 +1232,14 @@ mod tests {
                 return;
             }
         };
-        assert_eq!(loaded.extract_claim_payload("claim-001"), Ok(Some(shared_proof)));
-        assert_eq!(loaded.extract_claim_payload("claim-003"), Ok(Some(unique_proof)));
+        assert_eq!(
+            loaded.extract_claim_payload("claim-001"),
+            Ok(Some(shared_proof))
+        );
+        assert_eq!(
+            loaded.extract_claim_payload("claim-003"),
+            Ok(Some(unique_proof))
+        );
 
         // Single-bit payload tamper fails closed.
         let mut tampered = loaded;

@@ -1,13 +1,12 @@
-//! Shared bounded length-prefixed QUIC framing and canonical lowercase hex
-//! digest helpers for Iroh mesh protocols (`verify_dispatch`, `fleet_state_sync`,
-//! `p2p_pool_transport`, and `tree_cache`).
+//! Shared bounded length-prefixed QUIC framing helpers for Iroh mesh protocols
+//! (`verify_dispatch` and `p2p_pool_transport`).
+//!
+//! Canonical lowercase hex digest helpers live in [`onix_fleet_wire_core::hex`].
 
 use iroh::endpoint::{RecvStream, SendStream};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-/// Canonical lowercase hex length of a 32-byte BLAKE3 / Ed25519 digest.
-pub const BLAKE3_HEX_LEN: usize = 64;
 /// Four-byte big-endian length prefix shared by framed QUIC mesh protocols.
 pub(crate) const FRAME_LEN_HEADER_BYTES: usize = 4;
 /// Initial per-frame allocation ceiling (64 KiB) to prevent eager OOM pre-allocation
@@ -15,43 +14,6 @@ pub(crate) const FRAME_LEN_HEADER_BYTES: usize = 4;
 pub(crate) const INITIAL_FRAME_ALLOC_CAP_BYTES: usize = 64 * 1024;
 /// Incremental read chunk size (8 KiB).
 const FRAME_READ_CHUNK_BYTES: usize = 8 * 1024;
-
-/// Returns `true` iff `value` is a canonical lowercase 64-character hex BLAKE3 digest.
-#[must_use]
-pub fn is_canonical_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LEN
-        && value
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// Decode a single lowercase ASCII hex nibble (`0-9`, `a-f`).
-#[must_use]
-pub(crate) fn hex_nibble_lower(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
-}
-
-/// Decode a canonical 64-character lowercase hex string into 32 raw bytes.
-#[must_use]
-pub(crate) fn decode_hex_32_lower(hex: &str) -> Option<[u8; 32]> {
-    if !is_canonical_blake3_hex(hex) {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    let bytes = hex.as_bytes();
-    for (idx, slot) in out.iter_mut().enumerate() {
-        let hi_idx = idx.checked_mul(2)?;
-        let lo_idx = hi_idx.checked_add(1)?;
-        let hi = hex_nibble_lower(*bytes.get(hi_idx)?)?;
-        let lo = hex_nibble_lower(*bytes.get(lo_idx)?)?;
-        *slot = (hi << 4) | lo;
-    }
-    Some(out)
-}
 
 /// Errors returned by shared bounded QUIC framing helpers.
 #[derive(Clone, Debug, Eq, PartialEq)]

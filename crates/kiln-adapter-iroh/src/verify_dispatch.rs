@@ -31,6 +31,9 @@ use std::time::Duration;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
+pub use onix_fleet_wire_core::canonical_json::canonical_python_json_string;
+use onix_fleet_wire_core::canonical_json::try_canonical_python_json_string;
+use onix_fleet_wire_core::hex::{blake3_hash_hex, is_canonical_blake3_hex};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -40,8 +43,8 @@ use tokio::time::timeout;
 
 use crate::fleet_state_sync::{parse_ed25519_public_key_hex, validate_nix_store_path};
 use crate::framed_wire::{
-    FramedWireError, is_canonical_blake3_hex, read_bounded_json_frame,
-    read_bounded_json_frame_optional, reset_bidi_stream, write_framed_json,
+    FramedWireError, read_bounded_json_frame, read_bounded_json_frame_optional, reset_bidi_stream,
+    write_framed_json,
 };
 
 /// Canonical Iroh ALPN for remote QEMU/KVM verification dispatch.
@@ -296,105 +299,6 @@ pub struct VerifyDispatchOutcome {
     pub total_log_bytes: usize,
 }
 
-/// Serialize a JSON value with exact Python `json.dumps(obj, separators=(",", ":"), sort_keys=True)`
-/// byte parity (sorted keys, compact separators, ASCII `\uXXXX` / surrogate escaping for non-ASCII).
-#[must_use]
-pub fn canonical_python_json_string(value: &Value) -> String {
-    let mut out = String::new();
-    write_canonical_python_json(&mut out, value);
-    out
-}
-
-fn write_canonical_python_json(out: &mut String, root: &Value) {
-    enum Step<'a> {
-        Value(&'a Value),
-        RawChar(char),
-        ObjectKey(&'a str),
-    }
-
-    let mut stack = Vec::with_capacity(32);
-    stack.push(Step::Value(root));
-    while let Some(step) = stack.pop() {
-        match step {
-            Step::RawChar(ch) => out.push(ch),
-            Step::ObjectKey(key) => {
-                write_python_escaped_json_string(out, key);
-                out.push(':');
-            }
-            Step::Value(value) => match value {
-                Value::Null => out.push_str("null"),
-                Value::Bool(true) => out.push_str("true"),
-                Value::Bool(false) => out.push_str("false"),
-                Value::Number(num) => out.push_str(&num.to_string()),
-                Value::String(s) => write_python_escaped_json_string(out, s),
-                Value::Array(items) => {
-                    out.push('[');
-                    stack.reserve(items.len().saturating_mul(2).saturating_add(1));
-                    stack.push(Step::RawChar(']'));
-                    for (idx, item) in items.iter().enumerate().rev() {
-                        stack.push(Step::Value(item));
-                        if idx > 0 {
-                            stack.push(Step::RawChar(','));
-                        }
-                    }
-                }
-                Value::Object(map) => {
-                    let mut entries: Vec<(&str, &Value)> =
-                        map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-                    entries.sort_unstable_by_key(|(a, _)| *a);
-                    out.push('{');
-                    stack.reserve(entries.len().saturating_mul(3).saturating_add(1));
-                    stack.push(Step::RawChar('}'));
-                    for (idx, (k, v)) in entries.into_iter().enumerate().rev() {
-                        stack.push(Step::Value(v));
-                        stack.push(Step::ObjectKey(k));
-                        if idx > 0 {
-                            stack.push(Step::RawChar(','));
-                        }
-                    }
-                }
-            },
-        }
-    }
-}
-
-fn push_unicode_escape_u16(out: &mut String, unit: u16) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.push_str("\\u");
-    for shift in [12u32, 8, 4, 0] {
-        let nibble = usize::from((unit >> shift) & 0x0f);
-        if let Some(&ch) = HEX.get(nibble) {
-            out.push(char::from(ch));
-        }
-    }
-}
-
-fn write_python_escaped_json_string(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                push_unicode_escape_u16(out, c as u16);
-            }
-            c if (c as u32) <= 0x7e => out.push(c),
-            c => {
-                let mut utf16 = [0u16; 2];
-                for unit in c.encode_utf16(&mut utf16) {
-                    push_unicode_escape_u16(out, *unit);
-                }
-            }
-        }
-    }
-    out.push('"');
-}
-
 /// Compute the canonical lowercase 64-hex BLAKE3 digest of a JSON receipt object
 /// with exact `verify-host-boot-login.sh` `compute_receipt_b3` parity.
 ///
@@ -405,18 +309,11 @@ fn write_python_escaped_json_string(out: &mut String, s: &str) {
 /// # Errors
 /// Returns [`VerifyDispatchError::InvalidReceipt`] if `receipt_json` is not a valid JSON object.
 pub fn compute_canonical_receipt_blake3(receipt_json: &str) -> Result<String, VerifyDispatchError> {
-    let parsed: Value =
-        serde_json::from_str(receipt_json).map_err(|err| VerifyDispatchError::InvalidReceipt {
-            reason: format!("receipt_json is not valid JSON: {err}"),
-        })?;
-    let Value::Object(mut obj) = parsed else {
-        return Err(VerifyDispatchError::InvalidReceipt {
-            reason: "receipt_json must be a top-level JSON object".to_owned(),
-        });
-    };
-    let _ = obj.remove("receipt_blake3");
-    let canonical = canonical_python_json_string(&Value::Object(obj));
-    Ok(blake3::hash(canonical.as_bytes()).to_hex().to_string())
+    onix_fleet_wire_core::canonical_json::compute_canonical_receipt_blake3(receipt_json).map_err(
+        |err| VerifyDispatchError::InvalidReceipt {
+            reason: err.to_string(),
+        },
+    )
 }
 
 /// Fail-closed validation of a [`VerifyJobResult`] against its [`VerifyJobRequest`]
@@ -515,8 +412,12 @@ pub fn validate_verify_result(
     }
 
     let _ = obj.remove("receipt_blake3");
-    let canonical = canonical_python_json_string(&Value::Object(obj));
-    let computed = blake3::hash(canonical.as_bytes()).to_hex().to_string();
+    let canonical = try_canonical_python_json_string(&Value::Object(obj)).map_err(|err| {
+        VerifyDispatchError::InvalidReceipt {
+            reason: err.to_string(),
+        }
+    })?;
+    let computed = blake3_hash_hex(canonical.as_bytes());
     if result.receipt_blake3 != computed {
         return Err(VerifyDispatchError::ReceiptBlake3Mismatch {
             claimed: result.receipt_blake3.clone(),

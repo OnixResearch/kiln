@@ -3695,6 +3695,7 @@ dependencies = [
  "lattice-workflow-transport",
  "libc",
  "n0-watcher",
+ "onix-fleet-wire-core",
  "parking_lot 0.12.5",
  "serde",
  "serde_json",
@@ -5773,6 +5774,16 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "onix-fleet-wire-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ed25519-dalek 2.2.0",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "onix-kiln-cli"
