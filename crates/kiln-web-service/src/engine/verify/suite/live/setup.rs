@@ -76,6 +76,7 @@ pub(super) fn make_profile_for_outcome(
         allow_already_satisfied: false,
         cairn: None,
         proof: None,
+        vein_merge_train_gate: None,
     };
     profile.toolchain = profile.derived_toolchain_identity()?;
     profile.environment_identity = profile.derived_environment_identity()?;

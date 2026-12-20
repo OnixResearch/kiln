@@ -139,9 +139,33 @@ pub fn render_default_verification_profile(
         allow_already_satisfied: false,
         cairn: None,
         proof: None,
+        vein_merge_train_gate: None,
     };
     profile.toolchain = profile.derived_toolchain_identity()?;
     profile.environment_identity = profile.derived_environment_identity()?;
+    let identity = profile.identity()?;
+    Ok((identity, profile))
+}
+
+/// Build a canonical, content-addressed `kiln.verification-profile.v1` JSON with the
+/// strict Wave 41 Vein / Octet / Kamacite proof-carrying merge-train gate enabled.
+///
+/// # Errors
+/// Returns a diagnostic if `repository` is invalid, the gate config is invalid, or
+/// identity derivation fails.
+pub fn render_proof_carrying_verification_profile(
+    repository: &str,
+    gate: kiln_review_core::merge_train::ProofCertGateConfig,
+) -> Result<
+    (
+        kiln_types::ContentId,
+        kiln_implementer::verification::VerificationProfile,
+    ),
+    String,
+> {
+    gate.validate().map_err(|err| err.to_string())?;
+    let (_, mut profile) = render_default_verification_profile(repository)?;
+    profile.vein_merge_train_gate = Some(gate);
     let identity = profile.identity()?;
     Ok((identity, profile))
 }

@@ -93,6 +93,7 @@ fn write_profile_and_verifier(
         allow_already_satisfied: false,
         cairn: None,
         proof: None,
+        vein_merge_train_gate: None,
     };
     profile.toolchain = profile.derived_toolchain_identity()?;
     profile.environment_identity = profile.derived_environment_identity()?;

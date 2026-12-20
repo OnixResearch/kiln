@@ -22,6 +22,7 @@ mod policy;
 mod state;
 mod types;
 mod validation;
+pub mod vein_gate;
 
 #[cfg(test)]
 mod tests;
@@ -44,6 +45,14 @@ pub use state::{
 pub use types::{
     BatchCiResult, BisectPhase, BisectState, CommandOutcome, EjectionReason, MergeTrainBatch,
     MergeTrainCommand, MergeTrainEffect, MergeTrainEntry,
+};
+pub use vein_gate::{
+    CompilerLabAuditBinding, DEFAULT_OCTET_SEAMS_DIFF_BASE, DriftConfidence, DriftRelation,
+    KAMACITE_VEIN_PROOF_CERT_RECEIPT_SCHEMA_V1, KamaciteVeinProofCertReceiptV1,
+    OctetSeamDriftReport, PROOF_CERT_TRIGGER_FILENAMES, ProofCertGateConfig, STRICT_LEAN_AXIOMS,
+    SemanticDriftObservation, VEIN_MERGE_TRAIN_GATE_DOMAIN_V1, VeinGateRejectionReason,
+    VeinMergeTrainGate, VeinMergeTrainGateInput, VeinMergeTrainGateVerdict,
+    evaluate_vein_merge_train_gate, parse_kamacite_receipt_json, parse_vein_drift_report_json,
 };
 
 /// Schema version for serialized [`MergeTrainState`].

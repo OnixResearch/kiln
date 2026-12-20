@@ -310,7 +310,10 @@ fn bounded_name(value: &str) -> bool {
 }
 
 fn commit(value: &str) -> bool {
-    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    matches!(value.len(), 40 | 64)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
 /// Read-only GitHub landing observer.
@@ -1457,5 +1460,13 @@ mod tests {
         ));
         let requests = server.join().unwrap_or_else(|_| unreachable!());
         assert!(requests.iter().all(|request| request.starts_with("GET ")));
+    }
+
+    #[test]
+    fn uppercase_commit_sha_is_rejected_as_non_canonical() {
+        assert!(commit(&"a".repeat(40)));
+        assert!(commit(&"f".repeat(64)));
+        assert!(!commit(&"A".repeat(40)));
+        assert!(!commit(&"A".repeat(64)));
     }
 }

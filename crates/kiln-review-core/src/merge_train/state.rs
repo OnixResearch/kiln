@@ -10,6 +10,10 @@ use super::types::{
     BisectState, CommandOutcome, MergeTrainBatch, MergeTrainCommand, MergeTrainEntry,
 };
 use super::validation::validate_ident;
+use super::vein_gate::{
+    ProofCertGateConfig, VeinMergeTrainGateInput, VeinMergeTrainGateVerdict,
+    evaluate_vein_merge_train_gate,
+};
 use super::{DEFAULT_TARGET_BRANCH, MAX_RECENT_MERGE_TRAIN_EVENTS, MERGE_TRAIN_STATE_VERSION};
 
 /// One queued entry paired with its 1-based FIFO position for status views.
@@ -281,5 +285,17 @@ impl MergeTrainState {
         let mut next = self.clone();
         let outcome = next.apply_in_place(command)?;
         Ok((next, outcome))
+    }
+
+    /// Evaluates the Vein / Octet / Kamacite proof-carrying admission gate using this
+    /// train's configured `policy.vein_gate` (or the strict default if unset).
+    #[must_use]
+    pub fn evaluate_vein_gate(
+        &self,
+        input: &VeinMergeTrainGateInput,
+    ) -> VeinMergeTrainGateVerdict {
+        let default_cfg = ProofCertGateConfig::default_strict();
+        let cfg = self.policy.vein_gate.as_ref().unwrap_or(&default_cfg);
+        evaluate_vein_merge_train_gate(cfg, input)
     }
 }

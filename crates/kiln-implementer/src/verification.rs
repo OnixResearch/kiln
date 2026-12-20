@@ -115,6 +115,9 @@ pub struct VerificationProfile {
     /// Independently approved proof policy; never sourced from the candidate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof: Option<ProofVerificationPolicy>,
+    /// Optional Vein / Octet / Kamacite proof-carrying merge-train gate policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vein_merge_train_gate: Option<kiln_review_core::merge_train::ProofCertGateConfig>,
 }
 
 impl VerificationProfile {

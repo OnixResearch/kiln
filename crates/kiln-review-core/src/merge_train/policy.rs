@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::conflict::{AllowlistRule, MechanicalAllowlist};
 use super::error::MergeTrainError;
 use super::validation::{is_forbidden_main_branch, validate_ident};
+use super::vein_gate::ProofCertGateConfig;
 use super::{
     DEFAULT_BATCH_WAIT_MS, DEFAULT_GREEN_WINDOW_MS, DEFAULT_IDLE_FAST_FLUSH_MS,
     DEFAULT_MAX_CONFLICT_ITERATIONS, DEFAULT_MAX_FIFO_SKIPS, DEFAULT_TARGET_BRANCH,
@@ -52,6 +53,9 @@ pub struct MergeTrainPolicy {
     /// still has fresh green CI within `green_window_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_fast_flush_ms: Option<u64>,
+    /// Optional proof-carrying Vein / Octet / Kamacite pre-merge gate configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vein_gate: Option<ProofCertGateConfig>,
 }
 
 impl Default for MergeTrainPolicy {
@@ -70,11 +74,18 @@ impl Default for MergeTrainPolicy {
             grouping_mode: BatchGroupingMode::StrictFifo,
             max_fifo_skips: DEFAULT_MAX_FIFO_SKIPS,
             idle_fast_flush_ms: None,
+            vein_gate: None,
         }
     }
 }
 
 impl MergeTrainPolicy {
+    /// Attaches a Vein / Octet / Kamacite proof-carrying merge-train gate configuration.
+    #[must_use]
+    pub fn with_vein_gate(mut self, gate: ProofCertGateConfig) -> Self {
+        self.vein_gate = Some(gate);
+        self
+    }
     /// Ergonomic autonomous factory policy: `ConflictAware` grouping with bounded
     /// idle fast-flush ([`DEFAULT_IDLE_FAST_FLUSH_MS`]) while preserving `dev`-only
     /// target protection and [`DEFAULT_BATCH_WAIT_MS`] fallback when busy or stale.
@@ -167,6 +178,9 @@ impl MergeTrainPolicy {
             }
         }
         self.mechanical_allowlist.validate()?;
+        if let Some(ref gate) = self.vein_gate {
+            gate.validate()?;
+        }
         Ok(())
     }
 

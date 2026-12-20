@@ -19,6 +19,13 @@ pub mod recipe_verification;
 pub mod review;
 pub mod semantic_merge;
 
+pub use merge_train::{
+    CompilerLabAuditBinding, DriftConfidence, DriftRelation,
+    KAMACITE_VEIN_PROOF_CERT_RECEIPT_SCHEMA_V1, KamaciteVeinProofCertReceiptV1,
+    OctetSeamDriftReport, ProofCertGateConfig, SemanticDriftObservation, VeinGateRejectionReason,
+    VeinMergeTrainGate, VeinMergeTrainGateInput, VeinMergeTrainGateVerdict,
+    evaluate_vein_merge_train_gate,
+};
 pub use recipe_verification::{
     FodProvenanceBinding, OctetCheckBundleBinding, RECIPE_VERIFICATION_ATTESTATION_DOMAIN_V1,
     RECIPE_VERIFICATION_GATE_DOMAIN_V1, RECIPE_VERIFICATION_RECEIPT_SCHEMA_V1,

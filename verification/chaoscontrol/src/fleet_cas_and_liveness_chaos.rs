@@ -173,7 +173,10 @@ fn is_valid_b3_digest(digest: &str) -> bool {
     let Some(hex) = digest.strip_prefix("b3:") else {
         return false;
     };
-    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    hex.len() == 64
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
 /// Pure dual-host BLAKE3 output equivalence vs equivocation verifier.
@@ -775,5 +778,13 @@ mod tests {
             "unsatisfied properties: {:?}",
             oracle1.unsatisfied()
         );
+    }
+
+    #[test]
+    fn uppercase_b3_digest_is_rejected_as_non_canonical() {
+        let valid = format!("b3:{}", "a".repeat(64));
+        let uppercase = format!("b3:{}", "A".repeat(64));
+        assert!(is_valid_b3_digest(&valid));
+        assert!(!is_valid_b3_digest(&uppercase));
     }
 }
