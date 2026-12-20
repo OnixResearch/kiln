@@ -22,13 +22,41 @@ const DEFAULT_MANTLE_CAS_PEERS_FILE: &str = "/etc/kiln/mantle-cas-peers.json";
 const ENV_KILN_MANTLE_RUSTC_WRAPPER: &str = "KILN_MANTLE_RUSTC_WRAPPER";
 const ENV_KILN_MANTLE_CAS_PEERS_FILE: &str = "KILN_MANTLE_CAS_PEERS_FILE";
 
-/// Probe host Mantle facts using injected environment and path-existence callbacks so
+/// Portable filesystem entry classification via `std::fs::metadata`.
+///
+/// Follows symlinks via `std::fs::metadata` so broken symlinks classify as [`Self::Missing`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProbedPathKind {
+    Missing,
+    RegularFile,
+    Directory,
+    /// Exists and is neither a regular file nor a directory (e.g., Unix domain socket).
+    SpecialNonFileNonDir,
+}
+
+#[must_use]
+pub(crate) fn probe_path_kind(path: &std::path::Path) -> ProbedPathKind {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            if meta.is_file() {
+                ProbedPathKind::RegularFile
+            } else if meta.is_dir() {
+                ProbedPathKind::Directory
+            } else {
+                ProbedPathKind::SpecialNonFileNonDir
+            }
+        }
+        Err(_) => ProbedPathKind::Missing,
+    }
+}
+
+/// Probe host Mantle facts using injected environment and path-kind callbacks so
 /// attempt environment planning is 100% deterministic in tests and production.
 #[must_use]
 pub(crate) fn probe_host_mantle_facts_from(
     inventory: &kiln_adapter_herdr::HerdrInventory,
     lookup_env: impl Fn(&str) -> Option<String>,
-    path_exists: impl Fn(&std::path::Path) -> bool,
+    probe_kind: impl Fn(&std::path::Path) -> ProbedPathKind,
 ) -> kiln_fleet_core::mantle_exec::MantleHostFacts {
     let inv_entries = inventory.environment.entries();
     let resolve_env = |key: &str| -> Option<String> {
@@ -43,35 +71,43 @@ pub(crate) fn probe_host_mantle_facts_from(
     let socket_probe_path = explicit_socket
         .as_deref()
         .unwrap_or(kiln_fleet_core::mantle_exec::DEFAULT_MANTLE_RUST_CACHE_SOCKET);
-    let rust_cache_socket_present = path_exists(std::path::Path::new(socket_probe_path));
+    let rust_cache_socket_present =
+        probe_kind(std::path::Path::new(socket_probe_path)) == ProbedPathKind::SpecialNonFileNonDir;
 
-    let rustc_wrapper_path = resolve_env(ENV_KILN_MANTLE_RUSTC_WRAPPER).or_else(|| {
-        let path_var = resolve_env("PATH")?;
-        for dir in std::env::split_paths(&path_var) {
-            if !dir.is_absolute() {
-                continue;
+    let rustc_wrapper_path = resolve_env(ENV_KILN_MANTLE_RUSTC_WRAPPER)
+        .filter(|raw| {
+            let p = std::path::Path::new(raw);
+            p.is_absolute() && probe_kind(p) == ProbedPathKind::RegularFile
+        })
+        .or_else(|| {
+            let path_var = resolve_env("PATH")?;
+            for dir in std::env::split_paths(&path_var) {
+                if !dir.is_absolute() {
+                    continue;
+                }
+                let candidate = dir.join(MANTLE_RUSTC_WRAPPER_BIN);
+                if probe_kind(&candidate) == ProbedPathKind::RegularFile
+                    && let Some(text) = candidate.to_str()
+                {
+                    return Some(text.to_owned());
+                }
             }
-            let candidate = dir.join(MANTLE_RUSTC_WRAPPER_BIN);
-            if path_exists(&candidate)
-                && let Some(text) = candidate.to_str()
-            {
-                return Some(text.to_owned());
-            }
-        }
-        None
-    });
+            None
+        });
 
     let state_dir = resolve_env(kiln_fleet_core::mantle_exec::ENV_ONIX_MANTLE_STATE_DIR)
         .or_else(|| resolve_env(kiln_fleet_core::mantle_exec::ENV_KILN_MANTLE_STATE))
         .or_else(|| {
-            path_exists(std::path::Path::new(DEFAULT_MANTLE_STATE_DIR))
+            (probe_kind(std::path::Path::new(DEFAULT_MANTLE_STATE_DIR))
+                == ProbedPathKind::Directory)
                 .then(|| DEFAULT_MANTLE_STATE_DIR.to_owned())
         });
 
     let cas_peers_path = resolve_env(kiln_fleet_core::mantle_exec::ENV_MANTLE_CAS_PEERS)
         .or_else(|| resolve_env(ENV_KILN_MANTLE_CAS_PEERS_FILE))
         .or_else(|| {
-            path_exists(std::path::Path::new(DEFAULT_MANTLE_CAS_PEERS_FILE))
+            (probe_kind(std::path::Path::new(DEFAULT_MANTLE_CAS_PEERS_FILE))
+                == ProbedPathKind::RegularFile)
                 .then(|| DEFAULT_MANTLE_CAS_PEERS_FILE.to_owned())
         });
 
@@ -92,7 +128,7 @@ pub(crate) fn probe_host_mantle_facts_from(
 pub(crate) fn probe_host_mantle_facts(
     inventory: &kiln_adapter_herdr::HerdrInventory,
 ) -> kiln_fleet_core::mantle_exec::MantleHostFacts {
-    probe_host_mantle_facts_from(inventory, crate::runtime::env_var, |path| path.exists())
+    probe_host_mantle_facts_from(inventory, crate::runtime::env_var, probe_path_kind)
 }
 
 /// Construct a worker boot environment for `worktree_path`, auto-wiring `RUSTC_WRAPPER` and

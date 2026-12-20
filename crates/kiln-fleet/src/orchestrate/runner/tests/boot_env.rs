@@ -541,6 +541,8 @@ fn worker_boot_environment_with_mantle_wires_live_cache_and_fails_open_when_abse
 #[test]
 fn probe_host_mantle_facts_from_detects_live_socket_wrapper_and_unified_state() -> Result<(), String>
 {
+    use super::super::effects::boot::ProbedPathKind;
+
     let inv = super::inventory();
     let facts = super::super::effects::boot::probe_host_mantle_facts_from(
         &inv,
@@ -549,15 +551,12 @@ fn probe_host_mantle_facts_from_detects_live_socket_wrapper_and_unified_state() 
             "ONIX_MANTLE_STATE_DIR" => Some("/var/lib/mantle".to_owned()),
             _ => None,
         },
-        |path| {
-            matches!(
-                path.to_str(),
-                Some(
-                    "/run/mantle-rust-cache/daemon.sock"
-                        | "/bin/mantle-rustc-wrapper"
-                        | "/etc/kiln/mantle-cas-peers.json"
-                )
-            )
+        |path| match path.to_str() {
+            Some("/run/mantle-rust-cache/daemon.sock") => ProbedPathKind::SpecialNonFileNonDir,
+            Some("/bin/mantle-rustc-wrapper" | "/etc/kiln/mantle-cas-peers.json") => {
+                ProbedPathKind::RegularFile
+            }
+            _ => ProbedPathKind::Missing,
         },
     );
     assert!(facts.rust_cache_socket_present);
@@ -576,5 +575,219 @@ fn probe_host_mantle_facts_from_detects_live_socket_wrapper_and_unified_state() 
     assert!(planned.rust_cache_enabled);
     assert_eq!(planned.rustc_wrapper(), Some("/bin/mantle-rustc-wrapper"));
     assert_eq!(planned.state_dir(), Some("/var/lib/mantle"));
+    Ok(())
+}
+
+#[test]
+fn b1_probe_verifies_file_types_and_fails_open_on_wrong_types() -> Result<(), String> {
+    use super::super::effects::boot::ProbedPathKind;
+
+    let inv = super::inventory();
+
+    // 1. Regular file or directory at socket path must NOT be treated as a live Unix socket.
+    for wrong_socket_kind in [
+        ProbedPathKind::RegularFile,
+        ProbedPathKind::Directory,
+        ProbedPathKind::Missing,
+    ] {
+        let facts = super::super::effects::boot::probe_host_mantle_facts_from(
+            &inv,
+            |_| None,
+            |path| match path.to_str() {
+                Some("/run/mantle-rust-cache/daemon.sock") => wrong_socket_kind,
+                Some("/bin/mantle-rustc-wrapper") => ProbedPathKind::RegularFile,
+                _ => ProbedPathKind::Missing,
+            },
+        );
+        assert!(
+            !facts.rust_cache_socket_present,
+            "socket kind {wrong_socket_kind:?} must not count as live socket"
+        );
+        let planned = kiln_fleet_core::mantle_exec::plan_attempt_mantle_env(&facts)
+            .map_err(|err| err.to_string())?;
+        assert!(!planned.rust_cache_enabled);
+        assert_eq!(planned.rustc_wrapper(), None);
+    }
+
+    // 2. KILN_MANTLE_RUSTC_WRAPPER pointing to missing path or directory falls back to PATH regular file,
+    //    and fails open (omits RUSTC_WRAPPER) when PATH also has only a directory or nothing.
+    let fallback_to_path = super::super::effects::boot::probe_host_mantle_facts_from(
+        &inv,
+        |key| match key {
+            "KILN_MANTLE_RUSTC_WRAPPER" => Some("/opt/missing-or-dir-wrapper".to_owned()),
+            _ => None,
+        },
+        |path| match path.to_str() {
+            Some("/run/mantle-rust-cache/daemon.sock") => ProbedPathKind::SpecialNonFileNonDir,
+            Some("/opt/missing-or-dir-wrapper") => ProbedPathKind::Directory,
+            Some("/bin/mantle-rustc-wrapper") => ProbedPathKind::RegularFile,
+            _ => ProbedPathKind::Missing,
+        },
+    );
+    assert_eq!(
+        fallback_to_path.rustc_wrapper_path.as_deref(),
+        Some("/bin/mantle-rustc-wrapper")
+    );
+
+    let fail_open_wrapper = super::super::effects::boot::probe_host_mantle_facts_from(
+        &inv,
+        |key| match key {
+            "KILN_MANTLE_RUSTC_WRAPPER" => Some("/opt/does-not-exist".to_owned()),
+            _ => None,
+        },
+        |path| match path.to_str() {
+            Some("/run/mantle-rust-cache/daemon.sock") => ProbedPathKind::SpecialNonFileNonDir,
+            Some("/bin/mantle-rustc-wrapper") => ProbedPathKind::Directory,
+            _ => ProbedPathKind::Missing,
+        },
+    );
+    assert_eq!(fail_open_wrapper.rustc_wrapper_path, None);
+    let planned_open = kiln_fleet_core::mantle_exec::plan_attempt_mantle_env(&fail_open_wrapper)
+        .map_err(|err| err.to_string())?;
+    assert!(!planned_open.rust_cache_enabled);
+    assert_eq!(planned_open.rustc_wrapper(), None);
+
+    // 3. DEFAULT_MANTLE_STATE_DIR requires Directory; DEFAULT_MANTLE_CAS_PEERS_FILE requires RegularFile.
+    let wrong_defaults = super::super::effects::boot::probe_host_mantle_facts_from(
+        &inv,
+        |_| None,
+        |path| match path.to_str() {
+            Some("/var/lib/mantle") => ProbedPathKind::RegularFile,
+            Some("/etc/kiln/mantle-cas-peers.json") => ProbedPathKind::Directory,
+            _ => ProbedPathKind::Missing,
+        },
+    );
+    assert_eq!(wrong_defaults.state_dir, None);
+    assert_eq!(wrong_defaults.cas_peers_path, None);
+
+    let right_defaults = super::super::effects::boot::probe_host_mantle_facts_from(
+        &inv,
+        |_| None,
+        |path| match path.to_str() {
+            Some("/var/lib/mantle") => ProbedPathKind::Directory,
+            Some("/etc/kiln/mantle-cas-peers.json") => ProbedPathKind::RegularFile,
+            _ => ProbedPathKind::Missing,
+        },
+    );
+    assert_eq!(right_defaults.state_dir.as_deref(), Some("/var/lib/mantle"));
+    assert_eq!(
+        right_defaults.cas_peers_path.as_deref(),
+        Some("/etc/kiln/mantle-cas-peers.json")
+    );
+
+    // 4. Real filesystem probe_path_kind distinguishes regular file, directory, and missing.
+    let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let file = dir.path().join("wrapper");
+    std::fs::write(&file, b"bin").map_err(|err| err.to_string())?;
+    let missing = dir.path().join("absent");
+    assert_eq!(
+        super::super::effects::boot::probe_path_kind(dir.path()),
+        ProbedPathKind::Directory
+    );
+    assert_eq!(
+        super::super::effects::boot::probe_path_kind(&file),
+        ProbedPathKind::RegularFile
+    );
+    assert_eq!(
+        super::super::effects::boot::probe_path_kind(&missing),
+        ProbedPathKind::Missing
+    );
+    Ok(())
+}
+
+#[test]
+fn b2_worker_boot_environment_filters_mantle_env_allowlist_and_control_chars_consistently()
+-> Result<(), String> {
+    let poisoned = kiln_fleet_core::mantle_exec::MantleRustCacheEnv {
+        env: std::collections::BTreeMap::from([
+            ("PATH".to_owned(), "/evil/bin".to_owned()),
+            ("LD_PRELOAD".to_owned(), "/evil/lib.so".to_owned()),
+            (
+                "RUSTC_WRAPPER".to_owned(),
+                "/nix/store/mantle/bin/wrapper\nEVIL=1".to_owned(),
+            ),
+            (
+                "KILN_MANTLE_RUST_CACHE_SOCKET".to_owned(),
+                "/run/mantle-rust-cache/daemon.sock".to_owned(),
+            ),
+            (
+                "ONIX_MANTLE_STATE_DIR".to_owned(),
+                "/var/lib/mantle\nINJECT=1".to_owned(),
+            ),
+            (
+                "KILN_MANTLE_STATE".to_owned(),
+                "/var/lib/\u{2028}mantle".to_owned(),
+            ),
+            (
+                "MANTLE_CAS_PEERS".to_owned(),
+                "/etc/kiln/mantle-cas-peers.json".to_owned(),
+            ),
+        ]),
+        rust_cache_enabled: true,
+        fail_open_reason: None,
+    };
+
+    let boot = super::super::worker_boot_environment("/srv/worktrees/111111111111", None)?
+        .with_mantle_env(poisoned);
+
+    // Poisoned RUSTC_WRAPPER was rejected and rust_cache_enabled downgraded to fail-open.
+    assert_eq!(boot.rustc_wrapper(), None);
+    assert!(boot.mantle_env().is_some_and(|m| !m.rust_cache_enabled));
+
+    // Only allowlisted, clean MANTLE_CAS_PEERS survives across env_entries, apply_to_env,
+    // merge_env_entries, and render_prompt_section.
+    assert_eq!(
+        boot.env_entries(),
+        vec![
+            (
+                super::super::CARGO_TARGET_DIR_ENV,
+                "/srv/worktrees/111111111111/.kiln-target",
+            ),
+            (super::super::CARGO_INCREMENTAL_ENV, "0"),
+            ("MANTLE_CAS_PEERS", "/etc/kiln/mantle-cas-peers.json"),
+        ]
+    );
+
+    let mut applied =
+        std::collections::BTreeMap::from([("PATH".to_owned(), "/usr/bin".to_owned())]);
+    boot.apply_to_env(&mut applied);
+    assert_eq!(applied.get("PATH").map(String::as_str), Some("/usr/bin"));
+    assert!(!applied.contains_key("LD_PRELOAD"));
+    assert!(!applied.contains_key("ONIX_MANTLE_STATE_DIR"));
+    assert!(!applied.contains_key("KILN_MANTLE_STATE"));
+    assert!(!applied.contains_key("RUSTC_WRAPPER"));
+    assert_eq!(
+        applied.get("MANTLE_CAS_PEERS").map(String::as_str),
+        Some("/etc/kiln/mantle-cas-peers.json")
+    );
+
+    // merge_env_entries MUST preserve base PATH and never inject LD_PRELOAD or poisoned entries.
+    let merged = boot.merge_env_entries(&[
+        ("HOME", "/home/kiln"),
+        ("PATH", "/usr/bin"),
+        ("MANTLE_CAS_PEERS", "/old/peers.json"),
+    ]);
+    assert!(merged.contains(&("PATH".to_owned(), "/usr/bin".to_owned())));
+    assert!(!merged.iter().any(|(k, _)| k == "LD_PRELOAD"));
+    assert!(!merged.iter().any(|(k, _)| k == "ONIX_MANTLE_STATE_DIR"));
+    assert!(!merged.iter().any(|(k, _)| k == "KILN_MANTLE_STATE"));
+    assert!(merged.contains(&(
+        "MANTLE_CAS_PEERS".to_owned(),
+        "/etc/kiln/mantle-cas-peers.json".to_owned(),
+    )));
+    assert_eq!(
+        merged
+            .iter()
+            .filter(|(k, _)| k == "MANTLE_CAS_PEERS")
+            .count(),
+        1
+    );
+
+    let prompt = boot.render_prompt_section();
+    assert!(!prompt.contains("LD_PRELOAD"));
+    assert!(!prompt.contains("EVIL"));
+    assert!(!prompt.contains("INJECT"));
+    assert!(!prompt.contains('\u{2028}'));
+    assert!(prompt.contains("MANTLE_CAS_PEERS=/etc/kiln/mantle-cas-peers.json"));
     Ok(())
 }

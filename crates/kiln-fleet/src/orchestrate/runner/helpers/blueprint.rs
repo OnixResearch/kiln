@@ -144,14 +144,67 @@ fn static_mantle_env_key(key: &str) -> Option<&'static str> {
     }
 }
 
+fn validate_mantle_env_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= super::constants::MAX_WORKTREE_CARGO_TARGET_DIR_BYTES
+        && !value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+}
+
+fn sanitize_mantle_env(
+    mantle_env: kiln_fleet_core::mantle_exec::MantleRustCacheEnv,
+) -> kiln_fleet_core::mantle_exec::MantleRustCacheEnv {
+    let mut sanitized = std::collections::BTreeMap::new();
+    for (key, value) in mantle_env.env {
+        let Some(static_key) = static_mantle_env_key(key.as_str()) else {
+            continue;
+        };
+        if !validate_mantle_env_value(&value) {
+            continue;
+        }
+        if static_key == super::constants::RUSTC_WRAPPER_ENV
+            && validate_rustc_wrapper(Some(&value)).is_err()
+        {
+            continue;
+        }
+        sanitized.insert(static_key.to_owned(), value);
+    }
+    let has_wrapper = sanitized.contains_key(kiln_fleet_core::mantle_exec::ENV_RUSTC_WRAPPER);
+    let has_socket =
+        sanitized.contains_key(kiln_fleet_core::mantle_exec::ENV_KILN_MANTLE_RUST_CACHE_SOCKET);
+    let rust_cache_enabled = mantle_env.rust_cache_enabled && has_wrapper && has_socket;
+    if !rust_cache_enabled {
+        sanitized.remove(kiln_fleet_core::mantle_exec::ENV_RUSTC_WRAPPER);
+        sanitized.remove(kiln_fleet_core::mantle_exec::ENV_KILN_MANTLE_RUST_CACHE_SOCKET);
+    }
+    let fail_open_reason = if rust_cache_enabled {
+        None
+    } else {
+        mantle_env
+            .fail_open_reason
+            .or_else(|| Some("mantle env sanitized to fail-open direct rustc".to_owned()))
+    };
+    kiln_fleet_core::mantle_exec::MantleRustCacheEnv {
+        env: sanitized,
+        rust_cache_enabled,
+        fail_open_reason,
+    }
+}
+
 fn validate_rustc_wrapper(rustc_wrapper: Option<&str>) -> Result<Option<String>, String> {
     match rustc_wrapper {
         Some(wrapper) => {
             if wrapper.is_empty() || wrapper.trim().is_empty() {
                 return Err("RUSTC_WRAPPER must not be empty".to_owned());
             }
-            if wrapper.chars().any(char::is_control) {
-                return Err("RUSTC_WRAPPER must not contain control characters".to_owned());
+            if wrapper
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+            {
+                return Err(
+                    "RUSTC_WRAPPER must not contain control characters or whitespace".to_owned(),
+                );
             }
             if wrapper.len() > super::constants::MAX_WORKTREE_CARGO_TARGET_DIR_BYTES {
                 return Err("RUSTC_WRAPPER exceeds maximum path length".to_owned());
@@ -197,25 +250,26 @@ impl WorkerBootEnvironment {
     ) -> Result<Self, String> {
         let planned = kiln_fleet_core::mantle_exec::plan_attempt_mantle_env(mantle_facts)
             .map_err(|err| err.to_string())?;
-        let effective_wrapper = rustc_wrapper.or_else(|| planned.rustc_wrapper());
-        let mut boot = Self::for_worktree(worktree_path, effective_wrapper)?;
-        boot.mantle_env = Some(planned);
-        Ok(boot)
+        let boot = Self::for_worktree(worktree_path, rustc_wrapper)?;
+        Ok(boot.with_mantle_env(planned))
     }
 
-    /// Attach a pre-planned [`kiln_fleet_core::mantle_exec::MantleRustCacheEnv`] to this boot
-    /// environment, adopting its `RUSTC_WRAPPER` if none was explicitly set.
+    /// Attach a [`kiln_fleet_core::mantle_exec::MantleRustCacheEnv`] to this boot environment,
+    /// filtering every entry through the Mantle env allowlist and strict value validation, and
+    /// adopting its validated `RUSTC_WRAPPER` if none was explicitly set.
     #[must_use]
     pub fn with_mantle_env(
         mut self,
         mantle_env: kiln_fleet_core::mantle_exec::MantleRustCacheEnv,
     ) -> Self {
+        let sanitized = sanitize_mantle_env(mantle_env);
         if self.rustc_wrapper.is_none()
-            && let Some(wrapper) = mantle_env.rustc_wrapper()
+            && let Some(wrapper) = sanitized.rustc_wrapper()
+            && let Ok(Some(validated)) = validate_rustc_wrapper(Some(wrapper))
         {
-            self.rustc_wrapper = Some(wrapper.to_owned());
+            self.rustc_wrapper = Some(validated);
         }
-        self.mantle_env = Some(mantle_env);
+        self.mantle_env = Some(sanitized);
         self
     }
 
@@ -272,11 +326,31 @@ impl WorkerBootEnvironment {
         self.mantle_env.as_ref()
     }
 
+    fn validated_mantle_entries(&self) -> Vec<(&'static str, &str)> {
+        let Some(mantle) = self.mantle_env.as_ref() else {
+            return Vec::new();
+        };
+        let mut entries = Vec::with_capacity(mantle.env.len());
+        for (key, value) in &mantle.env {
+            let Some(static_key) = static_mantle_env_key(key.as_str()) else {
+                continue;
+            };
+            if static_key == super::constants::RUSTC_WRAPPER_ENV {
+                continue;
+            }
+            if !validate_mantle_env_value(value) {
+                continue;
+            }
+            entries.push((static_key, value.as_str()));
+        }
+        entries
+    }
+
     /// Deterministic environment variable entries enforced for this worker.
     #[must_use]
     pub fn env_entries(&self) -> Vec<(&'static str, &str)> {
-        let extra = self.mantle_env.as_ref().map_or(0, |m| m.env.len());
-        let mut entries = Vec::with_capacity(3usize.saturating_add(extra));
+        let mantle_entries = self.validated_mantle_entries();
+        let mut entries = Vec::with_capacity(3usize.saturating_add(mantle_entries.len()));
         entries.push((
             super::constants::CARGO_TARGET_DIR_ENV,
             self.cargo_target_dir.as_str(),
@@ -288,22 +362,13 @@ impl WorkerBootEnvironment {
         if let Some(wrapper) = self.rustc_wrapper.as_deref() {
             entries.push((super::constants::RUSTC_WRAPPER_ENV, wrapper));
         }
-        if let Some(mantle) = self.mantle_env.as_ref() {
-            for (key, value) in &mantle.env {
-                if key == super::constants::RUSTC_WRAPPER_ENV {
-                    continue;
-                }
-                if let Some(static_key) = static_mantle_env_key(key.as_str()) {
-                    entries.push((static_key, value.as_str()));
-                }
-            }
-        }
+        entries.extend(mantle_entries);
         entries
     }
 
-    /// Inject isolated Cargo and planned Mantle variables into `env`, overwriting any inherited
-    /// `CARGO_TARGET_DIR` / `CARGO_INCREMENTAL` / planned Mantle vars while preserving an existing
-    /// `RUSTC_WRAPPER` unless this spec explicitly overrides it.
+    /// Inject isolated Cargo and allowlisted, validated Mantle variables into `env`, overwriting
+    /// any inherited `CARGO_TARGET_DIR` / `CARGO_INCREMENTAL` / allowlisted Mantle vars while
+    /// preserving an existing `RUSTC_WRAPPER` unless this spec explicitly overrides it.
     pub fn apply_to_env(&self, env: &mut std::collections::BTreeMap<String, String>) {
         env.insert(
             super::constants::CARGO_TARGET_DIR_ENV.to_owned(),
@@ -319,31 +384,25 @@ impl WorkerBootEnvironment {
                 wrapper.clone(),
             );
         }
-        if let Some(mantle) = self.mantle_env.as_ref() {
-            for (key, value) in &mantle.env {
-                if key == super::constants::RUSTC_WRAPPER_ENV {
-                    continue;
-                }
-                env.insert(key.clone(), value.clone());
-            }
+        for (key, value) in self.validated_mantle_entries() {
+            env.insert(key.to_owned(), value.to_owned());
         }
     }
 
     /// Merge this isolated Cargo & Mantle spec onto a base environment entry list,
-    /// replacing any inherited `CARGO_TARGET_DIR`, `CARGO_INCREMENTAL`, or planned Mantle
-    /// variables while preserving `RUSTC_WRAPPER` (unless overridden) and all other entries
+    /// replacing any inherited `CARGO_TARGET_DIR`, `CARGO_INCREMENTAL`, or allowlisted validated
+    /// Mantle variables while preserving `RUSTC_WRAPPER` (unless overridden) and all other entries
     /// in deterministic order.
     #[must_use]
     pub fn merge_env_entries(&self, base: &[(&str, &str)]) -> Vec<(String, String)> {
         let own_entries = self.env_entries();
+        let validated_mantle = self.validated_mantle_entries();
         let mut merged = Vec::with_capacity(base.len().saturating_add(own_entries.len()));
         for &(key, value) in base {
             if key == super::constants::CARGO_TARGET_DIR_ENV
                 || key == super::constants::CARGO_INCREMENTAL_ENV
                 || (self.rustc_wrapper.is_some() && key == super::constants::RUSTC_WRAPPER_ENV)
-                || self.mantle_env.as_ref().is_some_and(|m| {
-                    key != super::constants::RUSTC_WRAPPER_ENV && m.env.contains_key(key)
-                })
+                || validated_mantle.iter().any(|&(k, _)| k == key)
             {
                 continue;
             }
@@ -376,13 +435,8 @@ impl WorkerBootEnvironment {
                 super::constants::RUSTC_WRAPPER_ENV
             ));
         }
-        if let Some(mantle) = self.mantle_env.as_ref() {
-            for (key, value) in &mantle.env {
-                if key == super::constants::RUSTC_WRAPPER_ENV {
-                    continue;
-                }
-                section.push_str(&format!("- {key}={value}\n"));
-            }
+        for (key, value) in self.validated_mantle_entries() {
+            section.push_str(&format!("- {key}={value}\n"));
         }
         section
     }

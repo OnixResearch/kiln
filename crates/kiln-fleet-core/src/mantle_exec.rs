@@ -707,6 +707,11 @@ pub fn extract_flake_replay_record(raw_json: &str) -> Result<FlakeReplayRecord, 
             reason: String::from("attempts must be >= 1"),
         });
     }
+    if wire.flaked_then_passed && wire.attempts < 2 {
+        return Err(MantleExecError::InvalidFlakeReplay {
+            reason: String::from("flaked_then_passed requires attempts >= 2"),
+        });
+    }
     if let Some(test_name) = wire.test_name.as_deref()
         && !bounded_line(test_name, MAX_MANTLE_TOKEN_BYTES)
     {
@@ -854,24 +859,19 @@ pub fn parse_direct_lan_iroh_uri(
     machine: &str,
     raw: &str,
 ) -> Result<DirectLanIrohEndpoint, MantleExecError> {
-    let uri = raw.trim();
-    if uri.is_empty() || uri.len() > MAX_DIRECT_LAN_URI_BYTES {
+    if raw.is_empty() || raw.len() > MAX_DIRECT_LAN_URI_BYTES {
         return Err(MantleExecError::InvalidDirectLanEndpoint {
             machine: String::from(machine),
             reason: format!("URI must be 1..={MAX_DIRECT_LAN_URI_BYTES} bytes"),
         });
     }
-    if uri.starts_with('-')
-        || uri
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
+    if raw.starts_with('-') || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
         return Err(MantleExecError::InvalidDirectLanEndpoint {
             machine: String::from(machine),
             reason: String::from("URI must not start with '-' or contain whitespace/control chars"),
         });
     }
-    let Some(authority) = uri.strip_prefix("iroh://") else {
+    let Some(authority) = raw.strip_prefix("iroh://") else {
         return Err(MantleExecError::InvalidDirectLanEndpoint {
             machine: String::from(machine),
             reason: String::from("URI must use `iroh://` scheme (direct-LAN Iroh QUIC only)"),
@@ -918,7 +918,10 @@ pub fn parse_direct_lan_iroh_uri(
     }
     let (host_str, port) = match host_port.split_once(':') {
         Some((host, port_str)) => {
-            if port_str.is_empty() || port_str.contains(':') {
+            if port_str.is_empty()
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+                || port_str.starts_with('0')
+            {
                 return Err(MantleExecError::InvalidDirectLanEndpoint {
                     machine: String::from(machine),
                     reason: format!("invalid port `{port_str}`"),
@@ -931,12 +934,6 @@ pub fn parse_direct_lan_iroh_uri(
                         machine: String::from(machine),
                         reason: format!("invalid port `{port_str}`"),
                     })?;
-            if parsed_port == 0 {
-                return Err(MantleExecError::InvalidDirectLanEndpoint {
-                    machine: String::from(machine),
-                    reason: String::from("port 0 is disallowed"),
-                });
-            }
             (host, parsed_port)
         }
         None => (host_port, DEFAULT_MANTLE_REMOTE_IROH_PORT),
@@ -1135,10 +1132,7 @@ fn validate_safe_absolute_path(field: &str, raw: &str) -> Result<String, MantleE
             reason: format!("path exceeds {MAX_MANTLE_PATH_BYTES} bytes"),
         });
     }
-    if raw
-        .chars()
-        .any(|ch| ch.is_control() || ch.is_ascii_whitespace())
-    {
+    if raw.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
         return Err(MantleExecError::UnsafePath {
             field: String::from(field),
             reason: String::from("path must not contain control characters or whitespace"),
@@ -1156,20 +1150,30 @@ fn validate_safe_absolute_path(field: &str, raw: &str) -> Result<String, MantleE
             reason: String::from("path must be absolute"),
         });
     }
-    if raw.split('/').any(|seg| seg == ".." || seg == ".") {
+    if raw.contains("//") {
         return Err(MantleExecError::UnsafePath {
             field: String::from(field),
-            reason: String::from("path must not contain `.` or `..` traversal segments"),
+            reason: String::from("path must not contain empty interior segments (`//`)"),
         });
     }
-    let trimmed = raw.trim_end_matches('/');
-    if trimmed.is_empty() {
+    let normalized = raw.strip_suffix('/').unwrap_or(raw);
+    if normalized.is_empty() {
         return Err(MantleExecError::UnsafePath {
             field: String::from(field),
             reason: String::from("path must not be filesystem root `/`"),
         });
     }
-    Ok(String::from(trimmed))
+    if normalized
+        .split('/')
+        .skip(1)
+        .any(|seg| seg.is_empty() || seg == ".." || seg == ".")
+    {
+        return Err(MantleExecError::UnsafePath {
+            field: String::from(field),
+            reason: String::from("path must not contain empty, `.`, or `..` traversal segments"),
+        });
+    }
+    Ok(String::from(normalized))
 }
 
 fn validate_safe_repo_relative_path(field: &str, raw: &str) -> Result<String, MantleExecError> {
@@ -1228,6 +1232,12 @@ fn validate_mantle_target(field: &str, raw: &str) -> Result<String, MantleExecEr
             reason: String::from("target must not start with `-`"),
         });
     }
+    if raw.contains('\\') {
+        return Err(MantleExecError::InvalidToken {
+            field: String::from(field),
+            reason: String::from("target must not contain backslashes"),
+        });
+    }
     if raw.split('/').any(|seg| seg == "..") {
         return Err(MantleExecError::InvalidToken {
             field: String::from(field),
@@ -1240,7 +1250,12 @@ fn validate_mantle_target(field: &str, raw: &str) -> Result<String, MantleExecEr
 fn validate_program_name_or_path(field: &str, raw: &str) -> Result<String, MantleExecError> {
     if raw.starts_with('/') {
         validate_safe_absolute_path(field, raw)
-    } else if raw.contains('/') || raw.contains('\\') || raw.contains("..") {
+    } else if raw == "."
+        || raw == ".."
+        || raw.contains('/')
+        || raw.contains('\\')
+        || raw.contains("..")
+    {
         Err(MantleExecError::UnsafePath {
             field: String::from(field),
             reason: String::from("program must be either an absolute path or a bare binary name"),
@@ -1703,5 +1718,96 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn b3_fail_closed_edge_cases_rejected() {
+        // 1. validate_program_name_or_path rejects "." and "..".
+        for bad_bin in [".", ".."] {
+            assert!(
+                matches!(
+                    plan_test_cached(&TestCachedPlanInput {
+                        mantle_bin: Some(String::from(bad_bin)),
+                        targets: vec![],
+                        shard_count: 1,
+                        shard_index: None,
+                        flake_retries: 0,
+                        flake_replay_output_path: String::from("/var/lib/kiln/replay.json"),
+                        state_dir: None,
+                    }),
+                    Err(MantleExecError::UnsafePath { .. })
+                ),
+                "expected mantle_bin `{bad_bin}` to be rejected"
+            );
+        }
+
+        // 2. parse_direct_lan_iroh_uri rejects leading/trailing whitespace & control chars (no silent trim)
+        //    and rejects non-canonical ports (+7781, 07781, 0).
+        let bad_uris = [
+            alloc::format!(" iroh://{EID_A}@192.168.1.50:7781"),
+            alloc::format!("iroh://{EID_A}@192.168.1.50:7781 "),
+            alloc::format!("\tiroh://{EID_A}@192.168.1.50:7781\n"),
+            alloc::format!("\u{00A0}iroh://{EID_A}@192.168.1.50:7781"),
+            alloc::format!("iroh://{EID_A}@192.168.1.50:+7781"),
+            alloc::format!("iroh://{EID_A}@192.168.1.50:07781"),
+            alloc::format!("iroh://{EID_A}@192.168.1.50:00"),
+        ];
+        for uri in bad_uris {
+            assert!(
+                matches!(
+                    parse_direct_lan_iroh_uri("edge", &uri),
+                    Err(MantleExecError::InvalidDirectLanEndpoint { .. })
+                ),
+                "expected URI `{uri:?}` to be rejected fail-closed"
+            );
+        }
+
+        // 3. validate_safe_absolute_path rejects Unicode whitespace/line separators and `//` empty interior segments.
+        let bad_abs_paths = [
+            "/var/lib/\u{00A0}mantle",
+            "/var/lib/\u{2028}mantle",
+            "/var/lib/\u{2029}mantle",
+            "/var//lib/mantle",
+            "//var/lib/mantle",
+            "/var/lib/mantle//",
+        ];
+        for bad in bad_abs_paths {
+            assert!(
+                matches!(
+                    plan_attempt_mantle_env(&MantleHostFacts {
+                        rust_cache_socket_present: false,
+                        state_dir: Some(String::from(bad)),
+                        ..MantleHostFacts::default()
+                    }),
+                    Err(MantleExecError::UnsafePath { .. })
+                ),
+                "expected unsafe path `{bad:?}` to be rejected"
+            );
+        }
+
+        // 4. validate_mantle_target rejects backslashes.
+        assert!(matches!(
+            plan_query_blast_radius(&BlastRadiusInput {
+                changed_paths: vec![String::from("crates/kiln-fleet/src/lib.rs")],
+                rdeps_targets: Some(vec![String::from("//crates\\kiln-fleet:test")]),
+            }),
+            Err(MantleExecError::InvalidToken { .. })
+        ));
+
+        // 5. extract_flake_replay_record rejects flaked_then_passed == true with attempts < 2.
+        let impossible_flake = alloc::format!(
+            r#"{{
+                "schema": "mantle.flake-replay.v1",
+                "target": "//crates/kiln-fleet:test",
+                "bundle_blake3": "{DIGEST_A}",
+                "replay_bundle_path": "/var/lib/mantle/replays/flake-01.tar.zst",
+                "attempts": 1,
+                "flaked_then_passed": true
+            }}"#
+        );
+        assert!(matches!(
+            extract_flake_replay_record(&impossible_flake),
+            Err(MantleExecError::InvalidFlakeReplay { .. })
+        ));
     }
 }
