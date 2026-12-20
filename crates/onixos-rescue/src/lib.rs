@@ -13,10 +13,14 @@
 //!   (`iroh::protocol::ProtocolHandler`, close code 403 on unallowlisted peer), and
 //!   [`RescueClient`].
 
+//! - [`probe`]: Direct-LAN Ed25519-authenticated `/onix/rescue/1` `Status` probe client
+//!   emitting Rising-Tide `cross_host_live` JSON observations with explicit `non_claims`.
+
 #![forbid(unsafe_code)]
 
 pub mod allowlist;
 pub mod host;
+pub mod probe;
 pub mod protocol;
 pub mod transport;
 
@@ -28,6 +32,13 @@ pub use allowlist::{
 pub use host::{
     BootEntryMatch, ExecutionMode, GcExecOutcome, HostStatusSnapshot, RescueHostPort,
     RescueService, SystemRescueHostConfig, SystemRescueHostPort,
+};
+pub use probe::{
+    CrossHostLiveObservation, DEFAULT_PROBE_TIMEOUT_SECS, MAX_PROBE_TIMEOUT_SECS,
+    PROBE_TRANSPORT_IROH_QUIC_DIRECT, PROBE_VERIFICATION_CLASS_CROSS_HOST_LIVE,
+    RESCUE_PROBE_NON_CLAIMS, RESCUE_PROBE_REPORT_SCHEMA, RescueProbeConfig, RescueProbeErrorReport,
+    RescueProbeReport, build_probe_error_report, build_probe_report, execute_rescue_probe,
+    is_peer_denied_error, parse_target_endpoint_id, validate_direct_addr, verify_status_response,
 };
 pub use protocol::{
     BlessedGenerationState, DEFAULT_ALLOWLIST_PATH, DEFAULT_BLESSED_GENERATION_PATH,

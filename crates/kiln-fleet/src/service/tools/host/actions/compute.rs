@@ -118,7 +118,13 @@ pub(super) fn build_canary_plan(
     for key in obj.keys() {
         if !matches!(
             key.as_str(),
-            "plan" | "events" | "watchdog_probes" | "watchdog_policy" | "use_live_fleet"
+            "plan"
+                | "events"
+                | "watchdog_probes"
+                | "watchdog_policy"
+                | "use_live_fleet"
+                | "rising_tide_policy"
+                | "rising_tide_receipts"
         ) {
             return Err(format!(
                 "kiln_canary_plan does not accept unknown parameter `{key}`"
@@ -154,6 +160,18 @@ pub(super) fn build_canary_plan(
                 .as_bool()
                 .ok_or("kiln_canary_plan use_live_fleet must be a boolean")?;
             target.insert("use_live_fleet".into(), serde_json::json!(flag));
+        }
+        if let Some(rt_policy) = obj.get("rising_tide_policy") {
+            if !rt_policy.is_object() {
+                return Err("kiln_canary_plan rising_tide_policy must be an object".to_owned());
+            }
+            target.insert("rising_tide_policy".into(), rt_policy.clone());
+        }
+        if let Some(rt_receipts) = obj.get("rising_tide_receipts") {
+            if !rt_receipts.is_array() {
+                return Err("kiln_canary_plan rising_tide_receipts must be an array".to_owned());
+            }
+            target.insert("rising_tide_receipts".into(), rt_receipts.clone());
         }
     }
     Ok(super::json_post("/v1/fleet/canary-plan".to_owned(), body))

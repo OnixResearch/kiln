@@ -320,6 +320,7 @@ impl RescueClient {
         request: &RescueRequest,
     ) -> Result<RescueResponse, RescueError> {
         timeout(self.rpc_timeout, async {
+            let expected_peer_id = peer_addr.id;
             let connection = self
                 .endpoint
                 .connect(peer_addr, RESCUE_ALPN)
@@ -327,6 +328,16 @@ impl RescueClient {
                 .map_err(|err| RescueError::Transport {
                     detail: format!("connect failed: {err}"),
                 })?;
+
+            if connection.remote_id() != expected_peer_id {
+                connection.close(PEER_DENIED_CLOSE_CODE.into(), b"peer endpoint_id mismatch");
+                return Err(RescueError::Transport {
+                    detail: format!(
+                        "remote endpoint_id mismatch: expected {expected_peer_id}, got {}",
+                        connection.remote_id()
+                    ),
+                });
+            }
 
             let rpc_res = async {
                 let (mut send, mut recv) =
@@ -344,8 +355,22 @@ impl RescueClient {
             }
             .await;
 
+            let enriched_res = match rpc_res {
+                Ok(resp) => Ok(resp),
+                Err(RescueError::Transport { detail }) => {
+                    let close_suffix = connection
+                        .close_reason()
+                        .map(|reason| format!(" (close_reason: {reason})"))
+                        .unwrap_or_default();
+                    Err(RescueError::Transport {
+                        detail: format!("{detail}{close_suffix}"),
+                    })
+                }
+                Err(other) => Err(other),
+            };
+
             connection.close(0u32.into(), b"done");
-            rpc_res
+            enriched_res
         })
         .await
         .map_err(|_| RescueError::Deadline)?

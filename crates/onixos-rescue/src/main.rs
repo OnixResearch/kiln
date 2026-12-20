@@ -14,17 +14,20 @@ use iroh::endpoint::presets;
 use iroh::{EndpointId, RelayMode, SecretKey};
 use onix_fleet_wire_core::MAX_FLEET_MANIFEST_BYTES;
 use onixos_rescue::{
-    DEFAULT_ALLOWLIST_PATH, DEFAULT_RESCUE_UDP_PORT, DEFAULT_SECRET_KEY_PATH,
-    FORBIDDEN_RESCUE_HTTP_PORT, RESCUE_ALPN_STR, RESCUE_TRANSPORT_POLICY_IROH_ONLY, RescueError,
-    RescueServer, RescueServerConfig, RescueService, SystemRescueHostConfig, SystemRescueHostPort,
-    generate_and_write_secret_key, load_allowlist_from_file, load_secret_key_from_file,
-    read_regular_bytes_bounded, spawn_rescue_router,
+    DEFAULT_ALLOWLIST_PATH, DEFAULT_PROBE_TIMEOUT_SECS, DEFAULT_RESCUE_UDP_PORT,
+    DEFAULT_SECRET_KEY_PATH, FORBIDDEN_RESCUE_HTTP_PORT, MAX_PROBE_TIMEOUT_SECS, RESCUE_ALPN_STR,
+    RESCUE_TRANSPORT_POLICY_IROH_ONLY, RescueError, RescueProbeConfig, RescueServer,
+    RescueServerConfig, RescueService, SystemRescueHostConfig, SystemRescueHostPort,
+    build_probe_error_report, execute_rescue_probe, generate_and_write_secret_key,
+    load_allowlist_from_file, load_secret_key_from_file, parse_target_endpoint_id,
+    read_regular_bytes_bounded, spawn_rescue_router, validate_direct_addr,
 };
 
 const USAGE: &str = "\
 usage:
   onixos-rescue [rescue-serve] [options]
   onixos-rescue keygen --out <path> [--force]
+  onixos-rescue probe --endpoint-id <64-hex> --direct-addr <ip:port> --key-file <path> [--alpn /onix/rescue/1] [--timeout-secs <n>] [--json]
 
 Static zero-store OnixOS out-of-band rescue daemon speaking /onix/rescue/1 over Iroh QUIC.
 
@@ -50,12 +53,22 @@ options (rescue-serve):
 
 options (keygen):
   --out <path>                 Destination file path for the generated Iroh Ed25519 secret key
-  --force                      Overwrite an existing regular key file (never follows symlinks)";
+  --force                      Overwrite an existing regular key file (never follows symlinks)
+
+options (probe):
+  --endpoint-id <64-hex>       Target host canonical lowercase 64-hex Ed25519 Iroh EndpointId
+  --direct-addr <ip:port>      Direct LAN socket address of target onixos-rescue-iroh.service
+  --key-file <path>            Caller Iroh Ed25519 secret key file (symlink-safe)
+  --secret-key <path>          Alias for --key-file
+  --alpn <alpn>                Iroh ALPN (default: /onix/rescue/1; must be /onix/rescue/1)
+  --timeout-secs <n>           End-to-end probe timeout in seconds (default: 10; 1..=300)
+  --json                       Emit structured JSON report with Rising-Tide cross_host_live observation";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum CliAction {
     Help,
     Keygen(KeygenCliConfig),
+    Probe(Box<ProbeCliConfig>),
     Serve(Box<DaemonCliConfig>),
 }
 
@@ -63,6 +76,12 @@ enum CliAction {
 struct KeygenCliConfig {
     out_path: PathBuf,
     force: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ProbeCliConfig {
+    probe: RescueProbeConfig,
+    json: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -309,10 +328,103 @@ fn parse_serve_args(args: &[String]) -> Result<CliAction, RescueError> {
     })))
 }
 
+fn parse_probe_args(args: &[String]) -> Result<CliAction, RescueError> {
+    let mut target_endpoint_id: Option<EndpointId> = None;
+    let mut direct_addr: Option<SocketAddr> = None;
+    let mut key_file: Option<PathBuf> = None;
+    let mut alpn = RESCUE_ALPN_STR.to_owned();
+    let mut timeout_secs = DEFAULT_PROBE_TIMEOUT_SECS;
+    let mut json = false;
+
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        match arg.as_str() {
+            "-h" | "--help" | "help" => return Ok(CliAction::Help),
+            "--endpoint-id" => {
+                let raw = next_flag_value(args, &mut idx, "--endpoint-id")?;
+                target_endpoint_id = Some(parse_target_endpoint_id(&raw)?);
+            }
+            "--direct-addr" => {
+                let raw = next_flag_value(args, &mut idx, "--direct-addr")?;
+                let parsed =
+                    raw.parse::<SocketAddr>()
+                        .map_err(|err| RescueError::InvalidRequest {
+                            reason: format!("invalid --direct-addr '{raw}': {err}"),
+                        })?;
+                direct_addr = Some(validate_direct_addr(parsed)?);
+            }
+            flag @ ("--key-file" | "--secret-key") => {
+                key_file = Some(next_non_empty_path(args, &mut idx, flag)?);
+            }
+            "--alpn" => {
+                let raw = next_flag_value(args, &mut idx, "--alpn")?;
+                if raw != RESCUE_ALPN_STR {
+                    return Err(RescueError::InvalidRequest {
+                        reason: format!("unsupported --alpn '{raw}': expected '{RESCUE_ALPN_STR}'"),
+                    });
+                }
+                alpn = raw;
+            }
+            "--timeout-secs" => {
+                let raw = next_flag_value(args, &mut idx, "--timeout-secs")?;
+                let parsed = raw
+                    .parse::<u64>()
+                    .map_err(|err| RescueError::InvalidRequest {
+                        reason: format!("invalid --timeout-secs '{raw}': {err}"),
+                    })?;
+                if parsed == 0 || parsed > MAX_PROBE_TIMEOUT_SECS {
+                    return Err(RescueError::InvalidBounds {
+                        reason: format!(
+                            "invalid --timeout-secs {parsed}: must be in [1, {MAX_PROBE_TIMEOUT_SECS}]"
+                        ),
+                    });
+                }
+                timeout_secs = parsed;
+            }
+            "--json" => {
+                json = true;
+            }
+            other => {
+                return Err(RescueError::InvalidRequest {
+                    reason: format!("unexpected probe argument '{other}'"),
+                });
+            }
+        }
+        idx = idx.saturating_add(1);
+    }
+
+    let Some(target_endpoint_id) = target_endpoint_id else {
+        return Err(RescueError::InvalidRequest {
+            reason: "probe requires --endpoint-id <64-hex>".to_owned(),
+        });
+    };
+    let Some(direct_addr) = direct_addr else {
+        return Err(RescueError::InvalidRequest {
+            reason: "probe requires --direct-addr <ip:port>".to_owned(),
+        });
+    };
+    let Some(key_file) = key_file else {
+        return Err(RescueError::InvalidRequest {
+            reason: "probe requires --key-file <path>".to_owned(),
+        });
+    };
+
+    let probe = RescueProbeConfig {
+        target_endpoint_id,
+        direct_addr,
+        key_file,
+        alpn,
+        timeout: Duration::from_secs(timeout_secs),
+    };
+    probe.validate()?;
+    Ok(CliAction::Probe(Box::new(ProbeCliConfig { probe, json })))
+}
+
 fn parse_cli_args(args: &[String]) -> Result<CliAction, RescueError> {
     match args.first().map(String::as_str) {
         Some("-h" | "--help" | "help") => Ok(CliAction::Help),
         Some("keygen") => parse_keygen_args(args.get(1..).unwrap_or(&[])),
+        Some("probe") => parse_probe_args(args.get(1..).unwrap_or(&[])),
         Some("rescue-serve") => parse_serve_args(args.get(1..).unwrap_or(&[])),
         _ => parse_serve_args(args),
     }
@@ -373,42 +485,93 @@ fn main() -> ExitCode {
         }
     };
 
-    let config = match action {
+    match action {
         CliAction::Help => {
             println!("{USAGE}");
-            return ExitCode::SUCCESS;
+            ExitCode::SUCCESS
         }
-        CliAction::Keygen(cfg) => {
-            return match generate_and_write_secret_key(&cfg.out_path, cfg.force) {
-                Ok(endpoint_id) => {
-                    println!("{endpoint_id}");
+        CliAction::Keygen(cfg) => match generate_and_write_secret_key(&cfg.out_path, cfg.force) {
+            Ok(endpoint_id) => {
+                println!("{endpoint_id}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("onixos-rescue: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        CliAction::Probe(cfg) => {
+            let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    eprintln!("onixos-rescue: failed to build tokio runtime: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match runtime.block_on(execute_rescue_probe(&cfg.probe)) {
+                Ok(report) => {
+                    if cfg.json {
+                        match serde_json::to_string_pretty(&report) {
+                            Ok(serialized) => println!("{serialized}"),
+                            Err(err) => {
+                                eprintln!("onixos-rescue: failed to serialize probe report: {err}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    } else {
+                        let blessed = report
+                            .blessed_generation
+                            .as_ref()
+                            .map_or("none", |state| state.generation.as_str());
+                        println!(
+                            "status={} target_endpoint_id={} direct_addr={} rtt_ms={} current_system={} blessed_generation={blessed}",
+                            report.status,
+                            report.target_endpoint_id,
+                            report.direct_addr,
+                            report.rtt_ms,
+                            report.current_system
+                        );
+                    }
                     ExitCode::SUCCESS
                 }
+                Err(err) => {
+                    if cfg.json {
+                        let err_report = build_probe_error_report(
+                            cfg.probe.target_endpoint_id,
+                            cfg.probe.direct_addr,
+                            &err,
+                        );
+                        if let Ok(serialized) = serde_json::to_string_pretty(&err_report) {
+                            println!("{serialized}");
+                        }
+                    }
+                    eprintln!("onixos-rescue: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        CliAction::Serve(config) => {
+            let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    eprintln!("onixos-rescue: failed to build tokio runtime: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+
+            match runtime.block_on(run_daemon(*config)) {
+                Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("onixos-rescue: {err}");
                     ExitCode::FAILURE
                 }
-            };
-        }
-        CliAction::Serve(config) => config,
-    };
-
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(err) => {
-            eprintln!("onixos-rescue: failed to build tokio runtime: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    match runtime.block_on(run_daemon(*config)) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("onixos-rescue: {err}");
-            ExitCode::FAILURE
+            }
         }
     }
 }
@@ -781,6 +944,165 @@ mod tests {
             verify_startup_files(&missing_cfg),
             Err(RescueError::Io { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn cli_parser_handles_probe_subcommand_and_rejects_invalid_flags_fail_closed()
+    -> Result<(), RescueError> {
+        let target_id = SecretKey::from_bytes(&[77u8; 32]).public();
+        let target_hex = target_id.to_string();
+
+        let CliAction::Probe(cfg) = parse_cli_args(&argv(&[
+            "probe",
+            "--endpoint-id",
+            &target_hex,
+            "--direct-addr",
+            "192.168.1.52:9429",
+            "--key-file",
+            "/var/lib/onixos-rescue/caller.key",
+            "--alpn",
+            "/onix/rescue/1",
+            "--timeout-secs",
+            "15",
+            "--json",
+        ]))?
+        else {
+            return Err(RescueError::InvalidRequest {
+                reason: "expected Probe action".to_owned(),
+            });
+        };
+        assert_eq!(cfg.probe.target_endpoint_id, target_id);
+        assert_eq!(
+            cfg.probe.direct_addr,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 52)), 9429)
+        );
+        assert_eq!(
+            cfg.probe.key_file,
+            PathBuf::from("/var/lib/onixos-rescue/caller.key")
+        );
+        assert_eq!(cfg.probe.alpn, RESCUE_ALPN_STR);
+        assert_eq!(cfg.probe.timeout, Duration::from_secs(15));
+        assert!(cfg.json);
+
+        // Default ALPN, default timeout, non-json.
+        let CliAction::Probe(default_cfg) = parse_cli_args(&argv(&[
+            "probe",
+            "--endpoint-id",
+            &target_hex,
+            "--direct-addr",
+            "[::1]:9429",
+            "--key-file",
+            "/var/lib/onixos-rescue/caller.key",
+        ]))?
+        else {
+            return Err(RescueError::InvalidRequest {
+                reason: "expected Probe action".to_owned(),
+            });
+        };
+        assert_eq!(
+            default_cfg.probe.timeout,
+            Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS)
+        );
+        assert!(!default_cfg.json);
+        assert_eq!(
+            parse_cli_args(&argv(&["probe", "--help"]))?,
+            CliAction::Help
+        );
+
+        // Fail-closed rejections.
+        assert!(parse_cli_args(&argv(&["probe"])).is_err());
+        assert!(
+            parse_cli_args(&argv(&[
+                "probe",
+                "--endpoint-id",
+                &target_hex.to_ascii_uppercase(),
+                "--direct-addr",
+                "127.0.0.1:9429",
+                "--key-file",
+                "/tmp/key",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_cli_args(&argv(&[
+                "probe",
+                "--endpoint-id",
+                &target_hex,
+                "--direct-addr",
+                "127.0.0.1:7782",
+                "--key-file",
+                "/tmp/key",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_cli_args(&argv(&[
+                "probe",
+                "--endpoint-id",
+                &target_hex,
+                "--direct-addr",
+                "0.0.0.0:9429",
+                "--key-file",
+                "/tmp/key",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_cli_args(&argv(&[
+                "probe",
+                "--endpoint-id",
+                &target_hex,
+                "--direct-addr",
+                "127.0.0.1:9429",
+                "--key-file",
+                "/tmp/key",
+                "--alpn",
+                "/onix/rescue/2",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_cli_args(&argv(&[
+                "probe",
+                "--endpoint-id",
+                &target_hex,
+                "--direct-addr",
+                "127.0.0.1:9429",
+                "--key-file",
+                "/tmp/key",
+                "--timeout-secs",
+                "0",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_cli_args(&argv(&[
+                "probe",
+                "--endpoint-id",
+                &target_hex,
+                "--direct-addr",
+                "127.0.0.1:9429",
+                "--key-file",
+                "/tmp/key",
+                "--timeout-secs",
+                "301",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_cli_args(&argv(&[
+                "probe",
+                "--endpoint-id",
+                &target_hex,
+                "--direct-addr",
+                "127.0.0.1:9429",
+                "--key-file",
+                "/tmp/key",
+                "--bogus",
+            ]))
+            .is_err()
+        );
         Ok(())
     }
 }

@@ -91,6 +91,7 @@ pub mod remediation {
 pub mod renewal {
     pub use crate::ops::extend::*;
 }
+pub mod rising_tide_gate;
 pub mod routes {
     pub use crate::surface::endpoints::*;
 }

@@ -4201,3 +4201,164 @@ fn cli_rollout_status_follow_multi_host_wave_loopback_e2e() -> Result<(), Box<dy
     }
     Ok(())
 }
+
+#[test]
+fn local_canary_plan_rising_tide_preflight_gate_enforces_anti_substitution_and_break_glass() {
+    let gen_a = "a".repeat(64);
+    let gen_stale = "b".repeat(64);
+    let r1 = "1".repeat(64);
+    let r2 = "2".repeat(64);
+    let r3 = "3".repeat(64);
+
+    let standard_policy = serde_json::json!({
+        "required_classes": [
+            "deterministic_chaoscontrol_vm",
+            "fresh_physical_host",
+            "cross_host_live"
+        ],
+        "expected_generation_blake3": gen_a,
+        "allow_hardware_break_glass": false
+    });
+
+    // 1. All required classes passing with non-empty non_claims allows canary rollout.
+    let valid_input = serde_json::json!({
+        "plan": three_wave_canary_plan(500),
+        "events": [
+            { "start": { "event_fence": 500 } },
+            { "fence_acquired": { "event_fence": 500 } }
+        ],
+        "rising_tide_policy": standard_policy,
+        "rising_tide_receipts": [
+            {
+                "receipt_blake3": r1,
+                "generation_blake3": gen_a,
+                "verification_class": "deterministic_chaoscontrol_vm",
+                "verdict": "pass",
+                "non_claims": ["ChaosControl VM does not prove physical NIC drivers."]
+            },
+            {
+                "receipt_blake3": r2,
+                "generation_blake3": gen_a,
+                "verification_class": "fresh_physical_host",
+                "verdict": "pass",
+                "non_claims": ["Physical boot on aspen2 does not prove remote quorum."]
+            },
+            {
+                "receipt_blake3": r3,
+                "generation_blake3": gen_a,
+                "verification_class": "cross_host_live",
+                "verdict": "pass",
+                "non_claims": ["Read-only /onix/rescue/1 status probe does not mutate host state."]
+            }
+        ]
+    })
+    .to_string();
+    let allowed = super::super::decode::rollout_plan::evaluate_canary_plan_local(&valid_input)
+        .unwrap_or_else(|error| unreachable!("expected rising-tide allowed plan, got {error}"));
+    assert_eq!(
+        allowed.pointer("/rising_tide_gate/decision"),
+        Some(&serde_json::json!("allow"))
+    );
+
+    // 2. Substitution attempt with loopback_unit + cassette_replay fails closed BEFORE rollout.
+    let substituted = serde_json::json!({
+        "plan": three_wave_canary_plan(501),
+        "events": [
+            { "start": { "event_fence": 501 } },
+            { "fence_acquired": { "event_fence": 501 } }
+        ],
+        "rising_tide_policy": standard_policy,
+        "rising_tide_receipts": [
+            {
+                "receipt_blake3": r1,
+                "generation_blake3": gen_a,
+                "verification_class": "loopback_unit",
+                "verdict": "pass",
+                "non_claims": ["Loopback unit test only."]
+            },
+            {
+                "receipt_blake3": r2,
+                "generation_blake3": gen_a,
+                "verification_class": "cassette_replay",
+                "verdict": "pass",
+                "non_claims": ["Cassette replay only."]
+            }
+        ]
+    })
+    .to_string();
+    let sub_err = super::super::decode::rollout_plan::evaluate_canary_plan_local(&substituted);
+    assert!(matches!(
+        sub_err,
+        Err(ref body)
+            if body.get("code").and_then(serde_json::Value::as_str)
+                == Some("fleet_canary_rising_tide_denied")
+                && body.pointer("/rising_tide_gate/decision")
+                    == Some(&serde_json::json!("deny"))
+    ));
+
+    // 3. Stale generation, not-applicable, and empty non_claims fail closed.
+    for bad_receipt in [
+        serde_json::json!({
+            "receipt_blake3": r1,
+            "generation_blake3": gen_stale,
+            "verification_class": "cross_host_live",
+            "verdict": "pass",
+            "non_claims": ["Stale generation receipt."]
+        }),
+        serde_json::json!({
+            "receipt_blake3": r2,
+            "generation_blake3": gen_a,
+            "verification_class": "cross_host_live",
+            "verdict": "not-applicable",
+            "non_claims": ["Not applicable must never pass."]
+        }),
+        serde_json::json!({
+            "receipt_blake3": r3,
+            "generation_blake3": gen_a,
+            "verification_class": "cross_host_live",
+            "verdict": "pass",
+            "non_claims": []
+        }),
+    ] {
+        let bad_input = serde_json::json!({
+            "plan": three_wave_canary_plan(502),
+            "rising_tide_policy": {
+                "required_classes": ["cross_host_live"],
+                "expected_generation_blake3": gen_a,
+                "allow_hardware_break_glass": false
+            },
+            "rising_tide_receipts": [bad_receipt]
+        })
+        .to_string();
+        let err = super::super::decode::rollout_plan::evaluate_canary_plan_local(&bad_input);
+        assert!(matches!(
+            err,
+            Err(ref body)
+                if body.get("code").and_then(serde_json::Value::as_str)
+                    == Some("fleet_canary_rising_tide_denied")
+        ));
+    }
+
+    // 4. Supplying rising_tide_receipts without rising_tide_policy fails closed.
+    let orphan_receipts = serde_json::json!({
+        "plan": three_wave_canary_plan(503),
+        "rising_tide_receipts": [
+            {
+                "receipt_blake3": r1,
+                "generation_blake3": gen_a,
+                "verification_class": "cross_host_live",
+                "verdict": "pass",
+                "non_claims": ["Orphan receipt."]
+            }
+        ]
+    })
+    .to_string();
+    let orphan_err =
+        super::super::decode::rollout_plan::evaluate_canary_plan_local(&orphan_receipts);
+    assert!(matches!(
+        orphan_err,
+        Err(ref body)
+            if body.get("code").and_then(serde_json::Value::as_str)
+                == Some("fleet_canary_rising_tide_input")
+    ));
+}

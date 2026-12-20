@@ -3294,3 +3294,128 @@ fn rollout_status_since_seq_cursor_streaming_gap_detection_and_fail_closed_http_
     }
     Ok(())
 }
+
+#[test]
+fn http_and_mcp_canary_plan_enforce_rising_tide_preflight_gate_fail_closed() -> TestResult {
+    let fleet = spawn_loopback_fleet()?;
+    let client = crate::client::ApiClient::new(&fleet.url)?;
+    let gen_a = "a".repeat(64);
+    let r1 = "1".repeat(64);
+    let r2 = "2".repeat(64);
+
+    // 1. HTTP POST /v1/fleet/canary-plan denies synthetic substitution with 409 Conflict.
+    let denied_req = serde_json::json!({
+        "plan": three_wave_canary_plan(700),
+        "events": happy_canary_events(700),
+        "rising_tide_policy": {
+            "required_classes": ["deterministic_chaoscontrol_vm", "cross_host_live"],
+            "expected_generation_blake3": gen_a,
+            "allow_hardware_break_glass": false
+        },
+        "rising_tide_receipts": [
+            {
+                "receipt_blake3": r1,
+                "generation_blake3": gen_a,
+                "verification_class": "loopback_unit",
+                "verdict": "pass",
+                "non_claims": ["Loopback only."]
+            }
+        ]
+    });
+    let (denied_status, denied_body) =
+        client.request("POST", "/v1/fleet/canary-plan", Some(&denied_req))?;
+    assert_eq!(
+        denied_status, 409,
+        "expected HTTP 409 on rising-tide denial: {denied_body}"
+    );
+    assert_eq!(
+        denied_body.get("code"),
+        Some(&serde_json::json!("fleet_canary_rising_tide_denied"))
+    );
+    assert_eq!(
+        denied_body.pointer("/rising_tide_gate/decision"),
+        Some(&serde_json::json!("deny"))
+    );
+
+    // 2. HTTP POST /v1/fleet/canary-plan allows when required classes pass with non-empty non_claims.
+    let allowed_req = serde_json::json!({
+        "plan": three_wave_canary_plan(701),
+        "events": happy_canary_events(701),
+        "rising_tide_policy": {
+            "required_classes": ["deterministic_chaoscontrol_vm", "cross_host_live"],
+            "expected_generation_blake3": gen_a,
+            "allow_hardware_break_glass": false
+        },
+        "rising_tide_receipts": [
+            {
+                "receipt_blake3": r1,
+                "generation_blake3": gen_a,
+                "verification_class": "deterministic_chaoscontrol_vm",
+                "verdict": "pass",
+                "non_claims": ["ChaosControl VM scope only."]
+            },
+            {
+                "receipt_blake3": r2,
+                "generation_blake3": gen_a,
+                "verification_class": "cross_host_live",
+                "verdict": "pass",
+                "non_claims": ["Direct-LAN /onix/rescue/1 probe scope only."]
+            }
+        ]
+    });
+    let (ok_status, ok_body) =
+        client.request("POST", "/v1/fleet/canary-plan", Some(&allowed_req))?;
+    assert_eq!(
+        ok_status, 200,
+        "expected HTTP 200 on allowed rising-tide gate: {ok_body}"
+    );
+    assert_eq!(ok_body.get("state"), Some(&serde_json::json!("completed")));
+    assert_eq!(
+        ok_body.pointer("/rising_tide_gate/decision"),
+        Some(&serde_json::json!("allow"))
+    );
+
+    // 3. MCP kiln_canary_plan surfaces rising-tide denial as isError: true with HTTP 409.
+    let mut server = super::super::McpServer::new(client, Some("antigravity".to_owned()));
+    let mcp_denied = mcp_rpc(
+        &mut server,
+        70,
+        "tools/call",
+        serde_json::json!({
+            "name": "kiln_canary_plan",
+            "arguments": denied_req
+        }),
+    )?;
+    assert_eq!(
+        mcp_denied.pointer("/result/isError"),
+        Some(&serde_json::json!(true))
+    );
+    assert_eq!(
+        mcp_denied.pointer("/result/structuredContent/status"),
+        Some(&serde_json::json!(409))
+    );
+    assert_eq!(
+        mcp_denied.pointer("/result/structuredContent/response/code"),
+        Some(&serde_json::json!("fleet_canary_rising_tide_denied"))
+    );
+
+    let mcp_allowed = mcp_rpc(
+        &mut server,
+        71,
+        "tools/call",
+        serde_json::json!({
+            "name": "kiln_canary_plan",
+            "arguments": allowed_req
+        }),
+    )?;
+    assert_eq!(
+        mcp_allowed.pointer("/result/isError"),
+        Some(&serde_json::json!(false)),
+        "MCP rising-tide allowed plan failed: {mcp_allowed}"
+    );
+    assert_eq!(
+        mcp_allowed.pointer("/result/structuredContent/response/rising_tide_gate/decision"),
+        Some(&serde_json::json!("allow"))
+    );
+    Ok(())
+}

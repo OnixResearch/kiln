@@ -75,6 +75,12 @@ pub(crate) struct CanaryPlanInput {
     pub(crate) watchdog_policy: Option<kiln_fleet_core::canary_rollout::WatchdogGatePolicy>,
     #[serde(default)]
     pub(crate) use_live_fleet: bool,
+    #[serde(default)]
+    pub(crate) rising_tide_policy:
+        Option<kiln_fleet_core::rising_tide_gate::RolloutRisingTidePolicy>,
+    #[serde(default)]
+    pub(crate) rising_tide_receipts:
+        Vec<kiln_fleet_core::rising_tide_gate::RisingTideReceiptSummary>,
 }
 
 /// Live fleet host-readiness statuses and audit summary hydrated by the HTTP
@@ -435,6 +441,34 @@ pub(crate) fn evaluate_canary_plan_parsed(
         });
     }
 
+    let rising_tide_decision = match input.rising_tide_policy {
+        Some(policy) => {
+            let gate = kiln_fleet_core::rising_tide_gate::RisingTideRolloutGate::new(policy);
+            let decision = gate.evaluate(&input.rising_tide_receipts);
+            if decision.is_denied() {
+                return Err(RolloutPlanEvalError {
+                    status: 409,
+                    body: serde_json::json!({
+                        "code": "fleet_canary_rising_tide_denied",
+                        "error": decision.summary(),
+                        "rising_tide_gate": decision,
+                    }),
+                });
+            }
+            Some(decision)
+        }
+        None if !input.rising_tide_receipts.is_empty() => {
+            return Err(RolloutPlanEvalError {
+                status: 400,
+                body: serde_json::json!({
+                    "code": "fleet_canary_rising_tide_input",
+                    "error": "`rising_tide_receipts` requires an explicit `rising_tide_policy`",
+                }),
+            });
+        }
+        None => None,
+    };
+
     let mut machine = kiln_fleet_core::canary_rollout::CanaryRolloutMachine::new(input.plan)
         .map_err(|error| RolloutPlanEvalError {
             status: 400,
@@ -540,6 +574,9 @@ pub(crate) fn evaluate_canary_plan_parsed(
                 "watchdog_evaluations".to_owned(),
                 serde_json::json!(watchdog_evaluations),
             );
+        }
+        if let Some(decision) = rising_tide_decision {
+            obj.insert("rising_tide_gate".to_owned(), serde_json::json!(decision));
         }
         if let Some(ctx) = live_fleet {
             obj.insert("live_fleet".to_owned(), ctx.summary);

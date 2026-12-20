@@ -230,6 +230,68 @@ fn canary_plan_entry(untrusted: &str) -> serde_json::Value {
                 "use_live_fleet": {
                     "type": "boolean",
                     "description": "When true, hydrate host online/paused/draining/fenced status from live Kiln state and fail-closed before promoting waves onto blocked hosts"
+                },
+                "rising_tide_policy": {
+                    "type": "object",
+                    "description": "Optional fail-closed Rising-Tide pre-flight verification gate policy enforcing anti-substitution, non-empty non_claims, and fresh generation digests",
+                    "properties": {
+                        "required_classes": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                                "type": "string",
+                                "enum": [
+                                    "loopback_unit",
+                                    "cassette_replay",
+                                    "deterministic_chaoscontrol_vm",
+                                    "fresh_physical_host",
+                                    "cross_host_live"
+                                ]
+                            }
+                        },
+                        "expected_generation_blake3": { "type": "string" },
+                        "allow_hardware_break_glass": { "type": "boolean" }
+                    },
+                    "required": ["required_classes", "expected_generation_blake3"],
+                    "additionalProperties": false
+                },
+                "rising_tide_receipts": {
+                    "type": "array",
+                    "description": "Aspen-backed Rising-Tide verification receipt summaries evaluated against rising_tide_policy before rollout promotion",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "receipt_blake3": { "type": "string" },
+                            "generation_blake3": { "type": "string" },
+                            "verification_class": {
+                                "type": "string",
+                                "enum": [
+                                    "loopback_unit",
+                                    "cassette_replay",
+                                    "deterministic_chaoscontrol_vm",
+                                    "fresh_physical_host",
+                                    "cross_host_live"
+                                ]
+                            },
+                            "verdict": {
+                                "type": "string",
+                                "enum": ["pass", "fail", "not-applicable"]
+                            },
+                            "non_claims": {
+                                "type": "array",
+                                "items": { "type": "string" }
+                            },
+                            "host": { "type": ["string", "null"] },
+                            "aspen_uri": { "type": ["string", "null"] }
+                        },
+                        "required": [
+                            "receipt_blake3",
+                            "generation_blake3",
+                            "verification_class",
+                            "verdict"
+                        ],
+                        "additionalProperties": false
+                    }
                 }
             },
             "required": ["plan"],
