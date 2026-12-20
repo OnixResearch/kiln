@@ -1049,30 +1049,33 @@ fn find_grub_entry(
     Ok(None)
 }
 
-/// Atomically persist `bytes` to `path` via sibling `create_new(true)` + `sync_all` + `rename`
-/// + parent directory `sync_all`, failing closed on any symlink target or symlink parent.
-pub(crate) fn write_atomic_symlink_safe(path: &Path, bytes: &[u8]) -> Result<(), RescueError> {
+fn prepare_atomic_temp_file(path: &Path, bytes: &[u8]) -> Result<(PathBuf, PathBuf), RescueError> {
     let path_str = path.display().to_string();
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && (meta.file_type().is_symlink() || !meta.is_file())
-    {
-        return Err(RescueError::SymlinkRejected { path: path_str });
-    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if let Ok(parent_meta) = fs::symlink_metadata(parent) {
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    if let Ok(parent_meta) = fs::symlink_metadata(&parent) {
         if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
             return Err(RescueError::SymlinkRejected {
                 path: parent.display().to_string(),
             });
         }
     } else {
-        fs::create_dir_all(parent).map_err(|err| RescueError::Io {
+        fs::create_dir_all(&parent).map_err(|err| RescueError::Io {
             path: parent.display().to_string(),
             detail: err.to_string(),
         })?;
+        let created_meta = fs::symlink_metadata(&parent).map_err(|err| RescueError::Io {
+            path: parent.display().to_string(),
+            detail: err.to_string(),
+        })?;
+        if created_meta.file_type().is_symlink() || !created_meta.is_dir() {
+            return Err(RescueError::SymlinkRejected {
+                path: parent.display().to_string(),
+            });
+        }
     }
     let Some(file_name) = path.file_name().and_then(OsStr::to_str) else {
         return Err(RescueError::Io {
@@ -1101,6 +1104,19 @@ pub(crate) fn write_atomic_symlink_safe(path: &Path, bytes: &[u8]) -> Result<(),
             detail: err.to_string(),
         });
     }
+    Ok((parent, tmp_path))
+}
+
+/// Atomically persist `bytes` to `path` via sibling `create_new(true)` + `sync_all` + `rename`
+/// + parent directory `sync_all`, failing closed on any symlink target or symlink parent.
+pub(crate) fn write_atomic_symlink_safe(path: &Path, bytes: &[u8]) -> Result<(), RescueError> {
+    let path_str = path.display().to_string();
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(RescueError::SymlinkRejected { path: path_str });
+    }
+    let (parent, tmp_path) = prepare_atomic_temp_file(path, bytes)?;
 
     // Re-check target path immediately prior to rename to fail closed on symlink races.
     if let Ok(meta) = fs::symlink_metadata(path)
@@ -1117,7 +1133,57 @@ pub(crate) fn write_atomic_symlink_safe(path: &Path, bytes: &[u8]) -> Result<(),
             detail: format!("atomic rename failed: {err}"),
         });
     }
-    if let Ok(dir) = File::open(parent) {
+    if let Ok(dir) = File::open(&parent) {
+        let _synced = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// Atomically create a brand-new regular file at `path` via sibling `create_new(true)` +
+/// `sync_all` + `hard_link` + unlink + parent directory `sync_all`, failing closed if `path`
+/// already exists or if the target or parent is a symlink/non-regular path.
+pub(crate) fn write_atomic_new_symlink_safe(path: &Path, bytes: &[u8]) -> Result<(), RescueError> {
+    let path_str = path.display().to_string();
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(RescueError::SymlinkRejected { path: path_str });
+            }
+            return Err(RescueError::Io {
+                path: path_str,
+                detail: "target file already exists".to_owned(),
+            });
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(RescueError::Io {
+                path: path_str,
+                detail: err.to_string(),
+            });
+        }
+    }
+    let (parent, tmp_path) = prepare_atomic_temp_file(path, bytes)?;
+
+    if let Err(err) = fs::hard_link(&tmp_path, path) {
+        let _removed = fs::remove_file(&tmp_path);
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            if let Ok(meta) = fs::symlink_metadata(path)
+                && (meta.file_type().is_symlink() || !meta.is_file())
+            {
+                return Err(RescueError::SymlinkRejected { path: path_str });
+            }
+            return Err(RescueError::Io {
+                path: path_str,
+                detail: "target file already exists".to_owned(),
+            });
+        }
+        return Err(RescueError::Io {
+            path: path_str,
+            detail: format!("atomic link failed: {err}"),
+        });
+    }
+    let _removed = fs::remove_file(&tmp_path);
+    if let Ok(dir) = File::open(&parent) {
         let _synced = dir.sync_all();
     }
     Ok(())

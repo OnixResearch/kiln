@@ -21,8 +21,9 @@ pub mod protocol;
 pub mod transport;
 
 pub use allowlist::{
-    load_allowlist_from_file, load_secret_key_from_file, parse_allowlist_json,
-    parse_secret_key_bytes,
+    RescueAllowlistV1, generate_and_write_secret_key, load_allowlist_from_file,
+    load_secret_key_from_file, parse_allowlist_json, parse_secret_key_bytes,
+    read_regular_bytes_bounded,
 };
 pub use host::{
     BootEntryMatch, ExecutionMode, GcExecOutcome, HostStatusSnapshot, RescueHostPort,
@@ -34,10 +35,11 @@ pub use protocol::{
     DEFAULT_GRUB_CFG_PATH, DEFAULT_IDLE_CONNECTION_TIMEOUT_SECS, DEFAULT_MAX_CONCURRENT_STREAMS,
     DEFAULT_REQUEST_READ_TIMEOUT_SECS, DEFAULT_RESCUE_UDP_PORT, DEFAULT_ROLLBACK_ATTEMPTS_PATH,
     DEFAULT_RPC_TIMEOUT_SECS, DEFAULT_SECRET_KEY_PATH, DEFAULT_SYSTEM_PROFILE_NAME,
-    DEFAULT_SYSTEM_PROFILES_DIR, MAX_ALLOWLIST_FILE_BYTES, MAX_ALLOWLIST_PEERS, MAX_BOOT_CFG_BYTES,
-    MAX_BOOT_ENTRY_FILES, MAX_PROFILE_LINKS, MAX_RESCUE_FRAME_BYTES, MAX_ROLLBACK_ATTEMPTS,
-    MAX_STATE_FILE_BYTES, PEER_DENIED_CLOSE_CODE, RESCUE_ALPN, RescueError, RescueGcPayload,
-    RescueRebootPayload, RescueRequest, RescueResponse, RescueRollbackPayload, RescueStatusPayload,
-    RollbackAttemptsState,
+    DEFAULT_SYSTEM_PROFILES_DIR, FORBIDDEN_RESCUE_HTTP_PORT, MAX_ALLOWLIST_FILE_BYTES,
+    MAX_ALLOWLIST_PEERS, MAX_BOOT_CFG_BYTES, MAX_BOOT_ENTRY_FILES, MAX_PROFILE_LINKS,
+    MAX_RESCUE_FRAME_BYTES, MAX_ROLLBACK_ATTEMPTS, MAX_STATE_FILE_BYTES, PEER_DENIED_CLOSE_CODE,
+    RESCUE_ALLOWLIST_V1_SCHEMA, RESCUE_ALPN, RESCUE_ALPN_STR, RESCUE_TRANSPORT_POLICY_IROH_ONLY,
+    RescueError, RescueGcPayload, RescueRebootPayload, RescueRequest, RescueResponse,
+    RescueRollbackPayload, RescueStatusPayload, RollbackAttemptsState,
 };
 pub use transport::{RescueClient, RescueServer, RescueServerConfig, spawn_rescue_router};

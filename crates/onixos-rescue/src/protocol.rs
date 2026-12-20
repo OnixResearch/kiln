@@ -7,6 +7,14 @@ use serde::{Deserialize, Serialize};
 
 /// Canonical Iroh ALPN for OnixOS out-of-band rescue operations.
 pub const RESCUE_ALPN: &[u8] = b"/onix/rescue/1";
+/// Canonical UTF-8 Iroh ALPN string for OnixOS out-of-band rescue operations.
+pub const RESCUE_ALPN_STR: &str = "/onix/rescue/1";
+/// Canonical transport policy string enforcing strictly authenticated Iroh QUIC transport.
+pub const RESCUE_TRANSPORT_POLICY_IROH_ONLY: &str = "iroh_only";
+/// Canonical schema identifier for `onixos-rescue-sync.nu` allowlist documents.
+pub const RESCUE_ALLOWLIST_V1_SCHEMA: &str = "onix.rescue-allowlist.v1";
+/// Legacy/unauthenticated HTTP port explicitly forbidden on the rescue UDP endpoint.
+pub const FORBIDDEN_RESCUE_HTTP_PORT: u16 = 7782;
 /// Default UDP port for the Iroh QUIC rescue endpoint.
 pub const DEFAULT_RESCUE_UDP_PORT: u16 = 9429;
 /// Default Ed25519 peer allowlist JSON path.
