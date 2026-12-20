@@ -10,7 +10,8 @@ pub use self::blueprint::{
     BranchFsAttemptWorkspaceInput, BranchFsAttemptWorkspaceSpec, WorkerBootEnvironment,
     WorkspaceIdentityInput, append_boot_environment_prompt, append_branchfs_workspace_prompt,
     branchfs_attempt_workspace_spec, git_base, interactive_plan, planned_machine, work_scopes,
-    worker_boot_environment, workspace_identity, worktree_cargo_target_dir, worktree_path,
+    worker_boot_environment, worker_boot_environment_with_mantle, workspace_identity,
+    worktree_cargo_target_dir, worktree_path,
 };
 pub use self::constants::{
     BRANCHFS_CARGO_TARGET_CACHE_KIND, BRANCHFS_FUSE_PROGRAM, BRANCHFS_STATE_SUBDIR,

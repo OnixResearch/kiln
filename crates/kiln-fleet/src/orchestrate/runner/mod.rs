@@ -31,5 +31,6 @@ pub use self::helpers::{
     append_branchfs_workspace_prompt, bounded_deferred_log_fields, branchfs_attempt_workspace_spec,
     choose_machine, choose_machine_with_policy, core_observation, free_slots,
     free_slots_with_overrides, git_base, interactive_plan, planned_machine, work_scopes,
-    worker_boot_environment, workspace_identity, worktree_cargo_target_dir, worktree_path,
+    worker_boot_environment, worker_boot_environment_with_mantle, workspace_identity,
+    worktree_cargo_target_dir, worktree_path,
 };

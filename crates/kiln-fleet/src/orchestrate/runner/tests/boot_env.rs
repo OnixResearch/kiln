@@ -441,3 +441,140 @@ fn branchfs_attempt_workspace_spec_fails_closed_on_forbidden_prefixes_and_on_fus
     );
     Ok(())
 }
+
+#[test]
+fn worker_boot_environment_with_mantle_wires_live_cache_and_fails_open_when_absent()
+-> Result<(), String> {
+    let live_facts = kiln_fleet_core::mantle_exec::MantleHostFacts {
+        rust_cache_socket_present: true,
+        rust_cache_socket_path: Some("/run/mantle-rust-cache/daemon.sock".to_owned()),
+        rustc_wrapper_path: Some("/nix/store/fake-mantle/bin/mantle-rustc-wrapper".to_owned()),
+        state_dir: Some("/var/lib/mantle".to_owned()),
+        cas_peers_path: Some("/etc/kiln/mantle-cas-peers.json".to_owned()),
+        store_prefix: Some("/nix/store".to_owned()),
+    };
+    let boot = super::super::worker_boot_environment_with_mantle(
+        "/srv/worktrees/eeeeeeeeeeee",
+        None,
+        &live_facts,
+    )?;
+    assert_eq!(
+        boot.rustc_wrapper(),
+        Some("/nix/store/fake-mantle/bin/mantle-rustc-wrapper")
+    );
+    assert!(boot.mantle_env().is_some_and(|env| env.rust_cache_enabled));
+
+    let inv = super::inventory();
+    let entries = super::super::effects::boot::agent_boot_env_entries(&inv, &boot);
+    assert!(entries.contains(&(
+        "RUSTC_WRAPPER".to_owned(),
+        "/nix/store/fake-mantle/bin/mantle-rustc-wrapper".to_owned(),
+    )));
+    assert!(entries.contains(&(
+        "KILN_MANTLE_RUST_CACHE_SOCKET".to_owned(),
+        "/run/mantle-rust-cache/daemon.sock".to_owned(),
+    )));
+    assert!(entries.contains(&("KILN_MANTLE_STATE".to_owned(), "/var/lib/mantle".to_owned(),)));
+    assert!(entries.contains(&(
+        "ONIX_MANTLE_STATE_DIR".to_owned(),
+        "/var/lib/mantle".to_owned(),
+    )));
+    assert!(entries.contains(&(
+        "MANTLE_CAS_PEERS".to_owned(),
+        "/etc/kiln/mantle-cas-peers.json".to_owned(),
+    )));
+
+    let prompt = super::super::append_boot_environment_prompt("Base task.\n", &boot)?;
+    assert!(prompt.contains("RUSTC_WRAPPER=/nix/store/fake-mantle/bin/mantle-rustc-wrapper"));
+    assert!(prompt.contains("ONIX_MANTLE_STATE_DIR=/var/lib/mantle"));
+    assert!(prompt.contains("KILN_MANTLE_RUST_CACHE_SOCKET=/run/mantle-rust-cache/daemon.sock"));
+
+    // Socket absent -> fail open (RUSTC_WRAPPER omitted) while preserving unified state dir.
+    let fail_open_facts = kiln_fleet_core::mantle_exec::MantleHostFacts {
+        rust_cache_socket_present: false,
+        rust_cache_socket_path: Some("/run/mantle-rust-cache/daemon.sock".to_owned()),
+        rustc_wrapper_path: Some("/nix/store/fake-mantle/bin/mantle-rustc-wrapper".to_owned()),
+        state_dir: Some("/var/lib/mantle".to_owned()),
+        cas_peers_path: None,
+        store_prefix: None,
+    };
+    let open_boot = super::super::worker_boot_environment_with_mantle(
+        "/srv/worktrees/ffffffffffff",
+        None,
+        &fail_open_facts,
+    )?;
+    assert_eq!(open_boot.rustc_wrapper(), None);
+    assert!(
+        open_boot
+            .mantle_env()
+            .is_some_and(|env| !env.rust_cache_enabled)
+    );
+    let open_entries = super::super::effects::boot::agent_boot_env_entries(&inv, &open_boot);
+    assert!(!open_entries.iter().any(|(k, _)| k == "RUSTC_WRAPPER"));
+    assert!(
+        !open_entries
+            .iter()
+            .any(|(k, _)| k == "KILN_MANTLE_RUST_CACHE_SOCKET")
+    );
+    assert!(open_entries.contains(&(
+        "ONIX_MANTLE_STATE_DIR".to_owned(),
+        "/var/lib/mantle".to_owned(),
+    )));
+
+    // Unsafe traversal path rejected fail-closed.
+    let bad_facts = kiln_fleet_core::mantle_exec::MantleHostFacts {
+        rust_cache_socket_present: true,
+        state_dir: Some("/var/lib/../etc".to_owned()),
+        ..kiln_fleet_core::mantle_exec::MantleHostFacts::default()
+    };
+    assert!(
+        super::super::worker_boot_environment_with_mantle(
+            "/srv/worktrees/ffffffffffff",
+            None,
+            &bad_facts,
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn probe_host_mantle_facts_from_detects_live_socket_wrapper_and_unified_state() -> Result<(), String>
+{
+    let inv = super::inventory();
+    let facts = super::super::effects::boot::probe_host_mantle_facts_from(
+        &inv,
+        |key| match key {
+            "PATH" => Some("/nix/store/fake-mantle/bin:/usr/bin".to_owned()),
+            "ONIX_MANTLE_STATE_DIR" => Some("/var/lib/mantle".to_owned()),
+            _ => None,
+        },
+        |path| {
+            matches!(
+                path.to_str(),
+                Some(
+                    "/run/mantle-rust-cache/daemon.sock"
+                        | "/bin/mantle-rustc-wrapper"
+                        | "/etc/kiln/mantle-cas-peers.json"
+                )
+            )
+        },
+    );
+    assert!(facts.rust_cache_socket_present);
+    assert_eq!(
+        facts.rustc_wrapper_path.as_deref(),
+        Some("/bin/mantle-rustc-wrapper")
+    );
+    assert_eq!(facts.state_dir.as_deref(), Some("/var/lib/mantle"));
+    assert_eq!(
+        facts.cas_peers_path.as_deref(),
+        Some("/etc/kiln/mantle-cas-peers.json")
+    );
+
+    let planned = kiln_fleet_core::mantle_exec::plan_attempt_mantle_env(&facts)
+        .map_err(|err| err.to_string())?;
+    assert!(planned.rust_cache_enabled);
+    assert_eq!(planned.rustc_wrapper(), Some("/bin/mantle-rustc-wrapper"));
+    assert_eq!(planned.state_dir(), Some("/var/lib/mantle"));
+    Ok(())
+}

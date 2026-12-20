@@ -70,6 +70,7 @@ pub mod iroh_peer {
 pub mod live_policy {
     pub use crate::guard::rules::*;
 }
+pub mod mantle_exec;
 pub mod multi_user {
     pub use crate::guard::seats::*;
 }

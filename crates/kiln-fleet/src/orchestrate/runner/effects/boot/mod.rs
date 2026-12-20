@@ -16,8 +16,136 @@ pub(super) struct PlacingSpec {
     pub(super) boot_env: super::super::helpers::blueprint::WorkerBootEnvironment,
 }
 
+const MANTLE_RUSTC_WRAPPER_BIN: &str = "mantle-rustc-wrapper";
+const DEFAULT_MANTLE_STATE_DIR: &str = "/var/lib/mantle";
+const DEFAULT_MANTLE_CAS_PEERS_FILE: &str = "/etc/kiln/mantle-cas-peers.json";
+const ENV_KILN_MANTLE_RUSTC_WRAPPER: &str = "KILN_MANTLE_RUSTC_WRAPPER";
+const ENV_KILN_MANTLE_CAS_PEERS_FILE: &str = "KILN_MANTLE_CAS_PEERS_FILE";
+
+/// Probe host Mantle facts using injected environment and path-existence callbacks so
+/// attempt environment planning is 100% deterministic in tests and production.
+#[must_use]
+pub(crate) fn probe_host_mantle_facts_from(
+    inventory: &kiln_adapter_herdr::HerdrInventory,
+    lookup_env: impl Fn(&str) -> Option<String>,
+    path_exists: impl Fn(&std::path::Path) -> bool,
+) -> kiln_fleet_core::mantle_exec::MantleHostFacts {
+    let inv_entries = inventory.environment.entries();
+    let resolve_env = |key: &str| -> Option<String> {
+        inv_entries
+            .iter()
+            .find_map(|&(k, v)| (k == key && !v.is_empty()).then(|| v.to_owned()))
+            .or_else(|| lookup_env(key).filter(|v| !v.is_empty()))
+    };
+
+    let explicit_socket =
+        resolve_env(kiln_fleet_core::mantle_exec::ENV_KILN_MANTLE_RUST_CACHE_SOCKET);
+    let socket_probe_path = explicit_socket
+        .as_deref()
+        .unwrap_or(kiln_fleet_core::mantle_exec::DEFAULT_MANTLE_RUST_CACHE_SOCKET);
+    let rust_cache_socket_present = path_exists(std::path::Path::new(socket_probe_path));
+
+    let rustc_wrapper_path = resolve_env(ENV_KILN_MANTLE_RUSTC_WRAPPER).or_else(|| {
+        let path_var = resolve_env("PATH")?;
+        for dir in std::env::split_paths(&path_var) {
+            if !dir.is_absolute() {
+                continue;
+            }
+            let candidate = dir.join(MANTLE_RUSTC_WRAPPER_BIN);
+            if path_exists(&candidate)
+                && let Some(text) = candidate.to_str()
+            {
+                return Some(text.to_owned());
+            }
+        }
+        None
+    });
+
+    let state_dir = resolve_env(kiln_fleet_core::mantle_exec::ENV_ONIX_MANTLE_STATE_DIR)
+        .or_else(|| resolve_env(kiln_fleet_core::mantle_exec::ENV_KILN_MANTLE_STATE))
+        .or_else(|| {
+            path_exists(std::path::Path::new(DEFAULT_MANTLE_STATE_DIR))
+                .then(|| DEFAULT_MANTLE_STATE_DIR.to_owned())
+        });
+
+    let cas_peers_path = resolve_env(kiln_fleet_core::mantle_exec::ENV_MANTLE_CAS_PEERS)
+        .or_else(|| resolve_env(ENV_KILN_MANTLE_CAS_PEERS_FILE))
+        .or_else(|| {
+            path_exists(std::path::Path::new(DEFAULT_MANTLE_CAS_PEERS_FILE))
+                .then(|| DEFAULT_MANTLE_CAS_PEERS_FILE.to_owned())
+        });
+
+    let store_prefix = resolve_env(kiln_fleet_core::mantle_exec::ENV_KILN_MANTLE_STORE_PREFIX);
+
+    kiln_fleet_core::mantle_exec::MantleHostFacts {
+        rust_cache_socket_present,
+        rust_cache_socket_path: explicit_socket,
+        rustc_wrapper_path,
+        state_dir,
+        cas_peers_path,
+        store_prefix,
+    }
+}
+
+/// Probe host Mantle facts using the process `HostContext` and local filesystem.
+#[must_use]
+pub(crate) fn probe_host_mantle_facts(
+    inventory: &kiln_adapter_herdr::HerdrInventory,
+) -> kiln_fleet_core::mantle_exec::MantleHostFacts {
+    probe_host_mantle_facts_from(inventory, crate::runtime::env_var, |path| path.exists())
+}
+
+/// Construct a worker boot environment for `worktree_path`, auto-wiring `RUSTC_WRAPPER` and
+/// unified `ONIX_MANTLE_STATE_DIR` / `KILN_MANTLE_STATE` via
+/// [`kiln_fleet_core::mantle_exec::plan_attempt_mantle_env`] whenever `mantle-rust-cache` is live.
+pub(crate) fn build_attempt_boot_environment(
+    worktree_path: &str,
+    inventory: &kiln_adapter_herdr::HerdrInventory,
+) -> Result<super::super::helpers::blueprint::WorkerBootEnvironment, String> {
+    let facts = probe_host_mantle_facts(inventory);
+    match kiln_fleet_core::mantle_exec::plan_attempt_mantle_env(&facts) {
+        Ok(planned) => {
+            let boot =
+                super::super::helpers::blueprint::worker_boot_environment(worktree_path, None)?;
+            Ok(boot.with_mantle_env(planned))
+        }
+        Err(error) => {
+            crate::log::warn(
+                "dispatch.mantle_env_invalid",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+            super::super::helpers::blueprint::worker_boot_environment(worktree_path, None)
+        }
+    }
+}
+
+/// Merge planned host Mantle env vars into a verification/capture child environment list.
+pub(crate) fn merge_host_mantle_env(
+    inventory: &kiln_adapter_herdr::HerdrInventory,
+    env: &mut Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) {
+    let facts = probe_host_mantle_facts(inventory);
+    match kiln_fleet_core::mantle_exec::plan_attempt_mantle_env(&facts) {
+        Ok(planned) => {
+            for (key, value) in planned.env {
+                env.retain(|(existing, _)| existing.as_os_str() != std::ffi::OsStr::new(&key));
+                env.push((
+                    std::ffi::OsString::from(key),
+                    std::ffi::OsString::from(value),
+                ));
+            }
+        }
+        Err(error) => {
+            crate::log::warn(
+                "capture.mantle_env_invalid",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+        }
+    }
+}
+
 /// Build the merged environment entries for a booted worker agent from the
-/// inventory's explicit base environment and the worktree's Cargo isolation spec.
+/// inventory's explicit base environment and the worktree's Cargo + Mantle isolation spec.
 #[must_use]
 pub(crate) fn agent_boot_env_entries(
     inventory: &kiln_adapter_herdr::HerdrInventory,
@@ -58,7 +186,10 @@ impl super::super::cycle::Dispatcher {
         let auth_op = crate::gateway::core::mux::dispatch_op::InternalDispatchOp::AuthorizeLaunch {
             session_id: spec.session.identity.clone(),
         };
-        match self.service.replicate_dispatch_op::<bool>(&auth_op, now_ms)? {
+        match self
+            .service
+            .replicate_dispatch_op::<bool>(&auth_op, now_ms)?
+        {
             Some(_) => {}
             None => {
                 self.store
@@ -98,7 +229,9 @@ impl super::super::cycle::Dispatcher {
                 .replicate_dispatch_op::<bool>(&begin_op, now_ms)?
             {
                 Some(began) => began,
-                None => self.store.fleet_begin_explicit_launch(&spec.session, now_ms)?,
+                None => self
+                    .store
+                    .fleet_begin_explicit_launch(&spec.session, now_ms)?,
             };
             if !began {
                 return Err(
@@ -154,7 +287,7 @@ impl super::super::cycle::Dispatcher {
             &attempt.identity,
         );
         let path = super::super::helpers::blueprint::worktree_path(&machine, &attempt.identity)?;
-        let boot_env = super::super::helpers::blueprint::worker_boot_environment(&path, None)?;
+        let boot_env = build_attempt_boot_environment(&path, herdr.inventory())?;
         Ok(Some(PlacingSpec {
             session,
             attempt,
@@ -207,14 +340,13 @@ impl super::super::cycle::Dispatcher {
             let worktrees = herdr
                 .list_worktrees(&spec.machine.label, &spec.work.repository)
                 .map_err(|failure| failure.to_string())?;
-            let is_hc = herdr.inventory().effective_backend()
-                == kiln_adapter_herdr::HerdrBackend::Hc;
+            let is_hc =
+                herdr.inventory().effective_backend() == kiln_adapter_herdr::HerdrBackend::Hc;
             if !worktrees.iter().any(|tree| {
                 tree.path == spec.path
                     && tree.branch.as_deref() == Some(spec.branch.as_str())
                     && (is_hc
-                        || tree.open_workspace_id.as_deref()
-                            == Some(agent.workspace_id.as_str()))
+                        || tree.open_workspace_id.as_deref() == Some(agent.workspace_id.as_str()))
             }) {
                 return Err(
                     "listed agent has no matching explicit worktree and workspace observation"

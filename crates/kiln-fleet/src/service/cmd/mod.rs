@@ -54,6 +54,7 @@ pub const USAGE: &str = "usage:
   kiln-fleet scale-plan [--local] --pool ID --provider micro_vm_pool|cloud_api|bare_metal_wake|slurm|dry_run --min N --max N --queue N --active N --idle N [--draining N] [--pressure 0..1000] [--target-queue N] [--max-step N] [--up-cooldown-ms MS] [--down-cooldown-ms MS] [--unit-cost-cents N] [--budget-cents N] [--last-scale-ms MS] [--now-ms MS] [--server URL]
   kiln-fleet scale-apply --pool ID --provider micro_vm_pool|cloud_api|bare_metal_wake|slurm|dry_run --min N --max N --queue N --active N --idle N [--draining N] [--pressure 0..1000] [--target-queue N] [--max-step N] [--up-cooldown-ms MS] [--down-cooldown-ms MS] [--unit-cost-cents N] [--budget-cents N] [--last-scale-ms MS] [--server URL]
   kiln-fleet placement-plan --local --input PATH
+  kiln-fleet mantle-plan --local --input PATH
   kiln-fleet speculative-plan (--local --input PATH | --live (--rev REV [--arch ARCHES] [--repo OWNER/REPO] [--change-id ID] | --input PATH) [--server URL])
   kiln-fleet canary-plan (--local | --live [--server URL]) --input PATH
   kiln-fleet report-watchdog-probe (--input PATH|- | --stdin) [--server URL]

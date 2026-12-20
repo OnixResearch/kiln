@@ -17,7 +17,7 @@ pub(super) fn load_herdr_and_capturer(
         std::str::from_utf8(&raw).map_err(|_| "inventory is not UTF-8".to_owned())?,
     )?;
     validate_inventory_machines(&inventory, config)?;
-    let environment: Vec<(std::ffi::OsString, std::ffi::OsString)> = inventory
+    let mut environment: Vec<(std::ffi::OsString, std::ffi::OsString)> = inventory
         .environment
         .entries()
         .into_iter()
@@ -28,6 +28,7 @@ pub(super) fn load_herdr_and_capturer(
             )
         })
         .collect();
+    super::super::effects::boot::merge_host_mantle_env(&inventory, &mut environment);
     let capturer = config
         .capture
         .clone()

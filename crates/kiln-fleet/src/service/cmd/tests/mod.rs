@@ -6,6 +6,7 @@ mod delta;
 mod epsilon;
 mod gamma;
 mod guard;
+mod mantle_plan;
 mod rollout_plan;
 
 pub(super) fn args(values: &[&str]) -> Vec<String> {
@@ -27,6 +28,7 @@ fn usage_documents_all_new_subcommands() {
         "scale-plan",
         "scale-apply",
         "placement-plan",
+        "mantle-plan",
         "speculative-plan",
         "canary-plan",
         "check-config",

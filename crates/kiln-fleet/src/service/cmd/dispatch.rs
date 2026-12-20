@@ -57,6 +57,12 @@ fn route_command(command: &str, rest: &[String]) -> Result<i32, super::args::Usa
             "fleet_placement_io",
             super::decode::local_plan::evaluate_placement_plan_local,
         ),
+        "mantle-plan" => super::decode::local_plan::run_local_plan(
+            rest,
+            "mantle-plan",
+            "fleet_mantle_io",
+            super::decode::mantle_plan::evaluate_mantle_plan_local,
+        ),
         "speculative-plan" => super::decode::rollout_plan::run_rollout_plan(false, rest),
         "canary-plan" => super::decode::rollout_plan::run_rollout_plan(true, rest),
         "report-watchdog-probe" => super::decode::rollout_plan::run_report_watchdog_probe(rest),

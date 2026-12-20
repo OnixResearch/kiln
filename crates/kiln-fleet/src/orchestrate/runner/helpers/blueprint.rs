@@ -108,13 +108,40 @@ pub fn worktree_cargo_target_dir(worktree_path: &str) -> Result<String, String> 
 ///
 /// Pins `CARGO_TARGET_DIR` to `<worktree_path>/.kiln-target` and sets
 /// `CARGO_INCREMENTAL=0` so concurrent workers never contend on a global
-/// target lock or race on shared incremental artifacts, while preserving
-/// `RUSTC_WRAPPER` (`kache`/`sccache`) for fast shared compilation caching.
+/// target lock or race on shared incremental artifacts, while preserving or
+/// auto-wiring `RUSTC_WRAPPER` and Mantle state env vars (`KILN_MANTLE_RUST_CACHE_SOCKET`,
+/// `KILN_MANTLE_STATE`, `ONIX_MANTLE_STATE_DIR`, `MANTLE_CAS_PEERS`,
+/// `KILN_MANTLE_STORE_PREFIX`) via [`kiln_fleet_core::mantle_exec::plan_attempt_mantle_env`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkerBootEnvironment {
     cargo_target_dir: String,
     cargo_incremental: String,
     rustc_wrapper: Option<String>,
+    mantle_env: Option<kiln_fleet_core::mantle_exec::MantleRustCacheEnv>,
+}
+
+fn static_mantle_env_key(key: &str) -> Option<&'static str> {
+    match key {
+        kiln_fleet_core::mantle_exec::ENV_KILN_MANTLE_RUST_CACHE_SOCKET => {
+            Some(kiln_fleet_core::mantle_exec::ENV_KILN_MANTLE_RUST_CACHE_SOCKET)
+        }
+        kiln_fleet_core::mantle_exec::ENV_RUSTC_WRAPPER => {
+            Some(kiln_fleet_core::mantle_exec::ENV_RUSTC_WRAPPER)
+        }
+        kiln_fleet_core::mantle_exec::ENV_KILN_MANTLE_STATE => {
+            Some(kiln_fleet_core::mantle_exec::ENV_KILN_MANTLE_STATE)
+        }
+        kiln_fleet_core::mantle_exec::ENV_ONIX_MANTLE_STATE_DIR => {
+            Some(kiln_fleet_core::mantle_exec::ENV_ONIX_MANTLE_STATE_DIR)
+        }
+        kiln_fleet_core::mantle_exec::ENV_MANTLE_CAS_PEERS => {
+            Some(kiln_fleet_core::mantle_exec::ENV_MANTLE_CAS_PEERS)
+        }
+        kiln_fleet_core::mantle_exec::ENV_KILN_MANTLE_STORE_PREFIX => {
+            Some(kiln_fleet_core::mantle_exec::ENV_KILN_MANTLE_STORE_PREFIX)
+        }
+        _ => None,
+    }
 }
 
 fn validate_rustc_wrapper(rustc_wrapper: Option<&str>) -> Result<Option<String>, String> {
@@ -148,7 +175,48 @@ impl WorkerBootEnvironment {
             cargo_target_dir,
             cargo_incremental: super::constants::CARGO_INCREMENTAL_DISABLED.to_owned(),
             rustc_wrapper: validated_wrapper,
+            mantle_env: None,
         })
+    }
+
+    /// Construct a validated boot environment for `worktree_path` with Mantle host facts
+    /// planned through [`kiln_fleet_core::mantle_exec::plan_attempt_mantle_env`].
+    ///
+    /// Automatically wires `RUSTC_WRAPPER` + `KILN_MANTLE_RUST_CACHE_SOCKET` when
+    /// `mantle-rust-cache` is live on the host (unless `rustc_wrapper` explicitly overrides it),
+    /// and fails open (omitting `RUSTC_WRAPPER`) when the cache socket or wrapper is absent,
+    /// while always propagating unified `ONIX_MANTLE_STATE_DIR` / `KILN_MANTLE_STATE`.
+    ///
+    /// # Errors
+    /// Returns a diagnostic when `worktree_path`, `rustc_wrapper`, or any Mantle path fails
+    /// validation.
+    pub fn for_worktree_with_mantle(
+        worktree_path: &str,
+        rustc_wrapper: Option<&str>,
+        mantle_facts: &kiln_fleet_core::mantle_exec::MantleHostFacts,
+    ) -> Result<Self, String> {
+        let planned = kiln_fleet_core::mantle_exec::plan_attempt_mantle_env(mantle_facts)
+            .map_err(|err| err.to_string())?;
+        let effective_wrapper = rustc_wrapper.or_else(|| planned.rustc_wrapper());
+        let mut boot = Self::for_worktree(worktree_path, effective_wrapper)?;
+        boot.mantle_env = Some(planned);
+        Ok(boot)
+    }
+
+    /// Attach a pre-planned [`kiln_fleet_core::mantle_exec::MantleRustCacheEnv`] to this boot
+    /// environment, adopting its `RUSTC_WRAPPER` if none was explicitly set.
+    #[must_use]
+    pub fn with_mantle_env(
+        mut self,
+        mantle_env: kiln_fleet_core::mantle_exec::MantleRustCacheEnv,
+    ) -> Self {
+        if self.rustc_wrapper.is_none()
+            && let Some(wrapper) = mantle_env.rustc_wrapper()
+        {
+            self.rustc_wrapper = Some(wrapper.to_owned());
+        }
+        self.mantle_env = Some(mantle_env);
+        self
     }
 
     /// Construct a validated boot environment for a BranchFS + Pijul FUSE
@@ -176,6 +244,7 @@ impl WorkerBootEnvironment {
             cargo_target_dir: cargo_target_dir.to_owned(),
             cargo_incremental: super::constants::CARGO_INCREMENTAL_DISABLED.to_owned(),
             rustc_wrapper: validated_wrapper,
+            mantle_env: None,
         })
     }
 
@@ -197,10 +266,17 @@ impl WorkerBootEnvironment {
         self.rustc_wrapper.as_deref()
     }
 
+    /// Optional planned Mantle environment attached to this worker attempt.
+    #[must_use]
+    pub fn mantle_env(&self) -> Option<&kiln_fleet_core::mantle_exec::MantleRustCacheEnv> {
+        self.mantle_env.as_ref()
+    }
+
     /// Deterministic environment variable entries enforced for this worker.
     #[must_use]
     pub fn env_entries(&self) -> Vec<(&'static str, &str)> {
-        let mut entries = Vec::with_capacity(3);
+        let extra = self.mantle_env.as_ref().map_or(0, |m| m.env.len());
+        let mut entries = Vec::with_capacity(3usize.saturating_add(extra));
         entries.push((
             super::constants::CARGO_TARGET_DIR_ENV,
             self.cargo_target_dir.as_str(),
@@ -212,11 +288,21 @@ impl WorkerBootEnvironment {
         if let Some(wrapper) = self.rustc_wrapper.as_deref() {
             entries.push((super::constants::RUSTC_WRAPPER_ENV, wrapper));
         }
+        if let Some(mantle) = self.mantle_env.as_ref() {
+            for (key, value) in &mantle.env {
+                if key == super::constants::RUSTC_WRAPPER_ENV {
+                    continue;
+                }
+                if let Some(static_key) = static_mantle_env_key(key.as_str()) {
+                    entries.push((static_key, value.as_str()));
+                }
+            }
+        }
         entries
     }
 
-    /// Inject isolated Cargo variables into `env`, overwriting any inherited
-    /// `CARGO_TARGET_DIR` / `CARGO_INCREMENTAL` while preserving an existing
+    /// Inject isolated Cargo and planned Mantle variables into `env`, overwriting any inherited
+    /// `CARGO_TARGET_DIR` / `CARGO_INCREMENTAL` / planned Mantle vars while preserving an existing
     /// `RUSTC_WRAPPER` unless this spec explicitly overrides it.
     pub fn apply_to_env(&self, env: &mut std::collections::BTreeMap<String, String>) {
         env.insert(
@@ -233,30 +319,43 @@ impl WorkerBootEnvironment {
                 wrapper.clone(),
             );
         }
+        if let Some(mantle) = self.mantle_env.as_ref() {
+            for (key, value) in &mantle.env {
+                if key == super::constants::RUSTC_WRAPPER_ENV {
+                    continue;
+                }
+                env.insert(key.clone(), value.clone());
+            }
+        }
     }
 
-    /// Merge this isolated Cargo spec onto a base environment entry list,
-    /// replacing any inherited `CARGO_TARGET_DIR` or `CARGO_INCREMENTAL` while
-    /// preserving `RUSTC_WRAPPER` and all other entries in deterministic order.
+    /// Merge this isolated Cargo & Mantle spec onto a base environment entry list,
+    /// replacing any inherited `CARGO_TARGET_DIR`, `CARGO_INCREMENTAL`, or planned Mantle
+    /// variables while preserving `RUSTC_WRAPPER` (unless overridden) and all other entries
+    /// in deterministic order.
     #[must_use]
     pub fn merge_env_entries(&self, base: &[(&str, &str)]) -> Vec<(String, String)> {
-        let mut merged = Vec::with_capacity(base.len().saturating_add(3));
+        let own_entries = self.env_entries();
+        let mut merged = Vec::with_capacity(base.len().saturating_add(own_entries.len()));
         for &(key, value) in base {
             if key == super::constants::CARGO_TARGET_DIR_ENV
                 || key == super::constants::CARGO_INCREMENTAL_ENV
                 || (self.rustc_wrapper.is_some() && key == super::constants::RUSTC_WRAPPER_ENV)
+                || self.mantle_env.as_ref().is_some_and(|m| {
+                    key != super::constants::RUSTC_WRAPPER_ENV && m.env.contains_key(key)
+                })
             {
                 continue;
             }
             merged.push((key.to_owned(), value.to_owned()));
         }
-        for (key, value) in self.env_entries() {
+        for (key, value) in own_entries {
             merged.push((key.to_owned(), value.to_owned()));
         }
         merged
     }
 
-    /// Render the isolated Cargo environment guidance for a worker's boot prompt.
+    /// Render the isolated Cargo & Mantle environment guidance for a worker's boot prompt.
     #[must_use]
     pub fn render_prompt_section(&self) -> String {
         let mut section = format!(
@@ -277,6 +376,14 @@ impl WorkerBootEnvironment {
                 super::constants::RUSTC_WRAPPER_ENV
             ));
         }
+        if let Some(mantle) = self.mantle_env.as_ref() {
+            for (key, value) in &mantle.env {
+                if key == super::constants::RUSTC_WRAPPER_ENV {
+                    continue;
+                }
+                section.push_str(&format!("- {key}={value}\n"));
+            }
+        }
         section
     }
 }
@@ -290,6 +397,20 @@ pub fn worker_boot_environment(
     rustc_wrapper: Option<&str>,
 ) -> Result<WorkerBootEnvironment, String> {
     WorkerBootEnvironment::for_worktree(worktree_path, rustc_wrapper)
+}
+
+/// Build the validated [`WorkerBootEnvironment`] for `worktree_path` with Mantle host facts
+/// planned through [`kiln_fleet_core::mantle_exec::plan_attempt_mantle_env`].
+///
+/// # Errors
+/// Returns a diagnostic when `worktree_path`, `rustc_wrapper`, or any Mantle path fails
+/// validation.
+pub fn worker_boot_environment_with_mantle(
+    worktree_path: &str,
+    rustc_wrapper: Option<&str>,
+    mantle_facts: &kiln_fleet_core::mantle_exec::MantleHostFacts,
+) -> Result<WorkerBootEnvironment, String> {
+    WorkerBootEnvironment::for_worktree_with_mantle(worktree_path, rustc_wrapper, mantle_facts)
 }
 
 fn append_prompt_section(
