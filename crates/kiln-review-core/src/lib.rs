@@ -22,9 +22,11 @@ pub mod semantic_merge;
 pub use merge_train::{
     CompilerLabAuditBinding, DriftConfidence, DriftRelation,
     KAMACITE_VEIN_PROOF_CERT_RECEIPT_SCHEMA_V1, KamaciteVeinProofCertReceiptV1,
-    OctetSeamDriftReport, ProofCertGateConfig, SemanticDriftObservation, VeinGateRejectionReason,
-    VeinMergeTrainGate, VeinMergeTrainGateInput, VeinMergeTrainGateVerdict,
-    evaluate_vein_merge_train_gate,
+    MNEME_PLAYBOOK_ENTRY_DOMAIN_V1, MNEME_PLAYBOOK_ENTRY_SCHEMA_V1, MnemePlaybookFailureEntry,
+    OctetSeamDriftReport, PlaybookSeverity, ProofCertGateConfig, SemanticDriftObservation,
+    VeinGateRejectionReason, VeinMergeTrainGate, VeinMergeTrainGateInput,
+    VeinMergeTrainGateVerdict, build_mneme_playbook_entries, build_mneme_playbook_entry,
+    evaluate_vein_merge_train_gate, parse_kamacite_receipt_json, parse_vein_drift_report_json,
 };
 pub use recipe_verification::{
     FodProvenanceBinding, OctetCheckBundleBinding, RECIPE_VERIFICATION_ATTESTATION_DOMAIN_V1,

@@ -1,0 +1,690 @@
+//! Local `<1s` zero-network `pre-commit-vein-gate` CLI subcommand.
+//!
+//! Shifts `kiln_review_core::VeinMergeTrainGate` left to local pre-commit
+//! execution: evaluates offline Vein / Octet semantic drift reports and
+//! Kamacite proof-certificate receipts (or invokes a local `--vein-bin`
+//! directly with zero network), renders deterministic JSON or crisp
+//! human-readable diagnostics, and optionally writes
+//! `kiln.mneme-playbook-entry.v1` failure payloads for `mneme playbook`.
+
+use std::collections::BTreeSet;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+
+use kiln_review_core::{
+    MNEME_PLAYBOOK_ENTRY_SCHEMA_V1, MnemePlaybookFailureEntry, OctetSeamDriftReport,
+    ProofCertGateConfig, VeinGateRejectionReason, VeinMergeTrainGate, VeinMergeTrainGateInput,
+    build_mneme_playbook_entries, parse_kamacite_receipt_json, parse_vein_drift_report_json,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::base::atomic_file::{AtomicPublishSpec, DEFAULT_STAGE_ATTEMPTS, publish_atomic_bytes};
+
+/// Schema identifier for `kiln-fleet pre-commit-vein-gate --json` output.
+pub const PRE_COMMIT_VEIN_GATE_SCHEMA_V1: &str = "kiln.pre-commit-vein-gate.v1";
+
+const DEFAULT_DIFF_BASE: &str = "HEAD";
+const FALLBACK_HEAD_SHA: &str = "0000000000000000000000000000000000000000";
+const MAX_INPUT_FILE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PLAYBOOK_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SUBPROCESS_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+const SUBPROCESS_POLL_MS: u64 = 10;
+const GIT_MAX_POLLS: usize = 300;
+const VEIN_BIN_MAX_POLLS: usize = 3_000;
+const PLAYBOOK_FILE_MODE: u32 = 0o644;
+
+const PRE_COMMIT_USAGE: &str = "usage:
+  kiln-fleet pre-commit-vein-gate [--repo PATH] [--diff-base REV] [--changed-files PATH...] [--vein-report PATH] [--octet-report PATH] [--kamacite-receipt PATH]... [--vein-bin PATH] [--emit-playbook PATH] [--json]";
+
+/// Parsed CLI options for `kiln-fleet pre-commit-vein-gate`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreCommitVeinGateOptions {
+    pub repo: PathBuf,
+    pub diff_base: String,
+    pub changed_files: Vec<String>,
+    pub vein_report: Option<PathBuf>,
+    pub octet_report: Option<PathBuf>,
+    pub kamacite_receipts: Vec<PathBuf>,
+    pub vein_bin: Option<PathBuf>,
+    pub emit_playbook: Option<PathBuf>,
+    pub json: bool,
+}
+
+/// Deterministic `kiln.mneme-playbook-entry.v1` payload emitted by `--emit-playbook`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MnemePlaybookPayloadV1 {
+    pub schema: String,
+    pub gate_digest: String,
+    pub diff_base: String,
+    pub entry_count: usize,
+    pub entries: Vec<MnemePlaybookFailureEntry>,
+}
+
+/// Deterministic JSON verdict emitted by `kiln-fleet pre-commit-vein-gate --json`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreCommitVeinGateOutput {
+    pub schema: String,
+    pub passed: bool,
+    pub gate_digest: String,
+    pub diff_base: String,
+    pub changed_files: Vec<String>,
+    pub touched_cert_files: Vec<String>,
+    pub verified_cert_paths: Vec<String>,
+    pub violations: Vec<VeinGateRejectionReason>,
+    pub playbook_entries: Vec<MnemePlaybookFailureEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playbook_written_to: Option<String>,
+    pub elapsed_ms: u64,
+}
+
+/// Entry point wired from `kiln_fleet::cli::dispatch`.
+pub(super) fn handle(arguments: &[String]) -> Result<i32, super::args::Usage> {
+    if arguments
+        .first()
+        .is_some_and(|arg| matches!(arg.as_str(), "--help" | "-h" | "help"))
+    {
+        println!("{PRE_COMMIT_USAGE}");
+        return Ok(super::EXIT_OK);
+    }
+
+    let options = parse_options(arguments)?;
+    let mut stdout = std::io::stdout().lock();
+    let mut stderr = std::io::stderr().lock();
+    Ok(execute(&options, &mut stdout, &mut stderr))
+}
+
+fn parse_options(arguments: &[String]) -> Result<PreCommitVeinGateOptions, super::args::Usage> {
+    let mut repo: Option<PathBuf> = None;
+    let mut diff_base: Option<String> = None;
+    let mut changed_files: Vec<String> = Vec::new();
+    let mut vein_report: Option<PathBuf> = None;
+    let mut octet_report: Option<PathBuf> = None;
+    let mut kamacite_receipts: Vec<PathBuf> = Vec::new();
+    let mut vein_bin: Option<PathBuf> = None;
+    let mut emit_playbook: Option<PathBuf> = None;
+    let mut json = false;
+
+    let mut index = 0usize;
+    while let Some(arg) = arguments.get(index) {
+        index = index.saturating_add(1);
+        match arg.as_str() {
+            "--repo" => {
+                let value = next_value(arguments, &mut index, "--repo")?;
+                if repo.replace(PathBuf::from(value)).is_some() {
+                    return Err(super::args::Usage("--repo is repeated".to_owned()));
+                }
+            }
+            "--diff-base" => {
+                let value = next_value(arguments, &mut index, "--diff-base")?;
+                if diff_base.replace(value.to_owned()).is_some() {
+                    return Err(super::args::Usage("--diff-base is repeated".to_owned()));
+                }
+            }
+            "--changed-files" => {
+                let first = next_value(arguments, &mut index, "--changed-files")?;
+                push_changed_paths(&mut changed_files, first);
+                while let Some(peek) = arguments.get(index) {
+                    if peek.starts_with("--") {
+                        break;
+                    }
+                    push_changed_paths(&mut changed_files, peek);
+                    index = index.saturating_add(1);
+                }
+            }
+            "--vein-report" => {
+                let value = next_value(arguments, &mut index, "--vein-report")?;
+                if vein_report.replace(PathBuf::from(value)).is_some() {
+                    return Err(super::args::Usage("--vein-report is repeated".to_owned()));
+                }
+            }
+            "--octet-report" => {
+                let value = next_value(arguments, &mut index, "--octet-report")?;
+                if octet_report.replace(PathBuf::from(value)).is_some() {
+                    return Err(super::args::Usage("--octet-report is repeated".to_owned()));
+                }
+            }
+            "--kamacite-receipt" => {
+                let value = next_value(arguments, &mut index, "--kamacite-receipt")?;
+                kamacite_receipts.push(PathBuf::from(value));
+            }
+            "--vein-bin" => {
+                let value = next_value(arguments, &mut index, "--vein-bin")?;
+                if vein_bin.replace(PathBuf::from(value)).is_some() {
+                    return Err(super::args::Usage("--vein-bin is repeated".to_owned()));
+                }
+            }
+            "--emit-playbook" => {
+                let value = next_value(arguments, &mut index, "--emit-playbook")?;
+                if emit_playbook.replace(PathBuf::from(value)).is_some() {
+                    return Err(super::args::Usage("--emit-playbook is repeated".to_owned()));
+                }
+            }
+            "--json" => {
+                json = true;
+            }
+            other => {
+                return Err(super::args::Usage(format!("unknown argument {other}")));
+            }
+        }
+    }
+
+    Ok(PreCommitVeinGateOptions {
+        repo: repo.unwrap_or_else(|| PathBuf::from(".")),
+        diff_base: diff_base.unwrap_or_else(|| DEFAULT_DIFF_BASE.to_owned()),
+        changed_files,
+        vein_report,
+        octet_report,
+        kamacite_receipts,
+        vein_bin,
+        emit_playbook,
+        json,
+    })
+}
+
+fn next_value<'a>(
+    arguments: &'a [String],
+    index: &mut usize,
+    flag: &str,
+) -> Result<&'a str, super::args::Usage> {
+    let value = arguments
+        .get(*index)
+        .ok_or_else(|| super::args::Usage(format!("{flag} needs a value")))?;
+    if value.starts_with("--") {
+        return Err(super::args::Usage(format!("{flag} needs a value")));
+    }
+    *index = index.saturating_add(1);
+    Ok(value.as_str())
+}
+
+fn push_changed_paths(dest: &mut Vec<String>, raw: &str) {
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            dest.push(trimmed.to_owned());
+        }
+    }
+}
+
+/// Executes the local zero-network pre-commit Vein gate and writes output to `stdout`/`stderr`.
+pub fn execute(
+    options: &PreCommitVeinGateOptions,
+    stdout: &mut dyn std::io::Write,
+    stderr: &mut dyn std::io::Write,
+) -> i32 {
+    let start_ms = crate::runtime::now_monotonic_ms();
+    match evaluate_local(options, start_ms) {
+        Ok(output) => {
+            if options.json {
+                match serde_json::to_string_pretty(&output) {
+                    Ok(rendered) => {
+                        if writeln!(stdout, "{rendered}").is_err() {
+                            return super::EXIT_REFUSED;
+                        }
+                    }
+                    Err(err) => {
+                        let _ =
+                            writeln!(stderr, "pre-commit-vein-gate: failed to render JSON: {err}");
+                        return super::EXIT_REFUSED;
+                    }
+                }
+            } else if output.passed {
+                let _ = write_human_report(&output, stdout);
+            } else {
+                let _ = write_human_report(&output, stderr);
+            }
+            if output.passed {
+                super::EXIT_OK
+            } else {
+                super::EXIT_REFUSED
+            }
+        }
+        Err(error) => {
+            if options.json {
+                let payload = serde_json::json!({
+                    "schema": PRE_COMMIT_VEIN_GATE_SCHEMA_V1,
+                    "passed": false,
+                    "error": error,
+                    "elapsed_ms": crate::runtime::now_monotonic_ms().saturating_sub(start_ms),
+                });
+                let _ = writeln!(stderr, "{payload}");
+            } else {
+                let _ = writeln!(stderr, "pre-commit-vein-gate: error: {error}");
+            }
+            super::EXIT_REFUSED
+        }
+    }
+}
+
+fn evaluate_local(
+    options: &PreCommitVeinGateOptions,
+    start_ms: u64,
+) -> Result<PreCommitVeinGateOutput, String> {
+    let mut config = ProofCertGateConfig::default_strict();
+    config.diff_base = options.diff_base.clone();
+
+    let drift_report = load_drift_report(options)?;
+
+    let mut raw_receipts = Vec::new();
+    for receipt_path in &options.kamacite_receipts {
+        raw_receipts.push((receipt_path.clone(), read_bounded_utf8(receipt_path)?));
+    }
+
+    let changed_files = resolve_changed_files(options, drift_report.as_ref(), &raw_receipts);
+    let touched_certs: Vec<String> = changed_files
+        .iter()
+        .filter(|path| config.is_proof_cert_path(path))
+        .cloned()
+        .collect();
+
+    let mut proof_receipts = Vec::with_capacity(raw_receipts.len());
+    for (receipt_path, raw_json) in &raw_receipts {
+        let cert_hint = infer_receipt_cert_path(raw_json, &touched_certs);
+        let parsed = parse_kamacite_receipt_json(&cert_hint, raw_json).map_err(|err| {
+            format!(
+                "failed to parse kamacite receipt {}: {err}",
+                receipt_path.display()
+            )
+        })?;
+        proof_receipts.push(parsed);
+    }
+
+    let head_sha = detect_head_sha(&options.repo).unwrap_or_else(|| FALLBACK_HEAD_SHA.to_owned());
+
+    let input = VeinMergeTrainGateInput {
+        pr_number: 0,
+        head_sha,
+        changed_files: changed_files.clone(),
+        drift_report,
+        proof_receipts,
+    };
+
+    let verdict = VeinMergeTrainGate::new(config).evaluate(&input);
+    let playbook_entries = build_mneme_playbook_entries(&verdict);
+
+    let playbook_written_to = if !verdict.admitted {
+        if let Some(ref playbook_path) = options.emit_playbook {
+            let payload = MnemePlaybookPayloadV1 {
+                schema: MNEME_PLAYBOOK_ENTRY_SCHEMA_V1.to_owned(),
+                gate_digest: verdict.gate_digest.clone(),
+                diff_base: options.diff_base.clone(),
+                entry_count: playbook_entries.len(),
+                entries: playbook_entries.clone(),
+            };
+            write_playbook_payload(playbook_path, &payload)?;
+            Some(playbook_path.display().to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let elapsed_ms = crate::runtime::now_monotonic_ms().saturating_sub(start_ms);
+
+    Ok(PreCommitVeinGateOutput {
+        schema: PRE_COMMIT_VEIN_GATE_SCHEMA_V1.to_owned(),
+        passed: verdict.admitted,
+        gate_digest: verdict.gate_digest,
+        diff_base: options.diff_base.clone(),
+        changed_files,
+        touched_cert_files: verdict.touched_cert_files,
+        verified_cert_paths: verdict.verified_cert_paths,
+        violations: verdict.rejections,
+        playbook_entries,
+        playbook_written_to,
+        elapsed_ms,
+    })
+}
+
+fn load_drift_report(
+    options: &PreCommitVeinGateOptions,
+) -> Result<Option<OctetSeamDriftReport>, String> {
+    let mut reports = Vec::new();
+    if let Some(ref path) = options.vein_report {
+        let raw = read_bounded_utf8(path)?;
+        reports.push(parse_offline_drift_report(&options.diff_base, &raw, path)?);
+    }
+    if let Some(ref path) = options.octet_report {
+        let raw = read_bounded_utf8(path)?;
+        reports.push(parse_offline_drift_report(&options.diff_base, &raw, path)?);
+    }
+    if reports.is_empty()
+        && let Some(ref vein_bin) = options.vein_bin
+    {
+        reports.push(run_local_vein_bin(
+            vein_bin,
+            &options.repo,
+            &options.diff_base,
+        )?);
+    }
+
+    let mut iter = reports.into_iter();
+    let Some(mut merged) = iter.next() else {
+        return Ok(None);
+    };
+    for next in iter {
+        merged.command_passed = merged.command_passed && next.command_passed;
+        merged.strictly_weaker_count = merged
+            .strictly_weaker_count
+            .saturating_add(next.strictly_weaker_count);
+        merged.findings.extend(next.findings);
+    }
+    Ok(Some(merged))
+}
+
+fn parse_offline_drift_report(
+    diff_base: &str,
+    raw_json: &str,
+    source_path: &Path,
+) -> Result<OctetSeamDriftReport, String> {
+    if let Ok(direct) = serde_json::from_str::<OctetSeamDriftReport>(raw_json) {
+        return Ok(direct);
+    }
+
+    let value: serde_json::Value = serde_json::from_str(raw_json)
+        .map_err(|err| format!("invalid drift report {}: {err}", source_path.display()))?;
+    let command_passed = value
+        .get("command_passed")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or_else(|| {
+            value
+                .get("strictly_weaker_count")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+                == 0
+        });
+
+    parse_vein_drift_report_json(diff_base, command_passed, raw_json).map_err(|err| {
+        format!(
+            "failed to parse drift report {}: {err}",
+            source_path.display()
+        )
+    })
+}
+
+fn run_local_vein_bin(
+    vein_bin: &Path,
+    repo: &Path,
+    diff_base: &str,
+) -> Result<OctetSeamDriftReport, String> {
+    let mut child = std::process::Command::new(vein_bin)
+        .args(["--find-semantic-drift", "--diff-base", diff_base, "--json"])
+        .arg(repo)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            format!(
+                "failed to spawn local vein binary {}: {err}",
+                vein_bin.display()
+            )
+        })?;
+
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "vein subprocess missing stdout pipe".to_owned())?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| "vein subprocess missing stderr pipe".to_owned())?;
+
+    let status = wait_bounded(&mut child, VEIN_BIN_MAX_POLLS)
+        .ok_or_else(|| format!("local vein binary {} timed out", vein_bin.display()))?;
+
+    let stdout = read_pipe_bounded(stdout_pipe)?;
+    let stderr = read_pipe_bounded(stderr_pipe)?;
+
+    if stdout.trim().is_empty() {
+        return Err(format!(
+            "local vein binary {} exited with status {} and empty stdout (stderr: {})",
+            vein_bin.display(),
+            status,
+            stderr.trim()
+        ));
+    }
+
+    parse_vein_drift_report_json(diff_base, status.success(), &stdout).map_err(|err| {
+        format!(
+            "failed to parse JSON from local vein binary {}: {err}",
+            vein_bin.display()
+        )
+    })
+}
+
+fn resolve_changed_files(
+    options: &PreCommitVeinGateOptions,
+    drift_report: Option<&OctetSeamDriftReport>,
+    raw_receipts: &[(PathBuf, String)],
+) -> Vec<String> {
+    if !options.changed_files.is_empty() {
+        let deduped: BTreeSet<String> = options
+            .changed_files
+            .iter()
+            .map(|path| normalize_path(path))
+            .filter(|path| !path.is_empty())
+            .collect();
+        return deduped.into_iter().collect();
+    }
+
+    if let Some(git_files) = run_git_diff_name_only(&options.repo, &options.diff_base) {
+        return git_files;
+    }
+
+    let mut derived = BTreeSet::new();
+    if let Some(report) = drift_report {
+        for finding in &report.findings {
+            let normalized = normalize_path(&finding.file_path);
+            if !normalized.is_empty() && !(normalized.starts_with('<') && normalized.ends_with('>'))
+            {
+                derived.insert(normalized);
+            }
+        }
+    }
+    for (_, raw_json) in raw_receipts {
+        if let Some(path) = extract_receipt_cert_path(raw_json) {
+            let normalized = normalize_path(&path);
+            if !normalized.is_empty() {
+                derived.insert(normalized);
+            }
+        }
+    }
+    derived.into_iter().collect()
+}
+
+fn normalize_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed.strip_prefix("./").unwrap_or(trimmed).to_owned()
+}
+
+fn infer_receipt_cert_path(raw_json: &str, touched_certs: &[String]) -> String {
+    if let Some(explicit) = extract_receipt_cert_path(raw_json) {
+        return explicit;
+    }
+    if let Some(first) = touched_certs.first() {
+        return first.clone();
+    }
+    "EquivCerts.lean".to_owned()
+}
+
+fn extract_receipt_cert_path(raw_json: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(raw_json).ok()?;
+    value
+        .get("cert_path")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            value
+                .get("receipt")
+                .and_then(|receipt| receipt.get("cert_path"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn run_git_diff_name_only(repo: &Path, diff_base: &str) -> Option<Vec<String>> {
+    let output = run_git_query(repo, &["diff", "--name-only", diff_base])?;
+    let files: BTreeSet<String> = output
+        .lines()
+        .map(normalize_path)
+        .filter(|line| !line.is_empty())
+        .collect();
+    Some(files.into_iter().collect())
+}
+
+fn detect_head_sha(repo: &Path) -> Option<String> {
+    let sha = run_git_query(repo, &["rev-parse", "HEAD"])?;
+    let trimmed = sha.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn run_git_query(repo: &Path, args: &[&str]) -> Option<String> {
+    let mut child = std::process::Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let status = wait_bounded(&mut child, GIT_MAX_POLLS)?;
+    if !status.success() {
+        return None;
+    }
+    read_pipe_bounded(stdout).ok()
+}
+
+fn wait_bounded(
+    child: &mut std::process::Child,
+    max_polls: usize,
+) -> Option<std::process::ExitStatus> {
+    for _ in 0..max_polls {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(SUBPROCESS_POLL_MS)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}
+
+fn read_pipe_bounded(mut reader: impl std::io::Read) -> Result<String, String> {
+    let limit = u64::try_from(MAX_SUBPROCESS_OUTPUT_BYTES).unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    reader
+        .by_ref()
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("failed to read subprocess output: {err}"))?;
+    if bytes.len() > MAX_SUBPROCESS_OUTPUT_BYTES {
+        return Err(format!(
+            "subprocess output exceeds {MAX_SUBPROCESS_OUTPUT_BYTES} byte bound"
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| "subprocess output is not valid UTF-8".to_owned())
+}
+
+fn read_bounded_utf8(path: &Path) -> Result<String, String> {
+    let file = std::fs::File::open(path)
+        .map_err(|err| format!("failed to open {}: {err}", path.display()))?;
+    let limit = u64::try_from(MAX_INPUT_FILE_BYTES).unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    if bytes.len() > MAX_INPUT_FILE_BYTES {
+        return Err(format!(
+            "{} exceeds {MAX_INPUT_FILE_BYTES} byte bound",
+            path.display()
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| format!("{} is not valid UTF-8", path.display()))
+}
+
+fn write_playbook_payload(path: &Path, payload: &MnemePlaybookPayloadV1) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+    }
+    let mut encoded = serde_json::to_string_pretty(payload)
+        .map_err(|err| format!("failed to serialize playbook payload: {err}"))?;
+    encoded.push('\n');
+
+    let spec = AtomicPublishSpec {
+        stage_prefix: ".pre-commit-playbook",
+        stage_seq: None,
+        file_mode: PLAYBOOK_FILE_MODE,
+        stage_attempts: DEFAULT_STAGE_ATTEMPTS,
+        max_payload_bytes: MAX_PLAYBOOK_PAYLOAD_BYTES,
+        max_payload_label: u64::try_from(MAX_PLAYBOOK_PAYLOAD_BYTES).unwrap_or(u64::MAX),
+        invalid_leaf_prefix: "playbook path",
+        open_dir_prefix: "failed to open playbook directory",
+        prepare_dir_prefix: "failed to prepare playbook directory",
+        persist_prefix: "failed to persist playbook payload",
+    };
+    publish_atomic_bytes(path, encoded.as_bytes(), &spec)
+}
+
+fn write_human_report(
+    output: &PreCommitVeinGateOutput,
+    writer: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
+    let short_digest = output.gate_digest.get(..12).unwrap_or(&output.gate_digest);
+    if output.passed {
+        writeln!(
+            writer,
+            "pre-commit-vein-gate: PASS ({}ms, {} changed file(s), {} verified cert(s), digest={short_digest})",
+            output.elapsed_ms,
+            output.changed_files.len(),
+            output.verified_cert_paths.len()
+        )?;
+        return Ok(());
+    }
+
+    writeln!(
+        writer,
+        "pre-commit-vein-gate: FAIL ({} violation(s), {}ms, digest={short_digest})",
+        output.violations.len(),
+        output.elapsed_ms
+    )?;
+    for entry in &output.playbook_entries {
+        writeln!(
+            writer,
+            "  [{}] {}: {}",
+            entry.severity.as_str(),
+            entry.rule,
+            entry.title
+        )?;
+        if !entry.affected_files.is_empty() {
+            writeln!(writer, "    file: {}", entry.affected_files.join(", "))?;
+        }
+        if let Some(ref witness) = entry.failing_input_witness {
+            writeln!(writer, "    witness: {witness}")?;
+        }
+        writeln!(writer, "    detail: {}", entry.summary)?;
+        writeln!(writer, "    fix: {}", entry.remediation)?;
+    }
+    if let Some(ref path) = output.playbook_written_to {
+        writeln!(
+            writer,
+            "  playbook: wrote {} ({} entries, schema={})",
+            path,
+            output.playbook_entries.len(),
+            MNEME_PLAYBOOK_ENTRY_SCHEMA_V1
+        )?;
+    }
+    Ok(())
+}
