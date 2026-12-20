@@ -768,15 +768,25 @@ pub fn parse_vein_drift_report_json(
         .as_object()
         .ok_or_else(|| "drift JSON root must be an object".to_string())?;
 
-    let strictly_weaker_count = obj
+    let mut strictly_weaker_count = obj
         .get("strictly_weaker_count")
+        .or_else(|| obj.get("weaker_drift_count"))
         .and_then(serde_json::Value::as_u64)
         .and_then(|n| usize::try_from(n).ok())
         .unwrap_or(0);
 
+    let root_file_path = obj
+        .get("file")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("<unknown>");
+
     let mut findings = Vec::new();
     if let Some(arr) = obj.get("findings").and_then(serde_json::Value::as_array) {
         for item in arr {
+            let kind = item
+                .get("kind")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
             let relation = match item
                 .get("relation")
                 .and_then(serde_json::Value::as_str)
@@ -786,13 +796,14 @@ pub fn parse_vein_drift_report_json(
                 "strictly-stronger" | "strictly_stronger" => DriftRelation::StrictlyStronger,
                 "incomparable" => DriftRelation::Incomparable,
                 "proven-equivalent" | "proven_equivalent" => DriftRelation::ProvenEquivalent,
+                _ if kind == "weaker-drift" => DriftRelation::StrictlyWeaker,
                 _ => DriftRelation::Unknown,
             };
 
             let high_confidence = item
                 .get("high_confidence")
                 .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
+                .unwrap_or(kind == "weaker-drift");
             let confidence = if high_confidence {
                 DriftConfidence::High
             } else {
@@ -812,6 +823,7 @@ pub fn parse_vein_drift_report_json(
                     item.get("function_name")
                         .and_then(serde_json::Value::as_str)
                 })
+                .or_else(|| item.get("symbol").and_then(serde_json::Value::as_str))
                 .unwrap_or("<anonymous>")
                 .to_string();
 
@@ -822,7 +834,8 @@ pub fn parse_vein_drift_report_json(
                 .and_then(|site| site.get("path"))
                 .and_then(serde_json::Value::as_str)
                 .or_else(|| item.get("file_path").and_then(serde_json::Value::as_str))
-                .unwrap_or("<unknown>")
+                .or_else(|| item.get("path").and_then(serde_json::Value::as_str))
+                .unwrap_or(root_file_path)
                 .to_string();
 
             let full_input_witness = item
@@ -832,6 +845,11 @@ pub fn parse_vein_drift_report_json(
             let counterexample = item
                 .get("counterexample")
                 .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    (kind == "weaker-drift")
+                        .then(|| item.get("message").and_then(serde_json::Value::as_str))
+                        .flatten()
+                })
                 .map(ToString::to_string);
 
             findings.push(SemanticDriftObservation {
@@ -840,6 +858,52 @@ pub fn parse_vein_drift_report_json(
                 relation,
                 confidence,
                 full_input_witness,
+                counterexample,
+            });
+        }
+    }
+
+    if let Some(diags) = obj
+        .get("diagnostics")
+        .and_then(serde_json::Value::as_array)
+    {
+        for diag in diags {
+            let rule_id = diag
+                .get("rule_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let message = diag
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let is_weaker_diag = rule_id == "octet.seams.raw_domain_validator"
+                || (rule_id == "vein/semantic-drift"
+                    && (message.contains("strictly weaker") || message.contains("strictly-weaker")));
+            if !is_weaker_diag {
+                continue;
+            }
+            strictly_weaker_count = strictly_weaker_count.saturating_add(1);
+            let function_name = diag
+                .get("symbol")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("<anonymous>")
+                .to_string();
+            let file_path = diag
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("<unknown>")
+                .to_string();
+            let counterexample = if message.is_empty() {
+                None
+            } else {
+                Some(message.to_string())
+            };
+            findings.push(SemanticDriftObservation {
+                function_name,
+                file_path,
+                relation: DriftRelation::StrictlyWeaker,
+                confidence: DriftConfidence::High,
+                full_input_witness: None,
                 counterexample,
             });
         }
@@ -1255,6 +1319,60 @@ mod tests {
             "unexpected rejections: {:?}",
             verdict.rejections
         );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_vein_guard_and_octet_seams_v1_reports() -> Result<(), String> {
+        let guard_json = r#"{
+            "mode": "guard",
+            "schema_version": 1,
+            "file": "src/bad.rs",
+            "weaker_drift_count": 1,
+            "findings": [
+                {
+                    "kind": "weaker-drift",
+                    "symbol": "is_blake3_hex",
+                    "full_input_witness": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                    "message": "strictly weaker than canonical is_blake3_hex"
+                }
+            ]
+        }"#;
+        let guard_report = parse_vein_drift_report_json("HEAD", false, guard_json)?;
+        assert_eq!(guard_report.strictly_weaker_count, 1);
+        assert_eq!(guard_report.findings.len(), 1);
+        let guard_finding = guard_report
+            .findings
+            .first()
+            .ok_or_else(|| "expected guard finding".to_string())?;
+        assert_eq!(guard_finding.function_name, "is_blake3_hex");
+        assert_eq!(guard_finding.file_path, "src/bad.rs");
+        assert_eq!(guard_finding.relation, DriftRelation::StrictlyWeaker);
+        assert_eq!(guard_finding.confidence, DriftConfidence::High);
+        assert!(guard_finding.full_input_witness.is_some());
+
+        let octet_json = r#"{
+            "schema_version": "octet-seams/v1",
+            "diagnostics": [
+                {
+                    "rule_id": "octet.seams.raw_domain_validator",
+                    "path": "src/bad.rs",
+                    "symbol": "is_blake3_hex",
+                    "message": "ad-hoc domain validator reimplements fleet_core::is_blake3_hex"
+                }
+            ]
+        }"#;
+        let octet_report = parse_vein_drift_report_json("HEAD", false, octet_json)?;
+        assert_eq!(octet_report.strictly_weaker_count, 1);
+        assert_eq!(octet_report.findings.len(), 1);
+        let octet_finding = octet_report
+            .findings
+            .first()
+            .ok_or_else(|| "expected octet raw validator finding".to_string())?;
+        assert_eq!(octet_finding.function_name, "is_blake3_hex");
+        assert_eq!(octet_finding.file_path, "src/bad.rs");
+        assert_eq!(octet_finding.relation, DriftRelation::StrictlyWeaker);
+        assert_eq!(octet_finding.confidence, DriftConfidence::High);
         Ok(())
     }
 }

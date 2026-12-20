@@ -385,23 +385,22 @@ fn parse_offline_drift_report(
 
     let value: serde_json::Value = serde_json::from_str(raw_json)
         .map_err(|err| format!("invalid drift report {}: {err}", source_path.display()))?;
-    let command_passed = value
+    let explicit_command_passed = value
         .get("command_passed")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or_else(|| {
-            value
-                .get("strictly_weaker_count")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0)
-                == 0
-        });
+        .and_then(serde_json::Value::as_bool);
 
-    parse_vein_drift_report_json(diff_base, command_passed, raw_json).map_err(|err| {
-        format!(
-            "failed to parse drift report {}: {err}",
-            source_path.display()
-        )
-    })
+    let mut parsed =
+        parse_vein_drift_report_json(diff_base, explicit_command_passed.unwrap_or(true), raw_json)
+            .map_err(|err| {
+                format!(
+                    "failed to parse drift report {}: {err}",
+                    source_path.display()
+                )
+            })?;
+    if explicit_command_passed.is_none() && parsed.strictly_weaker_count > 0 {
+        parsed.command_passed = false;
+    }
+    Ok(parsed)
 }
 
 fn run_local_vein_bin(
