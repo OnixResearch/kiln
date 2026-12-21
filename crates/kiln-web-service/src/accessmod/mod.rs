@@ -120,7 +120,7 @@ impl AccessProfile {
         let mut ids = std::collections::BTreeSet::new();
         for viewer in &self.viewers {
             if !crate::profile::identifier(&viewer.id)
-                || !label(&viewer.label)
+                || !display_label(&viewer.label)
                 || !crate::cfgmodel::absolute(&viewer.token_file)
                 || !ids.insert(&viewer.id)
                 || viewer.agent.as_ref().is_some_and(|agent| {
@@ -203,8 +203,8 @@ fn admit_proxy(proxy: &ProxyProfile) -> Result<(), String> {
             || binding.user_id.parse::<u64>().is_err()
             || !binding.user_id.bytes().all(|b| b.is_ascii_digit())
             || binding.user_id.starts_with('0')
-            || !label(&binding.label)
-            || !label(&binding.login_name)
+            || !display_label(&binding.label)
+            || !display_label(&binding.login_name)
             || binding.login_name.contains('*')
             || binding.agent.as_ref().is_some_and(|agent| {
                 !agent_text(&agent.harness)
@@ -219,7 +219,10 @@ fn admit_proxy(proxy: &ProxyProfile) -> Result<(), String> {
     Ok(())
 }
 
-fn label(value: &str) -> bool {
+/// Bounded printable-ASCII display label for human-readable viewer labels (e.g. `"Agent viewer"`)
+/// and Tailscale login names (e.g. `"operator@example.com"`). Intentionally distinct from
+/// filesystem/slug identifiers.
+fn display_label(value: &str) -> bool {
     !value.is_empty() && value.len() <= 128 && value.bytes().all(|b| (b' '..=b'~').contains(&b))
 }
 

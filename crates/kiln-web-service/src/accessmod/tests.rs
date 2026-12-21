@@ -196,3 +196,15 @@ fn agent_declarations_are_bounded_and_collected() {
     }
     assert!(agent_profile(None).agent_principals().is_empty());
 }
+
+#[test]
+fn display_label_accepts_printable_ascii_and_rejects_control_or_overlong() {
+    assert!(super::display_label("Agent viewer"));
+    assert!(super::display_label("operator@example.com"));
+    for rejected in ["", "bad\nlabel", "bad\x7flabel", &"x".repeat(129)] {
+        assert!(
+            !super::display_label(rejected),
+            "expected display_label to reject {rejected:?}"
+        );
+    }
+}

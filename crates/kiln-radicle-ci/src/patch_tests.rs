@@ -642,3 +642,15 @@ fn author_reachability_withdrawn_during_snapshot_never_reserves_or_dispatches() 
     assert!(retained.request.is_none());
     assert!(!fixture.root.path().join("rpc.log").exists());
 }
+
+#[test]
+fn patch_identifier_rejects_dot_segments_and_non_identifier_bytes() {
+    assert!(patch_identifier("radicle-patch-0123abcd"));
+    assert!(patch_identifier("org_1.2-3"));
+    for rejected in ["", ".", "..", "~", "has space", "a/b", &"x".repeat(129)] {
+        assert!(
+            !patch_identifier(rejected),
+            "expected patch_identifier to reject {rejected:?}"
+        );
+    }
+}

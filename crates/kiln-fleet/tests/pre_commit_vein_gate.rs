@@ -4,8 +4,9 @@ use std::path::Path;
 use std::process::Command;
 
 use kiln_fleet::cli::install_shift_left_hooks::{
-    INSTALL_SHIFT_LEFT_HOOKS_SCHEMA_V1, InstallShiftLeftHooksOutput,
-    SHIFT_LEFT_HOOK_BEGIN_SENTINEL, SHIFT_LEFT_HOOK_END_SENTINEL,
+    BatchRepoStatus, INSTALL_SHIFT_LEFT_HOOKS_BATCH_SCHEMA_V1, INSTALL_SHIFT_LEFT_HOOKS_SCHEMA_V1,
+    InstallShiftLeftHooksBatchOutput, InstallShiftLeftHooksOutput, SHIFT_LEFT_HOOK_BEGIN_SENTINEL,
+    SHIFT_LEFT_HOOK_END_SENTINEL,
 };
 use kiln_fleet::cli::pre_commit_vein_gate::{
     MnemePlaybookPayloadV1, PRE_COMMIT_VEIN_GATE_SCHEMA_V1, PreCommitVeinGateOutput,
@@ -788,5 +789,211 @@ exit 0\n",
     assert!(logged_guard_args.contains("--fleet-index"));
     assert!(logged_guard_args.contains(&fleet_index.display().to_string()));
     assert!(logged_guard_args.contains("--fail-on-weaker-drift --json"));
+    Ok(())
+}
+
+fn init_temp_git_repo(repo_dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(repo_dir)
+        .map_err(|err| format!("mkdir {} failed: {err}", repo_dir.display()))?;
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "test@onix.local"][..],
+        &["config", "user.name", "Onix Test"][..],
+    ] {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(repo_dir)
+            .status()
+            .map_err(|err| format!("git {args:?} failed: {err}"))?;
+        if !status.success() {
+            return Err(format!("git {args:?} exited with {status}"));
+        }
+    }
+    write_text(&repo_dir.join("lib.rs"), "pub fn f() -> u8 { 1 }\n")?;
+    for args in [&["add", "lib.rs"][..], &["commit", "-q", "-m", "init"][..]] {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(repo_dir)
+            .status()
+            .map_err(|err| format!("git {args:?} failed: {err}"))?;
+        if !status.success() {
+            return Err(format!("git {args:?} exited with {status}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn install_shift_left_hooks_workspace_root_batch_rollout_respects_only_clean_dry_run_and_idempotency()
+-> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|err| format!("tempdir failed: {err}"))?;
+    let ws_root = dir.path().join("workspace");
+    std::fs::create_dir_all(&ws_root).map_err(|err| format!("mkdir ws failed: {err}"))?;
+
+    let alpha = ws_root.join("alpha-clean");
+    let beta = ws_root.join("beta-dirty");
+    let gamma = ws_root.join("gamma-clean");
+    let hidden = ws_root.join(".hidden-repo");
+    let not_git = ws_root.join("not-a-repo");
+
+    init_temp_git_repo(&alpha)?;
+    init_temp_git_repo(&beta)?;
+    init_temp_git_repo(&gamma)?;
+    init_temp_git_repo(&hidden)?;
+    std::fs::create_dir_all(&not_git).map_err(|err| format!("mkdir not_git failed: {err}"))?;
+
+    // Make beta-dirty have in-flight WIP.
+    write_text(&beta.join("lib.rs"), "pub fn f() -> u8 { 2 }\n")?;
+
+    // Add a symlinked directory pointing at alpha-clean; batch discovery must skip symlinks.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&alpha, ws_root.join("symlink-repo"))
+            .map_err(|err| format!("symlink failed: {err}"))?;
+    }
+
+    // 0. Mutual exclusivity: --repo and --workspace-root cannot be combined.
+    let conflict = Command::new(bin_path())
+        .args([
+            "install-shift-left-hooks",
+            "--repo",
+            &alpha.display().to_string(),
+            "--workspace-root",
+            &ws_root.display().to_string(),
+        ])
+        .output()
+        .map_err(|err| format!("failed to run conflict check: {err}"))?;
+    assert!(
+        !conflict.status.success(),
+        "--repo and --workspace-root must be mutually exclusive"
+    );
+
+    // 1. --dry-run --only-clean: zero writes, sorted deterministic order, dirty repo skipped.
+    let dry_run = Command::new(bin_path())
+        .args([
+            "install-shift-left-hooks",
+            "--workspace-root",
+            &ws_root.display().to_string(),
+            "--only-clean",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .map_err(|err| format!("failed to run batch dry-run: {err}"))?;
+    assert!(
+        dry_run.status.success(),
+        "batch dry-run failed: {}",
+        String::from_utf8_lossy(&dry_run.stderr)
+    );
+    let dry_out: InstallShiftLeftHooksBatchOutput = serde_json::from_slice(&dry_run.stdout)
+        .map_err(|err| format!("invalid batch dry-run JSON: {err}"))?;
+    assert_eq!(dry_out.schema, INSTALL_SHIFT_LEFT_HOOKS_BATCH_SCHEMA_V1);
+    assert!(dry_out.dry_run);
+    assert!(dry_out.only_clean);
+    assert_eq!(dry_out.total_repos, 3);
+    assert_eq!(dry_out.installed_count, 2);
+    assert_eq!(dry_out.unchanged_count, 0);
+    assert_eq!(dry_out.skipped_count, 1);
+    assert_eq!(dry_out.error_count, 0);
+    let names: Vec<&str> = dry_out.repos.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, vec!["alpha-clean", "beta-dirty", "gamma-clean"]);
+    let dry_statuses: Vec<BatchRepoStatus> = dry_out.repos.iter().map(|r| r.status).collect();
+    assert_eq!(
+        dry_statuses,
+        vec![
+            BatchRepoStatus::Installed,
+            BatchRepoStatus::SkippedDirty,
+            BatchRepoStatus::Installed,
+        ]
+    );
+    assert!(!alpha.join(".kiln/post-edit-vein-guard.sh").exists());
+    assert!(!beta.join(".kiln/post-edit-vein-guard.sh").exists());
+    assert!(!gamma.join(".kiln/post-edit-vein-guard.sh").exists());
+
+    // 2. Real batch install with --only-clean installs alpha & gamma, skips beta.
+    let pass_1 = Command::new(bin_path())
+        .args([
+            "install-shift-left-hooks",
+            "--workspace-root",
+            &ws_root.display().to_string(),
+            "--only-clean",
+            "--json",
+        ])
+        .output()
+        .map_err(|err| format!("failed to run batch install pass 1: {err}"))?;
+    assert!(
+        pass_1.status.success(),
+        "batch pass 1 failed: {}",
+        String::from_utf8_lossy(&pass_1.stderr)
+    );
+    let out_1: InstallShiftLeftHooksBatchOutput = serde_json::from_slice(&pass_1.stdout)
+        .map_err(|err| format!("invalid batch pass 1 JSON: {err}"))?;
+    assert_eq!(out_1.schema, INSTALL_SHIFT_LEFT_HOOKS_BATCH_SCHEMA_V1);
+    assert!(!out_1.dry_run);
+    assert!(out_1.only_clean);
+    assert_eq!(out_1.total_repos, 3);
+    assert_eq!(out_1.installed_count, 2);
+    assert_eq!(out_1.unchanged_count, 0);
+    assert_eq!(out_1.skipped_count, 1);
+    assert_eq!(out_1.error_count, 0);
+    assert!(alpha.join(".git/hooks/pre-commit").exists());
+    assert!(alpha.join(".kiln/post-edit-vein-guard.sh").exists());
+    assert!(gamma.join(".git/hooks/pre-commit").exists());
+    assert!(gamma.join(".kiln/post-edit-vein-guard.sh").exists());
+    assert!(!beta.join(".git/hooks/pre-commit").exists());
+    assert!(!beta.join(".kiln/post-edit-vein-guard.sh").exists());
+    assert!(!hidden.join(".kiln/post-edit-vein-guard.sh").exists());
+
+    // 3. Idempotent second pass reports installed_count=0, unchanged_count=2, skipped_count=1.
+    let pass_2 = Command::new(bin_path())
+        .args([
+            "install-shift-left-hooks",
+            "--workspace-root",
+            &ws_root.display().to_string(),
+            "--only-clean",
+            "--json",
+        ])
+        .output()
+        .map_err(|err| format!("failed to run batch install pass 2: {err}"))?;
+    assert!(
+        pass_2.status.success(),
+        "batch pass 2 failed: {}",
+        String::from_utf8_lossy(&pass_2.stderr)
+    );
+    let out_2: InstallShiftLeftHooksBatchOutput = serde_json::from_slice(&pass_2.stdout)
+        .map_err(|err| format!("invalid batch pass 2 JSON: {err}"))?;
+    assert_eq!(out_2.total_repos, 3);
+    assert_eq!(out_2.installed_count, 0);
+    assert_eq!(out_2.unchanged_count, 2);
+    assert_eq!(out_2.skipped_count, 1);
+    assert_eq!(out_2.error_count, 0);
+    let pass2_statuses: Vec<BatchRepoStatus> = out_2.repos.iter().map(|r| r.status).collect();
+    assert_eq!(
+        pass2_statuses,
+        vec![
+            BatchRepoStatus::Unchanged,
+            BatchRepoStatus::SkippedDirty,
+            BatchRepoStatus::Unchanged,
+        ]
+    );
+
+    // 4. Human table summary renders cleanly.
+    let human = Command::new(bin_path())
+        .args([
+            "install-shift-left-hooks",
+            "--workspace-root",
+            &ws_root.display().to_string(),
+            "--only-clean",
+        ])
+        .output()
+        .map_err(|err| format!("failed to run batch human summary: {err}"))?;
+    assert!(human.status.success());
+    let human_stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(human_stdout.contains("install-shift-left-hooks (batch"));
+    assert!(human_stdout.contains("summary: total=3 installed=0 unchanged=2 skipped=1 errors=0"));
+    assert!(human_stdout.contains("alpha-clean"));
+    assert!(human_stdout.contains("UNCHANGED"));
+    assert!(human_stdout.contains("beta-dirty"));
+    assert!(human_stdout.contains("SKIPPED-DIRTY"));
     Ok(())
 }

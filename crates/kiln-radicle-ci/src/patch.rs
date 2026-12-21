@@ -156,9 +156,12 @@ pub struct PatchJournal {
 fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
-fn label(value: &str) -> bool {
+/// Path-safe Radicle patch/hosted identifier (`[A-Za-z0-9._-]`, 1..=128 bytes, excluding `.` and `..`).
+fn patch_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
+        && value != "."
+        && value != ".."
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
@@ -192,7 +195,7 @@ impl PatchProfile {
             || self.approvers.is_empty()
             || self.approvers.len() > 256
             || self.trusted_authors.len() > 256
-            || self.approvers.iter().any(|a| !label(a))
+            || self.approvers.iter().any(|a| !patch_identifier(a))
             || ![
                 &self.hosted.organization,
                 &self.hosted.project,
@@ -201,7 +204,7 @@ impl PatchProfile {
                 &self.hosted.class,
             ]
             .into_iter()
-            .all(|s| label(s))
+            .all(|s| patch_identifier(s))
             || !self.hosted.workspace_root.is_absolute()
             || !self.hosted.client_profile.is_absolute()
             || !self.log_url_prefix.starts_with("https://")
@@ -315,7 +318,7 @@ impl PatchProfile {
         ))
     }
     fn root(&self, run_id: &str) -> Result<PathBuf> {
-        if !label(run_id) {
+        if !patch_identifier(run_id) {
             return Err("invalid patch run id".into());
         }
         Ok(self.state_root.join(run_id))

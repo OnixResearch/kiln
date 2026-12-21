@@ -20,6 +20,9 @@ use crate::base::atomic_file::{AtomicPublishSpec, DEFAULT_STAGE_ATTEMPTS, publis
 /// Schema identifier for `kiln-fleet install-shift-left-hooks --json` output.
 pub const INSTALL_SHIFT_LEFT_HOOKS_SCHEMA_V1: &str = "kiln.install-shift-left-hooks.v1";
 
+/// Schema identifier for `kiln-fleet install-shift-left-hooks --workspace-root ... --json` output.
+pub const INSTALL_SHIFT_LEFT_HOOKS_BATCH_SCHEMA_V1: &str = "kiln.install-shift-left-hooks-batch.v1";
+
 /// Opening sentinel marking the managed shift-left hook block.
 pub const SHIFT_LEFT_HOOK_BEGIN_SENTINEL: &str = "# BEGIN KILN-SHIFT-LEFT-HOOK";
 
@@ -28,17 +31,21 @@ pub const SHIFT_LEFT_HOOK_END_SENTINEL: &str = "# END KILN-SHIFT-LEFT-HOOK";
 
 const HOOK_FILE_MODE: u32 = 0o755;
 const MAX_HOOK_FILE_BYTES: usize = 1024 * 1024;
+const MAX_GIT_STATUS_BYTES: usize = 1024 * 1024;
 const DEFAULT_KILN_BIN: &str = "kiln-fleet";
 const DEFAULT_VEIN_BIN: &str = "vein";
 const DEFAULT_PLAYBOOK_STORE_REL: &str = ".kiln/mneme-playbook-store.json";
+const DEFAULT_POST_EDIT_GUARD_REL: &str = ".kiln/post-edit-vein-guard.sh";
 
 const INSTALL_HOOKS_USAGE: &str = "usage:
-  kiln-fleet install-shift-left-hooks [--repo PATH] [--fleet-index PATH] [--playbook-store PATH] [--vein-bin PATH] [--kiln-bin PATH] [--dry-run] [--json]";
+  kiln-fleet install-shift-left-hooks [--repo PATH | --workspace-root DIR] [--only-clean] [--fleet-index PATH] [--playbook-store PATH] [--vein-bin PATH] [--kiln-bin PATH] [--dry-run] [--json]";
 
 /// Parsed CLI options for `kiln-fleet install-shift-left-hooks`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InstallShiftLeftHooksOptions {
     pub repo: PathBuf,
+    pub workspace_root: Option<PathBuf>,
+    pub only_clean: bool,
     pub fleet_index: Option<PathBuf>,
     pub playbook_store: Option<PathBuf>,
     pub vein_bin: Option<PathBuf>,
@@ -59,6 +66,48 @@ pub struct InstallShiftLeftHooksOutput {
     pub changed: bool,
 }
 
+/// Per-repository rollout status in batch `--workspace-root` mode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchRepoStatus {
+    Installed,
+    Unchanged,
+    SkippedDirty,
+    Error,
+}
+
+/// Per-repository outcome entry in [`InstallShiftLeftHooksBatchOutput`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchRepoInstallOutcome {
+    pub name: String,
+    pub repo: String,
+    pub status: BatchRepoStatus,
+    pub changed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_commit_hook: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_edit_hook: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Deterministic JSON output emitted by `kiln-fleet install-shift-left-hooks --workspace-root ... --json`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallShiftLeftHooksBatchOutput {
+    pub schema: String,
+    pub workspace_root: String,
+    pub dry_run: bool,
+    pub only_clean: bool,
+    pub total_repos: usize,
+    pub installed_count: usize,
+    pub unchanged_count: usize,
+    pub skipped_count: usize,
+    pub error_count: usize,
+    pub repos: Vec<BatchRepoInstallOutcome>,
+}
+
 /// Entry point wired from `kiln_fleet::cli::dispatch`.
 pub(super) fn handle(arguments: &[String]) -> Result<i32, super::args::Usage> {
     if arguments
@@ -77,6 +126,8 @@ pub(super) fn handle(arguments: &[String]) -> Result<i32, super::args::Usage> {
 
 fn parse_options(arguments: &[String]) -> Result<InstallShiftLeftHooksOptions, super::args::Usage> {
     let mut repo: Option<PathBuf> = None;
+    let mut workspace_root: Option<PathBuf> = None;
+    let mut only_clean = false;
     let mut fleet_index: Option<PathBuf> = None;
     let mut playbook_store: Option<PathBuf> = None;
     let mut vein_bin: Option<PathBuf> = None;
@@ -93,6 +144,17 @@ fn parse_options(arguments: &[String]) -> Result<InstallShiftLeftHooksOptions, s
                 if repo.replace(PathBuf::from(value)).is_some() {
                     return Err(super::args::Usage("--repo is repeated".to_owned()));
                 }
+            }
+            "--workspace-root" => {
+                let value = next_value(arguments, &mut index, "--workspace-root")?;
+                if workspace_root.replace(PathBuf::from(value)).is_some() {
+                    return Err(super::args::Usage(
+                        "--workspace-root is repeated".to_owned(),
+                    ));
+                }
+            }
+            "--only-clean" => {
+                only_clean = true;
             }
             "--fleet-index" => {
                 let value = next_value(arguments, &mut index, "--fleet-index")?;
@@ -132,8 +194,16 @@ fn parse_options(arguments: &[String]) -> Result<InstallShiftLeftHooksOptions, s
         }
     }
 
+    if repo.is_some() && workspace_root.is_some() {
+        return Err(super::args::Usage(
+            "--repo and --workspace-root are mutually exclusive".to_owned(),
+        ));
+    }
+
     Ok(InstallShiftLeftHooksOptions {
         repo: repo.unwrap_or_else(|| PathBuf::from(".")),
+        workspace_root,
+        only_clean,
         fleet_index,
         playbook_store,
         vein_bin,
@@ -164,6 +234,10 @@ pub fn execute(
     stdout: &mut dyn std::io::Write,
     stderr: &mut dyn std::io::Write,
 ) -> i32 {
+    if let Some(workspace_root) = options.workspace_root.as_deref() {
+        return execute_batch(workspace_root, options, stdout, stderr);
+    }
+
     match install_hooks(options) {
         Ok(output) => {
             if options.json {
@@ -214,6 +288,318 @@ pub fn execute(
             super::EXIT_REFUSED
         }
     }
+}
+
+fn execute_batch(
+    workspace_root: &Path,
+    options: &InstallShiftLeftHooksOptions,
+    stdout: &mut dyn std::io::Write,
+    stderr: &mut dyn std::io::Write,
+) -> i32 {
+    match install_hooks_batch(workspace_root, options) {
+        Ok(output) => {
+            if options.json {
+                match serde_json::to_string_pretty(&output) {
+                    Ok(rendered) => {
+                        if writeln!(stdout, "{rendered}").is_err() {
+                            return super::EXIT_REFUSED;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = writeln!(
+                            stderr,
+                            "install-shift-left-hooks: failed to render batch JSON: {err}"
+                        );
+                        return super::EXIT_REFUSED;
+                    }
+                }
+            } else if write_batch_human_summary(&output, stdout).is_err() {
+                return super::EXIT_REFUSED;
+            }
+            if output.error_count > 0 {
+                super::EXIT_REFUSED
+            } else {
+                super::EXIT_OK
+            }
+        }
+        Err(error) => {
+            if options.json {
+                let payload = serde_json::json!({
+                    "schema": INSTALL_SHIFT_LEFT_HOOKS_BATCH_SCHEMA_V1,
+                    "error": error,
+                });
+                let _ = writeln!(stderr, "{payload}");
+            } else {
+                let _ = writeln!(stderr, "install-shift-left-hooks: error: {error}");
+            }
+            super::EXIT_REFUSED
+        }
+    }
+}
+
+fn write_batch_human_summary(
+    output: &InstallShiftLeftHooksBatchOutput,
+    stdout: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
+    writeln!(
+        stdout,
+        "install-shift-left-hooks (batch, dry-run={}, only-clean={}):",
+        output.dry_run, output.only_clean
+    )?;
+    writeln!(stdout, "  workspace: {}", output.workspace_root)?;
+    writeln!(
+        stdout,
+        "  summary: total={} installed={} unchanged={} skipped={} errors={}",
+        output.total_repos,
+        output.installed_count,
+        output.unchanged_count,
+        output.skipped_count,
+        output.error_count
+    )?;
+    if output.repos.is_empty() {
+        writeln!(stdout, "  (no direct child git repositories found)")?;
+        return Ok(());
+    }
+    let name_width = output
+        .repos
+        .iter()
+        .map(|entry| entry.name.len())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    writeln!(
+        stdout,
+        "  {:<width$}  {:<13}  DETAIL",
+        "REPO",
+        "STATUS",
+        width = name_width
+    )?;
+    for entry in &output.repos {
+        let status_label = match entry.status {
+            BatchRepoStatus::Installed if output.dry_run => "WOULD-INSTALL",
+            BatchRepoStatus::Installed => "INSTALLED",
+            BatchRepoStatus::Unchanged => "UNCHANGED",
+            BatchRepoStatus::SkippedDirty => "SKIPPED-DIRTY",
+            BatchRepoStatus::Error => "ERROR",
+        };
+        let detail = match entry.status {
+            BatchRepoStatus::Installed | BatchRepoStatus::Unchanged => {
+                ".git/hooks/pre-commit + .kiln/post-edit-vein-guard.sh"
+            }
+            BatchRepoStatus::SkippedDirty => "dirty working tree",
+            BatchRepoStatus::Error => entry.error.as_deref().unwrap_or("unknown error"),
+        };
+        writeln!(
+            stdout,
+            "  {:<width$}  {:<13}  {}",
+            entry.name,
+            status_label,
+            detail,
+            width = name_width
+        )?;
+    }
+    Ok(())
+}
+
+fn install_hooks_batch(
+    workspace_root: &Path,
+    options: &InstallShiftLeftHooksOptions,
+) -> Result<InstallShiftLeftHooksBatchOutput, String> {
+    let discovered = discover_workspace_repos(workspace_root)?;
+    let mut repos = Vec::with_capacity(discovered.len());
+    let mut installed_count = 0usize;
+    let mut unchanged_count = 0usize;
+    let mut skipped_count = 0usize;
+    let mut error_count = 0usize;
+
+    for (name, repo_path) in discovered {
+        if options.only_clean {
+            match is_git_working_tree_dirty(&repo_path) {
+                Ok(true) => {
+                    skipped_count = skipped_count.saturating_add(1);
+                    repos.push(BatchRepoInstallOutcome {
+                        name,
+                        repo: repo_path.display().to_string(),
+                        status: BatchRepoStatus::SkippedDirty,
+                        changed: false,
+                        pre_commit_hook: None,
+                        post_edit_hook: None,
+                        error: None,
+                    });
+                    continue;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    error_count = error_count.saturating_add(1);
+                    repos.push(BatchRepoInstallOutcome {
+                        name,
+                        repo: repo_path.display().to_string(),
+                        status: BatchRepoStatus::Error,
+                        changed: false,
+                        pre_commit_hook: None,
+                        post_edit_hook: None,
+                        error: Some(err),
+                    });
+                    continue;
+                }
+            }
+        }
+
+        let single_options = InstallShiftLeftHooksOptions {
+            repo: repo_path.clone(),
+            workspace_root: None,
+            only_clean: false,
+            fleet_index: options.fleet_index.clone(),
+            playbook_store: options.playbook_store.clone(),
+            vein_bin: options.vein_bin.clone(),
+            kiln_bin: options.kiln_bin.clone(),
+            dry_run: options.dry_run,
+            json: options.json,
+        };
+        match install_hooks(&single_options) {
+            Ok(out) => {
+                let status = if out.changed {
+                    installed_count = installed_count.saturating_add(1);
+                    BatchRepoStatus::Installed
+                } else {
+                    unchanged_count = unchanged_count.saturating_add(1);
+                    BatchRepoStatus::Unchanged
+                };
+                repos.push(BatchRepoInstallOutcome {
+                    name,
+                    repo: out.repo,
+                    status,
+                    changed: out.changed,
+                    pre_commit_hook: Some(out.pre_commit_hook),
+                    post_edit_hook: Some(out.post_edit_hook),
+                    error: None,
+                });
+            }
+            Err(err) => {
+                error_count = error_count.saturating_add(1);
+                repos.push(BatchRepoInstallOutcome {
+                    name,
+                    repo: repo_path.display().to_string(),
+                    status: BatchRepoStatus::Error,
+                    changed: false,
+                    pre_commit_hook: None,
+                    post_edit_hook: None,
+                    error: Some(err),
+                });
+            }
+        }
+    }
+
+    Ok(InstallShiftLeftHooksBatchOutput {
+        schema: INSTALL_SHIFT_LEFT_HOOKS_BATCH_SCHEMA_V1.to_owned(),
+        workspace_root: workspace_root.display().to_string(),
+        dry_run: options.dry_run,
+        only_clean: options.only_clean,
+        total_repos: repos.len(),
+        installed_count,
+        unchanged_count,
+        skipped_count,
+        error_count,
+        repos,
+    })
+}
+
+/// Discovers direct child git repositories (`<dir>/<repo>/.git`), skipping hidden
+/// directories and symlinks, in deterministic lexicographical order.
+pub fn discover_workspace_repos(workspace_root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let meta = std::fs::metadata(workspace_root).map_err(|err| {
+        format!(
+            "workspace root {} is not accessible: {err}",
+            workspace_root.display()
+        )
+    })?;
+    if !meta.is_dir() {
+        return Err(format!(
+            "workspace root {} is not a directory",
+            workspace_root.display()
+        ));
+    }
+
+    let entries = std::fs::read_dir(workspace_root).map_err(|err| {
+        format!(
+            "failed to read workspace root {}: {err}",
+            workspace_root.display()
+        )
+    })?;
+
+    let mut repos = Vec::new();
+    for entry_result in entries {
+        let entry = entry_result.map_err(|err| {
+            format!(
+                "failed to enumerate entry in {}: {err}",
+                workspace_root.display()
+            )
+        })?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() || !file_type.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        let dot_git = path.join(".git");
+        let Ok(git_meta) = std::fs::symlink_metadata(&dot_git) else {
+            continue;
+        };
+        if git_meta.file_type().is_symlink() || (!git_meta.is_dir() && !git_meta.is_file()) {
+            continue;
+        }
+        repos.push((name.to_owned(), path));
+    }
+
+    repos.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(repos)
+}
+
+fn is_git_working_tree_dirty(repo: &Path) -> Result<bool, String> {
+    let output = std::process::Command::new("git")
+        .args(["status", "--porcelain=v1", "--untracked-files=all"])
+        .current_dir(repo)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|err| format!("failed to run git status in {}: {err}", repo.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "git status failed in {}: {}",
+            repo.display(),
+            stderr.trim()
+        ));
+    }
+    if output.stdout.len() > MAX_GIT_STATUS_BYTES {
+        return Ok(true);
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(porcelain_status_is_dirty(&text))
+}
+
+/// Pure helper that decides whether `git status --porcelain=v1 --untracked-files=all`
+/// reports user WIP, ignoring untracked managed shift-left hook artifacts under `.kiln/`.
+fn porcelain_status_is_dirty(porcelain: &str) -> bool {
+    porcelain.lines().any(|line| {
+        if line.trim().is_empty() {
+            return false;
+        }
+        if let Some(untracked_path) = line.strip_prefix("?? ") {
+            let trimmed = untracked_path.trim();
+            if trimmed == DEFAULT_POST_EDIT_GUARD_REL || trimmed == DEFAULT_PLAYBOOK_STORE_REL {
+                return false;
+            }
+        }
+        true
+    })
 }
 
 fn install_hooks(
@@ -532,5 +918,31 @@ mod tests {
             format!("{SHIFT_LEFT_HOOK_BEGIN_SENTINEL}\necho ok\n{SHIFT_LEFT_HOOK_END_SENTINEL}");
         let broken = format!("#!/usr/bin/env sh\n{SHIFT_LEFT_HOOK_BEGIN_SENTINEL}\necho orphan\n");
         assert!(upsert_managed_hook_block(Some(&broken), &block).is_err());
+    }
+
+    #[test]
+    fn parse_options_rejects_mutually_exclusive_repo_and_workspace_root() {
+        let args: Vec<String> = ["--repo", "/tmp/a", "--workspace-root", "/tmp/ws"]
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        let err = parse_options(&args);
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn porcelain_status_ignores_managed_kiln_untracked_files_only() {
+        assert!(!porcelain_status_is_dirty(""));
+        assert!(!porcelain_status_is_dirty(
+            "?? .kiln/post-edit-vein-guard.sh\n?? .kiln/mneme-playbook-store.json\n"
+        ));
+        assert!(porcelain_status_is_dirty(" M src/lib.rs\n"));
+        assert!(porcelain_status_is_dirty("?? wip.rs\n"));
+        assert!(porcelain_status_is_dirty(
+            "?? .kiln/post-edit-vein-guard.sh\n?? .kiln/user-notes.txt\n"
+        ));
+        assert!(porcelain_status_is_dirty(
+            " M .kiln/post-edit-vein-guard.sh\n"
+        ));
     }
 }
