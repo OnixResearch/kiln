@@ -1,5 +1,8 @@
 //! Named constants and explicit default constructors for dispatch.
 
+#[path = "gres.rs"]
+pub(crate) mod gres;
+
 /// Holder tool of the claims Kiln takes for its own attempts.
 pub const KILN_HOLDER_TOOL: &str = "kiln";
 /// Interactive agents are not token-metered by Kiln; the plan declares the

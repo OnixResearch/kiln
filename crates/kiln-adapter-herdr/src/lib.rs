@@ -10,6 +10,7 @@
 //! Agent output is untrusted data.
 
 pub mod client;
+pub mod gres;
 pub mod hc;
 pub mod inventory;
 pub mod placement;
@@ -18,6 +19,16 @@ pub mod worktree;
 pub use client::{
     AgentObservation, AgentStatus, CreatedWorktree, FailureClass, HerdrAgent, HerdrClient,
     HerdrFailure, HerdrPane, PaneScroll, PaneSize, StartedAgent, WorktreeEntry,
+};
+pub use gres::{
+    AcceleratorGresDescriptor, AcceleratorKind, ActiveAcceleratorLease, COMPUTE_OFFER_V1_SCHEMA,
+    ComputeOfferV1, FleetGresSummary, GresPlacementDecision, GresPlacementInput,
+    HotplugEvictionReason, HotplugReconcileInput, HotplugState, HotplugTransition,
+    InterconnectKind, InterconnectLink, MAX_ACCELERATORS_PER_HOST, MAX_GRES_TOKEN_BYTES,
+    MAX_KV_CACHE_PREFIXES, MAX_PEER_LINKS, MAX_SPILLOVER_PEERS, MAX_WARM_MODEL_DIGESTS,
+    MIN_SPILLOVER_BANDWIDTH_GBPS, MIN_SPILLOVER_MTU_BYTES, WorkloadGresRequirement,
+    WorkloadProfile, is_valid_bao_digest, normalize_bao_digest, place_with_gres,
+    reconcile_hotplug_offers, summarize_fleet_gres,
 };
 pub use hc::{HC_DEFAULT_WORKSPACE_ID, hc_run_args_with_dev_shell};
 pub use inventory::{

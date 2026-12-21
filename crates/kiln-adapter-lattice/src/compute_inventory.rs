@@ -741,6 +741,9 @@ pub fn map_compute_observations(
     Ok(fragment)
 }
 
+#[path = "compute_offer_gres.rs"]
+pub mod gres;
+
 #[cfg(test)]
 #[path = "compute_inventory_tests.rs"]
 mod tests;

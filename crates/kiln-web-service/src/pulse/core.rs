@@ -103,6 +103,14 @@ pub struct FleetPulseSnapshot {
     pub ai_subscriptions: Vec<AiSubscriptionSummary>,
     #[serde(default)]
     pub compute_capacity: Vec<ComputeNodeCapacity>,
+    #[serde(default)]
+    pub fleet_max_gpus: u32,
+    #[serde(default)]
+    pub fleet_vram_total_mib: u64,
+    #[serde(default)]
+    pub fleet_vram_headroom_mib: u64,
+    #[serde(default)]
+    pub fleet_accelerators_by_kind: BTreeMap<String, u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offload_recommendation: Option<OffloadRecommendation>,
 }
@@ -125,6 +133,22 @@ pub struct ActiveAgentSummary {
     pub renew_count: u64,
 }
 
+/// One accelerator GRES device projected from a host's `molten.compute.offer.v1` offer.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HostAcceleratorSummary {
+    pub device_id: String,
+    pub kind: String,
+    pub label: String,
+    pub vram_total_mib: u64,
+    pub vram_used_mib: u64,
+    pub vram_headroom_mib: u64,
+    pub util_pct: u8,
+    #[serde(default)]
+    pub unified_memory_pool: bool,
+    pub hotplug_state: String,
+    pub generation_epoch: u64,
+}
+
 /// Merged live telemetry for one fleet host.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HostPulseSummary {
@@ -143,6 +167,16 @@ pub struct HostPulseSummary {
     pub gtt_used_mib: Option<u64>,
     #[serde(default)]
     pub gtt_total_mib: Option<u64>,
+    #[serde(default)]
+    pub accelerator_count: u32,
+    #[serde(default)]
+    pub accelerators: Vec<HostAcceleratorSummary>,
+    #[serde(default)]
+    pub warm_model_count: u32,
+    #[serde(default)]
+    pub kv_cache_prefix_count: u32,
+    #[serde(default)]
+    pub interconnect_peers: Vec<String>,
     pub active_vms: u32,
     pub cas_http_online: bool,
     pub current_system_gen: Option<String>,
@@ -268,6 +302,18 @@ pub struct ComputeNodeCapacity {
     #[serde(default)]
     pub gpu_mem_total_mib: Option<u64>,
     #[serde(default)]
+    pub vram_headroom_mib: Option<u64>,
+    #[serde(default)]
+    pub accelerator_count: u32,
+    #[serde(default)]
+    pub accelerator_kinds: Vec<String>,
+    #[serde(default)]
+    pub unified_memory_pool: bool,
+    #[serde(default)]
+    pub warm_model_count: u32,
+    #[serde(default)]
+    pub rdma_tb_peers: Vec<String>,
+    #[serde(default)]
     pub slurm_state: String,
     #[serde(default)]
     pub slurm_partitions: Vec<String>,
@@ -385,6 +431,8 @@ pub fn build_pulse_snapshot(inputs: PulseInputs<'_>) -> FleetPulseSnapshot {
     }
 
     let compute_capacity = build_compute_capacity(&hosts, &inputs.slurm_nodes, inputs.local);
+    let (fleet_max_gpus, fleet_vram_total_mib, fleet_vram_headroom_mib, fleet_accelerators_by_kind) =
+        aggregate_fleet_accelerators(&hosts, &compute_capacity);
     let offload_recommendation = if hosts.is_empty() {
         None
     } else {
@@ -417,6 +465,10 @@ pub fn build_pulse_snapshot(inputs: PulseInputs<'_>) -> FleetPulseSnapshot {
         lattice_runs,
         ai_subscriptions,
         compute_capacity,
+        fleet_max_gpus,
+        fleet_vram_total_mib,
+        fleet_vram_headroom_mib,
+        fleet_accelerators_by_kind,
         offload_recommendation,
     }
 }
@@ -718,6 +770,15 @@ pub fn merge_host_summaries(
             vram_total_mib: local.vram_total_mib,
             gtt_used_mib: local.gtt_used_mib,
             gtt_total_mib: local.gtt_total_mib,
+            accelerator_count: u32::from(
+                local.vram_total_mib.is_some()
+                    || local.gtt_total_mib.is_some()
+                    || local.gpu_util_pct.is_some(),
+            ),
+            accelerators: Vec::new(),
+            warm_model_count: 0,
+            kv_cache_prefix_count: 0,
+            interconnect_peers: Vec::new(),
             active_vms: local.active_vms,
             cas_http_online: cas_online_by_host.get(local_host).copied().unwrap_or(false),
             current_system_gen: local
@@ -798,20 +859,52 @@ fn build_one_host_summary(
     let cpu_pct = permille_to_pct(entry.pointer("/pressure/cpu_permille"));
     let mem_pct = permille_to_pct(entry.pointer("/pressure/memory_permille"));
     let remote_gpu_pct = permille_to_pct(entry.pointer("/pressure/gpu_permille"));
+    let parsed_offer = entry
+        .pointer("/pressure/compute_offer")
+        .or_else(|| entry.get("compute_offer"))
+        .and_then(|val| {
+            kiln_adapter_lattice::compute_inventory::gres::parse_compute_offer_v1_value(val).ok()
+        });
+    let offer_gpu_pct = parsed_offer
+        .as_ref()
+        .and_then(|offer| offer.derived_gpu_permille())
+        .and_then(|permille| u8::try_from((u64::from(permille) / 10).min(100)).ok());
+
+    let projected = project_host_offer_telemetry(parsed_offer.as_ref());
 
     let is_local = local
         .hostname
         .as_deref()
         .is_some_and(|local_name| local_name.eq_ignore_ascii_case(&host));
     let gpu_util_pct = if is_local {
-        local.gpu_util_pct.or(remote_gpu_pct)
+        offer_gpu_pct.or(local.gpu_util_pct).or(remote_gpu_pct)
     } else {
-        remote_gpu_pct
+        offer_gpu_pct.or(remote_gpu_pct)
     };
-    let vram_used_mib = if is_local { local.vram_used_mib } else { None };
-    let vram_total_mib = if is_local { local.vram_total_mib } else { None };
-    let gtt_used_mib = if is_local { local.gtt_used_mib } else { None };
-    let gtt_total_mib = if is_local { local.gtt_total_mib } else { None };
+    let vram_used_mib =
+        projected
+            .vram_used_mib
+            .or(if is_local { local.vram_used_mib } else { None });
+    let vram_total_mib =
+        projected
+            .vram_total_mib
+            .or(if is_local { local.vram_total_mib } else { None });
+    let gtt_used_mib = projected
+        .gtt_used_mib
+        .or(if is_local { local.gtt_used_mib } else { None });
+    let gtt_total_mib =
+        projected
+            .gtt_total_mib
+            .or(if is_local { local.gtt_total_mib } else { None });
+    let accelerator_count = if parsed_offer.is_some() {
+        projected.accelerator_count
+    } else {
+        u32::from(vram_total_mib.is_some() || gtt_total_mib.is_some() || gpu_util_pct.is_some())
+    };
+    let accelerators = projected.accelerators;
+    let warm_model_count = projected.warm_model_count;
+    let kv_cache_prefix_count = projected.kv_cache_prefix_count;
+    let interconnect_peers = projected.interconnect_peers;
     let active_vms = if is_local { local.active_vms } else { 0 };
 
     let latest_receipt = latest_receipt_by_host.get(host.as_str()).copied();
@@ -877,6 +970,11 @@ fn build_one_host_summary(
         vram_total_mib,
         gtt_used_mib,
         gtt_total_mib,
+        accelerator_count,
+        accelerators,
+        warm_model_count,
+        kv_cache_prefix_count,
+        interconnect_peers,
         active_vms,
         cas_http_online,
         current_system_gen,
@@ -2347,6 +2445,47 @@ pub fn build_compute_capacity(
         let (gpu_label, gpu_mem_used_mib, gpu_mem_total_mib) =
             resolve_gpu_memory_tier(host_name, host_pulse, slurm, mem_total_mib, mem_used_pct);
 
+        let attached_accels: Vec<&HostAcceleratorSummary> = host_pulse.map_or_else(Vec::new, |h| {
+            h.accelerators
+                .iter()
+                .filter(|a| a.hotplug_state == "attached")
+                .collect()
+        });
+        let accelerator_count = if !attached_accels.is_empty() {
+            let compute_count = attached_accels
+                .iter()
+                .filter(|a| a.kind != "avd_media_encoder")
+                .count();
+            u32::try_from(compute_count).unwrap_or(u32::MAX)
+        } else if let Some(slurm_gpus) = slurm
+            .and_then(|s| s.gres.as_deref())
+            .and_then(parse_slurm_gres_gpu_count)
+        {
+            slurm_gpus
+        } else if let Some(h) = host_pulse
+            && h.accelerator_count > 0
+        {
+            h.accelerator_count
+        } else {
+            u32::from(gpu_mem_total_mib.is_some())
+        };
+        let accelerator_kinds: Vec<String> = {
+            let mut kinds = BTreeSet::new();
+            for accel in &attached_accels {
+                kinds.insert(accel.kind.clone());
+            }
+            kinds.into_iter().collect()
+        };
+        let unified_memory_pool = if !attached_accels.is_empty() {
+            attached_accels.iter().any(|a| a.unified_memory_pool)
+        } else {
+            host_pulse.is_some_and(|h| h.gtt_total_mib.is_some())
+                || (is_strix_halo_host(host_name)
+                    && mem_total_mib >= STRIX_HALO_UNIFIED_MIN_MEM_MIB)
+        };
+        let warm_model_count = host_pulse.map_or(0, |h| h.warm_model_count);
+        let rdma_tb_peers = host_pulse.map_or_else(Vec::new, |h| h.interconnect_peers.clone());
+
         let active_agents =
             host_pulse.map_or(0, |h| u32::try_from(h.active_agents).unwrap_or(u32::MAX));
         let active_vms = host_pulse.map_or(0, |h| h.active_vms);
@@ -2398,6 +2537,12 @@ pub fn build_compute_capacity(
             gpu_util_pct,
             gpu_mem_used_mib,
             gpu_mem_total_mib,
+            vram_headroom_mib: gpu_mem_free_mib,
+            accelerator_count,
+            accelerator_kinds,
+            unified_memory_pool,
+            warm_model_count,
+            rdma_tb_peers,
             slurm_state,
             slurm_partitions,
             active_agents,
@@ -2432,6 +2577,25 @@ fn resolve_gpu_memory_tier(
     mem_used_pct: Option<u8>,
 ) -> (Option<String>, Option<u64>, Option<u64>) {
     let slurm_gres = slurm.and_then(|s| s.gres.clone());
+
+    if let Some(pulse) = host_pulse {
+        let attached: Vec<&HostAcceleratorSummary> = pulse
+            .accelerators
+            .iter()
+            .filter(|a| a.hotplug_state == "attached" && a.kind != "avd_media_encoder")
+            .collect();
+        if !attached.is_empty() {
+            let total_mib = attached
+                .iter()
+                .fold(0_u64, |acc, a| acc.saturating_add(a.vram_total_mib));
+            let used_mib = attached
+                .iter()
+                .fold(0_u64, |acc, a| acc.saturating_add(a.vram_used_mib));
+            let label = format_attached_accelerators_label(&attached, total_mib);
+            return (Some(label), Some(used_mib), Some(total_mib));
+        }
+    }
+
     let vram_total = host_pulse.and_then(|h| h.vram_total_mib);
     let vram_used = host_pulse.and_then(|h| h.vram_used_mib);
     let gtt_total = host_pulse.and_then(|h| h.gtt_total_mib);
@@ -2462,6 +2626,175 @@ fn resolve_gpu_memory_tier(
         return (label, est_used, Some(mem_total_mib));
     }
     (slurm_gres, None, None)
+}
+
+#[derive(Default)]
+struct ProjectedOfferTelemetry {
+    accelerators: Vec<HostAcceleratorSummary>,
+    accelerator_count: u32,
+    vram_used_mib: Option<u64>,
+    vram_total_mib: Option<u64>,
+    gtt_used_mib: Option<u64>,
+    gtt_total_mib: Option<u64>,
+    warm_model_count: u32,
+    kv_cache_prefix_count: u32,
+    interconnect_peers: Vec<String>,
+}
+
+fn project_host_offer_telemetry(
+    offer: Option<&kiln_adapter_lattice::compute_inventory::gres::ComputeOfferV1>,
+) -> ProjectedOfferTelemetry {
+    let Some(offer) = offer else {
+        return ProjectedOfferTelemetry::default();
+    };
+
+    let mut summaries = Vec::with_capacity(offer.accelerators.len());
+    let mut compute_count: u32 = 0;
+    let mut discrete_total: u64 = 0;
+    let mut discrete_used: u64 = 0;
+    let mut has_discrete = false;
+    let mut unified_total: u64 = 0;
+    let mut unified_used: u64 = 0;
+    let mut has_unified = false;
+
+    for accel in &offer.accelerators {
+        let util_pct = u8::try_from((u64::from(accel.effective_pressure_permille()) / 10).min(100))
+            .unwrap_or(100);
+        let label = accel
+            .label
+            .clone()
+            .unwrap_or_else(|| accel.kind.display_name().to_owned());
+        summaries.push(HostAcceleratorSummary {
+            device_id: accel.device_id.clone(),
+            kind: accel.kind.as_str().to_owned(),
+            label,
+            vram_total_mib: accel.vram_total_mib,
+            vram_used_mib: accel.vram_used_mib,
+            vram_headroom_mib: accel.vram_headroom_mib(),
+            util_pct,
+            unified_memory_pool: accel.unified_memory_pool,
+            hotplug_state: accel.hotplug_state.as_str().to_owned(),
+            generation_epoch: accel.generation_epoch,
+        });
+        if accel.is_schedulable() && accel.kind.is_compute_accelerator() {
+            compute_count = compute_count.saturating_add(1);
+            if accel.unified_memory_pool {
+                has_unified = true;
+                unified_total = unified_total.saturating_add(accel.vram_total_mib);
+                unified_used = unified_used.saturating_add(accel.vram_used_mib);
+            } else {
+                has_discrete = true;
+                discrete_total = discrete_total.saturating_add(accel.vram_total_mib);
+                discrete_used = discrete_used.saturating_add(accel.vram_used_mib);
+            }
+        }
+    }
+
+    let mut peers: Vec<String> = offer
+        .peer_links
+        .iter()
+        .filter(|link| link.is_spillover_eligible())
+        .map(|link| link.peer_host.clone())
+        .collect();
+    peers.sort();
+    peers.dedup();
+
+    let warm_model_count = u32::try_from(offer.warm_model_digests.len()).unwrap_or(u32::MAX);
+    let kv_prefix_count = u32::try_from(offer.kv_cache_prefixes.len()).unwrap_or(u32::MAX);
+
+    ProjectedOfferTelemetry {
+        accelerators: summaries,
+        accelerator_count: compute_count,
+        vram_used_mib: has_discrete.then_some(discrete_used),
+        vram_total_mib: has_discrete.then_some(discrete_total),
+        gtt_used_mib: has_unified.then_some(unified_used),
+        gtt_total_mib: has_unified.then_some(unified_total),
+        warm_model_count,
+        kv_cache_prefix_count: kv_prefix_count,
+        interconnect_peers: peers,
+    }
+}
+
+fn format_attached_accelerators_label(
+    attached: &[&HostAcceleratorSummary],
+    total_mib: u64,
+) -> String {
+    let mut counts: BTreeMap<&str, u32> = BTreeMap::new();
+    for accel in attached {
+        let entry = counts.entry(accel.label.as_str()).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+    let parts: Vec<String> = counts
+        .into_iter()
+        .map(|(label, count)| {
+            if count > 1 {
+                format!("{count}x {label}")
+            } else {
+                label.to_owned()
+            }
+        })
+        .collect();
+    let unified = attached.iter().any(|a| a.unified_memory_pool);
+    let pool_suffix = if unified { " Unified" } else { "" };
+    format!(
+        "{} ({} GiB{pool_suffix})",
+        parts.join(" + "),
+        total_mib / 1024
+    )
+}
+
+fn parse_slurm_gres_gpu_count(raw: &str) -> Option<u32> {
+    let mut total: u32 = 0;
+    for item in raw.split(',') {
+        let trimmed = item.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if !lower.starts_with("gpu:") {
+            continue;
+        }
+        let count_segment = trimmed
+            .rsplit(':')
+            .next()
+            .map(|s| s.split('(').next().unwrap_or(s).trim())?;
+        if let Ok(n) = count_segment.parse::<u32>() {
+            total = total.saturating_add(n);
+        }
+    }
+    (total > 0).then_some(total)
+}
+
+fn aggregate_fleet_accelerators(
+    hosts: &[HostPulseSummary],
+    compute_capacity: &[ComputeNodeCapacity],
+) -> (u32, u64, u64, BTreeMap<String, u32>) {
+    let mut fleet_max_gpus: u32 = 0;
+    let mut fleet_vram_total_mib: u64 = 0;
+    let mut fleet_vram_headroom_mib: u64 = 0;
+    let mut by_kind: BTreeMap<String, u32> = BTreeMap::new();
+
+    for node in compute_capacity {
+        fleet_max_gpus = fleet_max_gpus.saturating_add(node.accelerator_count);
+        if let Some(total) = node.gpu_mem_total_mib {
+            fleet_vram_total_mib = fleet_vram_total_mib.saturating_add(total);
+        }
+        if let Some(free) = node.vram_headroom_mib {
+            fleet_vram_headroom_mib = fleet_vram_headroom_mib.saturating_add(free);
+        }
+    }
+    for host in hosts {
+        for accel in &host.accelerators {
+            if accel.hotplug_state == "attached" {
+                let entry = by_kind.entry(accel.kind.clone()).or_insert(0);
+                *entry = entry.saturating_add(1);
+            }
+        }
+    }
+
+    (
+        fleet_max_gpus,
+        fleet_vram_total_mib,
+        fleet_vram_headroom_mib,
+        by_kind,
+    )
 }
 
 fn evaluate_inference_readiness(

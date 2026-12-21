@@ -53,9 +53,14 @@ impl crate::gateway::core::Service {
             .into_iter()
             .map(|machine| self.project_machine_entry(machine, &ctx))
             .collect();
+        let fleet_accelerators = summarize_fleet_accelerators(&ctx);
         Ok(crate::http::Response::new(
             200,
-            serde_json::json!({ "machines": machines }),
+            serde_json::json!({
+                "machines": machines,
+                "fleet_max_gpus": fleet_accelerators.fleet_max_gpus,
+                "fleet_accelerators": fleet_accelerators,
+            }),
         ))
     }
 
@@ -217,6 +222,16 @@ fn classify_observation_state(
     }
 }
 
+fn summarize_fleet_accelerators(ctx: &MachineContext<'_>) -> kiln_adapter_herdr::FleetGresSummary {
+    let Some(observations) = ctx.observations else {
+        return kiln_adapter_herdr::FleetGresSummary::default();
+    };
+    let pressures = observations
+        .values()
+        .filter_map(|row| row.pressure.as_ref());
+    crate::orchestrate::runner::helpers::constants::gres::summarize_observed_fleet_gres(pressures)
+}
+
 fn attach_machine_pressure(
     obj: &mut serde_json::Map<String, serde_json::Value>,
     reading: &kiln_adapter_herdr::HostPressure,
@@ -224,17 +239,53 @@ fn attach_machine_pressure(
 ) {
     let pressure_policy = explicit_pressure_policy();
     let is_fresh = reading.is_fresh(now_ms, pressure_policy.stale_after_ms);
+    let effective_gpu = reading.effective_gpu_permille();
+    let mut pressure_obj = serde_json::Map::new();
+    pressure_obj.insert(
+        "cpu_permille".to_owned(),
+        serde_json::json!(reading.cpu_permille),
+    );
+    pressure_obj.insert(
+        "memory_permille".to_owned(),
+        serde_json::json!(reading.memory_permille),
+    );
+    pressure_obj.insert("gpu_permille".to_owned(), serde_json::json!(effective_gpu));
+    pressure_obj.insert(
+        "observed_at_ms".to_owned(),
+        serde_json::json!(reading.observed_at_ms),
+    );
+    pressure_obj.insert("fresh".to_owned(), serde_json::json!(is_fresh));
+    pressure_obj.insert(
+        "overloaded".to_owned(),
+        serde_json::json!(is_fresh && reading.exceeds_ceiling(&pressure_policy)),
+    );
+    pressure_obj.insert(
+        "score_permille".to_owned(),
+        serde_json::json!(reading.composite_score_permille()),
+    );
+    if let Some(offer) = &reading.compute_offer
+        && offer.validate().is_ok()
+    {
+        pressure_obj.insert("compute_offer".to_owned(), serde_json::json!(offer));
+        obj.insert(
+            "accelerators".to_owned(),
+            serde_json::json!({
+                "schema": offer.schema,
+                "attached_count": offer.attached_accelerator_count(),
+                "gpu_count": offer.attached_compute_gpu_count(),
+                "vram_total_mib": offer.attached_vram_total_mib(),
+                "vram_used_mib": offer.attached_vram_used_mib(),
+                "vram_headroom_mib": offer.attached_vram_headroom_mib(),
+                "warm_model_count": offer.warm_model_digests.len(),
+                "kv_prefix_count": offer.kv_cache_prefixes.len(),
+                "peer_link_count": offer.peer_links.iter().filter(|link| link.is_spillover_eligible()).count(),
+                "devices": offer.accelerators,
+            }),
+        );
+    }
     obj.insert(
         "pressure".to_owned(),
-        serde_json::json!({
-            "cpu_permille": reading.cpu_permille,
-            "memory_permille": reading.memory_permille,
-            "gpu_permille": reading.gpu_permille,
-            "observed_at_ms": reading.observed_at_ms,
-            "fresh": is_fresh,
-            "overloaded": is_fresh && reading.exceeds_ceiling(&pressure_policy),
-            "score_permille": reading.composite_score_permille(),
-        }),
+        serde_json::Value::Object(pressure_obj),
     );
 }
 

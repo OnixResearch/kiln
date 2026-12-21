@@ -1493,6 +1493,11 @@ worker-down|batch*|0/0/16/16|32768|gpu:1|drain
             vram_total_mib: None,
             gtt_used_mib: None,
             gtt_total_mib: None,
+            accelerator_count: 0,
+            accelerators: Vec::new(),
+            warm_model_count: 0,
+            kv_cache_prefix_count: 0,
+            interconnect_peers: Vec::new(),
             active_vms: 0,
             cas_http_online: true,
             current_system_gen: None,
@@ -1513,6 +1518,11 @@ worker-down|batch*|0/0/16/16|32768|gpu:1|drain
             vram_total_mib: None,
             gtt_used_mib: None,
             gtt_total_mib: None,
+            accelerator_count: 0,
+            accelerators: Vec::new(),
+            warm_model_count: 0,
+            kv_cache_prefix_count: 0,
+            interconnect_peers: Vec::new(),
             active_vms: 0,
             cas_http_online: true,
             current_system_gen: None,
@@ -1533,6 +1543,11 @@ worker-down|batch*|0/0/16/16|32768|gpu:1|drain
             vram_total_mib: Some(2_048),
             gtt_used_mib: Some(325),
             gtt_total_mib: Some(30_956),
+            accelerator_count: 1,
+            accelerators: Vec::new(),
+            warm_model_count: 0,
+            kv_cache_prefix_count: 0,
+            interconnect_peers: Vec::new(),
             active_vms: 1,
             cas_http_online: true,
             current_system_gen: None,
@@ -1553,6 +1568,11 @@ worker-down|batch*|0/0/16/16|32768|gpu:1|drain
             vram_total_mib: Some(24_576),
             gtt_used_mib: None,
             gtt_total_mib: None,
+            accelerator_count: 0,
+            accelerators: Vec::new(),
+            warm_model_count: 0,
+            kv_cache_prefix_count: 0,
+            interconnect_peers: Vec::new(),
             active_vms: 0,
             cas_http_online: false,
             current_system_gen: None,
@@ -1683,6 +1703,11 @@ fn offload_recommendation_handles_ok_advisory_urgent_and_no_idle_target() {
             vram_total_mib: None,
             gtt_used_mib: None,
             gtt_total_mib: None,
+            accelerator_count: 0,
+            accelerators: Vec::new(),
+            warm_model_count: 0,
+            kv_cache_prefix_count: 0,
+            interconnect_peers: Vec::new(),
             active_vms: 0,
             cas_http_online: true,
             current_system_gen: None,
@@ -1946,5 +1971,222 @@ node 1 status=completed cached=true
             .is_some_and(|r| r.nodes.is_empty())
     );
     let _unused_types: (Option<AiSubscriptionSummary>, Option<SlurmNodeRecord>) = (None, None);
+    Ok(())
+}
+
+#[test]
+fn pulse_snapshot_projects_molten_compute_offer_v1_and_real_fleet_max_gpus() -> Result<(), String> {
+    let observed_at_ms = 1_796_700_000_000_u64;
+    let model_hash = format!("blake3:{}", "d".repeat(64));
+    let machines = json!({
+        "machines": [
+            {
+                "machine": "aspen2",
+                "health": "available",
+                "state": "reporting",
+                "draining": false,
+                "sessions": 1,
+                "pressure": {
+                    "cpu_permille": 150,
+                    "memory_permille": 250,
+                    "compute_offer": {
+                        "schema": "molten.compute.offer.v1",
+                        "host_id": "aspen2",
+                        "revision": 2,
+                        "topology_generation": 1,
+                        "observed_at_ms": observed_at_ms,
+                        "accelerators": [
+                            {
+                                "device_id": "rocm0",
+                                "kind": "amd_rocm_gpu",
+                                "label": "Radeon 8060S",
+                                "vram_total_mib": 49152,
+                                "vram_used_mib": 4096,
+                                "compute_util_permille": 120,
+                                "unified_memory_pool": true,
+                                "hotplug_state": "attached",
+                                "generation_epoch": 1
+                            },
+                            {
+                                "device_id": "xdna0",
+                                "kind": "amd_xdna_npu",
+                                "label": "AMD XDNA 2 NPU",
+                                "vram_total_mib": 8192,
+                                "vram_used_mib": 0,
+                                "compute_util_permille": 50,
+                                "unified_memory_pool": true,
+                                "hotplug_state": "attached",
+                                "generation_epoch": 1
+                            }
+                        ],
+                        "warm_model_digests": [model_hash],
+                        "kv_cache_prefixes": ["kiln:embed-v1"],
+                        "peer_links": [
+                            {
+                                "peer_host": "aspen3",
+                                "transport": "thunderbolt",
+                                "mtu_bytes": 9000,
+                                "bandwidth_gbps": 80,
+                                "healthy": true
+                            }
+                        ]
+                    }
+                }
+            },
+            {
+                "machine": "aspen3",
+                "health": "available",
+                "state": "reporting",
+                "draining": false,
+                "sessions": 2,
+                "pressure": {
+                    "cpu_permille": 200,
+                    "memory_permille": 300,
+                    "compute_offer": {
+                        "schema": "molten.compute.offer.v1",
+                        "host_id": "aspen3",
+                        "revision": 5,
+                        "topology_generation": 3,
+                        "observed_at_ms": observed_at_ms,
+                        "accelerators": [
+                            {
+                                "device_id": "rocm0",
+                                "kind": "amd_rocm_gpu",
+                                "label": "Radeon 8060S",
+                                "vram_total_mib": 102400,
+                                "vram_used_mib": 16384,
+                                "compute_util_permille": 220,
+                                "unified_memory_pool": true,
+                                "hotplug_state": "attached",
+                                "generation_epoch": 1
+                            },
+                            {
+                                "device_id": "usb4-rtx5080",
+                                "kind": "nvidia_cuda_gpu",
+                                "label": "RTX 5080 eGPU",
+                                "vram_total_mib": 16384,
+                                "vram_used_mib": 0,
+                                "compute_util_permille": 0,
+                                "unified_memory_pool": false,
+                                "hotplug_state": "detached",
+                                "generation_epoch": 2
+                            }
+                        ],
+                        "warm_model_digests": [],
+                        "kv_cache_prefixes": [],
+                        "peer_links": []
+                    }
+                }
+            },
+            {
+                "machine": "britton-desktop",
+                "health": "available",
+                "state": "reporting",
+                "draining": false,
+                "sessions": 1,
+                "pressure": {
+                    "cpu_permille": 100,
+                    "memory_permille": 200,
+                    "compute_offer": {
+                        "schema": "molten.compute.offer.v1",
+                        "host_id": "britton-desktop",
+                        "revision": 1,
+                        "topology_generation": 1,
+                        "observed_at_ms": observed_at_ms,
+                        "accelerators": [
+                            {
+                                "device_id": "tt-p150a-0",
+                                "kind": "tenstorrent_blackhole",
+                                "label": "Tenstorrent Blackhole P150a",
+                                "vram_total_mib": 32768,
+                                "vram_used_mib": 4096,
+                                "compute_util_permille": 300,
+                                "unified_memory_pool": false,
+                                "hotplug_state": "attached",
+                                "generation_epoch": 1
+                            },
+                            {
+                                "device_id": "tt-p150a-1",
+                                "kind": "tenstorrent_blackhole",
+                                "label": "Tenstorrent Blackhole P150a",
+                                "vram_total_mib": 32768,
+                                "vram_used_mib": 0,
+                                "compute_util_permille": 100,
+                                "unified_memory_pool": false,
+                                "hotplug_state": "attached",
+                                "generation_epoch": 1
+                            }
+                        ],
+                        "warm_model_digests": [],
+                        "kv_cache_prefixes": [],
+                        "peer_links": []
+                    }
+                }
+            }
+        ]
+    });
+
+    let snap = build_pulse_snapshot(PulseInputs {
+        observed_at_ms,
+        claims_json: None,
+        machines_json: Some(&machines),
+        cas_online_by_host: &BTreeMap::new(),
+        local: &LocalHostTelemetry::default(),
+        swarm_news: Vec::new(),
+        deploy_receipts: Vec::new(),
+        lattice_runs: Vec::new(),
+        ai_subscriptions: Vec::new(),
+        slurm_nodes: Vec::new(),
+    });
+
+    // Live fleet_max_gpus = 2 (aspen2 ROCm+XDNA) + 1 (aspen3 ROCm; detached RTX 5080 excluded) + 2 (desktop Blackhole) = 5.
+    assert_eq!(snap.fleet_max_gpus, 5);
+    assert_eq!(
+        snap.fleet_accelerators_by_kind.get("amd_rocm_gpu"),
+        Some(&2)
+    );
+    assert_eq!(
+        snap.fleet_accelerators_by_kind.get("amd_xdna_npu"),
+        Some(&1)
+    );
+    assert_eq!(
+        snap.fleet_accelerators_by_kind.get("tenstorrent_blackhole"),
+        Some(&2)
+    );
+    assert_eq!(
+        snap.fleet_accelerators_by_kind.get("nvidia_cuda_gpu"),
+        None,
+        "detached hot-plug RTX 5080 must not count toward live attached GPUs"
+    );
+
+    let aspen2_cap = snap
+        .compute_capacity
+        .iter()
+        .find(|c| c.host == "aspen2")
+        .ok_or_else(|| "missing aspen2 capacity".to_owned())?;
+    assert_eq!(aspen2_cap.accelerator_count, 2);
+    assert_eq!(aspen2_cap.gpu_mem_total_mib, Some(57_344));
+    assert_eq!(aspen2_cap.vram_headroom_mib, Some(53_248));
+    assert_eq!(aspen2_cap.warm_model_count, 1);
+    assert_eq!(aspen2_cap.rdma_tb_peers, vec!["aspen3".to_owned()]);
+    assert!(aspen2_cap.inference_ready);
+    assert!(aspen2_cap.training_ready);
+
+    let desktop_cap = snap
+        .compute_capacity
+        .iter()
+        .find(|c| c.host == "britton-desktop")
+        .ok_or_else(|| "missing desktop capacity".to_owned())?;
+    assert_eq!(desktop_cap.accelerator_count, 2);
+    assert_eq!(desktop_cap.gpu_mem_total_mib, Some(65_536));
+    assert_eq!(desktop_cap.vram_headroom_mib, Some(61_440));
+    assert!(
+        desktop_cap
+            .gpu_label
+            .as_deref()
+            .is_some_and(|l| l.contains("2x Tenstorrent Blackhole P150a"))
+    );
+    assert_eq!(snap.fleet_vram_total_mib, 57_344 + 102_400 + 65_536);
+    assert_eq!(snap.fleet_vram_headroom_mib, 53_248 + 86_016 + 61_440);
     Ok(())
 }

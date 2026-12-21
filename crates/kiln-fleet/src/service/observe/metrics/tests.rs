@@ -16,6 +16,7 @@ GPU\n\
             memory_permille: 500,
             gpu_permille: Some(500),
             observed_at_ms: 55_000,
+            compute_offer: None,
         })
     );
 
@@ -32,6 +33,7 @@ GPU\n";
             memory_permille: 250,
             gpu_permille: None,
             observed_at_ms: 55_000,
+            compute_offer: None,
         })
     );
 }
@@ -57,6 +59,7 @@ fn pressure_cache_enforces_bounded_lru_capacity_and_ttl() -> Result<(), String> 
         memory_permille: 400,
         gpu_permille: None,
         observed_at_ms,
+        compute_offer: None,
     };
 
     assert!(cache.insert("aspen1".to_owned(), sample(10_000)));
@@ -94,6 +97,7 @@ fn projects_host_pressure_to_host_control_observation_and_rejects_invalid() -> R
         memory_permille: 400,
         gpu_permille: Some(150),
         observed_at_ms: 42_000,
+        compute_offer: None,
     };
     let obs = super::project_host_control_observation("aspen3", &healthy)
         .map_err(|error| format!("projection failed: {error:?}"))?;
@@ -121,6 +125,7 @@ fn projects_host_pressure_to_host_control_observation_and_rejects_invalid() -> R
         memory_permille: 300,
         gpu_permille: None,
         observed_at_ms: 43_000,
+        compute_offer: None,
     };
     let contended_obs = super::project_host_control_observation("aspen1", &contended)
         .map_err(|error| format!("contended projection failed: {error:?}"))?;
@@ -143,7 +148,85 @@ fn projects_host_pressure_to_host_control_observation_and_rejects_invalid() -> R
         memory_permille: 100,
         gpu_permille: None,
         observed_at_ms: 44_000,
+        compute_offer: None,
     };
     assert!(super::project_host_control_observation("aspen3", &bad_pressure).is_err());
+    Ok(())
+}
+
+#[test]
+fn parses_compute_offer_v1_in_combined_probe_and_projects_gres_observation() -> Result<(), String> {
+    let offer_json = serde_json::json!({
+        "schema": "molten.compute.offer.v1",
+        "host_id": "aspen3",
+        "revision": 4,
+        "topology_generation": 2,
+        "observed_at_ms": 60_000,
+        "accelerators": [
+            {
+                "device_id": "rocm0",
+                "kind": "amd_rocm_gpu",
+                "label": "Radeon 8060S",
+                "vram_total_mib": 102400,
+                "vram_used_mib": 20480,
+                "compute_util_permille": 250,
+                "unified_memory_pool": true,
+                "hotplug_state": "attached",
+                "generation_epoch": 1
+            },
+            {
+                "device_id": "usb4-rtx5080",
+                "kind": "nvidia_cuda_gpu",
+                "label": "RTX 5080 eGPU",
+                "vram_total_mib": 16384,
+                "vram_used_mib": 8192,
+                "compute_util_permille": 600,
+                "unified_memory_pool": false,
+                "hotplug_state": "attached",
+                "generation_epoch": 3
+            }
+        ],
+        "warm_model_digests": [format!("blake3:{}", "c".repeat(64))],
+        "kv_cache_prefixes": ["qwen3:sys"],
+        "peer_links": [
+            {
+                "peer_host": "aspen1",
+                "transport": "thunderbolt",
+                "mtu_bytes": 9000,
+                "bandwidth_gbps": 80,
+                "healthy": true
+            }
+        ]
+    });
+    let combined = format!(
+        "CPUS:32\nLOADAVG:4.00 3.00 2.00\nMEMINFO\nMemTotal: 104857600 kB\nMemAvailable: 78643200 kB\nGPU\nCOMPUTE_OFFER\n{offer_json}\n"
+    );
+    let parsed = super::parse_combined_probe_output(&combined, 60_000)?;
+    assert_eq!(parsed.cpu_permille, 125);
+    assert_eq!(parsed.memory_permille, 250);
+    // Derived cleanly from attached compute accelerators (RTX 5080 at 600 permille).
+    assert_eq!(parsed.gpu_permille, Some(600));
+    assert_eq!(parsed.effective_gpu_permille(), Some(600));
+    let offer = parsed
+        .compute_offer
+        .as_ref()
+        .ok_or_else(|| "expected embedded compute_offer".to_owned())?;
+    assert_eq!(offer.attached_compute_gpu_count(), 2);
+    assert_eq!(offer.attached_vram_headroom_mib(), 90_112);
+
+    let obs = super::project_host_control_observation("aspen3", &parsed)
+        .map_err(|error| format!("gres projection failed: {error:?}"))?;
+    assert_eq!(
+        obs.output.visible_text(),
+        "cpu_permille=125 memory_permille=250 gpu_permille=600 observed_at_ms=60000 gres_gpus=2 gres_vram_headroom_mib=90112"
+    );
+    assert_eq!(
+        obs.resource.status(),
+        Some(host_control_core::HostSemanticStatus::Running)
+    );
+
+    // Negative: malformed COMPUTE_OFFER fails closed.
+    let bad_offer = "CPUS:8\nLOADAVG:1.0\nMEMINFO\nMemTotal: 1000 kB\nMemAvailable: 500 kB\nGPU\nCOMPUTE_OFFER\n{\"schema\":\"bad\"}\n";
+    assert!(super::parse_combined_probe_output(bad_offer, 60_000).is_err());
     Ok(())
 }
