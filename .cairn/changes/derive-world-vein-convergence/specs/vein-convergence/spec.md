@@ -21,3 +21,9 @@ r[derive.w6.fleet_mneme_convergence] Cross-repo `FleetLeafIndex` convergence MUS
 ### Requirement: Replay Train enforces a monotonic Lyapunov ratchet with bisection-proved rollback
 
 r[derive.w6.lyapunov_bisect] Every trunk merge MUST satisfy Vein's monotonic duplication/drift ratchet (`RATCHET_STATUS=MONOTONIC`), and partial multi-hunk verification failures MUST be isolated via `VeinEditsAndScanner.lean` bisection rollback.
+
+#### Scenario: Regression fails closed under monotonic Lyapunov ratchet
+
+- GIVEN a candidate batch that increases duplication or introduces strictly-weaker semantic drift
+- WHEN the Replay Train evaluates Vein's monotonic ratchet
+- THEN the batch fails closed and triggers bisection rollback without advancing the trunk

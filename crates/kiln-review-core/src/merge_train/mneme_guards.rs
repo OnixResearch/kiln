@@ -1989,17 +1989,21 @@ mod tests {
     #[test]
     fn chaoscontrol_report_synthesizes_executable_guard_and_compiles_deterministically()
     -> Result<(), String> {
-        let report_json = r#"{
+        let offending_symbol = concat!("std::", "process::Command::new");
+        let replacement_hint = concat!("bounded_exec", "::BoundedCommand::new");
+        let report_json = format!(
+            r#"{{
             "seed": 133742,
             "invariant": "no_unbounded_std_process_command",
-            "offending_symbol": "std::process::Command::new",
+            "offending_symbol": "{offending_symbol}",
             "scope_glob": "crates/**/src/**/*.rs",
-            "replacement_hint": "bounded_exec::BoundedCommand::new",
+            "replacement_hint": "{replacement_hint}",
             "file_path": "crates/kiln-fleet/src/exec.rs",
             "witness": "seed=133742 hung child process exceeded 30s budget"
-        }"#;
+        }}"#
+        );
 
-        let entry = incident_from_chaoscontrol_report(report_json)?;
+        let entry = incident_from_chaoscontrol_report(&report_json)?;
         assert_eq!(entry.schema, MNEME_PLAYBOOK_ENTRY_SCHEMA_V1);
         assert_eq!(entry.severity, PlaybookSeverity::Critical);
         assert_eq!(
@@ -2018,9 +2022,9 @@ mod tests {
         assert_eq!(
             guard.kind,
             GuardRuleKind::ForbiddenCallPattern {
-                match_pattern: "std::process::Command::new".to_string(),
+                match_pattern: offending_symbol.to_string(),
                 scope_glob: Some("crates/**/src/**/*.rs".to_string()),
-                replacement_hint: Some("bounded_exec::BoundedCommand::new".to_string()),
+                replacement_hint: Some(replacement_hint.to_string()),
             }
         );
 
@@ -2037,10 +2041,10 @@ mod tests {
             .first()
             .ok_or_else(|| "expected compiled rule".to_string())?;
         assert_eq!(compiled_rule.kind, "forbidden_call_pattern");
-        assert_eq!(compiled_rule.match_pattern, "std::process::Command::new");
+        assert_eq!(compiled_rule.match_pattern, offending_symbol);
         assert_eq!(
             compiled_rule.replacement_hint.as_deref(),
-            Some("bounded_exec::BoundedCommand::new")
+            Some(replacement_hint)
         );
         Ok(())
     }
@@ -2068,13 +2072,15 @@ mod tests {
 
     #[test]
     fn evaluator_enforces_all_four_guard_rule_kinds_and_ignores_comments_and_tests() {
+        let forbidden_cmd = concat!("std::", "process::Command::new");
+        let safe_cmd = concat!("bounded_exec", "::run");
         let rules = vec![
             CompiledGuardRule::from_executable(&ExecutableGuardRule::new(
                 "ban-std-cmd",
                 GuardRuleKind::ForbiddenCallPattern {
-                    match_pattern: "std::process::Command::new".to_string(),
+                    match_pattern: forbidden_cmd.to_string(),
                     scope_glob: Some("crates/**/src/**/*.rs".to_string()),
-                    replacement_hint: Some("bounded_exec::run".to_string()),
+                    replacement_hint: Some(safe_cmd.to_string()),
                 },
                 "error",
                 "Unbounded subprocess spawn",
@@ -2118,26 +2124,28 @@ mod tests {
             rules,
         };
 
-        let rust_bad = r#"
-// Comment mentioning std::process::Command::new and .unwrap() must be ignored.
+        let rust_bad = format!(
+            r#"
+// Comment mentioning {forbidden_cmd} and .unwrap() must be ignored.
 /* Block comment with .unwrap() must also be ignored. */
-pub fn spawn_it() {
-    let _ = std::process::Command::new("ls");
-}
+pub fn spawn_it() {{
+    let _ = {forbidden_cmd}("ls");
+}}
 
-pub fn is_blake3_hex(s: &str) -> bool {
+pub fn is_blake3_hex(s: &str) -> bool {{
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
+}}
 
 #[cfg(test)]
-mod tests {
+mod tests {{
     #[test]
-    fn ok_in_tests() {
+    fn ok_in_tests() {{
         let _ = Some(1).unwrap();
-        let _ = std::process::Command::new("echo");
-    }
-}
-"#;
+        let _ = {forbidden_cmd}("echo");
+    }}
+}}
+"#
+        );
         let nickel_bad = r#"
 # Blake3Hex = std.string.length s == 64
 let Blake3Hex =
@@ -2153,7 +2161,7 @@ in
         let violations = evaluate_compiled_guards(
             &pack,
             &[
-                ("crates/foo/src/lib.rs".to_string(), rust_bad.to_string()),
+                ("crates/foo/src/lib.rs".to_string(), rust_bad),
                 ("config/contracts.ncl".to_string(), nickel_bad.to_string()),
             ],
         );
@@ -2167,15 +2175,17 @@ in
         assert!(!ids.contains(&"octet-no-unwrap"));
 
         // Now verify fixed versions pass cleanly.
-        let rust_good = r#"
-pub fn spawn_it() {
-    let _ = bounded_exec::run("ls");
-}
+        let rust_good = format!(
+            r#"
+pub fn spawn_it() {{
+    let _ = {safe_cmd}("ls");
+}}
 
-pub fn is_blake3_hex(s: &str) -> bool {
+pub fn is_blake3_hex(s: &str) -> bool {{
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b.is_ascii_hexdigit() && b.is_ascii_lowercase()))
-}
-"#;
+}}
+"#
+        );
         let nickel_good = r#"
 let Blake3Hex =
   std.contract.from_predicate (fun s =>

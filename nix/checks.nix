@@ -113,6 +113,20 @@ eachSystem (
     boundaries = package;
     runtime-independence = package;
 
+    # Executable repository invariants and contract conformance suite.
+    conformance = buildWorkspacePackage {
+      pname = "kiln-conformance";
+      buildPhase = ''
+        runHook preBuild
+        cargo test --locked -p kiln-conformance --offline
+        runHook postBuild
+      '';
+      doCheck = false;
+      installPhase = ''
+        touch "$out"
+      '';
+    };
+
     # Wrapper PATH hygiene ratchet: onix-deploy and onix-worktree-gc must append
     # (--suffix) their pinned tool closures so the host's nix/git/ssh always win.
     # A `--prefix PATH` regression (pinned pkgs.nix 2.34 shadowing host nix 2.36

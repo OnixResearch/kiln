@@ -232,32 +232,32 @@ fn learn_swarm_message_ids(
             message_id: Some(message_id.clone()),
         };
         let op = crate::gateway::core::mux::dispatch_op::InternalDispatchOp::FleetClaim {
-            command: crate::gateway::core::mux::dispatch_op::WireDispatchClaimCommand::MirrorObserved {
-                identity: identity.clone(),
-                release,
-                status: status.clone(),
-            },
+            command:
+                crate::gateway::core::mux::dispatch_op::WireDispatchClaimCommand::MirrorObserved {
+                    identity: identity.clone(),
+                    release,
+                    status: status.clone(),
+                },
             coordinator: coordinator.to_owned(),
             foreign: Vec::new(),
         };
-        let observed = match service
-            .replicate_dispatch_op::<kiln_fleet_core::ClaimOutcome>(&op, now_ms)
-        {
-            Ok(Some(_)) => Ok(()),
-            Ok(None) => store
-                .fleet_claim(
-                    kiln_fleet_core::ClaimCommand::MirrorObserved {
-                        identity: identity.clone(),
-                        release,
-                        status,
-                    },
-                    now_ms,
-                    coordinator,
-                    &[],
-                )
-                .map(|_| ()),
-            Err(error) => Err(error),
-        };
+        let observed =
+            match service.replicate_dispatch_op::<kiln_fleet_core::ClaimOutcome>(&op, now_ms) {
+                Ok(Some(_)) => Ok(()),
+                Ok(None) => store
+                    .fleet_claim(
+                        kiln_fleet_core::ClaimCommand::MirrorObserved {
+                            identity: identity.clone(),
+                            release,
+                            status,
+                        },
+                        now_ms,
+                        coordinator,
+                        &[],
+                    )
+                    .map(|_| ()),
+                Err(error) => Err(error),
+            };
         match observed {
             Ok(_) => {
                 mutated = true;

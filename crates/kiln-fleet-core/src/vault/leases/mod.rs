@@ -44,6 +44,8 @@ pub const MAX_WHOLE_REPO_RENEWALS: u32 = 1;
 pub const MIN_TOUCHED_UNITS_FOR_WHOLE_RENEW: usize = 3;
 /// Grace period before a registered waiter triggers an automatic carve on a whole-repository claim.
 pub const AUTO_CARVE_GRACE_MS: u64 = 5 * MS_PER_MINUTE;
+/// Explicit grace window after grant before untouched units of a whole-repository claim may be carved.
+pub const CARVE_GRACE_MS: u64 = AUTO_CARVE_GRACE_MS;
 /// Maximum scopes (primary plus `extra_scopes`) under one atomic claim set.
 pub const MAX_SCOPES_PER_CLAIM: usize = 32;
 /// Maximum observed touched paths retained on one claim.

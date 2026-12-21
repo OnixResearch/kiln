@@ -245,3 +245,512 @@ fn subprocess_driver_rejects_invalid_host_and_unconfigured_cleanup() {
         kiln_fleet_core::reconciler::plan_drift_reconcile(&inputs, &[], &policy, super::NOW_MS);
     assert!(plan.actions.is_empty());
 }
+
+struct ClaimInspectDriver {
+    fail_deploy: bool,
+    seen: std::sync::Mutex<Vec<(String, Option<String>, Option<u64>)>>,
+}
+
+impl ClaimInspectDriver {
+    fn new(fail_deploy: bool) -> Self {
+        Self {
+            fail_deploy,
+            seen: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl DeployDriver for ClaimInspectDriver {
+    fn run_deploy(&self, _host: &str, _target_rev: &str) -> Result<(), String> {
+        if self.fail_deploy {
+            Err("simulated deploy failure".to_owned())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn run_deploy_with_claim(
+        &self,
+        host: &str,
+        target_rev: &str,
+        claim_id: Option<&str>,
+        claim_fence: Option<u64>,
+    ) -> Result<(), String> {
+        if let Ok(mut guard) = self.seen.lock() {
+            guard.push((
+                format!("{host}:{target_rev}"),
+                claim_id.map(str::to_owned),
+                claim_fence,
+            ));
+        }
+        self.run_deploy(host, target_rev)
+    }
+
+    fn cleanup_finalizer(&self, _key: &str, _kind: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn reconciler_passes_claim_metadata_and_releases_claim_on_both_success_and_failure()
+-> super::TestResult {
+    // 1. Deploy success releases the `<machine> system` claim deterministically.
+    {
+        let (_dir, mut store) = super::open_test_store()?;
+        let driver = std::sync::Arc::new(ClaimInspectDriver::new(false));
+        let mut executor = super::super::ReconcileExecutor::new(
+            super::COORDINATOR,
+            std::sync::Arc::clone(&driver) as std::sync::Arc<_>,
+        );
+        seed_host_a(&mut store)?;
+        verify_acquire_claim(&mut executor, &mut store)?;
+        assert_eq!(
+            store.fleet_state()?.claims.live(super::NOW_MS + 15).count(),
+            1
+        );
+        let rv = store.fleet_head_rv()?;
+        let deploy_plan = kiln_fleet_core::reconciler::DriftReconcilePlan {
+            actions: vec![
+                kiln_fleet_core::reconciler::DriftReconcileAction::RunDeploy {
+                    machine: super::HOST_A.to_owned(),
+                    target_rev: "rev-2".to_owned(),
+                    target_flake_ref: "github:onix/onix-core/rev-2".to_owned(),
+                    spec_generation: 1,
+                },
+            ],
+            ..super::empty_drift_plan()
+        };
+        let report = super::execute_drift_plan(
+            &mut executor,
+            &mut store,
+            rv,
+            &deploy_plan,
+            super::NOW_MS + 20,
+        );
+        assert!(matches!(
+            report.drift_results.first().map(|r| &r.outcome),
+            Some(super::super::ActionExecutionOutcome::Executed { .. })
+        ));
+        assert_eq!(
+            store.fleet_state()?.claims.live(super::NOW_MS + 25).count(),
+            0,
+            "deploy claim MUST be released after successful deploy"
+        );
+        let seen = driver.seen.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(seen.len(), 1);
+        assert!(
+            seen[0].1.is_some(),
+            "KILN_DEPLOY_CLAIM_ID must be forwarded"
+        );
+        assert!(seen[0].2.is_some(), "KILN_DEPLOY_FENCE must be forwarded");
+    }
+
+    // 2. Deploy failure ALSO releases the `<machine> system` claim deterministically!
+    {
+        let (_dir, mut store) = super::open_test_store()?;
+        let driver = std::sync::Arc::new(ClaimInspectDriver::new(true));
+        let mut executor = super::super::ReconcileExecutor::new(
+            super::COORDINATOR,
+            std::sync::Arc::clone(&driver) as std::sync::Arc<_>,
+        );
+        seed_host_a(&mut store)?;
+        verify_acquire_claim(&mut executor, &mut store)?;
+        assert_eq!(
+            store.fleet_state()?.claims.live(super::NOW_MS + 15).count(),
+            1
+        );
+        let rv = store.fleet_head_rv()?;
+        let deploy_plan = kiln_fleet_core::reconciler::DriftReconcilePlan {
+            actions: vec![
+                kiln_fleet_core::reconciler::DriftReconcileAction::RunDeploy {
+                    machine: super::HOST_A.to_owned(),
+                    target_rev: "rev-2".to_owned(),
+                    target_flake_ref: "github:onix/onix-core/rev-2".to_owned(),
+                    spec_generation: 1,
+                },
+            ],
+            ..super::empty_drift_plan()
+        };
+        let report = super::execute_drift_plan(
+            &mut executor,
+            &mut store,
+            rv,
+            &deploy_plan,
+            super::NOW_MS + 20,
+        );
+        assert!(matches!(
+            report.drift_results.first().map(|r| &r.outcome),
+            Some(super::super::ActionExecutionOutcome::Failed { .. })
+        ));
+        assert_eq!(
+            store.fleet_state()?.claims.live(super::NOW_MS + 25).count(),
+            0,
+            "deploy claim MUST be released even when deploy fails"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn subprocess_deploy_driver_propagates_safe_runtime_env_and_claim_vars() {
+    let collected = super::super::spawn::collect_runtime_env_from(|key| match key {
+        "PATH" => Some(std::ffi::OsString::from(
+            "/run/current-system/sw/bin:/usr/bin",
+        )),
+        "HOME" => Some(std::ffi::OsString::from("/home/kiln")),
+        "SSH_AUTH_SOCK" => Some(std::ffi::OsString::from("/run/user/1000/ssh-agent")),
+        "SECRET_TOKEN" => Some(std::ffi::OsString::from("must-never-leak")),
+        _ => None,
+    });
+    assert!(
+        collected
+            .iter()
+            .any(|(k, v)| k == "PATH" && v == "/run/current-system/sw/bin:/usr/bin")
+    );
+    assert!(
+        collected
+            .iter()
+            .any(|(k, v)| k == "HOME" && v == "/home/kiln")
+    );
+    assert!(
+        collected
+            .iter()
+            .any(|(k, v)| k == "SSH_AUTH_SOCK" && v == "/run/user/1000/ssh-agent")
+    );
+    assert!(!collected.iter().any(|(k, _)| k == "SECRET_TOKEN"));
+
+    // Fallback PATH when ambient PATH is missing.
+    let fallback = super::super::spawn::collect_runtime_env_from(|_| None);
+    assert!(
+        fallback
+            .iter()
+            .any(|(k, v)| k == "PATH" && v.to_string_lossy().contains("/run/current-system/sw/bin"))
+    );
+
+    let driver = super::super::SubprocessDeployDriver::new(
+        std::path::PathBuf::from("/run/current-system/sw/bin/onix-deploy"),
+        std::path::PathBuf::from("/srv/onix-core"),
+    )
+    .with_env("HOME", "/home/kiln")
+    .with_env("SSH_AUTH_SOCK", "/run/user/1000/ssh-agent");
+    let env = driver.deploy_env_entries("rev-abc123", Some("claim-42"), Some(9));
+    assert!(env.iter().any(|(k, _)| k == "PATH"));
+    assert!(env.iter().any(|(k, v)| k == "HOME" && v == "/home/kiln"));
+    assert!(
+        env.iter()
+            .any(|(k, v)| k == "SSH_AUTH_SOCK" && v == "/run/user/1000/ssh-agent")
+    );
+    assert!(
+        env.iter()
+            .any(|(k, v)| k == "KILN_TARGET_REV" && v == "rev-abc123")
+    );
+    assert!(
+        env.iter()
+            .any(|(k, v)| k == "KILN_DEPLOY_CLAIM_ID" && v == "claim-42")
+    );
+    assert!(
+        env.iter()
+            .any(|(k, v)| k == "KILN_DEPLOY_FENCE" && v == "9")
+    );
+}
+
+struct ClusterTestNode {
+    service: std::sync::Arc<crate::api::Service>,
+    cluster: std::sync::Arc<crate::orchestrate::plane::cluster::ClusterCoordinator>,
+    store: kiln_implementer::Implementer,
+}
+
+fn spawn_three_node_cluster(root: &std::path::Path) -> Result<Vec<ClusterTestNode>, String> {
+    let ids = ["node-a", "node-b", "node-c"];
+    let mut listeners = Vec::with_capacity(ids.len());
+    let mut addrs = Vec::with_capacity(ids.len());
+    for _ in &ids {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|err| err.to_string())?;
+        let addr = listener.local_addr().map_err(|err| err.to_string())?;
+        listeners.push(listener);
+        addrs.push(addr);
+    }
+    let key = crate::orchestrate::plane::cluster::ClusterKey::derive(
+        b"converge-cluster-reconcile-test-secret",
+    )
+    .map_err(|err| format!("derive cluster key: {err}"))?;
+    let enrollment = kiln_impl_core::Enrollment {
+        repositories: std::collections::BTreeSet::from(["onixresearch/kiln".to_owned()]),
+        actors: std::collections::BTreeSet::from(["operator".to_owned()]),
+    };
+
+    let mut nodes = Vec::with_capacity(ids.len());
+    for (idx, (node_id, listener)) in ids.into_iter().zip(listeners).enumerate() {
+        let dir = root.join(node_id);
+        std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+        std::fs::write(
+            dir.join("enrollment.json"),
+            serde_json::to_vec(&enrollment).map_err(|err| err.to_string())?,
+        )
+        .map_err(|err| err.to_string())?;
+        let db_path = dir.join("implementer.sqlite");
+        let cfg_json = serde_json::json!({
+            "schema": "kiln.fleet.v1",
+            "machine": super::COORDINATOR,
+            "listen": ["127.0.0.1:0"],
+            "peers": {},
+            "operators": [super::COORDINATOR],
+            "tailscale": "/run/current-system/sw/bin/tailscale",
+            "implementer": {
+                "database": db_path,
+                "enrollment": dir.join("enrollment.json"),
+            },
+            "inventory": dir.join("inventory.json"),
+            "swarm": null,
+            "capture": null,
+            "policy": {},
+            "dispatch": { "enabled": false, "kinds": [] },
+            "authority_operator": super::COORDINATOR,
+        });
+        let parsed = crate::config::FleetConfig::from_json(
+            &serde_json::to_vec(&cfg_json).map_err(|err| err.to_string())?,
+        )?;
+        let service = std::sync::Arc::new(crate::api::Service::new(parsed)?);
+        let mut peers = std::collections::BTreeMap::new();
+        for (peer_idx, peer_id) in ids.iter().enumerate() {
+            if peer_idx != idx {
+                peers.insert((*peer_id).to_owned(), addrs[peer_idx]);
+            }
+        }
+        let settings = crate::orchestrate::plane::cluster::ClusterSettings::new(
+            node_id,
+            addrs[idx],
+            peers,
+            key.clone(),
+        )
+        .with_listener(listener)
+        .with_state_dir(dir.join("raft-state"))
+        .with_bootstrap(idx == 0);
+        let cluster = std::sync::Arc::new(
+            crate::orchestrate::plane::cluster::ClusterCoordinator::start_with_snapshotter(
+                settings,
+                service.replica_applier(),
+                service.replica_snapshotter(),
+            )
+            .map_err(|err| format!("start cluster coordinator {node_id}: {err}"))?,
+        );
+        service.attach_cluster(std::sync::Arc::clone(&cluster));
+        let store = kiln_implementer::Implementer::open_with_local_operator(
+            &db_path,
+            enrollment.clone(),
+            super::COORDINATOR,
+        )?;
+        nodes.push(ClusterTestNode {
+            service,
+            cluster,
+            store,
+        });
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !nodes.iter().any(|n| n.service.is_commit_authority())
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if !nodes.iter().any(|n| n.service.is_commit_authority()) {
+        for node in &nodes {
+            let _ = node.cluster.shutdown();
+        }
+        return Err("3-node cluster did not elect a Raft leader in time".to_owned());
+    }
+    Ok(nodes)
+}
+
+#[test]
+fn cluster_mode_reconciler_replicates_pause_resume_and_deploy_claim_and_refuses_follower()
+-> super::TestResult {
+    let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let mut nodes = spawn_three_node_cluster(dir.path())?;
+    let empty_fin = super::empty_finalizer_plan();
+
+    let result: super::TestResult = (|| {
+        let leader_idx = nodes
+            .iter()
+            .position(|n| n.service.is_commit_authority())
+            .ok_or("expected elected Raft leader")?;
+        let follower_idx = nodes
+            .iter()
+            .position(|n| !n.service.is_commit_authority())
+            .ok_or("expected Raft follower")?;
+
+        // 1. Raft leader replicates AcquireDeployClaim, PauseHost (PauseBody), RunDeploy (claim release),
+        //    and ResumeHost (ResumeBody) through real Service JSON deserialization without HTTP 400!
+        {
+            let leader = &mut nodes[leader_idx];
+            seed_host_a(&mut leader.store)?;
+
+            let driver = std::sync::Arc::new(ClaimInspectDriver::new(false));
+            let mut executor = super::super::ReconcileExecutor::new(
+                super::COORDINATOR,
+                std::sync::Arc::clone(&driver) as std::sync::Arc<_>,
+            );
+
+            let rv = leader.store.fleet_head_rv()?;
+            let plan = kiln_fleet_core::reconciler::DriftReconcilePlan {
+                actions: vec![
+                    kiln_fleet_core::reconciler::DriftReconcileAction::AcquireDeployClaim {
+                        machine: super::HOST_A.to_owned(),
+                        target_rev: "rev-2".to_owned(),
+                        spec_generation: 1,
+                    },
+                    kiln_fleet_core::reconciler::DriftReconcileAction::PauseHost {
+                        machine: super::HOST_A.to_owned(),
+                        reason: "replicated drain before deploy".to_owned(),
+                    },
+                    kiln_fleet_core::reconciler::DriftReconcileAction::RunDeploy {
+                        machine: super::HOST_A.to_owned(),
+                        target_rev: "rev-2".to_owned(),
+                        target_flake_ref: "github:onix/onix-core/rev-2".to_owned(),
+                        spec_generation: 1,
+                    },
+                ],
+                ..super::empty_drift_plan()
+            };
+            let report = executor.execute_plans_with_service(
+                Some(&leader.service),
+                &mut leader.store,
+                super::super::ReconcilePlanBatch {
+                    expected_rv: rv,
+                    drift_plan: &plan,
+                    finalizer_plan: &empty_fin,
+                    foreign_claims: &[],
+                    now_ms: super::NOW_MS + 100,
+                },
+            );
+            assert_eq!(
+                report.drift_results.len(),
+                3,
+                "unexpected report: {report:?}"
+            );
+            for res in &report.drift_results {
+                assert!(
+                    matches!(
+                        res.outcome,
+                        super::super::ActionExecutionOutcome::Executed { .. }
+                    ),
+                    "expected replicated leader action to succeed, got: {res:?}"
+                );
+            }
+            assert!(
+                matches!(
+                    leader
+                        .store
+                        .fleet_scheduling_state()?
+                        .pauses
+                        .get(super::HOST_A),
+                    Some(kiln_fleet_core::scheduling::PauseState::Paused { .. })
+                ),
+                "replicated PauseHost must pause machine in committed fleet state"
+            );
+            assert_eq!(
+                leader
+                    .store
+                    .fleet_state()?
+                    .claims
+                    .live(super::NOW_MS + 110)
+                    .count(),
+                0,
+                "replicated RunDeploy must release `<machine> system` claim through Raft"
+            );
+
+            let rv_after_pause = leader.store.fleet_head_rv()?;
+            let resume_plan = kiln_fleet_core::reconciler::DriftReconcilePlan {
+                actions: vec![
+                    kiln_fleet_core::reconciler::DriftReconcileAction::ResumeHost {
+                        machine: super::HOST_A.to_owned(),
+                        reason: "replicated post-deploy resume".to_owned(),
+                    },
+                ],
+                ..super::empty_drift_plan()
+            };
+            let resume_report = executor.execute_plans_with_service(
+                Some(&leader.service),
+                &mut leader.store,
+                super::super::ReconcilePlanBatch {
+                    expected_rv: rv_after_pause,
+                    drift_plan: &resume_plan,
+                    finalizer_plan: &empty_fin,
+                    foreign_claims: &[],
+                    now_ms: super::NOW_MS + 200,
+                },
+            );
+            assert!(
+                matches!(
+                    resume_report.drift_results.first().map(|r| &r.outcome),
+                    Some(super::super::ActionExecutionOutcome::Executed { .. })
+                ),
+                "replicated ResumeHost must succeed via ResumeBody deserialization: {resume_report:?}"
+            );
+            assert_eq!(
+                leader
+                    .store
+                    .fleet_scheduling_state()?
+                    .pauses
+                    .get(super::HOST_A),
+                Some(&kiln_fleet_core::scheduling::PauseState::Active),
+                "replicated ResumeHost must unpause machine in committed fleet state"
+            );
+        }
+
+        // 2. Non-leader Raft follower refuses reconciler mutations fail-closed without touching local state.
+        {
+            let follower = &mut nodes[follower_idx];
+            assert!(!follower.service.is_commit_authority());
+            let driver = std::sync::Arc::new(ClaimInspectDriver::new(false));
+            let mut executor = super::super::ReconcileExecutor::new(
+                super::COORDINATOR,
+                std::sync::Arc::clone(&driver) as std::sync::Arc<_>,
+            );
+            let rv = follower.store.fleet_head_rv()?;
+            let plan = kiln_fleet_core::reconciler::DriftReconcilePlan {
+                actions: vec![
+                    kiln_fleet_core::reconciler::DriftReconcileAction::PauseHost {
+                        machine: super::HOST_B.to_owned(),
+                        reason: "follower must refuse".to_owned(),
+                    },
+                ],
+                ..super::empty_drift_plan()
+            };
+            let report = executor.execute_plans_with_service(
+                Some(&follower.service),
+                &mut follower.store,
+                super::super::ReconcilePlanBatch {
+                    expected_rv: rv,
+                    drift_plan: &plan,
+                    finalizer_plan: &empty_fin,
+                    foreign_claims: &[],
+                    now_ms: super::NOW_MS + 300,
+                },
+            );
+            assert!(
+                report.drift_results.is_empty()
+                    && report.finalizer_results.is_empty()
+                    && report.final_rv == rv,
+                "follower must skip/refuse all reconciler actions fail-closed: {report:?}"
+            );
+            assert!(
+                !matches!(
+                    follower
+                        .store
+                        .fleet_scheduling_state()?
+                        .pauses
+                        .get(super::HOST_B),
+                    Some(kiln_fleet_core::scheduling::PauseState::Paused { .. })
+                ),
+                "follower must never locally pause a machine"
+            );
+        }
+        Ok(())
+    })();
+
+    for node in &nodes {
+        let _ = node.cluster.shutdown();
+    }
+    result
+}

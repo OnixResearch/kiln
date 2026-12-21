@@ -148,6 +148,12 @@ fn chaoscontrol_incident_compiles_and_blocks_pre_commit_until_replaced() -> Resu
         &target_file,
         "pub fn run_job() {\n    let _ = std::process::Command::new(\"sh\");\n}\n",
     )?;
+    let stage_bad_status = Command::new("git")
+        .args(["add", "crates/worker/src/exec.rs"])
+        .current_dir(&repo_dir)
+        .status()
+        .map_err(|err| format!("git add bad change failed: {err}"))?;
+    assert!(stage_bad_status.success());
 
     // 3. pre-commit-vein-gate MUST block the commit via Gate #5 (JSON and human).
     let blocked_json_out = Command::new(bin_path())
@@ -213,6 +219,12 @@ fn chaoscontrol_incident_compiles_and_blocks_pre_commit_until_replaced() -> Resu
         &target_file,
         "pub fn run_job() {\n    let _ = bounded_exec::BoundedCommand::new(\"sh\");\n}\n",
     )?;
+    let stage_fix_status = Command::new("git")
+        .args(["add", "crates/worker/src/exec.rs"])
+        .current_dir(&repo_dir)
+        .status()
+        .map_err(|err| format!("git add fixed change failed: {err}"))?;
+    assert!(stage_fix_status.success());
     let pass_out = Command::new(bin_path())
         .args([
             "pre-commit-vein-gate",

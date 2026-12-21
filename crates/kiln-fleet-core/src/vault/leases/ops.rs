@@ -137,7 +137,7 @@ pub(super) fn sweep(
             };
         }
     }
-    effects.extend(super::queue::sweep_waiters(&mut next, context.now_ms));
+    effects.extend(super::queue::sweep_waiters(&mut next, context.now_ms)?);
     Ok((next, super::ClaimOutcome::Swept(swept), effects))
 }
 

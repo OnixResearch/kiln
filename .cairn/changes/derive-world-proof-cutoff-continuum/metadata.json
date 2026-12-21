@@ -6,8 +6,8 @@
     "derive-world-vein-convergence"
   ],
   "groups": [
-    "derive-world",
-    "wave-11"
+    "feature:derive-world",
+    "feature:wave-11"
   ],
   "workflow_profile": {
     "id": "spec-driven",

@@ -103,11 +103,9 @@ impl super::PaneLeaseRegistry {
         let key = (machine.to_string(), pane_id.to_string());
         match self.panes.get(&key) {
             Some(slot) => slot.to_dto(machine, pane_id, now_ms),
-            None => super::ledger::empty_pane_state_with_fence(
-                machine,
-                pane_id,
-                self.pane_fence(&key),
-            ),
+            None => {
+                super::ledger::empty_pane_state_with_fence(machine, pane_id, self.pane_fence(&key))
+            }
         }
     }
 

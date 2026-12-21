@@ -1,5 +1,9 @@
 //! Pre-ENOSPC disk headroom evaluation shared across OnixOS and Kiln fleet gates.
 
+use alloc::borrow::ToOwned;
+use alloc::format;
+use alloc::string::String;
+
 use serde::{Deserialize, Serialize};
 
 /// Default minimum free disk bytes required before convergence (1 GiB).

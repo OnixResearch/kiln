@@ -109,14 +109,16 @@ impl crate::gateway::core::Service {
             .merge_train
             .apply(command, now_ms)
             .map_err(crate::gateway::core::diag::mappers::merge_train_error_response)?;
-        emit_state_hook(
-            &self.config.merge_train_hooks,
-            &status,
-            kiln_review_core::merge_train::MergeTrainEventKind::Paused,
-            &actor,
-            Some(&reason),
-            now_ms,
-        );
+        if !self.config.merge_train_hooks.is_empty() && self.is_commit_authority() {
+            emit_state_hook(
+                &self.config.merge_train_hooks,
+                &status,
+                kiln_review_core::merge_train::MergeTrainEventKind::Paused,
+                &actor,
+                Some(&reason),
+                now_ms,
+            );
+        }
         crate::log::info(
             "api.merge_train_paused",
             serde_json::json!({
@@ -146,14 +148,16 @@ impl crate::gateway::core::Service {
             .merge_train
             .apply(command, now_ms)
             .map_err(crate::gateway::core::diag::mappers::merge_train_error_response)?;
-        emit_state_hook(
-            &self.config.merge_train_hooks,
-            &status,
-            kiln_review_core::merge_train::MergeTrainEventKind::Resumed,
-            &actor,
-            None,
-            now_ms,
-        );
+        if !self.config.merge_train_hooks.is_empty() && self.is_commit_authority() {
+            emit_state_hook(
+                &self.config.merge_train_hooks,
+                &status,
+                kiln_review_core::merge_train::MergeTrainEventKind::Resumed,
+                &actor,
+                None,
+                now_ms,
+            );
+        }
         crate::log::info(
             "api.merge_train_resumed",
             serde_json::json!({
@@ -217,7 +221,10 @@ impl crate::gateway::core::Service {
             .merge_train
             .apply(command, now_ms)
             .map_err(crate::gateway::core::diag::mappers::merge_train_error_response)?;
-        if let Some(batch) = &outcome.planned_batch {
+        if !self.config.merge_train_hooks.is_empty()
+            && self.is_commit_authority()
+            && let Some(batch) = &outcome.planned_batch
+        {
             emit_flushed_hook(
                 &self.config.merge_train_hooks,
                 &status,

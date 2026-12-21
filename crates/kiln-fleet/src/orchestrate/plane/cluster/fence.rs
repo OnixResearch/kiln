@@ -172,7 +172,9 @@ pub(super) mod hex_body {
             match byte {
                 b'0'..=b'9' => Ok(byte - b'0'),
                 b'a'..=b'f' => Ok(byte - b'a' + 10),
-                _ => Err(serde::de::Error::custom("command body is not lowercase hex")),
+                _ => Err(serde::de::Error::custom(
+                    "command body is not lowercase hex",
+                )),
             }
         };
         let (pairs, rest) = text.as_bytes().as_chunks::<2>();
@@ -260,6 +262,16 @@ pub struct VerifiedLeaderFence {
 }
 
 impl VerifiedLeaderFence {
+    /// Mint a single-node authority fence (`term = 0, token = 0`) when cluster
+    /// mode is disabled. Rejected as stale if ever presented to a cluster commit.
+    pub(crate) fn single_node(node_id: &str) -> Self {
+        Self {
+            node_id: node_id.to_owned(),
+            term: 0,
+            token: 0,
+        }
+    }
+
     #[must_use]
     pub const fn term(&self) -> u64 {
         self.term

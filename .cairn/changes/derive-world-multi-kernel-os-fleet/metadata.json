@@ -7,8 +7,8 @@
     "derive-world-proof-cutoff-continuum"
   ],
   "groups": [
-    "derive-world",
-    "wave-12"
+    "feature:derive-world",
+    "feature:wave-12"
   ],
   "workflow_profile": {
     "id": "spec-driven",

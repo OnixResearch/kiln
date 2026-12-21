@@ -34,18 +34,10 @@ const MAX_CONTROL_LINE_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ControlRequest {
-    CreateBranch {
-        request: BranchCreateRequest,
-    },
-    CreateFencedSandbox {
-        request: FencedSandboxCreateRequest,
-    },
-    ExportDelta {
-        branch_id: String,
-    },
-    AbortBranch {
-        branch_id: String,
-    },
+    CreateBranch { request: BranchCreateRequest },
+    CreateFencedSandbox { request: FencedSandboxCreateRequest },
+    ExportDelta { branch_id: String },
+    AbortBranch { branch_id: String },
     ListBranches,
     Status,
 }
@@ -422,25 +414,25 @@ mod tests {
     use crate::branch::BranchConfig;
 
     #[test]
-    fn control_server_rejects_binding_inside_base_root_or_traversal_paths() {
-        let root = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    fn control_server_rejects_binding_inside_base_root_or_traversal_paths() -> Result<(), String> {
+        let root = tempfile::tempdir().map_err(|e| e.to_string())?;
         let base = root.path().join("base");
         let storage = root.path().join("storage");
-        fs::create_dir_all(&base).unwrap_or_else(|_| unreachable!());
+        fs::create_dir_all(&base).map_err(|e| e.to_string())?;
         let manager = BranchManager::new(BranchConfig {
             base_root: base.clone(),
             storage_root: storage,
             base_snapshot_blake3: None,
             default_quota_bytes: None,
         })
-        .unwrap_or_else(|_| unreachable!());
+        .map_err(|e| format!("{e:?}"))?;
         let shared = Arc::new(Mutex::new(manager));
 
         // Socket inside base_root must fail closed.
         let inside_base = base.join("ctl.sock");
         let err = ControlServer::bind(inside_base.clone(), Arc::clone(&shared))
             .err()
-            .unwrap_or_else(|| unreachable!());
+            .ok_or_else(|| String::from("expected bind inside base_root to fail"))?;
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(!inside_base.exists());
 
@@ -448,7 +440,7 @@ mod tests {
         let nested_in_base = base.join("hidden/ctl.sock");
         let err = ControlServer::bind(nested_in_base, Arc::clone(&shared))
             .err()
-            .unwrap_or_else(|| unreachable!());
+            .ok_or_else(|| String::from("expected nested bind inside base_root to fail"))?;
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(!base.join("hidden").exists());
 
@@ -456,11 +448,11 @@ mod tests {
         #[cfg(unix)]
         {
             let link_to_base = root.path().join("link_to_base");
-            std::os::unix::fs::symlink(&base, &link_to_base).unwrap_or_else(|_| unreachable!());
+            std::os::unix::fs::symlink(&base, &link_to_base).map_err(|e| e.to_string())?;
             let escaped = link_to_base.join("new_dir/ctl.sock");
             let err = ControlServer::bind(escaped, Arc::clone(&shared))
                 .err()
-                .unwrap_or_else(|| unreachable!());
+                .ok_or_else(|| String::from("expected symlink-escaped bind to fail"))?;
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
             assert!(
                 !base.join("new_dir").exists(),
@@ -469,11 +461,15 @@ mod tests {
         }
 
         // Relative and traversal paths must fail closed.
-        for bad in [PathBuf::from("relative.sock"), root.path().join("../esc.sock")] {
+        for bad in [
+            PathBuf::from("relative.sock"),
+            root.path().join("../esc.sock"),
+        ] {
             let err = ControlServer::bind(bad, Arc::clone(&shared))
                 .err()
-                .unwrap_or_else(|| unreachable!());
+                .ok_or_else(|| String::from("expected relative/traversal bind to fail"))?;
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         }
+        Ok(())
     }
 }

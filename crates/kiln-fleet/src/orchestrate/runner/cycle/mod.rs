@@ -71,6 +71,7 @@ pub struct Dispatcher {
     pub(crate) swarm_watchdog_interval_ms: u64,
     pub(crate) failover_models: Vec<String>,
     pub(crate) swarm_failover_count: u64,
+    pub(crate) swarm_exhausted_models: swarm::ExhaustedModelMap,
     pub(crate) merge_train_driver: Option<crate::merge_train::MergeTrainDriver>,
     pub(crate) last_merge_train_step_ms: Option<u64>,
     pub(crate) merge_train_step_interval_ms: u64,
@@ -145,6 +146,7 @@ impl Dispatcher {
                 .map(|m| (*m).to_owned())
                 .collect(),
             swarm_failover_count: 0,
+            swarm_exhausted_models: swarm::ExhaustedModelMap::new(),
             merge_train_driver,
             last_merge_train_step_ms: None,
             merge_train_step_interval_ms: DEFAULT_MERGE_TRAIN_STEP_INTERVAL_MS,
@@ -604,17 +606,60 @@ fn init_merge_train_driver(
             || std::path::PathBuf::from("kiln-speculative-train"),
             |parent| parent.join("speculative-train"),
         );
-    let port = std::sync::Arc::new(crate::merge_train::SubprocessSpeculativePort::new(
+    let mut port = crate::merge_train::SubprocessSpeculativePort::new(
         std::path::PathBuf::from("jj"),
         std::path::PathBuf::from(super::helpers::constants::BRANCHFS_FUSE_PROGRAM),
         working_dir.to_path_buf(),
         state_root,
-    ));
+    );
+    if let Some(lattice_bin) = crate::runtime::env_var("KILN_MERGE_TRAIN_LATTICE_BINARY")
+        .filter(|val| !val.trim().is_empty())
+    {
+        port = port.with_lattice_binary(std::path::PathBuf::from(lattice_bin.trim()));
+    }
+    if let Some(gate_mode) = resolve_merge_train_gate_mode(config, working_dir) {
+        port = port.with_gate_mode(gate_mode);
+    }
     Some(crate::merge_train::MergeTrainDriver::new(
         store,
-        port,
+        std::sync::Arc::new(port),
         config.merge_train_hooks.clone(),
     ))
+}
+
+fn resolve_merge_train_gate_mode(
+    config: &crate::config::FleetConfig,
+    working_dir: &std::path::Path,
+) -> Option<crate::merge_train::GateMode> {
+    if let Some(workflow) = crate::runtime::env_var("KILN_MERGE_TRAIN_LATTICE_WORKFLOW")
+        .map(|raw| raw.trim().to_owned())
+        .filter(|raw| !raw.is_empty())
+    {
+        return Some(crate::merge_train::GateMode::LatticeWorkflow {
+            workflow_name: workflow,
+        });
+    }
+    if let Some(verify_argv) = config
+        .capture
+        .as_ref()
+        .and_then(|capture| capture.verify_argv.as_ref())
+        && let Some((binary, args)) = verify_argv.split_first()
+        && !binary.trim().is_empty()
+    {
+        return Some(crate::merge_train::GateMode::CustomArgv {
+            binary: std::path::PathBuf::from(binary),
+            args: args.to_vec(),
+        });
+    }
+    if working_dir
+        .join(molten_coord::LATTICE_FACTORY_LOOP_WORKFLOW)
+        .is_file()
+    {
+        return Some(crate::merge_train::GateMode::LatticeWorkflow {
+            workflow_name: molten_coord::LATTICE_FACTORY_LOOP_NAME.to_owned(),
+        });
+    }
+    None
 }
 
 fn record_global_deferral(

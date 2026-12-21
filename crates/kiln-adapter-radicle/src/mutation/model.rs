@@ -108,9 +108,9 @@ impl RadicleMutationProfile {
         signer: SecretSpecDeclaration,
         executable: PinnedSecretSpecExecutable,
         helper: PinnedSecretSpecExecutable,
-    ) -> Self {
-        Self {
-            id: CobProfileId::new(MUTATION_PROFILE_ID).unwrap_or_else(|_| unreachable!()),
+    ) -> kiln_types::CoreResult<Self> {
+        Ok(Self {
+            id: CobProfileId::new(MUTATION_PROFILE_ID)?,
             platform: PINNED_PLATFORM.to_string(),
             radicle_cohort: PINNED_RADICLE_COHORT.to_string(),
             secretspec_version: PINNED_SECRETSPEC_VERSION.to_string(),
@@ -133,7 +133,7 @@ impl RadicleMutationProfile {
             allow_patch_merge: false,
             allow_history_rewrite: false,
             non_claims: REQUIRED_NON_CLAIMS.map(str::to_string).to_vec(),
-        }
+        })
     }
 }
 

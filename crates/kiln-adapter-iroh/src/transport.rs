@@ -521,18 +521,43 @@ pub(crate) fn check_length(length: usize, profile: &Profile) -> Result<(), Error
     }
 }
 
+const READ_BODY_CHUNK_BYTES: usize = 64 * 1024;
+
+async fn read_body_bounded(
+    reader: &mut (impl AsyncRead + Unpin),
+    max_frame_bytes: usize,
+) -> Result<Vec<u8>, Error> {
+    let length = reader.read_u32().await.map_err(|_| Error::Transport)? as usize;
+    if length == 0 || length > max_frame_bytes {
+        return Err(Error::FrameTooLarge);
+    }
+    let mut body = Vec::with_capacity(length.min(READ_BODY_CHUNK_BYTES));
+    let mut chunk = [0u8; READ_BODY_CHUNK_BYTES];
+    let mut remaining = length;
+    while remaining > 0 {
+        let to_read = remaining.min(READ_BODY_CHUNK_BYTES);
+        let read = reader
+            .read(&mut chunk[..to_read])
+            .await
+            .map_err(|_| Error::Transport)?;
+        if read == 0 {
+            return Err(Error::Transport);
+        }
+        body.extend_from_slice(&chunk[..read]);
+        remaining -= read;
+    }
+    Ok(body)
+}
+
 async fn read_body(
     reader: &mut (impl AsyncRead + Unpin),
     profile: &Profile,
 ) -> Result<Vec<u8>, Error> {
-    let length = reader.read_u32().await.map_err(|_| Error::Transport)? as usize;
-    check_length(length, profile)?;
-    let mut body = vec![0; length];
-    reader
-        .read_exact(&mut body)
-        .await
-        .map_err(|_| Error::Transport)?;
-    Ok(body)
+    read_body_bounded(
+        reader,
+        profile.transport.limits.maximum_frame_bytes as usize,
+    )
+    .await
 }
 
 async fn write_body(writer: &mut (impl AsyncWrite + Unpin), body: &[u8]) -> Result<(), Error> {
@@ -570,5 +595,39 @@ impl Drop for OwnedSocket {
         {
             let _cleanup = std::fs::remove_file(&self.path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn read_body_reads_multi_chunk_payload_and_rejects_truncated_large_prefix_without_eager_alloc()
+     {
+        let max_frame_bytes = 512 * 1024;
+
+        // 1. Multi-chunk (> 64 KiB) payload round-trips intact.
+        let payload = vec![0x5Au8; READ_BODY_CHUNK_BYTES * 2 + 137];
+        let mut framed = Vec::with_capacity(4 + payload.len());
+        framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        framed.extend_from_slice(&payload);
+        let mut cursor = Cursor::new(framed);
+        let read = read_body_bounded(&mut cursor, max_frame_bytes)
+            .await
+            .expect("multi-chunk read_body_bounded should succeed");
+        assert_eq!(read, payload);
+
+        // 2. Truncated frame claiming maximum_frame_bytes fails cleanly without allocating full length.
+        let mut truncated = Vec::new();
+        truncated.extend_from_slice(&(max_frame_bytes as u32).to_be_bytes());
+        truncated.extend_from_slice(b"short");
+        let mut truncated_cursor = Cursor::new(truncated);
+        assert_eq!(
+            read_body_bounded(&mut truncated_cursor, max_frame_bytes).await,
+            Err(Error::Transport)
+        );
     }
 }

@@ -85,18 +85,30 @@ impl crate::gateway::core::Service {
         payload: ResolvedLivenessPayload,
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
+        let is_operator = self.is_effective_operator(machine);
         let host = payload.host.unwrap_or_else(|| machine.to_owned());
-        if host != machine && !self.is_effective_operator(machine) {
+        if host != machine && !is_operator {
             return Err(crate::gateway::core::err_reply(
                 403,
                 "fleet_claim_machine",
                 "only the host itself or an operator may report claim liveness for another host",
             ));
         }
-        let eval_now_ms = payload.now_ms.unwrap_or(now_ms);
-        let grace_ms = payload
+        // Non-operators cannot spoof evaluation timestamps or bypass the minimum
+        // orphan grace window.
+        let eval_now_ms = if is_operator {
+            payload.now_ms.unwrap_or(now_ms)
+        } else {
+            now_ms
+        };
+        let requested_grace_ms = payload
             .grace_ms
             .unwrap_or(kiln_fleet_core::DEFAULT_ORPHAN_GRACE_MS);
+        let grace_ms = if is_operator {
+            requested_grace_ms
+        } else {
+            requested_grace_ms.max(kiln_fleet_core::DEFAULT_ORPHAN_GRACE_MS)
+        };
         let idemp = self.check_idempotent(
             "claims_liveness",
             &host,
@@ -350,7 +362,10 @@ mod tests {
             t2,
         );
         assert_eq!(alive.status, 200, "{}", alive.body);
-        assert_eq!(alive.body.get("alive"), Some(&serde_json::json!([claim_id])));
+        assert_eq!(
+            alive.body.get("alive"),
+            Some(&serde_json::json!([claim_id]))
+        );
         let list2 = service.route("aspen3", &get_claims(None), t2 + 100);
         assert_eq!(
             list2.body.pointer("/claims/0/orphaned"),
@@ -502,6 +517,91 @@ mod tests {
             Some(&serde_json::json!(false))
         );
         assert!(list.body.pointer("/claims/0/orphaned_since_ms").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn non_operator_cannot_spoof_liveness_clock_or_bypass_grace_floor() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+        let service = test_service(dir.path())?;
+        let t0 = 1_800_000_000_000_u64;
+
+        let granted = service.route(
+            "aspen3",
+            &post_json(
+                "/v1/claims",
+                &serde_json::json!({
+                    "scope": "onixresearch/kiln crates/kiln-fleet",
+                    "tool": "omp",
+                    "session": "s-clock",
+                    "purpose": "clock floor test",
+                    "holder_pid": 9001,
+                }),
+            ),
+            t0,
+        );
+        assert_eq!(granted.status, 201, "{}", granted.body);
+        let claim_id = granted
+            .body
+            .pointer("/claim/identity")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("missing claim identity")?
+            .to_owned();
+
+        // First missing sighting by non-operator with spoofed future now_ms and grace_ms=0.
+        // Server must ignore spoofed now_ms and enforce DEFAULT_ORPHAN_GRACE_MS floor.
+        let t1 = t0 + 5_000;
+        let miss1 = service.route(
+            "aspen3",
+            &post_json(
+                "/v1/claims/liveness",
+                &serde_json::json!({
+                    "host": "aspen3",
+                    "live_pids": [],
+                    "live_rex_blocks": [],
+                    "now_ms": t1 + 99_999_999,
+                    "grace_ms": 0,
+                }),
+            ),
+            t1,
+        );
+        assert_eq!(miss1.status, 200, "{}", miss1.body);
+        assert_eq!(
+            miss1.body.get("evaluated_at_ms"),
+            Some(&serde_json::json!(t1))
+        );
+        assert_eq!(
+            miss1.body.get("grace_ms"),
+            Some(&serde_json::json!(kiln_fleet_core::DEFAULT_ORPHAN_GRACE_MS))
+        );
+        assert_eq!(
+            miss1.body.get("orphaned"),
+            Some(&serde_json::json!([claim_id]))
+        );
+        assert_eq!(miss1.body.get("reaped"), Some(&serde_json::json!([])));
+
+        // Second sighting 10s later with spoofed future now_ms and grace_ms=1 MUST still NOT reap!
+        let t2 = t1 + 10_000;
+        let miss2 = service.route(
+            "aspen3",
+            &post_json(
+                "/v1/claims/liveness",
+                &serde_json::json!({
+                    "host": "aspen3",
+                    "live_pids": [],
+                    "live_rex_blocks": [],
+                    "now_ms": t1 + kiln_fleet_core::DEFAULT_ORPHAN_GRACE_MS + 10_000,
+                    "grace_ms": 1,
+                }),
+            ),
+            t2,
+        );
+        assert_eq!(miss2.status, 200, "{}", miss2.body);
+        assert_eq!(
+            miss2.body.get("evaluated_at_ms"),
+            Some(&serde_json::json!(t2))
+        );
+        assert_eq!(miss2.body.get("reaped"), Some(&serde_json::json!([])));
         Ok(())
     }
 }

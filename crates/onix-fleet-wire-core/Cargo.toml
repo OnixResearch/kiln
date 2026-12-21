@@ -7,10 +7,13 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-blake3.workspace = true
-ed25519-dalek.workspace = true
-serde.workspace = true
-serde_json = { workspace = true, features = ["float_roundtrip"] }
+blake3 = { version = "1.8.2", default-features = false }
+ed25519-dalek = { version = "=2.2.0", default-features = false }
+serde = { workspace = true, default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1.0.145", default-features = false, features = ["alloc", "float_roundtrip"] }
+
+[dev-dependencies]
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

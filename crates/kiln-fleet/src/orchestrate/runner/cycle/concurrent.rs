@@ -104,12 +104,18 @@ pub(crate) trait CoordinatorLeaseGate: Send + Sync + std::fmt::Debug {
     ) -> Result<u64, String>;
 }
 
-/// Default single-host [`CoordinatorLeaseGate`] granting monotonic fencing
-/// tokens to the configured local coordinator machine.
+/// Default single-host [`CoordinatorLeaseGate`] granting an epoch-scoped
+/// fencing token to the configured local coordinator machine.
+///
+/// All concurrent dispatcher lanes share the same active epoch token so fast
+/// control ticks never spuriously invalidate slower concurrent lanes
+/// (`ForeignSwarmMirror`, `AutonomousReconcile`, etc.) with
+/// `stale_fencing_token`. The epoch only advances on a real leadership or term
+/// transition via [`Self::advance_epoch`].
 #[derive(Debug)]
 pub(crate) struct SingleHostCoordinatorLease {
     machine: String,
-    next_token: AtomicU64,
+    epoch: AtomicU64,
     last_committed_fence: AtomicU64,
 }
 
@@ -118,19 +124,31 @@ impl SingleHostCoordinatorLease {
     pub(crate) fn new(machine: impl Into<String>) -> Self {
         Self {
             machine: machine.into(),
-            next_token: AtomicU64::new(1),
+            epoch: AtomicU64::new(1),
             last_committed_fence: AtomicU64::new(0),
         }
+    }
+
+    /// Advance the coordinator epoch on a real leadership/term transition,
+    /// fencing out any leases issued under prior epochs.
+    #[cfg(test)]
+    pub(crate) fn advance_epoch(&self) -> u64 {
+        let next = self.epoch.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        self.last_committed_fence.fetch_max(next, Ordering::AcqRel);
+        next
     }
 }
 
 impl CoordinatorLeaseGate for SingleHostCoordinatorLease {
     fn acquire_lease(&self, _lane: DispatcherLane, _now_ms: u64) -> Option<LeadershipLease> {
-        let token = self.next_token.fetch_add(1, Ordering::AcqRel);
+        let epoch = self.epoch.load(Ordering::Acquire);
+        if epoch == 0 {
+            return None;
+        }
         Some(LeadershipLease {
             leader: self.machine.clone(),
-            epoch: 1,
-            fencing_token: token,
+            epoch,
+            fencing_token: epoch,
             expires_at_ms: None,
         })
     }
@@ -145,6 +163,13 @@ impl CoordinatorLeaseGate for SingleHostCoordinatorLease {
             return Err(format!(
                 "stale_leader_fence: lease leader {} does not match local coordinator {}",
                 lease.leader, self.machine
+            ));
+        }
+        let current_epoch = self.epoch.load(Ordering::Acquire);
+        if lease.epoch < current_epoch || lease.fencing_token < current_epoch {
+            return Err(format!(
+                "stale_fencing_token: presented epoch/token ({}/{}) is below active epoch {current_epoch}",
+                lease.epoch, lease.fencing_token
             ));
         }
         let floor = self.last_committed_fence.load(Ordering::Acquire);
@@ -521,6 +546,8 @@ impl super::Dispatcher {
             interval_ms: self.swarm_watchdog_interval_ms,
             failover_models: std::mem::take(&mut self.failover_models),
             failover_count: self.swarm_failover_count,
+            exhausted_models: std::mem::take(&mut self.swarm_exhausted_models),
+            exhausted_cooldown_ms: super::swarm::DEFAULT_EXHAUSTED_MODEL_COOLDOWN_MS,
         };
         if let Some(handle) = spawn_maintenance_lane(MaintenanceLaneConfig {
             service: Arc::clone(&self.service),
@@ -539,29 +566,31 @@ impl super::Dispatcher {
             if shutdown.is_stopped() {
                 break;
             }
-            let now_ms = (self.service.clock)();
-            if let Some(lease) =
-                coordination_gate.acquire_lease(DispatcherLane::FastControl, now_ms)
-            {
-                match self.fast_control_tick(now_ms, &foreign_state, &lease) {
-                    Ok(report) if !report.performed.is_empty() => {
-                        crate::log::info(
-                            "dispatch.tick",
-                            super::super::helpers::format::bounded_tick_log_fields(
-                                report.free_slots,
-                                &report.performed,
-                            ),
-                        );
+            if !is_cluster_follower(&self.service) {
+                let now_ms = (self.service.clock)();
+                if let Some(lease) =
+                    coordination_gate.acquire_lease(DispatcherLane::FastControl, now_ms)
+                {
+                    match self.fast_control_tick(now_ms, &foreign_state, &lease) {
+                        Ok(report) if !report.performed.is_empty() => {
+                            crate::log::info(
+                                "dispatch.tick",
+                                super::super::helpers::format::bounded_tick_log_fields(
+                                    report.free_slots,
+                                    &report.performed,
+                                ),
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(error) => crate::log::warn(
+                            "dispatch.tick_failed",
+                            serde_json::json!({
+                                "lane": DispatcherLane::FastControl.as_str(),
+                                "fencing_token": lease.fencing_token,
+                                "error": super::super::helpers::format::bounded_reason(&error),
+                            }),
+                        ),
                     }
-                    Ok(_) => {}
-                    Err(error) => crate::log::warn(
-                        "dispatch.tick_failed",
-                        serde_json::json!({
-                            "lane": DispatcherLane::FastControl.as_str(),
-                            "fencing_token": lease.fencing_token,
-                            "error": super::super::helpers::format::bounded_reason(&error),
-                        }),
-                    ),
                 }
             }
             let tick_ms = self
@@ -597,6 +626,9 @@ impl super::Dispatcher {
         lease: &LeadershipLease,
     ) -> Result<super::TickReport, String> {
         self.refresh_store_if_replaced()?;
+        if is_cluster_follower(&self.service) {
+            return Ok(super::TickReport::default());
+        }
         let config = Arc::clone(&self.service.config);
         let live_policy = self.service.live_policy_snapshot();
         if self.herdr.is_some() {
@@ -644,6 +676,13 @@ impl super::Dispatcher {
     }
 }
 
+/// True when cluster replication is enabled and this node is currently a Raft
+/// follower (not commit authority), matching serial [`super::Dispatcher::tick`].
+#[must_use]
+pub(crate) fn is_cluster_follower(service: &crate::api::Service) -> bool {
+    service.cluster().is_some() && !service.is_commit_authority()
+}
+
 fn current_tick_ms(service: &crate::api::Service) -> u64 {
     service
         .live_policy_snapshot()
@@ -678,38 +717,44 @@ fn spawn_foreign_mirror_lane(
                 if shutdown.is_stopped() {
                     break;
                 }
-                let now_ms = (service.clock)();
-                if let Some(lease) = coordination_gate
-                    .acquire_lease(DispatcherLane::ForeignSwarmMirror, now_ms)
-                {
-                    let window = refresh_swarm_snapshot(&service, &foreign_state, now_ms);
-                    match coordination_gate.validate_mutation_fence(
-                        &lease,
-                        DispatcherLane::ForeignSwarmMirror,
-                        (service.clock)(),
-                    ) {
-                        Ok(_) => {
-                            if let Some(conn) = ensure_lane_store(
-                                &service,
-                                &mut store,
-                                DispatcherLane::ForeignSwarmMirror,
-                            ) && let Err(error) = super::occupancy::run_mirror_swarm_claims(
-                                &service,
-                                conn,
-                                window.as_deref(),
-                            ) {
-                                crate::log::warn(
-                                    "dispatch.lane_step_failed",
-                                    serde_json::json!({
-                                        "lane": DispatcherLane::ForeignSwarmMirror.as_str(),
-                                        "fencing_token": lease.fencing_token,
-                                        "error": super::super::helpers::format::bounded_reason(&error),
-                                    }),
+                if !is_cluster_follower(&service) {
+                    let now_ms = (service.clock)();
+                    if let Some(lease) = coordination_gate
+                        .acquire_lease(DispatcherLane::ForeignSwarmMirror, now_ms)
+                    {
+                        let window = refresh_swarm_snapshot(&service, &foreign_state, now_ms);
+                        match coordination_gate.validate_mutation_fence(
+                            &lease,
+                            DispatcherLane::ForeignSwarmMirror,
+                            (service.clock)(),
+                        ) {
+                            Ok(_) => {
+                                if let Some(conn) = ensure_lane_store(
+                                    &service,
+                                    &mut store,
+                                    DispatcherLane::ForeignSwarmMirror,
+                                ) && let Err(error) = super::occupancy::run_mirror_swarm_claims(
+                                    &service,
+                                    conn,
+                                    window.as_deref(),
+                                ) {
+                                    crate::log::warn(
+                                        "dispatch.lane_step_failed",
+                                        serde_json::json!({
+                                            "lane": DispatcherLane::ForeignSwarmMirror.as_str(),
+                                            "fencing_token": lease.fencing_token,
+                                            "error": super::super::helpers::format::bounded_reason(&error),
+                                        }),
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                log_fence_rejected(
+                                    DispatcherLane::ForeignSwarmMirror,
+                                    &lease,
+                                    &error,
                                 );
                             }
-                        }
-                        Err(error) => {
-                            log_fence_rejected(DispatcherLane::ForeignSwarmMirror, &lease, &error);
                         }
                     }
                 }
@@ -758,69 +803,71 @@ fn spawn_reconcile_lane(mut cfg: ReconcileLaneConfig) -> Option<std::thread::Joi
                 if cfg.shutdown.is_stopped() {
                     break;
                 }
-                let now_ms = (cfg.service.clock)();
-                if let Some(lease) = cfg
-                    .coordination_gate
-                    .acquire_lease(DispatcherLane::AutonomousReconcile, now_ms)
-                {
-                    let live_policy = cfg.service.live_policy_snapshot();
-                    super::reconcile_driver::sync_reconcile_driver_state(
-                        &mut cfg.reconciler,
-                        &mut cfg.reconcile_driver_mode,
-                        cfg.reconcile_driver_overridden,
-                        cfg.reconcile_dry_run,
-                        &cfg.deploy_binary,
-                        &cfg.deploy_working_dir,
-                        live_policy.autonomous_reconcile,
-                    );
-                    if cfg
-                        .rollout_state
-                        .sync_from_live_policy(&live_policy, now_ms)
-                        && !cfg.rollout_state.enabled
+                if !is_cluster_follower(&cfg.service) {
+                    let now_ms = (cfg.service.clock)();
+                    if let Some(lease) = cfg
+                        .coordination_gate
+                        .acquire_lease(DispatcherLane::AutonomousReconcile, now_ms)
                     {
-                        cfg.service
-                            .update_rollout_loop_snapshot(cfg.rollout_state.snapshot());
-                    }
-                    if live_policy.autonomous_reconcile || cfg.rollout_state.enabled {
-                        match cfg.coordination_gate.validate_mutation_fence(
-                            &lease,
-                            DispatcherLane::AutonomousReconcile,
-                            now_ms,
-                        ) {
-                            Ok(_) => {
-                                if let Some(conn) = ensure_lane_store(
-                                    &cfg.service,
-                                    &mut store,
-                                    DispatcherLane::AutonomousReconcile,
-                                ) {
-                                    if live_policy.autonomous_reconcile {
-                                        let effective_foreign =
-                                            cfg.foreign_state.effective_claims(now_ms);
-                                        super::converge::run_autonomous_reconcile_step(
-                                            &cfg.service,
-                                            conn,
-                                            &mut cfg.reconciler,
-                                            now_ms,
-                                            &effective_foreign,
-                                        );
-                                    }
-                                    if cfg.rollout_state.enabled {
-                                        super::rollout_loop::run_autonomous_rollout_step(
-                                            &cfg.service,
-                                            &mut cfg.rollout_state,
-                                            conn,
-                                            now_ms,
-                                            live_policy.autonomous_reconcile,
-                                        );
+                        let live_policy = cfg.service.live_policy_snapshot();
+                        super::reconcile_driver::sync_reconcile_driver_state(
+                            &mut cfg.reconciler,
+                            &mut cfg.reconcile_driver_mode,
+                            cfg.reconcile_driver_overridden,
+                            cfg.reconcile_dry_run,
+                            &cfg.deploy_binary,
+                            &cfg.deploy_working_dir,
+                            live_policy.autonomous_reconcile,
+                        );
+                        if cfg
+                            .rollout_state
+                            .sync_from_live_policy(&live_policy, now_ms)
+                            && !cfg.rollout_state.enabled
+                        {
+                            cfg.service
+                                .update_rollout_loop_snapshot(cfg.rollout_state.snapshot());
+                        }
+                        if live_policy.autonomous_reconcile || cfg.rollout_state.enabled {
+                            match cfg.coordination_gate.validate_mutation_fence(
+                                &lease,
+                                DispatcherLane::AutonomousReconcile,
+                                now_ms,
+                            ) {
+                                Ok(_) => {
+                                    if let Some(conn) = ensure_lane_store(
+                                        &cfg.service,
+                                        &mut store,
+                                        DispatcherLane::AutonomousReconcile,
+                                    ) {
+                                        if live_policy.autonomous_reconcile {
+                                            let effective_foreign =
+                                                cfg.foreign_state.effective_claims(now_ms);
+                                            super::converge::run_autonomous_reconcile_step(
+                                                &cfg.service,
+                                                conn,
+                                                &mut cfg.reconciler,
+                                                now_ms,
+                                                &effective_foreign,
+                                            );
+                                        }
+                                        if cfg.rollout_state.enabled {
+                                            super::rollout_loop::run_autonomous_rollout_step(
+                                                &cfg.service,
+                                                &mut cfg.rollout_state,
+                                                conn,
+                                                now_ms,
+                                                live_policy.autonomous_reconcile,
+                                            );
+                                        }
                                     }
                                 }
-                            }
-                            Err(error) => {
-                                log_fence_rejected(
-                                    DispatcherLane::AutonomousReconcile,
-                                    &lease,
-                                    &error,
-                                );
+                                Err(error) => {
+                                    log_fence_rejected(
+                                        DispatcherLane::AutonomousReconcile,
+                                        &lease,
+                                        &error,
+                                    );
+                                }
                             }
                         }
                     }
@@ -854,24 +901,26 @@ fn spawn_cairn_import_lane(
                 if shutdown.is_stopped() {
                     break;
                 }
-                let now_ms = (service.clock)();
-                if let Some(lease) =
-                    coordination_gate.acquire_lease(DispatcherLane::CairnAutoImport, now_ms)
-                {
-                    match coordination_gate.validate_mutation_fence(
-                        &lease,
-                        DispatcherLane::CairnAutoImport,
-                        now_ms,
-                    ) {
-                        Ok(_) => {
-                            super::sweep::run_cairn_auto_import_step(
-                                &service,
-                                &mut last_cairn_import_ms,
-                                now_ms,
-                            );
-                        }
-                        Err(error) => {
-                            log_fence_rejected(DispatcherLane::CairnAutoImport, &lease, &error);
+                if !is_cluster_follower(&service) {
+                    let now_ms = (service.clock)();
+                    if let Some(lease) =
+                        coordination_gate.acquire_lease(DispatcherLane::CairnAutoImport, now_ms)
+                    {
+                        match coordination_gate.validate_mutation_fence(
+                            &lease,
+                            DispatcherLane::CairnAutoImport,
+                            now_ms,
+                        ) {
+                            Ok(_) => {
+                                super::sweep::run_cairn_auto_import_step(
+                                    &service,
+                                    &mut last_cairn_import_ms,
+                                    now_ms,
+                                );
+                            }
+                            Err(error) => {
+                                log_fence_rejected(DispatcherLane::CairnAutoImport, &lease, &error);
+                            }
                         }
                     }
                 }
@@ -903,39 +952,45 @@ fn spawn_maintenance_lane(mut cfg: MaintenanceLaneConfig) -> Option<std::thread:
                 if cfg.shutdown.is_stopped() {
                     break;
                 }
-                let now_ms = (cfg.service.clock)();
-                if let Some(lease) = cfg
-                    .coordination_gate
-                    .acquire_lease(DispatcherLane::SwarmAndMergeTrain, now_ms)
-                {
-                    match cfg.coordination_gate.validate_mutation_fence(
-                        &lease,
-                        DispatcherLane::SwarmAndMergeTrain,
-                        now_ms,
-                    ) {
-                        Ok(_) => {
-                            if let Some(conn) = ensure_lane_store(
-                                &cfg.service,
-                                &mut store,
-                                DispatcherLane::SwarmAndMergeTrain,
-                            ) {
-                                super::swarm::run_autonomous_swarm_watchdog_step(
+                if !is_cluster_follower(&cfg.service) {
+                    let now_ms = (cfg.service.clock)();
+                    if let Some(lease) = cfg
+                        .coordination_gate
+                        .acquire_lease(DispatcherLane::SwarmAndMergeTrain, now_ms)
+                    {
+                        match cfg.coordination_gate.validate_mutation_fence(
+                            &lease,
+                            DispatcherLane::SwarmAndMergeTrain,
+                            now_ms,
+                        ) {
+                            Ok(_) => {
+                                if let Some(conn) = ensure_lane_store(
                                     &cfg.service,
-                                    conn,
-                                    &mut cfg.watchdog,
+                                    &mut store,
+                                    DispatcherLane::SwarmAndMergeTrain,
+                                ) {
+                                    super::swarm::run_autonomous_swarm_watchdog_step(
+                                        &cfg.service,
+                                        conn,
+                                        &mut cfg.watchdog,
+                                        now_ms,
+                                    );
+                                }
+                                super::run_merge_train_driver_step(
+                                    &cfg.service,
+                                    cfg.merge_train_driver.as_mut(),
+                                    &mut cfg.last_merge_train_step_ms,
+                                    cfg.merge_train_step_interval_ms,
                                     now_ms,
                                 );
                             }
-                            super::run_merge_train_driver_step(
-                                &cfg.service,
-                                cfg.merge_train_driver.as_mut(),
-                                &mut cfg.last_merge_train_step_ms,
-                                cfg.merge_train_step_interval_ms,
-                                now_ms,
-                            );
-                        }
-                        Err(error) => {
-                            log_fence_rejected(DispatcherLane::SwarmAndMergeTrain, &lease, &error);
+                            Err(error) => {
+                                log_fence_rejected(
+                                    DispatcherLane::SwarmAndMergeTrain,
+                                    &lease,
+                                    &error,
+                                );
+                            }
                         }
                     }
                 }
@@ -1041,16 +1096,50 @@ mod tests {
     }
 
     #[test]
-    fn coordination_lease_gate_issues_monotonic_tokens_and_supports_standby_denial() {
+    fn coordination_lease_gate_issues_epoch_tokens_without_lane_self_invalidation()
+    -> Result<(), String> {
         let local = SingleHostCoordinatorLease::new("britton-desktop");
-        let first = local.acquire_lease(DispatcherLane::FastControl, 1_000);
-        let second = local.acquire_lease(DispatcherLane::AutonomousReconcile, 1_000);
-        assert!(first.is_some());
-        assert!(second.is_some());
-        if let (Some(a), Some(b)) = (first, second) {
-            assert_eq!(a.leader, "britton-desktop");
-            assert!(b.fencing_token > a.fencing_token);
-        }
+        let slow = local
+            .acquire_lease(DispatcherLane::AutonomousReconcile, 1_000)
+            .ok_or("expected reconcile lease")?;
+        let fast = local
+            .acquire_lease(DispatcherLane::FastControl, 1_000)
+            .ok_or("expected fast-control lease")?;
+        assert_eq!(slow.leader, "britton-desktop");
+        assert_eq!(fast.leader, "britton-desktop");
+        assert_eq!(slow.epoch, fast.epoch);
+        assert_eq!(slow.fencing_token, fast.fencing_token);
+
+        // FastControl validating MUST NOT spuriously invalidate a slow lane in the same epoch!
+        assert_eq!(
+            local.validate_mutation_fence(&fast, DispatcherLane::FastControl, 1_010)?,
+            fast.fencing_token
+        );
+        assert_eq!(
+            local.validate_mutation_fence(&slow, DispatcherLane::AutonomousReconcile, 1_020)?,
+            slow.fencing_token
+        );
+
+        // Real leadership/epoch transition MUST bump the token monotonically and fence old leases.
+        let next_epoch = local.advance_epoch();
+        assert!(next_epoch > slow.epoch);
+        let err = local
+            .validate_mutation_fence(&slow, DispatcherLane::AutonomousReconcile, 1_030)
+            .err()
+            .ok_or("prior epoch lease must be fenced after epoch transition")?;
+        assert!(
+            err.starts_with("stale_fencing_token:"),
+            "unexpected error: {err}"
+        );
+        let fresh = local
+            .acquire_lease(DispatcherLane::FastControl, 1_040)
+            .ok_or("expected fresh lease in new epoch")?;
+        assert_eq!(fresh.epoch, next_epoch);
+        assert_eq!(fresh.fencing_token, next_epoch);
+        assert_eq!(
+            local.validate_mutation_fence(&fresh, DispatcherLane::FastControl, 1_040)?,
+            next_epoch
+        );
 
         let is_leader = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&is_leader);
@@ -1074,6 +1163,106 @@ mod tests {
                 expires_at_ms: None,
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cluster_follower_skips_all_concurrent_dispatcher_lanes() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+        let enrollment = kiln_impl_core::Enrollment {
+            repositories: std::collections::BTreeSet::from(["onixresearch/kiln".to_owned()]),
+            actors: std::collections::BTreeSet::from(["operator".to_owned()]),
+        };
+        std::fs::write(
+            dir.path().join("enrollment.json"),
+            serde_json::to_vec(&enrollment).map_err(|err| err.to_string())?,
+        )
+        .map_err(|err| err.to_string())?;
+        let cfg_json = serde_json::json!({
+            "schema": "kiln.fleet.v1",
+            "machine": "britton-desktop",
+            "listen": ["127.0.0.1:0"],
+            "peers": {},
+            "operators": ["britton-desktop"],
+            "tailscale": "/run/current-system/sw/bin/tailscale",
+            "implementer": {
+                "database": dir.path().join("implementer.sqlite"),
+                "enrollment": dir.path().join("enrollment.json"),
+            },
+            "inventory": dir.path().join("inventory.json"),
+            "swarm": null,
+            "capture": null,
+            "policy": {},
+            "dispatch": { "enabled": false, "kinds": [] },
+            "authority_operator": "britton-desktop",
+        });
+        let parsed = crate::config::FleetConfig::from_json(
+            &serde_json::to_vec(&cfg_json).map_err(|err| err.to_string())?,
+        )?;
+        let service = Arc::new(crate::api::Service::new(parsed)?);
+
+        // Attach a non-bootstrapped Raft follower node (commit authority == false).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|err| err.to_string())?;
+        let listen_addr = listener.local_addr().map_err(|err| err.to_string())?;
+        let peer_b = std::net::TcpListener::bind("127.0.0.1:0")
+            .map_err(|err| err.to_string())?
+            .local_addr()
+            .map_err(|err| err.to_string())?;
+        let peer_c = std::net::TcpListener::bind("127.0.0.1:0")
+            .map_err(|err| err.to_string())?
+            .local_addr()
+            .map_err(|err| err.to_string())?;
+        let key = crate::orchestrate::plane::cluster::ClusterKey::derive(
+            b"concurrent-follower-gate-test-secret",
+        )
+        .map_err(|err| format!("derive cluster key: {err}"))?;
+        let mut peers = std::collections::BTreeMap::new();
+        peers.insert("node-b".to_owned(), peer_b);
+        peers.insert("node-c".to_owned(), peer_c);
+        let settings = crate::orchestrate::plane::cluster::ClusterSettings::new(
+            "node-a",
+            listen_addr,
+            peers,
+            key,
+        )
+        .with_listener(listener)
+        .with_state_dir(dir.path().join("raft-state"))
+        .with_bootstrap(false);
+        let cluster = Arc::new(
+            crate::orchestrate::plane::cluster::ClusterCoordinator::start_with_snapshotter(
+                settings,
+                service.replica_applier(),
+                service.replica_snapshotter(),
+            )
+            .map_err(|err| format!("start follower cluster coordinator: {err}"))?,
+        );
+        service.attach_cluster(Arc::clone(&cluster));
+        assert!(is_cluster_follower(&service));
+
+        let lease_calls = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&lease_calls);
+        let mut dispatcher = super::super::Dispatcher::new(Arc::clone(&service))?;
+        dispatcher.set_pressure_sampling_enabled(false);
+        dispatcher.set_fast_lane_interval_ms(10);
+        dispatcher.set_leadership_check(move |_lane, _now| {
+            counter.fetch_add(1, Ordering::AcqRel);
+            Some(1)
+        });
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopper = Arc::clone(&stop);
+        let timer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            stopper.store(true, Ordering::Release);
+        });
+        dispatcher.run_until(stop);
+        let _ = timer.join();
+        assert_eq!(
+            lease_calls.load(Ordering::Acquire),
+            0,
+            "Raft follower must NEVER execute any concurrent dispatcher lane"
+        );
+        Ok(())
     }
 
     #[test]

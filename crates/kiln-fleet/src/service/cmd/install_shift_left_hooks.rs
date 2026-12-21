@@ -422,7 +422,7 @@ fn install_git_template(
 ) -> Result<InstallGitTemplateOutput, String> {
     let template_dir = resolve_template_dir(options.template_dir.as_deref())?;
     let pre_commit_path = template_dir.join("hooks").join("pre-commit");
-    let pre_commit_block = render_pre_commit_block(options);
+    let pre_commit_block = render_pre_commit_block(options)?;
 
     let hook_changed = sync_hook_file(
         &pre_commit_path,
@@ -818,8 +818,8 @@ fn install_hooks(
     let pre_commit_path = resolve_pre_commit_hook_path(&options.repo)?;
     let post_edit_path = options.repo.join(".kiln").join("post-edit-vein-guard.sh");
 
-    let pre_commit_block = render_pre_commit_block(options);
-    let post_edit_block = render_post_edit_block(options);
+    let pre_commit_block = render_pre_commit_block(options)?;
+    let post_edit_block = render_post_edit_block(options)?;
 
     let pre_commit_changed = sync_hook_file(
         &pre_commit_path,
@@ -844,53 +844,207 @@ fn install_hooks(
     })
 }
 
+fn reject_symlink_if_present(path: &Path, label: &str) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("refusing symlink at {label} {}", path.display()))
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!(
+            "failed to inspect {label} {}: {err}",
+            path.display()
+        )),
+    }
+}
+
+fn is_verified_git_worktree_dir(canon_gitdir: &Path, canon_dot_git_file: &Path) -> bool {
+    let Some(parent) = canon_gitdir.parent() else {
+        return false;
+    };
+    if parent.file_name().and_then(|n| n.to_str()) != Some("worktrees") {
+        return false;
+    }
+    let back_pointer = canon_gitdir.join("gitdir");
+    if !back_pointer.is_file() {
+        return false;
+    }
+    let Ok(raw_back) = read_bounded_utf8(&back_pointer) else {
+        return false;
+    };
+    let back_trimmed = raw_back.trim();
+    if back_trimmed.is_empty() || back_trimmed.contains('\0') {
+        return false;
+    }
+    let back_path = Path::new(back_trimmed);
+    let resolved_back = if back_path.is_absolute() {
+        back_path.to_path_buf()
+    } else {
+        canon_gitdir.join(back_path)
+    };
+    std::fs::canonicalize(&resolved_back).is_ok_and(|canon_back| canon_back == canon_dot_git_file)
+}
+
 fn resolve_pre_commit_hook_path(repo: &Path) -> Result<PathBuf, String> {
+    let canon_repo = std::fs::canonicalize(repo).map_err(|err| {
+        format!(
+            "failed to canonicalize repository path {}: {err}",
+            repo.display()
+        )
+    })?;
     let dot_git = repo.join(".git");
-    if dot_git.is_file() {
+    reject_symlink_if_present(&dot_git, ".git")?;
+
+    let gitdir_root = if dot_git.is_file() {
+        let canon_dot_git_file = std::fs::canonicalize(&dot_git).map_err(|err| {
+            format!(
+                "failed to canonicalize .git file {}: {err}",
+                dot_git.display()
+            )
+        })?;
         let raw = read_bounded_utf8(&dot_git)?;
-        if let Some(gitdir_raw) = raw.lines().find_map(|line| {
+        let Some(gitdir_raw) = raw.lines().find_map(|line| {
             line.trim()
                 .strip_prefix("gitdir:")
                 .map(str::trim)
                 .filter(|path| !path.is_empty())
-        }) {
-            let gitdir = PathBuf::from(gitdir_raw);
-            let resolved = if gitdir.is_absolute() {
-                gitdir
-            } else {
-                repo.join(gitdir)
-            };
-            return Ok(resolved.join("hooks").join("pre-commit"));
+        }) else {
+            return Err(format!(
+                ".git file {} missing valid 'gitdir:' entry",
+                dot_git.display()
+            ));
+        };
+        if gitdir_raw.contains('\0') || gitdir_raw.chars().any(char::is_control) {
+            return Err(format!(
+                ".git file {} contains control characters in gitdir",
+                dot_git.display()
+            ));
         }
-    }
-    Ok(dot_git.join("hooks").join("pre-commit"))
+        let gitdir = PathBuf::from(gitdir_raw);
+        let resolved = if gitdir.is_absolute() {
+            gitdir
+        } else {
+            canon_repo.join(gitdir)
+        };
+        reject_symlink_if_present(&resolved, "gitdir target")?;
+        let canon_gitdir = std::fs::canonicalize(&resolved).map_err(|err| {
+            format!(
+                "gitdir target {} does not exist or cannot be canonicalized: {err}",
+                resolved.display()
+            )
+        })?;
+        if !canon_gitdir.is_dir() {
+            return Err(format!(
+                "gitdir target {} is not a directory",
+                canon_gitdir.display()
+            ));
+        }
+        let confined_in_repo = canon_gitdir.starts_with(&canon_repo);
+        let valid_worktree = is_verified_git_worktree_dir(&canon_gitdir, &canon_dot_git_file);
+        if !confined_in_repo && !valid_worktree {
+            return Err(format!(
+                "refusing gitdir '{}' escaping repository root '{}' (not a verified .git/worktrees entry)",
+                canon_gitdir.display(),
+                canon_repo.display()
+            ));
+        }
+        canon_gitdir
+    } else if dot_git.is_dir() {
+        let canon_dot_git = std::fs::canonicalize(&dot_git).map_err(|err| {
+            format!(
+                "failed to canonicalize .git directory {}: {err}",
+                dot_git.display()
+            )
+        })?;
+        if !canon_dot_git.starts_with(&canon_repo) {
+            return Err(format!(
+                "refusing .git directory {} outside repository root {}",
+                canon_dot_git.display(),
+                canon_repo.display()
+            ));
+        }
+        dot_git
+    } else {
+        dot_git
+    };
+
+    let hooks_dir = gitdir_root.join("hooks");
+    reject_symlink_if_present(&hooks_dir, "hooks directory")?;
+    let hook_path = hooks_dir.join("pre-commit");
+    reject_symlink_if_present(&hook_path, "pre-commit hook")?;
+    Ok(hook_path)
 }
 
-fn render_pre_commit_block(options: &InstallShiftLeftHooksOptions) -> String {
+fn resolve_executable_in_path_env(
+    program: &str,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let env_val = path_env?;
+    for dir in std::env::split_paths(env_val) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_effective_vein_bin_with_path(
+    options: &InstallShiftLeftHooksOptions,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(ref explicit) = options.vein_bin {
+        return Ok(Some(explicit.clone()));
+    }
+    if let Some(found) = resolve_executable_in_path_env(DEFAULT_VEIN_BIN, path_env) {
+        return Ok(Some(found));
+    }
+    if options.octet_bin.is_some() {
+        return Ok(None);
+    }
+    Err(
+        "cannot install shift-left hooks: --vein-bin was omitted and 'vein' was not found on PATH; pass --vein-bin PATH or --octet-bin PATH"
+            .to_owned(),
+    )
+}
+
+fn render_pre_commit_block(options: &InstallShiftLeftHooksOptions) -> Result<String, String> {
+    let path_env = std::env::var_os("PATH");
+    render_pre_commit_block_with_path(options, path_env.as_deref())
+}
+
+fn render_pre_commit_block_with_path(
+    options: &InstallShiftLeftHooksOptions,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Result<String, String> {
+    let effective_vein_bin = resolve_effective_vein_bin_with_path(options, path_env)?;
     let kiln_bin = options
         .kiln_bin
         .as_deref()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| DEFAULT_KILN_BIN.to_owned());
-    let kiln_bin_quoted = shell_single_quote(&kiln_bin);
+    let kiln_bin_quoted = shell_single_quote(&kiln_bin)?;
 
     let store_expr = match options.playbook_store.as_deref() {
-        Some(path) => shell_single_quote(&path.display().to_string()),
+        Some(path) => shell_single_quote(&path.display().to_string())?,
         None => format!("\"$REPO_ROOT/{DEFAULT_PLAYBOOK_STORE_REL}\""),
     };
 
     let fleet_index_flag = match options.fleet_index.as_deref() {
         Some(path) => format!(
             " --fleet-index {}",
-            shell_single_quote(&path.display().to_string())
+            shell_single_quote(&path.display().to_string())?
         ),
         None => String::new(),
     };
 
-    let vein_flag = match options.vein_bin.as_deref() {
+    let vein_flag = match effective_vein_bin.as_deref() {
         Some(path) => format!(
             " --vein-bin {}",
-            shell_single_quote(&path.display().to_string())
+            shell_single_quote(&path.display().to_string())?
         ),
         None => String::new(),
     };
@@ -898,7 +1052,7 @@ fn render_pre_commit_block(options: &InstallShiftLeftHooksOptions) -> String {
     let octet_flag = match options.octet_bin.as_deref() {
         Some(path) => format!(
             " --octet-bin {}",
-            shell_single_quote(&path.display().to_string())
+            shell_single_quote(&path.display().to_string())?
         ),
         None => String::new(),
     };
@@ -906,36 +1060,40 @@ fn render_pre_commit_block(options: &InstallShiftLeftHooksOptions) -> String {
     let octet_cache_flag = match options.octet_cache_dir.as_deref() {
         Some(path) => format!(
             " --octet-cache-dir {}",
-            shell_single_quote(&path.display().to_string())
+            shell_single_quote(&path.display().to_string())?
         ),
         None => String::new(),
     };
 
-    format!(
+    Ok(format!(
         "{SHIFT_LEFT_HOOK_BEGIN_SENTINEL}\n\
 REPO_ROOT=\"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\"\n\
 {kiln_bin_quoted} pre-commit-vein-gate --repo \"$REPO_ROOT\" --diff-base HEAD --ingest-mneme {store_expr}{fleet_index_flag}{vein_flag}{octet_flag}{octet_cache_flag} || exit $?\n\
 {SHIFT_LEFT_HOOK_END_SENTINEL}"
-    )
+    ))
 }
 
-fn render_post_edit_block(options: &InstallShiftLeftHooksOptions) -> String {
-    let vein_bin = options
+fn render_post_edit_block(options: &InstallShiftLeftHooksOptions) -> Result<String, String> {
+    let path_env = std::env::var_os("PATH");
+    let resolved_vein = options
         .vein_bin
+        .clone()
+        .or_else(|| resolve_executable_in_path_env(DEFAULT_VEIN_BIN, path_env.as_deref()));
+    let vein_bin = resolved_vein
         .as_deref()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| DEFAULT_VEIN_BIN.to_owned());
-    let vein_bin_quoted = shell_single_quote(&vein_bin);
+    let vein_bin_quoted = shell_single_quote(&vein_bin)?;
 
     let fleet_index_line = match options.fleet_index.as_deref() {
         Some(path) => format!(
             "FLEET_INDEX=\"${{VEIN_FLEET_INDEX:-{}}}\"",
-            shell_double_quote_inner(&path.display().to_string())
+            shell_double_quote_inner(&path.display().to_string())?
         ),
         None => "FLEET_INDEX=\"${VEIN_FLEET_INDEX:-}\"".to_owned(),
     };
 
-    format!(
+    Ok(format!(
         "{SHIFT_LEFT_HOOK_BEGIN_SENTINEL}\n\
 if [ \"$#\" -lt 1 ] || [ -z \"$1\" ]; then\n\
   echo \"usage: post-edit-vein-guard.sh <file>\" >&2\n\
@@ -948,7 +1106,7 @@ else\n\
   {vein_bin_quoted} guard \"$1\" --fail-on-weaker-drift --json || exit $?\n\
 fi\n\
 {SHIFT_LEFT_HOOK_END_SENTINEL}"
-    )
+    ))
 }
 
 /// Pure helper that inserts or replaces the managed sentinel block while preserving
@@ -1095,20 +1253,26 @@ fn read_bounded_utf8(path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("{} is not valid UTF-8", path.display()))
 }
 
-fn shell_single_quote(value: &str) -> String {
+fn shell_single_quote(value: &str) -> Result<String, String> {
+    if value.chars().any(char::is_control) {
+        return Err("hook option path must not contain control characters or newlines".to_owned());
+    }
     let escaped = value.replace('\'', "'\"'\"'");
-    format!("'{escaped}'")
+    Ok(format!("'{escaped}'"))
 }
 
-fn shell_double_quote_inner(value: &str) -> String {
+fn shell_double_quote_inner(value: &str) -> Result<String, String> {
+    if value.chars().any(char::is_control) {
+        return Err("hook option path must not contain control characters or newlines".to_owned());
+    }
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
-        if matches!(ch, '\\' | '"' | '$' | '`') {
+        if matches!(ch, '\\' | '"' | '$' | '`' | '}') {
             out.push('\\');
         }
         out.push(ch);
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1180,12 +1344,15 @@ mod tests {
         let parsed = parse_options(&ok_args).map_err(|err| err.0)?;
         assert!(parsed.install_git_template);
         assert_eq!(parsed.template_dir, Some(PathBuf::from("/tmp/kiln-tmpl")));
-        assert_eq!(parsed.octet_bin, Some(PathBuf::from("/usr/bin/cargo-octet")));
+        assert_eq!(
+            parsed.octet_bin,
+            Some(PathBuf::from("/usr/bin/cargo-octet"))
+        );
         assert_eq!(
             parsed.octet_cache_dir,
             Some(PathBuf::from("/tmp/octet-cache"))
         );
-        let block = render_pre_commit_block(&parsed);
+        let block = render_pre_commit_block(&parsed)?;
         assert!(block.contains("--fleet-index '/tmp/fleet.bin'"));
         assert!(block.contains("--vein-bin '/usr/bin/vein'"));
         assert!(block.contains("--octet-bin '/usr/bin/cargo-octet'"));
@@ -1219,5 +1386,84 @@ mod tests {
         assert!(porcelain_status_is_dirty(
             " M .kiln/post-edit-vein-guard.sh\n"
         ));
+    }
+
+    #[test]
+    fn resolve_pre_commit_hook_path_rejects_escaping_gitdir_and_allows_verified_worktree()
+    -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|err| format!("tempdir failed: {err}"))?;
+        let outside = dir.path().join("outside");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&outside).map_err(|err| err.to_string())?;
+        std::fs::create_dir_all(&repo).map_err(|err| err.to_string())?;
+
+        // 1. Absolute gitdir outside repo MUST fail closed!
+        std::fs::write(
+            repo.join(".git"),
+            format!("gitdir: {}\n", outside.display()),
+        )
+        .map_err(|err| err.to_string())?;
+        assert!(
+            resolve_pre_commit_hook_path(&repo).is_err(),
+            "absolute gitdir outside repo must be rejected"
+        );
+
+        // 2. Relative `../outside` traversal gitdir MUST fail closed!
+        std::fs::write(repo.join(".git"), "gitdir: ../outside\n").map_err(|err| err.to_string())?;
+        assert!(
+            resolve_pre_commit_hook_path(&repo).is_err(),
+            "relative escaping gitdir must be rejected"
+        );
+
+        // 3. Genuine bidirectional worktree under `<main>/.git/worktrees/wt1` MUST succeed!
+        let wt_gitdir = dir.path().join("main-repo/.git/worktrees/wt1");
+        std::fs::create_dir_all(&wt_gitdir).map_err(|err| err.to_string())?;
+        std::fs::write(
+            repo.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .map_err(|err| err.to_string())?;
+        std::fs::write(
+            wt_gitdir.join("gitdir"),
+            format!("{}\n", repo.join(".git").display()),
+        )
+        .map_err(|err| err.to_string())?;
+        let resolved = resolve_pre_commit_hook_path(&repo)?;
+        assert!(resolved.ends_with("hooks/pre-commit"));
+        Ok(())
+    }
+
+    #[test]
+    fn shell_quoting_escapes_closing_brace_rejects_control_chars_and_requires_vein_bin()
+    -> Result<(), String> {
+        let escaped = shell_double_quote_inner("/tmp/a}b$c`d\"e\\f")?;
+        assert_eq!(escaped, r#"/tmp/a\}b\$c\`d\"e\\f"#);
+        assert!(shell_double_quote_inner("/tmp/bad\nline").is_err());
+        assert!(shell_double_quote_inner("/tmp/bad\0nul").is_err());
+        assert!(shell_single_quote("/tmp/bad\nline").is_err());
+
+        // When --vein-bin and --octet-bin are omitted AND PATH has no vein, install fails closed!
+        let opts = InstallShiftLeftHooksOptions {
+            repo: PathBuf::from("/tmp/repo"),
+            workspace_root: None,
+            install_git_template: false,
+            template_dir: None,
+            set_global_config: false,
+            only_clean: false,
+            fleet_index: None,
+            playbook_store: None,
+            vein_bin: None,
+            octet_bin: None,
+            octet_cache_dir: None,
+            kiln_bin: None,
+            dry_run: false,
+            json: false,
+        };
+        assert!(
+            render_pre_commit_block_with_path(&opts, Some(std::ffi::OsStr::new("/nonexistent")))
+                .is_err(),
+            "omitting --vein-bin with no vein on PATH must fail closed instead of writing broken hook"
+        );
+        Ok(())
     }
 }

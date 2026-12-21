@@ -6,8 +6,8 @@
     "derive-world-mneme-functional-vaults"
   ],
   "groups": [
-    "derive-world",
-    "wave-3"
+    "feature:derive-world",
+    "feature:wave-3"
   ],
   "workflow_profile": {
     "id": "spec-driven",

@@ -3,6 +3,7 @@
 impl super::apply::ReconcileExecutor {
     pub(super) fn execute_finalizer_action(
         &mut self,
+        service: Option<&crate::api::Service>,
         store: &mut kiln_implementer::Implementer,
         current_rv: &mut u64,
         action: &kiln_fleet_core::reconciler::FinalizerReconcileAction,
@@ -14,6 +15,7 @@ impl super::apply::ReconcileExecutor {
                 key,
                 attempt_number,
             } => self.execute_finalizer_cleanup(
+                service,
                 store,
                 current_rv,
                 attempt_id,
@@ -24,9 +26,14 @@ impl super::apply::ReconcileExecutor {
                 attempt_id,
                 key,
                 reason,
-            } => {
-                self.escalate_stuck_finalizer(store, current_rv, attempt_id, *key, (reason, now_ms))
-            }
+            } => self.escalate_stuck_finalizer(
+                service,
+                store,
+                current_rv,
+                attempt_id,
+                *key,
+                (reason, now_ms),
+            ),
             kiln_fleet_core::reconciler::FinalizerReconcileAction::WaitBackoff {
                 attempt_id,
                 key,
@@ -42,6 +49,7 @@ impl super::apply::ReconcileExecutor {
 
     fn execute_finalizer_cleanup(
         &mut self,
+        service: Option<&crate::api::Service>,
         store: &mut kiln_implementer::Implementer,
         current_rv: &mut u64,
         attempt_id: &str,
@@ -50,8 +58,11 @@ impl super::apply::ReconcileExecutor {
     ) -> super::model::ActionExecutionOutcome {
         let (attempt_number, now_ms) = meta;
         match self.driver.cleanup_finalizer(attempt_id, key.as_str()) {
-            Ok(()) => self.complete_finalizer_cleanup(store, current_rv, attempt_id, key, meta),
+            Ok(()) => {
+                self.complete_finalizer_cleanup(service, store, current_rv, attempt_id, key, meta)
+            }
             Err(error) => self.record_finalizer_cleanup_failure(
+                service,
                 store,
                 current_rv,
                 (attempt_id, key, attempt_number, now_ms),
@@ -62,6 +73,7 @@ impl super::apply::ReconcileExecutor {
 
     fn complete_finalizer_cleanup(
         &mut self,
+        service: Option<&crate::api::Service>,
         store: &mut kiln_implementer::Implementer,
         current_rv: &mut u64,
         attempt_id: &str,
@@ -70,8 +82,8 @@ impl super::apply::ReconcileExecutor {
     ) -> super::model::ActionExecutionOutcome {
         let (attempt_number, now_ms) = meta;
         let cmd = kiln_fleet_core::finalizers::FinalizerCommand::Complete { key, now_ms };
-        match store.fleet_step_finalizer(attempt_id, cmd, now_ms) {
-            Ok((_, _, new_rv)) => {
+        match step_finalizer_replicated(service, store, attempt_id, cmd, now_ms) {
+            Ok((_, new_rv)) => {
                 *current_rv = new_rv;
                 self.finalizer_attempts
                     .remove(&(attempt_id.to_owned(), key));
@@ -94,6 +106,7 @@ impl super::apply::ReconcileExecutor {
 
     fn record_finalizer_cleanup_failure(
         &mut self,
+        service: Option<&crate::api::Service>,
         store: &mut kiln_implementer::Implementer,
         current_rv: &mut u64,
         target: (&str, kiln_fleet_core::finalizers::FinalizerKey, u32, u64),
@@ -106,20 +119,21 @@ impl super::apply::ReconcileExecutor {
             error: sanitized.clone(),
             now_ms,
         };
-        match store.fleet_step_finalizer(attempt_id, cmd, now_ms) {
-            Ok((next_state, _, new_rv)) => {
+        match step_finalizer_replicated(service, store, attempt_id, cmd, now_ms) {
+            Ok((next_state, new_rv)) => {
                 *current_rv = new_rv;
                 let recorded = next_state
-                    .attempts
-                    .get(&key)
-                    .copied()
+                    .as_ref()
+                    .and_then(|s| s.attempts.get(&key).copied())
                     .unwrap_or(attempt_number);
                 self.finalizer_attempts
                     .insert((attempt_id.to_owned(), key), (recorded, now_ms));
-                if matches!(
-                    next_state.phase,
-                    kiln_fleet_core::finalizers::AttemptLifecyclePhase::FinalizerStuck { .. }
-                ) {
+                if next_state.as_ref().is_some_and(|s| {
+                    matches!(
+                        s.phase,
+                        kiln_fleet_core::finalizers::AttemptLifecyclePhase::FinalizerStuck { .. }
+                    )
+                }) {
                     super::model::ActionExecutionOutcome::Escalated {
                         reason: format!(
                             "finalizer {} for {attempt_id} escalated to stuck after {recorded} failure(s): {sanitized}",
@@ -154,6 +168,7 @@ impl super::apply::ReconcileExecutor {
 
     fn escalate_stuck_finalizer(
         &self,
+        service: Option<&crate::api::Service>,
         store: &mut kiln_implementer::Implementer,
         current_rv: &mut u64,
         attempt_id: &str,
@@ -170,7 +185,9 @@ impl super::apply::ReconcileExecutor {
                 kiln_fleet_core::finalizers::AttemptLifecyclePhase::Terminating { .. }
             )
             && state.pending.contains(&key)
-            && let Ok((_, _, new_rv)) = store.fleet_step_finalizer(
+            && let Ok((_, new_rv)) = step_finalizer_replicated(
+                service,
+                store,
                 attempt_id,
                 kiln_fleet_core::finalizers::FinalizerCommand::FailAttempt {
                     key,
@@ -183,5 +200,34 @@ impl super::apply::ReconcileExecutor {
             *current_rv = new_rv;
         }
         super::model::ActionExecutionOutcome::Escalated { reason: sanitized }
+    }
+}
+
+fn step_finalizer_replicated(
+    service: Option<&crate::api::Service>,
+    store: &mut kiln_implementer::Implementer,
+    attempt_id: &str,
+    command: kiln_fleet_core::finalizers::FinalizerCommand,
+    now_ms: u64,
+) -> Result<(Option<kiln_fleet_core::finalizers::FinalizerState>, u64), String> {
+    if let Some(svc) = service.filter(|svc| svc.cluster().is_some()) {
+        let op = crate::gateway::core::mux::dispatch_op::InternalDispatchOp::StepFinalizer {
+            attempt_key: attempt_id.to_owned(),
+            command,
+        };
+        match svc.replicate_dispatch_op::<bool>(&op, now_ms)? {
+            Some(_) => {
+                let next_state = store
+                    .fleet_finalizers()
+                    .ok()
+                    .and_then(|map| map.get(attempt_id).cloned());
+                let new_rv = store.fleet_head_rv()?;
+                Ok((next_state, new_rv))
+            }
+            None => Err("fleet_cluster_not_leader: finalizer step not replicated".to_owned()),
+        }
+    } else {
+        let (next_state, _, new_rv) = store.fleet_step_finalizer(attempt_id, command, now_ms)?;
+        Ok((Some(next_state), new_rv))
     }
 }

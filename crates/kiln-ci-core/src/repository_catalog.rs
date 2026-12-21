@@ -148,8 +148,7 @@ pub fn canonical_repository_identity(key: &str) -> ContentId {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"kiln.repository.v1\0");
     hasher.update(key.as_bytes());
-    let hex = hasher.finalize().to_hex();
-    ContentId::from_blake3_hex(hex.as_str()).unwrap_or_else(|_| unreachable!())
+    crate::monorepo::finish(hasher)
 }
 
 /// Normalize and validate a remote URL or Radicle RID for the given provider and role.

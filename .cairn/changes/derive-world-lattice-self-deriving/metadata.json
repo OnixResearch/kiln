@@ -5,8 +5,8 @@
     "derive-world-noble-proof-commits"
   ],
   "groups": [
-    "derive-world",
-    "wave-4"
+    "feature:derive-world",
+    "feature:wave-4"
   ],
   "workflow_profile": {
     "id": "spec-driven",

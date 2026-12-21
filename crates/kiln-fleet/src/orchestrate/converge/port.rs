@@ -27,6 +27,23 @@ pub trait DeployDriver: Send + Sync {
     /// Returns a bounded diagnostic if validation fails or deployment fails.
     fn run_deploy(&self, host: &str, target_rev: &str) -> Result<(), String>;
 
+    /// Deploy `target_rev` onto `host`, passing the reconciler's active
+    /// `<host> system` claim identity and fencing token so `onix-deploy` can
+    /// reuse the reconciler's claim instead of self-conflicting with HTTP 409.
+    ///
+    /// # Errors
+    /// Returns a bounded diagnostic if validation fails or deployment fails.
+    fn run_deploy_with_claim(
+        &self,
+        host: &str,
+        target_rev: &str,
+        claim_id: Option<&str>,
+        claim_fence: Option<u64>,
+    ) -> Result<(), String> {
+        let _ = (claim_id, claim_fence);
+        self.run_deploy(host, target_rev)
+    }
+
     /// Perform cleanup for finalizer resource `(key, kind)`.
     ///
     /// # Errors

@@ -131,14 +131,43 @@ pub(crate) fn probe_host_mantle_facts(
     probe_host_mantle_facts_from(inventory, crate::runtime::env_var, probe_path_kind)
 }
 
+/// Probe Mantle facts safely for a target `machine` using injected env/path callbacks.
+///
+/// For remote or different-architecture worker hosts (`machine.herdr_machine.is_some()`),
+/// NEVER probes the coordinator's local filesystem or injects the coordinator's local
+/// `/nix/store/...` `RUSTC_WRAPPER` binary path into the remote host (preventing wrong-arch
+/// ELF failures such as injecting an `x86_64` `/nix/store` wrapper into an `aarch64` host).
+#[must_use]
+pub(crate) fn probe_host_mantle_facts_for_machine_from(
+    inventory: &kiln_adapter_herdr::HerdrInventory,
+    machine: Option<&kiln_adapter_herdr::HerdrMachine>,
+    lookup_env: impl Fn(&str) -> Option<String>,
+    probe_kind: impl Fn(&std::path::Path) -> ProbedPathKind,
+) -> kiln_fleet_core::mantle_exec::MantleHostFacts {
+    if machine.is_some_and(|m| m.herdr_machine.is_some()) {
+        return kiln_fleet_core::mantle_exec::MantleHostFacts::default();
+    }
+    probe_host_mantle_facts_from(inventory, lookup_env, probe_kind)
+}
+
 /// Construct a worker boot environment for `worktree_path`, auto-wiring `RUSTC_WRAPPER` and
 /// unified `ONIX_MANTLE_STATE_DIR` / `KILN_MANTLE_STATE` via
-/// [`kiln_fleet_core::mantle_exec::plan_attempt_mantle_env`] whenever `mantle-rust-cache` is live.
-pub(crate) fn build_attempt_boot_environment(
+/// [`kiln_fleet_core::mantle_exec::plan_attempt_mantle_env`] whenever `mantle-rust-cache` is live
+/// on the target host.
+///
+/// Remote/cross-arch machines fail open on Mantle auto-probing so the coordinator's local
+/// `/nix/store` binary paths are never injected across hosts.
+pub(crate) fn build_attempt_boot_environment_for_machine(
     worktree_path: &str,
     inventory: &kiln_adapter_herdr::HerdrInventory,
+    machine: Option<&kiln_adapter_herdr::HerdrMachine>,
 ) -> Result<super::super::helpers::blueprint::WorkerBootEnvironment, String> {
-    let facts = probe_host_mantle_facts(inventory);
+    let facts = probe_host_mantle_facts_for_machine_from(
+        inventory,
+        machine,
+        crate::runtime::env_var,
+        probe_path_kind,
+    );
     match kiln_fleet_core::mantle_exec::plan_attempt_mantle_env(&facts) {
         Ok(planned) => {
             let boot =
@@ -323,7 +352,8 @@ impl super::super::cycle::Dispatcher {
             &attempt.identity,
         );
         let path = super::super::helpers::blueprint::worktree_path(&machine, &attempt.identity)?;
-        let boot_env = build_attempt_boot_environment(&path, herdr.inventory())?;
+        let boot_env =
+            build_attempt_boot_environment_for_machine(&path, herdr.inventory(), Some(&machine))?;
         Ok(Some(PlacingSpec {
             session,
             attempt,

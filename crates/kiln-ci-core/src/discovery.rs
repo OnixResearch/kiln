@@ -8,8 +8,8 @@ pub use realization::{
     BuildProfile, CANONICAL_NIX_STORE_DIR, CachePublishAuthority, CacheReadPolicy,
     ClosureTransferMode, LogicalStoreEndpoint, MAX_REALIZED_REFERENCES, MAX_REALIZED_SIGNATURES,
     MAX_SIGNATURE_ENTRY_BYTES, MAX_STORE_URI_BYTES, MAX_SUPPORTED_SYSTEMS, MAX_TRUSTED_PUBLIC_KEYS,
-    MAX_TRUSTED_SUBSTITUTERS, PublishAuthorization, QUALIFIED_MULTIARCH_SYSTEMS, RealizationOutcome,
-    RealizationProvenance, RealizedOutputFact,
+    MAX_TRUSTED_SUBSTITUTERS, PublishAuthorization, QUALIFIED_MULTIARCH_SYSTEMS,
+    RealizationOutcome, RealizationProvenance, RealizedOutputFact,
 };
 pub use stream::{
     AdmittedEvalError, AdmittedOutputRow, AttributeAlias, AttributeRowOutcome,
@@ -363,7 +363,7 @@ pub fn map_task_proposals(
     let mut task_by_derivation = BTreeMap::new();
     let mut proposal_by_attribute = BTreeMap::new();
     for job in &ordered {
-        let mapping_identity = task_mapping_identity(plan, job);
+        let mapping_identity = task_mapping_identity(plan, job)?;
         let task_id = TaskId::new(format!("{TASK_ID_PREFIX}{}", mapping_identity.as_str()))?;
         task_by_derivation.insert(job.derivation.clone(), task_id.clone());
         proposal_by_attribute.insert(
@@ -686,8 +686,7 @@ pub fn compute_discovery_observation_identity(
         "gc_root_state",
         gc_root_state_label(gc_roots.state).as_bytes(),
     );
-    ContentId::from_blake3_hex(hasher.finalize().to_hex().to_string())
-        .unwrap_or_else(|_| unreachable!())
+    crate::monorepo::finish(hasher)
 }
 
 // r[impl kiln.nix_eval_jobs.task_mapping]
@@ -991,7 +990,7 @@ fn validate_job(plan: &DiscoveryEffectPlan, job: &DiscoveredJob) -> CoreResult<(
     Ok(())
 }
 
-fn task_mapping_identity(plan: &DiscoveryEffectPlan, job: &DiscoveredJob) -> ContentId {
+fn task_mapping_identity(plan: &DiscoveryEffectPlan, job: &DiscoveredJob) -> CoreResult<ContentId> {
     let mut hasher = blake3::Hasher::new();
     update_field(&mut hasher, "schema", DISCOVERY_TASK_SCHEMA.as_bytes());
     update_field(
@@ -1027,7 +1026,6 @@ fn task_mapping_identity(plan: &DiscoveryEffectPlan, job: &DiscoveredJob) -> Con
         update_external_ref(&mut hasher, "output_path", &output.path);
     }
     ContentId::from_blake3_hex(hasher.finalize().to_hex().to_string())
-        .unwrap_or_else(|_| unreachable!())
 }
 
 fn update_external_ref(hasher: &mut blake3::Hasher, label: &str, reference: &ExternalRef) {
@@ -1058,11 +1056,7 @@ fn update_u64(hasher: &mut blake3::Hasher, label: &str, value: u64) {
 }
 
 fn update_usize(hasher: &mut blake3::Hasher, label: &str, value: usize) {
-    update_u64(
-        hasher,
-        label,
-        u64::try_from(value).unwrap_or_else(|_| unreachable!()),
-    );
+    update_u64(hasher, label, u64::try_from(value).unwrap_or(u64::MAX));
 }
 
 const fn source_mode_label(value: DiscoverySourceMode) -> &'static str {
@@ -1114,8 +1108,8 @@ const fn gc_root_state_label(value: GcRootState) -> &'static str {
 }
 
 fn update_field(hasher: &mut blake3::Hasher, label: &str, value: &[u8]) {
-    let label_length = u64::try_from(label.len()).unwrap_or_else(|_| unreachable!());
-    let value_length = u64::try_from(value.len()).unwrap_or_else(|_| unreachable!());
+    let label_length = u64::try_from(label.len()).unwrap_or(u64::MAX);
+    let value_length = u64::try_from(value.len()).unwrap_or(u64::MAX);
     hasher.update(&label_length.to_le_bytes());
     hasher.update(label.as_bytes());
     hasher.update(&value_length.to_le_bytes());

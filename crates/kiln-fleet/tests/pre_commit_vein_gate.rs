@@ -315,6 +315,7 @@ fn local_vein_bin_and_git_diff_derivation_work_offline() -> Result<(), String> {
     run_git(&["add", "lib.rs"])?;
     run_git(&["commit", "-q", "-m", "init"])?;
     write_text(&repo_dir.join("lib.rs"), "pub fn f() -> u8 { 2 }\n")?;
+    run_git(&["add", "lib.rs"])?;
 
     let fake_vein = dir.path().join("fake-vein.sh");
     write_text(
@@ -734,6 +735,7 @@ exit 0\n",
     //    - failing drift blocks commit AND populates rolling playbook store;
     //    - clean drift exits 0 and ran the preserved user hook.
     write_text(&repo_dir.join("lib.rs"), "pub fn f() -> u8 { 2 }\n")?;
+    run_git(&["add", "lib.rs"])?;
     write_text(&mode_file, "fail")?;
     let hook_fail = Command::new(&pre_commit_path)
         .current_dir(&repo_dir)
@@ -1010,8 +1012,14 @@ fn four_gate_pre_commit_catches_nickel_drift_and_octet_raw_domain_string_and_emi
     let src_dir = repo_dir.join("src");
     std::fs::create_dir_all(&config_dir).map_err(|err| format!("mkdir config failed: {err}"))?;
     std::fs::create_dir_all(&src_dir).map_err(|err| format!("mkdir src failed: {err}"))?;
-    write_text(&config_dir.join("contracts.ncl"), "{ Hex = fun x => true }\n")?;
-    write_text(&src_dir.join("model.rs"), "pub struct DeployRequest { pub digest: String }\n")?;
+    write_text(
+        &config_dir.join("contracts.ncl"),
+        "{ Hex = fun x => true }\n",
+    )?;
+    write_text(
+        &src_dir.join("model.rs"),
+        "pub struct DeployRequest { pub digest: String }\n",
+    )?;
 
     for args in [
         &["add", "config/contracts.ncl", "src/model.rs"][..],
@@ -1133,7 +1141,7 @@ exit 1\n",
     assert!(!vein_log.exists(), "empty diff must not invoke vein");
     assert!(!octet_log.exists(), "empty diff must not invoke octet");
 
-    // 2. Modify both a `.ncl` file and a `.rs` file -> all 4 gates fire and merge diagnostics.
+    // 2. Modify and stage both a `.ncl` file and a `.rs` file -> all 4 gates fire and merge diagnostics.
     write_text(
         &config_dir.join("contracts.ncl"),
         "{ HexIdentity = std.contract.from_predicate (fun v => std.string.is_match \"^[0-9a-fA-F]{64}$\" v) }\n",
@@ -1142,6 +1150,14 @@ exit 1\n",
         &src_dir.join("model.rs"),
         "pub struct DeployRequest { pub digest: String, pub tag: u8 }\n",
     )?;
+    let stage_status = Command::new("git")
+        .args(["add", "config/contracts.ncl", "src/model.rs"])
+        .current_dir(&repo_dir)
+        .status()
+        .map_err(|err| format!("git add failed: {err}"))?;
+    if !stage_status.success() {
+        return Err(format!("git add exited with {stage_status}"));
+    }
 
     let fail_out = Command::new(bin_path())
         .args([
@@ -1207,10 +1223,10 @@ exit 1\n",
             && entry.summary.contains("DeployRequest::digest")
     }));
     assert!(
-        !playbook
-            .entries
+        !playbook.entries.iter().any(|entry| entry
+            .affected_files
             .iter()
-            .any(|entry| entry.affected_files.iter().any(|f| f.contains("unchanged.ncl"))),
+            .any(|f| f.contains("unchanged.ncl"))),
         "nickel drift findings on unchanged files must be filtered out"
     );
     Ok(())
@@ -1261,7 +1277,10 @@ fn install_git_template_creates_executable_hook_is_idempotent_and_respects_dry_r
     assert!(dry_out.dry_run);
     assert!(dry_out.changed);
     assert!(!dry_out.global_config_updated);
-    assert!(!hook_path.exists(), "--dry-run must not write template hook");
+    assert!(
+        !hook_path.exists(),
+        "--dry-run must not write template hook"
+    );
 
     // 2. Real install (without --set-global-config) creates 0o755 hooks/pre-commit with managed sentinel block.
     let install_1 = Command::new(bin_path())
@@ -1342,6 +1361,331 @@ fn install_git_template_creates_executable_hook_is_idempotent_and_respects_dry_r
     assert_eq!(
         std::fs::read_to_string(&hook_path).map_err(|err| format!("read failed: {err}"))?,
         content_1
+    );
+    Ok(())
+}
+
+#[test]
+fn pre_commit_gate_drains_large_stdout_without_deadlock_refuses_over_32_files_and_path_traversal()
+-> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|err| format!("tempdir failed: {err}"))?;
+    let repo_dir = dir.path().join("repo");
+    init_temp_git_repo(&repo_dir)?;
+
+    // 1. >64 KiB stdout from local vein binary MUST NOT deadlock pipes.
+    let big_vein = dir.path().join("big-vein.sh");
+    let big_pad = "x".repeat(96 * 1024);
+    write_text(
+        &big_vein,
+        &format!(
+            "#!/usr/bin/env sh\nprintf '{{\"strictly_weaker_count\":0,\"findings\":[],\"pad\":\"{big_pad}\"}}\\n'\n"
+        ),
+    )?;
+    make_executable(&big_vein)?;
+
+    write_text(&repo_dir.join("lib.rs"), "pub fn f() -> u8 { 9 }\n")?;
+    let add_status = Command::new("git")
+        .args(["add", "lib.rs"])
+        .current_dir(&repo_dir)
+        .status()
+        .map_err(|err| format!("git add failed: {err}"))?;
+    assert!(add_status.success());
+
+    let big_out = Command::new(bin_path())
+        .args([
+            "pre-commit-vein-gate",
+            "--repo",
+            &repo_dir.display().to_string(),
+            "--vein-bin",
+            &big_vein.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .map_err(|err| format!("failed to run big stdout test: {err}"))?;
+    assert!(
+        big_out.status.success(),
+        ">64 KiB stdout must not deadlock; stderr={}",
+        String::from_utf8_lossy(&big_out.stderr)
+    );
+
+    // 2. >32 changed `.rs` files MUST fail closed with TooManyChangedFiles (never silently truncate!).
+    let mut many_args = vec![
+        "pre-commit-vein-gate".to_owned(),
+        "--repo".to_owned(),
+        repo_dir.display().to_string(),
+        "--vein-bin".to_owned(),
+        big_vein.display().to_string(),
+        "--changed-files".to_owned(),
+    ];
+    for idx in 0..33 {
+        let rel = format!("src/file_{idx}.rs");
+        let full = repo_dir.join(&rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+        }
+        write_text(&full, "pub fn ok() {}\n")?;
+        many_args.push(rel);
+    }
+    let over_cap = Command::new(bin_path())
+        .args(&many_args)
+        .output()
+        .map_err(|err| format!("failed to run >32 files test: {err}"))?;
+    assert!(
+        !over_cap.status.success(),
+        ">32 changed files must fail closed instead of silently skipping file #33"
+    );
+    let over_cap_stderr = String::from_utf8_lossy(&over_cap.stderr);
+    assert!(
+        over_cap_stderr.contains("TooManyChangedFiles"),
+        "expected TooManyChangedFiles diagnostic, got: {over_cap_stderr}"
+    );
+
+    // 3. `../../outside.rs` path traversal MUST be rejected fail-closed!
+    let traversal = Command::new(bin_path())
+        .args([
+            "pre-commit-vein-gate",
+            "--repo",
+            &repo_dir.display().to_string(),
+            "--vein-bin",
+            &big_vein.display().to_string(),
+            "--changed-files",
+            "../../outside.rs",
+        ])
+        .output()
+        .map_err(|err| format!("failed to run traversal test: {err}"))?;
+    assert!(
+        !traversal.status.success(),
+        "../../outside.rs traversal must fail closed"
+    );
+
+    // 4. Non-High StrictlyWeaker finding WITHOUT witness MUST fail closed!
+    let low_weaker_report = dir.path().join("low-weaker.json");
+    write_text(
+        &low_weaker_report,
+        r#"{
+            "strictly_weaker_count": 0,
+            "findings": [
+                {
+                    "function_name": "weak_check",
+                    "file_path": "lib.rs",
+                    "relation": "strictly-weaker",
+                    "confidence": "low"
+                }
+            ]
+        }"#,
+    )?;
+    let low_weaker_out = Command::new(bin_path())
+        .args([
+            "pre-commit-vein-gate",
+            "--repo",
+            &repo_dir.display().to_string(),
+            "--changed-files",
+            "lib.rs",
+            "--vein-report",
+            &low_weaker_report.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .map_err(|err| format!("failed to run low-confidence weaker test: {err}"))?;
+    assert!(
+        !low_weaker_out.status.success(),
+        "non-High StrictlyWeaker finding without witness must fail closed"
+    );
+    Ok(())
+}
+
+#[test]
+fn pre_commit_gate_binds_lean_cert_content_hash_and_verifies_ed25519_receipt_signatures()
+-> Result<(), String> {
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use kiln_review_core::merge_train::{
+        CompilerLabAuditBinding, KamaciteVeinProofCertReceiptV1, canonical_receipt_signing_payload,
+    };
+
+    let dir = tempfile::tempdir().map_err(|err| format!("tempdir failed: {err}"))?;
+    let repo_dir = dir.path().join("repo");
+    init_temp_git_repo(&repo_dir)?;
+
+    let lean_dir = repo_dir.join("lean");
+    std::fs::create_dir_all(&lean_dir).map_err(|err| err.to_string())?;
+    let cert_bytes = b"theorem equiv_ok : True := trivial\n";
+    let cert_path_disk = lean_dir.join("EquivCerts.lean");
+    std::fs::write(&cert_path_disk, cert_bytes).map_err(|err| err.to_string())?;
+    let add_status = Command::new("git")
+        .args(["add", "lean/EquivCerts.lean"])
+        .current_dir(&repo_dir)
+        .status()
+        .map_err(|err| err.to_string())?;
+    assert!(add_status.success());
+
+    let head_sha_out = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&repo_dir)
+        .output()
+        .map_err(|err| err.to_string())?;
+    let head_sha = String::from_utf8_lossy(&head_sha_out.stdout)
+        .trim()
+        .to_owned();
+
+    let report_path = dir.path().join("clean-report.json");
+    write_text(&report_path, clean_drift_json())?;
+
+    // 1. Fake receipt with WRONG .lean content hash MUST be rejected fail-closed!
+    let fake_receipt_path = dir.path().join("fake-receipt.json");
+    write_text(
+        &fake_receipt_path,
+        &valid_kamacite_receipt_json("lean/EquivCerts.lean"),
+    )?;
+    let fake_out = Command::new(bin_path())
+        .args([
+            "pre-commit-vein-gate",
+            "--repo",
+            &repo_dir.display().to_string(),
+            "--vein-report",
+            &report_path.display().to_string(),
+            "--kamacite-receipt",
+            &fake_receipt_path.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .map_err(|err| err.to_string())?;
+    assert!(
+        !fake_out.status.success(),
+        "fake JSON receipt with wrong .lean content hash must fail closed"
+    );
+
+    // 2. Real receipt matching actual .lean bytes + signed with Ed25519 verifier key PASSES!
+    let actual_cert_b3 = blake3::hash(cert_bytes).to_hex().to_string();
+    let audit_b3 = hex64('b');
+    let signing_key = SigningKey::from_bytes(&[0x42u8; 32]);
+    let pubkey_hex: String = signing_key
+        .verifying_key()
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let receipt_struct = KamaciteVeinProofCertReceiptV1 {
+        schema: KAMACITE_VEIN_PROOF_CERT_RECEIPT_SCHEMA_V1.to_owned(),
+        passed: true,
+        cert_path: "lean/EquivCerts.lean".to_owned(),
+        cert_envelope_blake3: actual_cert_b3.clone(),
+        compiler_lab_audit: Some(CompilerLabAuditBinding {
+            passed: true,
+            axiom_audit_passed: true,
+            cert_blake3: actual_cert_b3.clone(),
+            audit_blake3: audit_b3.clone(),
+            theorem_count: 1,
+            unapproved_axioms: Vec::new(),
+        }),
+    };
+    let payload = canonical_receipt_signing_payload(&receipt_struct, Some(&head_sha));
+    let signature = signing_key.sign(&payload);
+    let sig_hex: String = signature
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    let signed_receipt_path = dir.path().join("signed-receipt.json");
+    write_text(
+        &signed_receipt_path,
+        &format!(
+            r#"{{
+                "passed": true,
+                "head_sha": "{head_sha}",
+                "verifier_pubkey_hex": "{pubkey_hex}",
+                "signature_hex": "{sig_hex}",
+                "receipt": {{
+                    "schema": "{KAMACITE_VEIN_PROOF_CERT_RECEIPT_SCHEMA_V1}",
+                    "cert_path": "lean/EquivCerts.lean",
+                    "cert_envelope": {{
+                        "source_identity": {{ "hex": "{actual_cert_b3}" }}
+                    }},
+                    "compiler_lab_audit": {{
+                        "passed": true,
+                        "axiom_audit_passed": true,
+                        "cert_blake3": "{actual_cert_b3}",
+                        "audit_blake3": "{audit_b3}",
+                        "theorem_count": 1,
+                        "unapproved_axioms": []
+                    }}
+                }}
+            }}"#
+        ),
+    )?;
+
+    let signed_ok = Command::new(bin_path())
+        .args([
+            "pre-commit-vein-gate",
+            "--repo",
+            &repo_dir.display().to_string(),
+            "--vein-report",
+            &report_path.display().to_string(),
+            "--kamacite-receipt",
+            &signed_receipt_path.display().to_string(),
+            "--verifier-pubkey",
+            &pubkey_hex,
+            "--json",
+        ])
+        .output()
+        .map_err(|err| err.to_string())?;
+    assert!(
+        signed_ok.status.success(),
+        "valid Ed25519-signed receipt bound to actual .lean bytes and head_sha must pass; stderr={}",
+        String::from_utf8_lossy(&signed_ok.stderr)
+    );
+
+    // 3. Same receipt checked against a DIFFERENT trusted verifier key MUST fail closed!
+    let other_key = SigningKey::from_bytes(&[0x99u8; 32]);
+    let other_pk_hex: String = other_key
+        .verifying_key()
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let untrusted_out = Command::new(bin_path())
+        .args([
+            "pre-commit-vein-gate",
+            "--repo",
+            &repo_dir.display().to_string(),
+            "--vein-report",
+            &report_path.display().to_string(),
+            "--kamacite-receipt",
+            &signed_receipt_path.display().to_string(),
+            "--verifier-pubkey",
+            &other_pk_hex,
+            "--json",
+        ])
+        .output()
+        .map_err(|err| err.to_string())?;
+    assert!(
+        !untrusted_out.status.success(),
+        "receipt signed by untrusted verifier key must fail closed"
+    );
+    Ok(())
+}
+
+#[test]
+fn pre_commit_vein_gate_invalid_custom_diff_base_fails_closed() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|err| format!("tempdir failed: {err}"))?;
+    let repo_dir = dir.path().join("repo");
+    init_temp_git_repo(&repo_dir)?;
+
+    let out = Command::new(bin_path())
+        .args([
+            "pre-commit-vein-gate",
+            "--repo",
+            &repo_dir.display().to_string(),
+            "--diff-base",
+            "refs/heads/does-not-exist-9999",
+            "--json",
+        ])
+        .output()
+        .map_err(|err| format!("failed to run pre-commit-vein-gate: {err}"))?;
+    assert!(
+        !out.status.success(),
+        "invalid custom --diff-base must fail closed instead of being treated as unborn HEAD; stdout={}",
+        String::from_utf8_lossy(&out.stdout)
     );
     Ok(())
 }

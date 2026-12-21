@@ -402,6 +402,97 @@ pub fn build_mneme_playbook_entry(
             receipt_digest: default_digest,
             extra_tags: vec!["compiler-lab", "lean-cert"],
         },
+        VeinGateRejectionReason::ActualCertContentMismatch {
+            cert_path,
+            actual_blake3,
+            receipt_blake3,
+        } => EntryDraft {
+            rule: "vein.actual_cert_content_mismatch",
+            category: "proof_certificate",
+            severity: PlaybookSeverity::Critical,
+            title: format!("Proof receipt does not match actual '{cert_path}' bytes"),
+            summary: format!(
+                "Actual BLAKE3 of '{cert_path}' ({actual_blake3}) does not match receipt digest ({receipt_blake3})."
+            ),
+            remediation: format!(
+                "Re-run `kamacite-validate validate-vein-proof-cert --compiler-lab-audit` against the exact staged bytes of '{cert_path}'."
+            ),
+            affected_files: collect_real_file(cert_path),
+            failing_input_witness: None,
+            receipt_digest: default_digest.or_else(|| Some(receipt_blake3.clone())),
+            extra_tags: vec!["blake3", "content-binding", "kamacite"],
+        },
+        VeinGateRejectionReason::ReceiptHeadShaMismatch {
+            cert_path,
+            expected_head_sha,
+            receipt_head_sha,
+        } => EntryDraft {
+            rule: "vein.receipt_head_sha_mismatch",
+            category: "proof_certificate",
+            severity: PlaybookSeverity::Critical,
+            title: format!("Proof receipt head_sha mismatch for '{cert_path}'"),
+            summary: format!(
+                "Proof receipt for '{cert_path}' is bound to head_sha '{receipt_head_sha}', expected '{expected_head_sha}'."
+            ),
+            remediation: format!(
+                "Regenerate and sign the Kamacite receipt for '{cert_path}' against the current commit head_sha '{expected_head_sha}'."
+            ),
+            affected_files: collect_real_file(cert_path),
+            failing_input_witness: None,
+            receipt_digest: default_digest,
+            extra_tags: vec!["head-sha", "replay-protection", "kamacite"],
+        },
+        VeinGateRejectionReason::MissingReceiptSignature { cert_path } => EntryDraft {
+            rule: "vein.missing_receipt_signature",
+            category: "proof_certificate",
+            severity: PlaybookSeverity::Critical,
+            title: format!("Missing Ed25519 verifier signature for '{cert_path}'"),
+            summary: format!(
+                "Trusted verifier keys are configured, but the proof receipt for '{cert_path}' lacks an Ed25519 signature."
+            ),
+            remediation: format!(
+                "Sign the canonical Kamacite receipt payload for '{cert_path}' using a trusted verifier Ed25519 key."
+            ),
+            affected_files: collect_real_file(cert_path),
+            failing_input_witness: None,
+            receipt_digest: default_digest,
+            extra_tags: vec!["ed25519", "signature", "kamacite"],
+        },
+        VeinGateRejectionReason::UntrustedReceiptVerifier {
+            cert_path,
+            pubkey_hex,
+        } => EntryDraft {
+            rule: "vein.untrusted_receipt_verifier",
+            category: "proof_certificate",
+            severity: PlaybookSeverity::Critical,
+            title: format!("Untrusted verifier key on proof receipt for '{cert_path}'"),
+            summary: format!(
+                "Proof receipt for '{cert_path}' was signed by '{pubkey_hex}', which is not in trusted_verifier_pubkeys."
+            ),
+            remediation: format!(
+                "Have a configured trusted verifier sign the Kamacite receipt for '{cert_path}'."
+            ),
+            affected_files: collect_real_file(cert_path),
+            failing_input_witness: None,
+            receipt_digest: default_digest,
+            extra_tags: vec!["ed25519", "trust-anchor", "kamacite"],
+        },
+        VeinGateRejectionReason::InvalidReceiptSignature { cert_path, reason } => EntryDraft {
+            rule: "vein.invalid_receipt_signature",
+            category: "proof_certificate",
+            severity: PlaybookSeverity::Critical,
+            title: format!("Invalid Ed25519 signature on proof receipt for '{cert_path}'"),
+            summary: format!(
+                "Ed25519 signature verification failed for '{cert_path}': {reason}."
+            ),
+            remediation: format!(
+                "Re-sign the unmodified canonical receipt payload for '{cert_path}' using a trusted verifier key."
+            ),
+            affected_files: collect_real_file(cert_path),
+            failing_input_witness: None,
+            receipt_digest: default_digest,
+            extra_tags: vec!["ed25519", "signature", "tamper"],
+        },
     };
 
     finalize_entry(draft)

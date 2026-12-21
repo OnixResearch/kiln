@@ -3,6 +3,8 @@ pub(super) struct WidenRequest<'a> {
     pub(super) fence: u64,
     pub(super) new_scope: crate::scope::FleetScope,
     pub(super) lease_ms: u64,
+    pub(super) force_whole: bool,
+    pub(super) whole_reason: Option<&'a str>,
 }
 
 struct ReplacementInput<'a> {
@@ -10,6 +12,7 @@ struct ReplacementInput<'a> {
     new_scope: crate::scope::FleetScope,
     extra_scopes: alloc::vec::Vec<crate::scope::FleetScope>,
     expires_ms: u64,
+    whole_reason: Option<alloc::string::String>,
     verb_label: &'static str,
 }
 
@@ -53,7 +56,7 @@ fn replace_claim(
     retired.release_mirror = super::MirrorStatus::Pending;
 
     let whole_reason = if input.new_scope.is_whole_repo() {
-        input.old.whole_reason.clone()
+        input.whole_reason
     } else {
         None
     };
@@ -99,7 +102,8 @@ fn replace_claim(
     let mut next = registry.clone();
     next.next_fence = next_fence;
     next.claims.insert(input.old.identity.clone(), retired);
-    next.claims.insert(new_identity.clone(), replacement.clone());
+    next.claims
+        .insert(new_identity.clone(), replacement.clone());
     // Migrate still-overlapping waiters to the replacement claim and drop waiters
     // whose requested scope no longer conflicts (never leave orphaned waiters on
     // retired claim identities).
@@ -120,7 +124,7 @@ fn validate_widen_target(
     old: &super::FleetClaim,
     req: &WidenRequest<'_>,
     now_ms: u64,
-) -> crate::types::CoreResult<()> {
+) -> crate::types::CoreResult<Option<alloc::string::String>> {
     if old.expires_ms <= now_ms {
         return Err(super::checks::stale("claim lease has already expired"));
     }
@@ -138,7 +142,30 @@ fn validate_widen_target(
             "widen requires a new scope that strictly contains the existing scope",
         ));
     }
-    super::checks::admit_lease_for(&req.new_scope, req.lease_ms)
+    let whole_reason = if req.new_scope.is_whole_repo() {
+        if !req.force_whole {
+            return Err(crate::support::refusal(
+                "fleet_claim_whole_refused",
+                "new_scope",
+                "widening to whole-repository `.` requires force_whole=true and a non-empty whole_reason",
+            ));
+        }
+        let reason = req
+            .whole_reason
+            .filter(|value| crate::support::bounded_line(value, super::MAX_WHOLE_REASON_BYTES))
+            .ok_or_else(|| {
+                crate::support::refusal(
+                    "fleet_claim_whole_reason",
+                    "whole_reason",
+                    "widening to whole-repository `.` requires a non-empty bounded whole_reason",
+                )
+            })?;
+        Some(alloc::string::ToString::to_string(reason))
+    } else {
+        None
+    };
+    super::checks::admit_lease_for(&req.new_scope, req.lease_ms)?;
+    Ok(whole_reason)
 }
 
 pub(super) fn widen(
@@ -149,7 +176,7 @@ pub(super) fn widen(
     let now_ms = context.now_ms;
     req.new_scope.validate()?;
     let old = super::checks::current_claim(registry, req.identity, req.fence)?;
-    validate_widen_target(old, &req, now_ms)?;
+    let whole_reason = validate_widen_target(old, &req, now_ms)?;
 
     let probe = super::engine::Acquisition {
         scope: req.new_scope.clone(),
@@ -207,6 +234,7 @@ pub(super) fn widen(
             new_scope: req.new_scope,
             extra_scopes: preserved_extra,
             expires_ms,
+            whole_reason,
             verb_label: "widened",
         },
         context,
@@ -250,9 +278,109 @@ pub(super) fn narrow(
             new_scope,
             extra_scopes: alloc::vec::Vec::new(),
             expires_ms,
+            whole_reason: None,
             verb_label: "narrowed",
         },
         context,
     )?;
     Ok((next, super::ClaimOutcome::Narrowed(replacement), effects))
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::ToString;
+
+    use super::*;
+
+    #[test]
+    fn widen_to_whole_repo_requires_force_whole_and_non_empty_reason_and_bumps_fence() {
+        let holder = super::super::FleetAgent {
+            tool: "omp".to_string(),
+            host: "aspen3".to_string(),
+            session: "s-widen".to_string(),
+        };
+        let now_ms = 1_800_000_000_000u64;
+        let ctx = super::super::ClaimContext {
+            now_ms,
+            coordinator: "britton-desktop",
+            attempts: &[],
+            foreign: &[],
+        };
+        let narrow = crate::scope::parse_scope_text("OnixResearch/kiln crates/kiln-fleet")
+            .unwrap_or_else(|_| unreachable!());
+        let whole = crate::scope::parse_scope_text("OnixResearch/kiln .")
+            .unwrap_or_else(|_| unreachable!());
+        let (reg, outcome, _) = super::super::decide(
+            &super::super::FleetClaimRegistry::default(),
+            super::super::ClaimCommand::Acquire {
+                scope: narrow,
+                holder,
+                purpose: "narrow work".to_string(),
+                lease_ms: super::super::DEFAULT_CLAIM_LEASE_MS,
+                attempt: None,
+            },
+            &ctx,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        let super::super::ClaimOutcome::Granted(claim) = outcome else {
+            unreachable!("expected Granted");
+        };
+
+        // 1. force_whole == false MUST be refused.
+        let err_no_force = widen(
+            &reg,
+            WidenRequest {
+                identity: &claim.identity,
+                fence: claim.fence,
+                new_scope: whole.clone(),
+                lease_ms: super::super::MAX_WHOLE_REPO_LEASE_MS,
+                force_whole: false,
+                whole_reason: Some("workspace rename"),
+            },
+            &ctx,
+        )
+        .err()
+        .unwrap_or_else(|| unreachable!("expected refusal"));
+        assert_eq!(err_no_force.code, "fleet_claim_whole_refused");
+
+        // 2. force_whole == true with missing or blank reason MUST be refused.
+        for bad_reason in [None, Some(""), Some("   ")] {
+            let err_bad_reason = widen(
+                &reg,
+                WidenRequest {
+                    identity: &claim.identity,
+                    fence: claim.fence,
+                    new_scope: whole.clone(),
+                    lease_ms: super::super::MAX_WHOLE_REPO_LEASE_MS,
+                    force_whole: true,
+                    whole_reason: bad_reason,
+                },
+                &ctx,
+            )
+            .err()
+            .unwrap_or_else(|| unreachable!("expected refusal"));
+            assert_eq!(err_bad_reason.code, "fleet_claim_whole_reason");
+        }
+
+        // 3. force_whole == true with valid reason succeeds, records reason, and bumps fence.
+        let (next, out, _) = widen(
+            &reg,
+            WidenRequest {
+                identity: &claim.identity,
+                fence: claim.fence,
+                new_scope: whole,
+                lease_ms: super::super::MAX_WHOLE_REPO_LEASE_MS,
+                force_whole: true,
+                whole_reason: Some("workspace rename"),
+            },
+            &ctx,
+        )
+        .unwrap_or_else(|_| unreachable!("expected widen to succeed"));
+        let super::super::ClaimOutcome::Widened(widened) = out else {
+            unreachable!("expected Widened");
+        };
+        assert!(widened.fence > claim.fence);
+        assert_eq!(widened.whole_reason.as_deref(), Some("workspace rename"));
+        assert!(next.next_fence > widened.fence);
+    }
 }

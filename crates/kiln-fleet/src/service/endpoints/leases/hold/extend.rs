@@ -57,7 +57,7 @@ impl crate::gateway::core::Service {
         if claim.state != kiln_fleet_core::ClaimState::Open || claim.fence != fence {
             return None;
         }
-        if claim.holder.host != machine && !self.config.is_operator(machine) {
+        if claim.holder.host != machine && !self.is_effective_operator(machine) {
             return None;
         }
         Some(ReconcileClaimTarget {
@@ -70,16 +70,17 @@ impl crate::gateway::core::Service {
 
     /// Monotonically advance local `fleet_meta.next_fence` to at least
     /// `min_next_fence` when this replica is applying a replicated command and
-    /// its local fence counter lags the leader's floor.
+    /// its local fence counter lags the leader's floor. Fails closed if the
+    /// SQLite update fails instead of silently swallowing the error.
     pub(in crate::gateway::leases) fn reconcile_next_fence_if_lagging(
         &self,
         min_next_fence: Option<u64>,
-    ) {
+    ) -> Result<(), crate::gateway::core::ReplyErr> {
         let Some(min_fence) = min_next_fence.filter(|value| *value > 1) else {
-            return;
+            return Ok(());
         };
         if !self.is_in_replicated_apply() {
-            return;
+            return Ok(());
         }
         match self.store.reconcile_claim_next_fence_at_least(min_fence) {
             Ok(Some((previous_next_fence, reconciled_next_fence))) => {
@@ -90,90 +91,20 @@ impl crate::gateway::core::Service {
                         "reconciled_next_fence": reconciled_next_fence,
                     }),
                 );
+                Ok(())
             }
-            Ok(None) => {}
+            Ok(None) => Ok(()),
             Err(error) => {
                 crate::log::warn(
                     "cluster.claim_next_fence_reconcile_failed",
                     serde_json::json!({
                         "min_next_fence": min_fence,
-                        "error": error,
+                        "error": &error,
                     }),
                 );
+                Err(crate::gateway::core::diag::store_error(&error).into())
             }
         }
-    }
-
-    /// Resolve the local `(identity, fence)` to mutate for a single-claim
-    /// command. On in-sync replicas `identity` is found immediately; on a
-    /// pre-existing divergent standby during replicated apply, if `identity` is
-    /// absent (or stale) and the leader attached a confirmed
-    /// [`ReconcileClaimTarget`], match the corresponding local open claim by
-    /// `(holder, scope, granted_ms)` so the standby self-heals instead of
-    /// silently leaving a ghost open claim behind on `404`.
-    pub(in crate::gateway::leases) fn resolve_reconciled_claim_target(
-        &self,
-        implementer: &mut kiln_implementer::Implementer,
-        op: &str,
-        identity: kiln_types::ContentId,
-        fence: u64,
-        reconcile_target: Option<&ReconcileClaimTarget>,
-        now_ms: u64,
-    ) -> Result<(kiln_types::ContentId, u64), crate::gateway::core::ReplyErr> {
-        let state = implementer
-            .fleet_state()
-            .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
-        if let Some(exact) = state.claims.claims.get(&identity)
-            && exact.state == kiln_fleet_core::ClaimState::Open
-            && exact.fence == fence
-        {
-            return Ok((identity, fence));
-        }
-        if !self.is_in_replicated_apply() {
-            return Ok((identity, fence));
-        }
-        let Some(target) = reconcile_target else {
-            return Ok((identity, fence));
-        };
-        let matched = state
-            .claims
-            .claims
-            .values()
-            .find(|claim| {
-                claim.state == kiln_fleet_core::ClaimState::Open
-                    && claim.holder == target.holder
-                    && claim.scope.text() == target.scope
-                    && claim.granted_ms == target.granted_ms
-            })
-            .or_else(|| {
-                state
-                    .claims
-                    .claims
-                    .values()
-                    .filter(|claim| {
-                        claim.state == kiln_fleet_core::ClaimState::Open
-                            && claim.holder == target.holder
-                            && claim.scope.text() == target.scope
-                            && claim.granted_ms <= now_ms
-                    })
-                    .max_by_key(|claim| (claim.granted_ms, claim.fence))
-            });
-        let Some(local_claim) = matched else {
-            return Ok((identity, fence));
-        };
-        crate::log::warn(
-            "cluster.claim_mutation_reconciled",
-            serde_json::json!({
-                "op": op,
-                "leader_identity": identity.as_str(),
-                "leader_fence": fence,
-                "local_identity": local_claim.identity.as_str(),
-                "local_fence": local_claim.fence,
-                "scope": target.scope,
-                "holder": target.holder.label(),
-            }),
-        );
-        Ok((local_claim.identity.clone(), local_claim.fence))
     }
 
     pub(in crate::gateway) fn holder_check(
@@ -332,14 +263,7 @@ impl crate::gateway::core::Service {
         }
         let mut pool = self.open("POST /v1/claims/{id}/renew")?;
         let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
-        let (target_identity, target_fence) = self.resolve_reconciled_claim_target(
-            implementer,
-            "renew",
-            identity,
-            payload.fence,
-            payload.reconcile_target.as_ref(),
-            now_ms,
-        )?;
+        let (target_identity, target_fence) = (identity, payload.fence);
         self.holder_check(implementer, machine, &target_identity)?;
         let (claim_scope, previous_expires_ms) = implementer
             .fleet_state()
@@ -424,4 +348,116 @@ fn decorate_renew_response(
         );
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn replicated_claim_mutation_fails_closed_on_fence_or_identity_mismatch_without_rewriting()
+    -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+        let enrollment = kiln_impl_core::Enrollment {
+            repositories: std::collections::BTreeSet::from(["onixresearch/kiln".to_owned()]),
+            actors: std::collections::BTreeSet::from(["operator".to_owned()]),
+        };
+        let enrollment_path = dir.path().join("enrollment.json");
+        std::fs::write(
+            &enrollment_path,
+            serde_json::to_vec(&enrollment).map_err(|err| err.to_string())?,
+        )
+        .map_err(|err| err.to_string())?;
+        let doc = serde_json::json!({
+            "schema": "kiln.fleet.v1",
+            "machine": "britton-desktop",
+            "listen": ["127.0.0.1:8095"],
+            "peers": {},
+            "operators": ["britton-desktop"],
+            "tailscale": dir.path().join("tailscale"),
+            "implementer": {
+                "database": dir.path().join("implementer.sqlite"),
+                "enrollment": enrollment_path,
+            },
+            "inventory": dir.path().join("inventory.json"),
+            "swarm": null,
+            "capture": null,
+            "policy": {},
+            "dispatch": { "enabled": false, "kinds": [] },
+            "authority_operator": "britton-desktop",
+        });
+        let config = crate::config::FleetConfig::from_json(
+            &serde_json::to_vec(&doc).map_err(|err| err.to_string())?,
+        )?;
+        let service = crate::gateway::core::Service::new(config)?;
+        let now_ms = 1_800_000_000_000_u64;
+
+        let req = crate::http::Request::new(
+            "POST".into(),
+            "/v1/claims".into(),
+            None,
+            serde_json::json!({
+                "scope": "onixresearch/kiln crates/kiln-fleet",
+                "tool": "omp",
+                "session": "s-exact",
+                "purpose": "exact fence check",
+            })
+            .to_string()
+            .into_bytes(),
+        );
+        let created = service.route("aspen3", &req, now_ms);
+        assert_eq!(created.status, 201, "{}", created.body);
+        let claim_id = created
+            .body
+            .pointer("/claim/identity")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("missing claim id")?
+            .to_owned();
+        let fence = created
+            .body
+            .pointer("/claim/fence")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or("missing fence")?;
+
+        // Even during replicated apply with a matching ReconcileClaimTarget attached,
+        // a mismatched identity or fence MUST fail closed (404 / 409) and NEVER rewrite
+        // to the local open claim!
+        let _apply_guard =
+            crate::gateway::core::auth::ReplicatedApplyAuthGuard::enter(false, false);
+        let bogus_id = "0".repeat(64);
+        let payload = serde_json::json!({
+            "fence": fence + 5,
+            "note": "must not rewrite",
+            "coordinator": "britton-desktop",
+            "reconcile_target": {
+                "holder": { "tool": "omp", "host": "aspen3", "session": "s-exact" },
+                "scope": "onixresearch/kiln crates/kiln-fleet",
+                "granted_ms": now_ms,
+                "leader_next_fence": fence + 6,
+            }
+        })
+        .to_string()
+        .into_bytes();
+
+        let bad_id_res =
+            service.apply_resolved_release("aspen3", &bogus_id, &payload, now_ms + 500);
+        let bad_id_status = match bad_id_res {
+            Ok(resp) => resp.status,
+            Err(reply) => reply.into_response().status,
+        };
+        assert_eq!(
+            bad_id_status, 404,
+            "mismatched claim identity must fail closed 404, never rewrite"
+        );
+
+        let bad_fence_res =
+            service.apply_resolved_release("aspen3", &claim_id, &payload, now_ms + 500);
+        let bad_fence_status = match bad_fence_res {
+            Ok(resp) => resp.status,
+            Err(reply) => reply.into_response().status,
+        };
+        assert_eq!(
+            bad_fence_status, 409,
+            "mismatched claim fence must fail closed 409, never rewrite"
+        );
+        Ok(())
+    }
 }

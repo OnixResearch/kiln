@@ -399,10 +399,7 @@ fn compute_triage_identity(
 
     let fields: Vec<(&str, &[u8])> = alloc::vec![
         ("candidate_id", receipt.candidate_id.as_str().as_bytes()),
-        (
-            "stack_identity",
-            receipt.stack_identity.as_str().as_bytes()
-        ),
+        ("stack_identity", receipt.stack_identity.as_str().as_bytes()),
         ("gate_id", receipt.gate_id.as_bytes()),
         ("failure_class", failure_class.as_str().as_bytes()),
         ("priority", priority.as_str().as_bytes()),
@@ -418,22 +415,18 @@ fn compute_triage_identity(
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+
     use super::*;
 
-    fn base_receipt() -> GateFailureReceipt {
-        let candidate_id = match CandidateId::new("cand-42") {
-            Ok(id) => id,
-            Err(_) => unreachable!(),
-        };
+    fn base_receipt() -> Result<GateFailureReceipt, String> {
+        let candidate_id = CandidateId::new("cand-42").map_err(|err| err.message)?;
         let mut hex = String::with_capacity(64);
         for _ in 0..64 {
             hex.push('a');
         }
-        let stack_identity = match ContentId::from_blake3_hex(hex) {
-            Ok(id) => id,
-            Err(_) => unreachable!(),
-        };
-        GateFailureReceipt {
+        let stack_identity = ContentId::from_blake3_hex(hex).map_err(|err| err.message)?;
+        Ok(GateFailureReceipt {
             candidate_id,
             stack_identity,
             gate_id: "cargo-test".to_string(),
@@ -443,21 +436,23 @@ mod tests {
             oom_killed: false,
             base_moved: false,
             command: "cargo test -p kiln-ci-core".to_string(),
-        }
+        })
     }
 
     #[test]
-    fn classifies_all_five_failure_classes() -> Result<(), TriageError> {
+    fn classifies_all_five_failure_classes() -> Result<(), String> {
+        let base = base_receipt()?;
         // 1. DeterministicRegression
         let reg = classify_gate_failure(
-            &base_receipt(),
+            &base,
             "error[E0308]: mismatched types\ntest result: FAILED.",
             &RetryHistory {
                 prior_attempts: 0,
                 max_auto_retries: 2,
                 previously_passed_on_same_snapshot: false,
             },
-        )?;
+        )
+        .map_err(|e| format!("{e:?}"))?;
         assert_eq!(reg.failure_class, FailureClass::DeterministicRegression);
         assert_eq!(reg.priority, RepairPriority::High);
         assert!(matches!(
@@ -470,14 +465,15 @@ mod tests {
 
         // 2. InfraFlake -> AutoRetry within budget, EscalateToOperator when exhausted
         let flake_retry = classify_gate_failure(
-            &base_receipt(),
+            &base,
             "error: TLS handshake failed: Connection reset by peer",
             &RetryHistory {
                 prior_attempts: 0,
                 max_auto_retries: 2,
                 previously_passed_on_same_snapshot: false,
             },
-        )?;
+        )
+        .map_err(|e| format!("{e:?}"))?;
         assert_eq!(flake_retry.failure_class, FailureClass::InfraFlake);
         assert_eq!(
             flake_retry.action,
@@ -485,14 +481,15 @@ mod tests {
         );
 
         let flake_escalate = classify_gate_failure(
-            &base_receipt(),
+            &base,
             "503 Service Unavailable from cache mirror",
             &RetryHistory {
                 prior_attempts: 2,
                 max_auto_retries: 2,
                 previously_passed_on_same_snapshot: false,
             },
-        )?;
+        )
+        .map_err(|e| format!("{e:?}"))?;
         assert_eq!(flake_escalate.failure_class, FailureClass::InfraFlake);
         assert_eq!(flake_escalate.priority, RepairPriority::Critical);
         assert!(matches!(
@@ -501,20 +498,22 @@ mod tests {
         ));
 
         // 3. StaleBase
-        let mut stale_receipt = base_receipt();
+        let mut stale_receipt = base.clone();
         stale_receipt.base_moved = true;
-        let stale = classify_gate_failure(&stale_receipt, "", &RetryHistory::default())?;
+        let stale = classify_gate_failure(&stale_receipt, "", &RetryHistory::default())
+            .map_err(|e| format!("{e:?}"))?;
         assert_eq!(stale.failure_class, FailureClass::StaleBase);
         assert_eq!(stale.action, RepairAction::RebaseAndRespeculate);
 
         // 4. ToolingMisconfig
-        let mut misconfig_receipt = base_receipt();
+        let mut misconfig_receipt = base.clone();
         misconfig_receipt.exit_code = Some(127);
         let misconfig = classify_gate_failure(
             &misconfig_receipt,
             "bash: cargo: command not found",
             &RetryHistory::default(),
-        )?;
+        )
+        .map_err(|e| format!("{e:?}"))?;
         assert_eq!(misconfig.failure_class, FailureClass::ToolingMisconfig);
         assert!(matches!(
             misconfig.action,
@@ -522,7 +521,7 @@ mod tests {
         ));
 
         // 5. TimeoutOrOom (OOM dispatches agent; timeout retries while under budget)
-        let mut oom_receipt = base_receipt();
+        let mut oom_receipt = base.clone();
         oom_receipt.oom_killed = true;
         oom_receipt.exit_code = Some(137);
         let oom = classify_gate_failure(
@@ -533,11 +532,12 @@ mod tests {
                 max_auto_retries: 2,
                 previously_passed_on_same_snapshot: false,
             },
-        )?;
+        )
+        .map_err(|e| format!("{e:?}"))?;
         assert_eq!(oom.failure_class, FailureClass::TimeoutOrOom);
         assert!(matches!(oom.action, RepairAction::DispatchAgent { .. }));
 
-        let mut timeout_receipt = base_receipt();
+        let mut timeout_receipt = base;
         timeout_receipt.timed_out = true;
         timeout_receipt.exit_code = Some(124);
         let timeout = classify_gate_failure(
@@ -548,29 +548,34 @@ mod tests {
                 max_auto_retries: 2,
                 previously_passed_on_same_snapshot: false,
             },
-        )?;
+        )
+        .map_err(|e| format!("{e:?}"))?;
         assert_eq!(timeout.failure_class, FailureClass::TimeoutOrOom);
-        assert_eq!(timeout.action, RepairAction::AutoRetry { attempt_number: 1 });
+        assert_eq!(
+            timeout.action,
+            RepairAction::AutoRetry { attempt_number: 1 }
+        );
         Ok(())
     }
 
     #[test]
-    fn rejects_invalid_inputs_and_oversized_stderr() {
-        let mut empty_gate = base_receipt();
+    fn rejects_invalid_inputs_and_oversized_stderr() -> Result<(), String> {
+        let base = base_receipt()?;
+        let mut empty_gate = base.clone();
         empty_gate.gate_id = "   ".to_string();
         assert_eq!(
             classify_gate_failure(&empty_gate, "", &RetryHistory::default()),
             Err(TriageError::EmptyGateId)
         );
 
-        let mut empty_unit = base_receipt();
+        let mut empty_unit = base.clone();
         empty_unit.target_unit = String::new();
         assert_eq!(
             classify_gate_failure(&empty_unit, "", &RetryHistory::default()),
             Err(TriageError::EmptyTargetUnit)
         );
 
-        let mut empty_cmd = base_receipt();
+        let mut empty_cmd = base.clone();
         empty_cmd.command = String::new();
         assert_eq!(
             classify_gate_failure(&empty_cmd, "", &RetryHistory::default()),
@@ -579,24 +584,27 @@ mod tests {
 
         let huge_stderr = "x".repeat(MAX_STDERR_EXCERPT_BYTES + 1);
         assert_eq!(
-            classify_gate_failure(&base_receipt(), &huge_stderr, &RetryHistory::default()),
+            classify_gate_failure(&base, &huge_stderr, &RetryHistory::default()),
             Err(TriageError::StderrExcerptTooLarge {
                 len: MAX_STDERR_EXCERPT_BYTES + 1,
                 max: MAX_STDERR_EXCERPT_BYTES,
             })
         );
+        Ok(())
     }
 
     #[test]
-    fn triage_identity_is_deterministic() -> Result<(), TriageError> {
-        let receipt = base_receipt();
+    fn triage_identity_is_deterministic() -> Result<(), String> {
+        let receipt = base_receipt()?;
         let history = RetryHistory {
             prior_attempts: 0,
             max_auto_retries: 2,
             previously_passed_on_same_snapshot: false,
         };
-        let a = classify_gate_failure(&receipt, "Assertion FAILED: expected 1", &history)?;
-        let b = classify_gate_failure(&receipt, "  assertion   failed: expected 1 ", &history)?;
+        let a = classify_gate_failure(&receipt, "Assertion FAILED: expected 1", &history)
+            .map_err(|e| format!("{e:?}"))?;
+        let b = classify_gate_failure(&receipt, "  assertion   failed: expected 1 ", &history)
+            .map_err(|e| format!("{e:?}"))?;
         assert_eq!(a.triage_identity, b.triage_identity);
         assert_eq!(a.triage_identity.as_str().len(), 64);
         Ok(())

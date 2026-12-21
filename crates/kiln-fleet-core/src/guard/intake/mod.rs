@@ -12,16 +12,6 @@ mod resume;
 mod suite;
 mod views;
 
-pub use crate::guard::fence_attestation::{
-    ActiveFenceSnapshot, FENCE_HEX_DIGEST_LEN, FenceAttestation, FenceDenialReason, FenceVerdict,
-    FencedActionKind, MAX_FENCE_TARGET_BYTES, derive_attestation_digest, verify_fence_for_action,
-};
-pub use crate::guard::policy_plugin::{
-    CredentialBrokerGrant, MAX_POLICY_FUEL, MAX_POLICY_MEMORY_BYTES, POLICY_HEX_DIGEST_LEN,
-    PolicyAdmissionVerdict, PolicyCapability, RAW_SECRET_PATTERNS, WasmPolicyPluginSpec,
-    contains_raw_secret, derive_policy_digest, detect_raw_secret_pattern,
-    evaluate_policy_admission, is_valid_lowercase_hex_digest,
-};
 pub use self::ledger::{
     MutationReplayDecision, MutationReplayInput, MutationReplayScopeInput,
     derive_mutation_outcome_digest, derive_mutation_replay_scope, evaluate_mutation_replay,
@@ -31,6 +21,19 @@ pub use self::views::{
     OperatorRevocationInput, RevocationSnapshotInput, RevocationWatermarkDecision,
     admit_revocation_snapshot, derive_revocation_entry, derive_revocation_source,
     evaluate_operator_revocation, plan_revocation_watermark_update,
+};
+pub use crate::guard::fence_attestation::{
+    ActiveFenceSnapshot, BoundFenceSnapshot, FENCE_HEX_DIGEST_LEN, FenceAttestation,
+    FenceDenialReason, FenceVerdict, FencedActionKind, MAX_FENCE_HOLDER_BYTES,
+    MAX_FENCE_TARGET_BYTES, SignedFenceAttestation, compute_fence_auth_tag,
+    derive_attestation_digest, sign_fence_attestation, verify_fence_for_action,
+    verify_signed_fence_for_action,
+};
+pub use crate::guard::policy_plugin::{
+    CredentialBrokerGrant, MAX_POLICY_FUEL, MAX_POLICY_MEMORY_BYTES, POLICY_HEX_DIGEST_LEN,
+    PolicyAdmissionVerdict, PolicyCapability, RAW_SECRET_PATTERNS, WasmPolicyPluginSpec,
+    contains_raw_secret, derive_policy_digest, detect_raw_secret_pattern,
+    evaluate_policy_admission, is_valid_lowercase_hex_digest,
 };
 
 /// Maximum UTF-8 bytes allowed for an admission actor label.

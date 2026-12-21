@@ -6,13 +6,34 @@ fn widen_to_whole(
     ctx: &super::super::ClaimContext<'_>,
 ) -> (super::super::FleetClaimRegistry, super::super::ClaimOutcome) {
     let whole = super::scope("OnixResearch/kiln .");
+    // Unforced ClaimCommand::Widen targeting `.` must fail closed.
+    assert_eq!(
+        super::refused_code(
+            reg,
+            super::super::ClaimCommand::Widen {
+                identity: claim.identity.clone(),
+                fence: claim.fence,
+                lease_ms: super::super::default_lease_for(&whole),
+                new_scope: whole.clone(),
+            },
+            ctx,
+        ),
+        "fleet_claim_whole_refused"
+    );
     let (next, outcome, _) = super::super::decide(
         reg,
-        super::super::ClaimCommand::Widen {
-            identity: claim.identity.clone(),
-            fence: claim.fence,
+        super::super::ClaimCommand::AcquireSet {
+            scopes: alloc::vec![whole.clone()],
+            holder: claim.holder.clone(),
+            purpose: claim.purpose.clone(),
             lease_ms: super::super::default_lease_for(&whole),
-            new_scope: whole,
+            attempt: None,
+            force_whole: true,
+            whole_reason: Some("workspace widen".to_string()),
+            pinned: alloc::vec::Vec::new(),
+            known_units: alloc::vec::Vec::new(),
+            holder_pid: None,
+            rex_block_id: None,
         },
         ctx,
     )

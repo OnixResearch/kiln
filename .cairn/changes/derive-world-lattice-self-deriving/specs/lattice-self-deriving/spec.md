@@ -22,3 +22,9 @@ r[derive.w4.approval_bypass]
 r[derive.w4.typed_ops_protocol] Multi-machine Coordinator/Author/Verifier/Signer handshakes MUST project from a verified Trellis Role Protocol over typed Lattice Operation profiles (`mantle.vcs.replay`, `cairn.verify_recipe`, `egglog.saturate`, `noble.triple_kernel_check`, `chaoscontrol.explore`, `pure-inet`).
 
 r[derive.w4.self_deriving_dag] `lattice workflow-intent compile` MUST derive canonical execution plans directly from Cairn obligation graphs and require owner readmission via `lattice workflow-intent compare` whenever obligations change.
+
+#### Scenario: Obligation drift requires explicit owner readmission
+
+- GIVEN a compiled Lattice workflow-intent plan bound to a Cairn obligation graph
+- WHEN an obligation changes in the repository
+- THEN `lattice workflow-intent compare` flags the plan drift and blocks dispatch until owner readmission

@@ -171,7 +171,7 @@ fn acquire_set_validates_bounds_and_idempotently_widens_same_session() {
         unreachable!("expected Widened");
     };
     assert_eq!(widened.identity, first.identity);
-    assert_eq!(widened.fence, first.fence);
+    assert!(widened.fence > first.fence);
     assert_eq!(widened.all_scopes().count(), 3);
     assert_eq!(widened.pinned, alloc::vec!["docs".to_string()]);
     assert_eq!(reg.live(super::NOW).count(), 2);
@@ -202,10 +202,23 @@ fn immediate_auto_carve_grants_untouched_units_and_protects_touched_or_pinned() 
     )
     .unwrap_or_else(|_| unreachable!());
 
+    // Before CARVE_GRACE_MS elapses, carving untouched units MUST be refused with Conflict.
+    let before_grace = super::context(super::NOW + super::super::CARVE_GRACE_MS - 1, &[], &[]);
+    assert!(matches!(
+        super::outcome(
+            &reg,
+            set_cmd(&["OnixResearch/kiln crates/kiln-fleet"], &holder_b, lease),
+            &before_grace,
+        ),
+        super::super::ClaimOutcome::Conflict(super::super::ClaimConflict::Claim { .. })
+    ));
+
+    // At/after CARVE_GRACE_MS, untouched unit is carved and whole claim's fence is bumped.
+    let after_grace = super::context(super::NOW + super::super::CARVE_GRACE_MS, &[], &[]);
     let (reg, carved_b, effects) = super::granted(
         &reg,
         set_cmd(&["OnixResearch/kiln crates/kiln-fleet"], &holder_b, lease),
-        &ctx,
+        &after_grace,
     );
     assert_eq!(
         carved_b.scope,
@@ -226,14 +239,17 @@ fn immediate_auto_carve_grants_untouched_units_and_protects_touched_or_pinned() 
         ][..],
     ] {
         assert!(matches!(
-            super::outcome(&reg, set_cmd(blocked, &holder_c, lease), &ctx),
+            super::outcome(&reg, set_cmd(blocked, &holder_c, lease), &after_grace),
             super::super::ClaimOutcome::Conflict(super::super::ClaimConflict::Claim { .. })
         ));
     }
+    let updated_whole = reg
+        .claims
+        .get(&whole.identity)
+        .unwrap_or_else(|| unreachable!("whole claim missing"));
     assert_eq!(
-        reg.claims
-            .get(&whole.identity)
-            .map(|c| c.carved_units.clone()),
-        Some(alloc::vec!["crates/kiln-fleet".to_string()])
+        updated_whole.carved_units,
+        alloc::vec!["crates/kiln-fleet".to_string()]
     );
+    assert!(updated_whole.fence > whole.fence);
 }

@@ -1891,3 +1891,120 @@ fn driver_rejects_proof_with_mismatched_base_tree_blake3_at_driver_boundary() ->
     assert_eq!(active.pr_numbers(), vec![901]);
     Ok(())
 }
+
+#[test]
+fn subprocess_port_unmounts_branchfs_on_materialize_conflict_or_error() -> Result<(), String> {
+    use super::SpeculativeTrainPort;
+
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let (jj_bin, repo_dir, base_revision, base_commit, _c0_change, _c1_change) =
+        make_real_jj_stack_fixture(dir.path())?;
+
+    // Create two conflicting edits to `base.txt` off `base_commit`.
+    let run_jj = |args: &[&str]| -> Result<String, String> {
+        let mut child = crate::exec::Child::new(&jj_bin, &repo_dir, 30_000, 65_536_u64).args(args);
+        if let Some(path_env) = crate::runtime::env_var_os("PATH") {
+            child = child.env("PATH", path_env);
+        }
+        child.run()?.require_success()?.stdout_text()
+    };
+    let _ = run_jj(&["new", &base_commit, "-m", "conflict-a"])?;
+    std::fs::write(repo_dir.join("base.txt"), "conflict-a\n").map_err(|e| e.to_string())?;
+    let conflict_a = run_jj(&["log", "-r", "@", "--no-graph", "-T", "change_id"])?;
+    let _ = run_jj(&["new", &base_commit, "-m", "conflict-b"])?;
+    std::fs::write(repo_dir.join("base.txt"), "conflict-b\n").map_err(|e| e.to_string())?;
+    let conflict_b = run_jj(&["log", "-r", "@", "--no-graph", "-T", "change_id"])?;
+    let _ = run_jj(&["new", &base_commit])?;
+
+    let state_root = dir.path().join("state");
+    let branchfs_bin = dir.path().join("branchfs.nu");
+    write_fake_branchfs_copy(&branchfs_bin, true)?;
+    let port =
+        super::SubprocessSpeculativePort::new(jj_bin, branchfs_bin, repo_dir, state_root.clone());
+
+    let stack_id =
+        kiln_types::ContentId::from_blake3_hex("c".repeat(64)).map_err(|err| err.message)?;
+    let c0 = kiln_types::CandidateId::new("pr-10").map_err(|err| err.message)?;
+    let c1 = kiln_types::CandidateId::new("pr-11").map_err(|err| err.message)?;
+    let err = port
+        .materialize_branchfs_stack(
+            &stack_id,
+            &base_revision,
+            &[c0, c1],
+            &[conflict_a, conflict_b],
+            1,
+        )
+        .err()
+        .ok_or("conflicting stack must fail materialization")?;
+    assert!(
+        err.contains("speculative_stack_conflict"),
+        "expected speculative_stack_conflict, got: {err}"
+    );
+    let short: String = stack_id.as_str().chars().take(12).collect();
+    let socket = state_root.join("sockets").join(format!("mt-{short}.sock"));
+    assert!(
+        !socket.exists(),
+        "RAII BranchFsMountGuard MUST unmount FUSE socket {} on conflict error",
+        socket.display()
+    );
+    Ok(())
+}
+
+#[test]
+fn subprocess_port_abort_cancels_running_gate_promptly() -> Result<(), String> {
+    use super::SpeculativeTrainPort;
+
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let (jj_bin, repo_dir, base_revision, _base_commit, c0_change, _c1_change) =
+        make_real_jj_stack_fixture(dir.path())?;
+    let state_root = dir.path().join("state");
+    let branchfs_bin = dir.path().join("branchfs.nu");
+    write_fake_branchfs_copy(&branchfs_bin, true)?;
+    let lattice_log = dir.path().join("slow-abort-lattice.log");
+    let lattice_bin = dir.path().join("slow-abort-lattice.nu");
+    write_fake_lattice(&lattice_bin, &lattice_log, Some("20sec"), "passed", 0, 0)?;
+
+    let port =
+        super::SubprocessSpeculativePort::new(jj_bin, branchfs_bin, repo_dir, state_root.clone())
+            .with_lattice_binary(lattice_bin)
+            .with_lattice_workflow("ci-gate");
+
+    let stack_id =
+        kiln_types::ContentId::from_blake3_hex("d".repeat(64)).map_err(|err| err.message)?;
+    let c0 = kiln_types::CandidateId::new("pr-20").map_err(|err| err.message)?;
+    port.materialize_branchfs_stack(
+        &stack_id,
+        &base_revision,
+        std::slice::from_ref(&c0),
+        std::slice::from_ref(&c0_change),
+        1,
+    )?;
+    port.launch_speculative_gate(&stack_id, std::slice::from_ref(&c0), 1)?;
+    assert_eq!(
+        port.poll_speculative_gate(&stack_id)?,
+        super::SpeculativeGateOutcome::Pending
+    );
+
+    let start = std::time::Instant::now();
+    port.abort_branchfs_stack(
+        &stack_id,
+        kiln_ci_core::speculative_train::AbortReason::BaseMoved,
+    )?;
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "abort_branchfs_stack must cancel slow gate promptly (took {elapsed:?})"
+    );
+    assert!(
+        !lattice_log.exists(),
+        "cancelled gate must be killed before completing its 20s sleep"
+    );
+    let short: String = stack_id.as_str().chars().take(12).collect();
+    let socket = state_root.join("sockets").join(format!("mt-{short}.sock"));
+    assert!(!socket.exists(), "abort must unmount FUSE socket");
+    assert!(matches!(
+        port.poll_speculative_gate(&stack_id)?,
+        super::SpeculativeGateOutcome::Failed { .. }
+    ));
+    Ok(())
+}

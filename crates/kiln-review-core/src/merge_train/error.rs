@@ -71,6 +71,12 @@ pub enum MergeTrainError {
     InvalidConflictPath {
         path: String,
     },
+    VeinGateRejected {
+        pr_number: u64,
+        gate_digest: String,
+        rejection_count: usize,
+        summary: String,
+    },
 }
 
 impl MergeTrainError {
@@ -98,6 +104,7 @@ impl MergeTrainError {
             Self::TrainPaused => "train_paused",
             Self::ConflictLimitExceeded { .. } => "conflict_limit_exceeded",
             Self::InvalidConflictPath { .. } => "invalid_conflict_path",
+            Self::VeinGateRejected { .. } => "vein_gate_rejected",
         }
     }
 
@@ -115,6 +122,7 @@ impl MergeTrainError {
                 | Self::NotReviewed { .. }
                 | Self::MissingGreenCi { .. }
                 | Self::StaleGreenCi { .. }
+                | Self::VeinGateRejected { .. }
         )
     }
 }
@@ -197,6 +205,15 @@ impl fmt::Display for MergeTrainError {
             Self::InvalidConflictPath { path } => {
                 write!(f, "invalid repository-relative conflict path '{path}'")
             }
+            Self::VeinGateRejected {
+                pr_number,
+                gate_digest,
+                rejection_count,
+                summary,
+            } => write!(
+                f,
+                "PR #{pr_number} rejected by Vein merge-train gate (digest={gate_digest}, rejections={rejection_count}): {summary}"
+            ),
         }
     }
 }

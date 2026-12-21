@@ -1,5 +1,7 @@
 //! Canonical lowercase hex encoding/decoding and BLAKE3-256 digest helpers.
 
+use alloc::string::String;
+
 /// Canonical lowercase hex length of a 32-byte BLAKE3 / Ed25519 digest.
 pub const BLAKE3_HEX_LEN: usize = 64;
 
@@ -83,6 +85,9 @@ pub fn blake3_hash_hex(input: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::vec::Vec;
+
     use super::*;
 
     #[test]

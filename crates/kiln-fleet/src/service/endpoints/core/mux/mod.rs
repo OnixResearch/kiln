@@ -56,6 +56,10 @@ impl crate::gateway::core::Service {
         request: &crate::http::Request,
         now_ms: u64,
     ) -> crate::http::Response {
+        let _auth_guard = crate::gateway::core::auth::ReplicatedApplyAuthGuard::enter_request(
+            self.is_principal_operator_machine(principal),
+            principal.token_id.is_some() && principal.is_admin(),
+        );
         if matches!(request.path.as_str(), "/" | "/ui") {
             if request.method != "GET" {
                 return crate::http::Response::error(
@@ -283,7 +287,7 @@ impl crate::gateway::core::Service {
             ("POST", ["swarms", id, "watchdog"]) => self.d_swarm_watchdog(id, c),
             ("POST", ["swarms", id, "failover"]) => self.d_swarm_failover(id, c),
             ("GET", ["reconcile", "plan"]) => self.reconcile_plan(t),
-            ("POST", ["workload-identity", "token"]) => self.issue_workload_identity(m, b, t),
+            ("POST", ["workload-identity", "token"]) => self.d_workload_identity_token(c),
             ("POST", ["tokens", id, "revoke"]) => self.d_token_revoke(id, c),
             ("POST", ["approvals", id, "approve"]) => self.d_approval_approve(id, c),
             ("POST", ["remediate", "plan"]) => self.remediate_plan(b, t),

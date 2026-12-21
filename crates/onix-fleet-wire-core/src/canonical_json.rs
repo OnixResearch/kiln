@@ -14,7 +14,10 @@
 //!   ties to even (`1063102783414874.2`) whereas Rust's `{:e}` formatter can
 //!   select the other shortest round-trip digit (`.3`).
 
-use std::fmt;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -49,15 +52,15 @@ impl fmt::Display for CanonicalJsonError {
     }
 }
 
-impl std::error::Error for CanonicalJsonError {}
+impl core::error::Error for CanonicalJsonError {}
 
 enum CanonFrame<'a> {
     Array {
-        iter: std::slice::Iter<'a, Value>,
+        iter: core::slice::Iter<'a, Value>,
         first: bool,
     },
     Object {
-        iter: std::vec::IntoIter<(&'a str, &'a Value)>,
+        iter: alloc::vec::IntoIter<(&'a str, &'a Value)>,
         first: bool,
     },
 }
@@ -419,6 +422,8 @@ pub fn compute_canonical_receipt_blake3(receipt_json: &str) -> Result<String, Ca
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use super::*;
 
     #[test]

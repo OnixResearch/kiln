@@ -325,9 +325,12 @@ pub fn compute_canonical_receipt_blake3(receipt_json: &str) -> Result<String, Ve
 /// 3. Canonical 64-hex `result.receipt_blake3`
 /// 4. Top-level JSON object in `result.receipt_json`
 /// 5. Embedded `"receipt_blake3"` (if present) equals `result.receipt_blake3`
-/// 6. Embedded `"generation_blake3"` equals `request.generation_blake3`
-/// 7. Embedded `"passed"` boolean equals `result.passed`
-/// 8. `blake3(canonical_python_json(receipt_without_receipt_blake3)) == result.receipt_blake3`
+/// 6. Embedded `"host"` / `"machine"` equals `request.host` (fail-closed if missing or mismatched)
+/// 7. Embedded `"generation_store_path"` / `"generation"` (and `"booted_generation"` if present)
+///    equals `request.generation_store_path` (fail-closed if missing or mismatched)
+/// 8. Embedded `"generation_blake3"` equals `request.generation_blake3`
+/// 9. Embedded `"passed"` boolean equals `result.passed`
+/// 10. `blake3(canonical_python_json(receipt_without_receipt_blake3)) == result.receipt_blake3`
 ///
 /// # Errors
 /// Returns [`VerifyDispatchError`] on any mismatch or bound violation.
@@ -383,6 +386,59 @@ pub fn validate_verify_result(
                 computed: embedded_b3_str.to_owned(),
             });
         }
+    }
+
+    let mut saw_host_field = false;
+    for host_key in ["host", "machine"] {
+        if let Some(val) = obj.get(host_key) {
+            let Some(embedded_host) = val.as_str() else {
+                return Err(VerifyDispatchError::InvalidReceipt {
+                    reason: format!("receipt_json field '{host_key}' must be a string"),
+                });
+            };
+            if embedded_host != request.host {
+                return Err(VerifyDispatchError::InvalidReceipt {
+                    reason: format!(
+                        "receipt_json '{host_key}' ('{embedded_host}') does not match requested host '{}'",
+                        request.host
+                    ),
+                });
+            }
+            saw_host_field = true;
+        }
+    }
+    if !saw_host_field {
+        return Err(VerifyDispatchError::InvalidReceipt {
+            reason: "receipt_json missing string field 'host' or 'machine'".to_owned(),
+        });
+    }
+
+    let mut saw_gen_store_path_field = false;
+    for gen_key in ["generation_store_path", "generation", "booted_generation"] {
+        if let Some(val) = obj.get(gen_key) {
+            let Some(embedded_path) = val.as_str() else {
+                return Err(VerifyDispatchError::InvalidReceipt {
+                    reason: format!("receipt_json field '{gen_key}' must be a string"),
+                });
+            };
+            if embedded_path != request.generation_store_path {
+                return Err(VerifyDispatchError::InvalidReceipt {
+                    reason: format!(
+                        "receipt_json '{gen_key}' ('{embedded_path}') does not match requested generation_store_path '{}'",
+                        request.generation_store_path
+                    ),
+                });
+            }
+            if gen_key == "generation_store_path" || gen_key == "generation" {
+                saw_gen_store_path_field = true;
+            }
+        }
+    }
+    if !saw_gen_store_path_field {
+        return Err(VerifyDispatchError::InvalidReceipt {
+            reason: "receipt_json missing string field 'generation_store_path' or 'generation'"
+                .to_owned(),
+        });
     }
 
     let Some(embedded_gen) = obj.get("generation_blake3").and_then(Value::as_str) else {
@@ -1285,6 +1341,87 @@ mod tests {
                 DEFAULT_MAX_VERIFY_RECEIPT_BYTES as u64,
             ),
             Err(VerifyDispatchError::GenerationBlake3Mismatch { .. })
+        ));
+
+        // Reject mismatched embedded "host"/"machine" inside receipt_json (cross-host replay!).
+        let (other_host_json, other_host_b3) =
+            build_real_v2_receipt_json("aspen2", GEN_PATH, &gen_b3, true)?;
+        let spoofed_host = VerifyJobResult {
+            passed: true,
+            receipt_blake3: other_host_b3,
+            generation_blake3: gen_b3.clone(),
+            receipt_json: other_host_json,
+        };
+        assert!(matches!(
+            validate_verify_result(
+                &request,
+                &spoofed_host,
+                DEFAULT_MAX_VERIFY_RECEIPT_BYTES as u64,
+            ),
+            Err(VerifyDispatchError::InvalidReceipt { .. })
+        ));
+
+        // Reject mismatched embedded "generation"/"generation_store_path" inside receipt_json.
+        let (other_path_json, other_path_b3) =
+            build_real_v2_receipt_json("aspen1", PREV_PATH, &gen_b3, true)?;
+        let spoofed_path = VerifyJobResult {
+            passed: true,
+            receipt_blake3: other_path_b3,
+            generation_blake3: gen_b3.clone(),
+            receipt_json: other_path_json,
+        };
+        assert!(matches!(
+            validate_verify_result(
+                &request,
+                &spoofed_path,
+                DEFAULT_MAX_VERIFY_RECEIPT_BYTES as u64,
+            ),
+            Err(VerifyDispatchError::InvalidReceipt { .. })
+        ));
+
+        // Reject receipt missing host/machine or generation/generation_store_path fields.
+        let missing_host_raw = serde_json::json!({
+            "schema": "onixos.boot-login-gate.v2",
+            "passed": true,
+            "generation_store_path": GEN_PATH,
+            "generation_blake3": gen_b3.clone(),
+        })
+        .to_string();
+        let missing_host_b3 = compute_canonical_receipt_blake3(&missing_host_raw)?;
+        assert!(matches!(
+            validate_verify_result(
+                &request,
+                &VerifyJobResult {
+                    passed: true,
+                    receipt_blake3: missing_host_b3,
+                    generation_blake3: gen_b3.clone(),
+                    receipt_json: missing_host_raw,
+                },
+                DEFAULT_MAX_VERIFY_RECEIPT_BYTES as u64,
+            ),
+            Err(VerifyDispatchError::InvalidReceipt { .. })
+        ));
+
+        let missing_path_raw = serde_json::json!({
+            "schema": "onixos.boot-login-gate.v2",
+            "passed": true,
+            "host": "aspen1",
+            "generation_blake3": gen_b3.clone(),
+        })
+        .to_string();
+        let missing_path_b3 = compute_canonical_receipt_blake3(&missing_path_raw)?;
+        assert!(matches!(
+            validate_verify_result(
+                &request,
+                &VerifyJobResult {
+                    passed: true,
+                    receipt_blake3: missing_path_b3,
+                    generation_blake3: gen_b3.clone(),
+                    receipt_json: missing_path_raw,
+                },
+                DEFAULT_MAX_VERIFY_RECEIPT_BYTES as u64,
+            ),
+            Err(VerifyDispatchError::InvalidReceipt { .. })
         ));
 
         // Reject mismatched embedded "receipt_blake3" inside receipt_json.

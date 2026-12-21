@@ -1582,29 +1582,60 @@ fn parse_coredumps(raw: &str) -> Vec<CoredumpEntry> {
 /// Parse coredumpctl human sizes such as `640.2K`, `5.1M`, `4.5G`, `1024B`, or `-`.
 #[must_use]
 pub(crate) fn parse_human_size(raw: &str) -> Option<u64> {
+    const KIB: u128 = 1024;
+    const MIB: u128 = 1024 * 1024;
+    const GIB: u128 = 1024 * 1024 * 1024;
+    const TIB: u128 = 1024 * 1024 * 1024 * 1024;
+
     let s = raw.trim();
     if s.is_empty() || s == "-" || s.eq_ignore_ascii_case("n/a") {
         return Some(0);
     }
     let last_char = s.chars().last()?;
-    let (num_part, mult): (&str, f64) = match last_char {
-        'B' | 'b' => (s.strip_suffix(last_char)?, 1.0),
-        'K' | 'k' => (s.strip_suffix(last_char)?, 1024.0),
-        'M' | 'm' => (s.strip_suffix(last_char)?, 1024.0 * 1024.0),
-        'G' | 'g' => (s.strip_suffix(last_char)?, 1024.0 * 1024.0 * 1024.0),
-        'T' | 't' => (
-            s.strip_suffix(last_char)?,
-            1024.0 * 1024.0 * 1024.0 * 1024.0,
-        ),
-        c if c.is_ascii_digit() => (s, 1.0),
+    let (num_part, mult): (&str, u128) = match last_char {
+        'B' | 'b' => (s.strip_suffix(last_char)?, 1),
+        'K' | 'k' => (s.strip_suffix(last_char)?, KIB),
+        'M' | 'm' => (s.strip_suffix(last_char)?, MIB),
+        'G' | 'g' => (s.strip_suffix(last_char)?, GIB),
+        'T' | 't' => (s.strip_suffix(last_char)?, TIB),
+        c if c.is_ascii_digit() => (s, 1),
         _ => return None,
     };
-    let value = num_part.trim().parse::<f64>().ok()?;
-    if !value.is_finite() || value < 0.0 {
+    let trimmed = num_part.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
         return None;
     }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    Some((value * mult).round() as u64)
+    let unsigned = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    let (whole_str, frac_str) = match unsigned.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (unsigned, ""),
+    };
+    if whole_str.is_empty() && frac_str.is_empty() {
+        return None;
+    }
+    if !whole_str.bytes().all(|b| b.is_ascii_digit())
+        || !frac_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let whole: u128 = if whole_str.is_empty() {
+        0
+    } else {
+        whole_str.parse::<u128>().ok()?
+    };
+    let mut frac: u128 = 0;
+    let mut scale: u128 = 1;
+    for b in frac_str.bytes().take(9) {
+        frac = frac.checked_mul(10)?.checked_add(u128::from(b - b'0'))?;
+        scale = scale.checked_mul(10)?;
+    }
+    let whole_bytes = whole.checked_mul(mult)?;
+    let frac_bytes = frac
+        .checked_mul(mult)?
+        .checked_add(scale / 2)?
+        .checked_div(scale)?;
+    let total = whole_bytes.checked_add(frac_bytes)?;
+    u64::try_from(total).ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -2193,17 +2224,18 @@ pub(crate) const fn exit_code_for_host(report: &HostDiagnoseReport) -> i32 {
 
 #[must_use]
 pub(crate) fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    #[allow(clippy::cast_precision_loss)]
-    let b = bytes as f64;
-    if b >= GIB {
-        format!("{:.2} GiB", b / GIB)
-    } else if b >= MIB {
-        format!("{:.2} MiB", b / MIB)
-    } else if b >= KIB {
-        format!("{:.1} KiB", b / KIB)
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes >= GIB {
+        let scaled = (u128::from(bytes) * 100 + u128::from(GIB / 2)) / u128::from(GIB);
+        format!("{}.{:02} GiB", scaled / 100, scaled % 100)
+    } else if bytes >= MIB {
+        let scaled = (u128::from(bytes) * 100 + u128::from(MIB / 2)) / u128::from(MIB);
+        format!("{}.{:02} MiB", scaled / 100, scaled % 100)
+    } else if bytes >= KIB {
+        let scaled = (u128::from(bytes) * 10 + u128::from(KIB / 2)) / u128::from(KIB);
+        format!("{}.{} KiB", scaled / 10, scaled % 10)
     } else {
         format!("{bytes} B")
     }
@@ -3127,5 +3159,11 @@ BLOCK	session:1	main	block:1	omp	com.superlogical.terminal	untrusted	omp	no_rule
         assert_eq!(parse_human_size("4.5G"), Some(4_831_838_208));
         assert_eq!(parse_human_size("512K"), Some(524_288));
         assert_eq!(parse_human_size("-"), Some(0));
+        assert_eq!(parse_human_size("-5G"), None);
+        assert_eq!(parse_human_size("NaN"), None);
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1536), "1.5 KiB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.00 MiB");
+        assert_eq!(format_bytes(4_831_838_208), "4.50 GiB");
     }
 }

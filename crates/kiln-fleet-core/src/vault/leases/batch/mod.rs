@@ -173,9 +173,9 @@ fn mint_set(
     };
     let post = super::checks::claim_effect(&claim, context.coordinator)?;
     let mut next = registry.clone();
-    let mut effects = trim::apply_carves(&mut next, carves, &req.holder);
-    effects.push(post);
     next.next_fence = next_fence;
+    let mut effects = trim::apply_carves(&mut next, carves, &req.holder)?;
+    effects.push(post);
     next.claims.insert(identity, claim.clone());
     Ok((next, super::ClaimOutcome::Granted(claim), effects))
 }

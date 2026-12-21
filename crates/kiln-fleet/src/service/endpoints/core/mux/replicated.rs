@@ -84,7 +84,7 @@ macro_rules! replicated_dispatch {
                 &self,
                 c: &super::DispatchCtx<'_>,
             ) -> crate::gateway::core::Handled {
-                self.require_leader_fence()?;
+                let _fence = self.require_leader_fence()?;
                 self.$target(c.principal, &c.request.body)
             }
         )*
@@ -125,7 +125,7 @@ macro_rules! replicated_dispatch {
                 pane: &str,
                 c: &super::DispatchCtx<'_>,
             ) -> crate::gateway::core::Handled {
-                self.require_leader_fence()?;
+                let _fence = self.require_leader_fence()?;
                 self.$target(c.principal, name, pane, c.request, c.now_ms)
             }
         )*
@@ -136,7 +136,7 @@ macro_rules! replicated_dispatch {
                 &self,
                 c: &super::DispatchCtx<'_>,
             ) -> crate::gateway::core::Handled {
-                self.require_leader_fence()?;
+                let _fence = self.require_leader_fence()?;
                 self.$method($op, c.principal.machine.as_str(), c.request, c.now_ms)
             }
         )*
@@ -146,15 +146,23 @@ macro_rules! replicated_dispatch {
 impl crate::gateway::core::Service {
     /// Enforce that this node is the ready fenced cluster leader before
     /// executing a non-replicated live external action (Herdr PTY, Slurm,
-    /// placement, deploy remediation, CI trigger ingress). Single-node always
-    /// succeeds.
-    pub(super) fn require_leader_fence(&self) -> Result<(), crate::gateway::core::ReplyErr> {
+    /// placement, deploy remediation, workload identity, CI trigger ingress).
+    /// Returns the sealed [`VerifiedLeaderFence`] proof (never discarded).
+    pub(super) fn require_leader_fence(
+        &self,
+    ) -> Result<
+        crate::orchestrate::plane::cluster::fence::VerifiedLeaderFence,
+        crate::gateway::core::ReplyErr,
+    > {
         let Some(cluster) = self.cluster() else {
-            return Ok(());
+            return Ok(
+                crate::orchestrate::plane::cluster::fence::VerifiedLeaderFence::single_node(
+                    &self.config.machine,
+                ),
+            );
         };
         cluster
             .verify_leader()
-            .map(|_proof| ())
             .map_err(|refusal| refusal_reply(&refusal))
     }
 
@@ -165,7 +173,7 @@ impl crate::gateway::core::Service {
         principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
         body: &[u8],
     ) -> CommitIntent {
-        let is_operator = self.config.is_operator(principal.machine.as_str());
+        let is_operator = self.is_principal_operator_machine(principal);
         CommitIntent::new(method, path, principal, body).with_operator(is_operator)
     }
 
@@ -466,7 +474,6 @@ impl crate::gateway::core::Service {
         d_merge_train_reorder => merge_train_reorder,
         d_merge_train_attach_derivation => merge_train_attach_derivation,
         d_merge_train_record_proof => merge_train_record_proof,
-        d_remediate_apply => remediate_apply,
     });
 
     replicated_dispatch!(machine_id_body {
@@ -484,7 +491,6 @@ impl crate::gateway::core::Service {
         d_finalizer_confirm => confirm_finalizer,
         d_finalizer_force_clear => force_clear_finalizer,
         d_decision_answer => answer,
-        d_approval_approve => approve_pr,
     });
 
     replicated_dispatch!(principal_body {
@@ -492,6 +498,7 @@ impl crate::gateway::core::Service {
         d_proj_remove => remove_project,
         d_presence_heartbeat => presence_heartbeat,
         d_merge_train_flush => merge_train_flush,
+        d_remediate_apply => remediate_apply,
     });
 
     replicated_dispatch!(principal_id_body {
@@ -499,6 +506,7 @@ impl crate::gateway::core::Service {
         d_work_reset_budget => reset_work_budget,
         d_work_promote_fleet => promote_work_fleet,
         d_work_cancel => cancel_work,
+        d_approval_approve => approve_pr,
     });
 
     replicated_dispatch!(fenced_principal_body {
@@ -685,7 +693,7 @@ impl crate::gateway::core::Service {
         id: &str,
         c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
-        self.require_leader_fence()?;
+        let _fence = self.require_leader_fence()?;
         self.attempt_prompt(c.principal.machine.as_str(), id, &c.request.body, c.now_ms)
     }
 
@@ -694,7 +702,7 @@ impl crate::gateway::core::Service {
         id: &str,
         c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
-        self.require_leader_fence()?;
+        let _fence = self.require_leader_fence()?;
         self.attempt_interrupt(c.principal.machine.as_str(), id, &c.request.body, c.now_ms)
     }
 
@@ -704,7 +712,7 @@ impl crate::gateway::core::Service {
         pane: &str,
         c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
-        self.require_leader_fence()?;
+        let _fence = self.require_leader_fence()?;
         self.capture_herdr_window(c.principal, name, pane, c.request)
     }
 
@@ -724,7 +732,7 @@ impl crate::gateway::core::Service {
         &self,
         c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
-        self.require_leader_fence()?;
+        let _fence = self.require_leader_fence()?;
         self.compute_scale_apply(c.principal.machine.as_str(), &c.request.body, c.now_ms)
     }
 
@@ -732,7 +740,7 @@ impl crate::gateway::core::Service {
         &self,
         c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
-        self.require_leader_fence()?;
+        let _fence = self.require_leader_fence()?;
         self.slurm_submit(c.principal, &c.request.body, c.now_ms)
     }
 
@@ -741,7 +749,7 @@ impl crate::gateway::core::Service {
         id: &str,
         c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
-        self.require_leader_fence()?;
+        let _fence = self.require_leader_fence()?;
         self.slurm_job_cancel(c.principal, id, &c.request.body, c.now_ms)
     }
 
@@ -749,7 +757,7 @@ impl crate::gateway::core::Service {
         &self,
         c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
-        self.require_leader_fence()?;
+        let _fence = self.require_leader_fence()?;
         self.slurm_cairn_dag_launch(c.principal, &c.request.body, c.now_ms)
     }
 
@@ -757,8 +765,16 @@ impl crate::gateway::core::Service {
         &self,
         c: &super::DispatchCtx<'_>,
     ) -> crate::gateway::core::Handled {
-        self.require_leader_fence()?;
+        let _fence = self.require_leader_fence()?;
         self.handle_watchdog_probe_http(c.principal, &c.request.body, c.now_ms)
+    }
+
+    pub(super) fn d_workload_identity_token(
+        &self,
+        c: &super::DispatchCtx<'_>,
+    ) -> crate::gateway::core::Handled {
+        let _fence = self.require_leader_fence()?;
+        self.issue_workload_identity(c.principal, &c.request.body, c.now_ms)
     }
 
     /// The state machine every cluster replica registers: it applies each
@@ -994,8 +1010,11 @@ impl crate::gateway::core::Service {
         let principal = &intent.principal;
         let machine = principal.machine.as_str();
         let body = intent.body.as_slice();
-        let _auth_guard =
-            crate::gateway::core::auth::ReplicatedApplyAuthGuard::enter(intent.is_operator);
+        let is_admin_token = principal.token_id.is_some() && principal.is_admin();
+        let _auth_guard = crate::gateway::core::auth::ReplicatedApplyAuthGuard::enter(
+            intent.is_operator,
+            is_admin_token,
+        );
         if intent.method == "INTERNAL" {
             let outcome = match intent.path.as_str() {
                 "/_cluster/dispatch/op" => self.apply_internal_dispatch_op(body, now_ms),
@@ -1078,8 +1097,8 @@ impl crate::gateway::core::Service {
                 _ => Err(no_route()),
             },
             ("POST", ["decisions", id, "answer"]) => self.answer(machine, id, body, now_ms),
-            ("POST", ["approvals", id, "approve"]) => self.approve_pr(machine, id, body, now_ms),
-            ("POST", ["remediate", "apply"]) => self.remediate_apply(machine, body, now_ms),
+            ("POST", ["approvals", id, "approve"]) => self.approve_pr(principal, id, body, now_ms),
+            ("POST", ["remediate", "apply"]) => self.remediate_apply(principal, body, now_ms),
             ("POST", ["config", "reload"]) => self.apply_reload_config_authorized(machine, body),
             ("POST", ["dispatch", action]) => match *action {
                 "pause" => self.dispatch_pause(machine, body, now_ms),

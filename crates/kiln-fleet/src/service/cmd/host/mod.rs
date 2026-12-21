@@ -171,7 +171,12 @@ fn serve_with_console_url(
         })
         .transpose()
         .map_err(|error| error.to_string())?;
-    let service = std::sync::Arc::new(crate::api::Service::new_with_wal(config, has_wal)?);
+    let seed_initial_state = cluster.as_ref().is_none_or(|settings| settings.bootstrap);
+    let service = std::sync::Arc::new(crate::api::Service::new_with_wal_and_seed(
+        config,
+        has_wal,
+        seed_initial_state,
+    )?);
     if let Some(rex) = kiln_adapter_rex::RexClient::discover_local(
         &service.config.machine,
         collect_rex_environment(),

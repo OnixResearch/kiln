@@ -89,17 +89,27 @@ fn auto_narrow_whole(
             "claim lease overflows the clock",
         )
     })?;
+    let new_fence = registry.next_fence;
+    let next_fence = new_fence.checked_add(1).ok_or_else(|| {
+        crate::support::refusal(
+            "fleet_claim_fence",
+            "next_fence",
+            "fleet claim fences are exhausted",
+        )
+    })?;
     let mut narrowed = claim.clone();
     narrowed.scope = primary;
     narrowed.extra_scopes = scopes_iter.collect();
     narrowed.carved_units.clear();
     narrowed.whole_reason = None;
+    narrowed.fence = new_fence;
     narrowed.expires_ms = expires_ms;
     narrowed.renew_count = narrowed.renew_count.saturating_add(1);
     narrowed.last_heartbeat_ms = Some(now_ms);
     narrowed.orphaned_since_ms = None;
 
     let mut next = registry.clone();
+    next.next_fence = next_fence;
     next.claims.insert(claim.identity.clone(), narrowed.clone());
     next.waiters.retain(|waiter| {
         waiter.claim_identity != claim.identity || narrowed.overlaps_scope(&waiter.requested_scope)

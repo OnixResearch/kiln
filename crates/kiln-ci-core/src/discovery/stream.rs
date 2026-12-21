@@ -748,7 +748,7 @@ impl DiscoveryReducer {
             &rows,
             &eval_errors,
             &self.realizations,
-        );
+        )?;
 
         let manifest = CanonicalDiscoveryManifest {
             schema: CANONICAL_DISCOVERY_MANIFEST_SCHEMA.to_string(),
@@ -1214,7 +1214,7 @@ fn compute_canonical_manifest_digest(
     rows: &[AdmittedOutputRow],
     eval_errors: &[AdmittedEvalError],
     realizations: &BTreeMap<RealizationKey, RealizationNode>,
-) -> ContentId {
+) -> CoreResult<ContentId> {
     let mut hasher = blake3::Hasher::new();
     update_field(
         &mut hasher,
@@ -1275,7 +1275,6 @@ fn compute_canonical_manifest_digest(
         }
     }
     ContentId::from_blake3_hex(hasher.finalize().to_hex().to_string())
-        .unwrap_or_else(|_| unreachable!())
 }
 
 const fn default_true() -> bool {

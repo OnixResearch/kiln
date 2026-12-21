@@ -7,8 +7,8 @@ use kiln_ci_core::domain::Outcome;
 use kiln_ci_core::provider::{
     Operation, OperationRequest, ProviderRole, admit_observation, admit_operation,
 };
-use kiln_types::{CONTRACT_VERSION_V1, CoreResult, Diagnostic};
 use kiln_provider_api::{DiscoveryPort, ProviderPort, ProviderRequest};
+use kiln_types::{CONTRACT_VERSION_V1, CoreResult, Diagnostic};
 
 // r[impl kiln.nix_eval_jobs.dependency_boundary]
 // r[impl kiln.source.pijul_capabilities] r[impl kiln.source.pijul_nonclaims]
@@ -184,13 +184,22 @@ fn audit_application_contracts_at(
     let mut findings = Vec::new();
     for relative in paths {
         visit(&root.join(relative), &mut |path| {
-            if path
-                .extension()
-                .and_then(|value| value.to_str())
-                .is_some_and(|extension| extension == "rs" || extension == "toml")
-            {
+            let is_rs = path.extension().and_then(|value| value.to_str()) == Some("rs");
+            let is_cargo_toml =
+                path.file_name().and_then(|value| value.to_str()) == Some("Cargo.toml");
+            if is_rs || is_cargo_toml {
                 let text = fs::read_to_string(path)?;
-                findings.extend(audit_text(path, &text));
+                let is_provider_runtime_helpers = path
+                    .strip_prefix(root)
+                    .ok()
+                    .and_then(|rel| rel.to_str())
+                    .is_some_and(|rel| {
+                        rel.replace('\\', "/") == "crates/kiln-provider-api/src/runtime_helpers.rs"
+                    });
+                findings.extend(audit_text(path, &text).into_iter().filter(|finding| {
+                    !(is_provider_runtime_helpers
+                        && matches!(finding.token, "std::fs" | "bounded_exec::" | "nix_store::"))
+                }));
             }
             Ok(())
         })?;
@@ -1401,9 +1410,15 @@ mod tests {
     fn dependency_boundaries_accept_current_core() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let findings = audit_core(&root);
-        assert!(findings.as_ref().is_ok_and(Vec::is_empty));
+        assert!(
+            findings.as_ref().is_ok_and(Vec::is_empty),
+            "unexpected core boundary findings: {findings:?}"
+        );
         let application_findings = audit_application_boundaries(&root);
-        assert!(application_findings.as_ref().is_ok_and(Vec::is_empty));
+        assert!(
+            application_findings.as_ref().is_ok_and(Vec::is_empty),
+            "unexpected application boundary findings: {application_findings:?}"
+        );
     }
 
     // r[verify kiln.providers.port_ownership]

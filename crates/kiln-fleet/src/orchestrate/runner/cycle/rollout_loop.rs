@@ -50,14 +50,18 @@ pub struct SpeculativeWorkTicket {
     pub ticket_key: String,
     /// Repository slug (`<owner>/<repo>`).
     pub repo: String,
-    /// Target commit revision SHA.
-    pub commit_sha: String,
+    /// Target commit revision (validated bounded non-empty text).
+    pub commit_sha: kiln_types::BoundedText,
     /// Target CPU/OS architecture (`x86_64-linux` or `aarch64-linux`).
     pub arch: kiln_fleet_core::speculative_build::TargetArch,
     /// Primary healthy, unfenced, unpaused builder selected for `arch`.
     pub assigned_builder: String,
-    /// Deterministic Nix flake attribute for this arch's speculative closure.
+    /// Primary deterministic Nix flake attribute for this arch's speculative closure.
     pub target_attr: String,
+    /// Deterministic Nix flake attributes for EVERY target host in this arch group
+    /// (sorted, deduplicated, never silently dropping non-primary hosts).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_attrs: Vec<String>,
     /// Sorted, deduplicated Iroh/transport endpoints of scheduled builders for `arch`.
     pub iroh_peers: Vec<String>,
     /// Sorted, deduplicated fleet hosts covered by this arch ticket.
@@ -76,6 +80,20 @@ pub struct SpeculativeWorkTicket {
     /// Fail-closed admission error recorded when `AdmitToFleetWork` failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission_error: Option<String>,
+}
+
+impl SpeculativeWorkTicket {
+    /// Deterministic list of all Nix flake attributes covered by this ticket.
+    /// Falls back to `[self.target_attr]` for legacy deserialized tickets whose
+    /// `target_attrs` is empty.
+    #[must_use]
+    pub fn effective_target_attrs(&self) -> Vec<&str> {
+        if self.target_attrs.is_empty() {
+            vec![self.target_attr.as_str()]
+        } else {
+            self.target_attrs.iter().map(String::as_str).collect()
+        }
+    }
 }
 
 /// Bridges multi-arch speculative build plans into deterministic, idempotent,
@@ -100,7 +118,7 @@ impl SpeculativeWorkAdmissionBridge {
 
     /// Format the canonical deduplication key `"<repo>:<commit_sha>:<arch>"`.
     #[must_use]
-    pub fn ticket_key(
+    pub(crate) fn ticket_key(
         repo: &str,
         commit_sha: &str,
         arch: kiln_fleet_core::speculative_build::TargetArch,
@@ -108,8 +126,23 @@ impl SpeculativeWorkAdmissionBridge {
         format!("{repo}:{commit_sha}:{}", arch.as_str())
     }
 
+    /// Format the canonical deduplication key `"<repo>:<commit_sha>:<arch>:<host>"`
+    /// for per-host speculative build tickets.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn host_ticket_key(
+        repo: &str,
+        commit_sha: &str,
+        arch: kiln_fleet_core::speculative_build::TargetArch,
+        target_host: &str,
+    ) -> String {
+        format!("{repo}:{commit_sha}:{}:{target_host}", arch.as_str())
+    }
+
     /// Pure deterministic projection from a [`kiln_fleet_core::speculative_build::SpeculativeBuildPlan`]
-    /// into one candidate [`SpeculativeWorkTicket`] per scheduled architecture.
+    /// into one candidate [`SpeculativeWorkTicket`] per scheduled architecture,
+    /// carrying deterministic Nix flake attributes (`target_attrs`) for EVERY
+    /// target host in each arch group (never silently dropping non-primary hosts).
     ///
     /// Architectures with zero scheduled jobs (for example when all builders
     /// for that architecture are paused, fenced, or offline) emit no ticket.
@@ -126,6 +159,16 @@ impl SpeculativeWorkAdmissionBridge {
             by_arch.entry(job.target_arch).or_default().push(job);
         }
 
+        let Ok(validated_commit_sha) = kiln_types::BoundedText::new(
+            &plan.commit_sha,
+            kiln_types::DEFAULT_MAX_ID_BYTES,
+            "commit_sha",
+        ) else {
+            return Vec::new();
+        };
+        if !validated_commit_sha.is_valid(kiln_types::DEFAULT_MAX_ID_BYTES) {
+            return Vec::new();
+        }
         let is_dry_run = self.mode == SpeculativeAdmissionMode::DryRunPlanOnly;
         let mut tickets = Vec::with_capacity(by_arch.len());
         for (arch, mut jobs) in by_arch {
@@ -152,6 +195,10 @@ impl SpeculativeWorkAdmissionBridge {
             };
             let target_attr =
                 format!(".#nixosConfigurations.{primary_host}.config.system.build.toplevel");
+            let target_attrs: Vec<String> = target_hosts
+                .iter()
+                .map(|host| format!(".#nixosConfigurations.{host}.config.system.build.toplevel"))
+                .collect();
             let iroh_peers: Vec<String> = jobs
                 .iter()
                 .map(|job| job.builder_iroh_endpoint_id.trim())
@@ -161,12 +208,13 @@ impl SpeculativeWorkAdmissionBridge {
                 .into_iter()
                 .collect();
             tickets.push(SpeculativeWorkTicket {
-                ticket_key: Self::ticket_key(&plan.repo, &plan.commit_sha, arch),
+                ticket_key: Self::ticket_key(&plan.repo, validated_commit_sha.as_str(), arch),
                 repo: plan.repo.clone(),
-                commit_sha: plan.commit_sha.clone(),
+                commit_sha: validated_commit_sha.clone(),
                 arch,
                 assigned_builder,
                 target_attr,
+                target_attrs,
                 iroh_peers,
                 target_hosts,
                 dry_run: is_dry_run,
@@ -175,6 +223,83 @@ impl SpeculativeWorkAdmissionBridge {
                 work_id: None,
                 admission_error: None,
             });
+        }
+        tickets
+    }
+
+    /// Pure deterministic projection emitting one [`SpeculativeWorkTicket`] for
+    /// EVERY target host scheduled in `plan`, grouped deterministically by
+    /// `(arch, priority desc, target_host)`.
+    #[cfg(test)]
+    #[must_use]
+    pub fn plan_per_host_tickets(
+        &self,
+        plan: &kiln_fleet_core::speculative_build::SpeculativeBuildPlan,
+    ) -> Vec<SpeculativeWorkTicket> {
+        let mut by_arch: std::collections::BTreeMap<
+            kiln_fleet_core::speculative_build::TargetArch,
+            Vec<&kiln_fleet_core::speculative_build::SpeculativeBuildJob>,
+        > = std::collections::BTreeMap::new();
+        for job in &plan.jobs {
+            by_arch.entry(job.target_arch).or_default().push(job);
+        }
+
+        let Ok(validated_commit_sha) = kiln_types::BoundedText::new(
+            &plan.commit_sha,
+            kiln_types::DEFAULT_MAX_ID_BYTES,
+            "commit_sha",
+        ) else {
+            return Vec::new();
+        };
+        if !validated_commit_sha.is_valid(kiln_types::DEFAULT_MAX_ID_BYTES) {
+            return Vec::new();
+        }
+        let is_dry_run = self.mode == SpeculativeAdmissionMode::DryRunPlanOnly;
+        let mut tickets = Vec::with_capacity(plan.jobs.len());
+        for (arch, mut jobs) in by_arch {
+            jobs.sort_by(|a, b| {
+                std::cmp::Reverse(a.priority)
+                    .cmp(&std::cmp::Reverse(b.priority))
+                    .then_with(|| a.target_host.cmp(&b.target_host))
+                    .then_with(|| a.assigned_builder.cmp(&b.assigned_builder))
+            });
+            let mut seen_hosts = std::collections::BTreeSet::new();
+            for job in jobs {
+                if !seen_hosts.insert(job.target_host.as_str()) {
+                    continue;
+                }
+                let attr = format!(
+                    ".#nixosConfigurations.{}.config.system.build.toplevel",
+                    job.target_host
+                );
+                let peer = job.builder_iroh_endpoint_id.trim();
+                let iroh_peers = if peer.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![peer.to_owned()]
+                };
+                tickets.push(SpeculativeWorkTicket {
+                    ticket_key: Self::host_ticket_key(
+                        &plan.repo,
+                        validated_commit_sha.as_str(),
+                        arch,
+                        &job.target_host,
+                    ),
+                    repo: plan.repo.clone(),
+                    commit_sha: validated_commit_sha.clone(),
+                    arch,
+                    assigned_builder: job.assigned_builder.clone(),
+                    target_attr: attr.clone(),
+                    target_attrs: vec![attr],
+                    iroh_peers,
+                    target_hosts: vec![job.target_host.clone()],
+                    dry_run: is_dry_run,
+                    admitted: false,
+                    dedup_skipped: false,
+                    work_id: None,
+                    admission_error: None,
+                });
+            }
         }
         tickets
     }
@@ -298,7 +423,7 @@ impl SpeculativeWorkAdmissionBridge {
 
     /// Record deterministic dedup-skipped tickets when an immediate repeat tick
     /// short-circuits on [`AutonomousRolloutState::last_speculative_rev`].
-    pub fn record_duplicate_rev_tickets(
+    pub(crate) fn record_duplicate_rev_tickets(
         &self,
         state: &mut AutonomousRolloutState,
         repo: &str,
@@ -311,7 +436,7 @@ impl SpeculativeWorkAdmissionBridge {
             .iter()
             .filter(|ticket| {
                 ticket.repo == repo
-                    && ticket.commit_sha == commit_sha
+                    && ticket.commit_sha.as_str() == commit_sha
                     && ticket.admission_error.is_none()
                     && state.has_dedup_ticket_key(&ticket.ticket_key)
                     && (target_arches.is_empty() || target_arches.contains(&ticket.arch))
@@ -355,10 +480,11 @@ fn submit_speculative_ticket_to_service(
     } else {
         ticket.iroh_peers.join(",")
     };
+    let attrs_display = ticket.effective_target_attrs().join(", ");
     let raw_outcome = format!(
         "Speculatively build {} at commit {} for {} on builder {} (iroh_peers: {}) [ticket: {}].",
-        ticket.target_attr,
-        ticket.commit_sha,
+        attrs_display,
+        ticket.commit_sha.as_str(),
         ticket.arch.as_str(),
         ticket.assigned_builder,
         peers,
@@ -438,6 +564,26 @@ pub struct RolloutTickInput {
     pub canary_events: Vec<kiln_fleet_core::canary_rollout::RolloutEvent>,
 }
 
+/// Recorded execution outcome for one watchdog rollout action processed by
+/// [`run_autonomous_rollout_step`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutedWatchdogAction {
+    pub observed_ms: u64,
+    pub host: String,
+    pub action: kiln_fleet_core::canary_rollout::WatchdogRolloutAction,
+    pub host_paused: bool,
+    pub host_resumed: bool,
+    pub canary_commands: Vec<kiln_fleet_core::canary_rollout::RolloutCommand>,
+}
+
+/// Active canary rollout state machine driven by autonomous watchdog probes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveCanaryRollout {
+    pub machine: kiln_fleet_core::canary_rollout::CanaryRolloutMachine,
+    pub fence_epoch: u64,
+    pub emitted_commands: Vec<kiln_fleet_core::canary_rollout::RolloutCommand>,
+}
+
 /// Bounded revision-dedup and evaluation telemetry owned by [`super::Dispatcher`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AutonomousRolloutState {
@@ -445,7 +591,7 @@ pub struct AutonomousRolloutState {
     /// zero unexpected side effects.
     pub enabled: bool,
     /// Work admission policy for [`SpeculativeWorkAdmissionBridge`]
-    /// (`DryRunPlanOnly` by default; zero external work-queue mutations).
+    /// (`DryRunPlanOnly` default; zero external work-queue mutations).
     pub admission_mode: SpeculativeAdmissionMode,
     /// Optional local VCS checkout watched read-only on each enabled
     /// [`super::Dispatcher::tick`] for commit head advances.
@@ -482,11 +628,21 @@ pub struct AutonomousRolloutState {
     pub watchdog_holds_total: u64,
     /// Total `AutoRollback` actions emitted by watchdog evaluation.
     pub watchdog_rollbacks_total: u64,
+    /// Total `AutoRollback` actions actually executed by `run_autonomous_rollout_step`.
+    pub watchdog_auto_rollbacks_executed_total: u64,
+    /// Total `AdvanceNextWave` actions actually executed by `run_autonomous_rollout_step`.
+    pub watchdog_wave_advances_executed_total: u64,
     /// Most recent `WatchdogHealthOutcome` (`"healthy" | "degraded" | "failed"`), if any.
     pub last_watchdog_outcome: Option<String>,
     /// Bounded FIFO history of recent watchdog evaluations.
     pub recent_watchdog_evaluations:
         std::collections::VecDeque<kiln_fleet_core::canary_rollout::WatchdogGateEvaluation>,
+    /// Bounded FIFO history of watchdog actions executed by `run_autonomous_rollout_step`.
+    pub recent_executed_watchdog_actions: std::collections::VecDeque<ExecutedWatchdogAction>,
+    /// Hosts paused by the autonomous rollout loop due to `AutoRollback`.
+    pub watchdog_paused_hosts: std::collections::BTreeSet<String>,
+    /// Optional active canary rollout state machine stepped by drained watchdog actions.
+    pub active_canary_rollout: Option<ActiveCanaryRollout>,
     /// Optional queued tick input consumed on the next enabled `Dispatcher::tick`.
     pub pending_input: Option<RolloutTickInput>,
     /// Last live-policy generation synced into `enabled`, `admission_mode`, and `watched_checkout`.
@@ -833,6 +989,56 @@ impl super::Dispatcher {
         self.rollout_state.pending_input = Some(input);
     }
 
+    /// Attach an active canary [`kiln_fleet_core::canary_rollout::RolloutPlan`]
+    /// so drained watchdog probes drive real `AutoRollback` and
+    /// `AdvanceNextWave` state-machine transitions during [`Self::tick`].
+    ///
+    /// # Errors
+    /// Returns a diagnostic if the rollout plan is invalid or cannot enter its
+    /// initial wave.
+    pub fn attach_active_canary_rollout(
+        &mut self,
+        plan: kiln_fleet_core::canary_rollout::RolloutPlan,
+        fence_epoch: u64,
+    ) -> Result<(), String> {
+        let mut machine = kiln_fleet_core::canary_rollout::CanaryRolloutMachine::new(plan)
+            .map_err(|err| err.to_string())?;
+        let mut emitted = machine
+            .handle_event(kiln_fleet_core::canary_rollout::RolloutEvent::Start {
+                event_fence: fence_epoch,
+            })
+            .map_err(|err| err.to_string())?;
+        let fence_cmds = machine
+            .handle_event(
+                kiln_fleet_core::canary_rollout::RolloutEvent::FenceAcquired {
+                    event_fence: fence_epoch,
+                },
+            )
+            .map_err(|err| err.to_string())?;
+        emitted.extend(fence_cmds);
+        // Mark wave 0 hosts deployed so incoming watchdog probes immediately gate wave 0.
+        if let Some(wave0) = machine.plan.waves.first().cloned() {
+            for target in &wave0.hosts {
+                let cmds = machine
+                    .handle_event(
+                        kiln_fleet_core::canary_rollout::RolloutEvent::HostDeploySucceeded {
+                            event_fence: fence_epoch,
+                            wave_idx: 0,
+                            host: target.host.clone(),
+                        },
+                    )
+                    .map_err(|err| err.to_string())?;
+                emitted.extend(cmds);
+            }
+        }
+        self.rollout_state.active_canary_rollout = Some(ActiveCanaryRollout {
+            machine,
+            fence_epoch,
+            emitted_commands: emitted,
+        });
+        Ok(())
+    }
+
     /// Inspect bounded autonomous rollout state and telemetry.
     #[must_use]
     pub const fn rollout_state(&self) -> &AutonomousRolloutState {
@@ -958,18 +1164,280 @@ pub(super) fn run_autonomous_rollout_step(
         return;
     }
     let input = base_input.unwrap_or_default();
-    if let Err(error) = run_autonomous_rollout_reconcile_with_drained(
+    match run_autonomous_rollout_reconcile_with_drained(
         service,
         state,
         &input,
         &drained_probes,
         now_ms,
     ) {
-        crate::log::warn(
-            "dispatch.autonomous_rollout_failed",
-            serde_json::json!({ "observed_ms": now_ms, "error": error }),
-        );
+        Ok(report) => {
+            if !report.watchdog_actions.is_empty() {
+                execute_watchdog_rollout_actions(
+                    service,
+                    state,
+                    &report,
+                    &drained_probes,
+                    &input,
+                    now_ms,
+                    is_autonomous_reconcile,
+                );
+                service.update_rollout_loop_snapshot(state.snapshot());
+            }
+        }
+        Err(error) => {
+            crate::log::warn(
+                "dispatch.autonomous_rollout_failed",
+                serde_json::json!({ "observed_ms": now_ms, "error": error }),
+            );
+        }
     }
+}
+
+fn execute_watchdog_rollout_actions(
+    service: &crate::api::Service,
+    state: &mut AutonomousRolloutState,
+    report: &RolloutTickReport,
+    drained_probes: &[crate::gateway::core::IngestedWatchdogProbe],
+    input: &RolloutTickInput,
+    now_ms: u64,
+    is_autonomous_reconcile: bool,
+) {
+    let principal = coordinator_principal(&service.config.machine);
+    let enrolled_machines = service.config.machines();
+    let mut mutated = false;
+
+    for (idx, (host, action)) in report.watchdog_actions.iter().enumerate() {
+        let matched_probe = drained_probes
+            .iter()
+            .find(|entry| entry.probe.host == *host)
+            .map(|entry| (&entry.probe, entry.policy.clone()))
+            .or_else(|| {
+                input
+                    .watchdog_probes
+                    .iter()
+                    .find(|probe| probe.host == *host)
+                    .map(|probe| (probe, input.watchdog_policy.clone()))
+            });
+        let evaluation_summary = report
+            .watchdog_evaluations
+            .get(idx)
+            .map(|eval| eval.summary.as_str())
+            .unwrap_or("");
+
+        match action {
+            kiln_fleet_core::canary_rollout::WatchdogRolloutAction::AutoRollback => {
+                state.watchdog_auto_rollbacks_executed_total = state
+                    .watchdog_auto_rollbacks_executed_total
+                    .saturating_add(1);
+                let canary_commands =
+                    step_active_canary_on_watchdog(state, host, *action, matched_probe);
+                let mut host_paused = false;
+                if is_autonomous_reconcile && enrolled_machines.contains(host.as_str()) {
+                    let reason = if evaluation_summary.is_empty() {
+                        format!("watchdog auto-rollback for {host}")
+                    } else {
+                        format!("watchdog auto-rollback for {host}: {evaluation_summary}")
+                    };
+                    let pause_path = format!("/v1/machines/{host}/pause");
+                    let payload = serde_json::json!({ "reason": reason });
+                    match route_live_json_post(service, &principal, &pause_path, &payload, now_ms) {
+                        Ok(_) => {
+                            host_paused = true;
+                            state.watchdog_paused_hosts.insert(host.clone());
+                        }
+                        Err(error) => {
+                            crate::log::warn(
+                                "dispatch.autonomous_rollout_pause_failed",
+                                serde_json::json!({
+                                    "observed_ms": now_ms,
+                                    "host": host,
+                                    "error": error,
+                                }),
+                            );
+                        }
+                    }
+                }
+                crate::log::warn(
+                    "dispatch.autonomous_rollout_watchdog_rollback",
+                    serde_json::json!({
+                        "observed_ms": now_ms,
+                        "host": host,
+                        "host_paused": host_paused,
+                        "canary_command_count": canary_commands.len(),
+                        "summary": evaluation_summary,
+                    }),
+                );
+                record_executed_watchdog_action(
+                    state,
+                    ExecutedWatchdogAction {
+                        observed_ms: now_ms,
+                        host: host.clone(),
+                        action: *action,
+                        host_paused,
+                        host_resumed: false,
+                        canary_commands,
+                    },
+                );
+                mutated = true;
+            }
+            kiln_fleet_core::canary_rollout::WatchdogRolloutAction::AdvanceNextWave => {
+                state.watchdog_wave_advances_executed_total = state
+                    .watchdog_wave_advances_executed_total
+                    .saturating_add(1);
+                let canary_commands =
+                    step_active_canary_on_watchdog(state, host, *action, matched_probe);
+                let mut host_resumed = false;
+                if is_autonomous_reconcile && state.watchdog_paused_hosts.remove(host) {
+                    let resume_path = format!("/v1/machines/{host}/resume");
+                    match route_live_json_post(
+                        service,
+                        &principal,
+                        &resume_path,
+                        &serde_json::json!({}),
+                        now_ms,
+                    ) {
+                        Ok(_) => {
+                            host_resumed = true;
+                        }
+                        Err(error) => {
+                            state.watchdog_paused_hosts.insert(host.clone());
+                            crate::log::warn(
+                                "dispatch.autonomous_rollout_resume_failed",
+                                serde_json::json!({
+                                    "observed_ms": now_ms,
+                                    "host": host,
+                                    "error": error,
+                                }),
+                            );
+                        }
+                    }
+                }
+                crate::log::info(
+                    "dispatch.autonomous_rollout_watchdog_advance",
+                    serde_json::json!({
+                        "observed_ms": now_ms,
+                        "host": host,
+                        "host_resumed": host_resumed,
+                        "canary_command_count": canary_commands.len(),
+                        "summary": evaluation_summary,
+                    }),
+                );
+                record_executed_watchdog_action(
+                    state,
+                    ExecutedWatchdogAction {
+                        observed_ms: now_ms,
+                        host: host.clone(),
+                        action: *action,
+                        host_paused: false,
+                        host_resumed,
+                        canary_commands,
+                    },
+                );
+                mutated = true;
+            }
+            kiln_fleet_core::canary_rollout::WatchdogRolloutAction::HoldAndRetry { .. } => {
+                crate::log::info(
+                    "dispatch.autonomous_rollout_watchdog_hold",
+                    serde_json::json!({
+                        "observed_ms": now_ms,
+                        "host": host,
+                        "action": action,
+                    }),
+                );
+            }
+        }
+    }
+    if mutated {
+        service.notify_watch();
+    }
+}
+
+fn step_active_canary_on_watchdog(
+    state: &mut AutonomousRolloutState,
+    host: &str,
+    action: kiln_fleet_core::canary_rollout::WatchdogRolloutAction,
+    matched_probe: Option<(
+        &kiln_fleet_core::canary_rollout::WatchdogHealthProbe,
+        Option<kiln_fleet_core::canary_rollout::WatchdogGatePolicy>,
+    )>,
+) -> Vec<kiln_fleet_core::canary_rollout::RolloutCommand> {
+    let Some(active) = state.active_canary_rollout.as_mut() else {
+        return Vec::new();
+    };
+    let wave_idx = match active.machine.state {
+        kiln_fleet_core::canary_rollout::RolloutState::AwaitingHealthProof { wave_idx }
+        | kiln_fleet_core::canary_rollout::RolloutState::DeployingWave { wave_idx } => wave_idx,
+        _ => return Vec::new(),
+    };
+    let host_in_wave = active
+        .machine
+        .plan
+        .waves
+        .get(wave_idx)
+        .is_some_and(|wave| wave.hosts.iter().any(|target| target.host == host));
+    if !host_in_wave {
+        return Vec::new();
+    }
+    let Some((probe, policy)) = matched_probe else {
+        return Vec::new();
+    };
+    let mut emitted = Vec::new();
+    match active.machine.handle_event(
+        kiln_fleet_core::canary_rollout::RolloutEvent::WatchdogProbeReported {
+            event_fence: active.fence_epoch,
+            wave_idx,
+            probe: probe.clone(),
+            policy,
+        },
+    ) {
+        Ok(cmds) => {
+            active.emitted_commands.extend(cmds.iter().cloned());
+            emitted.extend(cmds);
+        }
+        Err(error) => {
+            crate::log::warn(
+                "dispatch.autonomous_rollout_canary_step_failed",
+                serde_json::json!({ "host": host, "wave_idx": wave_idx, "error": error.to_string() }),
+            );
+            return emitted;
+        }
+    }
+    if matches!(
+        action,
+        kiln_fleet_core::canary_rollout::WatchdogRolloutAction::AdvanceNextWave
+    ) && matches!(
+        active.machine.state,
+        kiln_fleet_core::canary_rollout::RolloutState::Advancing { .. }
+    ) {
+        match active.machine.handle_event(
+            kiln_fleet_core::canary_rollout::RolloutEvent::AdvanceWave {
+                event_fence: active.fence_epoch,
+            },
+        ) {
+            Ok(cmds) => {
+                active.emitted_commands.extend(cmds.iter().cloned());
+                emitted.extend(cmds);
+            }
+            Err(error) => {
+                crate::log::warn(
+                    "dispatch.autonomous_rollout_canary_advance_failed",
+                    serde_json::json!({ "host": host, "wave_idx": wave_idx, "error": error.to_string() }),
+                );
+            }
+        }
+    }
+    emitted
+}
+
+fn record_executed_watchdog_action(
+    state: &mut AutonomousRolloutState,
+    executed: ExecutedWatchdogAction,
+) {
+    while state.recent_executed_watchdog_actions.len() >= MAX_RETAINED_ROLLOUT_EVALUATIONS {
+        let _ = state.recent_executed_watchdog_actions.pop_front();
+    }
+    state.recent_executed_watchdog_actions.push_back(executed);
 }
 
 fn detect_latest_target_rev(store: &mut kiln_implementer::Implementer) -> Option<String> {
@@ -1201,9 +1669,16 @@ fn run_autonomous_rollout_reconcile_inner(
                 now_ms,
             )?;
             let (plan, live_fleet) = decode_speculative_plan_response(&body)?;
-            state.last_speculative_rev = Some(rev.to_owned());
-            state.speculative_plans_total = state.speculative_plans_total.saturating_add(1);
             let work_tickets = bridge.process_plan(service, &principal, state, &plan, now_ms);
+            let has_admission_error = work_tickets
+                .iter()
+                .any(|ticket| ticket.admission_error.is_some());
+            // Only advance `last_speculative_rev` after all tickets in `process_plan`
+            // succeeded without admission errors so transient failures retry on the next tick.
+            if !has_admission_error {
+                state.last_speculative_rev = Some(rev.to_owned());
+            }
+            state.speculative_plans_total = state.speculative_plans_total.saturating_add(1);
             crate::log::info(
                 "dispatch.autonomous_speculative_plan",
                 serde_json::json!({
@@ -2526,7 +3001,7 @@ mod tests {
             x86_ticket.ticket_key,
             format!("onixcomputer/onix-core:{rev}:x86_64-linux")
         );
-        assert_eq!(x86_ticket.commit_sha, rev);
+        assert_eq!(x86_ticket.commit_sha.as_str(), rev);
         assert_eq!(
             x86_ticket.arch,
             kiln_fleet_core::speculative_build::TargetArch::X86_64Linux
@@ -2544,7 +3019,7 @@ mod tests {
             arm_ticket.ticket_key,
             format!("onixcomputer/onix-core:{rev}:aarch64-linux")
         );
-        assert_eq!(arm_ticket.commit_sha, rev);
+        assert_eq!(arm_ticket.commit_sha.as_str(), rev);
         assert_eq!(
             arm_ticket.arch,
             kiln_fleet_core::speculative_build::TargetArch::Aarch64Linux
@@ -2670,7 +3145,7 @@ mod tests {
             report2
                 .speculative_work_tickets
                 .iter()
-                .all(|ticket| ticket.commit_sha == commit2 && !ticket.dedup_skipped)
+                .all(|ticket| ticket.commit_sha.as_str() == commit2 && !ticket.dedup_skipped)
         );
         let c2_x86 = SpeculativeWorkAdmissionBridge::ticket_key(
             "onixcomputer/onix-core",
@@ -2698,7 +3173,7 @@ mod tests {
         assert!(!report_reobserved.speculative_skipped_duplicate);
         assert_eq!(report_reobserved.speculative_work_tickets.len(), 2);
         for ticket in &report_reobserved.speculative_work_tickets {
-            assert_eq!(ticket.commit_sha, commit1);
+            assert_eq!(ticket.commit_sha.as_str(), commit1);
             assert!(ticket.dedup_skipped);
             assert!(!ticket.admitted);
         }
@@ -3565,6 +4040,224 @@ mod tests {
         assert_eq!(tail.cursor_gap_detected, Some(false));
         let tail_seqs: Vec<u64> = tail.recent_transitions.iter().map(|e| e.seq).collect();
         assert_eq!(tail_seqs, vec![79, 80]);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_host_arch_tickets_cover_every_target_host_and_support_per_host_projection()
+    -> TestResult {
+        let mut fleet = spawn_multi_arch_dispatcher()?;
+        let now_ms = 1_782_000_000_000_u64;
+        report_healthy_host(&fleet.service, "britton-desktop", "base-rev", 10, now_ms)?;
+        report_healthy_host(&fleet.service, "aspen1", "base-rev", 52, now_ms)?;
+        report_healthy_host(&fleet.service, "aspen2", "base-rev", 41, now_ms)?;
+        report_healthy_host(&fleet.service, "britton-mac-pro", "base-rev", 18, now_ms)?;
+
+        let rev = "rev-k3c2-multi-host-001";
+        let report = fleet.dispatcher.autonomous_rollout_reconcile(
+            &RolloutTickInput {
+                target_rev: Some(rev.to_owned()),
+                ..RolloutTickInput::default()
+            },
+            now_ms + 1_000,
+        )?;
+        let x86_ticket = report
+            .speculative_work_tickets
+            .iter()
+            .find(|t| t.arch == kiln_fleet_core::speculative_build::TargetArch::X86_64Linux)
+            .ok_or("expected x86_64-linux ticket")?;
+        // Every x86_64 target host MUST appear in target_attrs (not only primary_host!).
+        assert_eq!(
+            x86_ticket.target_hosts,
+            vec![
+                "aspen1".to_owned(),
+                "aspen2".to_owned(),
+                "britton-desktop".to_owned(),
+            ]
+        );
+        assert_eq!(
+            x86_ticket.target_attrs,
+            vec![
+                ".#nixosConfigurations.aspen1.config.system.build.toplevel".to_owned(),
+                ".#nixosConfigurations.aspen2.config.system.build.toplevel".to_owned(),
+                ".#nixosConfigurations.britton-desktop.config.system.build.toplevel".to_owned(),
+            ]
+        );
+        // Per-host projection emits a distinct ticket for EVERY scheduled host across arches.
+        let plan = report
+            .speculative_plan
+            .as_ref()
+            .ok_or("expected speculative plan")?;
+        let bridge = SpeculativeWorkAdmissionBridge::new(SpeculativeAdmissionMode::DryRunPlanOnly);
+        let per_host = bridge.plan_per_host_tickets(plan);
+        assert_eq!(per_host.len(), 4);
+        let host_attrs: std::collections::BTreeSet<&str> =
+            per_host.iter().map(|t| t.target_attr.as_str()).collect();
+        for host in ["aspen1", "aspen2", "britton-desktop", "britton-mac-pro"] {
+            let expected = format!(".#nixosConfigurations.{host}.config.system.build.toplevel");
+            assert!(
+                host_attrs.contains(expected.as_str()),
+                "missing per-host ticket for {host}: {host_attrs:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn transient_admission_failure_does_not_wedge_last_speculative_rev_and_retries() -> TestResult {
+        let mut fleet = spawn_multi_arch_dispatcher()?;
+        let now_ms = 1_783_000_000_000_u64;
+        report_healthy_host(&fleet.service, "aspen1", "base-rev", 52, now_ms)?;
+        report_healthy_host(&fleet.service, "britton-mac-pro", "base-rev", 18, now_ms)?;
+        fleet
+            .dispatcher
+            .set_speculative_admission_mode(SpeculativeAdmissionMode::AdmitToFleetWork);
+
+        // Simulate transient admission failure (unenrolled repo -> /v1/work/admit fails).
+        let failed_rev = "rev-k3c2-transient-fail";
+        let failed_report = fleet.dispatcher.autonomous_rollout_reconcile(
+            &RolloutTickInput {
+                repo: Some("unenrolled/transient-repo".to_owned()),
+                target_rev: Some(failed_rev.to_owned()),
+                ..RolloutTickInput::default()
+            },
+            now_ms + 1_000,
+        )?;
+        assert!(
+            failed_report
+                .speculative_work_tickets
+                .iter()
+                .all(|t| t.admission_error.is_some())
+        );
+        // CRITICAL: last_speculative_rev MUST NOT advance when admission failed!
+        assert_eq!(fleet.dispatcher.last_speculative_rev(), None);
+
+        // Next tick on the SAME revision with an enrolled repo MUST retry (not skip as duplicate!)
+        // and advance last_speculative_rev once admission succeeds.
+        let retry_report = fleet.dispatcher.autonomous_rollout_reconcile(
+            &RolloutTickInput {
+                repo: Some("onixcomputer/onix-core".to_owned()),
+                target_rev: Some(failed_rev.to_owned()),
+                ..RolloutTickInput::default()
+            },
+            now_ms + 2_000,
+        )?;
+        assert!(!retry_report.speculative_skipped_duplicate);
+        assert!(
+            retry_report
+                .speculative_work_tickets
+                .iter()
+                .all(|t| t.admitted && t.admission_error.is_none())
+        );
+        assert_eq!(fleet.dispatcher.last_speculative_rev(), Some(failed_rev));
+        Ok(())
+    }
+
+    #[test]
+    fn autonomous_rollout_step_executes_watchdog_auto_rollback_and_advance_next_wave() -> TestResult
+    {
+        // 1. AutoRollback transitions active canary rollout to AbortedAndRolledBack
+        //    and pauses the failing host under autonomous_reconcile.
+        let mut fleet_rb = spawn_multi_arch_dispatcher()?;
+        let now_ms = 1_784_000_000_000_u64;
+        fleet_rb
+            .dispatcher
+            .attach_active_canary_rollout(three_wave_plan(700), 700)?;
+        let _ = route_operator_post(
+            &fleet_rb.service,
+            "/v1/config/reload",
+            &serde_json::json!({
+                "autonomous_reconcile": true,
+                "autonomous_rollout_enabled": true
+            }),
+            now_ms,
+        )?;
+        let _ = fleet_rb.service.record_watchdog_probe(
+            kiln_fleet_core::canary_rollout::WatchdogHealthProbe {
+                host: "aspen2".to_owned(),
+                systemd_units_active: false,
+                failed_units: vec!["onix-creds-agent.service".to_owned()],
+                creds_agent_healthy: false,
+                vault_unsealed: false,
+                tailscale_reachable: true,
+                generation_digest: Some("sha256:bad".to_owned()),
+                expected_generation_digest: Some("sha256:good".to_owned()),
+                probe_age_secs: 2,
+                max_probe_age_secs: Some(60),
+                retry_attempt: 0,
+            },
+            None,
+            now_ms + 500,
+        );
+        let _ = fleet_rb.dispatcher.tick(now_ms + 1_000)?;
+        let rb_state = fleet_rb.dispatcher.rollout_state();
+        assert_eq!(rb_state.watchdog_auto_rollbacks_executed_total, 1);
+        assert!(rb_state.watchdog_paused_hosts.contains("aspen2"));
+        let active_rb = rb_state
+            .active_canary_rollout
+            .as_ref()
+            .ok_or("expected active canary rollout")?;
+        assert!(
+            matches!(
+                &active_rb.machine.state,
+                kiln_fleet_core::canary_rollout::RolloutState::AbortedAndRolledBack {
+                    failed_host,
+                    ..
+                } if failed_host == "aspen2"
+            ),
+            "expected AbortedAndRolledBack for aspen2, got {:?}",
+            active_rb.machine.state
+        );
+        assert!(
+            rb_state
+                .recent_executed_watchdog_actions
+                .back()
+                .is_some_and(|exec| exec.host == "aspen2" && exec.host_paused)
+        );
+
+        // 2. AdvanceNextWave steps the active canary rollout from wave 0 -> wave 1 (aspen1).
+        let mut fleet_adv = spawn_multi_arch_dispatcher()?;
+        fleet_adv
+            .dispatcher
+            .attach_active_canary_rollout(three_wave_plan(701), 701)?;
+        fleet_adv.dispatcher.set_autonomous_rollout_enabled(true);
+        let _ = fleet_adv.service.record_watchdog_probe(
+            kiln_fleet_core::canary_rollout::WatchdogHealthProbe {
+                host: "aspen2".to_owned(),
+                systemd_units_active: true,
+                failed_units: Vec::new(),
+                creds_agent_healthy: true,
+                vault_unsealed: true,
+                tailscale_reachable: true,
+                generation_digest: Some("sha256:good".to_owned()),
+                expected_generation_digest: Some("sha256:good".to_owned()),
+                probe_age_secs: 2,
+                max_probe_age_secs: Some(60),
+                retry_attempt: 0,
+            },
+            None,
+            now_ms + 500,
+        );
+        let _ = fleet_adv.dispatcher.tick(now_ms + 1_000)?;
+        let adv_state = fleet_adv.dispatcher.rollout_state();
+        assert_eq!(adv_state.watchdog_wave_advances_executed_total, 1);
+        let active_adv = adv_state
+            .active_canary_rollout
+            .as_ref()
+            .ok_or("expected active canary rollout")?;
+        assert!(
+            matches!(
+                &active_adv.machine.state,
+                kiln_fleet_core::canary_rollout::RolloutState::DeployingWave { wave_idx: 1 }
+            ),
+            "expected wave 0 -> wave 1 advance, got {:?}",
+            active_adv.machine.state
+        );
+        assert!(active_adv.emitted_commands.iter().any(|cmd| matches!(
+            cmd,
+            kiln_fleet_core::canary_rollout::RolloutCommand::DeployHost { wave_idx: 1, host, .. }
+                if host == "aspen1"
+        )));
         Ok(())
     }
 }

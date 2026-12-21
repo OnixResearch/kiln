@@ -169,3 +169,66 @@ fn unconfigured_bridge_returns_clean_status_and_fails_closed_on_mutations() {
         Some(501)
     );
 }
+
+#[derive(Debug)]
+struct FailingSqueueRunner {
+    sbatch_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl super::super::SlurmCommandRunner for FailingSqueueRunner {
+    fn run(
+        &self,
+        program: &std::path::Path,
+        _args: &[String],
+        _work_dir: &std::path::Path,
+        _stdin: Option<&[u8]>,
+    ) -> Result<super::super::SlurmCommandOutput, String> {
+        let name = program
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        match name {
+            "sinfo" => Ok(super::super::SlurmCommandOutput {
+                exit_code: Some(0),
+                stdout: "gpu-a100*|up|0/2/0/2|0/64/0/64|1-00:00:00|gpu:a100:4\n".to_owned(),
+                stderr: String::new(),
+            }),
+            "squeue" => Err("slurmctld unreachable".to_owned()),
+            "sbatch" => {
+                self.sbatch_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(super::super::SlurmCommandOutput {
+                    exit_code: Some(0),
+                    stdout: "99999;onix-hpc\n".to_owned(),
+                    stderr: String::new(),
+                })
+            }
+            other => Err(format!("unexpected slurm tool {other}")),
+        }
+    }
+}
+
+#[test]
+fn submit_job_fails_closed_when_squeue_status_fails_and_never_invokes_sbatch() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let runner = std::sync::Arc::new(FailingSqueueRunner {
+        sbatch_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let bridge = super::super::SlurmClusterBridge::with_runner(
+        Some(super::test_config(dir.path().to_path_buf())),
+        std::sync::Arc::clone(&runner) as std::sync::Arc<dyn super::super::SlurmCommandRunner>,
+    );
+    let req = gpu_submit_request();
+    let err = bridge
+        .submit_job(&req, "alice", 20_000)
+        .err()
+        .unwrap_or_else(|| unreachable!("expected fail-closed error when squeue fails"));
+    assert_eq!(err.code(), "slurm_squeue_unavailable");
+    assert_eq!(
+        runner
+            .sbatch_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "sbatch MUST NOT be invoked when squeue fails"
+    );
+}

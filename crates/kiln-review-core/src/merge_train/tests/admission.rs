@@ -623,3 +623,117 @@ fn policy_summary_and_status_expose_rich_policy_metadata() {
     assert_eq!(status.next_batch_preview, None);
     assert!(status.recent_events.is_empty());
 }
+
+#[test]
+fn merge_train_apply_enforces_vein_gate_fail_closed_on_enqueue() {
+    use crate::merge_train::{
+        DriftConfidence, DriftRelation, OctetSeamDriftReport, ProofCertGateConfig,
+        ProofCertVerificationBindings, SemanticDriftObservation, VeinMergeTrainGateInput,
+    };
+
+    let policy =
+        MergeTrainPolicy::default().with_vein_gate(ProofCertGateConfig::default_enforced());
+    let mut state = must_ok(MergeTrainState::with_base(
+        "OnixResearch/kiln",
+        "dev",
+        "base-vein-0",
+        policy,
+    ));
+
+    // 1. Bare Enqueue without Vein proof inputs MUST be rejected fail-closed when enforce_on_enqueue=true!
+    let bare_err = state.apply(enqueue_cmd(70, 10_000));
+    assert!(matches!(
+        bare_err,
+        Err(MergeTrainError::VeinGateRejected { pr_number: 70, .. })
+    ));
+    assert!(!state.contains_pr(70));
+
+    // 2. EnqueueWithVeinGate carrying StrictlyWeaker drift MUST be rejected fail-closed!
+    let weakened_err = state.apply(MergeTrainCommand::EnqueueWithVeinGate {
+        pr_number: 71,
+        repository: "OnixResearch/kiln".to_string(),
+        target_branch: "dev".to_string(),
+        head_sha: "head-sha-71".to_string(),
+        change_id: None,
+        author: "alice".to_string(),
+        reviewed: true,
+        last_green_ms: Some(9_000),
+        enqueued_at_ms: 10_000,
+        vein_gate_input: VeinMergeTrainGateInput {
+            pr_number: 71,
+            head_sha: "head-sha-71".to_string(),
+            changed_files: vec!["crates/kiln-types/src/lib.rs".to_string()],
+            drift_report: Some(OctetSeamDriftReport {
+                diff_base: "origin/main".to_string(),
+                command_passed: false,
+                strictly_weaker_count: 1,
+                findings: vec![SemanticDriftObservation {
+                    function_name: "is_hex64".to_string(),
+                    file_path: "crates/kiln-types/src/lib.rs".to_string(),
+                    relation: DriftRelation::StrictlyWeaker,
+                    confidence: DriftConfidence::Low,
+                    full_input_witness: None,
+                    counterexample: None,
+                }],
+            }),
+            proof_receipts: vec![],
+        },
+        vein_gate_bindings: ProofCertVerificationBindings::default(),
+    });
+    assert!(matches!(
+        weakened_err,
+        Err(MergeTrainError::VeinGateRejected { pr_number: 71, .. })
+    ));
+    assert!(!state.contains_pr(71));
+
+    // 3. EnqueueWithVeinGate carrying clean passing drift report IS admitted!
+    let admitted = state.apply(MergeTrainCommand::EnqueueWithVeinGate {
+        pr_number: 72,
+        repository: "OnixResearch/kiln".to_string(),
+        target_branch: "dev".to_string(),
+        head_sha: "head-sha-72".to_string(),
+        change_id: None,
+        author: "alice".to_string(),
+        reviewed: true,
+        last_green_ms: Some(9_000),
+        enqueued_at_ms: 10_000,
+        vein_gate_input: VeinMergeTrainGateInput {
+            pr_number: 72,
+            head_sha: "head-sha-72".to_string(),
+            changed_files: vec!["crates/kiln-types/src/lib.rs".to_string()],
+            drift_report: Some(OctetSeamDriftReport {
+                diff_base: "origin/main".to_string(),
+                command_passed: true,
+                strictly_weaker_count: 0,
+                findings: vec![],
+            }),
+            proof_receipts: vec![],
+        },
+        vein_gate_bindings: ProofCertVerificationBindings::default(),
+    });
+    assert!(
+        admitted.is_ok(),
+        "clean Vein-gated PR should enqueue: {admitted:?}"
+    );
+    // 4. Even when `fail_on_weaker_drift == false` (cert-only gate), bare Enqueue MUST still
+    //    be rejected fail-closed when `enforce_on_enqueue == true`!
+    let cert_only_policy = MergeTrainPolicy::default().with_vein_gate(ProofCertGateConfig {
+        enabled: true,
+        enforce_on_enqueue: true,
+        fail_on_weaker_drift: false,
+        require_kamacite_receipt_for_lean_certs: true,
+        ..ProofCertGateConfig::default_enforced()
+    });
+    let mut cert_only_state = must_ok(MergeTrainState::with_base(
+        "OnixResearch/kiln",
+        "dev",
+        "base-vein-cert-only",
+        cert_only_policy,
+    ));
+    let cert_only_bare_err = cert_only_state.apply(enqueue_cmd(73, 10_000));
+    assert!(matches!(
+        cert_only_bare_err,
+        Err(MergeTrainError::VeinGateRejected { pr_number: 73, .. })
+    ));
+    assert!(!cert_only_state.contains_pr(73));
+}

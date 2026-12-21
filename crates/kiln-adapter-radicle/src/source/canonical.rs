@@ -71,17 +71,16 @@ fn verify_delegate(
     let commit = repository
         .find_commit(sigrefs_commit)
         .map_err(git_failure)?;
-    if commit.parent_count() > 1 {
-        return Err(domain(
-            "radicle_source_canonical_history",
-            "radicle_source.sigrefs",
-            "Radicle signed-reference history is not linear",
-        ));
-    }
     let parent = match commit.parent_count() {
         0 => None,
         1 => Some(commit.parent_id(0).map_err(git_failure)?),
-        _ => unreachable!("parent count checked above"),
+        _ => {
+            return Err(domain(
+                "radicle_source_canonical_history",
+                "radicle_source.sigrefs",
+                "Radicle signed-reference history is not linear",
+            ));
+        }
     };
     let refs_bytes = read_blob(repository, &commit, "refs")?;
     let signature_bytes = read_blob(repository, &commit, "signature")?;

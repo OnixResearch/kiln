@@ -7,8 +7,8 @@
     "derive-world-mantle-hyperstore"
   ],
   "groups": [
-    "derive-world",
-    "wave-10"
+    "feature:derive-world",
+    "feature:wave-10"
   ],
   "workflow_profile": {
     "id": "spec-driven",

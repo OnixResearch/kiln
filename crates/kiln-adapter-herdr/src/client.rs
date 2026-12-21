@@ -27,9 +27,10 @@ use serde::{Deserialize, Serialize};
 use crate::hc::{
     HC_LIVE_STATE, agent_from_hc_get, decode_hc_agent_list, decode_hc_get, decode_hc_pane_list,
     decode_hc_read, decode_hc_run_output, enrich_pane_from_hc_get, hc_get_args, hc_interrupt_args,
-    hc_keys_args, hc_kill_args, hc_ls_args, hc_read_args, hc_run_args, hc_run_args_with_dev_shell,
-    hc_send_args, hc_worktree_add_args, hc_worktree_list_args, observation_from_hc_get,
-    parse_git_worktree_porcelain, validate_window_keys, validate_window_text,
+    hc_keys_args, hc_kill_args, hc_ls_args, hc_read_args, hc_run_args_with_dev_shell,
+    hc_run_args_with_env, hc_send_args, hc_worktree_add_args, hc_worktree_list_args,
+    hc_worktree_remove_args, observation_from_hc_get, parse_git_worktree_porcelain,
+    validate_agent_env_entry, validate_window_keys, validate_window_text,
 };
 pub use crate::hc::{MAX_WINDOW_KEY_BYTES, MAX_WINDOW_KEYS, MAX_WINDOW_TEXT_BYTES};
 use crate::inventory::{
@@ -1122,6 +1123,26 @@ impl HerdrClient {
         name: &str,
         kind: AgentKind,
     ) -> Result<StartedAgent, HerdrFailure> {
+        self.start_agent_with_env(machine, pane, name, kind, &[])
+    }
+
+    /// Start one configured agent kind in an available shell pane with explicit
+    /// per-attempt environment overrides (`CARGO_TARGET_DIR`, `CARGO_INCREMENTAL`,
+    /// `RUSTC_WRAPPER`, `ONIX_MANTLE_STATE_DIR`, etc.).
+    ///
+    /// # Errors
+    /// Refuses invalid env entries, unconfigured kinds, and invalid names/panes.
+    pub fn start_agent_with_env(
+        &self,
+        machine: &str,
+        pane: &str,
+        name: &str,
+        kind: AgentKind,
+        extra_env: &[(String, String)],
+    ) -> Result<StartedAgent, HerdrFailure> {
+        for (key, value) in extra_env {
+            validate_agent_env_entry(key, value)?;
+        }
         let machine = self.machine(machine)?;
         let configured = machine.agent(kind).ok_or_else(|| {
             HerdrFailure::rejected(format!(
@@ -1158,7 +1179,7 @@ impl HerdrClient {
                     args.push("--");
                     args.extend(configured.args.iter().map(String::as_str));
                 }
-                match self.execute(machine, &args, Effect::Mutation, deadline) {
+                match self.execute_with_env(machine, &args, Effect::Mutation, deadline, extra_env) {
                     Ok(stdout) => {
                         let started: AgentResult =
                             decode(&stdout, "agent_started", Effect::Mutation)?;
@@ -1189,9 +1210,16 @@ impl HerdrClient {
                 } else {
                     return Err(HerdrFailure::rejected("pane id is invalid"));
                 };
-                let args = hc_run_args(machine, cwd, name, kind, &configured.args);
+                let args =
+                    hc_run_args_with_env(machine, cwd, name, kind, &configured.args, extra_env)?;
                 let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                match self.execute(machine, &arg_refs, Effect::Mutation, deadline) {
+                match self.execute_with_env(
+                    machine,
+                    &arg_refs,
+                    Effect::Mutation,
+                    deadline,
+                    extra_env,
+                ) {
                     Ok(stdout) => {
                         let agent = decode_hc_run_output(&stdout, machine, name, kind, pane)?;
                         Ok(StartedAgent {
@@ -1517,19 +1545,141 @@ impl HerdrClient {
         }
     }
 
-    /// Close one workspace and its panes (maps to `hc kill <addr>` under `Hc`).
+    /// Close one workspace and its panes (maps to `hc kill <addr>` plus
+    /// worktree/target cleanup under `Hc`).
     ///
     /// # Errors
     /// Returns a classified failure; a closed workspace is `rejected` with
     /// code `workspace_not_found`.
     pub fn close_workspace(&self, machine: &str, workspace: &str) -> Result<(), HerdrFailure> {
+        self.close_workspace_with_worktree(machine, workspace, None, None)
+    }
+
+    /// Close one workspace and, under [`HerdrBackend::Hc`], also prune its git
+    /// worktree and `.kiln-target` directory so worktrees never leak on disk.
+    ///
+    /// Under [`HerdrBackend::Hc`], `workspace` may be either a terminal/agent
+    /// handle (such as `"t5x"` or `"kiln-<short>"`) OR an absolute worktree
+    /// path strictly nested under `machine.worktree_root`.
+    ///
+    /// # Errors
+    /// Returns a classified failure when validation fails or teardown fails.
+    pub fn close_workspace_with_worktree(
+        &self,
+        machine: &str,
+        workspace: &str,
+        worktree_path: Option<&str>,
+        repository: Option<&str>,
+    ) -> Result<(), HerdrFailure> {
         let machine = self.machine(machine)?;
-        if !handle(workspace) {
-            return Err(HerdrFailure::rejected("workspace id is invalid"));
+        match self.inventory.effective_backend() {
+            HerdrBackend::Herdr => {
+                if !handle(workspace) {
+                    return Err(HerdrFailure::rejected("workspace id is invalid"));
+                }
+                let stdout = self.execute(
+                    machine,
+                    &["workspace", "close", workspace],
+                    Effect::Mutation,
+                    self.timeout(),
+                )?;
+                decode::<Empty>(&stdout, "ok", Effect::Mutation).map(|_| ())
+            }
+            HerdrBackend::Hc => {
+                let is_handle = handle(workspace);
+                let is_nested_path = is_nested_worktree_path(&machine.worktree_root, workspace);
+                if !is_handle && !is_nested_path {
+                    return Err(HerdrFailure::rejected("workspace id is invalid"));
+                }
+                let validated_explicit_path = match worktree_path {
+                    Some(path) if is_nested_worktree_path(&machine.worktree_root, path) => {
+                        Some(path.to_owned())
+                    }
+                    Some(_) => {
+                        return Err(HerdrFailure::rejected(
+                            "worktree path must be strictly nested under worktree_root",
+                        ));
+                    }
+                    None => None,
+                };
+                let prune_path = validated_explicit_path
+                    .or_else(|| is_nested_path.then(|| workspace.to_owned()))
+                    .or_else(|| derive_worktree_path_from_handle(machine, workspace));
+
+                let kill_target = if is_handle {
+                    Some(workspace.to_owned())
+                } else {
+                    derive_agent_name_from_worktree_path(workspace)
+                };
+
+                if machine.herdr_machine.is_none()
+                    && let Some(path) = &prune_path
+                {
+                    let _ = validate_local_worktree_removal_target(&machine.worktree_root, path)?;
+                }
+
+                let mut kill_error: Option<HerdrFailure> = None;
+                if let Some(target) = &kill_target {
+                    let args = hc_kill_args(machine, target);
+                    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                    if let Err(failure) =
+                        self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())
+                    {
+                        let tolerate_missing = prune_path.is_some()
+                            && failure.class == FailureClass::Rejected
+                            && (failure.is_code(codes::AGENT_NOT_FOUND)
+                                || failure.is_code("not_found"));
+                        if !tolerate_missing {
+                            kill_error = Some(failure);
+                        }
+                    }
+                }
+
+                if let Some(path) = &prune_path {
+                    let checkout =
+                        repository
+                            .and_then(|repo| machine.checkout(repo))
+                            .or_else(|| {
+                                (machine.repositories.len() == 1)
+                                    .then(|| {
+                                        machine.repositories.values().next().map(String::as_str)
+                                    })
+                                    .flatten()
+                            });
+                    if let Some(checkout_dir) = checkout {
+                        let args = hc_worktree_remove_args(machine, checkout_dir, path);
+                        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                        if let Err(failure) =
+                            self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())
+                            && failure.class != FailureClass::Rejected
+                            && kill_error.is_none()
+                        {
+                            kill_error = Some(failure);
+                        }
+                    }
+                    // For local machines, safely remove any leftover `.kiln-target` or worktree dir
+                    // only after verifying neither the worktree path, any intermediate segment, nor
+                    // `.kiln-target` escapes `worktree_root` via symlink.
+                    if machine.herdr_machine.is_none()
+                        && let Some(canon_local) =
+                            validate_local_worktree_removal_target(&machine.worktree_root, path)?
+                    {
+                        let target_dir = canon_local.join(".kiln-target");
+                        if let Ok(target_meta) = std::fs::symlink_metadata(&target_dir)
+                            && !target_meta.file_type().is_symlink()
+                        {
+                            let _ = std::fs::remove_dir_all(&target_dir);
+                        }
+                        let _ = std::fs::remove_dir_all(&canon_local);
+                    }
+                }
+
+                if let Some(failure) = kill_error {
+                    return Err(failure);
+                }
+                Ok(())
+            }
         }
-        self.execute_backend_mutation(machine, &["workspace", "close", workspace], || {
-            hc_kill_args(machine, workspace)
-        })
     }
 
     fn agent_get(&self, machine: &HerdrMachine, agent: &str) -> Result<HerdrAgent, HerdrFailure> {
@@ -1647,7 +1797,18 @@ impl HerdrClient {
         effect: Effect,
         timeout_ms: u64,
     ) -> Result<Vec<u8>, HerdrFailure> {
-        let request = self.request(machine, args, timeout_ms)?;
+        self.execute_with_env(machine, args, effect, timeout_ms, &[])
+    }
+
+    fn execute_with_env(
+        &self,
+        machine: &HerdrMachine,
+        args: &[&str],
+        effect: Effect,
+        timeout_ms: u64,
+        extra_env: &[(String, String)],
+    ) -> Result<Vec<u8>, HerdrFailure> {
+        let request = self.request_with_env(machine, args, timeout_ms, extra_env)?;
         let result = match &self.cancellation {
             Some(flag) => run_with_cancellation(request, flag),
             None => run(request),
@@ -1668,11 +1829,12 @@ impl HerdrClient {
         }
     }
 
-    fn request(
+    fn request_with_env(
         &self,
         machine: &HerdrMachine,
         args: &[&str],
         timeout_ms: u64,
+        extra_env: &[(String, String)],
     ) -> Result<RunRequest, HerdrFailure> {
         let full = build_argv(&self.inventory, machine, args);
         let policy = OutcomePolicy::new(vec![0], true, false).map_err(|_| {
@@ -1681,19 +1843,25 @@ impl HerdrClient {
                 "herdr execution policy is invalid",
             )
         })?;
+        let mut environment: Vec<(OsString, OsString)> = self
+            .inventory
+            .environment
+            .entries()
+            .into_iter()
+            .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+            .collect();
+        for (name, value) in extra_env {
+            let os_name = OsString::from(name);
+            environment.retain(|(existing, _)| existing != &os_name);
+            environment.push((os_name, OsString::from(value)));
+        }
         Ok(RunRequest {
             command: CommandSpec {
                 program: self.inventory.executable.clone(),
                 args: full,
                 current_dir: PathBuf::from(&self.inventory.environment.home),
                 environment_mode: EnvironmentMode::Clear,
-                environment: self
-                    .inventory
-                    .environment
-                    .entries()
-                    .into_iter()
-                    .map(|(name, value)| (OsString::from(name), OsString::from(value)))
-                    .collect(),
+                environment,
                 input: Input::Null,
             },
             limits: ExecutionLimits {
@@ -1707,6 +1875,101 @@ impl HerdrClient {
             termination_scope: TerminationScope::ProcessGroup,
             outcome_policy: policy,
         })
+    }
+}
+
+fn is_nested_worktree_path(worktree_root: &str, candidate: &str) -> bool {
+    if !absolute_path(candidate) || candidate.len() > MAX_PATH_BYTES {
+        return false;
+    }
+    let root = worktree_root.trim_end_matches('/');
+    if root.is_empty() {
+        return false;
+    }
+    let prefix = format!("{root}/");
+    let Some(rest) = candidate.strip_prefix(&prefix) else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Validate a local worktree path before local filesystem removal on the `Hc`
+/// backend: rejects direct symlinks, intermediate symlinks escaping
+/// `worktree_root`, and symlinked `.kiln-target` directories. Returns `Ok(None)`
+/// when the path does not exist on disk.
+fn validate_local_worktree_removal_target(
+    worktree_root: &str,
+    path: &str,
+) -> Result<Option<std::path::PathBuf>, HerdrFailure> {
+    let local_path = Path::new(path);
+    match std::fs::symlink_metadata(local_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(HerdrFailure::rejected(format!(
+                "unable to inspect local worktree path `{path}`: {err}"
+            )));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(HerdrFailure::rejected(format!(
+                    "refusing to remove symlinked local worktree path `{path}`"
+                )));
+            }
+        }
+    }
+    let canon_root = std::fs::canonicalize(Path::new(worktree_root)).map_err(|err| {
+        HerdrFailure::rejected(format!(
+            "unable to canonicalize worktree_root `{worktree_root}`: {err}"
+        ))
+    })?;
+    let canon_local = std::fs::canonicalize(local_path).map_err(|err| {
+        HerdrFailure::rejected(format!(
+            "unable to canonicalize local worktree path `{path}`: {err}"
+        ))
+    })?;
+    if !canon_local.starts_with(&canon_root) || canon_local == canon_root {
+        return Err(HerdrFailure::rejected(format!(
+            "refusing to remove local worktree path `{path}` escaping worktree_root `{worktree_root}`"
+        )));
+    }
+    let target_dir = canon_local.join(".kiln-target");
+    match std::fs::symlink_metadata(&target_dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(HerdrFailure::rejected(format!(
+                "unable to inspect local worktree target dir `{}`: {err}",
+                target_dir.display()
+            )));
+        }
+        Ok(target_meta) if target_meta.file_type().is_symlink() => {
+            return Err(HerdrFailure::rejected(format!(
+                "refusing to remove symlinked `.kiln-target` inside `{path}`"
+            )));
+        }
+        Ok(_) => {}
+    }
+    Ok(Some(canon_local))
+}
+
+fn derive_worktree_path_from_handle(machine: &HerdrMachine, workspace: &str) -> Option<String> {
+    let short = workspace.strip_prefix(AGENT_NAME_PREFIX)?;
+    if short.len() == 12 && short.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let path = format!("{}/{short}", machine.worktree_root.trim_end_matches('/'));
+        is_nested_worktree_path(&machine.worktree_root, &path).then_some(path)
+    } else {
+        None
+    }
+}
+
+fn derive_agent_name_from_worktree_path(path: &str) -> Option<String> {
+    let leaf = path.trim_end_matches('/').rsplit('/').next()?;
+    if leaf.len() == 12 && leaf.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(format!("{AGENT_NAME_PREFIX}{leaf}"))
+    } else {
+        None
     }
 }
 

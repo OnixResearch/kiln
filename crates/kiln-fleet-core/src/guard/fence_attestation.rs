@@ -18,6 +18,12 @@ pub const MAX_FENCE_TARGET_BYTES: usize = 512;
 /// Domain separation tag for deterministic BLAKE3 fence attestation digests.
 const ATTESTATION_DIGEST_DOMAIN: &[u8] = b"kiln.fence.attestation.v1";
 
+/// Domain separation tag for keyed BLAKE3 fence attestation authentication tags.
+const ATTESTATION_AUTH_TAG_DOMAIN: &[u8] = b"kiln.fence.attestation.auth.v1";
+
+/// Maximum UTF-8 byte length accepted for a claim holder identity in a signed attestation.
+pub const MAX_FENCE_HOLDER_BYTES: usize = 256;
+
 /// High-impact side-effecting action requiring cryptographic fence attestation.
 #[derive(
     Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
@@ -93,6 +99,9 @@ pub enum FenceDenialReason {
     ClaimIdentityMismatch,
     FenceExpired,
     FenceEpochStale,
+    FenceEpochMismatch,
+    HolderMismatch,
+    InvalidAuthTag,
     ScopeNotCovered,
 }
 
@@ -108,9 +117,33 @@ impl FenceDenialReason {
             Self::ClaimIdentityMismatch => "fence_claim_identity_mismatch",
             Self::FenceExpired => "fence_expired",
             Self::FenceEpochStale => "fence_epoch_stale",
+            Self::FenceEpochMismatch => "fence_epoch_mismatch",
+            Self::HolderMismatch => "fence_holder_mismatch",
+            Self::InvalidAuthTag => "fence_invalid_auth_tag",
             Self::ScopeNotCovered => "fence_scope_not_covered",
         }
     }
+}
+
+/// Holder-bound, keyed-MAC-authenticated fence attestation.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedFenceAttestation {
+    pub attestation: FenceAttestation,
+    /// Authenticated holder identity (for example `tool@host/session` or machine label).
+    pub holder: String,
+    /// Optional 64-hex BLAKE3 keyed authentication tag computed under the cluster/leader secret.
+    #[serde(default = "crate::support::none")]
+    pub auth_tag_hex: Option<String>,
+}
+
+/// Active fence snapshot bound to its authoritative claim holder.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoundFenceSnapshot {
+    pub snapshot: ActiveFenceSnapshot,
+    /// Authoritative holder of the active claim fence.
+    pub holder: String,
 }
 
 /// Pure deterministic verdict returned by [`verify_fence_for_action`].
@@ -173,6 +206,117 @@ pub fn derive_attestation_digest(attestation: &FenceAttestation) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
+/// Derive a deterministic domain-separated BLAKE3 keyed MAC hex tag for a
+/// holder-bound [`FenceAttestation`] under a 32-byte cluster/leader secret key.
+#[must_use]
+pub fn compute_fence_auth_tag(
+    attestation: &FenceAttestation,
+    holder: &str,
+    key: &[u8; 32],
+) -> String {
+    let mut hasher = blake3::Hasher::new_keyed(key);
+    update_framed(&mut hasher, ATTESTATION_AUTH_TAG_DOMAIN);
+    update_framed(&mut hasher, holder.as_bytes());
+    update_framed(&mut hasher, attestation.action.as_tag().as_bytes());
+    update_framed(&mut hasher, attestation.claim_id.as_bytes());
+    hasher.update(&attestation.fence_epoch.to_le_bytes());
+    update_framed(&mut hasher, attestation.target.as_bytes());
+    match attestation.payload_digest_hex.as_deref() {
+        Some(payload) => {
+            hasher.update(&[1u8]);
+            update_framed(&mut hasher, payload.as_bytes());
+        }
+        None => {
+            hasher.update(&[0u8]);
+        }
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Bind `attestation` to `holder` and sign it with a BLAKE3 keyed MAC under `key`.
+#[must_use]
+pub fn sign_fence_attestation(
+    attestation: FenceAttestation,
+    holder: impl Into<String>,
+    key: &[u8; 32],
+) -> SignedFenceAttestation {
+    let holder = holder.into();
+    let tag = compute_fence_auth_tag(&attestation, &holder, key);
+    SignedFenceAttestation {
+        attestation,
+        holder,
+        auth_tag_hex: Some(tag),
+    }
+}
+
+/// Purely verify a holder-bound, optionally keyed-MAC-signed [`SignedFenceAttestation`]
+/// against a [`BoundFenceSnapshot`] at deterministic time `now_ms`.
+///
+/// Fails closed if:
+/// - `signed.holder` or `bound.holder` is empty/malformed or does not match exactly
+/// - `key` is `Some` and `signed.auth_tag_hex` is missing, malformed, or does not
+///   match `compute_fence_auth_tag(&signed.attestation, &signed.holder, key)` in constant time
+/// - any check in [`verify_fence_for_action`] fails (including exact `fence_epoch == active_fence_epoch`)
+#[must_use]
+pub fn verify_signed_fence_for_action(
+    signed: &SignedFenceAttestation,
+    bound: &BoundFenceSnapshot,
+    key: Option<&[u8; 32]>,
+    now_ms: u64,
+) -> FenceVerdict {
+    if !crate::support::bounded_line(&signed.holder, MAX_FENCE_HOLDER_BYTES)
+        || !crate::support::bounded_line(&bound.holder, MAX_FENCE_HOLDER_BYTES)
+        || signed.holder != bound.holder
+    {
+        return deny(
+            signed.attestation.action,
+            FenceDenialReason::HolderMismatch,
+            format!(
+                "attested holder '{}' does not match active claim holder '{}'",
+                signed.holder, bound.holder
+            ),
+        );
+    }
+
+    if let Some(secret_key) = key {
+        let Some(presented) = signed.auth_tag_hex.as_deref() else {
+            return deny(
+                signed.attestation.action,
+                FenceDenialReason::InvalidAuthTag,
+                "missing keyed BLAKE3 authentication tag on fence attestation".to_string(),
+            );
+        };
+        if !is_valid_hex_digest(presented) {
+            return deny(
+                signed.attestation.action,
+                FenceDenialReason::InvalidAuthTag,
+                "malformed keyed BLAKE3 authentication tag on fence attestation".to_string(),
+            );
+        }
+        let expected = compute_fence_auth_tag(&signed.attestation, &signed.holder, secret_key);
+        if !constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
+            return deny(
+                signed.attestation.action,
+                FenceDenialReason::InvalidAuthTag,
+                "invalid keyed BLAKE3 authentication tag on fence attestation".to_string(),
+            );
+        }
+    }
+
+    verify_fence_for_action(&signed.attestation, &bound.snapshot, now_ms)
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff: u8 = crate::support::zero_u8();
+    for (&lhs, &rhs) in left.iter().zip(right.iter()) {
+        diff |= lhs ^ rhs;
+    }
+    core::hint::black_box(diff) == 0
+}
+
 /// Purely verify a [`FenceAttestation`] against an [`ActiveFenceSnapshot`] at
 /// explicit deterministic time `now_ms`.
 ///
@@ -183,7 +327,7 @@ pub fn derive_attestation_digest(attestation: &FenceAttestation) -> String {
 /// 4. Non-revoked active claim
 /// 5. Exact claim-identity match
 /// 6. Non-expiry (`now_ms < snapshot.expires_ms`)
-/// 7. Monotonic fence epoch (`attestation.fence_epoch >= snapshot.active_fence_epoch`)
+/// 7. Exact fence epoch match (`attestation.fence_epoch == snapshot.active_fence_epoch`)
 /// 8. Action-specific target/scope coverage
 #[must_use]
 pub fn verify_fence_for_action(
@@ -258,6 +402,17 @@ pub fn verify_fence_for_action(
             FenceDenialReason::FenceEpochStale,
             format!(
                 "attested fence_epoch {} is older than active fence_epoch {}",
+                attestation.fence_epoch, snapshot.active_fence_epoch
+            ),
+        );
+    }
+
+    if attestation.fence_epoch != snapshot.active_fence_epoch {
+        return deny(
+            attestation.action,
+            FenceDenialReason::FenceEpochMismatch,
+            format!(
+                "attested fence_epoch {} does not equal active fence_epoch {}",
                 attestation.fence_epoch, snapshot.active_fence_epoch
             ),
         );
@@ -601,6 +756,81 @@ mod tests {
         assert_eq!(
             verify_fence_for_action(&upper_payload, &base_snapshot, 1_000).denial_reason(),
             Some(FenceDenialReason::InvalidPayloadDigest)
+        );
+    }
+
+    #[test]
+    fn rejects_future_or_max_fence_epoch_and_enforces_holder_and_keyed_mac() {
+        let base_snapshot = active_snapshot(vec!["crates/kiln-workspace-branchfs"]);
+        let base_attestation = FenceAttestation {
+            claim_id: CLAIM_A.to_string(),
+            fence_epoch: 10,
+            action: FencedActionKind::BranchfsExport,
+            target: "crates/kiln-workspace-branchfs/src/lib.rs".to_string(),
+            payload_digest_hex: Some(PAYLOAD_HEX.to_string()),
+        };
+
+        // Forged future / u64::MAX fence_epoch MUST fail closed (exact match required).
+        for forged_epoch in [11u64, u64::MAX] {
+            let mut forged = base_attestation.clone();
+            forged.fence_epoch = forged_epoch;
+            assert_eq!(
+                verify_fence_for_action(&forged, &base_snapshot, 1_000).denial_reason(),
+                Some(FenceDenialReason::FenceEpochMismatch)
+            );
+        }
+
+        let key = [0x42u8; 32];
+        let wrong_key = [0x99u8; 32];
+        let bound = BoundFenceSnapshot {
+            snapshot: base_snapshot,
+            holder: "omp@aspen3/s1".to_string(),
+        };
+        let signed = sign_fence_attestation(base_attestation.clone(), "omp@aspen3/s1", &key);
+        assert!(verify_signed_fence_for_action(&signed, &bound, Some(&key), 1_000).is_allowed());
+
+        // Wrong holder fails closed.
+        let wrong_holder =
+            sign_fence_attestation(base_attestation.clone(), "codex@aspen2/s2", &key);
+        assert_eq!(
+            verify_signed_fence_for_action(&wrong_holder, &bound, Some(&key), 1_000)
+                .denial_reason(),
+            Some(FenceDenialReason::HolderMismatch)
+        );
+
+        // Empty holder fails closed even if both sides empty.
+        let empty_bound = BoundFenceSnapshot {
+            snapshot: bound.snapshot.clone(),
+            holder: String::new(),
+        };
+        let empty_signed = sign_fence_attestation(base_attestation.clone(), "", &key);
+        assert_eq!(
+            verify_signed_fence_for_action(&empty_signed, &empty_bound, Some(&key), 1_000)
+                .denial_reason(),
+            Some(FenceDenialReason::HolderMismatch)
+        );
+
+        // Missing auth tag fails closed when key is supplied.
+        let mut unsigned = signed.clone();
+        unsigned.auth_tag_hex = None;
+        assert_eq!(
+            verify_signed_fence_for_action(&unsigned, &bound, Some(&key), 1_000).denial_reason(),
+            Some(FenceDenialReason::InvalidAuthTag)
+        );
+
+        // Wrong key or tampered tag or tampered target fails closed.
+        assert_eq!(
+            verify_signed_fence_for_action(&signed, &bound, Some(&wrong_key), 1_000)
+                .denial_reason(),
+            Some(FenceDenialReason::InvalidAuthTag)
+        );
+        let mut tampered_target = signed.clone();
+        tampered_target.attestation.target =
+            "crates/kiln-workspace-branchfs/src/other.rs".to_string();
+        assert_eq!(
+            verify_signed_fence_for_action(&tampered_target, &bound, Some(&key), 1_000)
+                .denial_reason(),
+            Some(FenceDenialReason::InvalidAuthTag)
         );
     }
 }

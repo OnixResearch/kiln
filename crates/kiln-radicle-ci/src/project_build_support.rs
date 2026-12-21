@@ -13,13 +13,13 @@ const BASE_OUT: &str = "/nix/store/dddddddddddddddddddddddddddddddd-base";
 const GC_ROOT_BASE: &str = "/tmp/kiln-nix-composition-roots";
 const HOME_PATH: &str = "/tmp/kiln-nix-composition-home";
 
-pub fn content(character: char) -> ContentId {
+pub fn content(character: char) -> Result<ContentId, String> {
     ContentId::from_blake3_hex(character.to_string().repeat(IDENTITY_HEX_BYTES))
-        .unwrap_or_else(|_| unreachable!())
+        .map_err(|err| err.message)
 }
 
-pub fn alias(value: &str) -> Alias {
-    Alias::new(value).unwrap_or_else(|_| unreachable!())
+pub fn alias(value: &str) -> Result<Alias, String> {
+    Alias::new(value).map_err(|err| err.message)
 }
 
 fn limits() -> NixBuildLimits {
@@ -42,58 +42,58 @@ fn limits() -> NixBuildLimits {
     }
 }
 
-fn base() -> NixBuildProfile {
+fn base() -> Result<NixBuildProfile, String> {
     NixBuildProfile::pinned(
-        ProviderProfileId::new("nix-build-v1").unwrap_or_else(|_| unreachable!()),
+        ProviderProfileId::new("nix-build-v1").map_err(|err| err.message)?,
         kiln_adapter_nix::NixRuntimeBinding {
             executable_path: PathBuf::from(kiln_adapter_nix::PINNED_NIX_EXECUTABLE_PATH),
             executable_identity: ContentId::from_blake3_hex(
                 kiln_adapter_nix::PINNED_NIX_EXECUTABLE_BLAKE3,
             )
-            .unwrap_or_else(|_| unreachable!()),
+            .map_err(|err| err.message)?,
             nix_store_executable_path: PathBuf::from(
                 kiln_adapter_nix::PINNED_NIX_STORE_EXECUTABLE_PATH,
             ),
             nix_store_executable_identity: ContentId::from_blake3_hex(
                 kiln_adapter_nix::PINNED_NIX_STORE_EXECUTABLE_BLAKE3,
             )
-            .unwrap_or_else(|_| unreachable!()),
+            .map_err(|err| err.message)?,
             derivation_path: PathBuf::from(BASE_DRV),
-            derivation_identity: content('2'),
-            plan_identity: content('3'),
-            policy_identity: content('4'),
+            derivation_identity: content('2')?,
+            plan_identity: content('3')?,
+            policy_identity: content('4')?,
             store_path: PathBuf::from(STORE_PATH),
             store_root: None,
             gc_root_base: PathBuf::from(GC_ROOT_BASE),
             home_base: PathBuf::from(HOME_PATH),
-            worker_identity: content('5'),
-            store_identity: content('6'),
+            worker_identity: content('5')?,
+            store_identity: content('6')?,
             expected_outputs: vec![NixOutputBinding {
-                name: alias("out"),
+                name: alias("out")?,
                 path: PathBuf::from(BASE_OUT),
             }],
         },
         limits(),
     )
-    .unwrap_or_else(|_| unreachable!())
+    .map_err(|err| format!("{err:?}"))
 }
 
-pub fn intent() -> NixBuildIntent {
-    NixBuildIntent {
-        effect_id: EffectId::new("build-effect-a").unwrap_or_else(|_| unreachable!()),
-        attempt_id: AttemptId::new("attempt-a").unwrap_or_else(|_| unreachable!()),
-        idempotency_key: content('1'),
-        candidate_id: CandidateId::new("candidate-a").unwrap_or_else(|_| unreachable!()),
-        pipeline_revision: PipelineRevisionId::new("pipeline-a").unwrap_or_else(|_| unreachable!()),
-        plan_identity: content('3'),
-        policy_identity: content('4'),
-        platform: alias("x86_64-linux"),
-    }
+pub fn intent() -> Result<NixBuildIntent, String> {
+    Ok(NixBuildIntent {
+        effect_id: EffectId::new("build-effect-a").map_err(|err| err.message)?,
+        attempt_id: AttemptId::new("attempt-a").map_err(|err| err.message)?,
+        idempotency_key: content('1')?,
+        candidate_id: CandidateId::new("candidate-a").map_err(|err| err.message)?,
+        pipeline_revision: PipelineRevisionId::new("pipeline-a").map_err(|err| err.message)?,
+        plan_identity: content('3')?,
+        policy_identity: content('4')?,
+        platform: alias("x86_64-linux")?,
+    })
 }
 
-pub fn config() -> NixBuildProfileConfig {
-    let profile = base();
-    NixBuildProfileConfig {
+pub fn config() -> Result<NixBuildProfileConfig, String> {
+    let profile = base()?;
+    Ok(NixBuildProfileConfig {
         nixpkgs_revision: profile.nixpkgs_revision.clone(),
         nix_version: profile.nix_version.clone(),
         bounded_exec_source: profile.bounded_exec_source.clone(),
@@ -131,5 +131,5 @@ pub fn config() -> NixBuildProfileConfig {
         limits: profile.limits,
         required_non_claims: profile.required_non_claims.clone(),
         rebuild_check: false,
-    }
+    })
 }

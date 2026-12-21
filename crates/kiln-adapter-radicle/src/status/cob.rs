@@ -159,12 +159,16 @@ impl CiJobStatus {
         self.runs.get(plan.idempotency_key.native_id.as_str())
     }
 
-    #[must_use]
-    pub fn type_name_static() -> &'static TypeName {
-        &CI_JOB_TYPE
+    pub fn type_name_static() -> Result<&'static TypeName, kiln_types::Diagnostic> {
+        CI_JOB_TYPE.as_ref().map_err(|_| {
+            kiln_types::Diagnostic::new(
+                "radicle_status_type_invalid",
+                "radicle_status.type_name",
+                "Pinned Radicle ci-job COB type name failed to parse",
+            )
+        })
     }
 }
 
-static CI_JOB_TYPE: std::sync::LazyLock<TypeName> = std::sync::LazyLock::new(|| {
-    ci_job_type_name().unwrap_or_else(|_| unreachable!("pinned type name must parse"))
-});
+static CI_JOB_TYPE: std::sync::LazyLock<Result<TypeName, String>> =
+    std::sync::LazyLock::new(|| ci_job_type_name().map_err(|err| err.message));

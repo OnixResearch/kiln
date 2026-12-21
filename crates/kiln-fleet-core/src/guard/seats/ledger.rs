@@ -100,7 +100,11 @@ impl PaneLeaseRegistry {
         self.pane_fences.get(key).copied().unwrap_or(0)
     }
 
-    fn record_pane_fence(&mut self, key: &(alloc::string::String, alloc::string::String), fence: u64) {
+    fn record_pane_fence(
+        &mut self,
+        key: &(alloc::string::String, alloc::string::String),
+        fence: u64,
+    ) {
         if !self.pane_fences.contains_key(key)
             && self.pane_fences.len() >= MAX_RETAINED_PANE_FENCES
             && let Some(evict_key) = self

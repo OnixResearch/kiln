@@ -13,8 +13,8 @@ use kiln_adapter_radicle::job::{
 use kiln_adapter_radicle::status::{
     PINNED_SECRETSPEC_VERSION, PinnedSecretSpecExecutable, ResolvedSigner, SecretSpecDeclaration,
 };
-use kiln_types::{ExternalRef, RunId};
 use kiln_provider_api::{PortFailure, PortResult};
+use kiln_types::{ExternalRef, RunId};
 use nonempty::NonEmpty;
 use onix_radicle_cob_git_store::GitCobStore;
 use radicle_cob::change::Storage as _;
@@ -69,6 +69,7 @@ fn profile_with(
             version: PINNED_SECRETSPEC_VERSION.to_string(),
         },
     )
+    .unwrap_or_else(|_| unreachable!())
 }
 
 fn plan(state: JobState) -> JobPlan {
@@ -147,7 +148,9 @@ fn repository(temporary: &tempfile::TempDir) -> git2::Repository {
 }
 
 fn type_name() -> TypeName {
-    JobCob::type_name_static().clone()
+    JobCob::type_name_static()
+        .unwrap_or_else(|_| unreachable!())
+        .clone()
 }
 
 fn parse_object_id(observation: &JobObservation) -> ObjectId {

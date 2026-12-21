@@ -1,6 +1,6 @@
 //! Strict fail-closed Nix store path validation (`/nix/store/<32-nixbase32>-<name>`).
 
-use std::fmt;
+use core::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -76,7 +76,7 @@ impl fmt::Display for StorePathError {
     }
 }
 
-impl std::error::Error for StorePathError {}
+impl core::error::Error for StorePathError {}
 
 /// Validate a canonical `/nix/store/<32-nixbase32>-<name>` store path.
 ///
@@ -141,6 +141,8 @@ const fn is_valid_store_name_byte(b: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+
     use super::*;
 
     const VALID_PATH: &str =

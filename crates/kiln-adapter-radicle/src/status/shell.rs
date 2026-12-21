@@ -189,28 +189,58 @@ impl RadicleStatusShell {
         let repository = GitCobStore::new(repo);
         let target = self.resolve_target(&repository, plan, &signer_identity)?;
 
-        if let TargetState::Existing {
-            object_id,
-            current_head,
-            projected: Some(projected),
-        } = &target
-        {
-            admit_idempotent_replay(
-                plan,
-                &projected.run_id,
-                &projected.revision,
-                projected.outcome,
-            )
-            .map_err(PortFailure::Domain)?;
-            return Ok(StatusDispatch::Written(write_observation(
-                plan,
-                *object_id,
-                *current_head,
-                signer_identity,
-            )?));
+        enum WriteTarget {
+            New,
+            Existing {
+                object_id: ObjectId,
+                current_head: Oid,
+            },
         }
 
-        admit_planned_head(plan, &target)?;
+        let write_target = match target {
+            TargetState::Existing {
+                object_id,
+                current_head,
+                projected: Some(projected),
+            } => {
+                admit_idempotent_replay(
+                    plan,
+                    &projected.run_id,
+                    &projected.revision,
+                    projected.outcome,
+                )
+                .map_err(PortFailure::Domain)?;
+                return Ok(StatusDispatch::Written(write_observation(
+                    plan,
+                    object_id,
+                    current_head,
+                    signer_identity,
+                )?));
+            }
+            TargetState::New => {
+                admit_planned_head(plan, &TargetState::New)?;
+                WriteTarget::New
+            }
+            TargetState::Existing {
+                object_id,
+                current_head,
+                projected: None,
+            } => {
+                admit_planned_head(
+                    plan,
+                    &TargetState::Existing {
+                        object_id,
+                        current_head,
+                        projected: None,
+                    },
+                )?;
+                WriteTarget::Existing {
+                    object_id,
+                    current_head,
+                }
+            }
+        };
+
         let signer = self.resolver.resolve(reason)?;
         if signer_identity != resolved_signer_identity(&signer)? {
             return Err(PortFailure::Domain(Diagnostic::new(
@@ -220,10 +250,12 @@ impl RadicleStatusShell {
             )));
         }
         let namespace = parse_signer_public_key(&signer, "radicle_status.signer")?;
-        let type_name = CiJobStatus::type_name_static().clone();
+        let type_name = CiJobStatus::type_name_static()
+            .map_err(PortFailure::Domain)?
+            .clone();
         let message = format!("kiln status {}", plan.idempotency_key.native_id.as_str());
-        match target {
-            TargetState::New => {
+        match write_target {
+            WriteTarget::New => {
                 let created = collaboration::create::<CiJobStatus, GitCobStore>(
                     &repository,
                     signer.signing_key(),
@@ -251,10 +283,9 @@ impl RadicleStatusShell {
                     Err(error) => Err(create_failure(error)),
                 }
             }
-            TargetState::Existing {
+            WriteTarget::Existing {
                 object_id,
                 current_head,
-                projected: None,
             } => {
                 // r[impl kiln.radicle.status_store_concurrency]
                 let write_repository = GitCobStore::with_expected_ref(repo, current_head);
@@ -285,9 +316,6 @@ impl RadicleStatusShell {
                     Err(error) => Err(update_failure(error)),
                 }
             }
-            TargetState::Existing {
-                projected: Some(_), ..
-            } => unreachable!("idempotent replay returned before write"),
         }
     }
 
@@ -372,7 +400,7 @@ impl RadicleStatusShell {
             });
         }
 
-        let type_name = CiJobStatus::type_name_static();
+        let type_name = CiJobStatus::type_name_static().map_err(PortFailure::Domain)?;
         let object_ids = repository
             .object_ids_bounded(type_name, self.profile.max_objects_scanned)
             .map_err(storage_failure)?;
@@ -440,7 +468,7 @@ fn read_projected(
     object_id: ObjectId,
     current_head: Oid,
 ) -> PortResult<Option<ProjectedOutcome>> {
-    let type_name = CiJobStatus::type_name_static();
+    let type_name = CiJobStatus::type_name_static().map_err(PortFailure::Domain)?;
     let object = collaboration::get::<CiJobStatus, GitCobStore>(repository, type_name, &object_id)
         .map_err(retrieve_failure)?;
     let object = object.ok_or_else(|| {
@@ -468,7 +496,7 @@ fn read_projected(
 }
 
 fn read_heads(repository: &GitCobStore<'_>, object_id: ObjectId) -> PortResult<ObservedHeads> {
-    let type_name = CiJobStatus::type_name_static();
+    let type_name = CiJobStatus::type_name_static().map_err(PortFailure::Domain)?;
     let refs = repository
         .objects(type_name, &object_id)
         .map_err(storage_failure)?;

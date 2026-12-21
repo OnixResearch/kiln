@@ -15,17 +15,18 @@ use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};
+use iroh_util::access_limit::AccessLimit;
 use kiln_fleet_core::p2p_builder_pool::{
     EquivocationQuarantine, LendingCapError, LendingCapSpec, PoolCreditLedger, QuorumCheckVerdict,
 };
@@ -61,6 +62,30 @@ pub const DEFAULT_P2P_POOL_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default maximum concurrent RPC streams accepted per pool server.
 pub const DEFAULT_MAX_CONCURRENT_POOL_STREAMS: usize = 32;
 
+/// Default maximum concurrent local Unix domain socket connections accepted by the daemon.
+const MAX_CONCURRENT_UNIX_SOCKET_CONNS: usize = 32;
+
+/// Strict owner-only mode for the local daemon Unix domain socket.
+const DAEMON_UNIX_SOCKET_MODE: u32 = 0o600;
+
+/// Default wall-clock timeout for a single local build subprocess (`nix-store` / `mantle`).
+const DEFAULT_BUILD_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Maximum stderr bytes captured from a build subprocess.
+const MAX_BUILD_STDERR_BYTES: usize = 64 * 1024;
+
+/// Maximum stdout bytes captured from control subprocesses (`--import`, `--realise`, `mantle --json`).
+const MAX_BUILD_CONTROL_STDOUT_BYTES: usize = 1024 * 1024;
+
+/// Maximum failed `EnrollRedeem` attempts allowed per peer within `ENROLL_RATE_WINDOW_SECS`.
+const MAX_ENROLL_FAILED_ATTEMPTS: u32 = 5;
+
+/// Sliding window in seconds for per-peer `EnrollRedeem` failure rate limiting.
+const ENROLL_RATE_WINDOW_SECS: u64 = 60;
+
+/// Maximum distinct peer entries tracked in the enrollment rate-limit table.
+const MAX_ENROLL_RATE_ENTRIES: usize = 1024;
+
 /// Minimum distinct-owner builders required for fail-closed quorum admission.
 pub const MIN_QUORUM_DISTINCT_OWNERS: usize = 2;
 
@@ -69,6 +94,8 @@ pub const MIN_QUORUM_DISTINCT_OWNERS: usize = 2;
 #[serde(rename_all = "snake_case")]
 pub enum P2pPoolErrorCode {
     InvalidRequest,
+    Unauthorized,
+    RateLimited,
     LinkCodeRejected,
     BuildFailed,
     Quarantined,
@@ -315,6 +342,7 @@ pub trait NarBuildExecutor: Send + Sync + fmt::Debug + 'static {
 pub struct NixStoreBuildExecutor {
     nix_store_bin: PathBuf,
     max_export_bytes: usize,
+    build_timeout: Duration,
 }
 
 impl Default for NixStoreBuildExecutor {
@@ -328,6 +356,7 @@ impl NixStoreBuildExecutor {
         Self {
             nix_store_bin: PathBuf::from("nix-store"),
             max_export_bytes: DEFAULT_MAX_P2P_POOL_FRAME_BYTES,
+            build_timeout: DEFAULT_BUILD_SUBPROCESS_TIMEOUT,
         }
     }
 
@@ -341,11 +370,17 @@ impl NixStoreBuildExecutor {
         self
     }
 
+    pub fn with_build_timeout(mut self, build_timeout: Duration) -> Self {
+        self.build_timeout = build_timeout.max(Duration::from_millis(50));
+        self
+    }
+
     /// Import a verified NAR export stream into the local Nix store via `nix-store --import`.
     pub async fn import_nar(&self, nar_bytes: &[u8]) -> Result<Vec<String>, P2pPoolError> {
         let bin = self.nix_store_bin.clone();
         let bytes = nar_bytes.to_vec();
-        tokio::task::spawn_blocking(move || run_nix_store_import(&bin, &bytes))
+        let build_timeout = self.build_timeout;
+        tokio::task::spawn_blocking(move || run_nix_store_import(&bin, &bytes, build_timeout))
             .await
             .map_err(|err| P2pPoolError::ExecutorFailed(format!("import task join error: {err}")))?
     }
@@ -360,6 +395,7 @@ impl NarBuildExecutor for NixStoreBuildExecutor {
     ) -> Pin<Box<dyn Future<Output = Result<ExecutedNarBuild, P2pPoolError>> + Send + 'a>> {
         let bin = self.nix_store_bin.clone();
         let max_export_bytes = self.max_export_bytes;
+        let build_timeout = self.build_timeout;
         let drv_hash = drv_hash.to_owned();
         let drv_path = drv_path.to_owned();
         let nar_input_bytes = nar_input_bytes.to_vec();
@@ -374,12 +410,16 @@ impl NarBuildExecutor for NixStoreBuildExecutor {
                     "drv_path must not start with '-' or contain NUL".to_owned(),
                 ));
             }
+            crate::fleet_state_sync::validate_nix_store_path(&drv_path, "drv_path").map_err(
+                |err| P2pPoolError::InvalidRequest(format!("invalid Nix store drv_path: {err}")),
+            )?;
             tokio::task::spawn_blocking(move || {
                 if !nar_input_bytes.is_empty() {
-                    let _imported = run_nix_store_import(&bin, &nar_input_bytes)?;
+                    let _imported = run_nix_store_import(&bin, &nar_input_bytes, build_timeout)?;
                 }
-                let output_path = run_nix_store_realise(&bin, &drv_path)?;
-                let nar_bytes = run_nix_store_export(&bin, &output_path, max_export_bytes)?;
+                let output_path = run_nix_store_realise(&bin, &drv_path, build_timeout)?;
+                let nar_bytes =
+                    run_nix_store_export(&bin, &output_path, max_export_bytes, build_timeout)?;
                 Ok(ExecutedNarBuild {
                     output_path,
                     nar_bytes,
@@ -391,7 +431,7 @@ impl NarBuildExecutor for NixStoreBuildExecutor {
     }
 }
 
-fn spawn_retry_etxtbsy(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+fn spawn_retry_etxtbsy(cmd: &mut Command) -> std::io::Result<Child> {
     for attempt in 0..8u32 {
         match cmd.spawn() {
             Ok(child) => return Ok(child),
@@ -404,35 +444,217 @@ fn spawn_retry_etxtbsy(cmd: &mut Command) -> std::io::Result<std::process::Child
     cmd.spawn()
 }
 
-fn output_retry_etxtbsy(cmd: &mut Command) -> std::io::Result<std::process::Output> {
-    for attempt in 0..8u32 {
-        match cmd.output() {
-            Ok(out) => return Ok(out),
-            Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && attempt < 7 => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    cmd.output()
+struct ChildKillOnDropGuard {
+    child: Option<Child>,
 }
 
-fn run_nix_store_import(bin: &PathBuf, nar_bytes: &[u8]) -> Result<Vec<String>, P2pPoolError> {
-    let mut cmd = Command::new(bin);
-    cmd.arg("--import")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = spawn_retry_etxtbsy(&mut cmd)
-        .map_err(|err| P2pPoolError::ExecutorFailed(format!("spawn nix-store --import: {err}")))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(nar_bytes)
-            .map_err(|err| P2pPoolError::ExecutorFailed(format!("write --import stdin: {err}")))?;
+impl ChildKillOnDropGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|err| P2pPoolError::ExecutorFailed(format!("wait nix-store --import: {err}")))?;
+
+    fn as_mut(&mut self) -> Option<&mut Child> {
+        self.child.as_mut()
+    }
+
+    fn disarm(&mut self) {
+        self.child = None;
+    }
+
+    fn kill_and_reap(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildKillOnDropGuard {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
+}
+
+struct BoundedCommandOutput {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn read_stream_incrementally(
+    mut reader: impl Read,
+    max_bytes: usize,
+    exceeded: &Arc<AtomicBool>,
+) -> std::io::Result<Vec<u8>> {
+    const CHUNK_BYTES: usize = 16 * 1024;
+    let mut out = Vec::with_capacity(max_bytes.min(CHUNK_BYTES));
+    let mut buf = [0u8; CHUNK_BYTES];
+    loop {
+        let read = reader.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        let remaining = max_bytes.saturating_sub(out.len());
+        if read > remaining {
+            exceeded.store(true, Ordering::Release);
+            break;
+        }
+        out.extend_from_slice(&buf[..read]);
+    }
+    Ok(out)
+}
+
+fn run_command_bounded_io(
+    cmd: &mut Command,
+    label: &str,
+    stdin_bytes: Option<Vec<u8>>,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+    build_timeout: Duration,
+) -> Result<BoundedCommandOutput, P2pPoolError> {
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = spawn_retry_etxtbsy(cmd)
+        .map_err(|err| P2pPoolError::ExecutorFailed(format!("spawn {label}: {err}")))?;
+    let stdin_pipe = child.stdin.take();
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| P2pPoolError::ExecutorFailed(format!("{label} missing stdout pipe")))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| P2pPoolError::ExecutorFailed(format!("{label} missing stderr pipe")))?;
+
+    let mut guard = ChildKillOnDropGuard::new(child);
+    let stdout_exceeded = Arc::new(AtomicBool::new(false));
+    let stderr_exceeded = Arc::new(AtomicBool::new(false));
+
+    let stdin_handle = if let (Some(mut pipe), Some(bytes)) = (stdin_pipe, stdin_bytes) {
+        Some(std::thread::spawn(move || pipe.write_all(&bytes)))
+    } else {
+        None
+    };
+    let stdout_flag = Arc::clone(&stdout_exceeded);
+    let stdout_handle = std::thread::spawn(move || {
+        read_stream_incrementally(stdout_pipe, max_stdout_bytes, &stdout_flag)
+    });
+    let stderr_flag = Arc::clone(&stderr_exceeded);
+    let stderr_handle = std::thread::spawn(move || {
+        read_stream_incrementally(stderr_pipe, max_stderr_bytes, &stderr_flag)
+    });
+
+    let deadline = Instant::now() + build_timeout;
+    let status = loop {
+        if stdout_exceeded.load(Ordering::Acquire) {
+            guard.kill_and_reap();
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            if let Some(handle) = stdin_handle {
+                let _ = handle.join();
+            }
+            return Err(P2pPoolError::FrameTooLarge {
+                len: max_stdout_bytes.saturating_add(1),
+                max: max_stdout_bytes,
+            });
+        }
+        let Some(child_ref) = guard.as_mut() else {
+            return Err(P2pPoolError::ExecutorFailed(format!(
+                "{label} child missing during wait"
+            )));
+        };
+        match child_ref.try_wait() {
+            Ok(Some(status)) => {
+                guard.disarm();
+                break status;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    guard.kill_and_reap();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    if let Some(handle) = stdin_handle {
+                        let _ = handle.join();
+                    }
+                    return Err(P2pPoolError::Deadline);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                guard.kill_and_reap();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                if let Some(handle) = stdin_handle {
+                    let _ = handle.join();
+                }
+                return Err(P2pPoolError::ExecutorFailed(format!("wait {label}: {err}")));
+            }
+        }
+    };
+
+    if let Some(handle) = stdin_handle {
+        match handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(P2pPoolError::ExecutorFailed(format!(
+                    "write {label} stdin: {err}"
+                )));
+            }
+            Err(_) => {
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(P2pPoolError::ExecutorFailed(format!(
+                    "{label} stdin writer thread panicked"
+                )));
+            }
+        }
+    }
+
+    let stdout = stdout_handle
+        .join()
+        .map_err(|_| P2pPoolError::ExecutorFailed(format!("{label} stdout reader panicked")))?
+        .map_err(|err| P2pPoolError::ExecutorFailed(format!("read {label} stdout: {err}")))?;
+    let stderr = stderr_handle
+        .join()
+        .map_err(|_| P2pPoolError::ExecutorFailed(format!("{label} stderr reader panicked")))?
+        .map_err(|err| P2pPoolError::ExecutorFailed(format!("read {label} stderr: {err}")))?;
+
+    if stdout_exceeded.load(Ordering::Acquire) {
+        return Err(P2pPoolError::FrameTooLarge {
+            len: max_stdout_bytes.saturating_add(1),
+            max: max_stdout_bytes,
+        });
+    }
+
+    Ok(BoundedCommandOutput {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn run_nix_store_import(
+    bin: &PathBuf,
+    nar_bytes: &[u8],
+    build_timeout: Duration,
+) -> Result<Vec<String>, P2pPoolError> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--import");
+    let output = run_command_bounded_io(
+        &mut cmd,
+        "nix-store --import",
+        Some(nar_bytes.to_vec()),
+        MAX_BUILD_CONTROL_STDOUT_BYTES,
+        MAX_BUILD_STDERR_BYTES,
+        build_timeout,
+    )?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(P2pPoolError::ExecutorFailed(format!(
@@ -452,15 +674,21 @@ fn run_nix_store_import(bin: &PathBuf, nar_bytes: &[u8]) -> Result<Vec<String>, 
         .collect())
 }
 
-fn run_nix_store_realise(bin: &PathBuf, drv_path: &str) -> Result<String, P2pPoolError> {
+fn run_nix_store_realise(
+    bin: &PathBuf,
+    drv_path: &str,
+    build_timeout: Duration,
+) -> Result<String, P2pPoolError> {
     let mut cmd = Command::new(bin);
-    cmd.arg("--realise")
-        .arg(drv_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = output_retry_etxtbsy(&mut cmd)
-        .map_err(|err| P2pPoolError::ExecutorFailed(format!("run nix-store --realise: {err}")))?;
+    cmd.arg("--realise").arg(drv_path);
+    let output = run_command_bounded_io(
+        &mut cmd,
+        "nix-store --realise",
+        None,
+        MAX_BUILD_CONTROL_STDOUT_BYTES,
+        MAX_BUILD_STDERR_BYTES,
+        build_timeout,
+    )?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(P2pPoolError::ExecutorFailed(format!(
@@ -472,34 +700,47 @@ fn run_nix_store_realise(bin: &PathBuf, drv_path: &str) -> Result<String, P2pPoo
     let stdout = String::from_utf8(output.stdout).map_err(|_| {
         P2pPoolError::ExecutorFailed("nix-store --realise emitted non-UTF-8 stdout".to_owned())
     })?;
-    stdout
+    let output_path = stdout
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
         .map(ToOwned::to_owned)
         .ok_or_else(|| {
             P2pPoolError::ExecutorFailed("nix-store --realise emitted no output path".to_owned())
-        })
+        })?;
+    crate::fleet_state_sync::validate_nix_store_path(&output_path, "output_path").map_err(
+        |err| {
+            P2pPoolError::ExecutorFailed(format!(
+                "nix-store --realise returned unsafe output path: {err}"
+            ))
+        },
+    )?;
+    Ok(output_path)
 }
 
 fn run_nix_store_export(
     bin: &PathBuf,
     output_path: &str,
     max_export_bytes: usize,
+    build_timeout: Duration,
 ) -> Result<Vec<u8>, P2pPoolError> {
-    if output_path.starts_with('-') || output_path.contains('\0') {
-        return Err(P2pPoolError::ExecutorFailed(
-            "nix-store --realise returned unsafe output path".to_owned(),
-        ));
-    }
+    crate::fleet_state_sync::validate_nix_store_path(output_path, "output_path").map_err(
+        |err| {
+            P2pPoolError::ExecutorFailed(format!(
+                "nix-store --export refused unsafe output path: {err}"
+            ))
+        },
+    )?;
     let mut cmd = Command::new(bin);
-    cmd.arg("--export")
-        .arg(output_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = output_retry_etxtbsy(&mut cmd)
-        .map_err(|err| P2pPoolError::ExecutorFailed(format!("run nix-store --export: {err}")))?;
+    cmd.arg("--export").arg(output_path);
+    let output = run_command_bounded_io(
+        &mut cmd,
+        "nix-store --export",
+        None,
+        max_export_bytes,
+        MAX_BUILD_STDERR_BYTES,
+        build_timeout,
+    )?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(P2pPoolError::ExecutorFailed(format!(
@@ -507,12 +748,6 @@ fn run_nix_store_export(
             output.status,
             stderr.trim()
         )));
-    }
-    if output.stdout.len() > max_export_bytes {
-        return Err(P2pPoolError::FrameTooLarge {
-            len: output.stdout.len(),
-            max: max_export_bytes,
-        });
     }
     Ok(output.stdout)
 }
@@ -728,6 +963,8 @@ struct MantleBuildFailureJson {
 pub struct MantleBuildExecutor {
     mantle_bin: PathBuf,
     max_export_bytes: usize,
+    build_timeout: Duration,
+    allowed_recipe_roots: Vec<PathBuf>,
 }
 
 impl Default for MantleBuildExecutor {
@@ -741,6 +978,8 @@ impl MantleBuildExecutor {
         Self {
             mantle_bin: PathBuf::from("mantle"),
             max_export_bytes: DEFAULT_MAX_P2P_POOL_FRAME_BYTES,
+            build_timeout: DEFAULT_BUILD_SUBPROCESS_TIMEOUT,
+            allowed_recipe_roots: Vec::new(),
         }
     }
 
@@ -751,6 +990,19 @@ impl MantleBuildExecutor {
 
     pub fn with_max_export_bytes(mut self, max_export_bytes: usize) -> Self {
         self.max_export_bytes = max_export_bytes;
+        self
+    }
+
+    pub fn with_build_timeout(mut self, build_timeout: Duration) -> Self {
+        self.build_timeout = build_timeout.max(Duration::from_millis(50));
+        self
+    }
+
+    /// Admit a host directory root from which local `.ncl` recipe paths may be read when
+    /// `nar_input_bytes` is empty. When no roots are configured, arbitrary host `.ncl` paths
+    /// are rejected fail-closed.
+    pub fn with_allowed_recipe_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.allowed_recipe_roots.push(root.into());
         self
     }
 }
@@ -764,6 +1016,8 @@ impl NarBuildExecutor for MantleBuildExecutor {
     ) -> Pin<Box<dyn Future<Output = Result<ExecutedNarBuild, P2pPoolError>> + Send + 'a>> {
         let bin = self.mantle_bin.clone();
         let max_export_bytes = self.max_export_bytes;
+        let build_timeout = self.build_timeout;
+        let allowed_recipe_roots = self.allowed_recipe_roots.clone();
         let drv_hash = drv_hash.to_owned();
         let drv_path = drv_path.to_owned();
         let nar_input_bytes = nar_input_bytes.to_vec();
@@ -779,7 +1033,14 @@ impl NarBuildExecutor for MantleBuildExecutor {
                 ));
             }
             tokio::task::spawn_blocking(move || {
-                run_mantle_build_isolated(&bin, &drv_path, &nar_input_bytes, max_export_bytes)
+                run_mantle_build_isolated(
+                    &bin,
+                    &drv_path,
+                    &nar_input_bytes,
+                    max_export_bytes,
+                    build_timeout,
+                    &allowed_recipe_roots,
+                )
             })
             .await
             .map_err(|err| {
@@ -787,6 +1048,70 @@ impl NarBuildExecutor for MantleBuildExecutor {
             })?
         })
     }
+}
+
+fn resolve_admitted_mantle_ncl_path(
+    drv_path: &str,
+    allowed_recipe_roots: &[PathBuf],
+) -> Result<PathBuf, P2pPoolError> {
+    if allowed_recipe_roots.is_empty() {
+        return Err(P2pPoolError::InvalidRequest(format!(
+            "mantle executor rejects local host .ncl path '{drv_path}' without admitted recipe roots; supply inline nar_input_bytes"
+        )));
+    }
+    let candidate_raw = drv_path.strip_prefix("mantle:").unwrap_or(drv_path);
+    if candidate_raw.is_empty()
+        || candidate_raw.starts_with('-')
+        || candidate_raw.contains('\0')
+        || !candidate_raw.ends_with(".ncl")
+    {
+        return Err(P2pPoolError::InvalidRequest(format!(
+            "mantle executor requires non-empty nar_input_bytes or a confined .ncl drv_path (got '{drv_path}')"
+        )));
+    }
+    let candidate = Path::new(candidate_raw);
+    for comp in candidate.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(P2pPoolError::InvalidRequest(format!(
+                "mantle .ncl path must not contain parent traversal '..': {drv_path}"
+            )));
+        }
+    }
+    let symlink_meta = fs::symlink_metadata(candidate).map_err(|_| {
+        P2pPoolError::InvalidRequest(format!(
+            "mantle derivation file does not exist: {}",
+            candidate.display()
+        ))
+    })?;
+    if symlink_meta.file_type().is_symlink() || !symlink_meta.is_file() {
+        return Err(P2pPoolError::InvalidRequest(format!(
+            "mantle derivation path must be a regular non-symlink .ncl file: {}",
+            candidate.display()
+        )));
+    }
+    let canonical_candidate = fs::canonicalize(candidate).map_err(|err| {
+        P2pPoolError::InvalidRequest(format!(
+            "cannot canonicalize mantle derivation path {}: {err}",
+            candidate.display()
+        ))
+    })?;
+    if canonical_candidate.extension().and_then(|e| e.to_str()) != Some("ncl") {
+        return Err(P2pPoolError::InvalidRequest(format!(
+            "canonical mantle derivation path must end with .ncl: {}",
+            canonical_candidate.display()
+        )));
+    }
+    for root in allowed_recipe_roots {
+        if let Ok(canonical_root) = fs::canonicalize(root)
+            && canonical_candidate.starts_with(&canonical_root)
+        {
+            return Ok(canonical_candidate);
+        }
+    }
+    Err(P2pPoolError::InvalidRequest(format!(
+        "mantle derivation path '{}' escapes admitted recipe roots",
+        candidate.display()
+    )))
 }
 
 fn derive_mantle_work_dir_suffix(
@@ -801,6 +1126,8 @@ fn run_mantle_build_isolated(
     drv_path: &str,
     nar_input_bytes: &[u8],
     max_export_bytes: usize,
+    build_timeout: Duration,
+    allowed_recipe_roots: &[PathBuf],
 ) -> Result<ExecutedNarBuild, P2pPoolError> {
     let seq = MANTLE_EXEC_WORK_SEQ.fetch_add(1, Ordering::Relaxed);
     let suffix = derive_mantle_work_dir_suffix(read_system_entropy_32())?;
@@ -834,24 +1161,7 @@ fn run_mantle_build_isolated(
         })?;
         input_path
     } else {
-        let candidate_raw = drv_path.strip_prefix("mantle:").unwrap_or(drv_path);
-        if candidate_raw.is_empty()
-            || candidate_raw.starts_with('-')
-            || candidate_raw.contains('\0')
-            || !candidate_raw.ends_with(".ncl")
-        {
-            return Err(P2pPoolError::InvalidRequest(format!(
-                "mantle executor requires non-empty nar_input_bytes or an existing local .ncl drv_path (got '{drv_path}')"
-            )));
-        }
-        let candidate = PathBuf::from(candidate_raw);
-        if !candidate.is_file() {
-            return Err(P2pPoolError::InvalidRequest(format!(
-                "mantle derivation file does not exist: {}",
-                candidate.display()
-            )));
-        }
-        candidate
+        resolve_admitted_mantle_ncl_path(drv_path, allowed_recipe_roots)?
     };
 
     let mut cmd = Command::new(bin);
@@ -861,13 +1171,15 @@ fn run_mantle_build_isolated(
         .arg(&store_dir)
         .arg("build")
         .arg("--json")
-        .arg(&ncl_file)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = output_retry_etxtbsy(&mut cmd).map_err(|err| {
-        P2pPoolError::ExecutorFailed(format!("spawn mantle build ({}): {err}", bin.display()))
-    })?;
+        .arg(&ncl_file);
+    let output = run_command_bounded_io(
+        &mut cmd,
+        &format!("mantle build ({})", bin.display()),
+        None,
+        MAX_BUILD_CONTROL_STDOUT_BYTES,
+        MAX_BUILD_STDERR_BYTES,
+        build_timeout,
+    )?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1122,6 +1434,39 @@ pub struct RegisteredPeerRecord {
     pub endpoint_id: EndpointId,
 }
 
+#[derive(Clone, Debug, Default)]
+struct PeerAuthGateInner {
+    authorized_endpoints: BTreeSet<EndpointId>,
+    allow_enrollment_connections: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct PeerAuthGate {
+    inner: Arc<RwLock<PeerAuthGateInner>>,
+}
+
+impl PeerAuthGate {
+    fn admits_connection(&self, peer: EndpointId) -> bool {
+        let Ok(guard) = self.inner.read() else {
+            return false;
+        };
+        guard.authorized_endpoints.contains(&peer) || guard.allow_enrollment_connections
+    }
+
+    fn update(&self, authorized_endpoints: BTreeSet<EndpointId>, allow_enrollment: bool) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.authorized_endpoints = authorized_endpoints;
+            guard.allow_enrollment_connections = allow_enrollment;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct EnrollRateWindow {
+    window_start_secs: u64,
+    failed_attempts: u32,
+}
+
 /// Shared governance state for a live P2P builder-pool node.
 #[derive(Clone, Debug)]
 pub struct P2pPoolState {
@@ -1133,6 +1478,11 @@ pub struct P2pPoolState {
     credit_ledger: PoolCreditLedger,
     known_members: BTreeSet<String>,
     peers: BTreeMap<String, RegisteredPeerRecord>,
+    authorized_endpoints: BTreeSet<EndpointId>,
+    enrolled_device_endpoints: BTreeMap<String, (String, EndpointId)>,
+    enroll_rate_limits: BTreeMap<EndpointId, EnrollRateWindow>,
+    issued_link_code_count: usize,
+    auth_gate: PeerAuthGate,
 }
 
 impl P2pPoolState {
@@ -1160,7 +1510,74 @@ impl P2pPoolState {
             credit_ledger: PoolCreditLedger::new(),
             known_members,
             peers: BTreeMap::new(),
+            authorized_endpoints: BTreeSet::new(),
+            enrolled_device_endpoints: BTreeMap::new(),
+            enroll_rate_limits: BTreeMap::new(),
+            issued_link_code_count: 0,
+            auth_gate: PeerAuthGate::default(),
         })
+    }
+
+    fn effective_authorized_endpoints(&self) -> BTreeSet<EndpointId> {
+        let mut allowed = self.authorized_endpoints.clone();
+        for peer in self.peers.values() {
+            if !self.quarantine.is_quarantined(&peer.builder_id) {
+                allowed.insert(peer.endpoint_id);
+            }
+        }
+        for peer in self.peers.values() {
+            if self.quarantine.is_quarantined(&peer.builder_id) {
+                allowed.remove(&peer.endpoint_id);
+            }
+        }
+        allowed
+    }
+
+    fn sync_auth_gate(&self) {
+        self.auth_gate.update(
+            self.effective_authorized_endpoints(),
+            self.issued_link_code_count > 0,
+        );
+    }
+
+    fn auth_gate(&self) -> PeerAuthGate {
+        self.auth_gate.clone()
+    }
+
+    /// Explicitly authorize a peer Iroh [`EndpointId`] for authenticated pool RPCs.
+    pub fn authorize_endpoint(&mut self, endpoint_id: EndpointId) {
+        self.authorized_endpoints.insert(endpoint_id);
+        self.sync_auth_gate();
+    }
+
+    /// Return whether `remote_id` is an authenticated, non-quarantined pool peer.
+    #[must_use]
+    pub fn is_peer_authorized(&self, remote_id: EndpointId) -> bool {
+        if self.peers.values().any(|peer| {
+            peer.endpoint_id == remote_id && self.quarantine.is_quarantined(&peer.builder_id)
+        }) {
+            return false;
+        }
+        self.authorized_endpoints.contains(&remote_id)
+            || self
+                .peers
+                .values()
+                .any(|peer| peer.endpoint_id == remote_id)
+    }
+
+    /// Return whether `remote_id` may open a QUIC connection (either authorized peer or
+    /// enrollment is active for pending link codes).
+    #[must_use]
+    pub fn is_connection_permitted(&self, remote_id: EndpointId) -> bool {
+        self.is_peer_authorized(remote_id) || self.issued_link_code_count > 0
+    }
+
+    /// Return the Iroh [`EndpointId`] bound to an enrolled `device_id`, if any.
+    #[must_use]
+    pub fn enrolled_endpoint_for_device(&self, device_id: &str) -> Option<EndpointId> {
+        self.enrolled_device_endpoints
+            .get(device_id)
+            .map(|(_, ep)| *ep)
     }
 
     pub fn builder_id(&self) -> &str {
@@ -1205,6 +1622,8 @@ impl P2pPoolState {
             self.enrollment
                 .issue_link_code(member_id, issuer_device_key, nonce, issued_at_secs)?;
         self.known_members.insert(member_id.to_owned());
+        self.issued_link_code_count = self.issued_link_code_count.saturating_add(1);
+        self.sync_auth_gate();
         Ok(code)
     }
 
@@ -1218,20 +1637,166 @@ impl P2pPoolState {
             .enrollment
             .redeem_link_code(token, new_device_key, now_secs)?;
         self.known_members.insert(member_id.clone());
+        self.issued_link_code_count = self.issued_link_code_count.saturating_sub(1);
+        self.sync_auth_gate();
         Ok(member_id)
+    }
+
+    fn check_enroll_rate_limit(&mut self, remote_id: EndpointId, now_secs: u64) -> bool {
+        if let Some(entry) = self.enroll_rate_limits.get(&remote_id) {
+            if now_secs.saturating_sub(entry.window_start_secs) < ENROLL_RATE_WINDOW_SECS {
+                return entry.failed_attempts < MAX_ENROLL_FAILED_ATTEMPTS;
+            }
+            self.enroll_rate_limits.remove(&remote_id);
+        }
+        if self.enroll_rate_limits.len() >= MAX_ENROLL_RATE_ENTRIES {
+            self.enroll_rate_limits.retain(|_, win| {
+                now_secs.saturating_sub(win.window_start_secs) < ENROLL_RATE_WINDOW_SECS
+            });
+            if self.enroll_rate_limits.len() >= MAX_ENROLL_RATE_ENTRIES {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn record_enroll_failure(&mut self, remote_id: EndpointId, now_secs: u64) {
+        if self.enroll_rate_limits.len() >= MAX_ENROLL_RATE_ENTRIES
+            && !self.enroll_rate_limits.contains_key(&remote_id)
+        {
+            self.enroll_rate_limits.retain(|_, win| {
+                now_secs.saturating_sub(win.window_start_secs) < ENROLL_RATE_WINDOW_SECS
+            });
+            if self.enroll_rate_limits.len() >= MAX_ENROLL_RATE_ENTRIES {
+                // Fail-closed saturation: never evict an active rate-limited peer entry.
+                return;
+            }
+        }
+        let entry = self
+            .enroll_rate_limits
+            .entry(remote_id)
+            .or_insert(EnrollRateWindow {
+                window_start_secs: now_secs,
+                failed_attempts: 0,
+            });
+        if now_secs.saturating_sub(entry.window_start_secs) >= ENROLL_RATE_WINDOW_SECS {
+            entry.window_start_secs = now_secs;
+            entry.failed_attempts = 1;
+        } else {
+            entry.failed_attempts = entry.failed_attempts.saturating_add(1);
+        }
+    }
+
+    fn redeem_link_code_for_peer(
+        &mut self,
+        token: &str,
+        device_id: &str,
+        remote_id: EndpointId,
+        now_secs: u64,
+    ) -> Result<String, (P2pPoolErrorCode, String)> {
+        if !self.check_enroll_rate_limit(remote_id, now_secs) {
+            return Err((
+                P2pPoolErrorCode::RateLimited,
+                "enrollment rate limit exceeded for peer".to_owned(),
+            ));
+        }
+        if device_id.is_empty()
+            || device_id.bytes().any(|b| b.is_ascii_control())
+            || token.is_empty()
+        {
+            self.record_enroll_failure(remote_id, now_secs);
+            return Err((
+                P2pPoolErrorCode::InvalidRequest,
+                "device_id and code must be non-empty without control characters".to_owned(),
+            ));
+        }
+        // If `device_id` encodes a 64-hex Ed25519 EndpointId (raw or `ed25519:`-prefixed),
+        // it must strictly match the authenticated QUIC `connection.remote_id()`.
+        let maybe_hex = device_id.strip_prefix("ed25519:").unwrap_or(device_id);
+        if maybe_hex.len() == 64
+            && maybe_hex.bytes().all(|b| b.is_ascii_hexdigit())
+            && maybe_hex != remote_id.to_string()
+        {
+            self.record_enroll_failure(remote_id, now_secs);
+            return Err((
+                P2pPoolErrorCode::LinkCodeRejected,
+                format!(
+                    "device_id endpoint key does not match authenticated QUIC peer {remote_id}"
+                ),
+            ));
+        }
+        if let Some((_, bound_endpoint)) = self.enrolled_device_endpoints.get(device_id)
+            && *bound_endpoint != remote_id
+        {
+            self.record_enroll_failure(remote_id, now_secs);
+            return Err((
+                P2pPoolErrorCode::LinkCodeRejected,
+                format!("device_id '{device_id}' is already bound to a different peer endpoint"),
+            ));
+        }
+        match self.redeem_link_code(token, device_id, now_secs) {
+            Ok(member_id) => {
+                self.enrolled_device_endpoints
+                    .insert(device_id.to_owned(), (member_id.clone(), remote_id));
+                self.authorized_endpoints.insert(remote_id);
+                self.enroll_rate_limits.remove(&remote_id);
+                self.sync_auth_gate();
+                Ok(member_id)
+            }
+            Err(err) => {
+                self.record_enroll_failure(remote_id, now_secs);
+                Err((P2pPoolErrorCode::LinkCodeRejected, format!("{err:?}")))
+            }
+        }
     }
 
     pub fn revoke_device(&mut self, member_id: &str, device_key: &str) {
         self.enrollment.revoke_device(member_id, device_key);
+        let matches_member = self
+            .enrolled_device_endpoints
+            .get(device_key)
+            .is_some_and(|(owner, _)| owner == member_id);
+        if matches_member
+            && let Some((_, endpoint_id)) = self.enrolled_device_endpoints.remove(device_key)
+        {
+            let still_bound = self
+                .enrolled_device_endpoints
+                .values()
+                .any(|(_, ep)| *ep == endpoint_id);
+            if !still_bound {
+                self.authorized_endpoints.remove(&endpoint_id);
+            }
+        }
+        self.sync_auth_gate();
     }
 
     pub fn revoke_member(&mut self, member_id: &str) {
         self.enrollment.revoke_member(member_id);
+        let revoked_devices: Vec<(String, EndpointId)> = self
+            .enrolled_device_endpoints
+            .iter()
+            .filter(|(_, (owner, _))| owner == member_id)
+            .map(|(dev, (_, ep))| (dev.clone(), *ep))
+            .collect();
+        for (dev, _) in &revoked_devices {
+            self.enrolled_device_endpoints.remove(dev);
+        }
+        for (_, ep) in revoked_devices {
+            let still_bound = self
+                .enrolled_device_endpoints
+                .values()
+                .any(|(_, remaining_ep)| *remaining_ep == ep);
+            if !still_bound {
+                self.authorized_endpoints.remove(&ep);
+            }
+        }
+        self.sync_auth_gate();
     }
 
     pub fn register_peer(&mut self, record: RegisteredPeerRecord) {
         self.known_members.insert(record.owner_id.clone());
         self.peers.insert(record.builder_id.clone(), record);
+        self.sync_auth_gate();
     }
 
     pub fn quarantine(&self) -> &EquivocationQuarantine {
@@ -1244,6 +1809,7 @@ impl P2pPoolState {
 
     pub fn sync_quarantine(&mut self, quarantine: EquivocationQuarantine) {
         self.quarantine = quarantine;
+        self.sync_auth_gate();
     }
 
     pub fn credit_ledger(&self) -> &PoolCreditLedger {
@@ -1310,6 +1876,7 @@ impl P2pPoolState {
 #[derive(Clone, Debug)]
 pub struct P2pPoolProtocolHandler {
     state: Arc<Mutex<P2pPoolState>>,
+    auth_gate: PeerAuthGate,
     executor: Arc<dyn NarBuildExecutor>,
     clock: PoolClock,
     concurrency: Arc<Semaphore>,
@@ -1319,8 +1886,16 @@ pub struct P2pPoolProtocolHandler {
 
 impl P2pPoolProtocolHandler {
     pub fn new(state: Arc<Mutex<P2pPoolState>>, executor: Arc<dyn NarBuildExecutor>) -> Self {
+        let auth_gate = state
+            .try_lock()
+            .map(|guard| {
+                guard.sync_auth_gate();
+                guard.auth_gate()
+            })
+            .unwrap_or_default();
         Self {
             state,
+            auth_gate,
             executor,
             clock: PoolClock::system(),
             concurrency: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_POOL_STREAMS)),
@@ -1353,20 +1928,21 @@ impl P2pPoolProtocolHandler {
         Arc::clone(&self.state)
     }
 
-    async fn handle_request(&self, request: P2pPoolRequest) -> P2pPoolResponse {
+    async fn handle_request(
+        &self,
+        remote_id: EndpointId,
+        request: P2pPoolRequest,
+    ) -> P2pPoolResponse {
         match request {
             P2pPoolRequest::EnrollRedeem { code, device_id } => {
                 let now_secs = self.clock.now_secs();
                 let mut guard = self.state.lock().await;
-                match guard.redeem_link_code(&code, &device_id, now_secs) {
+                match guard.redeem_link_code_for_peer(&code, &device_id, remote_id, now_secs) {
                     Ok(member_id) => P2pPoolResponse::EnrollRedeemed {
                         member_id,
                         device_id,
                     },
-                    Err(err) => P2pPoolResponse::Error {
-                        code: P2pPoolErrorCode::LinkCodeRejected,
-                        message: format!("{err:?}"),
-                    },
+                    Err((code, message)) => P2pPoolResponse::Error { code, message },
                 }
             }
             P2pPoolRequest::BuildDispatch {
@@ -1374,16 +1950,28 @@ impl P2pPoolProtocolHandler {
                 drv_path,
                 nar_input_bytes,
             } => {
+                let (authorized, builder_id, owner_id) = {
+                    let guard = self.state.lock().await;
+                    (
+                        guard.is_peer_authorized(remote_id),
+                        guard.builder_id().to_owned(),
+                        guard.owner_id().to_owned(),
+                    )
+                };
+                if !authorized {
+                    return P2pPoolResponse::Error {
+                        code: P2pPoolErrorCode::Unauthorized,
+                        message: format!(
+                            "peer {remote_id} is not authorized to dispatch builds on {builder_id}"
+                        ),
+                    };
+                }
                 if drv_hash.is_empty() || drv_path.is_empty() {
                     return P2pPoolResponse::Error {
                         code: P2pPoolErrorCode::InvalidRequest,
                         message: "drv_hash and drv_path must be non-empty".to_owned(),
                     };
                 }
-                let (builder_id, owner_id) = {
-                    let guard = self.state.lock().await;
-                    (guard.builder_id().to_owned(), guard.owner_id().to_owned())
-                };
                 match self
                     .executor
                     .execute_build(&drv_hash, &drv_path, &nar_input_bytes)
@@ -1407,6 +1995,12 @@ impl P2pPoolProtocolHandler {
             }
             P2pPoolRequest::PoolStatus => {
                 let guard = self.state.lock().await;
+                if !guard.is_peer_authorized(remote_id) {
+                    return P2pPoolResponse::Error {
+                        code: P2pPoolErrorCode::Unauthorized,
+                        message: format!("peer {remote_id} is not authorized to query PoolStatus"),
+                    };
+                }
                 P2pPoolResponse::PoolStatus(guard.status_snapshot())
             }
         }
@@ -1415,6 +2009,19 @@ impl P2pPoolProtocolHandler {
 
 impl ProtocolHandler for P2pPoolProtocolHandler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let remote_id = connection.remote_id();
+        let permitted = {
+            let guard = self.state.lock().await;
+            guard.is_connection_permitted(remote_id)
+        };
+        if !permitted {
+            connection.close(403u32.into(), b"peer denied");
+            return Err(AcceptError::from_err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("unauthorized p2p pool peer {remote_id}"),
+            )));
+        }
+
         let mut tasks = JoinSet::new();
         let closed = connection.closed();
         tokio::pin!(closed);
@@ -1440,7 +2047,7 @@ impl ProtocolHandler for P2pPoolProtocolHandler {
                             )
                             .await
                             {
-                                Ok(req) => handler.handle_request(req).await,
+                                Ok(req) => handler.handle_request(remote_id, req).await,
                                 Err(P2pPoolError::FrameTooLarge { len, max }) => {
                                     P2pPoolResponse::Error {
                                         code: P2pPoolErrorCode::FrameTooLarge,
@@ -1477,10 +2084,15 @@ impl ProtocolHandler for P2pPoolProtocolHandler {
     }
 }
 
-/// Spawn an Iroh [`Router`] serving [`P2P_BUILDER_POOL_ALPN`] on `endpoint`.
+/// Spawn an Iroh [`Router`] serving [`P2P_BUILDER_POOL_ALPN`] on `endpoint`, wrapped with
+/// fail-closed [`AccessLimit`] peer authorization.
 pub fn spawn_p2p_pool_router(endpoint: Endpoint, handler: P2pPoolProtocolHandler) -> Router {
+    let auth_gate = handler.auth_gate.clone();
     Router::builder(endpoint)
-        .accept(P2P_BUILDER_POOL_ALPN, handler)
+        .accept(
+            P2P_BUILDER_POOL_ALPN,
+            AccessLimit::new(handler, move |peer| auth_gate.admits_connection(peer)),
+        )
         .spawn()
 }
 
@@ -4024,6 +4636,15 @@ impl P2pPoolDaemonHandle {
         self.shared.probe_peers().await
     }
 
+    /// Authorize an additional peer Iroh [`EndpointId`] on this running daemon's pool handler.
+    pub async fn authorize_peer_endpoint(&self, endpoint_id: EndpointId) {
+        self.shared
+            .pool_state
+            .lock()
+            .await
+            .authorize_endpoint(endpoint_id);
+    }
+
     pub async fn wait_for_shutdown_signal(&self) {
         while !self.shared.shutdown_flag.load(Ordering::Acquire) {
             self.shared.shutdown_notify.notified().await;
@@ -4251,6 +4872,16 @@ pub async fn start_p2p_pool_daemon_with_executor(
         );
     }
 
+    // Authorize any Ed25519 EndpointIds listed in `trusted_builder_keys`.
+    for trusted_key in &config.trusted_builder_keys {
+        let hex_candidate = trusted_key.strip_prefix("ed25519:").unwrap_or(trusted_key);
+        if let Some(bytes) = decode_hex_32_lower(hex_candidate)
+            && let Ok(ep_id) = EndpointId::from_bytes(&bytes)
+        {
+            initial_state.authorize_endpoint(ep_id);
+        }
+    }
+
     let pool_state = Arc::new(Mutex::new(initial_state));
     let handler = P2pPoolProtocolHandler::new(Arc::clone(&pool_state), executor)
         .with_rpc_timeout(config.rpc_timeout);
@@ -4260,7 +4891,7 @@ pub async fn start_p2p_pool_daemon_with_executor(
     let min_owners = usize::from(config.quorum_min_builders.max(2));
     let coordinator = QuorumBuildCoordinator::new(client, &owner_id, min_owners)?;
 
-    // Bind Unix domain socket (group-accessible 0o660, never world-writable).
+    // Bind Unix domain socket (strict owner-only 0o600, refusing symlinks/non-sockets).
     if let Some(parent) = config.socket_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -4270,14 +4901,41 @@ pub async fn start_p2p_pool_daemon_with_executor(
                 parent.display()
             ))
         })?;
-    }
-    if config.socket_path.exists() {
-        fs::remove_file(&config.socket_path).map_err(|err| {
+        let parent_meta = fs::symlink_metadata(parent).map_err(|err| {
             P2pPoolError::Transport(format!(
-                "failed to remove stale socket {}: {err}",
-                config.socket_path.display()
+                "failed to stat socket parent dir {}: {err}",
+                parent.display()
             ))
         })?;
+        if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+            return Err(P2pPoolError::Transport(format!(
+                "refusing symlink or non-directory socket parent {}",
+                parent.display()
+            )));
+        }
+    }
+    match fs::symlink_metadata(&config.socket_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+                return Err(P2pPoolError::Transport(format!(
+                    "refusing to unlink non-socket or symlink path {}",
+                    config.socket_path.display()
+                )));
+            }
+            fs::remove_file(&config.socket_path).map_err(|err| {
+                P2pPoolError::Transport(format!(
+                    "failed to remove stale socket {}: {err}",
+                    config.socket_path.display()
+                ))
+            })?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(P2pPoolError::Transport(format!(
+                "failed to stat socket path {}: {err}",
+                config.socket_path.display()
+            )));
+        }
     }
     let listener = UnixListener::bind(&config.socket_path).map_err(|err| {
         P2pPoolError::Transport(format!(
@@ -4285,7 +4943,25 @@ pub async fn start_p2p_pool_daemon_with_executor(
             config.socket_path.display()
         ))
     })?;
-    let _ = fs::set_permissions(&config.socket_path, fs::Permissions::from_mode(0o660));
+    if let Err(err) = fs::set_permissions(
+        &config.socket_path,
+        fs::Permissions::from_mode(DAEMON_UNIX_SOCKET_MODE),
+    ) {
+        let _ = fs::remove_file(&config.socket_path);
+        return Err(P2pPoolError::Transport(format!(
+            "failed to set {DAEMON_UNIX_SOCKET_MODE:#o} permissions on socket {}: {err}",
+            config.socket_path.display()
+        )));
+    }
+    let socket_owner_uid = fs::symlink_metadata(&config.socket_path)
+        .map_err(|err| {
+            let _ = fs::remove_file(&config.socket_path);
+            P2pPoolError::Transport(format!(
+                "failed to read bound socket metadata {}: {err}",
+                config.socket_path.display()
+            ))
+        })?
+        .uid();
 
     let initial_speed = config.initial_speed_milli.max(1);
     let probe_interval = config.probe_interval;
@@ -4312,7 +4988,7 @@ pub async fn start_p2p_pool_daemon_with_executor(
 
     let unix_shared = Arc::clone(&shared);
     let unix_task = tokio::spawn(async move {
-        serve_daemon_unix_socket(listener, unix_shared).await;
+        serve_daemon_unix_socket(listener, unix_shared, socket_owner_uid).await;
     });
 
     let probe_shared = Arc::clone(&shared);
@@ -4341,7 +5017,12 @@ pub async fn start_p2p_pool_daemon_with_executor(
     })
 }
 
-async fn serve_daemon_unix_socket(listener: UnixListener, shared: Arc<DaemonShared>) {
+async fn serve_daemon_unix_socket(
+    listener: UnixListener,
+    shared: Arc<DaemonShared>,
+    expected_uid: u32,
+) {
+    let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_UNIX_SOCKET_CONNS));
     let mut conns = JoinSet::new();
     loop {
         if shared.shutdown_flag.load(Ordering::Acquire) {
@@ -4357,9 +5038,14 @@ async fn serve_daemon_unix_socket(listener: UnixListener, shared: Arc<DaemonShar
                 if shared.shutdown_flag.load(Ordering::Acquire) {
                     break;
                 }
+                let Ok(permit) = conn_semaphore.clone().try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
                 let conn_shared = Arc::clone(&shared);
                 conns.spawn(async move {
-                    let _ = handle_daemon_unix_connection(stream, conn_shared).await;
+                    let _permit = permit;
+                    let _ = handle_daemon_unix_connection(stream, conn_shared, expected_uid).await;
                 });
             }
         }
@@ -4370,7 +5056,16 @@ async fn serve_daemon_unix_socket(listener: UnixListener, shared: Arc<DaemonShar
 async fn handle_daemon_unix_connection(
     stream: UnixStream,
     shared: Arc<DaemonShared>,
+    expected_uid: u32,
 ) -> std::io::Result<()> {
+    let peer_cred = stream.peer_cred()?;
+    let peer_uid = peer_cred.uid();
+    if peer_uid != expected_uid && peer_uid != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("unauthorized Unix socket peer uid {peer_uid} (expected {expected_uid} or 0)"),
+        ));
+    }
     let io_timeout = shared.config.rpc_timeout;
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half.take(MAX_DAEMON_UNIX_RPC_BYTES as u64));
@@ -4658,7 +5353,7 @@ mod tests {
         std::fs::set_permissions(&fake_mantle, std::fs::Permissions::from_mode(0o755))?;
 
         let fake_nix = tmp.path().join("fake-nix-store.sh");
-        let nix_script = "#!/bin/sh\nset -eu\ncase \"$1\" in\n  --import) cat >/dev/null; echo '/nix/store/aaaa-in' ;;\n  --realise) echo '/nix/store/bbbb-out' ;;\n  --export) printf 'NIX-NAR-OUT' ;;\n  *) exit 1 ;;\nesac\n";
+        let nix_script = "#!/bin/sh\nset -eu\ncase \"$1\" in\n  --import) cat >/dev/null; echo '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-in' ;;\n  --realise) echo '/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-out' ;;\n  --export) printf 'NIX-NAR-OUT' ;;\n  *) exit 1 ;;\nesac\n";
         std::fs::write(&fake_nix, nix_script)?;
         std::fs::set_permissions(&fake_nix, std::fs::Permissions::from_mode(0o755))?;
 
@@ -4698,7 +5393,10 @@ mod tests {
                 b"",
             )
             .await?;
-        assert_eq!(built_nix.output_path, "/nix/store/bbbb-out");
+        assert_eq!(
+            built_nix.output_path,
+            "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-out"
+        );
         assert_eq!(built_nix.nar_bytes, b"NIX-NAR-OUT");
 
         // Real `mantle` binary smoke check when present on host (zero nix-store).
@@ -4742,5 +5440,279 @@ mod tests {
             assert_eq!(suffix.len(), 12);
             assert_ne!(suffix, zero_suffix);
         }
+    }
+
+    #[tokio::test]
+    async fn nix_store_executor_rejects_invalid_drv_path_and_bounds_oversized_export_incrementally()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let script_path = tmp.path().join("fake-nix-store-big.sh");
+        // Emits 256 KiB of stdout when `--export` is called.
+        let script = "#!/bin/sh\nset -eu\ncase \"$1\" in\n  --realise)\n    echo '/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-out'\n    ;;\n  --export)\n    dd if=/dev/zero bs=1024 count=256 2>/dev/null\n    ;;\n  *)\n    exit 1\n    ;;\nesac\n";
+        std::fs::write(&script_path, script)?;
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))?;
+
+        let executor = NixStoreBuildExecutor::new()
+            .with_binary(&script_path)
+            .with_max_export_bytes(4096);
+
+        // Invalid drv_path (not a canonical /nix/store/<32-base32>-<name>) must fail closed.
+        for bad_drv in [
+            "/etc/passwd",
+            "/nix/store/../evil.drv",
+            "/nix/store/short-bad.drv",
+            "--option",
+        ] {
+            let err = executor.execute_build("h1", bad_drv, b"").await;
+            assert!(
+                matches!(err, Err(P2pPoolError::InvalidRequest(_))),
+                "expected InvalidRequest for bad drv_path '{bad_drv}', got {err:?}"
+            );
+        }
+
+        // Oversized export must fail closed incrementally with FrameTooLarge.
+        let err = executor
+            .execute_build(
+                "h2",
+                "/nix/store/cccccccccccccccccccccccccccccccc-demo.drv",
+                b"",
+            )
+            .await;
+        assert!(
+            matches!(err, Err(P2pPoolError::FrameTooLarge { max: 4096, .. })),
+            "expected FrameTooLarge for oversized export, got {err:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mantle_executor_rejects_arbitrary_host_traversal_and_symlink_ncl_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir()?;
+        let allowed_root = tmp.path().join("recipes");
+        let outside_dir = tmp.path().join("outside");
+        std::fs::create_dir_all(&allowed_root)?;
+        std::fs::create_dir_all(&outside_dir)?;
+
+        let outside_ncl = outside_dir.join("secret.ncl");
+        std::fs::write(&outside_ncl, b"{ name = \"secret\" }")?;
+        let symlink_ncl = allowed_root.join("escape.ncl");
+        symlink(&outside_ncl, &symlink_ncl)?;
+
+        // Without allowed_recipe_roots, any local host .ncl path fails closed.
+        let strict_exec = MantleBuildExecutor::new().with_binary("/bin/false");
+        assert!(matches!(
+            strict_exec
+                .execute_build("h1", &outside_ncl.display().to_string(), b"")
+                .await,
+            Err(P2pPoolError::InvalidRequest(_))
+        ));
+
+        // Even with an admitted root, outside paths, `..` traversals, and symlinks fail closed.
+        let rooted_exec = MantleBuildExecutor::new()
+            .with_binary("/bin/false")
+            .with_allowed_recipe_root(&allowed_root);
+        let traversal = format!("{}/../outside/secret.ncl", allowed_root.display());
+        for bad_path in [
+            outside_ncl.display().to_string(),
+            traversal,
+            symlink_ncl.display().to_string(),
+            format!("mantle:{}", outside_ncl.display()),
+        ] {
+            let err = rooted_exec.execute_build("h2", &bad_path, b"").await;
+            assert!(
+                matches!(err, Err(P2pPoolError::InvalidRequest(_))),
+                "expected InvalidRequest for escaping .ncl path '{bad_path}', got {err:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn daemon_refuses_symlink_socket_path_and_enforces_0600_permissions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir()?;
+        let victim = tmp.path().join("victim-file");
+        std::fs::write(&victim, b"do-not-delete")?;
+        let symlink_sock = tmp.path().join("evil.sock");
+        symlink(&victim, &symlink_sock)?;
+
+        let mut bad_cfg = P2pPoolDaemonConfig {
+            socket_path: symlink_sock.clone(),
+            builder_id: Some("test-builder".to_owned()),
+            owner_id: Some("alice".to_owned()),
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            listen_port: 0,
+            ..P2pPoolDaemonConfig::default()
+        };
+        let err = start_p2p_pool_daemon_with_executor(
+            bad_cfg.clone(),
+            Arc::new(DeterministicMemoryBuildExecutor::honest()),
+        )
+        .await;
+        assert!(err.is_err(), "daemon must refuse symlink socket path");
+        assert!(victim.exists(), "daemon must never unlink symlink target");
+        assert!(
+            fs::symlink_metadata(&symlink_sock).is_ok(),
+            "daemon must not unlink symlink itself"
+        );
+
+        // Valid fresh socket path must be created with strict 0o600 permissions.
+        let good_sock = tmp.path().join("good.sock");
+        bad_cfg.socket_path = good_sock.clone();
+        let handle = start_p2p_pool_daemon_with_executor(
+            bad_cfg,
+            Arc::new(DeterministicMemoryBuildExecutor::honest()),
+        )
+        .await?;
+        let mode = fs::metadata(&good_sock)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "daemon Unix socket must be 0o600 owner-only");
+        handle.shutdown().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn enroll_rate_limit_sybil_saturation_fails_closed_without_evicting_existing_peers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut state = P2pPoolState::new(
+            "coord",
+            "owner",
+            LendingCapSpec {
+                cpus: 4,
+                memory_mib: 4_096,
+                max_jobs: 2,
+            },
+        )?;
+        let now = 10_000;
+
+        // Lock out an attacker peer first (5 failed attempts).
+        let attacker = iroh::SecretKey::from_bytes(&[0x01u8; 32]).public();
+        for _ in 0..MAX_ENROLL_FAILED_ATTEMPTS {
+            let err = state.redeem_link_code_for_peer("bad-token", "dev-attacker", attacker, now);
+            assert!(matches!(err, Err((P2pPoolErrorCode::LinkCodeRejected, _))));
+        }
+        assert_eq!(
+            state
+                .redeem_link_code_for_peer("bad-token", "dev-attacker", attacker, now)
+                .err()
+                .map(|(code, _)| code),
+            Some(P2pPoolErrorCode::RateLimited)
+        );
+
+        // Fill remaining table slots with distinct active Sybil peers (total == MAX_ENROLL_RATE_ENTRIES).
+        for idx in 1..MAX_ENROLL_RATE_ENTRIES {
+            let mut key_bytes = [0u8; 32];
+            key_bytes[0..8].copy_from_slice(&(idx as u64 + 10).to_le_bytes());
+            let sybil = iroh::SecretKey::from_bytes(&key_bytes).public();
+            let err = state.redeem_link_code_for_peer("bad-token", "dev-sybil", sybil, now);
+            assert!(matches!(err, Err((P2pPoolErrorCode::LinkCodeRejected, _))));
+        }
+        assert_eq!(state.enroll_rate_limits.len(), MAX_ENROLL_RATE_ENTRIES);
+
+        // One more brand-new Sybil MUST fail closed with RateLimited and MUST NOT evict `attacker`!
+        let extra_sybil = iroh::SecretKey::from_bytes(&[0xeeu8; 32]).public();
+        assert_eq!(
+            state
+                .redeem_link_code_for_peer("bad-token", "dev-extra", extra_sybil, now)
+                .err()
+                .map(|(code, _)| code),
+            Some(P2pPoolErrorCode::RateLimited)
+        );
+        assert!(
+            state.enroll_rate_limits.contains_key(&attacker),
+            "existing rate-limited peer must never be evicted by Sybil saturation"
+        );
+        assert_eq!(
+            state
+                .redeem_link_code_for_peer("bad-token", "dev-attacker", attacker, now)
+                .err()
+                .map(|(code, _)| code),
+            Some(P2pPoolErrorCode::RateLimited)
+        );
+
+        // After the rate window expires, stale entries are pruned and enrollment succeeds cleanly.
+        let later = now + ENROLL_RATE_WINDOW_SECS;
+        assert!(state.check_enroll_rate_limit(extra_sybil, later));
+        assert!(state.enroll_rate_limits.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn revoke_member_preserves_other_members_and_quarantine_removes_enrolled_peer_from_auth_gate()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut state = P2pPoolState::new(
+            "coord",
+            "owner",
+            LendingCapSpec {
+                cpus: 4,
+                memory_mib: 4_096,
+                max_jobs: 2,
+            },
+        )?;
+        state.enroll_bootstrap_device("alice", "alice-root")?;
+        state.enroll_bootstrap_device("bob", "bob-root")?;
+
+        let alice_ep = iroh::SecretKey::from_bytes(&[0x11u8; 32]).public();
+        let bob_ep = iroh::SecretKey::from_bytes(&[0x22u8; 32]).public();
+
+        let alice_code = state.issue_link_code("alice", "alice-root", &[0xa1u8; 32], 1_000)?;
+        let bob_code = state.issue_link_code("bob", "bob-root", &[0xb2u8; 32], 1_000)?;
+
+        assert_eq!(
+            state
+                .redeem_link_code_for_peer(&alice_code.token, "alice-laptop", alice_ep, 1_010)
+                .map_err(|(_, msg)| msg)?,
+            "alice"
+        );
+        assert_eq!(
+            state
+                .redeem_link_code_for_peer(&bob_code.token, "bob-laptop", bob_ep, 1_010)
+                .map_err(|(_, msg)| msg)?,
+            "bob"
+        );
+        assert!(state.effective_authorized_endpoints().contains(&alice_ep));
+        assert!(state.effective_authorized_endpoints().contains(&bob_ep));
+
+        // (a) Revoking `bob` MUST remove `bob`'s enrolled endpoint while preserving `alice`'s!
+        state.revoke_member("bob");
+        assert_eq!(state.enrolled_endpoint_for_device("bob-laptop"), None);
+        assert!(!state.effective_authorized_endpoints().contains(&bob_ep));
+        assert!(!state.is_peer_authorized(bob_ep));
+        assert_eq!(
+            state.enrolled_endpoint_for_device("alice-laptop"),
+            Some(alice_ep)
+        );
+        assert!(state.effective_authorized_endpoints().contains(&alice_ep));
+        assert!(state.is_peer_authorized(alice_ep));
+
+        // (b) Registering `alice` as a builder peer and then quarantining that builder MUST
+        //     strip `alice_ep` from BOTH `effective_authorized_endpoints` and `auth_gate` even
+        //     though `alice_ep` is still in `authorized_endpoints` from enrollment!
+        state.register_peer(RegisteredPeerRecord {
+            builder_id: "alice-builder".to_owned(),
+            owner_id: "alice".to_owned(),
+            endpoint_id: alice_ep,
+        });
+        assert!(state.effective_authorized_endpoints().contains(&alice_ep));
+        assert!(state.auth_gate().admits_connection(alice_ep));
+
+        let mut q = state.quarantine().clone();
+        let _ = q.verify_pair("alice-builder", [0x11; 32], "other-builder", [0x22; 32]);
+        state.sync_quarantine(q);
+
+        assert!(
+            !state.effective_authorized_endpoints().contains(&alice_ep),
+            "quarantined enrolled peer must be removed from effective_authorized_endpoints"
+        );
+        assert!(
+            !state.auth_gate().admits_connection(alice_ep),
+            "quarantined enrolled peer must be removed from AccessLimit auth_gate"
+        );
+        assert!(!state.is_peer_authorized(alice_ep));
+        Ok(())
     }
 }

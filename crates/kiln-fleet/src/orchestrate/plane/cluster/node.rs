@@ -91,6 +91,14 @@ struct KilnStateMachine {
     applier: ReplicaApplier,
     snapshotter: ReplicaSnapshotter,
     max_snapshot_bytes: usize,
+    /// Lock-free halt indicator read by [`RaftNode::verify_leader`] so calling
+    /// `is_commit_authority()` / `verify_leader()` from inside `apply_replicated`
+    /// never re-enters `self.state.lock()` on the apply thread.
+    apply_halted_flag: AtomicBool,
+    /// Leaf lock storing the halt diagnostic string (NEVER held across `applier`
+    /// or `snapshotter` callbacks) so `verify_leader` can report the halt reason
+    /// without touching `self.state`.
+    apply_halted_reason: Mutex<Option<String>>,
     state: Mutex<ApplyState>,
 }
 
@@ -106,6 +114,8 @@ impl KilnStateMachine {
             applier,
             snapshotter,
             max_snapshot_bytes,
+            apply_halted_flag: AtomicBool::new(false),
+            apply_halted_reason: Mutex::new(None),
             state: Mutex::new(ApplyState {
                 sqlite_cursor_index: initial_cursor_index,
                 last_applied_token: initial_cursor_token,
@@ -117,6 +127,37 @@ impl KilnStateMachine {
                 last_apply_error: None,
             }),
         }
+    }
+
+    fn latch_halt(&self, guard: &mut ApplyState, reason: String) {
+        guard.last_apply_error = Some(reason.clone());
+        guard.apply_halted = Some(reason.clone());
+        if let Ok(mut reason_guard) = self.apply_halted_reason.lock() {
+            *reason_guard = Some(reason);
+        }
+        self.apply_halted_flag.store(true, Ordering::Release);
+    }
+
+    fn clear_halt(&self, guard: &mut ApplyState) {
+        guard.apply_halted = None;
+        guard.last_apply_error = None;
+        if let Ok(mut reason_guard) = self.apply_halted_reason.lock() {
+            *reason_guard = None;
+        }
+        self.apply_halted_flag.store(false, Ordering::Release);
+    }
+
+    fn halted_reason_lockfree(&self) -> Option<String> {
+        if !self.apply_halted_flag.load(Ordering::Acquire) {
+            return None;
+        }
+        let reason = self
+            .apply_halted_reason
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .unwrap_or_else(|| "replica apply halted".to_owned());
+        Some(reason)
     }
 
     fn applied_commits(&self) -> Result<Vec<AppliedCommit>, RaftClusterError> {
@@ -179,6 +220,7 @@ impl RaftStateMachine for KilnStateMachine {
                 },
                 MAX_REJECTED_COMMITS,
             );
+            self.latch_halt(&mut guard, reason.clone());
             return Err(reason);
         }
 
@@ -197,6 +239,7 @@ impl RaftStateMachine for KilnStateMachine {
                 },
                 MAX_REJECTED_COMMITS,
             );
+            self.latch_halt(&mut guard, reason.clone());
             return Err(reason);
         }
 
@@ -205,8 +248,7 @@ impl RaftStateMachine for KilnStateMachine {
             .begin_cursor(log_index, record.fencing_token)
         {
             let reason = format!("begin sqlite applied cursor at index {log_index} failed: {err}");
-            guard.last_apply_error = Some(reason.clone());
-            guard.apply_halted = Some(reason.clone());
+            self.latch_halt(&mut guard, reason.clone());
             return Err(reason);
         }
 
@@ -222,8 +264,7 @@ impl RaftStateMachine for KilnStateMachine {
             .write_cursor(log_index, record.fencing_token)
         {
             let reason = format!("commit sqlite applied cursor at index {log_index} failed: {err}");
-            guard.last_apply_error = Some(reason.clone());
-            guard.apply_halted = Some(reason.clone());
+            self.latch_halt(&mut guard, reason.clone());
             return Err(reason);
         }
 
@@ -253,6 +294,11 @@ impl RaftStateMachine for KilnStateMachine {
             .state
             .lock()
             .map_err(|_| "replica apply state lock poisoned".to_owned())?;
+        if let Some(halted) = &guard.apply_halted {
+            return Err(format!(
+                "cannot create snapshot while replica apply is halted: {halted}"
+            ));
+        }
         let payloads = self.snapshotter.create().map_err(|err| err.to_string())?;
         let image = SnapshotImage::seal_with_limit(
             payloads,
@@ -280,9 +326,16 @@ impl RaftStateMachine for KilnStateMachine {
         self.snapshotter
             .install(&image)
             .map_err(|err| err.to_string())?;
-        self.snapshotter
+        if let Err(err) = self
+            .snapshotter
             .write_cursor(last_included_index, image.last_applied_fencing_token)
-            .map_err(|err| err.to_string())?;
+        {
+            let reason = format!(
+                "write sqlite applied cursor after snapshot install at index {last_included_index} failed: {err}"
+            );
+            self.latch_halt(&mut guard, reason.clone());
+            return Err(reason);
+        }
         guard.sqlite_cursor_index = guard.sqlite_cursor_index.max(last_included_index);
         guard.last_applied_token = guard
             .last_applied_token
@@ -291,6 +344,7 @@ impl RaftStateMachine for KilnStateMachine {
         if image.term_fence.is_some() {
             guard.latest_term_fence = image.term_fence;
         }
+        self.clear_halt(&mut guard);
         Ok(())
     }
 }
@@ -348,8 +402,20 @@ impl RaftNode {
             max_snapshot_bytes,
             bootstrap,
             preferred_leader,
+            member_roles,
             listener,
         } = settings;
+
+        let local_role = member_roles
+            .get(&node_id)
+            .copied()
+            .unwrap_or(super::MemberRole::Voter);
+        if !local_role.counts_for_quorum() {
+            return Err(RaftClusterError::InvalidConfig(format!(
+                "local node {node_id:?} has non-voting role {:?}; molten-raft-runtime live node startup currently requires a voting member",
+                local_role
+            )));
+        }
 
         let peer_ids: BTreeSet<String> = peers.keys().cloned().collect();
         let peer_api_urls: BTreeMap<String, String> = peer_api_urls
@@ -407,7 +473,16 @@ impl RaftNode {
             .build()
             .map_err(|err| RaftClusterError::Io(format!("build raft tokio runtime: {err}")))?;
 
-        let mut all_peers = peers;
+        let mut all_peers: BTreeMap<String, SocketAddr> = peers
+            .into_iter()
+            .filter(|(id, _)| {
+                member_roles
+                    .get(id)
+                    .copied()
+                    .unwrap_or(super::MemberRole::Voter)
+                    .counts_for_quorum()
+            })
+            .collect();
         all_peers.insert(node_id.clone(), listen_addr);
 
         let config = RaftNodeConfig {
@@ -552,12 +627,8 @@ impl RaftNode {
         if self.shutdown.load(Ordering::Acquire) {
             return Err(CommitRefusal::ShuttingDown);
         }
-        if let Ok(guard) = self.state_machine.state.lock()
-            && let Some(reason) = &guard.apply_halted
-        {
-            return Err(CommitRefusal::ApplyHalted {
-                reason: reason.clone(),
-            });
+        if let Some(reason) = self.state_machine.halted_reason_lockfree() {
+            return Err(CommitRefusal::ApplyHalted { reason });
         }
         let t = self.molten.telemetry();
         if t.role != "leader" {
@@ -600,7 +671,11 @@ impl RaftNode {
         }
         let t = self.molten.telemetry();
         let current_fence = t.fencing_token.unwrap_or(t.highest_fencing_token);
-        if proof.term < t.term || (current_fence > 0 && proof.token < current_fence) {
+        if proof.term == 0
+            || proof.token == 0
+            || proof.term < t.term
+            || (current_fence > 0 && proof.token < current_fence)
+        {
             return Err(CommitRefusal::StaleFence {
                 presented: proof.token,
                 current: current_fence.max(t.term << 32),
@@ -895,5 +970,243 @@ mod tests {
             matches!(follow_up, Err(ref msg) if msg.contains("replica apply halted")),
             "subsequent applies must fail closed once halted: {follow_up:?}"
         );
+    }
+
+    #[test]
+    fn apply_fence_mismatch_and_regression_latch_halt_and_block_create_snapshot()
+    -> Result<(), String> {
+        let applier = ReplicaApplier::new(|_auth, _rec| {
+            crate::http::Response::new(200, serde_json::json!({ "ok": true }))
+        });
+        let sm = KilnStateMachine::new(
+            applier.clone(),
+            ReplicaSnapshotter::in_memory(),
+            1024 * 1024,
+            0,
+            0,
+        );
+
+        // 1. Fence term mismatch (payload carries term 2 token committed in Raft term 1) latches halt.
+        let mismatched_payload = sample_commit_payload(2, (2_u64 << 32) | 1);
+        let mismatch_err = sm.apply(1, 1, (1_u64 << 32) | 1, &mismatched_payload);
+        assert!(mismatch_err.is_err(), "fence term mismatch must fail");
+        let snap_err = sm.create_snapshot();
+        assert!(
+            matches!(snap_err, Err(ref msg) if msg.contains("replica apply is halted")),
+            "halted replica must refuse create_snapshot: {snap_err:?}"
+        );
+        let follow_up = sm.apply(
+            2,
+            1,
+            (1_u64 << 32) | 1,
+            &sample_commit_payload(1, (1_u64 << 32) | 1),
+        );
+        assert!(
+            matches!(follow_up, Err(ref msg) if msg.contains("replica apply halted")),
+            "subsequent apply after fence mismatch must stay halted: {follow_up:?}"
+        );
+
+        // 2. Fence regression below last_applied_token latches halt and blocks create_snapshot.
+        let high_token = (2_u64 << 32) | 5;
+        let sm2 = KilnStateMachine::new(
+            applier,
+            ReplicaSnapshotter::in_memory(),
+            1024 * 1024,
+            2,
+            high_token,
+        );
+        let regressed_token = (2_u64 << 32) | 2;
+        let regressed_payload = sample_commit_payload(2, regressed_token);
+        let regress_err = sm2.apply(3, 2, regressed_token, &regressed_payload);
+        assert!(regress_err.is_err(), "fence regression must fail");
+        let snap_err2 = sm2.create_snapshot();
+        assert!(
+            matches!(snap_err2, Err(ref msg) if msg.contains("replica apply is halted")),
+            "halted replica after fence regression must refuse create_snapshot: {snap_err2:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn install_snapshot_clears_halt_on_success_and_latches_halt_on_cursor_failure()
+    -> Result<(), String> {
+        let applier = ReplicaApplier::new(|_auth, _rec| {
+            crate::http::Response::new(200, serde_json::json!({ "ok": true }))
+        });
+        let fail_cursor = Arc::new(AtomicBool::new(false));
+        let fail_cursor_hook = Arc::clone(&fail_cursor);
+        let snapshotter = ReplicaSnapshotter::in_memory().with_durability_hooks(
+            || Ok((0, 0)),
+            |_idx, _tok| Ok(()),
+            move |_idx, _tok| {
+                if fail_cursor_hook.load(Ordering::SeqCst) {
+                    Err(RaftClusterError::Io("cursor write failure".to_owned()))
+                } else {
+                    Ok(())
+                }
+            },
+            || Ok(()),
+            || Ok(false),
+        );
+        let sm = KilnStateMachine::new(applier, snapshotter, 1024 * 1024, 0, 0);
+
+        // Produce a valid snapshot before halting.
+        let valid_snapshot = sm.create_snapshot()?;
+
+        // Halt replica via fence mismatch.
+        let bad_payload = sample_commit_payload(3, (3_u64 << 32) | 1);
+        assert!(sm.apply(1, 1, (1_u64 << 32) | 1, &bad_payload).is_err());
+        assert!(sm.create_snapshot().is_err());
+
+        // Successful install_snapshot clears apply_halted so create_snapshot and apply work again.
+        sm.install_snapshot(5, 2, &valid_snapshot)?;
+        assert!(sm.create_snapshot().is_ok());
+
+        // Failing write_cursor after snapshotter.install latches apply_halted.
+        fail_cursor.store(true, Ordering::SeqCst);
+        let err = sm.install_snapshot(6, 2, &valid_snapshot);
+        assert!(
+            matches!(err, Err(ref msg) if msg.contains("write sqlite applied cursor after snapshot install")),
+            "cursor write failure on install_snapshot must fail: {err:?}"
+        );
+        assert!(
+            matches!(sm.create_snapshot(), Err(ref msg) if msg.contains("replica apply is halted")),
+            "cursor write failure on install_snapshot must latch apply_halted"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cluster_settings_member_roles_validate_four_host_learner_and_witness_parity()
+    -> Result<(), String> {
+        let key = ClusterKey::derive(b"0123456789abcdef0123456789abcdef")
+            .map_err(|err| err.to_string())?;
+        let listen: SocketAddr = "127.0.0.1:9100"
+            .parse()
+            .map_err(|err: std::net::AddrParseError| err.to_string())?;
+        let mut three_peers = BTreeMap::new();
+        for (idx, name) in ["node-b", "node-c", "node-d"].iter().enumerate() {
+            let port = 9101_u16 + u16::try_from(idx).map_err(|err| err.to_string())?;
+            let addr: SocketAddr = format!("127.0.0.1:{port}")
+                .parse()
+                .map_err(|err: std::net::AddrParseError| err.to_string())?;
+            three_peers.insert((*name).to_owned(), addr);
+        }
+
+        // 4 voters (even parity) MUST be rejected.
+        let four_voters = ClusterSettings::new("node-a", listen, three_peers.clone(), key.clone());
+        assert!(
+            four_voters.validate().is_err(),
+            "4 voting members (even parity) must be rejected"
+        );
+
+        // 4-host fleet with 3 voters + 1 non-voting learner MUST pass!
+        let four_host_with_learner =
+            ClusterSettings::new("node-a", listen, three_peers.clone(), key.clone())
+                .with_member_role("node-d", super::super::MemberRole::Learner);
+        four_host_with_learner
+            .validate()
+            .map_err(|err| err.to_string())?;
+        assert_eq!(four_host_with_learner.voters().len(), 3);
+        assert_eq!(four_host_with_learner.learners(), vec!["node-d".to_owned()]);
+
+        // 4-host fleet with 2 voters + 1 witness + 1 learner MUST pass!
+        let two_voters_witness_learner =
+            ClusterSettings::new("node-a", listen, three_peers.clone(), key.clone())
+                .with_member_role("node-c", super::super::MemberRole::Witness)
+                .with_member_role("node-d", super::super::MemberRole::Learner);
+        two_voters_witness_learner
+            .validate()
+            .map_err(|err| err.to_string())?;
+        assert_eq!(two_voters_witness_learner.voters().len(), 3);
+        assert_eq!(
+            two_voters_witness_learner.witnesses(),
+            vec!["node-c".to_owned()]
+        );
+
+        // Preferred leader set to a Learner or Witness MUST be rejected.
+        let bad_pref_learner = four_host_with_learner.with_preferred_leader("node-d");
+        assert!(bad_pref_learner.validate().is_err());
+        let bad_pref_witness = two_voters_witness_learner.with_preferred_leader("node-c");
+        assert!(bad_pref_witness.validate().is_err());
+
+        // 3 voters + 1 witness = 4 voting members (even parity) MUST be rejected.
+        let four_voting_with_witness =
+            ClusterSettings::new("node-a", listen, three_peers, key.clone())
+                .with_member_role("node-d", super::super::MemberRole::Witness);
+        assert!(four_voting_with_witness.validate().is_err());
+
+        // 0 full voters + 3 witnesses MUST be rejected.
+        let mut two_peers = BTreeMap::new();
+        two_peers.insert(
+            "node-b".to_owned(),
+            "127.0.0.1:9201"
+                .parse()
+                .map_err(|err: std::net::AddrParseError| err.to_string())?,
+        );
+        two_peers.insert(
+            "node-c".to_owned(),
+            "127.0.0.1:9202"
+                .parse()
+                .map_err(|err: std::net::AddrParseError| err.to_string())?,
+        );
+        let all_witnesses = ClusterSettings::new("node-a", listen, two_peers, key)
+            .with_member_role("node-a", super::super::MemberRole::Witness)
+            .with_member_role("node-b", super::super::MemberRole::Witness)
+            .with_member_role("node-c", super::super::MemberRole::Witness);
+        assert!(all_witnesses.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn halted_reason_lockfree_is_reentrant_safe_during_apply_and_tracks_halt_lifecycle()
+    -> Result<(), String> {
+        let sm_slot: Arc<Mutex<Option<Arc<KilnStateMachine>>>> = Arc::new(Mutex::new(None));
+        let sm_slot_applier = Arc::clone(&sm_slot);
+        let applier = ReplicaApplier::new(move |_auth, _rec| {
+            // Re-enter halted_reason_lockfree() from the SAME thread while
+            // KilnStateMachine::apply holds `self.state.lock()`. Must NEVER deadlock!
+            if let Ok(slot) = sm_slot_applier.lock()
+                && let Some(sm) = slot.as_ref()
+            {
+                assert!(
+                    sm.halted_reason_lockfree().is_none(),
+                    "unhalted state machine must report None without taking state mutex"
+                );
+            }
+            crate::http::Response::new(200, serde_json::json!({ "ok": true }))
+        });
+        let sm = Arc::new(KilnStateMachine::new(
+            applier,
+            ReplicaSnapshotter::in_memory(),
+            1024 * 1024,
+            0,
+            0,
+        ));
+        if let Ok(mut slot) = sm_slot.lock() {
+            *slot = Some(Arc::clone(&sm));
+        }
+
+        let term = 1_u64;
+        let token = (term << 32) | 1;
+        let ok_payload = sample_commit_payload(term, token);
+        sm.apply(1, term, token, &ok_payload)?;
+        assert!(sm.halted_reason_lockfree().is_none());
+
+        let valid_snapshot = sm.create_snapshot()?;
+        let bad_payload = sample_commit_payload(3, (3_u64 << 32) | 1);
+        assert!(sm.apply(2, term, token, &bad_payload).is_err());
+        assert!(
+            sm.halted_reason_lockfree()
+                .is_some_and(|reason| reason.contains("does not match Raft commit term")),
+            "lock-free halt reason must expose halt cause"
+        );
+
+        sm.install_snapshot(3, 2, &valid_snapshot)?;
+        assert!(
+            sm.halted_reason_lockfree().is_none(),
+            "successful install_snapshot must clear lock-free halt flag"
+        );
+        Ok(())
     }
 }

@@ -17,3 +17,9 @@ r[derive.p2p_pool.fleet_quarantine_caps] `kiln-fleet-core::p2p_builder_pool` MUS
 ### Requirement: Typed Lattice Wave 15 DAG verifies all three repositories
 
 r[derive.p2p_pool.wave15_dag] `workflows/derive-world-wave15-p2p-builder-pool.ncl` MUST verify `mantle`, `kiln`, and `onix-core/modules/p2p-builder-pool` and gate `WAVE15_VERDICT=PASS` on `EQUIVOCATION_GUARD=ENFORCED`.
+
+#### Scenario: Builder equivocation triggers deterministic quarantine
+
+- GIVEN two P2P builders returning divergent output hashes for the same fixed derivation
+- WHEN `kiln-fleet-core::p2p_builder_pool` reconciles the receipts
+- THEN the conflicting builder is quarantined fail-closed and `EQUIVOCATION_GUARD=ENFORCED` prevents acceptance

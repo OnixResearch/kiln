@@ -1049,7 +1049,13 @@ fn find_grub_entry(
     Ok(None)
 }
 
-fn prepare_atomic_temp_file(path: &Path, bytes: &[u8]) -> Result<(PathBuf, PathBuf), RescueError> {
+const SECRET_KEY_FILE_MODE: u32 = 0o600;
+
+fn prepare_atomic_temp_file_with_mode(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+) -> Result<(PathBuf, PathBuf), RescueError> {
     let path_str = path.display().to_string();
     let parent = path
         .parent()
@@ -1086,14 +1092,33 @@ fn prepare_atomic_temp_file(path: &Path, bytes: &[u8]) -> Result<(PathBuf, PathB
 
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    let mut tmp = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
-        .map_err(|err| RescueError::Io {
-            path: tmp_path.display().to_string(),
-            detail: err.to_string(),
-        })?;
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(file_mode) = mode {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.mode(file_mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+
+    let mut tmp = open_opts.open(&tmp_path).map_err(|err| RescueError::Io {
+        path: tmp_path.display().to_string(),
+        detail: err.to_string(),
+    })?;
+
+    #[cfg(unix)]
+    if let Some(file_mode) = mode {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Err(err) = tmp.set_permissions(fs::Permissions::from_mode(file_mode)) {
+            drop(tmp);
+            let _removed = fs::remove_file(&tmp_path);
+            return Err(RescueError::Io {
+                path: tmp_path.display().to_string(),
+                detail: format!("failed to enforce mode {file_mode:#o}: {err}"),
+            });
+        }
+    }
 
     let write_res = tmp.write_all(bytes).and_then(|()| tmp.sync_all());
     drop(tmp);
@@ -1107,16 +1132,18 @@ fn prepare_atomic_temp_file(path: &Path, bytes: &[u8]) -> Result<(PathBuf, PathB
     Ok((parent, tmp_path))
 }
 
-/// Atomically persist `bytes` to `path` via sibling `create_new(true)` + `sync_all` + `rename`
-/// + parent directory `sync_all`, failing closed on any symlink target or symlink parent.
-pub(crate) fn write_atomic_symlink_safe(path: &Path, bytes: &[u8]) -> Result<(), RescueError> {
+fn write_atomic_symlink_safe_mode(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+) -> Result<(), RescueError> {
     let path_str = path.display().to_string();
     if let Ok(meta) = fs::symlink_metadata(path)
         && (meta.file_type().is_symlink() || !meta.is_file())
     {
         return Err(RescueError::SymlinkRejected { path: path_str });
     }
-    let (parent, tmp_path) = prepare_atomic_temp_file(path, bytes)?;
+    let (parent, tmp_path) = prepare_atomic_temp_file_with_mode(path, bytes, mode)?;
 
     // Re-check target path immediately prior to rename to fail closed on symlink races.
     if let Ok(meta) = fs::symlink_metadata(path)
@@ -1139,10 +1166,25 @@ pub(crate) fn write_atomic_symlink_safe(path: &Path, bytes: &[u8]) -> Result<(),
     Ok(())
 }
 
-/// Atomically create a brand-new regular file at `path` via sibling `create_new(true)` +
-/// `sync_all` + `hard_link` + unlink + parent directory `sync_all`, failing closed if `path`
-/// already exists or if the target or parent is a symlink/non-regular path.
-pub(crate) fn write_atomic_new_symlink_safe(path: &Path, bytes: &[u8]) -> Result<(), RescueError> {
+/// Atomically persist `bytes` to `path` via sibling `create_new(true)` + `sync_all` + `rename`
+/// + parent directory `sync_all`, failing closed on any symlink target or symlink parent.
+pub(crate) fn write_atomic_symlink_safe(path: &Path, bytes: &[u8]) -> Result<(), RescueError> {
+    write_atomic_symlink_safe_mode(path, bytes, None)
+}
+
+/// Atomically persist secret material to `path` with strict `0o600` owner-only permissions.
+pub(crate) fn write_atomic_secret_symlink_safe(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(), RescueError> {
+    write_atomic_symlink_safe_mode(path, bytes, Some(SECRET_KEY_FILE_MODE))
+}
+
+fn write_atomic_new_symlink_safe_mode(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+) -> Result<(), RescueError> {
     let path_str = path.display().to_string();
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -1162,7 +1204,7 @@ pub(crate) fn write_atomic_new_symlink_safe(path: &Path, bytes: &[u8]) -> Result
             });
         }
     }
-    let (parent, tmp_path) = prepare_atomic_temp_file(path, bytes)?;
+    let (parent, tmp_path) = prepare_atomic_temp_file_with_mode(path, bytes, mode)?;
 
     if let Err(err) = fs::hard_link(&tmp_path, path) {
         let _removed = fs::remove_file(&tmp_path);
@@ -1187,6 +1229,15 @@ pub(crate) fn write_atomic_new_symlink_safe(path: &Path, bytes: &[u8]) -> Result
         let _synced = dir.sync_all();
     }
     Ok(())
+}
+
+/// Atomically create a brand-new secret regular file at `path` with strict `0o600` owner-only
+/// permissions, failing closed if `path` already exists or is a symlink/non-regular path.
+pub(crate) fn write_atomic_new_secret_symlink_safe(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(), RescueError> {
+    write_atomic_new_symlink_safe_mode(path, bytes, Some(SECRET_KEY_FILE_MODE))
 }
 
 #[cfg(test)]

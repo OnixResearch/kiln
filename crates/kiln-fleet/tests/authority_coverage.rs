@@ -878,6 +878,10 @@ fn classified_non_replicated_routes() -> BTreeMap<&'static str, MutatingRoutePol
             MutatingRoutePolicy::LeaderFencedExternal,
         ),
         (
+            "POST /v1/workload-identity/token",
+            MutatingRoutePolicy::LeaderFencedExternal,
+        ),
+        (
             "POST /v1/placement/split/plan",
             MutatingRoutePolicy::ReadOnlyOrStateless,
         ),
@@ -899,10 +903,6 @@ fn classified_non_replicated_routes() -> BTreeMap<&'static str, MutatingRoutePol
         ),
         (
             "POST /v1/cairn/validate",
-            MutatingRoutePolicy::ReadOnlyOrStateless,
-        ),
-        (
-            "POST /v1/workload-identity/token",
             MutatingRoutePolicy::ReadOnlyOrStateless,
         ),
     ])

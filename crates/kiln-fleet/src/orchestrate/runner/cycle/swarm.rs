@@ -3,6 +3,17 @@
 /// Default cadence (milliseconds) between automatic swarm watchdog passes.
 pub(crate) const DEFAULT_SWARM_WATCHDOG_INTERVAL_MS: u64 = 15_000;
 
+/// Default cooldown window (15 minutes) during which an exhausted model is not
+/// re-selected for the same swarm member, preventing 2-model ping-pong loops.
+pub(crate) const DEFAULT_EXHAUSTED_MODEL_COOLDOWN_MS: u64 = 15 * 60 * 1_000;
+
+/// Hard upper bound on tracked `(swarm_id, member_name)` exhaustion entries.
+const MAX_TRACKED_EXHAUSTED_MEMBERS: usize = 256;
+
+/// Per-`(swarm_id, member_name)` map of `model -> exhausted_until_ms`.
+pub(crate) type ExhaustedModelMap =
+    std::collections::BTreeMap<(String, String), std::collections::BTreeMap<String, u64>>;
+
 /// Ordered default fallback model list for autonomous swarm quota/capacity failover.
 pub(crate) const DEFAULT_FAILOVER_MODELS: [&str; 4] = [
     "claude-sonnet-4-6",
@@ -18,6 +29,8 @@ pub(super) struct SwarmWatchdogState {
     pub(super) interval_ms: u64,
     pub(super) failover_models: Vec<String>,
     pub(super) failover_count: u64,
+    pub(super) exhausted_models: ExhaustedModelMap,
+    pub(super) exhausted_cooldown_ms: u64,
 }
 
 impl super::Dispatcher {
@@ -46,11 +59,14 @@ impl super::Dispatcher {
             interval_ms: self.swarm_watchdog_interval_ms,
             failover_models: std::mem::take(&mut self.failover_models),
             failover_count: self.swarm_failover_count,
+            exhausted_models: std::mem::take(&mut self.swarm_exhausted_models),
+            exhausted_cooldown_ms: DEFAULT_EXHAUSTED_MODEL_COOLDOWN_MS,
         };
         run_autonomous_swarm_watchdog_step(&self.service, &mut self.store, &mut state, now_ms);
         self.last_swarm_watchdog_ms = state.last_ms;
         self.failover_models = state.failover_models;
         self.swarm_failover_count = state.failover_count;
+        self.swarm_exhausted_models = state.exhausted_models;
     }
 }
 
@@ -109,10 +125,7 @@ fn process_one_swarm_run(
                     .cloned()
                     .and_then(|val| serde_json::from_value(val).ok())
                     .unwrap_or_default();
-                let has_post = response
-                    .body
-                    .get("post")
-                    .is_some_and(|val| !val.is_null());
+                let has_post = response.body.get("post").is_some_and(|val| !val.is_null());
                 (actions, has_post)
             }
             Ok(Some(response)) => {
@@ -204,9 +217,20 @@ fn try_auto_failover_action(
         .ok()
         .flatten()
         .and_then(|run| run.members.get(member_name).map(|m| m.model.clone()));
-    let Some(replacement_model) =
-        pick_replacement_model(&state.failover_models, current_model.as_deref())
-    else {
+    let member_key = (swarm_id.as_str().to_owned(), member_name.clone());
+    record_exhausted_model(
+        &mut state.exhausted_models,
+        &member_key,
+        current_model.as_deref(),
+        now_ms,
+        state.exhausted_cooldown_ms,
+    );
+    let active_exhausted = active_exhausted_models(&state.exhausted_models, &member_key, now_ms);
+    let Some(replacement_model) = pick_replacement_model(
+        &state.failover_models,
+        current_model.as_deref(),
+        &active_exhausted,
+    ) else {
         crate::log::warn(
             "dispatch.swarm_failover_no_model",
             serde_json::json!({
@@ -299,14 +323,123 @@ fn try_auto_failover_action(
     }
 }
 
+fn record_exhausted_model(
+    exhausted_map: &mut ExhaustedModelMap,
+    member_key: &(String, String),
+    current_model: Option<&str>,
+    now_ms: u64,
+    cooldown_ms: u64,
+) {
+    // Prune expired cooldown entries across all tracked members.
+    exhausted_map.retain(|_, models| {
+        models.retain(|_, until_ms| *until_ms > now_ms);
+        !models.is_empty()
+    });
+    let Some(model) = current_model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return;
+    };
+    if !exhausted_map.contains_key(member_key)
+        && exhausted_map.len() >= MAX_TRACKED_EXHAUSTED_MEMBERS
+        && let Some(oldest_key) = exhausted_map.keys().next().cloned()
+    {
+        exhausted_map.remove(&oldest_key);
+    }
+    let until_ms = now_ms.saturating_add(cooldown_ms.max(1));
+    exhausted_map
+        .entry(member_key.clone())
+        .or_default()
+        .insert(model.to_owned(), until_ms);
+}
+
+fn active_exhausted_models(
+    exhausted_map: &ExhaustedModelMap,
+    member_key: &(String, String),
+    now_ms: u64,
+) -> std::collections::BTreeSet<String> {
+    exhausted_map
+        .get(member_key)
+        .map(|models| {
+            models
+                .iter()
+                .filter(|(_, until_ms)| **until_ms > now_ms)
+                .map(|(model, _)| model.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn pick_replacement_model(
     failover_models: &[String],
     current_model: Option<&str>,
+    exhausted_models: &std::collections::BTreeSet<String>,
 ) -> Option<String> {
     failover_models
         .iter()
         .find(|candidate| {
-            !candidate.is_empty() && current_model.is_none_or(|cur| cur != candidate.as_str())
+            !candidate.is_empty()
+                && current_model.is_none_or(|cur| cur != candidate.as_str())
+                && !exhausted_models.contains(candidate.as_str())
         })
         .cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failover_walks_full_model_chain_without_ping_pong_and_recovers_after_cooldown() {
+        let models: Vec<String> = DEFAULT_FAILOVER_MODELS
+            .iter()
+            .map(|m| (*m).to_owned())
+            .collect();
+        let mut exhausted = ExhaustedModelMap::new();
+        let key = ("swarm-1".to_owned(), "worker-1".to_owned());
+        let cooldown_ms = 60_000_u64;
+
+        // Walk the entire 4-model chain in order without ever ping-ponging back!
+        let mut current = "claude-sonnet-4-6".to_owned();
+        let mut visited = vec![current.clone()];
+        for step in 0..3_u64 {
+            let t = 10_000 + step * 1_000;
+            record_exhausted_model(&mut exhausted, &key, Some(&current), t, cooldown_ms);
+            let active = active_exhausted_models(&exhausted, &key, t);
+            let next = pick_replacement_model(&models, Some(&current), &active);
+            assert!(next.is_some(), "expected fallback model at step {step}");
+            if let Some(model) = next {
+                assert!(
+                    !visited.contains(&model),
+                    "must not ping-pong back to {model}; visited={visited:?}"
+                );
+                visited.push(model.clone());
+                current = model;
+            }
+        }
+        assert_eq!(
+            visited,
+            vec![
+                "claude-sonnet-4-6",
+                "claude-opus-4-6",
+                "gpt-5.4",
+                "gemini-2.5-pro",
+            ]
+        );
+
+        // Once the 4th model also exhausts inside the cooldown window -> None (fail closed!).
+        let t_all = 13_000;
+        record_exhausted_model(&mut exhausted, &key, Some(&current), t_all, cooldown_ms);
+        let active_all = active_exhausted_models(&exhausted, &key, t_all);
+        assert_eq!(
+            pick_replacement_model(&models, Some(&current), &active_all),
+            None
+        );
+
+        // After cooldown elapses for the earliest model, it becomes eligible again.
+        let t_after = 10_000 + cooldown_ms + 1;
+        let active_after = active_exhausted_models(&exhausted, &key, t_after);
+        assert_eq!(
+            pick_replacement_model(&models, Some(&current), &active_after).as_deref(),
+            Some("claude-sonnet-4-6")
+        );
+    }
 }

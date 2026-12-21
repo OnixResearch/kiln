@@ -9,3 +9,8 @@ Integrates Wave 13 across `OnixResearch/mneme-core` (columnar `u32`-interned Dat
 - Register `derive-world-epistemic-agent-shell` in Kiln's `derive-world` Cairn DAG linked onto `derive-world-mneme-functional-vaults`, `derive-world-vein-convergence`, `derive-world-aspen-silicon-to-world`, `derive-world-chaoscontrol-hypervisor`, and `derive-world-proof-cutoff-continuum`.
 - Add 9-node typed Lattice workflow `workflows/derive-world-wave13-epistemic-agents.ncl` gated on `OP_BRAKE_GUARD=ENFORCED`.
 - Upstream peer change: `OnixResearch/mneme/.cairn/changes/derive-world-epistemic-agent-shell`.
+
+## Impact
+
+- **Repos**: `OnixResearch/kiln`, `OnixResearch/mneme-core`, `OnixResearch/mneme`, `brittonr/tile`, `OnixResearch/animus`.
+- **Workflow Gate**: Validated by `workflows/derive-world-wave13-epistemic-agents.ncl`.

@@ -63,8 +63,10 @@ impl ClusterKey {
     /// Derive a cryptographically distinct BLAKE3 keyed-MAC subkey for
     /// follower-to-leader HTTP forwarding (never reuses the raw Raft frame key).
     pub(super) fn http_forward_hasher(&self) -> blake3::Hasher {
-        let derived =
-            zeroize::Zeroizing::new(blake3::derive_key(HTTP_FORWARD_KEY_CONTEXT, &self.forward_root));
+        let derived = zeroize::Zeroizing::new(blake3::derive_key(
+            HTTP_FORWARD_KEY_CONTEXT,
+            &self.forward_root,
+        ));
         blake3::Hasher::new_keyed(&derived)
     }
 }

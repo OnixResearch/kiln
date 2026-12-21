@@ -8,24 +8,23 @@ fn agent_cli_and_exec(
         kiln_fleet_core::action_witnesses::CairnAgentKind::AgySwarm
         | kiln_fleet_core::action_witnesses::CairnAgentKind::Agy => (
             "agy",
-            "exec agy --dangerously-skip-permissions --mode auto --print \"$4\"",
+            "agy --dangerously-skip-permissions --mode auto --print \"$4\"",
         ),
-        kiln_fleet_core::action_witnesses::CairnAgentKind::Omp => (
-            "omp",
-            "exec omp --print --no-pty --approval-mode=yolo \"$4\"",
-        ),
+        kiln_fleet_core::action_witnesses::CairnAgentKind::Omp => {
+            ("omp", "omp --print --no-pty --approval-mode=yolo \"$4\"")
+        }
         kiln_fleet_core::action_witnesses::CairnAgentKind::Claude => (
             "claude",
-            "exec claude --print --dangerously-skip-permissions -- \"$4\"",
+            "claude --print --dangerously-skip-permissions -- \"$4\"",
         ),
         kiln_fleet_core::action_witnesses::CairnAgentKind::Codex => (
             "codex",
-            "exec codex exec --sandbox workspace-write --skip-git-repo-check -- \"$4\"",
+            "codex exec --sandbox workspace-write --skip-git-repo-check -- \"$4\"",
         ),
     }
 }
 
-fn render_agent_script(cli_bin: &str, agent_exec: &str) -> String {
+fn render_agent_script(cli_bin: &str, agent_cmd: &str) -> String {
     format!(
         "H=\"${{HOME:-/tmp}}\"; \
 ME=\"$(id -un 2>/dev/null || printf '%s' \"${{USER:-}}\")\"; \
@@ -35,11 +34,14 @@ WT=\"${{ONIX_WORKTREE_ROOT:-$H/.local/state/worktrees}}/$2/$3\"; \
 if [ -d \"$WT/.git\" ] || [ -f \"$WT/.git\" ]; then cd \"$WT\"; \
 elif command -v onix-worktree-gc >/dev/null 2>&1 && onix-worktree-gc new --roots \"$1\" \"$2\" \"$3\" >/dev/null 2>&1 && ( [ -d \"$WT/.git\" ] || [ -f \"$WT/.git\" ] ); then cd \"$WT\"; \
 elif ( [ -d \"$1/.git\" ] || [ -f \"$1/.git\" ] ) && mkdir -p \"$(dirname \"$WT\")\" && git -c safe.directory=\"$1\" -C \"$1\" worktree add --detach \"$WT\" HEAD >/dev/null 2>&1 && ( [ -d \"$WT/.git\" ] || [ -f \"$WT/.git\" ] ); then cd \"$WT\"; \
-elif [ -d \"$1\" ]; then cd \"$1\"; \
 elif command -v git >/dev/null 2>&1 && mkdir -p \"$(dirname \"$WT\")\" && ( GIT_TERMINAL_PROMPT=0 git clone --quiet \"git@github.com:$2.git\" \"$WT\" >/dev/null 2>&1 || GIT_TERMINAL_PROMPT=0 git clone --quiet \"https://github.com/$2.git\" \"$WT\" >/dev/null 2>&1 ) && [ -d \"$WT/.git\" ]; then cd \"$WT\"; \
-else printf 'kiln-slurm: checkout directory not found and remote clone failed: %s (repo %s)\\n' \"$1\" \"$2\" >&2; exit 2; fi; \
+else printf 'kiln-slurm: checkout directory not found and isolated worktree creation failed (refusing canonical checkout fallback): %s (repo %s)\\n' \"$1\" \"$2\" >&2; exit 2; fi; \
+CARGO_TARGET_DIR=\"$WT/.kiln-target\"; \
+CARGO_INCREMENTAL=0; \
+export CARGO_TARGET_DIR CARGO_INCREMENTAL; \
+trap 'rm -rf -- \"$CARGO_TARGET_DIR\"' EXIT HUP INT TERM; \
 command -v {cli_bin} >/dev/null 2>&1 || {{ printf 'kiln-slurm: agent CLI %s not found in PATH=%s\\n' '{cli_bin}' \"$PATH\" >&2; exit 127; }}; \
-{agent_exec}"
+{agent_cmd}"
     )
 }
 

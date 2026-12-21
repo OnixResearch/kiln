@@ -2,7 +2,7 @@
 //! reconciling unknown provider outcomes.
 
 impl super::super::cycle::Dispatcher {
-    pub(super) fn stop(
+    pub(crate) fn stop(
         &mut self,
         herdr: &kiln_adapter_herdr::HerdrClient,
         session_id: &kiln_types::ContentId,
@@ -27,9 +27,28 @@ impl super::super::cycle::Dispatcher {
             },
             now_ms,
         );
-        self.interrupt_agent_finalizer(herdr, &session, &attempt_key, now_ms)?;
-        self.close_workspace_finalizer(herdr, &session, &attempt_key, is_explicit_unknown, now_ms)?;
-        self.release_claims_finalizer(&session, &attempt_key, now_ms)?;
+        let repository = attempt.as_ref().and_then(|att| {
+            self.store
+                .work()
+                .ok()
+                .and_then(|ledger| ledger.get(&att.work_identity).map(|w| w.repository.clone()))
+        });
+        let interrupt_res = self.interrupt_agent_finalizer(herdr, &session, &attempt_key, now_ms);
+        let close_res = self.close_workspace_finalizer(
+            herdr,
+            &session,
+            &attempt_key,
+            repository.as_deref(),
+            is_explicit_unknown,
+            now_ms,
+        );
+        // NEVER let a failed interrupt or close_workspace (e.g., rebooted or unreachable
+        // worker host) short-circuit release_claims_finalizer and lock Kiln claims for 4h!
+        // HerdrPaneClosed / WorktreePruned stay pending for retry while claims release cleanly.
+        let release_res = self.release_claims_finalizer(&session, &attempt_key, now_ms);
+        interrupt_res?;
+        close_res?;
+        release_res?;
         self.reconcile_unknown_attempt(attempt.as_ref(), &session)?;
         crate::log::info(
             "dispatch.stopped",
@@ -75,24 +94,30 @@ impl super::super::cycle::Dispatcher {
         herdr: &kiln_adapter_herdr::HerdrClient,
         session: &kiln_fleet_core::FleetSession,
         attempt_key: &str,
+        repository: Option<&str>,
         is_explicit_unknown: bool,
         now_ms: u64,
     ) -> Result<(), String> {
         if let Some(workspace) = &session.workspace {
-            let target =
-                if workspace.herdr_workspace == kiln_adapter_herdr::HC_DEFAULT_WORKSPACE_ID {
-                    if !workspace.pane.is_empty() {
-                        workspace.pane.as_str()
-                    } else {
-                        session
-                            .agent_name
-                            .as_deref()
-                            .unwrap_or(&workspace.herdr_workspace)
-                    }
+            let target = if workspace.herdr_workspace == kiln_adapter_herdr::HC_DEFAULT_WORKSPACE_ID
+            {
+                if !workspace.pane.is_empty() {
+                    workspace.pane.as_str()
                 } else {
-                    workspace.herdr_workspace.as_str()
-                };
-            let closure = herdr.close_workspace(&session.machine, target);
+                    session
+                        .agent_name
+                        .as_deref()
+                        .unwrap_or(&workspace.herdr_workspace)
+                }
+            } else {
+                workspace.herdr_workspace.as_str()
+            };
+            let closure = herdr.close_workspace_with_worktree(
+                &session.machine,
+                target,
+                Some(&workspace.path),
+                repository,
+            );
             let close_result = if is_explicit_unknown {
                 verify_explicit_closure(herdr, session, closure)
             } else {
@@ -187,19 +212,20 @@ impl super::super::cycle::Dispatcher {
             .replicate_dispatch_op::<kiln_fleet_core::ClaimOutcome>(&op, now_ms)?
         {
             Some(outcome) => outcome,
-            None => self
-                .store
-                .fleet_claim(
-                    kiln_fleet_core::ClaimCommand::Release {
-                        identity,
-                        fence,
-                        note: stop_note.to_owned(),
-                    },
-                    now_ms,
-                    &config.machine,
-                    &[],
-                )?
-                .0,
+            None => {
+                self.store
+                    .fleet_claim(
+                        kiln_fleet_core::ClaimCommand::Release {
+                            identity,
+                            fence,
+                            note: stop_note.to_owned(),
+                        },
+                        now_ms,
+                        &config.machine,
+                        &[],
+                    )?
+                    .0
+            }
         };
         if let kiln_fleet_core::ClaimOutcome::Released(ref claim) = outcome
             && let Some(issue_identifier) = self

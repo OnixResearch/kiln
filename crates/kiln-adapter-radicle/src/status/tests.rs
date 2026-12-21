@@ -56,7 +56,7 @@ pub(crate) fn fixture_profile_inputs(
 
 fn profile() -> RadicleStatusProfile {
     let (rids, node, decl, exec) = fixture_profile_inputs(ALLOWED_RID, FIXTURE_SECRET);
-    RadicleStatusProfile::pinned(rids, node, decl, exec)
+    RadicleStatusProfile::pinned(rids, node, decl, exec).unwrap_or_else(|_| unreachable!())
 }
 
 fn plan(repository: &str) -> StatusPlan {

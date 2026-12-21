@@ -31,6 +31,9 @@ pub(super) fn run_autonomous_reconcile_step(
     now_ms: u64,
     foreign_claims: &[kiln_fleet_core::ForeignClaim],
 ) {
+    if service.cluster().is_some() && !service.is_commit_authority() {
+        return;
+    }
     let state = match store.fleet_state() {
         Ok(state) => state,
         Err(error) => {
@@ -58,7 +61,8 @@ pub(super) fn run_autonomous_reconcile_step(
         reconciler.finalizer_policy(),
         now_ms,
     );
-    let exec_report = reconciler.execute_plans(
+    let exec_report = reconciler.execute_plans_with_service(
+        Some(service),
         store,
         crate::reconcile_exec::ReconcilePlanBatch {
             expected_rv: head_rv,

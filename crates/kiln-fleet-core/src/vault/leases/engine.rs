@@ -96,9 +96,7 @@ pub fn decide(
         | super::ClaimCommand::Widen { .. }
         | super::ClaimCommand::Narrow { .. }
         | super::ClaimCommand::Sweep
-        | super::ClaimCommand::MirrorObserved { .. }) => {
-            decide_lifecycle(registry, other, context)
-        }
+        | super::ClaimCommand::MirrorObserved { .. }) => decide_lifecycle(registry, other, context),
     }
 }
 
@@ -141,6 +139,8 @@ fn decide_lifecycle(
                 fence,
                 new_scope,
                 lease_ms,
+                force_whole: false,
+                whole_reason: None,
             },
             context,
         ),

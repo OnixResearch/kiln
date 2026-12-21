@@ -1039,16 +1039,17 @@ impl AdmissionLedger {
                 .get(id)
                 .is_some_and(|item| valid_campaigns.contains(&item.campaign))
         });
-        eligible.sort_by(|a, b| {
-            let a = self.items.get(a).unwrap_or_else(|| unreachable!());
-            let b = self.items.get(b).unwrap_or_else(|| unreachable!());
-            ranked
+        eligible.sort_by(|a, b| match (self.items.get(a), self.items.get(b)) {
+            (Some(a), Some(b)) => ranked
                 .iter()
                 .position(|c| c == &a.campaign)
                 .cmp(&ranked.iter().position(|c| c == &b.campaign))
                 .then(b.priority.cmp(&a.priority))
                 .then(a.order.cmp(&b.order))
-                .then(a.work_version.cmp(&b.work_version))
+                .then(a.work_version.cmp(&b.work_version)),
+            (Some(_), None) => core::cmp::Ordering::Less,
+            (None, Some(_)) => core::cmp::Ordering::Greater,
+            (None, None) => a.cmp(b),
         });
         for id in eligible {
             let item = self

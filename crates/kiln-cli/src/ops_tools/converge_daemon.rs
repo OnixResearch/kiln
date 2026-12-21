@@ -2071,8 +2071,8 @@ fn create_symlink_atomic(
                 OsString::from(&tmp_str),
             ],
             current_dir: PathBuf::from("/"),
-            environment_mode: EnvironmentMode::Inherit,
-            environment: Vec::new(),
+            environment_mode: EnvironmentMode::Clear,
+            environment: pinned_tool_environment(),
             input: Input::Null,
         },
         limits,
@@ -2647,8 +2647,8 @@ impl SystemConvergeHostPort {
                 program,
                 args: args.iter().map(OsString::from).collect(),
                 current_dir: PathBuf::from("/"),
-                environment_mode: EnvironmentMode::Inherit,
-                environment: Vec::new(),
+                environment_mode: EnvironmentMode::Clear,
+                environment: pinned_tool_environment(),
                 input: Input::Null,
             },
             limits,
@@ -3380,14 +3380,33 @@ impl ConvergeHostPort for SystemConvergeHostPort {
     }
 }
 
+const PINNED_SYSTEM_BIN_DIRS: &[&str] = &["/run/current-system/sw/bin", "/usr/bin", "/bin"];
+const PINNED_SYSTEM_PATH_ENV: &str = "/run/current-system/sw/bin:/usr/bin:/bin";
+
+fn pinned_tool_environment() -> Vec<(OsString, OsString)> {
+    vec![
+        (
+            OsString::from("PATH"),
+            OsString::from(PINNED_SYSTEM_PATH_ENV),
+        ),
+        (OsString::from("LC_ALL"), OsString::from("C")),
+    ]
+}
+
 fn resolve_executable_path(program: &str) -> Option<PathBuf> {
+    if program.is_empty() || program.contains('\0') {
+        return None;
+    }
     let direct = Path::new(program);
     if direct.is_absolute() {
         return direct.is_file().then(|| direct.to_owned());
     }
-    let path_env = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_env) {
-        let candidate = dir.join(program);
+    // Reject relative paths containing path separators (e.g. `./systemctl`, `../bin/ln`).
+    if program.contains('/') || program.contains('\\') || program == "." || program == ".." {
+        return None;
+    }
+    for dir in PINNED_SYSTEM_BIN_DIRS {
+        let candidate = Path::new(dir).join(program);
         if candidate.is_file() {
             return Some(candidate);
         }
@@ -4001,6 +4020,7 @@ mod tests {
         let mut obj = serde_json::json!({
             "schema": "onix.verify-host-boot-login.v1",
             "host": host,
+            "generation_store_path": TARGET_GEN_PATH,
             "generation_blake3": gen_blake3,
             "gates": {
                 "gate_1_kernel_boot": true,
@@ -6378,5 +6398,29 @@ fn main() {{
             .is_err()
         );
         Ok(())
+    }
+
+    #[test]
+    fn resolve_executable_path_pins_system_dirs_and_rejects_relative_or_unpinned_names() {
+        assert!(resolve_executable_path("").is_none());
+        assert!(resolve_executable_path("./ln").is_none());
+        assert!(resolve_executable_path("../bin/ln").is_none());
+        assert!(resolve_executable_path("ln\0evil").is_none());
+        assert!(resolve_executable_path("nonexistent-ambient-path-hijack-tool-9999").is_none());
+        if let Some(resolved) = resolve_executable_path("ln") {
+            let parent = resolved
+                .parent()
+                .and_then(|p| p.to_str())
+                .unwrap_or_default();
+            assert!(
+                PINNED_SYSTEM_BIN_DIRS.contains(&parent),
+                "resolved tool must live under PINNED_SYSTEM_BIN_DIRS, got {}",
+                resolved.display()
+            );
+        }
+        let env = pinned_tool_environment();
+        assert!(env.iter().any(|(k, v)| {
+            k == &OsString::from("PATH") && v == &OsString::from(PINNED_SYSTEM_PATH_ENV)
+        }));
     }
 }

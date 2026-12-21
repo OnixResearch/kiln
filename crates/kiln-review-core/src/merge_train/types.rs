@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::batch_id::BatchId;
 use super::commutativity::{CommutativityProof, TransformDerivationRef};
 use super::conflict::ConflictLocation;
+use super::vein_gate::{ProofCertVerificationBindings, VeinMergeTrainGateInput};
 
 /// One admitted pull request waiting in or being tested by the merge train.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -190,6 +191,22 @@ pub enum MergeTrainCommand {
     },
     RecordCommutativityProof {
         proof: CommutativityProof,
+    },
+    /// Enqueue a PR with proof-carrying Vein / Octet / Kamacite gate evidence that is
+    /// evaluated fail-closed inside [`super::state::MergeTrainState::apply`].
+    EnqueueWithVeinGate {
+        pr_number: u64,
+        repository: String,
+        target_branch: String,
+        head_sha: String,
+        change_id: Option<String>,
+        author: String,
+        reviewed: bool,
+        last_green_ms: Option<u64>,
+        enqueued_at_ms: u64,
+        vein_gate_input: VeinMergeTrainGateInput,
+        #[serde(default)]
+        vein_gate_bindings: ProofCertVerificationBindings,
     },
 }
 

@@ -112,6 +112,17 @@ fn build_cairn_agent_command_allowlists_agents_and_is_injection_free() -> Result
             argv.last()
                 .is_some_and(|p| p.contains(".cairn/changes/add-feature/proposal.md"))
         );
+        let script = argv.get(3).map(String::as_str).unwrap_or("");
+        assert!(
+            !script.contains("cd \"$1\""),
+            "slurm agent script must NEVER fall back to canonical checkout `cd \"$1\"`: {script}"
+        );
+        assert!(
+            script.contains("CARGO_TARGET_DIR=")
+                && script.contains("CARGO_INCREMENTAL=0")
+                && script.contains("trap "),
+            "slurm agent script must isolate CARGO_TARGET_DIR + CARGO_INCREMENTAL=0 + cleanup trap: {script}"
+        );
     }
 
     for bad in ["bash", "rm -rf /", "", "python3", "omp; id"] {

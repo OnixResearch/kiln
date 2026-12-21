@@ -188,39 +188,68 @@ pub(in super::super) fn has_blocking_waiter(
 pub(in super::super) fn sweep_waiters(
     next: &mut super::FleetClaimRegistry,
     now_ms: u64,
-) -> alloc::vec::Vec<super::ClaimEffect> {
+) -> crate::types::CoreResult<alloc::vec::Vec<super::ClaimEffect>> {
     let mut effects = alloc::vec::Vec::with_capacity(next.waiters.len());
     let mut remaining = alloc::vec::Vec::with_capacity(next.waiters.len());
     let existing = core::mem::take(&mut next.waiters);
     for waiter in existing {
-        let Some(claim) = next.claims.get_mut(&waiter.claim_identity) else {
+        let Some(live_and_whole) = next
+            .claims
+            .get(&waiter.claim_identity)
+            .filter(|claim| claim.is_live(now_ms))
+            .map(|claim| claim.scope.is_whole_repo())
+        else {
             continue;
         };
-        if !claim.is_live(now_ms) {
-            continue;
-        }
-        if now_ms >= waiter.auto_carve_at_ms && claim.scope.is_whole_repo() {
+        if now_ms >= waiter.auto_carve_at_ms && live_and_whole {
             if let crate::scope::ScopePath::Path(unit) = &waiter.requested_scope.path {
                 // Never auto-carve a unit the holder actively touched during the grace window.
-                if super::checks::is_path_protected_by(&claim.touched, unit) {
+                let protected_or_present = next.claims.get(&waiter.claim_identity).map(|claim| {
+                    (
+                        super::checks::is_path_protected_by(&claim.touched, unit),
+                        claim.carved_units.contains(unit),
+                    )
+                });
+                let Some((is_protected, already_carved)) = protected_or_present else {
+                    continue;
+                };
+                if is_protected {
                     continue;
                 }
-                if !claim.carved_units.contains(unit) {
-                    claim.carved_units.push(unit.clone());
+                let bumped_fence = if !already_carved {
+                    let new_fence = next.next_fence;
+                    next.next_fence = new_fence.checked_add(1).ok_or_else(|| {
+                        crate::support::refusal(
+                            "fleet_claim_fence",
+                            "next_fence",
+                            "fleet claim fences are exhausted",
+                        )
+                    })?;
+                    Some(new_fence)
+                } else {
+                    None
+                };
+                if let Some(claim) = next.claims.get_mut(&waiter.claim_identity) {
+                    if !already_carved {
+                        claim.carved_units.push(unit.clone());
+                    }
+                    if let Some(new_fence) = bumped_fence {
+                        claim.fence = new_fence;
+                    }
+                    effects.push(super::ClaimEffect::CarveNotice {
+                        claim_identity: claim.identity.clone(),
+                        holder: claim.holder.clone(),
+                        carved_units: alloc::vec![unit.clone()],
+                        requester: waiter.waiter,
+                    });
                 }
-                effects.push(super::ClaimEffect::CarveNotice {
-                    claim_identity: claim.identity.clone(),
-                    holder: claim.holder.clone(),
-                    carved_units: alloc::vec![unit.clone()],
-                    requester: waiter.waiter,
-                });
             }
             continue;
         }
         remaining.push(waiter);
     }
     next.waiters = remaining;
-    effects
+    Ok(effects)
 }
 
 fn waiter_identity(

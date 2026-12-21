@@ -382,19 +382,41 @@ fn chaos_regressions_widen_waiters_carve_protection_and_narrow_exclusion() {
         narrow_claim = renewed;
     }
     assert_eq!(narrow_claim.renew_count, 3);
+    // Unforced ClaimCommand::Widen targeting `.` must fail closed.
+    assert_eq!(
+        super::refused_code(
+            &reg_nr,
+            super::super::ClaimCommand::Widen {
+                identity: narrow_claim.identity.clone(),
+                fence: narrow_claim.fence,
+                new_scope: super::scope("OnixResearch/kiln ."),
+                lease_ms: super::super::MAX_WHOLE_REPO_LEASE_MS,
+            },
+            &super::context(super::NOW + 4_000, &[], &[]),
+        ),
+        "fleet_claim_whole_refused"
+    );
     let Ok((_, super::super::ClaimOutcome::Widened(promoted_whole), _)) = super::super::decide(
         &reg_nr,
-        super::super::ClaimCommand::Widen {
-            identity: narrow_claim.identity,
-            fence: narrow_claim.fence,
-            new_scope: super::scope("OnixResearch/kiln ."),
+        super::super::ClaimCommand::AcquireSet {
+            scopes: alloc::vec![super::scope("OnixResearch/kiln .")],
+            holder: holder.clone(),
+            purpose: "promote to whole".to_string(),
             lease_ms: super::super::MAX_WHOLE_REPO_LEASE_MS,
+            attempt: None,
+            force_whole: true,
+            whole_reason: Some("workspace refactor".to_string()),
+            pinned: alloc::vec::Vec::new(),
+            known_units: alloc::vec::Vec::new(),
+            holder_pid: None,
+            rex_block_id: None,
         },
         &super::context(super::NOW + 4_000, &[], &[]),
     ) else {
-        unreachable!("widen to whole should succeed");
+        unreachable!("explicit force_whole promotion should succeed");
     };
     assert!(promoted_whole.renew_count <= super::super::MAX_WHOLE_REPO_RENEWALS);
+    assert!(promoted_whole.fence > narrow_claim.fence);
 
     // 4. Sweep NEVER auto-carves an actively touched unit out from under the holder.
     let (reg_whole, whole) = grant_whole(&holder, alloc::vec::Vec::new());
@@ -454,12 +476,30 @@ fn chaos_regressions_widen_waiters_carve_protection_and_narrow_exclusion() {
         },
         &super::context(waiter_entry.auto_carve_at_ms + 1_000, &[], &[]),
     );
+    let carved_whole_fence = reg_carved
+        .claims
+        .get(&whole.identity)
+        .map_or(0, |c| c.fence);
+    assert!(carved_whole_fence > whole.fence);
     assert_eq!(
         super::refused_code(
             &reg_carved,
             super::super::ClaimCommand::ReportTouched {
                 identity: whole.identity.clone(),
                 fence: whole.fence,
+                files: alloc::vec!["crates/b/mod.rs".to_string()],
+                pinned: alloc::vec::Vec::new(),
+            },
+            &super::context(waiter_entry.auto_carve_at_ms + 2_000, &[], &[]),
+        ),
+        "fleet_claim_stale"
+    );
+    assert_eq!(
+        super::refused_code(
+            &reg_carved,
+            super::super::ClaimCommand::ReportTouched {
+                identity: whole.identity.clone(),
+                fence: carved_whole_fence,
                 files: alloc::vec!["crates/b/mod.rs".to_string()],
                 pinned: alloc::vec::Vec::new(),
             },
@@ -472,7 +512,7 @@ fn chaos_regressions_widen_waiters_carve_protection_and_narrow_exclusion() {
             &reg_carved,
             super::super::ClaimCommand::Narrow {
                 identity: whole.identity,
-                fence: whole.fence,
+                fence: carved_whole_fence,
                 new_scope: super::scope("OnixResearch/kiln crates/b"),
             },
             &super::context(waiter_entry.auto_carve_at_ms + 2_000, &[], &[]),

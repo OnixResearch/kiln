@@ -1414,3 +1414,100 @@ async fn irpc_quic_transport_reuses_pool_and_enforces_access_limit() {
     assert_eq!(effects.lock().executions, 1);
     let _ = IRPC_ALPN;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_workflow_stream_times_out_and_releases_concurrency_permit() {
+    let directory = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let mut worker_profile = profile(&directory.path().join("lattice.sock"), 11);
+    worker_profile.allowed_peers.insert(key(13).public());
+    worker_profile.transport.limits.maximum_connections = 1;
+    worker_profile.exchange_timeout_ms = 350;
+    let provider = Provider::start(&worker_profile, Reply::Normal);
+    let readiness = n0_watcher::Watchable::new(TransportReadiness::Starting);
+    let mut watcher = readiness.watch();
+
+    let worker_ep = bind_endpoint(&worker_profile, key(12))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let worker_addr = address(&worker_ep);
+    let (shutdown, receive) = oneshot::channel();
+    let worker_task = spawn(serve_worker_with_readiness(
+        worker_ep.clone(),
+        worker_profile,
+        readiness,
+        async {
+            let _ = receive.await;
+        },
+    ));
+    let _ready = timeout(BOUND, async {
+        loop {
+            let current = n0_watcher::Watcher::get(&mut watcher);
+            if !matches!(current, TransportReadiness::Starting) {
+                break current;
+            }
+            if n0_watcher::Watcher::updated(&mut watcher).await.is_err() {
+                break n0_watcher::Watcher::get(&mut watcher);
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| unreachable!());
+
+    let mut client1_profile = profile(&directory.path().join("proxy1.sock"), 12);
+    client1_profile.transport.limits.maximum_connections = 4;
+    client1_profile.exchange_timeout_ms = 1_500;
+    let client1_ep = bind_endpoint(&client1_profile, key(11))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let client1 = IrohClient::new(client1_ep.clone(), worker_addr.clone(), client1_profile)
+        .unwrap_or_else(|_| unreachable!());
+    let rpc1 = client1.rpc_client().unwrap_or_else(|_| unreachable!());
+
+    let mut client2_profile = profile(&directory.path().join("proxy2.sock"), 12);
+    client2_profile.transport.limits.maximum_connections = 4;
+    client2_profile.exchange_timeout_ms = 1_500;
+    let client2_ep = bind_endpoint(&client2_profile, key(13))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let client2 = IrohClient::new(client2_ep.clone(), worker_addr, client2_profile)
+        .unwrap_or_else(|_| unreachable!());
+    let rpc2 = client2.rpc_client().unwrap_or_else(|_| unreachable!());
+
+    // Peer 1 opens a stream holding the sole server concurrency permit, then goes completely idle.
+    let (_idle_tx, mut idle_rx) = rpc1
+        .open_stream(&command("observe"))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert!(matches!(
+        idle_rx.recv().await.unwrap_or_else(|_| unreachable!()),
+        Some(WorkflowStreamFrame::Response { .. })
+    ));
+
+    // Server must time out the idle stream receive and return Deadline (or close the idle
+    // connection with Transport if the subsequent accept-loop idle timeout races delivery),
+    // releasing its sole concurrency permit.
+    let idle_outcome = timeout(Duration::from_secs(2), idle_rx.recv())
+        .await
+        .expect("idle stream must time out within 2s");
+    assert!(
+        matches!(
+            idle_outcome,
+            Err(kiln_adapter_iroh::Error::Deadline | kiln_adapter_iroh::Error::Transport)
+        ),
+        "expected idle stream to terminate with Deadline or Transport, got {idle_outcome:?}"
+    );
+
+    // Peer 2's exchange succeeds immediately even while Peer 1 has not dropped `_idle_tx`!
+    let recovered = timeout(Duration::from_secs(2), rpc2.exchange(&command("recover")))
+        .await
+        .expect("peer 2 RPC must not stall after peer 1 idle stream timeout")
+        .expect("peer 2 exchange should succeed once permit is released");
+    assert_eq!(recovered, recovery().not_found_response);
+
+    client1_ep.close().await;
+    client2_ep.close().await;
+    let _ = shutdown.send(());
+    assert_eq!(worker_task.join().await, Ok(()));
+    worker_ep.close().await;
+    let _effects = provider.stop().await;
+}

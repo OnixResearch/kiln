@@ -15,3 +15,9 @@ r[derive.w4.wasm_commits] r[derive.w4.wasm_egglog_pijul] `kiln-adapter-lattice` 
 r[derive.w4.iroh_memo_cutoff] Lattice DAG runs dispatched by Kiln MUST share BLAKE3 node memoization over `/etc/kiln/mantle-cas-peers.json` and skip downstream nodes whenever an upstream output hash converges.
 
 r[derive.w4.barrier_free_frontier] Nodes reading immutable `mantle-vcs` `tree_id`s MUST schedule via `ImmutableTreeSnapshot(tree_id)` aliases so ready children launch immediately without waiting for unrelated wave siblings.
+
+#### Scenario: Convergent upstream hash skips downstream recomputation
+
+- GIVEN two Lattice DAG runs sharing `/etc/kiln/mantle-cas-peers.json`
+- WHEN an upstream node produces an identical BLAKE3 output hash
+- THEN downstream consumers hit memoized early cutoff and skip redundant execution

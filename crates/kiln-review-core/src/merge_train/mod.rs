@@ -16,6 +16,7 @@ mod bisect;
 mod commands;
 mod commutativity;
 mod conflict;
+mod ed25519_verify;
 mod error;
 mod events;
 pub mod mneme_guards;
@@ -62,11 +63,14 @@ pub use types::{
 };
 pub use vein_gate::{
     CompilerLabAuditBinding, DEFAULT_OCTET_SEAMS_DIFF_BASE, DriftConfidence, DriftRelation,
-    KAMACITE_VEIN_PROOF_CERT_RECEIPT_SCHEMA_V1, KamaciteVeinProofCertReceiptV1,
-    OctetSeamDriftReport, PROOF_CERT_TRIGGER_FILENAMES, ProofCertGateConfig, STRICT_LEAN_AXIOMS,
-    SemanticDriftObservation, VEIN_MERGE_TRAIN_GATE_DOMAIN_V1, VeinGateRejectionReason,
-    VeinMergeTrainGate, VeinMergeTrainGateInput, VeinMergeTrainGateVerdict,
-    evaluate_vein_merge_train_gate, parse_kamacite_receipt_json, parse_vein_drift_report_json,
+    KAMACITE_RECEIPT_SIGNATURE_DOMAIN_V1, KAMACITE_VEIN_PROOF_CERT_RECEIPT_SCHEMA_V1,
+    KamaciteVeinProofCertReceiptV1, OctetSeamDriftReport, PROOF_CERT_TRIGGER_FILENAMES,
+    ProofCertGateConfig, ProofCertReceiptSignatureV1, ProofCertVerificationBindings,
+    STRICT_LEAN_AXIOMS, SemanticDriftObservation, VEIN_MERGE_TRAIN_GATE_DOMAIN_V1,
+    VeinGateRejectionReason, VeinMergeTrainGate, VeinMergeTrainGateInput,
+    VeinMergeTrainGateVerdict, canonical_receipt_signing_payload, evaluate_vein_merge_train_gate,
+    evaluate_vein_merge_train_gate_with_bindings, parse_kamacite_receipt_json,
+    parse_kamacite_receipt_with_bindings_json, parse_vein_drift_report_json,
 };
 
 /// Schema version for serialized [`MergeTrainState`].

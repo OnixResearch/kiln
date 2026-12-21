@@ -9,8 +9,8 @@ use kiln_adapter_radicle::status::{
     RadicleStatusShell, ResolvedSigner, SecretSpecDeclaration, StatusDispatch, StatusOutcome,
     StatusPlan, StatusUnknownObservation, StatusWriteObservation,
 };
-use kiln_types::{ExternalRef, RunId};
 use kiln_provider_api::{PortFailure, PortResult};
+use kiln_types::{ExternalRef, RunId};
 use nonempty::NonEmpty;
 use onix_radicle_cob_git_store::GitCobStore;
 use radicle_cob::{TypeName, change::Storage as _};
@@ -58,6 +58,7 @@ fn profile(project_root: &Path, executable: &Path, provider: &str) -> RadicleSta
             version: PINNED_SECRETSPEC_VERSION.to_string(),
         },
     )
+    .unwrap_or_else(|_| unreachable!())
 }
 
 fn plan() -> StatusPlan {

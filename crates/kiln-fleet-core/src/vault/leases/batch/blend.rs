@@ -74,7 +74,16 @@ pub(super) fn widen_existing(
     let mut updated = merge_into_existing(registry, existing, delta, context.now_ms)?;
     let _ = apply_liveness_heartbeat(&mut updated, req, context.now_ms);
     let mut next = registry.clone();
-    let effects = super::trim::apply_carves(&mut next, carves, &req.holder);
+    let new_fence = next.next_fence;
+    next.next_fence = new_fence.checked_add(1).ok_or_else(|| {
+        crate::support::refusal(
+            "fleet_claim_fence",
+            "next_fence",
+            "fleet claim fences are exhausted",
+        )
+    })?;
+    updated.fence = new_fence;
+    let effects = super::trim::apply_carves(&mut next, carves, &req.holder)?;
     next.claims
         .insert(updated.identity.clone(), updated.clone());
     Ok((next, super::super::ClaimOutcome::Widened(updated), effects))

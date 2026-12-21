@@ -337,10 +337,16 @@ pub fn build_remediate_apply_contract(
     }
 
     let report = anomaly_to_remediation_report(anomaly, captured)?;
-    let fingerprint = compute_failure_fingerprint(&report)
-        .map_err(|diag| ReproRemediateError::RemediationPlanning { detail: diag.message })?;
-    let decision = plan_remediation(policy, &report, history, now_ms)
-        .map_err(|diag| ReproRemediateError::RemediationPlanning { detail: diag.message })?;
+    let fingerprint = compute_failure_fingerprint(&report).map_err(|diag| {
+        ReproRemediateError::RemediationPlanning {
+            detail: diag.message,
+        }
+    })?;
+    let decision = plan_remediation(policy, &report, history, now_ms).map_err(|diag| {
+        ReproRemediateError::RemediationPlanning {
+            detail: diag.message,
+        }
+    })?;
 
     match decision {
         RemediationDecision::Disabled => Ok(RemediationApplyOutcome::Disabled),
@@ -546,10 +552,7 @@ fn build_failure_trace(
             occurred_at_ms,
             ..
         } => {
-            let RolloutState::AbortedAndRolledBack {
-                failed_host, ..
-            } = state
-            else {
+            let RolloutState::AbortedAndRolledBack { failed_host, .. } = state else {
                 return Err(ReproRemediateError::NotAbortedAndRolledBack {
                     observed_state: format!("{state:?}"),
                 });
@@ -793,14 +796,9 @@ mod tests {
         assert_eq!(captured_a.repro_seed_env, REPRO_SEED_ENV);
 
         let policy = RemediationPolicy::default();
-        let outcome = build_remediate_apply_contract(
-            &captured_a,
-            &anomaly,
-            &policy,
-            &[],
-            1_750_000_001_000,
-        )
-        .map_err(|e| e.to_string())?;
+        let outcome =
+            build_remediate_apply_contract(&captured_a, &anomaly, &policy, &[], 1_750_000_001_000)
+                .map_err(|e| e.to_string())?;
 
         match outcome {
             RemediationApplyOutcome::Apply(contract) => {
@@ -856,14 +854,9 @@ mod tests {
         };
         let cap_eq =
             capture_and_verify_repro_trace(&equiv, &fleet_hosts()).map_err(|e| e.to_string())?;
-        let out_eq = build_remediate_apply_contract(
-            &cap_eq,
-            &equiv,
-            &policy,
-            &[],
-            1_750_000_201_000,
-        )
-        .map_err(|e| e.to_string())?;
+        let out_eq =
+            build_remediate_apply_contract(&cap_eq, &equiv, &policy, &[], 1_750_000_201_000)
+                .map_err(|e| e.to_string())?;
         assert!(matches!(out_eq, RemediationApplyOutcome::Apply(_)));
         Ok(())
     }

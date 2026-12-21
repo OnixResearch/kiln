@@ -10,9 +10,8 @@ use super::validation::{is_forbidden_main_branch, validate_ident};
 use super::vein_gate::ProofCertGateConfig;
 use super::{
     DEFAULT_BATCH_WAIT_MS, DEFAULT_GREEN_WINDOW_MS, DEFAULT_IDLE_FAST_FLUSH_MS,
-    DEFAULT_MAX_CONFLICT_ITERATIONS, DEFAULT_MAX_FIFO_SKIPS, DEFAULT_TARGET_BRANCH,
-    MAX_BATCH_SIZE, MAX_BATCH_SIZE_CEILING, MAX_FIFO_SKIPS_CEILING, MAX_IDLE_FAST_FLUSH_MS,
-    MAX_TRAIN_ENTRIES,
+    DEFAULT_MAX_CONFLICT_ITERATIONS, DEFAULT_MAX_FIFO_SKIPS, DEFAULT_TARGET_BRANCH, MAX_BATCH_SIZE,
+    MAX_BATCH_SIZE_CEILING, MAX_FIFO_SKIPS_CEILING, MAX_IDLE_FAST_FLUSH_MS, MAX_TRAIN_ENTRIES,
 };
 
 /// Strategy used to group queued pull requests into speculative CI batches.
@@ -104,9 +103,7 @@ impl MergeTrainPolicy {
     /// returns `min(idle_fast_flush_ms, batch_wait_ms)`; otherwise returns `batch_wait_ms`.
     #[must_use]
     pub const fn effective_wait_ms(&self, is_train_idle_and_green: bool) -> u64 {
-        if is_train_idle_and_green
-            && let Some(fast_ms) = self.idle_fast_flush_ms
-        {
+        if is_train_idle_and_green && let Some(fast_ms) = self.idle_fast_flush_ms {
             if fast_ms < self.batch_wait_ms {
                 fast_ms
             } else {

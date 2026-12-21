@@ -167,7 +167,12 @@ pub fn evaluate_batch_commutativity(
 
     let early_cutoff_count = entries
         .iter()
-        .filter(|entry| entry.derivation.as_ref().is_some_and(|d| d.early_cutoff_hit))
+        .filter(|entry| {
+            entry
+                .derivation
+                .as_ref()
+                .is_some_and(|d| d.early_cutoff_hit)
+        })
         .count();
 
     BatchCommutativityVerdict::CommutativeParallelBatch {

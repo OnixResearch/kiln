@@ -39,14 +39,13 @@ const REQUIRED_NON_CLAIMS: [&str; 7] = [
 pub struct RadicleJobProfile(RadicleStatusProfile);
 
 impl RadicleJobProfile {
-    #[must_use]
     pub fn pinned(
         allowed_rids: BTreeSet<String>,
         signer_identity: ExternalRef,
         signer: SecretSpecDeclaration,
         executable: PinnedSecretSpecExecutable,
-    ) -> Self {
-        Self(RadicleStatusProfile::pinned_for(
+    ) -> kiln_types::CoreResult<Self> {
+        Ok(Self(RadicleStatusProfile::pinned_for(
             PINNED_JOB_PROFILE_ID,
             JOB_TYPE_NAME,
             &REQUIRED_NON_CLAIMS,
@@ -54,7 +53,7 @@ impl RadicleJobProfile {
             signer_identity,
             signer,
             executable,
-        ))
+        )?))
     }
 
     pub fn admit(&self) -> PortResult<BTreeSet<String>> {

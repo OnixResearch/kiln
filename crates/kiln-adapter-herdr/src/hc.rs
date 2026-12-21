@@ -115,6 +115,57 @@ pub fn hc_run_args(
     args
 }
 
+/// Validate one `(key, value)` environment variable pair passed into a booted agent.
+///
+/// # Errors
+/// Returns `FailureClass::Rejected` if the key is not a valid ASCII identifier
+/// or the value contains NUL/control characters or exceeds bounds.
+pub fn validate_agent_env_entry(key: &str, value: &str) -> Result<(), HerdrFailure> {
+    const MAX_ENV_KEY_BYTES: usize = 128;
+    const MAX_ENV_VALUE_BYTES: usize = 1_024;
+    let valid_key = !key.is_empty()
+        && key.len() <= MAX_ENV_KEY_BYTES
+        && key
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !valid_key {
+        return Err(HerdrFailure::rejected("agent environment key is invalid"));
+    }
+    if value.len() > MAX_ENV_VALUE_BYTES || value.chars().any(char::is_control) {
+        return Err(HerdrFailure::rejected("agent environment value is invalid"));
+    }
+    Ok(())
+}
+
+/// Build `hc run --bg [--on <alias>] --cwd <path> --name <agent_name> -- [env K=V ...] <cmd> <args...>`
+/// arguments. When `extra_env` is empty, returns the exact same argv as [`hc_run_args`].
+///
+/// # Errors
+/// Returns `FailureClass::Rejected` when any environment key or value fails validation.
+pub fn hc_run_args_with_env(
+    machine: &HerdrMachine,
+    cwd: &str,
+    name: &str,
+    kind: AgentKind,
+    extra_args: &[String],
+    extra_env: &[(String, String)],
+) -> Result<Vec<String>, HerdrFailure> {
+    if extra_env.is_empty() {
+        return Ok(hc_run_args(machine, cwd, name, kind, extra_args));
+    }
+    let mut args = hc_run_prefix(machine, cwd, name);
+    args.push("env".to_owned());
+    for (key, value) in extra_env {
+        validate_agent_env_entry(key, value)?;
+        args.push(format!("{key}={value}"));
+    }
+    args.push(kind.as_str().to_owned());
+    args.extend(extra_args.iter().cloned());
+    Ok(args)
+}
+
 /// Build `hc run --bg [--on <alias>] --cwd <path> --name <agent_name> -- <cmd> <args...>` arguments,
 /// optionally wrapping the launched command in a hermetic `nix develop --command ...` dev shell.
 ///
@@ -237,6 +288,18 @@ pub fn hc_worktree_add_args(
         machine,
         &[
             "--", "git", "-C", checkout, "worktree", "add", "-B", branch, path, base,
+        ],
+    )
+}
+
+/// Build `hc exec [--on <alias>] -- git -C <checkout> worktree remove --force --force <path>` arguments.
+#[must_use]
+pub fn hc_worktree_remove_args(machine: &HerdrMachine, checkout: &str, path: &str) -> Vec<String> {
+    hc_machine_args(
+        &["exec"],
+        machine,
+        &[
+            "--", "git", "-C", checkout, "worktree", "remove", "--force", "--force", path,
         ],
     )
 }

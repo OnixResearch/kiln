@@ -3555,6 +3555,7 @@ name = "kiln-adapter-egglog"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "kiln-ci-core",
  "kiln-impl-core",
  "kiln-review-core",
  "kiln-types",
@@ -4565,8 +4566,10 @@ dependencies = [
  "kiln-impl-core",
  "kiln-implementer",
  "kiln-provider-api",
+ "kiln-review-core",
  "kiln-types",
  "kiln-web-service",
+ "molten-raft-core",
  "patchbay",
  "rusqlite",
  "serde",
@@ -5073,7 +5076,7 @@ dependencies = [
 [[package]]
 name = "molten-capability-authority-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=4084f01332e64932d80ce074b703e43f65ef73af#4084f01332e64932d80ce074b703e43f65ef73af"
+source = "git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0#765772f244e62ec885274e38a6f7d9229b82dfc0"
 dependencies = [
  "molten-core",
  "molten-preserves-core",
@@ -5082,7 +5085,7 @@ dependencies = [
 [[package]]
 name = "molten-coordination-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=4084f01332e64932d80ce074b703e43f65ef73af#4084f01332e64932d80ce074b703e43f65ef73af"
+source = "git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0#765772f244e62ec885274e38a6f7d9229b82dfc0"
 dependencies = [
  "molten-preserves-core",
 ]
@@ -5090,7 +5093,7 @@ dependencies = [
 [[package]]
 name = "molten-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=4084f01332e64932d80ce074b703e43f65ef73af#4084f01332e64932d80ce074b703e43f65ef73af"
+source = "git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0#765772f244e62ec885274e38a6f7d9229b82dfc0"
 dependencies = [
  "artifact-auth-core",
  "artifact-binding-core",
@@ -5105,7 +5108,7 @@ dependencies = [
 [[package]]
 name = "molten-dataspace-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=4084f01332e64932d80ce074b703e43f65ef73af#4084f01332e64932d80ce074b703e43f65ef73af"
+source = "git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0#765772f244e62ec885274e38a6f7d9229b82dfc0"
 dependencies = [
  "molten-preserves-core",
  "molten-runtime-admission-core",
@@ -5115,7 +5118,7 @@ dependencies = [
 [[package]]
 name = "molten-job-dag-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=4084f01332e64932d80ce074b703e43f65ef73af#4084f01332e64932d80ce074b703e43f65ef73af"
+source = "git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0#765772f244e62ec885274e38a6f7d9229b82dfc0"
 dependencies = [
  "molten-preserves-core",
 ]
@@ -5123,7 +5126,7 @@ dependencies = [
 [[package]]
 name = "molten-preserves-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=4084f01332e64932d80ce074b703e43f65ef73af#4084f01332e64932d80ce074b703e43f65ef73af"
+source = "git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0#765772f244e62ec885274e38a6f7d9229b82dfc0"
 dependencies = [
  "blake3",
 ]
@@ -5131,7 +5134,7 @@ dependencies = [
 [[package]]
 name = "molten-raft-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=4084f01332e64932d80ce074b703e43f65ef73af#4084f01332e64932d80ce074b703e43f65ef73af"
+source = "git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0#765772f244e62ec885274e38a6f7d9229b82dfc0"
 dependencies = [
  "molten-core",
 ]
@@ -5139,7 +5142,7 @@ dependencies = [
 [[package]]
 name = "molten-raft-runtime"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=4084f01332e64932d80ce074b703e43f65ef73af#4084f01332e64932d80ce074b703e43f65ef73af"
+source = "git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0#765772f244e62ec885274e38a6f7d9229b82dfc0"
 dependencies = [
  "blake3",
  "iroh",
@@ -5155,7 +5158,7 @@ dependencies = [
 [[package]]
 name = "molten-runtime-admission-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=4084f01332e64932d80ce074b703e43f65ef73af#4084f01332e64932d80ce074b703e43f65ef73af"
+source = "git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0#765772f244e62ec885274e38a6f7d9229b82dfc0"
 
 [[package]]
 name = "multibase"
@@ -5857,6 +5860,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

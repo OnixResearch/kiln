@@ -9,7 +9,7 @@ use iroh::{EndpointId, SecretKey};
 use onix_fleet_wire_core::{decode_hex_32_lower, encode_hex_lower, parse_ed25519_public_key_hex};
 use serde::Deserialize;
 
-use crate::host::{write_atomic_new_symlink_safe, write_atomic_symlink_safe};
+use crate::host::{write_atomic_new_secret_symlink_safe, write_atomic_secret_symlink_safe};
 use crate::protocol::{
     FORBIDDEN_RESCUE_HTTP_PORT, MAX_ALLOWLIST_FILE_BYTES, MAX_ALLOWLIST_PEERS,
     RESCUE_ALLOWLIST_V1_SCHEMA, RESCUE_ALPN_STR, RESCUE_TRANSPORT_POLICY_IROH_ONLY, RescueError,
@@ -195,7 +195,8 @@ pub fn parse_secret_key_bytes(raw: &[u8]) -> Result<SecretKey, RescueError> {
         let bytes: [u8; 32] = raw.try_into().map_err(|_| RescueError::InvalidSecretKey {
             reason: "secret key byte length conversion failed".to_owned(),
         })?;
-        return Ok(SecretKey::from_bytes(&bytes));
+        let key_bytes = zeroize::Zeroizing::new(bytes);
+        return Ok(SecretKey::from_bytes(&key_bytes));
     }
     let text = std::str::from_utf8(raw).map_err(|_| RescueError::InvalidSecretKey {
         reason: "secret key must be 32 raw bytes or canonical lowercase 64-hex".to_owned(),
@@ -206,7 +207,8 @@ pub fn parse_secret_key_bytes(raw: &[u8]) -> Result<SecretKey, RescueError> {
             reason: "secret key must be 32 raw bytes or canonical lowercase 64-hex".to_owned(),
         });
     };
-    Ok(SecretKey::from_bytes(&bytes))
+    let key_bytes = zeroize::Zeroizing::new(bytes);
+    Ok(SecretKey::from_bytes(&key_bytes))
 }
 
 /// Load an Iroh Ed25519 secret key from disk symlink-safely and boundedly.
@@ -215,12 +217,12 @@ pub fn parse_secret_key_bytes(raw: &[u8]) -> Result<SecretKey, RescueError> {
 /// Returns [`RescueError`] if the path is a symlink, non-regular, oversized, unreadable,
 /// or malformed.
 pub fn load_secret_key_from_file(path: &Path) -> Result<SecretKey, RescueError> {
-    let raw = read_regular_bytes_bounded(path, MAX_SECRET_KEY_FILE_BYTES)?;
-    parse_secret_key_bytes(&raw)
+    let raw = zeroize::Zeroizing::new(read_regular_bytes_bounded(path, MAX_SECRET_KEY_FILE_BYTES)?);
+    parse_secret_key_bytes(raw.as_slice())
 }
 
-/// Generate a fresh Ed25519 Iroh secret key via OS CSPRNG and persist it atomically as
-/// canonical lowercase 64-hex (plus trailing newline) to `path`.
+/// Generate a fresh Ed25519 Iroh secret key via OS CSPRNG and persist it atomically with
+/// owner-only `0o600` permissions as canonical lowercase 64-hex (plus trailing newline) to `path`.
 ///
 /// Refuses symlinks and non-regular paths (even when `force` is `true`) and refuses to
 /// overwrite an existing file unless `force` is `true`. Returns only the derived public
@@ -260,12 +262,14 @@ pub fn generate_and_write_secret_key(path: &Path, force: bool) -> Result<Endpoin
 
     let secret_key = SecretKey::generate();
     let endpoint_id = secret_key.public();
-    let payload = format!("{}\n", encode_hex_lower(&secret_key.to_bytes()));
+    let raw_key_bytes = zeroize::Zeroizing::new(secret_key.to_bytes());
+    let hex_encoded = zeroize::Zeroizing::new(encode_hex_lower(raw_key_bytes.as_slice()));
+    let payload = zeroize::Zeroizing::new(format!("{}\n", hex_encoded.as_str()));
 
     if force {
-        write_atomic_symlink_safe(path, payload.as_bytes())?;
+        write_atomic_secret_symlink_safe(path, payload.as_bytes())?;
     } else {
-        write_atomic_new_symlink_safe(path, payload.as_bytes())?;
+        write_atomic_new_secret_symlink_safe(path, payload.as_bytes())?;
     }
     Ok(endpoint_id)
 }
@@ -575,6 +579,22 @@ mod tests {
         let key_path = dir.0.join("state").join("iroh-secret.key");
 
         let endpoint_id = generate_and_write_secret_key(&key_path, false)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&key_path)
+                .map_err(|err| RescueError::Io {
+                    path: key_path.display().to_string(),
+                    detail: err.to_string(),
+                })?
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "secret key must be written with 0o600 permissions"
+            );
+        }
         let loaded = load_secret_key_from_file(&key_path)?;
         assert_eq!(loaded.public(), endpoint_id);
         let raw_text = fs::read_to_string(&key_path).map_err(|err| RescueError::Io {
@@ -591,8 +611,24 @@ mod tests {
         ));
         assert_eq!(load_secret_key_from_file(&key_path)?.public(), endpoint_id);
 
-        // Overwrites atomically when --force is true and still round-trips cleanly.
+        // Overwrites atomically when --force is true and still enforces 0o600 permissions.
         let rotated_id = generate_and_write_secret_key(&key_path, true)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&key_path)
+                .map_err(|err| RescueError::Io {
+                    path: key_path.display().to_string(),
+                    detail: err.to_string(),
+                })?
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "rotated secret key must preserve 0o600 permissions"
+            );
+        }
         let reloaded = load_secret_key_from_file(&key_path)?;
         assert_eq!(reloaded.public(), rotated_id);
         assert_ne!(rotated_id, endpoint_id);

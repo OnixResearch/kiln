@@ -9,3 +9,8 @@ Integrates Wave 11's proof-carrying semantic early cutoff across `noble` (`Noble
 - Register `derive-world-proof-cutoff-continuum` in Kiln's `derive-world` Cairn DAG linked onto `derive-world-noble-proof-commits`, `derive-world-vein-convergence`, `derive-world-mantle-hyperstore`, and `derive-world-chaoscontrol-hypervisor`.
 - Add 9-node typed Lattice workflow `workflows/derive-world-wave11-proof-cutoff.ncl` gated on `SEMANTIC_CUTOFF_PROOF=PASS`.
 - Upstream peer change: `OnixResearch/kamacite/.cairn/changes/derive-world-proof-cutoff-continuum`.
+
+## Impact
+
+- **Repos**: `OnixResearch/kiln`, `OnixResearch/kamacite`, `OnixResearch/octet`, `brittonr/vermilion`.
+- **Workflow Gate**: Validated by `workflows/derive-world-wave11-proof-cutoff.ncl`.

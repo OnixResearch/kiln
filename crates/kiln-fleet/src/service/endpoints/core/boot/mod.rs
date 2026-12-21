@@ -16,11 +16,31 @@ impl crate::gateway::core::Service {
     /// Build the service from a validated configuration with an explicit SQLite
     /// WAL journal mode selection.
     ///
+    /// When the current process was started as a non-bootstrap cluster follower
+    /// (`--cluster-node-id` without `--cluster-bootstrap`), initial static
+    /// scheduling rows (`disruption_budgets`, `taints`) are NOT pre-seeded into
+    /// local SQLite so Raft genesis follower startup never fails on pre-existing
+    /// local state.
+    ///
     /// # Errors
     /// Returns the enrollment or swarm diagnostic.
     pub fn new_with_wal(
         config: crate::config::FleetConfig,
         is_wal_mode: bool,
+    ) -> Result<Self, String> {
+        let seed_initial_state = seed::should_seed_from_process_args();
+        Self::new_with_wal_and_seed(config, is_wal_mode, seed_initial_state)
+    }
+
+    /// Build the service from a validated configuration with explicit WAL and
+    /// initial static scheduling-state seeding controls.
+    ///
+    /// # Errors
+    /// Returns the enrollment or swarm diagnostic.
+    pub fn new_with_wal_and_seed(
+        config: crate::config::FleetConfig,
+        is_wal_mode: bool,
+        seed_initial_state: bool,
     ) -> Result<Self, String> {
         if let Some(console_url) = &config.console_url {
             crate::config::validate_console_url(console_url)?;
@@ -47,7 +67,9 @@ impl crate::gateway::core::Service {
         let merge_train = crate::merge_train::MergeTrainStore::open(&config.implementer.database)?;
         let projects = crate::projects::ProjectRegistry::load(&config, &store.enrollment)?;
         let hc_connections = crate::hc_connections::HcConnectionStore::load(&config)?;
-        seed::seed_initial_scheduling_state(&config, &store);
+        if seed_initial_state {
+            seed::seed_initial_scheduling_state(&config, &store);
+        }
         let (workload_identity_key_path, workload_issuer) = seed::build_workload_issuer(&config)?;
         let initial_live_policy = controls
             .snapshot()

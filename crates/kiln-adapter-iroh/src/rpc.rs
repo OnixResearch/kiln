@@ -375,25 +375,46 @@ impl ProtocolHandler for WorkflowIrpcProtocolHandler {
         let closed = connection.closed();
         tokio::pin!(closed);
         loop {
-            tokio::select! {
+            let permit = tokio::select! {
                 _ = &mut closed => break,
-                _ = tasks.join_next(), if !tasks.is_empty() => {}
-                incoming = read_request::<WorkflowRpcProtocol>(&connection) => {
-                    match incoming {
-                        Ok(Some(message)) => {
-                            let Ok(permit) = self.concurrency.clone().try_acquire_owned() else {
-                                reject_over_capacity(message).await;
-                                continue;
-                            };
-                            let profile = Arc::clone(&self.profile);
-                            let handler = Arc::clone(&self.handler);
-                            tasks.spawn(async move {
-                                let _permit = permit;
-                                dispatch_rpc_message(message, profile, handler).await;
-                            });
-                        }
-                        Ok(None) => break,
+                _ = tasks.join_next(), if !tasks.is_empty() => continue,
+                acquired = self.concurrency.clone().acquire_owned() => {
+                    match acquired {
+                        Ok(permit) => permit,
                         Err(_) => break,
+                    }
+                }
+            };
+            let incoming = tokio::select! {
+                _ = &mut closed => {
+                    drop(permit);
+                    break;
+                }
+                _ = tasks.join_next(), if !tasks.is_empty() => {
+                    drop(permit);
+                    continue;
+                }
+                req = timeout(deadline(&self.profile), read_request::<WorkflowRpcProtocol>(&connection)) => req,
+            };
+            match incoming {
+                Ok(Ok(Some(message))) => {
+                    let profile = Arc::clone(&self.profile);
+                    let handler = Arc::clone(&self.handler);
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        dispatch_rpc_message(message, profile, handler).await;
+                    });
+                }
+                Ok(Ok(None)) | Ok(Err(_)) => {
+                    drop(permit);
+                    break;
+                }
+                Err(_) => {
+                    // Idle connection timed out waiting for next request; release permit and close.
+                    drop(permit);
+                    if tasks.is_empty() {
+                        connection.close(0u32.into(), b"idle timeout");
+                        break;
                     }
                 }
             }
@@ -401,17 +422,6 @@ impl ProtocolHandler for WorkflowIrpcProtocolHandler {
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
         Ok(())
-    }
-}
-
-async fn reject_over_capacity(message: WorkflowRpcMessage) {
-    match message {
-        WorkflowRpcMessage::Exchange(WithChannels { tx, .. }) => {
-            let _ = tx.send(Err(Error::Transport)).await;
-        }
-        WorkflowRpcMessage::Stream(WithChannels { tx, .. }) => {
-            let _ = tx.send(Err(Error::Transport)).await;
-        }
     }
 }
 
@@ -479,7 +489,15 @@ async fn dispatch_rpc_message(
             {
                 return;
             }
-            while let Ok(Some(frame)) = rx.recv().await {
+            loop {
+                let frame = match timeout(deadline(&profile), rx.recv()).await {
+                    Ok(Ok(Some(frame))) => frame,
+                    Ok(Ok(None)) | Ok(Err(_)) => break,
+                    Err(_) => {
+                        let _ = tx.send(Err(Error::Deadline)).await;
+                        break;
+                    }
+                };
                 if let Err(err) = check_length(frame.payload_len(), &profile) {
                     let _ = tx.send(Err(err)).await;
                     break;

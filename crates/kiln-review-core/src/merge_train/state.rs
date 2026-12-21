@@ -11,8 +11,9 @@ use super::types::{
 };
 use super::validation::validate_ident;
 use super::vein_gate::{
-    ProofCertGateConfig, VeinMergeTrainGateInput, VeinMergeTrainGateVerdict,
-    evaluate_vein_merge_train_gate,
+    ProofCertGateConfig, ProofCertVerificationBindings, VeinMergeTrainGateInput,
+    VeinMergeTrainGateVerdict, evaluate_vein_merge_train_gate,
+    evaluate_vein_merge_train_gate_with_bindings,
 };
 use super::{DEFAULT_TARGET_BRANCH, MAX_RECENT_MERGE_TRAIN_EVENTS, MERGE_TRAIN_STATE_VERSION};
 
@@ -290,12 +291,22 @@ impl MergeTrainState {
     /// Evaluates the Vein / Octet / Kamacite proof-carrying admission gate using this
     /// train's configured `policy.vein_gate` (or the strict default if unset).
     #[must_use]
-    pub fn evaluate_vein_gate(
-        &self,
-        input: &VeinMergeTrainGateInput,
-    ) -> VeinMergeTrainGateVerdict {
+    pub fn evaluate_vein_gate(&self, input: &VeinMergeTrainGateInput) -> VeinMergeTrainGateVerdict {
         let default_cfg = ProofCertGateConfig::default_strict();
         let cfg = self.policy.vein_gate.as_ref().unwrap_or(&default_cfg);
         evaluate_vein_merge_train_gate(cfg, input)
+    }
+
+    /// Evaluates the Vein / Octet / Kamacite proof-carrying admission gate with cryptographic
+    /// content-hash, `head_sha`, and Ed25519 signature bindings.
+    #[must_use]
+    pub fn evaluate_vein_gate_with_bindings(
+        &self,
+        input: &VeinMergeTrainGateInput,
+        bindings: &ProofCertVerificationBindings,
+    ) -> VeinMergeTrainGateVerdict {
+        let default_cfg = ProofCertGateConfig::default_strict();
+        let cfg = self.policy.vein_gate.as_ref().unwrap_or(&default_cfg);
+        evaluate_vein_merge_train_gate_with_bindings(cfg, input, bindings)
     }
 }

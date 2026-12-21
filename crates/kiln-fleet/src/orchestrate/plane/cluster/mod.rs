@@ -58,6 +58,7 @@ use fence::{
     ClusterCommit, CommitAuthority, CommitIntent, CommitIntentSummary, CommitRecord, CommitRefusal,
     LeaderFence, VerifiedLeaderFence,
 };
+pub use molten_raft_core::model::MemberRole;
 pub use storage::{MAX_SNAPSHOT_IMAGE_BYTES, SnapshotImage, SnapshotPayloads};
 pub(crate) use wire::ClusterKey;
 
@@ -293,6 +294,10 @@ pub struct ClusterSettings {
     /// non-preferred leader transfers leadership to the preferred voter once it
     /// is healthy and caught up.
     pub preferred_leader: Option<String>,
+    /// Optional explicit Raft membership roles (`Voter`, `Learner`, `Witness`)
+    /// keyed by member node ID. Any configured member omitted from this map
+    /// defaults to [`MemberRole::Voter`].
+    pub member_roles: BTreeMap<String, MemberRole>,
     /// An already-bound peer listener (tests bind port 0 up front).
     listener: Option<TcpListener>,
 }
@@ -362,6 +367,7 @@ impl ClusterSettings {
             max_snapshot_bytes: MAX_SNAPSHOT_IMAGE_BYTES,
             bootstrap: false,
             preferred_leader: None,
+            member_roles: BTreeMap::new(),
             listener: None,
         }
     }
@@ -469,12 +475,63 @@ impl ClusterSettings {
         self
     }
 
-    /// The full voter set in canonical (sorted) order, identical on every peer.
+    /// Assign an explicit [`MemberRole`] (`Voter`, `Learner`, or `Witness`) to `node_id`.
+    #[must_use]
+    pub fn with_member_role(mut self, node_id: impl Into<String>, role: MemberRole) -> Self {
+        self.member_roles.insert(node_id.into(), role);
+        self
+    }
+
+    /// Replace the explicit member role map (`Voter`, `Learner`, `Witness`).
+    #[must_use]
+    pub fn with_member_roles(mut self, member_roles: BTreeMap<String, MemberRole>) -> Self {
+        self.member_roles = member_roles;
+        self
+    }
+
+    /// Effective [`MemberRole`] of `node_id` (defaults to [`MemberRole::Voter`]).
+    #[must_use]
+    pub fn role_of(&self, node_id: &str) -> MemberRole {
+        self.member_roles
+            .get(node_id)
+            .copied()
+            .unwrap_or(MemberRole::Voter)
+    }
+
+    /// All configured member IDs in canonical (sorted) order.
+    #[must_use]
+    pub fn all_members(&self) -> Vec<String> {
+        let mut members: BTreeSet<String> = self.peers.keys().cloned().collect();
+        members.insert(self.node_id.clone());
+        members.into_iter().collect()
+    }
+
+    /// The quorum-counting voting cohort (`Voter` + `Witness`) in canonical
+    /// (sorted) order, identical on every peer.
     #[must_use]
     pub fn voters(&self) -> Vec<String> {
-        let mut voters: BTreeSet<String> = self.peers.keys().cloned().collect();
-        voters.insert(self.node_id.clone());
-        voters.into_iter().collect()
+        self.all_members()
+            .into_iter()
+            .filter(|id| self.role_of(id).counts_for_quorum())
+            .collect()
+    }
+
+    /// Non-voting [`MemberRole::Learner`] hosts in canonical (sorted) order.
+    #[must_use]
+    pub fn learners(&self) -> Vec<String> {
+        self.all_members()
+            .into_iter()
+            .filter(|id| self.role_of(id) == MemberRole::Learner)
+            .collect()
+    }
+
+    /// Lightweight voting [`MemberRole::Witness`] tiebreakers in canonical (sorted) order.
+    #[must_use]
+    pub fn witnesses(&self) -> Vec<String> {
+        self.all_members()
+            .into_iter()
+            .filter(|id| self.role_of(id) == MemberRole::Witness)
+            .collect()
     }
 
     /// # Errors
@@ -497,10 +554,38 @@ impl ClusterSettings {
                 "--cluster-peer must not name the local node".to_owned(),
             ));
         }
-        let voters = self.peers.len().saturating_add(1);
-        if voters != 3 && voters != 5 {
+        for member_id in self.member_roles.keys() {
+            if member_id != &self.node_id && !self.peers.contains_key(member_id) {
+                return Err(RaftClusterError::InvalidConfig(format!(
+                    "member role target {member_id:?} is not a configured cluster member"
+                )));
+            }
+        }
+        let mut full_voters = 0usize;
+        let mut witnesses = 0usize;
+        let mut learners = 0usize;
+        for id in self.all_members() {
+            match self.role_of(&id) {
+                MemberRole::Voter => full_voters = full_voters.saturating_add(1),
+                MemberRole::Witness => witnesses = witnesses.saturating_add(1),
+                MemberRole::Learner => learners = learners.saturating_add(1),
+            }
+        }
+        if full_voters == 0 {
+            return Err(RaftClusterError::InvalidConfig(
+                "cluster requires at least one full Voter eligible to lead".to_owned(),
+            ));
+        }
+        let voting_total = full_voters.saturating_add(witnesses);
+        if voting_total != 3 && voting_total != 5 {
             return Err(RaftClusterError::InvalidConfig(format!(
-                "molten-raft-core requires 3 or 5 static voters, got {voters}"
+                "molten-raft-core requires 3 or 5 odd-parity voting members (voters + witnesses), got {voting_total} (voters={full_voters}, witnesses={witnesses}, learners={learners})"
+            )));
+        }
+        if learners > molten_raft_core::model::MAX_STATIC_LEARNERS {
+            return Err(RaftClusterError::InvalidConfig(format!(
+                "non-voting learner count {learners} exceeds static bound {}",
+                molten_raft_core::model::MAX_STATIC_LEARNERS
             )));
         }
         let distinct: BTreeSet<&SocketAddr> = self.peers.values().collect();
@@ -522,13 +607,18 @@ impl ClusterSettings {
                 "commit timeout must be positive".to_owned(),
             ));
         }
-        if let Some(preferred) = &self.preferred_leader
-            && preferred != &self.node_id
-            && !self.peers.contains_key(preferred)
-        {
-            return Err(RaftClusterError::InvalidConfig(format!(
-                "preferred leader {preferred:?} is not a configured cluster voter"
-            )));
+        if let Some(preferred) = &self.preferred_leader {
+            if preferred != &self.node_id && !self.peers.contains_key(preferred) {
+                return Err(RaftClusterError::InvalidConfig(format!(
+                    "preferred leader {preferred:?} is not a configured cluster voter"
+                )));
+            }
+            if !self.role_of(preferred).may_initiate_election() {
+                return Err(RaftClusterError::InvalidConfig(format!(
+                    "preferred leader {preferred:?} has role {:?} and cannot initiate elections",
+                    self.role_of(preferred)
+                )));
+            }
         }
         if self.snapshot_threshold_entries == 0
             || self.snapshot_threshold_entries >= molten_raft_core::model::MAX_REPLICA_LOG_ENTRIES

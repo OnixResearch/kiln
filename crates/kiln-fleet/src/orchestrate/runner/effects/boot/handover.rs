@@ -26,6 +26,11 @@ impl super::super::super::cycle::Dispatcher {
             created_boot_env = created_boot_env.with_mantle_env(mantle_env);
         }
         let boot_env_entries = super::agent_boot_env_entries(herdr.inventory(), &created_boot_env);
+        let agent_extra_env: Vec<(String, String)> = created_boot_env
+            .env_entries()
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
         crate::log::info(
             "dispatch.worktree_boot_env",
             serde_json::json!({
@@ -38,26 +43,37 @@ impl super::super::super::cycle::Dispatcher {
                 "env_count": boot_env_entries.len(),
             }),
         );
-        let started =
-            match herdr.start_agent(&spec.machine.label, &created.pane_id, &spec.name, spec.kind) {
-                Ok(started) => started,
-                Err(failure) => {
-                    if failure.class == kiln_adapter_herdr::FailureClass::Rejected
-                        && let Err(close_error) =
-                            herdr.close_workspace(&spec.machine.label, &created.workspace_id)
-                    {
-                        crate::log::warn(
-                            "dispatch.workspace_cleanup_failed",
-                            serde_json::json!({
-                                "machine": spec.machine.label,
-                                "workspace": created.workspace_id,
-                                "error": close_error.to_string(),
-                            }),
-                        );
-                    }
-                    return self.start_failure(&spec.session, &failure, now_ms);
+        let started = match herdr.start_agent_with_env(
+            &spec.machine.label,
+            &created.pane_id,
+            &spec.name,
+            spec.kind,
+            &agent_extra_env,
+        ) {
+            Ok(started) => started,
+            Err(failure) => {
+                // Clean up the newly created worktree on Rejected, Unavailable, and Unknown
+                // failures alike so failed boots do not leak worktrees on disk.
+                if let Err(close_error) = herdr.close_workspace_with_worktree(
+                    &spec.machine.label,
+                    &created.workspace_id,
+                    Some(&created.path),
+                    Some(&spec.work.repository),
+                ) {
+                    crate::log::warn(
+                        "dispatch.workspace_cleanup_failed",
+                        serde_json::json!({
+                            "machine": spec.machine.label,
+                            "workspace": created.workspace_id,
+                            "worktree_path": created.path,
+                            "failure_class": failure.class.as_str(),
+                            "error": close_error.to_string(),
+                        }),
+                    );
                 }
-            };
+                return self.start_failure(&spec.session, &failure, now_ms);
+            }
+        };
         let workspace_id = if started.agent.workspace_id.is_empty() {
             created.workspace_id.as_str()
         } else {
@@ -205,7 +221,12 @@ impl super::super::super::cycle::Dispatcher {
         let base_prompt =
             kiln_fleet_core::render_attempt_prompt(&work, &attempt, workspace, &instructions)
                 .map_err(|error| error.message)?;
-        let boot_env = super::build_attempt_boot_environment(&workspace.path, herdr.inventory())?;
+        let target_machine = herdr.inventory().machine(&session.machine);
+        let boot_env = super::build_attempt_boot_environment_for_machine(
+            &workspace.path,
+            herdr.inventory(),
+            target_machine,
+        )?;
         let text = super::super::super::helpers::blueprint::append_boot_environment_prompt(
             &base_prompt,
             &boot_env,

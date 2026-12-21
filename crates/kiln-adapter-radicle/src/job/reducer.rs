@@ -94,9 +94,14 @@ impl JobCob {
         self.runs.get(author).and_then(|runs| runs.get(uuid))
     }
 
-    #[must_use]
-    pub fn type_name_static() -> &'static TypeName {
-        &JOB_TYPE
+    pub fn type_name_static() -> Result<&'static TypeName, kiln_types::Diagnostic> {
+        JOB_TYPE.as_ref().map_err(|_| {
+            kiln_types::Diagnostic::new(
+                "radicle_job_type_invalid",
+                "radicle_job.type_name",
+                "Pinned Radicle job COB type name failed to parse",
+            )
+        })
     }
 
     fn apply_action(&mut self, entry: &Entry, action: JobAction) -> Result<(), CobError> {
@@ -223,6 +228,5 @@ impl radicle_cob::Evaluate<GitCobStore<'_>> for JobCob {
     }
 }
 
-static JOB_TYPE: std::sync::LazyLock<TypeName> = std::sync::LazyLock::new(|| {
-    TypeName::from_str(JOB_TYPE_NAME).unwrap_or_else(|_| unreachable!("pinned type name parses"))
-});
+static JOB_TYPE: std::sync::LazyLock<Result<TypeName, String>> =
+    std::sync::LazyLock::new(|| TypeName::from_str(JOB_TYPE_NAME).map_err(|err| err.to_string()));

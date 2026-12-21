@@ -74,7 +74,10 @@ pub(super) fn build_reconcile_executor(
     working_dir: &std::path::Path,
     is_autonomous_reconcile: bool,
     is_reconcile_dry_run: bool,
-) -> (crate::reconcile_exec::ReconcileExecutor, ReconcileDriverMode) {
+) -> (
+    crate::reconcile_exec::ReconcileExecutor,
+    ReconcileDriverMode,
+) {
     if is_autonomous_reconcile && !is_reconcile_dry_run {
         let driver: std::sync::Arc<dyn crate::reconcile_exec::DeployDriver> =
             std::sync::Arc::new(crate::reconcile_exec::SubprocessDeployDriver::new(

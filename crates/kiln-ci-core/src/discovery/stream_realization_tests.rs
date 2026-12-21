@@ -87,7 +87,11 @@ fn shuffled_50k_plus_fixture_produces_identical_manifest_and_deduplicated_realiz
             Vec::new()
         };
         events.push(WireDiscoveryEvent::Attribute(WireAttributeRecord {
-            attr_path: vec!["packages".to_string(), system.to_string(), format!("pkg-{i:06}")],
+            attr_path: vec![
+                "packages".to_string(),
+                system.to_string(),
+                format!("pkg-{i:06}"),
+            ],
             system: system.to_string(),
             drv_path: drv(&drv_name),
             outputs,
@@ -154,8 +158,8 @@ fn shuffled_50k_plus_fixture_produces_identical_manifest_and_deduplicated_realiz
     deterministic_shuffle(&mut order_b, 0xB0B5_0000_DEAD_BEEF);
 
     let src = source_id("a");
-    let mut reducer_a =
-        DiscoveryReducer::new(src.clone(), StreamDiscoveryBounds::DEFAULT).unwrap_or_else(|_| unreachable!());
+    let mut reducer_a = DiscoveryReducer::new(src.clone(), StreamDiscoveryBounds::DEFAULT)
+        .unwrap_or_else(|_| unreachable!());
     let mut ready_before_complete_a = 0_usize;
     for (idx, mut event) in order_a.into_iter().enumerate() {
         // Inject different live progress telemetry into order_a to prove
@@ -186,8 +190,8 @@ fn shuffled_50k_plus_fixture_produces_identical_manifest_and_deduplicated_realiz
         .unwrap_or_else(|_| unreachable!());
     let sealed_a = reducer_a.seal().unwrap_or_else(|_| unreachable!());
 
-    let mut reducer_b =
-        DiscoveryReducer::new(src, StreamDiscoveryBounds::DEFAULT).unwrap_or_else(|_| unreachable!());
+    let mut reducer_b = DiscoveryReducer::new(src, StreamDiscoveryBounds::DEFAULT)
+        .unwrap_or_else(|_| unreachable!());
     for event in order_b {
         let _ = reducer_b
             .push_event(event)
@@ -203,14 +207,8 @@ fn shuffled_50k_plus_fixture_produces_identical_manifest_and_deduplicated_realiz
     let sealed_b = reducer_b.seal().unwrap_or_else(|_| unreachable!());
 
     assert_eq!(sealed_a.manifest_digest(), sealed_b.manifest_digest());
-    assert_eq!(
-        sealed_a.deduplicated_realization_count(),
-        UNIQUE_ATTRS
-    );
-    assert_eq!(
-        sealed_b.deduplicated_realization_count(),
-        UNIQUE_ATTRS
-    );
+    assert_eq!(sealed_a.deduplicated_realization_count(), UNIQUE_ATTRS);
+    assert_eq!(sealed_b.deduplicated_realization_count(), UNIQUE_ATTRS);
     assert_eq!(sealed_a.rows().len(), UNIQUE_ATTRS + ALIAS_ATTRS);
     assert_eq!(sealed_a.eval_errors().len(), EVAL_ERRORS);
     assert_eq!(sealed_a.rows(), sealed_b.rows());
@@ -227,8 +225,8 @@ fn shuffled_50k_plus_fixture_produces_identical_manifest_and_deduplicated_realiz
 
 #[test]
 fn ready_derivations_emit_incrementally_and_deduplicate_aliases() {
-    let mut reducer =
-        DiscoveryReducer::new(source_id("1"), StreamDiscoveryBounds::DEFAULT).unwrap_or_else(|_| unreachable!());
+    let mut reducer = DiscoveryReducer::new(source_id("1"), StreamDiscoveryBounds::DEFAULT)
+        .unwrap_or_else(|_| unreachable!());
 
     // Dependent arrives BEFORE its input dependency: must NOT be emitted yet.
     let step_dep = reducer
@@ -258,7 +256,10 @@ fn ready_derivations_emit_incrementally_and_deduplicate_aliases() {
         .unwrap_or_else(|_| unreachable!());
     assert_eq!(step_leaf.newly_ready.len(), 1);
     assert_eq!(
-        step_leaf.newly_ready.first().map(|r| r.key.drv_path.as_str()),
+        step_leaf
+            .newly_ready
+            .first()
+            .map(|r| r.key.drv_path.as_str()),
         Some(drv("lib").as_str())
     );
 
@@ -303,8 +304,8 @@ fn ready_derivations_emit_incrementally_and_deduplicate_aliases() {
 // r[verify kiln.ci.discovery.sealed.scenario]
 #[test]
 fn truncated_sigkill_stream_fails_closed_and_never_turns_gate_green() {
-    let mut reducer =
-        DiscoveryReducer::new(source_id("2"), StreamDiscoveryBounds::DEFAULT).unwrap_or_else(|_| unreachable!());
+    let mut reducer = DiscoveryReducer::new(source_id("2"), StreamDiscoveryBounds::DEFAULT)
+        .unwrap_or_else(|_| unreachable!());
     let _ = reducer
         .push_event(attr_event(
             &["packages", "x86_64-linux", "app"],
@@ -340,8 +341,8 @@ fn truncated_sigkill_stream_fails_closed_and_never_turns_gate_green() {
 #[test]
 fn rejects_conflicting_duplicates_missing_deps_cycles_and_oversized_records() {
     // 1. Conflicting duplicate attribute record poisons reducer.
-    let mut conflict =
-        DiscoveryReducer::new(source_id("3"), StreamDiscoveryBounds::DEFAULT).unwrap_or_else(|_| unreachable!());
+    let mut conflict = DiscoveryReducer::new(source_id("3"), StreamDiscoveryBounds::DEFAULT)
+        .unwrap_or_else(|_| unreachable!());
     let _ = conflict
         .push_event(attr_event(
             &["packages", "x86_64-linux", "foo"],
@@ -370,8 +371,8 @@ fn rejects_conflicting_duplicates_missing_deps_cycles_and_oversized_records() {
     assert!(conflict.seal().is_err());
 
     // 2. Missing dependency edge prevents sealing.
-    let mut missing_dep =
-        DiscoveryReducer::new(source_id("4"), StreamDiscoveryBounds::DEFAULT).unwrap_or_else(|_| unreachable!());
+    let mut missing_dep = DiscoveryReducer::new(source_id("4"), StreamDiscoveryBounds::DEFAULT)
+        .unwrap_or_else(|_| unreachable!());
     let _ = missing_dep
         .push_event(attr_event(
             &["packages", "x86_64-linux", "app"],
@@ -394,8 +395,8 @@ fn rejects_conflicting_duplicates_missing_deps_cycles_and_oversized_records() {
     assert_eq!(err.code, "discovery_unresolved_dependency");
 
     // 3. Dependency cycle prevents sealing.
-    let mut cyclic =
-        DiscoveryReducer::new(source_id("5"), StreamDiscoveryBounds::DEFAULT).unwrap_or_else(|_| unreachable!());
+    let mut cyclic = DiscoveryReducer::new(source_id("5"), StreamDiscoveryBounds::DEFAULT)
+        .unwrap_or_else(|_| unreachable!());
     let _ = cyclic
         .push_event(attr_event(
             &["packages", "x86_64-linux", "a"],
@@ -487,7 +488,10 @@ fn build_profile_separates_cache_trust_and_fails_closed_on_missing_arch_capacity
     // Shared writable filesystem endpoints MUST be rejected.
     let mut nfs_profile = profile.clone();
     nfs_profile.logical_store.store_uri = "nfs://shared-store/nix".to_string();
-    let err = nfs_profile.validate().err().unwrap_or_else(|| unreachable!());
+    let err = nfs_profile
+        .validate()
+        .err()
+        .unwrap_or_else(|| unreachable!());
     assert_eq!(err.code, "realize_shared_fs_forbidden");
 
     // Cache read signature verification rejects untrusted signatures.
@@ -520,8 +524,8 @@ fn build_profile_separates_cache_trust_and_fails_closed_on_missing_arch_capacity
         } if required_system == "aarch64-linux"
     ));
 
-    let mut reducer =
-        DiscoveryReducer::new(source_id("7"), StreamDiscoveryBounds::DEFAULT).unwrap_or_else(|_| unreachable!());
+    let mut reducer = DiscoveryReducer::new(source_id("7"), StreamDiscoveryBounds::DEFAULT)
+        .unwrap_or_else(|_| unreachable!());
     let _ = reducer
         .push_event(attr_event(
             &["packages", "aarch64-linux", "arm-app"],
@@ -561,7 +565,11 @@ fn build_profile_separates_cache_trust_and_fails_closed_on_missing_arch_capacity
         .unwrap_or_else(|_| unreachable!());
     assert_eq!(auth.cache_uri(), "https://cache.onix.internal");
     assert_eq!(auth.system(), "aarch64-linux");
-    assert!(writable.authorize_cache_publication("aarch64-darwin").is_err());
+    assert!(
+        writable
+            .authorize_cache_publication("aarch64-darwin")
+            .is_err()
+    );
 
     // Valid RealizedOutputFact passes validation.
     let fact = RealizedOutputFact {

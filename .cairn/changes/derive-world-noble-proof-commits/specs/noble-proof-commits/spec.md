@@ -20,3 +20,9 @@ r[derive.noble.floating_npkg_cutoff]
 ### Requirement: `noble-iroh-store` preserves full derivation-to-`.npkg` BLAKE3 chain provenance
 
 r[derive.noble.iroh_chain] Every `.npkg` stored in `noble-store-core` / `noble-iroh-store` MUST record its producing `drv_id`, `vermilion` tactic digest, and triple-kernel attestation digest without conflating package authentication with theorem replay.
+
+#### Scenario: Unchanged floating noble-pack tip hits early cutoff
+
+- GIVEN an existing signed `.npkg` whose `BLAKE3(.text + manifest)` matches the new floating tip
+- WHEN the `noble-pack` tip derivation evaluates
+- THEN early cutoff reuses the existing `.npkg` and signature without invoking a new signing ceremony

@@ -186,7 +186,11 @@ impl CostModelSpec {
     pub fn canonical_digest(&self) -> ContentId {
         let mut framed = Vec::new();
         let _ = push_framed_bytes(&mut framed, EGGLOG_COST_MODEL_DOMAIN.as_bytes(), "domain");
-        let _ = push_framed_bytes(&mut framed, &self.default_cost.to_be_bytes(), "default_cost");
+        let _ = push_framed_bytes(
+            &mut framed,
+            &self.default_cost.to_be_bytes(),
+            "default_cost",
+        );
         for (op, cost) in &self.op_costs {
             let _ = push_framed_bytes(&mut framed, op.as_bytes(), "op");
             let _ = push_framed_bytes(&mut framed, &cost.to_be_bytes(), "cost");
@@ -200,23 +204,52 @@ impl CostModelSpec {
 #[serde(tag = "pat", rename_all = "snake_case")]
 pub enum ExprPattern {
     /// Pattern metavariable (`?x`) matching any e-class; repeated uses require e-class equality.
-    Var { name: String },
+    Var {
+        name: String,
+    },
     /// Exact integer literal match / construction.
-    Int { value: i64 },
+    Int {
+        value: i64,
+    },
     /// Exact boolean literal match / construction.
-    Bool { value: bool },
+    Bool {
+        value: bool,
+    },
     /// Exact string literal match / construction.
-    Str { value: String },
+    Str {
+        value: String,
+    },
     /// Exact `Expr::Var` symbol match / construction.
-    Sym { name: String },
-    Not { inner: Box<Self> },
-    And { left: Box<Self>, right: Box<Self> },
-    Or { left: Box<Self>, right: Box<Self> },
-    Add { left: Box<Self>, right: Box<Self> },
-    Mul { left: Box<Self>, right: Box<Self> },
-    Wrapper { tag: String, inner: Box<Self> },
+    Sym {
+        name: String,
+    },
+    Not {
+        inner: Box<Self>,
+    },
+    And {
+        left: Box<Self>,
+        right: Box<Self>,
+    },
+    Or {
+        left: Box<Self>,
+        right: Box<Self>,
+    },
+    Add {
+        left: Box<Self>,
+        right: Box<Self>,
+    },
+    Mul {
+        left: Box<Self>,
+        right: Box<Self>,
+    },
+    Wrapper {
+        tag: String,
+        inner: Box<Self>,
+    },
     /// Exact-key record pattern.
-    Record { fields: BTreeMap<String, Self> },
+    Record {
+        fields: BTreeMap<String, Self>,
+    },
 }
 
 impl ExprPattern {
@@ -583,7 +616,11 @@ impl EgglogRecipeV1 {
     #[must_use]
     pub fn recipe_digest(&self) -> ContentId {
         let mut framed = Vec::new();
-        let _ = push_framed_bytes(&mut framed, EGGLOG_RECIPE_DIGEST_DOMAIN.as_bytes(), "domain");
+        let _ = push_framed_bytes(
+            &mut framed,
+            EGGLOG_RECIPE_DIGEST_DOMAIN.as_bytes(),
+            "domain",
+        );
         let _ = push_framed_bytes(&mut framed, self.schema_version.as_bytes(), "schema");
         let _ = push_framed_bytes(&mut framed, self.recipe_name.as_bytes(), "name");
         let _ = push_framed_bytes(
@@ -928,22 +965,26 @@ pub fn merge_commutative_egglog_commits(
         Ok(mat) => mat,
         Err((limit, stats)) => return budget_exhausted_outcome(limit, "saturate_a", &stats),
     };
-    let mat_ab = match materialize_egglog_recipe(&mat_a.extracted_expr, recipe_b, cost_model, bounds)
-    {
-        Ok(mat) => mat,
-        Err((limit, stats)) => return budget_exhausted_outcome(limit, "saturate_a_then_b", &stats),
-    };
+    let mat_ab =
+        match materialize_egglog_recipe(&mat_a.extracted_expr, recipe_b, cost_model, bounds) {
+            Ok(mat) => mat,
+            Err((limit, stats)) => {
+                return budget_exhausted_outcome(limit, "saturate_a_then_b", &stats);
+            }
+        };
 
     // 2. Sequential path B -> A: extract_M(sat(extract_M(sat(T, R_B)), R_A))
     let mat_b = match materialize_egglog_recipe(parent_expr, recipe_b, cost_model, bounds) {
         Ok(mat) => mat,
         Err((limit, stats)) => return budget_exhausted_outcome(limit, "saturate_b", &stats),
     };
-    let mat_ba = match materialize_egglog_recipe(&mat_b.extracted_expr, recipe_a, cost_model, bounds)
-    {
-        Ok(mat) => mat,
-        Err((limit, stats)) => return budget_exhausted_outcome(limit, "saturate_b_then_a", &stats),
-    };
+    let mat_ba =
+        match materialize_egglog_recipe(&mat_b.extracted_expr, recipe_a, cost_model, bounds) {
+            Ok(mat) => mat,
+            Err((limit, stats)) => {
+                return budget_exhausted_outcome(limit, "saturate_b_then_a", &stats);
+            }
+        };
 
     // 3. Union path R_A ∪ R_B: extract_M(sat(T, R_A ∪ R_B))
     let (mut union_graph, t_id, u_stats) = match run_bounded_saturation(
@@ -1235,23 +1276,13 @@ fn saturate_egraph_with_rules(
         if graph.enode_count() > budget.max_enodes {
             return Err((
                 SaturationLimitKind::ENodes,
-                snapshot_exhausted_stats(
-                    graph,
-                    rounds,
-                    rules_fired,
-                    SaturationLimitKind::ENodes,
-                ),
+                snapshot_exhausted_stats(graph, rounds, rules_fired, SaturationLimitKind::ENodes),
             ));
         }
         if graph.eclass_count() > budget.max_eclasses {
             return Err((
                 SaturationLimitKind::EClasses,
-                snapshot_exhausted_stats(
-                    graph,
-                    rounds,
-                    rules_fired,
-                    SaturationLimitKind::EClasses,
-                ),
+                snapshot_exhausted_stats(graph, rounds, rules_fired, SaturationLimitKind::EClasses),
             ));
         }
 
@@ -1614,7 +1645,10 @@ fn reconstruct_expr(
         ENode::Record(fields) => {
             let mut map = BTreeMap::new();
             for (k, id) in fields {
-                map.insert(k.clone(), reconstruct_expr(graph, *id, best, visiting, next)?);
+                map.insert(
+                    k.clone(),
+                    reconstruct_expr(graph, *id, best, visiting, next)?,
+                );
             }
             Some(Expr::Record { fields: map })
         }
@@ -1697,16 +1731,9 @@ fn collect_minimal_mismatches(
         (Expr::Not { inner: l }, Expr::Not { inner: r }) => {
             collect_minimal_mismatches(graph, &format!("{path}.not[0]"), l, r, out);
         }
-        (
-            Expr::Wrapper {
-                tag: lt,
-                inner: li,
-            },
-            Expr::Wrapper {
-                tag: rt,
-                inner: ri,
-            },
-        ) if lt == rt => {
+        (Expr::Wrapper { tag: lt, inner: li }, Expr::Wrapper { tag: rt, inner: ri })
+            if lt == rt =>
+        {
             collect_minimal_mismatches(graph, &format!("{path}.wrapper({lt})[0]"), li, ri, out);
         }
         (
@@ -1874,8 +1901,9 @@ fn encode_expr_canonical(expr: &Expr, out: &mut Vec<u8>) {
 }
 
 fn blake3_content_id(bytes: &[u8]) -> ContentId {
-    let hex = blake3::hash(bytes).to_hex().to_string();
-    ContentId::from_blake3_hex(&hex).unwrap_or_else(|_| unreachable!())
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(bytes);
+    kiln_ci_core::monorepo::finish(hasher)
 }
 
 fn snapshot_exhausted_stats(
@@ -2029,8 +2057,10 @@ mod tests {
             budget,
         );
 
-        let ab = merge_commutative_egglog_commits(&parent, &recipe_a, &recipe_b, &cost_model, budget);
-        let ba = merge_commutative_egglog_commits(&parent, &recipe_b, &recipe_a, &cost_model, budget);
+        let ab =
+            merge_commutative_egglog_commits(&parent, &recipe_a, &recipe_b, &cost_model, budget);
+        let ba =
+            merge_commutative_egglog_commits(&parent, &recipe_b, &recipe_a, &cost_model, budget);
 
         match (ab, ba) {
             (
@@ -2086,7 +2116,10 @@ mod tests {
 
         let mut fields = BTreeMap::new();
         fields.insert("api".to_owned(), var("old_api"));
-        fields.insert("guard".to_owned(), wrapper("identity", Expr::Bool { value: true }));
+        fields.insert(
+            "guard".to_owned(),
+            wrapper("identity", Expr::Bool { value: true }),
+        );
         let parent = Expr::Record { fields };
 
         let recipe_a = EgglogRecipeV1::new(
@@ -2117,8 +2150,10 @@ mod tests {
             budget,
         );
 
-        let ab = merge_commutative_egglog_commits(&parent, &recipe_a, &recipe_b, &cost_model, budget);
-        let ba = merge_commutative_egglog_commits(&parent, &recipe_b, &recipe_a, &cost_model, budget);
+        let ab =
+            merge_commutative_egglog_commits(&parent, &recipe_a, &recipe_b, &cost_model, budget);
+        let ba =
+            merge_commutative_egglog_commits(&parent, &recipe_b, &recipe_a, &cost_model, budget);
 
         match (ab, ba) {
             (
@@ -2323,8 +2358,13 @@ mod tests {
             max_enodes: 1_024,
             max_eclasses: 1_024,
         };
-        let step_out =
-            merge_commutative_egglog_commits(&parent, &recipe_a, &recipe_b, &cost_model, tiny_steps);
+        let step_out = merge_commutative_egglog_commits(
+            &parent,
+            &recipe_a,
+            &recipe_b,
+            &cost_model,
+            tiny_steps,
+        );
         match step_out {
             CommutativeMergeOutcome::BudgetExhausted { bound, receipt, .. } => {
                 assert_eq!(bound, SaturationLimitKind::Steps);

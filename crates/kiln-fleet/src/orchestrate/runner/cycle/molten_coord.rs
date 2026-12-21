@@ -10,7 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use molten_coordination_core::chronology::{CoordinationTimeSample, admit_time_sample, lease_expiry};
+use molten_coordination_core::chronology::{
+    CoordinationTimeSample, admit_time_sample, lease_expiry,
+};
 use molten_coordination_core::committed::{CoordinationState, CoordinationTokenClaim};
 use molten_coordination_core::tokens::{FencingToken, bind_token_claim};
 use molten_coordination_core::vocab::SERVICE_ELECTION;
@@ -479,6 +481,107 @@ impl MoltenCoordinationDriver {
         Ok(token)
     }
 
+    /// Renew the local leader's coordination lease via a real `molten-raft-core`
+    /// heartbeat quorum round-trip when this node still holds confirmed Raft
+    /// leadership and voter quorum.
+    ///
+    /// Preserves the current monotonic fencing token and term so concurrent
+    /// dispatcher lanes stay healthy past `t + lease_ttl_ms`, while failing
+    /// closed immediately if leadership or quorum has been lost.
+    #[cfg(test)]
+    pub(crate) fn renew_leader_lease(&self, now_ms: u64) -> Result<u64, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "molten coordination lock poisoned".to_owned())?;
+        self.renew_leader_lease_locked(&mut guard, now_ms)
+    }
+
+    fn renew_leader_lease_locked(
+        &self,
+        guard: &mut MoltenDriverState,
+        now_ms: u64,
+    ) -> Result<u64, String> {
+        if guard.partitioned_nodes.contains(&self.local_node) {
+            return Err(format!(
+                "quorum_lost: leader {} is partitioned from the Raft cluster",
+                self.local_node
+            ));
+        }
+        let reachable = guard
+            .replicas
+            .keys()
+            .filter(|id| !guard.partitioned_nodes.contains(id.as_str()))
+            .count();
+        if reachable < guard.quorum_size {
+            return Err(format!(
+                "quorum_lost: reachable voters {reachable} below quorum {}",
+                guard.quorum_size
+            ));
+        }
+        if guard.active_leader.as_deref() != Some(self.local_node.as_str()) {
+            return Err(format!(
+                "stale_leader_fence: local node {} is not active leader {:?}",
+                self.local_node, guard.active_leader
+            ));
+        }
+        let hb_step = {
+            let local_replica = guard.replicas.get(&self.local_node).ok_or_else(|| {
+                format!("stale_leader_fence: missing replica {}", self.local_node)
+            })?;
+            if local_replica.role != ReplicaRole::Leader
+                || local_replica.quorum_confirmed_term != Some(local_replica.current_term)
+            {
+                return Err(format!(
+                    "stale_leader_fence: {} is no longer a quorum-confirmed Raft leader",
+                    self.local_node
+                ));
+            }
+            apply_replica_event(
+                local_replica,
+                ReplicaEvent::HeartbeatTimeout,
+                &KilnRaftIdentity,
+            )
+            .map_err(|err| format!("molten-raft-core renewal heartbeat failed: {err}"))?
+        };
+        guard.replicas.insert(self.local_node.clone(), hb_step.next);
+        deliver_envelopes(guard, &hb_step.effects)?;
+
+        let is_still_leader = guard.replicas.get(&self.local_node).is_some_and(|r| {
+            r.role == ReplicaRole::Leader && r.quorum_confirmed_term == Some(r.current_term)
+        });
+        if !is_still_leader {
+            return Err(format!(
+                "stale_leader_fence: {} lost Raft leadership during lease renewal",
+                self.local_node
+            ));
+        }
+
+        let sample_ticks = now_ms.max(guard.coordination.time_ticks);
+        let sample = CoordinationTimeSample {
+            time_basis_ref: guard.coordination.time_basis_ref.clone(),
+            ticks: sample_ticks,
+        };
+        let admitted_now = admit_time_sample(&guard.coordination, &sample)
+            .map_err(|err| format!("molten-coordination-core renewal clock failed: {err}"))?;
+        let new_expires_at = lease_expiry(Some(self.lease_ttl_ms), admitted_now)
+            .map_err(|err| format!("molten-coordination-core renewal expiry failed: {err}"))?;
+        let election = guard
+            .coordination
+            .elections
+            .get_mut(&self.election_key)
+            .ok_or_else(|| "stale_coordination_token: no active election lease".to_owned())?;
+        if election.leader != self.local_node {
+            return Err(format!(
+                "stale_leader_fence: coordination election owned by {}, not {}",
+                election.leader, self.local_node
+            ));
+        }
+        election.lease_expires_at = new_expires_at;
+        guard.coordination.time_ticks = admitted_now;
+        Ok(new_expires_at)
+    }
+
     /// Mark a voter as partitioned or healed (for deterministic fault / split-brain testing).
     pub(crate) fn set_node_partitioned(&self, node_id: &str, partitioned: bool) {
         if let Ok(mut guard) = self.state.lock() {
@@ -588,7 +691,7 @@ impl MoltenCoordinationDriver {
 
 impl CoordinatorLeaseGate for MoltenCoordinationDriver {
     fn acquire_lease(&self, _lane: DispatcherLane, now_ms: u64) -> Option<LeadershipLease> {
-        let guard = self.state.lock().ok()?;
+        let mut guard = self.state.lock().ok()?;
         if guard.partitioned_nodes.contains(&self.local_node) {
             return None;
         }
@@ -603,11 +706,25 @@ impl CoordinatorLeaseGate for MoltenCoordinationDriver {
         if guard.active_leader.as_deref() != Some(self.local_node.as_str()) {
             return None;
         }
-        let local_replica = guard.replicas.get(&self.local_node)?;
-        if local_replica.role != ReplicaRole::Leader
-            || local_replica.quorum_confirmed_term != Some(local_replica.current_term)
-        {
-            return None;
+        let (epoch, needs_renewal) = {
+            let local_replica = guard.replicas.get(&self.local_node)?;
+            if local_replica.role != ReplicaRole::Leader
+                || local_replica.quorum_confirmed_term != Some(local_replica.current_term)
+            {
+                return None;
+            }
+            let election = guard.coordination.elections.get(&self.election_key)?;
+            if election.leader != self.local_node {
+                return None;
+            }
+            let renew_horizon = self.lease_ttl_ms / 2;
+            (
+                local_replica.current_term,
+                now_ms.saturating_add(renew_horizon) >= election.lease_expires_at,
+            )
+        };
+        if needs_renewal {
+            self.renew_leader_lease_locked(&mut guard, now_ms).ok()?;
         }
         let election = guard.coordination.elections.get(&self.election_key)?;
         if election.leader != self.local_node || now_ms >= election.lease_expires_at {
@@ -619,7 +736,7 @@ impl CoordinatorLeaseGate for MoltenCoordinationDriver {
         }
         Some(LeadershipLease {
             leader: self.local_node.clone(),
-            epoch: local_replica.current_term,
+            epoch,
             fencing_token: election.token,
             expires_at_ms: Some(election.lease_expires_at),
         })
@@ -889,6 +1006,77 @@ mod tests {
         assert!(
             driver
                 .validate_mutation_fence(&lease3, DispatcherLane::FastControl, 3_600)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn leader_lease_renews_past_ttl_while_quorum_held_and_fences_deposed_leader()
+    -> Result<(), String> {
+        let voters = [
+            "britton-desktop".to_owned(),
+            "aspen3".to_owned(),
+            "aspen1".to_owned(),
+        ];
+        let driver = MoltenCoordinationDriver::new_three_voter("britton-desktop", voters)?;
+        let tok1 = driver.elect_leader("britton-desktop", 1_000)?;
+        assert_eq!(tok1.token, 1);
+
+        // Explicitly renew before TTL expiry and verify extended deadline.
+        let renewed_exp = driver.renew_leader_lease(20_000)?;
+        assert!(renewed_exp > 31_000);
+
+        // Well past initial t + 30_000ms (e.g. t + 45_000ms and t + 95_000ms),
+        // acquire_lease automatically renews via Raft heartbeat quorum while keeping
+        // all 5 lanes healthy on the same monotonic fencing token.
+        let lease_45s = driver
+            .acquire_lease(DispatcherLane::FastControl, 45_000)
+            .ok_or("leader with quorum must stay healthy past 30s TTL")?;
+        assert_eq!(lease_45s.fencing_token, tok1.token);
+        assert!(lease_45s.expires_at_ms.is_some_and(|exp| exp > 45_000));
+        assert_eq!(
+            driver.validate_mutation_fence(&lease_45s, DispatcherLane::FastControl, 45_000)?,
+            tok1.token
+        );
+
+        let lease_95s = driver
+            .acquire_lease(DispatcherLane::AutonomousReconcile, 95_000)
+            .ok_or("leader with quorum must keep renewing past multiple TTLs")?;
+        assert_eq!(lease_95s.fencing_token, tok1.token);
+        assert_eq!(
+            driver.validate_mutation_fence(
+                &lease_95s,
+                DispatcherLane::AutonomousReconcile,
+                95_000
+            )?,
+            tok1.token
+        );
+
+        // Partition kills quorum -> renew_leader_lease and acquire_lease both fail closed!
+        driver.set_node_partitioned("aspen3", true);
+        driver.set_node_partitioned("aspen1", true);
+        assert!(driver.renew_leader_lease(100_000).is_err());
+        assert!(
+            driver
+                .acquire_lease(DispatcherLane::FastControl, 100_000)
+                .is_none()
+        );
+        driver.set_node_partitioned("aspen3", false);
+        driver.set_node_partitioned("aspen1", false);
+
+        // Depose britton-desktop by electing aspen3 in a higher term -> renewal & prior lease fail closed!
+        let tok2 = driver.elect_leader("aspen3", 105_000)?;
+        assert!(tok2.token > tok1.token);
+        assert!(driver.renew_leader_lease(106_000).is_err());
+        assert!(
+            driver
+                .acquire_lease(DispatcherLane::FastControl, 106_000)
+                .is_none()
+        );
+        assert!(
+            driver
+                .validate_mutation_fence(&lease_95s, DispatcherLane::FastControl, 106_000)
                 .is_err()
         );
         Ok(())

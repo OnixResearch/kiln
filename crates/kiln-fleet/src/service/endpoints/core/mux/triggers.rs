@@ -82,9 +82,10 @@ impl crate::gateway::core::Service {
                 "method not allowed on this route",
             ));
         }
-        if let Err(reply) = self.require_leader_fence() {
-            return Some(reply.into_response());
-        }
+        let _leader_fence = match self.require_leader_fence() {
+            Ok(fence) => fence,
+            Err(reply) => return Some(reply.into_response()),
+        };
         let body = &c.request.body;
         let outcome = match *route {
             "webhook" => self.trigger_webhook(c.principal, body),
@@ -154,13 +155,57 @@ impl crate::gateway::core::Service {
         ))
     }
 
+    fn resolve_scheduler_repository(&self, scheduler: &str) -> Option<String> {
+        let config_path = self
+            .config
+            .implementer
+            .database
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map_or_else(
+                || std::path::PathBuf::from(crate::orchestrate::triggers::CONFIG_FILE_NAME),
+                |parent| parent.join(crate::orchestrate::triggers::CONFIG_FILE_NAME),
+            );
+        let config = crate::orchestrate::triggers::TriggerRuntimeConfig::load(&config_path)
+            .ok()
+            .flatten()?;
+        config
+            .work_targets
+            .iter()
+            .find(|target| target.scheduler == scheduler)
+            .map(|target| target.repository.clone())
+    }
+
+    fn authorize_scheduler_trigger(
+        &self,
+        principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
+        scheduler: &str,
+    ) -> Result<&crate::orchestrate::triggers::TriggerHandle, crate::gateway::core::ReplyErr> {
+        let resolved_repo = self.resolve_scheduler_repository(scheduler);
+        if resolved_repo.is_none() && !principal.is_admin() {
+            return Err(crate::gateway::core::err_reply(
+                403,
+                if principal.token_id.is_some() {
+                    "fleet_token_repo_denied"
+                } else {
+                    "fleet_operator"
+                },
+                format!(
+                    "cannot resolve target repository for scheduler `{scheduler}` to verify non-admin trigger authorization"
+                ),
+            ));
+        }
+        self.authorize_trigger(principal, resolved_repo.as_deref())
+    }
+
     fn trigger_force(
         &self,
         principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
         body: &[u8],
     ) -> crate::gateway::core::Handled {
-        let handle = self.authorize_trigger(principal, None)?;
+        self.authorize_trigger(principal, None)?;
         let parsed: ForceBody = crate::gateway::core::diag::parse_body(body)?;
+        let handle = self.authorize_scheduler_trigger(principal, &parsed.scheduler)?;
         let candidate_id =
             CandidateId::new(parsed.candidate_id).map_err(|diagnostic| rejected(&diagnostic))?;
         let admission = handle
@@ -190,8 +235,9 @@ impl crate::gateway::core::Service {
         principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
         body: &[u8],
     ) -> crate::gateway::core::Handled {
-        let handle = self.authorize_trigger(principal, None)?;
+        self.authorize_trigger(principal, None)?;
         let parsed: ParentBody = crate::gateway::core::diag::parse_body(body)?;
+        let handle = self.authorize_scheduler_trigger(principal, &parsed.scheduler)?;
         let parent = ParentOutcome {
             upstream_scheduler: SchedulerId::new(parsed.upstream_scheduler)
                 .map_err(|diagnostic| rejected(&diagnostic))?,

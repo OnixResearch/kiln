@@ -10,18 +10,23 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::{Read as _, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use kiln_review_core::merge_train::{
+    ProofCertVerificationBindings, parse_kamacite_receipt_with_bindings_json,
+};
 use kiln_review_core::{
-    CompiledMnemeGuardPack, DriftConfidence, DriftRelation, MNEME_PLAYBOOK_ENTRY_SCHEMA_V1,
-    MnemeGuardViolation, MnemePlaybookFailureEntry, OctetSeamDriftReport, ProofCertGateConfig,
-    VeinGateRejectionReason, VeinMergeTrainGate, VeinMergeTrainGateInput,
-    build_mneme_playbook_entries, evaluate_compiled_guards, merge_playbook_entries,
-    parse_kamacite_receipt_json, parse_vein_drift_report_json,
+    CompiledMnemeGuardPack, DriftRelation, MNEME_PLAYBOOK_ENTRY_SCHEMA_V1, MnemeGuardViolation,
+    MnemePlaybookFailureEntry, OctetSeamDriftReport, ProofCertGateConfig, VeinGateRejectionReason,
+    VeinMergeTrainGate, VeinMergeTrainGateInput, build_mneme_playbook_entries,
+    evaluate_compiled_guards, merge_playbook_entries, parse_vein_drift_report_json,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::base::atomic_file::{AtomicPublishSpec, DEFAULT_STAGE_ATTEMPTS, publish_atomic_bytes};
+
+static STAGED_SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Schema identifier for `kiln-fleet pre-commit-vein-gate --json` output.
 pub const PRE_COMMIT_VEIN_GATE_SCHEMA_V1: &str = "kiln.pre-commit-vein-gate.v1";
@@ -41,7 +46,7 @@ const MAX_MNEME_GUARD_FILES: usize = 256;
 const PLAYBOOK_FILE_MODE: u32 = 0o644;
 
 const PRE_COMMIT_USAGE: &str = "usage:
-  kiln-fleet pre-commit-vein-gate [--repo PATH] [--diff-base REV] [--changed-files PATH...] [--vein-report PATH] [--octet-report PATH] [--kamacite-receipt PATH]... [--vein-bin PATH] [--fleet-index PATH] [--octet-bin PATH] [--octet-cache-dir PATH] [--mneme-guards PATH] [--emit-playbook PATH] [--ingest-mneme PATH] [--mneme-bin PATH] [--json]";
+  kiln-fleet pre-commit-vein-gate [--repo PATH] [--diff-base REV] [--changed-files PATH...] [--vein-report PATH] [--octet-report PATH] [--kamacite-receipt PATH]... [--verifier-pubkey 64-HEX]... [--vein-bin PATH] [--fleet-index PATH] [--octet-bin PATH] [--octet-cache-dir PATH] [--mneme-guards PATH] [--emit-playbook PATH] [--ingest-mneme PATH] [--mneme-bin PATH] [--json]";
 
 /// Parsed CLI options for `kiln-fleet pre-commit-vein-gate`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -52,6 +57,7 @@ pub struct PreCommitVeinGateOptions {
     pub vein_report: Option<PathBuf>,
     pub octet_report: Option<PathBuf>,
     pub kamacite_receipts: Vec<PathBuf>,
+    pub verifier_pubkeys: Vec<String>,
     pub vein_bin: Option<PathBuf>,
     pub fleet_index: Option<PathBuf>,
     pub octet_bin: Option<PathBuf>,
@@ -123,6 +129,7 @@ fn parse_options(arguments: &[String]) -> Result<PreCommitVeinGateOptions, super
     let mut vein_report: Option<PathBuf> = None;
     let mut octet_report: Option<PathBuf> = None;
     let mut kamacite_receipts: Vec<PathBuf> = Vec::new();
+    let mut verifier_pubkeys: Vec<String> = Vec::new();
     let mut vein_bin: Option<PathBuf> = None;
     let mut fleet_index: Option<PathBuf> = None;
     let mut octet_bin: Option<PathBuf> = None;
@@ -175,6 +182,10 @@ fn parse_options(arguments: &[String]) -> Result<PreCommitVeinGateOptions, super
             "--kamacite-receipt" => {
                 let value = next_value(arguments, &mut index, "--kamacite-receipt")?;
                 kamacite_receipts.push(PathBuf::from(value));
+            }
+            "--verifier-pubkey" => {
+                let value = next_value(arguments, &mut index, "--verifier-pubkey")?;
+                verifier_pubkeys.push(value.to_owned());
             }
             "--vein-bin" => {
                 let value = next_value(arguments, &mut index, "--vein-bin")?;
@@ -242,6 +253,7 @@ fn parse_options(arguments: &[String]) -> Result<PreCommitVeinGateOptions, super
         vein_report,
         octet_report,
         kamacite_receipts,
+        verifier_pubkeys,
         vein_bin,
         fleet_index,
         octet_bin,
@@ -334,8 +346,11 @@ fn evaluate_local(
 ) -> Result<PreCommitVeinGateOutput, String> {
     let mut config = ProofCertGateConfig::default_strict();
     config.diff_base = options.diff_base.clone();
+    if !options.verifier_pubkeys.is_empty() {
+        config.trusted_verifier_pubkeys = options.verifier_pubkeys.clone();
+    }
 
-    let initial_changed_files = resolve_initial_changed_files(options);
+    let initial_changed_files = resolve_initial_changed_files(options)?;
     let drift_report = load_drift_report(options, initial_changed_files.as_deref())?;
 
     let mut raw_receipts = Vec::new();
@@ -344,26 +359,46 @@ fn evaluate_local(
     }
 
     let changed_files =
-        finalize_changed_files(initial_changed_files, drift_report.as_ref(), &raw_receipts);
+        finalize_changed_files(initial_changed_files, drift_report.as_ref(), &raw_receipts)?;
+    for rel_path in &changed_files {
+        let _validated = validate_safe_repo_rel_path(&options.repo, rel_path)?;
+    }
+
     let touched_certs: Vec<String> = changed_files
         .iter()
         .filter(|path| config.is_proof_cert_path(path))
         .cloned()
         .collect();
 
+    let mut bindings = ProofCertVerificationBindings::default();
+    for cert_path in &touched_certs {
+        if let Some(cert_bytes) = read_staged_or_disk_bytes(&options.repo, cert_path)? {
+            let actual_blake3 = blake3::hash(&cert_bytes).to_hex().to_string();
+            bindings
+                .cert_content_blake3
+                .insert(cert_path.clone(), actual_blake3);
+        }
+    }
+
     let mut proof_receipts = Vec::with_capacity(raw_receipts.len());
     for (receipt_path, raw_json) in &raw_receipts {
         let cert_hint = infer_receipt_cert_path(raw_json, &touched_certs);
-        let parsed = parse_kamacite_receipt_json(&cert_hint, raw_json).map_err(|err| {
-            format!(
-                "failed to parse kamacite receipt {}: {err}",
-                receipt_path.display()
-            )
-        })?;
+        let (parsed, sig_binding) = parse_kamacite_receipt_with_bindings_json(&cert_hint, raw_json)
+            .map_err(|err| {
+                format!(
+                    "failed to parse kamacite receipt {}: {err}",
+                    receipt_path.display()
+                )
+            })?;
+        if let Some(sig) = sig_binding {
+            bindings
+                .receipt_signatures
+                .insert(normalize_path(&parsed.cert_path), sig);
+        }
         proof_receipts.push(parsed);
     }
 
-    let head_sha = detect_head_sha(&options.repo).unwrap_or_else(|| FALLBACK_HEAD_SHA.to_owned());
+    let head_sha = detect_head_sha(&options.repo)?.unwrap_or_else(|| FALLBACK_HEAD_SHA.to_owned());
 
     let input = VeinMergeTrainGateInput {
         pr_number: 0,
@@ -373,7 +408,7 @@ fn evaluate_local(
         proof_receipts,
     };
 
-    let verdict = VeinMergeTrainGate::new(config).evaluate(&input);
+    let verdict = VeinMergeTrainGate::new(config).evaluate_with_bindings(&input, &bindings);
     let playbook_entries = build_mneme_playbook_entries(&verdict);
 
     // Gate #5 (`mneme_compiled_guards`): `<5ms` deterministic source evaluation
@@ -517,21 +552,30 @@ fn load_drift_report(
                 reports.push(clean_drift_report(&options.diff_base));
             }
         } else {
-            // Gate 1: per-file `vein guard` on changed `.rs`/`.ncl` files (bounded, skipping deleted files).
-            for rel_path in changed_slice
+            // Gate 1: per-file `vein guard` on changed `.rs`/`.ncl` files (fail-closed if > cap).
+            let guard_targets: Vec<&String> = changed_slice
                 .iter()
                 .filter(|path| is_rust_path(path) || is_nickel_path(path))
-                .take(MAX_VEIN_GUARD_FILES)
-            {
-                let full_path = options.repo.join(rel_path);
-                if !full_path.is_file() {
+                .collect();
+            if guard_targets.len() > MAX_VEIN_GUARD_FILES {
+                return Err(format!(
+                    "TooManyChangedFiles: {} changed .rs/.ncl files exceed maximum guard cap of {MAX_VEIN_GUARD_FILES}; split the commit into smaller units",
+                    guard_targets.len()
+                ));
+            }
+            for rel_path in guard_targets {
+                let validated_rel = validate_safe_repo_rel_path(&options.repo, rel_path)?;
+                let full_path = options.repo.join(&validated_rel);
+                let staged_snapshot =
+                    materialize_staged_guard_target(&options.repo, &validated_rel, &full_path)?;
+                let Some(guard_target) = staged_snapshot else {
                     continue;
-                }
+                };
                 reports.push(run_local_vein_guard(
                     vein_bin,
                     &options.repo,
-                    rel_path,
-                    &full_path,
+                    &validated_rel,
+                    guard_target.path(),
                     options.fleet_index.as_deref(),
                     &options.diff_base,
                 )?);
@@ -647,19 +691,17 @@ fn parse_offline_drift_report(
     Ok(parsed)
 }
 
-fn run_bounded_json_command(
-    bin: &Path,
-    args: &[OsString],
+fn run_command_draining_pipes(
+    cmd: &mut std::process::Command,
     max_polls: usize,
     label: &str,
-) -> Result<(std::process::ExitStatus, String), String> {
-    let mut child = std::process::Command::new(bin)
-        .args(args)
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), String> {
+    let mut child = cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|err| format!("failed to spawn {label} {}: {err}", bin.display()))?;
+        .map_err(|err| format!("failed to spawn {label}: {err}"))?;
 
     let stdout_pipe = child
         .stdout
@@ -670,11 +712,41 @@ fn run_bounded_json_command(
         .take()
         .ok_or_else(|| format!("{label} subprocess missing stderr pipe"))?;
 
-    let status = wait_bounded(&mut child, max_polls)
-        .ok_or_else(|| format!("{label} {} timed out", bin.display()))?;
+    // Drain stdout and stderr concurrently BEFORE waiting so >64 KiB output never deadlocks pipes.
+    let stdout_thread = std::thread::spawn(move || read_pipe_bytes_bounded(stdout_pipe));
+    let stderr_thread = std::thread::spawn(move || read_pipe_bytes_bounded(stderr_pipe));
 
-    let stdout = read_pipe_bounded(stdout_pipe)?;
-    let stderr = read_pipe_bounded(stderr_pipe)?;
+    let Some(status) = wait_bounded(&mut child, max_polls) else {
+        let _ = stdout_thread.join();
+        let _ = stderr_thread.join();
+        return Err(format!("{label} timed out"));
+    };
+
+    let stdout = stdout_thread
+        .join()
+        .map_err(|_| format!("{label} stdout reader thread panicked"))??;
+    let stderr = stderr_thread
+        .join()
+        .map_err(|_| format!("{label} stderr reader thread panicked"))??;
+
+    Ok((status, stdout, stderr))
+}
+
+fn run_bounded_json_command(
+    bin: &Path,
+    args: &[OsString],
+    max_polls: usize,
+    label: &str,
+) -> Result<(std::process::ExitStatus, String), String> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(args);
+    let full_label = format!("{label} {}", bin.display());
+    let (status, stdout_bytes, stderr_bytes) =
+        run_command_draining_pipes(&mut cmd, max_polls, &full_label)?;
+
+    let stdout = String::from_utf8(stdout_bytes)
+        .map_err(|_| format!("{full_label} emitted non-UTF-8 stdout"))?;
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
 
     if stdout.trim().is_empty() {
         return Err(format!(
@@ -768,11 +840,7 @@ fn run_local_vein_nickel_drift(
     report.strictly_weaker_count = report
         .findings
         .iter()
-        .filter(|finding| {
-            finding.relation == DriftRelation::StrictlyWeaker
-                && (finding.confidence == DriftConfidence::High
-                    || finding.full_input_witness.is_some())
-        })
+        .filter(|finding| finding.relation == DriftRelation::StrictlyWeaker)
         .count();
     report.command_passed = status.success() && report.strictly_weaker_count == 0;
     Ok(report)
@@ -851,27 +919,182 @@ fn run_local_octet_bin(
     Ok(report)
 }
 
-fn resolve_initial_changed_files(options: &PreCommitVeinGateOptions) -> Option<Vec<String>> {
+enum StagedGuardTarget {
+    Worktree(PathBuf),
+    TempSnapshot { path: PathBuf, dir: PathBuf },
+}
+
+impl StagedGuardTarget {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Worktree(p) => p,
+            Self::TempSnapshot { path, .. } => path,
+        }
+    }
+}
+
+impl Drop for StagedGuardTarget {
+    fn drop(&mut self) {
+        if let Self::TempSnapshot { dir, .. } = self {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn materialize_staged_guard_target(
+    repo: &Path,
+    rel_path: &str,
+    full_path: &Path,
+) -> Result<Option<StagedGuardTarget>, String> {
+    let staged_spec = format!(":{rel_path}");
+    match run_git_bytes_query(repo, &["show", &staged_spec]) {
+        GitBytesOutcome::Success(staged_bytes) => {
+            if full_path.is_file()
+                && let Ok(disk_bytes) = read_bounded_bytes(full_path)
+                && disk_bytes == staged_bytes
+            {
+                return Ok(Some(StagedGuardTarget::Worktree(full_path.to_path_buf())));
+            }
+            let seq = STAGED_SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let snap_dir = std::env::temp_dir().join(format!(
+                "kiln-pre-commit-staged-{}-{seq}",
+                std::process::id()
+            ));
+            let file_name = Path::new(rel_path)
+                .file_name()
+                .ok_or_else(|| format!("invalid staged file name '{rel_path}'"))?;
+            std::fs::create_dir_all(&snap_dir).map_err(|err| {
+                format!(
+                    "failed to create staged snapshot dir {}: {err}",
+                    snap_dir.display()
+                )
+            })?;
+            let snap_path = snap_dir.join(file_name);
+            if let Err(err) = std::fs::write(&snap_path, &staged_bytes) {
+                let _ = std::fs::remove_dir_all(&snap_dir);
+                return Err(format!(
+                    "failed to write staged snapshot {}: {err}",
+                    snap_path.display()
+                ));
+            }
+            Ok(Some(StagedGuardTarget::TempSnapshot {
+                path: snap_path,
+                dir: snap_dir,
+            }))
+        }
+        GitBytesOutcome::NotFoundOrNotGitRepo => {
+            if full_path.is_file() {
+                Ok(Some(StagedGuardTarget::Worktree(full_path.to_path_buf())))
+            } else {
+                Ok(None)
+            }
+        }
+        GitBytesOutcome::Failed(err) => Err(err),
+    }
+}
+
+fn read_staged_or_disk_bytes(repo: &Path, rel_path: &str) -> Result<Option<Vec<u8>>, String> {
+    let validated = validate_safe_repo_rel_path(repo, rel_path)?;
+    let staged_spec = format!(":{validated}");
+    match run_git_bytes_query(repo, &["show", &staged_spec]) {
+        GitBytesOutcome::Success(bytes) => Ok(Some(bytes)),
+        GitBytesOutcome::NotFoundOrNotGitRepo => {
+            let full_path = repo.join(&validated);
+            if full_path.is_file() {
+                Ok(Some(read_bounded_bytes(&full_path)?))
+            } else {
+                Ok(None)
+            }
+        }
+        GitBytesOutcome::Failed(err) => Err(err),
+    }
+}
+
+fn validate_safe_repo_rel_path(repo: &Path, raw: &str) -> Result<String, String> {
+    let normalized = normalize_path(raw);
+    if normalized.is_empty() {
+        return Err("changed path must not be empty".to_owned());
+    }
+    if normalized.contains('\0')
+        || normalized.contains('\\')
+        || normalized.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "changed path '{raw}' contains forbidden control character or backslash"
+        ));
+    }
+    let path = Path::new(&normalized);
+    if path.is_absolute() {
+        return Err(format!(
+            "changed path '{raw}' must be repository-relative, not absolute"
+        ));
+    }
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => {}
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "changed path '{raw}' escapes repository root via traversal or root component"
+                ));
+            }
+        }
+    }
+    // If both repo and joined target exist on disk, verify canonical confinement (kills symlink escapes).
+    if repo.exists()
+        && let Ok(canon_repo) = std::fs::canonicalize(repo)
+    {
+        let joined = repo.join(&normalized);
+        if joined.exists() || std::fs::symlink_metadata(&joined).is_ok() {
+            if let Ok(canon_target) = std::fs::canonicalize(&joined) {
+                if !canon_target.starts_with(&canon_repo) {
+                    return Err(format!(
+                        "changed path '{raw}' resolves outside repository root '{}'",
+                        canon_repo.display()
+                    ));
+                }
+            } else if std::fs::symlink_metadata(&joined)
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                return Err(format!(
+                    "changed path '{raw}' is a dangling or escaping symlink"
+                ));
+            }
+        }
+    }
+    Ok(normalized)
+}
+
+fn resolve_initial_changed_files(
+    options: &PreCommitVeinGateOptions,
+) -> Result<Option<Vec<String>>, String> {
     if !options.changed_files.is_empty() {
-        let deduped: BTreeSet<String> = options
-            .changed_files
-            .iter()
-            .map(|path| normalize_path(path))
-            .filter(|path| !path.is_empty())
-            .collect();
-        return Some(deduped.into_iter().collect());
+        let mut deduped = BTreeSet::new();
+        for raw in &options.changed_files {
+            let validated = validate_safe_repo_rel_path(&options.repo, raw)?;
+            deduped.insert(validated);
+        }
+        return Ok(Some(deduped.into_iter().collect()));
     }
 
-    run_git_diff_name_only(&options.repo, &options.diff_base)
+    let has_offline_report = options.vein_report.is_some() || options.octet_report.is_some();
+    match run_git_staged_diff_name_only(&options.repo, &options.diff_base)? {
+        Some(files) => Ok(Some(files)),
+        None if has_offline_report => Ok(None),
+        None => Err(format!(
+            "repository {} is not a git repository; pass --changed-files or initialize git",
+            options.repo.display()
+        )),
+    }
 }
 
 fn finalize_changed_files(
     initial: Option<Vec<String>>,
     drift_report: Option<&OctetSeamDriftReport>,
     raw_receipts: &[(PathBuf, String)],
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     if let Some(files) = initial {
-        return files;
+        return Ok(files);
     }
 
     let mut derived = BTreeSet::new();
@@ -892,12 +1115,15 @@ fn finalize_changed_files(
             }
         }
     }
-    derived.into_iter().collect()
+    Ok(derived.into_iter().collect())
 }
 
 fn normalize_path(raw: &str) -> String {
-    let trimmed = raw.trim();
-    trimmed.strip_prefix("./").unwrap_or(trimmed).to_owned()
+    let mut trimmed = raw.trim();
+    while let Some(stripped) = trimmed.strip_prefix("./") {
+        trimmed = stripped;
+    }
+    trimmed.to_owned()
 }
 
 fn infer_receipt_cert_path(raw_json: &str, touched_certs: &[String]) -> String {
@@ -926,41 +1152,159 @@ fn extract_receipt_cert_path(raw_json: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn run_git_diff_name_only(repo: &Path, diff_base: &str) -> Option<Vec<String>> {
-    let output = run_git_query(repo, &["diff", "--name-only", diff_base])?;
-    let files: BTreeSet<String> = output
-        .lines()
-        .map(normalize_path)
-        .filter(|line| !line.is_empty())
-        .collect();
-    Some(files.into_iter().collect())
+enum GitQueryOutcome {
+    Success(String),
+    NotAGitRepo,
+    UnbornHead,
+    Failed(String),
 }
 
-fn detect_head_sha(repo: &Path) -> Option<String> {
-    let sha = run_git_query(repo, &["rev-parse", "HEAD"])?;
-    let trimmed = sha.trim();
-    if trimmed.is_empty() {
-        None
+enum GitBytesOutcome {
+    Success(Vec<u8>),
+    NotFoundOrNotGitRepo,
+    Failed(String),
+}
+
+fn run_git_staged_diff_name_only(
+    repo: &Path,
+    diff_base: &str,
+) -> Result<Option<Vec<String>>, String> {
+    // Check repository presence explicitly first so `git diff --cached` never falls back to
+    // `--no-index` usage errors outside a git repository.
+    match run_git_query_outcome(repo, &["rev-parse", "--git-dir"], false) {
+        GitQueryOutcome::Success(_) => {}
+        GitQueryOutcome::NotAGitRepo => return Ok(None),
+        GitQueryOutcome::UnbornHead => {}
+        GitQueryOutcome::Failed(err) => return Err(err),
+    }
+
+    // In pre-commit mode, scan the staged git index (`git diff --cached --name-only`) to avoid
+    // worktree/index TOCTOU. When `diff_base == "HEAD"`, omitting the rev also works cleanly on
+    // unborn HEAD (first commit in a fresh repository). Custom `--diff-base` values MUST NOT be
+    // silently misclassified as unborn HEAD when invalid.
+    let is_head_base = diff_base == DEFAULT_DIFF_BASE;
+    let outcome = if is_head_base {
+        run_git_query_outcome(repo, &["diff", "--cached", "--name-only"], true)
     } else {
-        Some(trimmed.to_owned())
+        run_git_query_outcome(repo, &["diff", "--cached", "--name-only", diff_base], false)
+    };
+    match outcome {
+        GitQueryOutcome::Success(output) => {
+            let mut files = BTreeSet::new();
+            for line in output.lines() {
+                let normalized = normalize_path(line);
+                if !normalized.is_empty() {
+                    let validated = validate_safe_repo_rel_path(repo, &normalized)?;
+                    files.insert(validated);
+                }
+            }
+            Ok(Some(files.into_iter().collect()))
+        }
+        GitQueryOutcome::NotAGitRepo => Ok(None),
+        GitQueryOutcome::UnbornHead => {
+            // Unborn HEAD fallback (only reachable when `diff_base == "HEAD"`): diff cached against empty tree.
+            match run_git_query_outcome(repo, &["diff", "--cached", "--name-only"], true) {
+                GitQueryOutcome::Success(output) => {
+                    let mut files = BTreeSet::new();
+                    for line in output.lines() {
+                        let normalized = normalize_path(line);
+                        if !normalized.is_empty() {
+                            let validated = validate_safe_repo_rel_path(repo, &normalized)?;
+                            files.insert(validated);
+                        }
+                    }
+                    Ok(Some(files.into_iter().collect()))
+                }
+                GitQueryOutcome::NotAGitRepo => Ok(None),
+                GitQueryOutcome::UnbornHead => Ok(Some(Vec::new())),
+                GitQueryOutcome::Failed(err) => Err(err),
+            }
+        }
+        GitQueryOutcome::Failed(err) => Err(err),
     }
 }
 
-fn run_git_query(repo: &Path, args: &[&str]) -> Option<String> {
-    let mut child = std::process::Command::new("git")
-        .args(args)
-        .current_dir(repo)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    let stdout = child.stdout.take()?;
-    let status = wait_bounded(&mut child, GIT_MAX_POLLS)?;
-    if !status.success() {
-        return None;
+fn detect_head_sha(repo: &Path) -> Result<Option<String>, String> {
+    match run_git_query_outcome(repo, &["rev-parse", "--verify", "HEAD"], true) {
+        GitQueryOutcome::Success(sha) => {
+            let trimmed = sha.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_owned()))
+            }
+        }
+        GitQueryOutcome::NotAGitRepo | GitQueryOutcome::UnbornHead => Ok(None),
+        GitQueryOutcome::Failed(err) => Err(err),
     }
-    read_pipe_bounded(stdout).ok()
+}
+
+fn is_not_a_git_repo_stderr(stderr_lower: &str) -> bool {
+    stderr_lower.contains("not a git repository")
+}
+
+fn is_unborn_head_stderr(stderr_lower: &str) -> bool {
+    stderr_lower.contains("needed a single revision")
+        || stderr_lower.contains("unknown revision")
+        || stderr_lower.contains("bad revision 'head'")
+        || stderr_lower.contains("ambiguous argument 'head'")
+}
+
+fn run_git_query_outcome(repo: &Path, args: &[&str], allow_unborn_head: bool) -> GitQueryOutcome {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(args).current_dir(repo);
+    let label = format!("git {}", args.join(" "));
+    match run_command_draining_pipes(&mut cmd, GIT_MAX_POLLS, &label) {
+        Ok((status, stdout_bytes, stderr_bytes)) => {
+            let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+            if !status.success() {
+                let lower = stderr_text.to_ascii_lowercase();
+                if is_not_a_git_repo_stderr(&lower) {
+                    return GitQueryOutcome::NotAGitRepo;
+                }
+                if allow_unborn_head && is_unborn_head_stderr(&lower) {
+                    return GitQueryOutcome::UnbornHead;
+                }
+                return GitQueryOutcome::Failed(format!(
+                    "{label} failed with status {status}: {}",
+                    stderr_text.trim()
+                ));
+            }
+            match String::from_utf8(stdout_bytes) {
+                Ok(text) => GitQueryOutcome::Success(text),
+                Err(_) => GitQueryOutcome::Failed(format!("{label} emitted non-UTF-8 stdout")),
+            }
+        }
+        Err(err) => GitQueryOutcome::Failed(err),
+    }
+}
+
+fn run_git_bytes_query(repo: &Path, args: &[&str]) -> GitBytesOutcome {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(args).current_dir(repo);
+    let label = format!("git {}", args.join(" "));
+    match run_command_draining_pipes(&mut cmd, GIT_MAX_POLLS, &label) {
+        Ok((status, stdout_bytes, stderr_bytes)) => {
+            if status.success() {
+                return GitBytesOutcome::Success(stdout_bytes);
+            }
+            let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+            let lower = stderr_text.to_ascii_lowercase();
+            if is_not_a_git_repo_stderr(&lower)
+                || lower.contains("does not exist")
+                || lower.contains("exists on disk, but not in")
+                || lower.contains("path '")
+                || lower.contains("invalid object name")
+            {
+                return GitBytesOutcome::NotFoundOrNotGitRepo;
+            }
+            GitBytesOutcome::Failed(format!(
+                "{label} failed with status {status}: {}",
+                stderr_text.trim()
+            ))
+        }
+        Err(err) => GitBytesOutcome::Failed(err),
+    }
 }
 
 fn wait_bounded(
@@ -979,7 +1323,7 @@ fn wait_bounded(
     None
 }
 
-fn read_pipe_bounded(mut reader: impl std::io::Read) -> Result<String, String> {
+fn read_pipe_bytes_bounded(mut reader: impl std::io::Read) -> Result<Vec<u8>, String> {
     let limit = u64::try_from(MAX_SUBPROCESS_OUTPUT_BYTES).unwrap_or(u64::MAX);
     let mut bytes = Vec::new();
     reader
@@ -992,10 +1336,10 @@ fn read_pipe_bounded(mut reader: impl std::io::Read) -> Result<String, String> {
             "subprocess output exceeds {MAX_SUBPROCESS_OUTPUT_BYTES} byte bound"
         ));
     }
-    String::from_utf8(bytes).map_err(|_| "subprocess output is not valid UTF-8".to_owned())
+    Ok(bytes)
 }
 
-fn read_bounded_utf8(path: &Path) -> Result<String, String> {
+fn read_bounded_bytes(path: &Path) -> Result<Vec<u8>, String> {
     let file = std::fs::File::open(path)
         .map_err(|err| format!("failed to open {}: {err}", path.display()))?;
     let limit = u64::try_from(MAX_INPUT_FILE_BYTES).unwrap_or(u64::MAX);
@@ -1009,6 +1353,11 @@ fn read_bounded_utf8(path: &Path) -> Result<String, String> {
             path.display()
         ));
     }
+    Ok(bytes)
+}
+
+fn read_bounded_utf8(path: &Path) -> Result<String, String> {
+    let bytes = read_bounded_bytes(path)?;
     String::from_utf8(bytes).map_err(|_| format!("{} is not valid UTF-8", path.display()))
 }
 

@@ -23,3 +23,9 @@ r[derive.w5.annotation_veto] Any semantic mutation inside an open `.qual` concer
 ### Requirement: Pinned WASM Cairn packs and floating `cairn sync` eliminate host drift and spec merge conflicts
 
 r[derive.w5.wasm_cairn_sync] Kiln MUST invoke repo-pinned `b3:<64 hex>` WASM Cairn packs (never ambient `$PATH` `cairn`) and execute `cairn sync` as a commutative floating-tip derivation with BLAKE3 early cutoff.
+
+#### Scenario: Semantic edit inside open concern span emits drift veto
+
+- GIVEN an open `.qual` concern or decision span covering a requirement
+- WHEN a candidate mutates semantics inside the covered span
+- THEN governance evaluation emits `ANNOTATION_DRIFT=DRIFT_VETO` and blocks fast-path approval

@@ -57,6 +57,22 @@ impl crate::gateway::core::Service {
     }
 }
 
+/// Return `false` when CLI arguments indicate a non-bootstrap cluster follower
+/// (`--cluster-node-id` present without `--cluster-bootstrap`) so genesis
+/// followers never pre-seed local SQLite before `RaftNode::start`.
+pub(super) fn should_seed_initial_scheduling_state(args: &[String]) -> bool {
+    let is_cluster_node = args
+        .iter()
+        .any(|arg| arg == "--cluster-node-id" || arg.starts_with("--cluster-node-id="));
+    let is_bootstrap = args.iter().any(|arg| arg == "--cluster-bootstrap");
+    !is_cluster_node || is_bootstrap
+}
+
+pub(super) fn should_seed_from_process_args() -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    should_seed_initial_scheduling_state(&args)
+}
+
 pub(super) fn seed_initial_scheduling_state(
     config: &crate::config::FleetConfig,
     store: &crate::store::Store,
@@ -174,5 +190,95 @@ pub(super) fn initial_live_policy(
         tick_ms: Some(config.policy.tick_ms),
         workload_identity_audiences: initial_audiences,
         updated_ms: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_seed_initial_scheduling_state;
+
+    #[test]
+    fn should_seed_skips_non_bootstrap_cluster_followers_and_allows_single_node_and_bootstrap() {
+        let single_node = vec![
+            "kiln-fleet".to_owned(),
+            "run".to_owned(),
+            "--unified".to_owned(),
+        ];
+        assert!(should_seed_initial_scheduling_state(&single_node));
+
+        let bootstrap_node = vec![
+            "kiln-fleet".to_owned(),
+            "run".to_owned(),
+            "--cluster-node-id".to_owned(),
+            "node-a".to_owned(),
+            "--cluster-bootstrap".to_owned(),
+        ];
+        assert!(should_seed_initial_scheduling_state(&bootstrap_node));
+
+        let follower_node = vec![
+            "kiln-fleet".to_owned(),
+            "run".to_owned(),
+            "--cluster-node-id".to_owned(),
+            "node-b".to_owned(),
+            "--cluster-peer".to_owned(),
+            "node-a=127.0.0.1:9001".to_owned(),
+        ];
+        assert!(!should_seed_initial_scheduling_state(&follower_node));
+
+        let follower_equals = vec![
+            "kiln-fleet".to_owned(),
+            "run".to_owned(),
+            "--cluster-node-id=node-c".to_owned(),
+        ];
+        assert!(!should_seed_initial_scheduling_state(&follower_equals));
+    }
+
+    #[test]
+    fn new_with_wal_and_seed_false_leaves_sqlite_empty_for_genesis_follower() -> Result<(), String>
+    {
+        let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+        let enrollment = kiln_impl_core::Enrollment {
+            repositories: std::collections::BTreeSet::from(["onixresearch/kiln".to_owned()]),
+            actors: std::collections::BTreeSet::from(["operator".to_owned()]),
+        };
+        let enrollment_path = dir.path().join("enrollment.json");
+        std::fs::write(
+            &enrollment_path,
+            serde_json::to_vec(&enrollment).map_err(|err| err.to_string())?,
+        )
+        .map_err(|err| err.to_string())?;
+        let doc = serde_json::json!({
+            "schema": "kiln.fleet.v1",
+            "machine": "aspen2",
+            "listen": ["127.0.0.1:8095"],
+            "peers": { "britton-desktop.ts.net": "britton-desktop" },
+            "operators": ["britton-desktop"],
+            "tailscale": dir.path().join("tailscale"),
+            "implementer": {
+                "database": dir.path().join("implementer.sqlite"),
+                "enrollment": enrollment_path,
+            },
+            "inventory": dir.path().join("inventory.json"),
+            "swarm": null,
+            "capture": null,
+            "policy": {},
+            "dispatch": { "enabled": false, "kinds": [] },
+            "authority_operator": "britton-desktop",
+            "disruption_budgets": [{
+                "name": "control-plane",
+                "hosts": ["aspen2", "britton-desktop"],
+                "max_unavailable": 1
+            }],
+        });
+        let config = crate::config::FleetConfig::from_json(
+            &serde_json::to_vec(&doc).map_err(|err| err.to_string())?,
+        )?;
+        let follower_service =
+            crate::gateway::core::Service::new_with_wal_and_seed(config, false, false)?;
+        assert!(
+            !follower_service.store.has_existing_state()?,
+            "non-bootstrap follower must not pre-seed scheduling rows into SQLite before RaftNode::start"
+        );
+        Ok(())
     }
 }

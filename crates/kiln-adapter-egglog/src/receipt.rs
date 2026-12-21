@@ -55,8 +55,7 @@ impl EgglogProofReceipt {
             hasher.update(b"\x1f");
             hasher.update(cex.as_bytes());
         }
-        let hex = hasher.finalize().to_hex().to_string();
-        let proof_digest = ContentId::from_blake3_hex(&hex).unwrap_or_else(|_| unreachable!());
+        let proof_digest = kiln_ci_core::monorepo::finish(hasher);
         Self {
             schema: EGGLOG_PROOF_RECEIPT_SCHEMA.to_owned(),
             mode: mode.to_owned(),

@@ -9,6 +9,9 @@ pub struct SlurmClusterBridge {
     pub(super) tracked_jobs:
         std::sync::Mutex<std::collections::BTreeMap<String, super::proc::TrackedSlurmJob>>,
     pub(super) submit_seq: std::sync::atomic::AtomicU64,
+    /// Serializes `squeue` capacity check + `sbatch` submission + cache invalidation
+    /// so concurrent submissions cannot race past `max_in_flight`.
+    pub(super) submit_lock: std::sync::Mutex<()>,
 }
 
 impl SlurmClusterBridge {
@@ -31,6 +34,7 @@ impl SlurmClusterBridge {
             cache: super::memo::SlurmCache::new(super::fault::DEFAULT_SLURM_CACHE_TTL_MS),
             tracked_jobs: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             submit_seq: std::sync::atomic::AtomicU64::new(1),
+            submit_lock: std::sync::Mutex::new(()),
         }
     }
 

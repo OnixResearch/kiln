@@ -1,11 +1,14 @@
-//! Pure, zero-async, `#![forbid(unsafe_code)]` wire contract primitives shared
+//! Pure, `#![no_std]` + `alloc`, zero-async, `#![forbid(unsafe_code)]` wire contract primitives shared
 //! across OnixOS and Kiln Iroh fleet services.
 //!
 //! This crate intentionally carries zero async runtime, zero OS/Unix dependencies,
 //! and zero ambient clock reads so that every validator, parser, and canonicalizer
 //! is 100% deterministic and fail-closed.
 
+#![no_std]
 #![forbid(unsafe_code)]
+
+extern crate alloc;
 
 pub mod canonical_json;
 pub mod disk_headroom;

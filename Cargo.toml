@@ -69,10 +69,10 @@ members = [
   "crates/kiln-sim",
   "crates/kiln-cli",
 ]
-# Live Factory default tier: includes `kiln-adapter-pijul` alongside
-# `kiln-workspace-branchfs`, and excludes experimental/off-by-default adapters
-# (`kiln-adapter-slurm`, `kiln-adapter-tangled`, `kiln-adapter-gitea`), which
-# remain in `members` for explicit `-p` and `--workspace` builds/tests.
+# Live Factory default tier: excludes experimental/off-by-default adapters
+# (`kiln-adapter-pijul`, `kiln-adapter-slurm`, `kiln-adapter-tangled`,
+# `kiln-adapter-gitea`), which remain in `members` for explicit `-p` and
+# `--workspace` builds/tests.
 default-members = [
   "crates/kiln-types",
   "crates/kiln-ci-core",
@@ -109,7 +109,6 @@ default-members = [
   "crates/kiln-adapter-cob",
   "crates/kiln-adapter-jj",
   "crates/kiln-adapter-git",
-  "crates/kiln-adapter-pijul",
   "crates/kiln-workspace-branchfs",
   "crates/kiln-adapter-lattice",
   "crates/kiln-adapter-animus",
@@ -247,15 +246,15 @@ differential-execution-core = { path = "vendor/differential-execution-harness/cr
 host-control-core = { path = "vendor/host-control/crates/host-control-core" }
 content-identity-core = { git = "https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git", rev = "17a083188d360e09d0eb03b170b72a27a0977d88" }
 secret-screen-core = { git = "https://github.com/OnixResearch/secret-screen-core.git", rev = "51a42ca3f0f5be5bf15802e2ebdbf6e941497bca" }
-molten-preserves-core = { git = "https://github.com/brittonr/aspen.git", rev = "4084f01332e64932d80ce074b703e43f65ef73af", default-features = false }
-molten-core = { git = "https://github.com/brittonr/aspen.git", rev = "4084f01332e64932d80ce074b703e43f65ef73af", default-features = false }
-molten-runtime-admission-core = { git = "https://github.com/brittonr/aspen.git", rev = "4084f01332e64932d80ce074b703e43f65ef73af", default-features = false }
-molten-raft-core = { git = "https://github.com/brittonr/aspen.git", rev = "4084f01332e64932d80ce074b703e43f65ef73af", default-features = false }
-molten-raft-runtime = { git = "https://github.com/brittonr/aspen.git", rev = "4084f01332e64932d80ce074b703e43f65ef73af" }
-molten-coordination-core = { git = "https://github.com/brittonr/aspen.git", rev = "4084f01332e64932d80ce074b703e43f65ef73af", default-features = false }
-molten-job-dag-core = { git = "https://github.com/brittonr/aspen.git", rev = "4084f01332e64932d80ce074b703e43f65ef73af", default-features = false }
-molten-dataspace-core = { git = "https://github.com/brittonr/aspen.git", rev = "4084f01332e64932d80ce074b703e43f65ef73af", default-features = false }
-molten-capability-authority-core = { git = "https://github.com/brittonr/aspen.git", rev = "4084f01332e64932d80ce074b703e43f65ef73af", default-features = false }
+molten-preserves-core = { git = "https://github.com/brittonr/aspen.git", rev = "765772f244e62ec885274e38a6f7d9229b82dfc0", default-features = false }
+molten-core = { git = "https://github.com/brittonr/aspen.git", rev = "765772f244e62ec885274e38a6f7d9229b82dfc0", default-features = false }
+molten-runtime-admission-core = { git = "https://github.com/brittonr/aspen.git", rev = "765772f244e62ec885274e38a6f7d9229b82dfc0", default-features = false }
+molten-raft-core = { git = "https://github.com/brittonr/aspen.git", rev = "765772f244e62ec885274e38a6f7d9229b82dfc0", default-features = false }
+molten-raft-runtime = { git = "https://github.com/brittonr/aspen.git", rev = "765772f244e62ec885274e38a6f7d9229b82dfc0" }
+molten-coordination-core = { git = "https://github.com/brittonr/aspen.git", rev = "765772f244e62ec885274e38a6f7d9229b82dfc0", default-features = false }
+molten-job-dag-core = { git = "https://github.com/brittonr/aspen.git", rev = "765772f244e62ec885274e38a6f7d9229b82dfc0", default-features = false }
+molten-dataspace-core = { git = "https://github.com/brittonr/aspen.git", rev = "765772f244e62ec885274e38a6f7d9229b82dfc0", default-features = false }
+molten-capability-authority-core = { git = "https://github.com/brittonr/aspen.git", rev = "765772f244e62ec885274e38a6f7d9229b82dfc0", default-features = false }
 # Package `onix-kiln-core`; the key and the library name stay `kiln-core`/`kiln_core`.
 kiln-types = { path = "crates/kiln-types" }
 kiln-ci-core = { path = "crates/kiln-ci-core" }
@@ -423,3 +422,7 @@ artifact-auth-ed25519 = { path = "vendor/artifact/crates/artifact-auth-ed25519" 
 
 [patch."https://seed.radicle.garden/z4Tky6zvC8w4Y6c4YBzNxVbq5n752.git"]
 transactional-reconciliation-core = { path = "vendor/transactional-reconciliation-core/crates/transactional-reconciliation-core" }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

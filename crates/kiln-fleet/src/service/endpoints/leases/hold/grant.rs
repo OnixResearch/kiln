@@ -172,7 +172,7 @@ impl crate::gateway::core::Service {
         for item in payload.foreign {
             foreign.push(item.into_core()?);
         }
-        self.reconcile_next_fence_if_lagging(payload.leader_min_next_fence);
+        self.reconcile_next_fence_if_lagging(payload.leader_min_next_fence)?;
         let mut units = crate::gateway::leases::scoping::manifest::resolve_units(None);
         if !payload.known_units.is_empty() {
             units.units = payload.known_units;
@@ -204,7 +204,12 @@ impl crate::gateway::core::Service {
         minutes: Option<u64>,
     ) -> Result<u64, crate::gateway::core::ReplyErr> {
         let policy = &self.config.policy;
-        lease_ms_for_bounds(policy.claim_lease_ms, policy.max_claim_lease_ms, scope, minutes)
+        lease_ms_for_bounds(
+            policy.claim_lease_ms,
+            policy.max_claim_lease_ms,
+            scope,
+            minutes,
+        )
     }
 
     // r[impl kiln.fleet.api.scenario.identity]
@@ -288,13 +293,12 @@ impl crate::gateway::core::Service {
         let cmd = crate::gateway::leases::scoping::wait::build_acquire_set(spec);
         let mut pool = self.open("POST /v1/claims")?;
         let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
-        let (outcome, effects) =
-            match implementer.fleet_claim(cmd, now_ms, coordinator, foreign) {
-                Ok(result) => result,
-                Err(error) => {
-                    return self.map_acquire_error(implementer, error, spec, now_ms);
-                }
-            };
+        let (outcome, effects) = match implementer.fleet_claim(cmd, now_ms, coordinator, foreign) {
+            Ok(result) => result,
+            Err(error) => {
+                return self.map_acquire_error(implementer, error, spec, now_ms);
+            }
+        };
         crate::gateway::leases::scoping::wait::log_claim_effects(&effects);
         let kiln_fleet_core::ClaimOutcome::Conflict(conflict) = outcome else {
             return Ok(self.acquire_outcome_response(outcome, spec.lease_ms, spec.set));

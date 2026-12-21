@@ -56,6 +56,7 @@ fn profile() -> RadicleMutationProfile {
             version: "0.25.1".into(),
         },
     )
+    .unwrap_or_else(|_| unreachable!())
 }
 
 fn plan(profile: &RadicleMutationProfile) -> CobEffectPlan {

@@ -38,7 +38,8 @@ pub(crate) fn fixture() -> (
             blake3: kiln_adapter_radicle::status::PINNED_SECRETSPEC_EXECUTABLE_BLAKE3.into(),
             version: kiln_adapter_radicle::status::PINNED_SECRETSPEC_VERSION.into(),
         },
-    );
+    )
+    .unwrap_or_else(|_| unreachable!());
     let profile = CiProfile {
         schema: crate::coordinator::PROFILE_SCHEMA.into(),
         worker_profile_path: "/tmp/krc-worker.json".into(),

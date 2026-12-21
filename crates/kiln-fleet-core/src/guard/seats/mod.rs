@@ -117,7 +117,7 @@ impl PrincipalIdentity {
             return Ok(());
         }
         if let Some(repo_name) = repo
-            && !self.allowed_repos.is_empty()
+            && (self.token_id.is_some() || !self.allowed_repos.is_empty())
         {
             let trimmed = repo_name.trim();
             let is_permitted = !trimmed.is_empty()

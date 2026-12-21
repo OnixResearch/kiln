@@ -29,6 +29,9 @@ r[derive.frontier.qualify_drvcs] `environment-lab` MUST provide `qualify-drvcs` 
 ### Requirement: Fixed-Output Inference Derivations support explicit `--re-infer` without rewriting history
 
 r[derive.frontier.re_infer_fod]
+
+#### Scenario: Explicit `--re-infer` produces new FOD derivation without mutating history
+
 - GIVEN an existing `fod_inference` commit pinning `(parent_tree_0, prompt_digest, model_weights_0, seed) -> expected_tree_0`
 - WHEN an operator runs `jj rebase --re-infer` onto `parent_tree_1` or `model_weights_1`
 - THEN Lattice dispatches the inference adapter to produce a new `drv_id` and `expected_tree_1` with full provenance while leaving the historical FOD derivation immutable

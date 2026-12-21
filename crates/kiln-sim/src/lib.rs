@@ -8,6 +8,7 @@ pub mod diff;
 mod diff_sqlite;
 pub mod failure_trace;
 pub mod fixture;
+pub mod raft_and_merge_train_dst;
 pub mod repro_remediate;
 pub mod rng;
 pub mod runner;

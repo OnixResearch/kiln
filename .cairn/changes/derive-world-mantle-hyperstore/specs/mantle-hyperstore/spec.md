@@ -21,3 +21,9 @@ r[derive.w7.fastcdc_eval_daemon] Fleet peers MUST sync commit trees over Ed25519
 ### Requirement: Verification runs on the proof-carrying `#![no_std]` Mantle trust kernel
 
 r[derive.w7.nostd_kernel] Kiln and Lattice MUST consume the `#![no_std]` `mantle-store-contract` + `crunch-delta-core` + `crunch-rust-cache-core` trust kernel packaged as both a Noble `.npkg` and a `spacewasm-molten-abi-bundle` / Lattice WASM Operation Pack.
+
+#### Scenario: Hyperstore verification consumes the pinned no_std trust kernel
+
+- GIVEN a fleet verification run consuming commit trees over FastCDC + Bao
+- WHEN Kiln evaluates the Mantle trust kernel package
+- THEN verification executes exclusively against the pinned `#![no_std]` bundle and rejects unpinned ambient inputs

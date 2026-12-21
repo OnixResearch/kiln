@@ -195,6 +195,32 @@ fn record_new_approval(
     ))
 }
 
+fn enforce_approval_repo_scope(
+    principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
+    repository: &str,
+) -> Result<(), crate::gateway::core::ReplyErr> {
+    if principal.token_id.is_none() || principal.is_admin() {
+        return Ok(());
+    }
+    let trimmed = repository.trim();
+    let permitted = !trimmed.is_empty()
+        && principal
+            .allowed_repos
+            .iter()
+            .any(|pattern| kiln_fleet_core::tokens::repo_matches_scope(trimmed, pattern));
+    if !permitted {
+        return Err(crate::gateway::core::err_reply(
+            403,
+            "fleet_token_repo_denied",
+            format!(
+                "api token `{}` is not authorized to approve PRs for repository `{repository}`",
+                principal.display_name()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 impl crate::gateway::core::Service {
     pub(in crate::gateway) fn list_approvals(&self) -> crate::gateway::core::Handled {
         self.json_store_query("GET /v1/approvals", "approvals", |imp| {
@@ -204,18 +230,25 @@ impl crate::gateway::core::Service {
 
     pub(in crate::gateway) fn approve_pr(
         &self,
-        machine: &str,
+        principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
         id: &str,
         body: &[u8],
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
         let parsed: ApprovePrBody = crate::gateway::core::diag::parse_body(body)?;
-        let approver_role = if self.is_effective_operator(machine) {
+        // Never allow a bearer API token to inherit operator-machine Admin privilege
+        // from `principal.machine` (e.g. loopback or operator Tailscale host).
+        let approver_role = if principal.token_id.is_some() {
+            principal.role
+        } else if self.is_effective_operator(principal.machine.as_str()) {
             kiln_fleet_core::tokens::TokenRole::Admin
-        } else if machine.starts_with("token:") {
-            kiln_fleet_core::tokens::TokenRole::RepoWriter
         } else {
             kiln_fleet_core::tokens::TokenRole::ReadOnly
+        };
+        let actor = if principal.token_id.is_some() {
+            principal.display_name()
+        } else {
+            principal.machine.clone()
         };
         let mut pool = self.open("POST /v1/approvals/{id}/approve")?;
         let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
@@ -223,7 +256,7 @@ impl crate::gateway::core::Service {
             .list_pr_approvals()
             .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
         let ctx = PrApprovalContext {
-            machine,
+            machine: actor.as_str(),
             approver_role,
             now_ms,
         };
@@ -231,7 +264,11 @@ impl crate::gateway::core::Service {
             .into_iter()
             .find(|record| record.approval_id == id)
         {
+            enforce_approval_repo_scope(principal, &existing.repository)?;
             return decide_existing_approval(implementer, &existing, &parsed, &ctx);
+        }
+        if let Some(repository) = parsed.repository.as_deref() {
+            enforce_approval_repo_scope(principal, repository)?;
         }
         if let Some(outcome) = create_new_approval(implementer, &parsed, &ctx) {
             return outcome;

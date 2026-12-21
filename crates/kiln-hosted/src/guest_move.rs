@@ -15,7 +15,9 @@ use kiln_fleet_core::guest_move::{
     GuestMoveStepStatus, ReconnectConfirmation, plan_guest_move,
 };
 use kiln_types::ContentId;
-use molten_coordination_core::chronology::{CoordinationTimeSample, admit_time_sample, lease_expiry};
+use molten_coordination_core::chronology::{
+    CoordinationTimeSample, admit_time_sample, lease_expiry,
+};
 use molten_coordination_core::committed::{CoordinationState, CoordinationTokenClaim, LockState};
 use molten_coordination_core::tokens::{FencingToken, bind_token_claim};
 use molten_coordination_core::vocab::SERVICE_LOCK;
@@ -180,11 +182,17 @@ pub trait GuestRuntimePort {
 #[derive(Clone, Debug, Default)]
 pub struct UnavailableAspenPlacementFence;
 
+impl UnavailableAspenPlacementFence {
+    fn unavailable_error() -> String {
+        format!(
+            "guest_move_unsupported: Aspen {SELECTED_MOLTEN_REVISION} lacks fence-guest-placement-ownership (Aspen #15); refusing running guest move before any effect"
+        )
+    }
+}
+
 impl AspenPlacementFencePort for UnavailableAspenPlacementFence {
     fn check_available(&self) -> Result<(), String> {
-        Err(format!(
-            "guest_move_unsupported: Aspen {SELECTED_MOLTEN_REVISION} lacks fence-guest-placement-ownership (Aspen #15); refusing running guest move before any effect"
-        ))
+        Err(Self::unavailable_error())
     }
 
     fn admit_destination(
@@ -192,16 +200,14 @@ impl AspenPlacementFencePort for UnavailableAspenPlacementFence {
         _destination: &str,
         _profile: &GuestCompatibilityProfile,
     ) -> Result<DestinationAdmission, String> {
-        self.check_available()?;
-        unreachable!("check_available always fails closed")
+        Err(Self::unavailable_error())
     }
 
     fn grant_destination_placement(
         &mut self,
         _plan: &GuestMovePlan,
     ) -> Result<StepReply<DestinationPlacementGrant>, String> {
-        self.check_available()?;
-        unreachable!("check_available always fails closed")
+        Err(Self::unavailable_error())
     }
 
     fn fence_source_resources(
@@ -209,8 +215,7 @@ impl AspenPlacementFencePort for UnavailableAspenPlacementFence {
         _plan: &GuestMovePlan,
         _grant: &DestinationPlacementGrant,
     ) -> Result<StepReply<ContentId>, String> {
-        self.check_available()?;
-        unreachable!("check_available always fails closed")
+        Err(Self::unavailable_error())
     }
 
     fn revoke_destination_placement(
@@ -218,16 +223,14 @@ impl AspenPlacementFencePort for UnavailableAspenPlacementFence {
         _plan: &GuestMovePlan,
         _grant: &DestinationPlacementGrant,
     ) -> Result<StepReply<ContentId>, String> {
-        self.check_available()?;
-        unreachable!("check_available always fails closed")
+        Err(Self::unavailable_error())
     }
 
     fn read_native_placement(
         &self,
         _plan: &GuestMovePlan,
     ) -> Result<NativePlacementObservation, String> {
-        self.check_available()?;
-        unreachable!("check_available always fails closed")
+        Err(Self::unavailable_error())
     }
 }
 
@@ -236,12 +239,16 @@ impl AspenPlacementFencePort for UnavailableAspenPlacementFence {
 #[derive(Clone, Debug, Default)]
 pub struct UnavailableLatticeGuestReconnect;
 
+impl UnavailableLatticeGuestReconnect {
+    fn unavailable_error() -> String {
+        "guest_move_unsupported: Lattice lacks reconnect-restored-guest-sessions; refusing running guest move before any effect"
+            .into()
+    }
+}
+
 impl LatticeGuestReconnectPort for UnavailableLatticeGuestReconnect {
     fn check_available(&self) -> Result<(), String> {
-        Err(
-            "guest_move_unsupported: Lattice lacks reconnect-restored-guest-sessions; refusing running guest move before any effect"
-                .into(),
-        )
+        Err(Self::unavailable_error())
     }
 
     fn reconnect_restored_guest(
@@ -250,16 +257,14 @@ impl LatticeGuestReconnectPort for UnavailableLatticeGuestReconnect {
         _plan: &GuestMovePlan,
         _grant: &DestinationPlacementGrant,
     ) -> Result<StepReply<ReconnectConfirmation>, String> {
-        self.check_available()?;
-        unreachable!("check_available always fails closed")
+        Err(Self::unavailable_error())
     }
 
     fn read_native_reconnect(
         &self,
         _plan: &GuestMovePlan,
     ) -> Result<NativeReconnectObservation, String> {
-        self.check_available()?;
-        unreachable!("check_available always fails closed")
+        Err(Self::unavailable_error())
     }
 }
 

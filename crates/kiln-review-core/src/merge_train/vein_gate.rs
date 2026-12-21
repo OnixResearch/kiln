@@ -17,7 +17,7 @@
 //!
 //! Performs zero filesystem, network, clock, or subprocess I/O.
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -25,8 +25,16 @@ use alloc::vec::Vec;
 use core::fmt;
 use serde::{Deserialize, Serialize};
 
+use super::ed25519_verify;
 use super::error::MergeTrainError;
 use super::validation::{validate_ident, validate_repo_path};
+
+/// Domain-separation prefix for Ed25519-signed Kamacite proof-certificate receipts.
+pub const KAMACITE_RECEIPT_SIGNATURE_DOMAIN_V1: &str =
+    "kiln.kamacite.vein-proof-cert-receipt.sig.v1";
+
+/// Maximum number of trusted Ed25519 verifier public keys allowed in [`ProofCertGateConfig`].
+pub const MAX_TRUSTED_VERIFIER_PUBKEYS: usize = 32;
 
 /// Canonical Kamacite receipt schema for Vein Lean equivalence proof certificates.
 pub const KAMACITE_VEIN_PROOF_CERT_RECEIPT_SCHEMA_V1: &str = "kamacite.vein-proof-cert-receipt.v1";
@@ -99,6 +107,15 @@ pub struct ProofCertGateConfig {
     /// Require strict 3-axiom Lean verification (`unapproved_axioms.is_empty()`).
     #[serde(default = "default_true")]
     pub require_strict_three_axioms: bool,
+    /// When `true`, [`super::state::MergeTrainState::apply`] enforces the Vein gate fail-closed
+    /// even on bare `MergeTrainCommand::Enqueue` calls lacking Vein proof inputs.
+    #[serde(default)]
+    pub enforce_on_enqueue: bool,
+    /// Canonical lowercase 64-hex Ed25519 verifying keys trusted to sign Kamacite proof receipts.
+    /// When non-empty, every proof receipt MUST carry a valid Ed25519 signature from one of
+    /// these keys bound to the exact normalized `cert_path`, content hash, and `head_sha`.
+    #[serde(default)]
+    pub trusted_verifier_pubkeys: Vec<String>,
 }
 
 impl Default for ProofCertGateConfig {
@@ -118,7 +135,33 @@ impl ProofCertGateConfig {
             require_kamacite_receipt_for_lean_certs: true,
             trigger_filenames: default_trigger_filenames(),
             require_strict_three_axioms: true,
+            enforce_on_enqueue: false,
+            trusted_verifier_pubkeys: Vec::new(),
         }
+    }
+
+    /// Strict fail-closed configuration that also enforces admission inside
+    /// `MergeTrainState::apply` on bare `Enqueue` commands.
+    #[must_use]
+    pub fn default_enforced() -> Self {
+        Self {
+            enforce_on_enqueue: true,
+            ..Self::default_strict()
+        }
+    }
+
+    /// Toggle fail-closed enforcement on bare `MergeTrainCommand::Enqueue`.
+    #[must_use]
+    pub const fn with_enforce_on_enqueue(mut self, enforce: bool) -> Self {
+        self.enforce_on_enqueue = enforce;
+        self
+    }
+
+    /// Configure canonical lowercase 64-hex Ed25519 verifier public keys required for receipts.
+    #[must_use]
+    pub fn with_trusted_verifier_pubkeys(mut self, pubkeys: Vec<String>) -> Self {
+        self.trusted_verifier_pubkeys = pubkeys;
+        self
     }
 
     /// Pure command-line argument specification for `cargo-octet`.
@@ -169,6 +212,22 @@ impl ProofCertGateConfig {
                 return Err(MergeTrainError::InvalidPolicy {
                     field: "vein_gate.trigger_filenames".to_string(),
                     reason: format!("invalid trigger filename '{filename}'"),
+                });
+            }
+        }
+        if self.trusted_verifier_pubkeys.len() > MAX_TRUSTED_VERIFIER_PUBKEYS {
+            return Err(MergeTrainError::InvalidPolicy {
+                field: "vein_gate.trusted_verifier_pubkeys".to_string(),
+                reason: format!("must contain <= {MAX_TRUSTED_VERIFIER_PUBKEYS} entries"),
+            });
+        }
+        for pubkey in &self.trusted_verifier_pubkeys {
+            if !is_canonical_blake3_hex(pubkey) {
+                return Err(MergeTrainError::InvalidPolicy {
+                    field: "vein_gate.trusted_verifier_pubkeys".to_string(),
+                    reason: format!(
+                        "trusted verifier pubkey '{pubkey}' must be canonical lowercase 64-hex Ed25519"
+                    ),
                 });
             }
         }
@@ -282,6 +341,33 @@ pub struct KamaciteVeinProofCertReceiptV1 {
     pub compiler_lab_audit: Option<CompilerLabAuditBinding>,
 }
 
+/// Cryptographic signature and `head_sha` binding attached to a Kamacite proof receipt.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProofCertReceiptSignatureV1 {
+    /// Canonical lowercase 64-hex Ed25519 verifying public key.
+    pub pubkey_hex: String,
+    /// Canonical lowercase 128-hex RFC 8032 Ed25519 signature over
+    /// [`canonical_receipt_signing_payload`].
+    pub signature_hex: String,
+    /// Optional git `head_sha` bound into the signed receipt payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+}
+
+/// Cryptographic bindings supplied alongside [`VeinMergeTrainGateInput`] to bind receipts
+/// to actual `.lean` certificate bytes on disk/index, `head_sha`, and Ed25519 signatures.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProofCertVerificationBindings {
+    /// Exact normalized `cert_path` -> actual BLAKE3 hex digest of the `.lean` file bytes.
+    #[serde(default)]
+    pub cert_content_blake3: BTreeMap<String, String>,
+    /// Exact normalized `cert_path` -> Ed25519 signature and optional `head_sha` binding.
+    #[serde(default)]
+    pub receipt_signatures: BTreeMap<String, ProofCertReceiptSignatureV1>,
+}
+
 /// Complete pure input evaluated by [`VeinMergeTrainGate`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -359,6 +445,27 @@ pub enum VeinGateRejectionReason {
     },
     ZeroVerifiedTheorems {
         cert_path: String,
+    },
+    ActualCertContentMismatch {
+        cert_path: String,
+        actual_blake3: String,
+        receipt_blake3: String,
+    },
+    ReceiptHeadShaMismatch {
+        cert_path: String,
+        expected_head_sha: String,
+        receipt_head_sha: String,
+    },
+    MissingReceiptSignature {
+        cert_path: String,
+    },
+    UntrustedReceiptVerifier {
+        cert_path: String,
+        pubkey_hex: String,
+    },
+    InvalidReceiptSignature {
+        cert_path: String,
+        reason: String,
     },
 }
 
@@ -457,6 +564,37 @@ impl fmt::Display for VeinGateRejectionReason {
                 f,
                 "compiler-lab audit for '{cert_path}' verified zero theorems"
             ),
+            Self::ActualCertContentMismatch {
+                cert_path,
+                actual_blake3,
+                receipt_blake3,
+            } => write!(
+                f,
+                "proof receipt for '{cert_path}' does not match actual .lean content BLAKE3 (actual={actual_blake3}, receipt={receipt_blake3})"
+            ),
+            Self::ReceiptHeadShaMismatch {
+                cert_path,
+                expected_head_sha,
+                receipt_head_sha,
+            } => write!(
+                f,
+                "proof receipt for '{cert_path}' head_sha '{receipt_head_sha}' does not match expected '{expected_head_sha}'"
+            ),
+            Self::MissingReceiptSignature { cert_path } => write!(
+                f,
+                "proof receipt for '{cert_path}' is missing required Ed25519 verifier signature"
+            ),
+            Self::UntrustedReceiptVerifier {
+                cert_path,
+                pubkey_hex,
+            } => write!(
+                f,
+                "proof receipt for '{cert_path}' was signed by untrusted verifier key '{pubkey_hex}'"
+            ),
+            Self::InvalidReceiptSignature { cert_path, reason } => write!(
+                f,
+                "proof receipt for '{cert_path}' has invalid Ed25519 signature: {reason}"
+            ),
         }
     }
 }
@@ -503,6 +641,17 @@ impl VeinMergeTrainGate {
     pub fn evaluate(&self, input: &VeinMergeTrainGateInput) -> VeinMergeTrainGateVerdict {
         evaluate_vein_merge_train_gate(&self.config, input)
     }
+
+    /// Evaluates `input` fail-closed against `self.config` with cryptographic content-hash,
+    /// `head_sha`, and Ed25519 signature bindings.
+    #[must_use]
+    pub fn evaluate_with_bindings(
+        &self,
+        input: &VeinMergeTrainGateInput,
+        bindings: &ProofCertVerificationBindings,
+    ) -> VeinMergeTrainGateVerdict {
+        evaluate_vein_merge_train_gate_with_bindings(&self.config, input, bindings)
+    }
 }
 
 /// Pure fail-closed evaluation function for the Vein / Octet / Kamacite merge-train gate.
@@ -510,6 +659,21 @@ impl VeinMergeTrainGate {
 pub fn evaluate_vein_merge_train_gate(
     config: &ProofCertGateConfig,
     input: &VeinMergeTrainGateInput,
+) -> VeinMergeTrainGateVerdict {
+    evaluate_vein_merge_train_gate_with_bindings(
+        config,
+        input,
+        &ProofCertVerificationBindings::default(),
+    )
+}
+
+/// Pure fail-closed evaluation function for the Vein / Octet / Kamacite merge-train gate
+/// with cryptographic `.lean` content-hash, `head_sha`, and Ed25519 signature bindings.
+#[must_use]
+pub fn evaluate_vein_merge_train_gate_with_bindings(
+    config: &ProofCertGateConfig,
+    input: &VeinMergeTrainGateInput,
+    bindings: &ProofCertVerificationBindings,
 ) -> VeinMergeTrainGateVerdict {
     let mut rejections = Vec::new();
     let mut touched_cert_set = BTreeSet::new();
@@ -554,8 +718,10 @@ pub fn evaluate_vein_merge_train_gate(
             for cert_path in &touched_cert_files {
                 if verify_receipt_for_cert(
                     cert_path,
+                    &input.head_sha,
                     &input.proof_receipts,
-                    config.require_strict_three_axioms,
+                    config,
+                    bindings,
                     &mut rejections,
                 ) {
                     verified_cert_paths.push(cert_path.clone());
@@ -605,18 +771,15 @@ fn evaluate_drift_report(
 
     for finding in &report.findings {
         match finding.relation {
+            // Fail closed on ALL StrictlyWeaker findings regardless of confidence tier or witness.
             DriftRelation::StrictlyWeaker => {
-                if finding.confidence == DriftConfidence::High
-                    || finding.full_input_witness.is_some()
-                {
-                    recorded_weaker = true;
-                    rejections.push(VeinGateRejectionReason::WeakerSemanticDrift {
-                        function_name: finding.function_name.clone(),
-                        file_path: finding.file_path.clone(),
-                        full_input_witness: finding.full_input_witness.clone(),
-                        counterexample: finding.counterexample.clone(),
-                    });
-                }
+                recorded_weaker = true;
+                rejections.push(VeinGateRejectionReason::WeakerSemanticDrift {
+                    function_name: finding.function_name.clone(),
+                    file_path: finding.file_path.clone(),
+                    full_input_witness: finding.full_input_witness.clone(),
+                    counterexample: finding.counterexample.clone(),
+                });
             }
             DriftRelation::Incomparable | DriftRelation::Unknown => {
                 if let Some(ref witness) = finding.full_input_witness {
@@ -651,27 +814,93 @@ fn evaluate_drift_report(
     }
 }
 
+/// Normalize a repo-relative certificate path for exact matching (strips leading `./` only).
+fn normalize_cert_path(raw: &str) -> &str {
+    let mut trimmed = raw.trim();
+    while let Some(stripped) = trimmed.strip_prefix("./") {
+        trimmed = stripped;
+    }
+    trimmed
+}
+
+/// Build the deterministic domain-separated byte payload signed by an Ed25519 verifier key
+/// for a [`KamaciteVeinProofCertReceiptV1`].
+#[must_use]
+pub fn canonical_receipt_signing_payload(
+    receipt: &KamaciteVeinProofCertReceiptV1,
+    head_sha: Option<&str>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        let len = u64::try_from(s.len()).unwrap_or(u64::MAX);
+        buf.extend_from_slice(&len.to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+    push_str(&mut out, KAMACITE_RECEIPT_SIGNATURE_DOMAIN_V1);
+    push_str(&mut out, &receipt.schema);
+    out.push(u8::from(receipt.passed));
+    push_str(&mut out, normalize_cert_path(&receipt.cert_path));
+    push_str(&mut out, &receipt.cert_envelope_blake3);
+    match head_sha {
+        Some(sha) => {
+            out.push(1);
+            push_str(&mut out, sha);
+        }
+        None => out.push(0),
+    }
+    match &receipt.compiler_lab_audit {
+        Some(audit) => {
+            out.push(1);
+            out.push(u8::from(audit.passed));
+            out.push(u8::from(audit.axiom_audit_passed));
+            push_str(&mut out, &audit.cert_blake3);
+            push_str(&mut out, &audit.audit_blake3);
+            out.extend_from_slice(&audit.theorem_count.to_le_bytes());
+            let axiom_count = u64::try_from(audit.unapproved_axioms.len()).unwrap_or(u64::MAX);
+            out.extend_from_slice(&axiom_count.to_le_bytes());
+            for ax in &audit.unapproved_axioms {
+                push_str(&mut out, ax);
+            }
+        }
+        None => out.push(0),
+    }
+    out
+}
+
+fn decode_lower_hex_fixed<const N: usize>(hex: &str) -> Option<[u8; N]> {
+    if hex.len() != N * 2 {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let mut out = [0u8; N];
+    let nibble = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            _ => None,
+        }
+    };
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = nibble(bytes[i * 2])?;
+        let lo = nibble(bytes[i * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
 fn verify_receipt_for_cert(
     cert_path: &str,
+    expected_head_sha: &str,
     receipts: &[KamaciteVeinProofCertReceiptV1],
-    require_strict_three_axioms: bool,
+    config: &ProofCertGateConfig,
+    bindings: &ProofCertVerificationBindings,
     rejections: &mut Vec<VeinGateRejectionReason>,
 ) -> bool {
-    let cert_base = path_basename(cert_path);
+    let norm_cert_path = normalize_cert_path(cert_path);
+    // Strict exact normalized path match ONLY — never allow basename fallback spoofing.
     let matched = receipts
         .iter()
-        .find(|receipt| receipt.cert_path == cert_path)
-        .or_else(|| {
-            let mut by_base = receipts
-                .iter()
-                .filter(|receipt| path_basename(&receipt.cert_path) == cert_base);
-            let first = by_base.next()?;
-            if by_base.next().is_some() {
-                None
-            } else {
-                Some(first)
-            }
-        });
+        .find(|receipt| normalize_cert_path(&receipt.cert_path) == norm_cert_path);
 
     let Some(receipt) = matched else {
         rejections.push(VeinGateRejectionReason::MissingProofCertReceipt {
@@ -710,7 +939,7 @@ fn verify_receipt_for_cert(
         return false;
     };
 
-    let has_unapproved = require_strict_three_axioms && !audit.unapproved_axioms.is_empty();
+    let has_unapproved = config.require_strict_three_axioms && !audit.unapproved_axioms.is_empty();
     if !audit.passed || !audit.axiom_audit_passed || has_unapproved {
         rejections.push(VeinGateRejectionReason::CompilerLabAuditFailed {
             cert_path: cert_path.to_string(),
@@ -747,6 +976,105 @@ fn verify_receipt_for_cert(
         rejections.push(VeinGateRejectionReason::ZeroVerifiedTheorems {
             cert_path: cert_path.to_string(),
         });
+    }
+
+    // Bind receipt digests to the actual `.lean` certificate bytes when supplied by caller.
+    if let Some(actual_blake3) = bindings
+        .cert_content_blake3
+        .get(norm_cert_path)
+        .or_else(|| bindings.cert_content_blake3.get(cert_path))
+    {
+        if !is_canonical_blake3_hex(actual_blake3) {
+            rejections.push(VeinGateRejectionReason::InvalidBlake3Digest {
+                cert_path: cert_path.to_string(),
+                field: "actual_cert_blake3".to_string(),
+            });
+        } else if receipt.cert_envelope_blake3 != *actual_blake3
+            || audit.cert_blake3 != *actual_blake3
+        {
+            rejections.push(VeinGateRejectionReason::ActualCertContentMismatch {
+                cert_path: cert_path.to_string(),
+                actual_blake3: actual_blake3.clone(),
+                receipt_blake3: receipt.cert_envelope_blake3.clone(),
+            });
+        }
+    }
+
+    // Bind receipt `head_sha` and verify Ed25519 verifier signature when pubkeys or signatures exist.
+    let sig_binding = bindings
+        .receipt_signatures
+        .get(norm_cert_path)
+        .or_else(|| bindings.receipt_signatures.get(cert_path));
+
+    let require_sig = !config.trusted_verifier_pubkeys.is_empty();
+    match sig_binding {
+        None => {
+            if require_sig {
+                rejections.push(VeinGateRejectionReason::MissingReceiptSignature {
+                    cert_path: cert_path.to_string(),
+                });
+            }
+        }
+        Some(sig) => {
+            if let Some(ref receipt_head_sha) = sig.head_sha {
+                if !expected_head_sha.is_empty() && receipt_head_sha != expected_head_sha {
+                    rejections.push(VeinGateRejectionReason::ReceiptHeadShaMismatch {
+                        cert_path: cert_path.to_string(),
+                        expected_head_sha: expected_head_sha.to_string(),
+                        receipt_head_sha: receipt_head_sha.clone(),
+                    });
+                }
+            } else if require_sig && !expected_head_sha.is_empty() {
+                rejections.push(VeinGateRejectionReason::ReceiptHeadShaMismatch {
+                    cert_path: cert_path.to_string(),
+                    expected_head_sha: expected_head_sha.to_string(),
+                    receipt_head_sha: "<missing>".to_string(),
+                });
+            }
+
+            if require_sig
+                && !config
+                    .trusted_verifier_pubkeys
+                    .iter()
+                    .any(|pk| pk == &sig.pubkey_hex)
+            {
+                rejections.push(VeinGateRejectionReason::UntrustedReceiptVerifier {
+                    cert_path: cert_path.to_string(),
+                    pubkey_hex: sig.pubkey_hex.clone(),
+                });
+            } else {
+                match (
+                    decode_lower_hex_fixed::<32>(&sig.pubkey_hex),
+                    decode_lower_hex_fixed::<64>(&sig.signature_hex),
+                ) {
+                    (Some(pk_bytes), Some(sig_bytes)) => {
+                        let payload =
+                            canonical_receipt_signing_payload(receipt, sig.head_sha.as_deref());
+                        if let Err(reason) =
+                            ed25519_verify::verify_strict(&pk_bytes, &payload, &sig_bytes)
+                        {
+                            rejections.push(VeinGateRejectionReason::InvalidReceiptSignature {
+                                cert_path: cert_path.to_string(),
+                                reason: reason.to_string(),
+                            });
+                        }
+                    }
+                    (None, _) => {
+                        rejections.push(VeinGateRejectionReason::InvalidReceiptSignature {
+                            cert_path: cert_path.to_string(),
+                            reason: "verifier pubkey_hex must be canonical lowercase 64-hex"
+                                .to_string(),
+                        });
+                    }
+                    (_, None) => {
+                        rejections.push(VeinGateRejectionReason::InvalidReceiptSignature {
+                            cert_path: cert_path.to_string(),
+                            reason: "signature_hex must be canonical lowercase 128-hex".to_string(),
+                        });
+                    }
+                }
+            }
+        }
     }
 
     rejections.len() == before
@@ -823,10 +1151,7 @@ pub fn parse_vein_drift_report_json(
                     item.get("function_name")
                         .and_then(serde_json::Value::as_str)
                 })
-                .or_else(|| {
-                    item.get("drift_symbol")
-                        .and_then(serde_json::Value::as_str)
-                })
+                .or_else(|| item.get("drift_symbol").and_then(serde_json::Value::as_str))
                 .or_else(|| item.get("symbol").and_then(serde_json::Value::as_str))
                 .unwrap_or("<anonymous>")
                 .to_string();
@@ -1039,6 +1364,68 @@ pub fn parse_kamacite_receipt_json(
         cert_envelope_blake3,
         compiler_lab_audit,
     })
+}
+
+/// Parse both a [`KamaciteVeinProofCertReceiptV1`] and any attached Ed25519 signature /
+/// `head_sha` binding (`verifier_pubkey_hex`, `signature_hex`, `head_sha`) from JSON.
+///
+/// # Errors
+/// Returns a diagnostic if `raw_json` is malformed JSON or missing required envelope fields.
+pub fn parse_kamacite_receipt_with_bindings_json(
+    cert_path: &str,
+    raw_json: &str,
+) -> Result<
+    (
+        KamaciteVeinProofCertReceiptV1,
+        Option<ProofCertReceiptSignatureV1>,
+    ),
+    String,
+> {
+    let receipt = parse_kamacite_receipt_json(cert_path, raw_json)?;
+    let value: serde_json::Value = serde_json::from_str(raw_json)
+        .map_err(|err| format!("invalid kamacite receipt JSON: {err}"))?;
+    let root = value
+        .as_object()
+        .ok_or_else(|| "kamacite receipt JSON root must be an object".to_string())?;
+    let nested = root.get("receipt").and_then(serde_json::Value::as_object);
+
+    let lookup_str = |key: &str| -> Option<String> {
+        root.get(key)
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                nested
+                    .and_then(|obj| obj.get(key))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+
+    let head_sha = lookup_str("head_sha");
+    let pubkey_hex = lookup_str("verifier_pubkey_hex").or_else(|| lookup_str("pubkey_hex"));
+    let signature_hex = lookup_str("signature_hex").or_else(|| lookup_str("ed25519_signature_hex"));
+
+    let sig_binding = match (pubkey_hex, signature_hex) {
+        (Some(pk), Some(sig)) => Some(ProofCertReceiptSignatureV1 {
+            pubkey_hex: pk,
+            signature_hex: sig,
+            head_sha,
+        }),
+        (Some(pk), None) => Some(ProofCertReceiptSignatureV1 {
+            pubkey_hex: pk,
+            signature_hex: String::new(),
+            head_sha,
+        }),
+        (None, Some(sig)) => Some(ProofCertReceiptSignatureV1 {
+            pubkey_hex: String::new(),
+            signature_hex: sig,
+            head_sha,
+        }),
+        (None, None) => None,
+    };
+
+    Ok((receipt, sig_binding))
 }
 
 fn path_basename(path: &str) -> &str {
@@ -1492,5 +1879,114 @@ mod tests {
                 && entry.affected_files == vec!["config/field-contracts.ncl".to_string()]
         }));
         Ok(())
+    }
+
+    #[test]
+    fn rejects_basename_collision_wrong_actual_content_hash_and_missing_or_forged_ed25519_sig() {
+        let cert_path = "crates/security/EquivCerts.lean";
+        let spoofed_path = "docs/example/EquivCerts.lean";
+
+        // 1. Basename-collision spoofing MUST be rejected (no basename fallback!).
+        let basename_spoof =
+            VeinMergeTrainGate::strict_default().evaluate(&VeinMergeTrainGateInput {
+                pr_number: 51,
+                head_sha: hex64('4'),
+                changed_files: vec![cert_path.to_string()],
+                drift_report: Some(clean_drift_report()),
+                proof_receipts: vec![valid_kamacite_receipt(spoofed_path)],
+            });
+        assert!(!basename_spoof.admitted);
+        assert!(basename_spoof.rejections.iter().any(|r| matches!(
+            r,
+            VeinGateRejectionReason::MissingProofCertReceipt { cert_path: p } if p == cert_path
+        )));
+
+        // 2. Fake JSON receipt with wrong actual .lean content BLAKE3 MUST be rejected!
+        let mut wrong_content_bindings = ProofCertVerificationBindings::default();
+        wrong_content_bindings
+            .cert_content_blake3
+            .insert(cert_path.to_string(), hex64('9'));
+        let wrong_content = VeinMergeTrainGate::strict_default().evaluate_with_bindings(
+            &VeinMergeTrainGateInput {
+                pr_number: 52,
+                head_sha: hex64('4'),
+                changed_files: vec![cert_path.to_string()],
+                drift_report: Some(clean_drift_report()),
+                proof_receipts: vec![valid_kamacite_receipt(cert_path)],
+            },
+            &wrong_content_bindings,
+        );
+        assert!(!wrong_content.admitted);
+        assert!(wrong_content.rejections.iter().any(|r| matches!(
+            r,
+            VeinGateRejectionReason::ActualCertContentMismatch { cert_path: p, .. } if p == cert_path
+        )));
+
+        // 3. When trusted verifier pubkeys are configured, missing or bad Ed25519 sig is rejected!
+        let trusted_pk =
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a".to_string();
+        let signed_cfg = ProofCertGateConfig::default_strict()
+            .with_trusted_verifier_pubkeys(vec![trusted_pk.clone()]);
+        let input = VeinMergeTrainGateInput {
+            pr_number: 53,
+            head_sha: hex64('5'),
+            changed_files: vec![cert_path.to_string()],
+            drift_report: Some(clean_drift_report()),
+            proof_receipts: vec![valid_kamacite_receipt(cert_path)],
+        };
+        let missing_sig = evaluate_vein_merge_train_gate_with_bindings(
+            &signed_cfg,
+            &input,
+            &ProofCertVerificationBindings::default(),
+        );
+        assert!(!missing_sig.admitted);
+        assert!(missing_sig.rejections.iter().any(|r| matches!(
+            r,
+            VeinGateRejectionReason::MissingReceiptSignature { cert_path: p } if p == cert_path
+        )));
+
+        let mut forged_bindings = ProofCertVerificationBindings::default();
+        forged_bindings.receipt_signatures.insert(
+            cert_path.to_string(),
+            ProofCertReceiptSignatureV1 {
+                pubkey_hex: trusted_pk,
+                signature_hex: "00".repeat(64),
+                head_sha: Some(hex64('5')),
+            },
+        );
+        let forged_sig =
+            evaluate_vein_merge_train_gate_with_bindings(&signed_cfg, &input, &forged_bindings);
+        assert!(!forged_sig.admitted);
+        assert!(forged_sig.rejections.iter().any(|r| matches!(
+            r,
+            VeinGateRejectionReason::InvalidReceiptSignature { cert_path: p, .. } if p == cert_path
+        )));
+
+        // 4. Non-High StrictlyWeaker finding WITHOUT witness MUST STILL fail closed!
+        let low_weaker = VeinMergeTrainGate::strict_default().evaluate(&VeinMergeTrainGateInput {
+            pr_number: 54,
+            head_sha: hex64('6'),
+            changed_files: vec!["crates/foo/src/lib.rs".to_string()],
+            drift_report: Some(OctetSeamDriftReport {
+                diff_base: "origin/main".to_string(),
+                command_passed: true,
+                strictly_weaker_count: 0,
+                findings: vec![SemanticDriftObservation {
+                    function_name: "weak_parser".to_string(),
+                    file_path: "crates/foo/src/lib.rs".to_string(),
+                    relation: DriftRelation::StrictlyWeaker,
+                    confidence: DriftConfidence::Low,
+                    full_input_witness: None,
+                    counterexample: None,
+                }],
+            }),
+            proof_receipts: vec![],
+        });
+        assert!(!low_weaker.admitted);
+        assert!(low_weaker.rejections.iter().any(|r| matches!(
+            r,
+            VeinGateRejectionReason::WeakerSemanticDrift { function_name, .. }
+                if function_name == "weak_parser"
+        )));
     }
 }

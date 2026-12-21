@@ -159,6 +159,17 @@ pub fn observe_checkout_head(
         if has_jj {
             observed.kind = VcsCheckoutKind::JjColocatedGit;
             observed.jj_op_head = observe_jj_op_head(&dot_jj).ok();
+            // In colocated `jj` + Git repositories, `.git/HEAD` is detached at `@-`
+            // and does NOT move when `jj git fetch` or bookmark updates advance trunk
+            // (`refs/heads/main` / `refs/remotes/origin/main`). Check trunk refs
+            // read-only so trunk updates are never missed!
+            if observed.symbolic_ref.is_none()
+                && let Some((trunk_ref, trunk_rev)) =
+                    resolve_colocated_jj_trunk_ref(checkout, &dot_git, &observed.rev)
+            {
+                observed.symbolic_ref = Some(trunk_ref);
+                observed.rev = trunk_rev;
+            }
         }
         return Ok(observed);
     }
@@ -178,10 +189,58 @@ pub fn observe_checkout_head(
     })
 }
 
-fn observe_git_head(
+fn resolve_colocated_jj_trunk_ref(
     checkout: &std::path::Path,
     dot_git: &std::path::Path,
-) -> Result<ObservedCheckoutHead, VcsWatchError> {
+    detached_head_rev: &str,
+) -> Option<(String, String)> {
+    let (git_dir, is_worktree) = resolve_git_dir_from_dot_git(checkout, dot_git).ok()?;
+    let common_dir = resolve_git_common_dir(&git_dir, is_worktree).ok()?;
+    let candidates = [
+        "refs/heads/main",
+        "refs/remotes/origin/main",
+        "refs/heads/master",
+        "refs/remotes/origin/master",
+    ];
+    let mut first_present: Option<(String, String)> = None;
+    for candidate in candidates {
+        let Ok(resolved_rev) = resolve_git_ref_to_commit(&git_dir, &common_dir, candidate) else {
+            continue;
+        };
+        if resolved_rev != detached_head_rev {
+            return Some((candidate.to_owned(), resolved_rev));
+        }
+        if first_present.is_none() {
+            first_present = Some((candidate.to_owned(), resolved_rev));
+        }
+    }
+    first_present
+}
+
+fn resolve_git_ref_to_commit(
+    git_dir: &std::path::Path,
+    common_dir: &std::path::Path,
+    ref_name: &str,
+) -> Result<String, VcsWatchError> {
+    let mut current = resolve_git_ref_value(git_dir, common_dir, ref_name)?;
+    for _depth in 0..=MAX_SYMREF_DEPTH {
+        if let Some(ref_rest) = current.strip_prefix("ref:") {
+            let next_ref = validate_git_ref_name(ref_rest.trim_matches([' ', '\t']))?;
+            current = resolve_git_ref_value(git_dir, common_dir, next_ref)?;
+            continue;
+        }
+        let valid = validate_vcs_rev(&current)?;
+        return Ok(valid.to_owned());
+    }
+    Err(VcsWatchError::SymrefDepthExceeded {
+        max_depth: MAX_SYMREF_DEPTH,
+    })
+}
+
+fn resolve_git_dir_from_dot_git(
+    checkout: &std::path::Path,
+    dot_git: &std::path::Path,
+) -> Result<(std::path::PathBuf, bool), VcsWatchError> {
     let meta = std::fs::symlink_metadata(dot_git).map_err(|error| VcsWatchError::Io {
         path: dot_git.display().to_string(),
         detail: error.to_string(),
@@ -192,8 +251,8 @@ fn observe_git_head(
         });
     }
 
-    let (git_dir, is_worktree) = if meta.is_dir() {
-        (dot_git.to_path_buf(), false)
+    if meta.is_dir() {
+        Ok((dot_git.to_path_buf(), false))
     } else if meta.is_file() {
         let raw = read_bounded_utf8(dot_git, MAX_VCS_CONTROL_FILE_BYTES, true)?;
         let line = parse_single_line(&raw, dot_git)?;
@@ -232,13 +291,20 @@ fn observe_git_head(
                 detail: "gitdir target is not a directory".to_owned(),
             });
         }
-        (resolved, true)
+        Ok((resolved, true))
     } else {
-        return Err(VcsWatchError::InvalidPointer {
+        Err(VcsWatchError::InvalidPointer {
             path: dot_git.display().to_string(),
             detail: "`.git` must be a directory or regular gitdir file".to_owned(),
-        });
-    };
+        })
+    }
+}
+
+fn observe_git_head(
+    checkout: &std::path::Path,
+    dot_git: &std::path::Path,
+) -> Result<ObservedCheckoutHead, VcsWatchError> {
+    let (git_dir, is_worktree) = resolve_git_dir_from_dot_git(checkout, dot_git)?;
 
     let common_dir = resolve_git_common_dir(&git_dir, is_worktree)?;
     let head_path = git_dir.join("HEAD");
@@ -512,7 +578,7 @@ fn observe_jj_op_head(dot_jj: &std::path::Path) -> Result<String, VcsWatchError>
         path: heads_dir.display().to_string(),
         detail: error.to_string(),
     })?;
-    let mut observed_heads: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut observed_heads: Vec<(std::time::SystemTime, String)> = Vec::new();
     let mut scanned = 0usize;
     for entry_res in entries {
         scanned = scanned.saturating_add(1);
@@ -547,12 +613,17 @@ fn observe_jj_op_head(dot_jj: &std::path::Path) -> Result<String, VcsWatchError>
                 path: entry.path().display().to_string(),
             })?;
         let valid = validate_vcs_rev(&raw_name)?;
-        observed_heads.insert(valid.to_owned());
+        let modified = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        observed_heads.push((modified, valid.to_owned()));
     }
 
+    observed_heads.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     observed_heads
-        .into_iter()
-        .next_back()
+        .pop()
+        .map(|(_, rev)| rev)
         .ok_or_else(|| VcsWatchError::NoJjOpHeads {
             path: heads_dir.display().to_string(),
         })
@@ -849,6 +920,52 @@ mod tests {
         assert_eq!(jj_obs.kind, VcsCheckoutKind::JjOpHead);
         assert_eq!(jj_obs.rev, jj_op);
         assert_eq!(jj_obs.jj_op_head.as_deref(), Some(jj_op));
+        Ok(())
+    }
+
+    #[test]
+    fn colocated_jj_detects_trunk_updates_when_git_head_stays_detached_at_parent() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let colocated = dir.path().join("colocated-trunk");
+        std::fs::create_dir_all(colocated.join(".git/refs/heads"))?;
+        std::fs::create_dir_all(colocated.join(".git/refs/remotes/origin"))?;
+        std::fs::create_dir_all(colocated.join(".jj/repo/op_heads/heads"))?;
+
+        let detached_parent = "1111111111111111111111111111111111111111";
+        let main_rev1 = "2222222222222222222222222222222222222222";
+        let origin_main_rev2 = "3333333333333333333333333333333333333333";
+        let jj_op = "00f53c477a9dabc8863a68acaa8b473c975ee69dddbfeaab6634649a40abb6bf058d5f154b57dd457f6da8e5ceb869e17d8491c02ea19559ab773f662eb45273";
+
+        // `.git/HEAD` stays detached at `@-` (detached_parent) while `refs/heads/main` advances.
+        std::fs::write(colocated.join(".git/HEAD"), format!("{detached_parent}\n"))?;
+        std::fs::write(colocated.join(".jj/repo/op_heads/heads").join(jj_op), b"")?;
+        std::fs::write(
+            colocated.join(".git/refs/heads/main"),
+            format!("{main_rev1}\n"),
+        )?;
+
+        let obs1 = observe_checkout_head(&colocated)?;
+        assert_eq!(obs1.kind, VcsCheckoutKind::JjColocatedGit);
+        assert_eq!(obs1.rev, main_rev1);
+        assert_eq!(obs1.symbolic_ref.as_deref(), Some("refs/heads/main"));
+
+        // If `refs/heads/main` matches detached HEAD while `refs/remotes/origin/main` moved ahead
+        // via `jj git fetch`, observe `refs/remotes/origin/main` cleanly.
+        std::fs::write(
+            colocated.join(".git/refs/heads/main"),
+            format!("{detached_parent}\n"),
+        )?;
+        std::fs::write(
+            colocated.join(".git/refs/remotes/origin/main"),
+            format!("{origin_main_rev2}\n"),
+        )?;
+        let obs2 = observe_checkout_head(&colocated)?;
+        assert_eq!(obs2.kind, VcsCheckoutKind::JjColocatedGit);
+        assert_eq!(obs2.rev, origin_main_rev2);
+        assert_eq!(
+            obs2.symbolic_ref.as_deref(),
+            Some("refs/remotes/origin/main")
+        );
         Ok(())
     }
 

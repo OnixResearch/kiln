@@ -10,3 +10,8 @@ Completes the full 15-wave Derive-the-World stack by bringing recursive self-imp
 - Add 9-node typed Lattice workflow `workflows/derive-world-wave14-silicon-rsi.ncl` gated on `LOCKBOX_SINGLE_USE=UNCONSUMED_VERIFIED`.
 - Extend `workflows/derive-world-master.ncl` to the **33-node, 15-Wave (`0..14`) End-to-End Silicon-to-RSI Master Orchestrator** auditing all **32 Cairn changes across 11 repos**.
 - Upstream peer change: `OnixResearch/compiler-lab/.cairn/changes/derive-world-silicon-rsi-continuum`.
+
+## Impact
+
+- **Repos**: `OnixResearch/kiln`, `OnixResearch/compiler-lab`, `OnixResearch/inference-lab`, `OnixResearch/environment-lab`, `OnixResearch/rsi-lab`.
+- **Workflow Gate**: Validated by `workflows/derive-world-wave14-silicon-rsi.ncl` and `workflows/derive-world-master.ncl`.

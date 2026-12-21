@@ -791,3 +791,292 @@ fn b2_worker_boot_environment_filters_mantle_env_allowlist_and_control_chars_con
     assert!(prompt.contains("MANTLE_CAS_PEERS=/etc/kiln/mantle-cas-peers.json"));
     Ok(())
 }
+
+#[test]
+fn remote_cross_arch_host_never_receives_coordinator_nix_store_mantle_wrapper() -> Result<(), String>
+{
+    use super::super::effects::boot::ProbedPathKind;
+
+    let inv = super::inventory();
+    // Remote aarch64 host (`herdr_machine: Some("britton-mac-pro")`).
+    let mut remote_arm64 = super::machine("britton-mac-pro", true, 2);
+    remote_arm64.herdr_machine = Some("britton-mac-pro".to_owned());
+
+    // Local coordinator has an x86_64 `/nix/store/...` wrapper and live socket.
+    let coord_env = |key: &str| {
+        match key {
+        "KILN_MANTLE_RUSTC_WRAPPER" => Some(
+            "/nix/store/x8664hash0000000000000000000000-mantle-rustc-wrapper/bin/mantle-rustc-wrapper"
+                .to_owned(),
+        ),
+        "ONIX_MANTLE_STATE_DIR" => Some("/var/lib/mantle".to_owned()),
+        _ => None,
+    }
+    };
+    let coord_fs = |path: &std::path::Path| match path.to_str() {
+        Some("/run/mantle-rust-cache/daemon.sock") => ProbedPathKind::SpecialNonFileNonDir,
+        Some(
+            "/nix/store/x8664hash0000000000000000000000-mantle-rustc-wrapper/bin/mantle-rustc-wrapper",
+        ) => ProbedPathKind::RegularFile,
+        _ => ProbedPathKind::Missing,
+    };
+
+    // Local coordinator (herdr_machine == None) DOES receive the local wrapper.
+    let local_coord = super::machine("britton-desktop", true, 2);
+    let local_facts = super::super::effects::boot::probe_host_mantle_facts_for_machine_from(
+        &inv,
+        Some(&local_coord),
+        coord_env,
+        coord_fs,
+    );
+    assert!(local_facts.rust_cache_socket_present);
+    assert!(
+        local_facts
+            .rustc_wrapper_path
+            .as_deref()
+            .is_some_and(|p| p.contains("x8664hash"))
+    );
+
+    // Remote cross-arch host MUST NOT receive coordinator's local `/nix/store` wrapper!
+    let remote_facts = super::super::effects::boot::probe_host_mantle_facts_for_machine_from(
+        &inv,
+        Some(&remote_arm64),
+        coord_env,
+        coord_fs,
+    );
+    assert!(!remote_facts.rust_cache_socket_present);
+    assert_eq!(remote_facts.rustc_wrapper_path, None);
+    let planned_remote = kiln_fleet_core::mantle_exec::plan_attempt_mantle_env(&remote_facts)
+        .map_err(|err| err.to_string())?;
+    assert!(!planned_remote.rust_cache_enabled);
+    assert_eq!(planned_remote.rustc_wrapper(), None);
+    Ok(())
+}
+
+#[test]
+fn retire_releases_kiln_claims_even_when_herdr_interrupt_and_close_workspace_fail()
+-> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let enrollment = kiln_impl_core::Enrollment {
+        repositories: std::collections::BTreeSet::from(["onixresearch/kiln".to_owned()]),
+        actors: std::collections::BTreeSet::from(["operator".to_owned()]),
+    };
+    std::fs::write(
+        dir.path().join("enrollment.json"),
+        serde_json::to_vec(&enrollment).map_err(|err| err.to_string())?,
+    )
+    .map_err(|err| err.to_string())?;
+
+    // Point herdr executable at a nonexistent binary so BOTH `herdr.interrupt` and
+    // `herdr.close_workspace` fail with `FailureClass::Unavailable` (simulating a
+    // rebooted/unreachable worker host).
+    let inv = kiln_adapter_herdr::HerdrInventory {
+        schema: kiln_adapter_herdr::INVENTORY_SCHEMA.into(),
+        executable: dir.path().join("nonexistent-herdr-bin"),
+        backend: Some(kiln_adapter_herdr::HerdrBackend::Herdr),
+        session: "kiln".into(),
+        environment: kiln_adapter_herdr::HerdrEnvironment {
+            home: dir.path().display().to_string(),
+            path: "/bin".into(),
+            xdg_runtime_dir: None,
+            xdg_config_home: None,
+            ssh_auth_sock: None,
+        },
+        timeout_ms: 1_000,
+        start_timeout_ms: 1_000,
+        max_output_bytes: 4_096,
+        machines: vec![super::machine("aspen3", true, 2)],
+    };
+    std::fs::write(
+        dir.path().join("inventory.json"),
+        serde_json::to_vec(&inv).map_err(|err| err.to_string())?,
+    )
+    .map_err(|err| err.to_string())?;
+    let herdr = kiln_adapter_herdr::HerdrClient::new(inv)?;
+
+    let cfg_json = serde_json::json!({
+        "schema": "kiln.fleet.v1",
+        "machine": "britton-desktop",
+        "listen": ["127.0.0.1:0"],
+        "peers": {},
+        "operators": ["britton-desktop"],
+        "tailscale": "/run/current-system/sw/bin/tailscale",
+        "implementer": {
+            "database": dir.path().join("implementer.sqlite"),
+            "enrollment": dir.path().join("enrollment.json"),
+        },
+        "inventory": dir.path().join("inventory.json"),
+        "swarm": null,
+        "capture": null,
+        "policy": {},
+        "dispatch": { "enabled": false, "kinds": [] },
+        "authority_operator": "britton-desktop",
+    });
+    let parsed = crate::config::FleetConfig::from_json(
+        &serde_json::to_vec(&cfg_json).map_err(|err| err.to_string())?,
+    )?;
+    let service = std::sync::Arc::new(crate::api::Service::new(parsed)?);
+    let mut dispatcher =
+        crate::orchestrate::runner::cycle::Dispatcher::new(std::sync::Arc::clone(&service))?;
+    dispatcher.set_pressure_sampling_enabled(false);
+
+    let now_ms = 1_785_000_000_000_u64;
+    let work = kiln_impl_core::ImplementationWork {
+        schema: kiln_impl_core::IMPLEMENTATION_WORK_SCHEMA.to_owned(),
+        revision: 1,
+        actor: "operator".to_owned(),
+        repository: "onixresearch/kiln".to_owned(),
+        project: "kiln".to_owned(),
+        base: Some(
+            kiln_types::ExternalRef::new("git", "commit", &"e".repeat(40))
+                .map_err(|err| err.message)?,
+        ),
+        title: "retire-claim-test".to_owned(),
+        requested_outcome: "done".to_owned(),
+        acceptance: vec![kiln_impl_core::AcceptanceObligation {
+            id: "case".to_owned(),
+            statement: "passes".to_owned(),
+        }],
+        dependencies: Vec::new(),
+        permitted_paths: vec!["crates/kiln-fleet".to_owned()],
+        permitted_effects: std::collections::BTreeSet::from([
+            kiln_impl_core::INTERACTIVE_AGENT_EFFECT.to_owned(),
+        ]),
+        verification_profile: kiln_types::ContentId::from_blake3_hex("b".repeat(64))
+            .map_err(|err| err.message)?,
+        budget: kiln_impl_core::WorkBudget {
+            attempts: 2,
+            minutes_per_attempt: 15,
+        },
+        terminal_policy: kiln_impl_core::TerminalPolicy::VerifiedPullRequest,
+        priority: 50,
+        aliases: vec![kiln_impl_core::SourceRef {
+            kind: kiln_impl_core::WorkSourceKind::CairnTask,
+            source: kiln_types::ExternalRef::new("cairn", "task", "t-retire")
+                .map_err(|err| err.message)?,
+            native_id: "t-retire".to_owned(),
+            version: kiln_types::ContentId::from_blake3_hex("c".repeat(64))
+                .map_err(|err| err.message)?,
+        }],
+    };
+    dispatcher.store.admit(&work, None)?;
+    let attempt = dispatcher
+        .store
+        .claim_next(now_ms, 60_000)?
+        .ok_or("failed to claim work for retire test")?;
+    let attempt_id = attempt.identity.clone();
+    let placement = kiln_fleet_core::Placement {
+        attempt: attempt.identity,
+        fence: attempt.fence,
+        work: attempt.work_identity,
+        work_revision: 1,
+        machine: "aspen3".to_owned(),
+        kind: "omp".to_owned(),
+    };
+    let session = dispatcher.store.fleet_bind_session(placement, now_ms)?;
+    for key in [
+        kiln_fleet_core::finalizers::FinalizerKey::HerdrPaneClosed,
+        kiln_fleet_core::finalizers::FinalizerKey::WorktreePruned,
+        kiln_fleet_core::finalizers::FinalizerKey::ClaimReleased,
+    ] {
+        let _ = dispatcher.store.fleet_step_finalizer(
+            attempt_id.as_str(),
+            kiln_fleet_core::finalizers::FinalizerCommand::Attach { key },
+            now_ms,
+        )?;
+    }
+    let workspace = kiln_fleet_core::SessionWorkspace::new(
+        "w1",
+        "p1",
+        "/srv/worktrees/cccccccccccc",
+        "kiln/test",
+        &"e".repeat(40),
+    )
+    .map_err(|err| err.message)?;
+    let _ = dispatcher.store.fleet_observe(
+        &session.identity,
+        kiln_fleet_core::Observation::Started {
+            agent_name: "kiln-cccccccccccc".to_owned(),
+            workspace,
+        },
+        now_ms + 10,
+    )?;
+    let _ = dispatcher.store.fleet_observe(
+        &session.identity,
+        kiln_fleet_core::Observation::Cancelled {
+            cause: "host rebooted".to_owned(),
+        },
+        now_ms + 20,
+    )?;
+
+    // Acquire an open Kiln claim bound to `attempt_id`.
+    let scope = kiln_fleet_core::parse_scope("onixresearch/kiln", "crates/kiln-fleet")
+        .map_err(|err| err.message)?;
+    let (outcome, _) = dispatcher.store.fleet_claim(
+        kiln_fleet_core::ClaimCommand::Acquire {
+            scope,
+            holder: kiln_fleet_core::FleetAgent {
+                tool: "omp".to_owned(),
+                host: "aspen3".to_owned(),
+                session: "s1".to_owned(),
+            },
+            purpose: "attempt claim".to_owned(),
+            lease_ms: 4 * 60 * 60 * 1_000,
+            attempt: Some(attempt_id.clone()),
+        },
+        now_ms + 30,
+        "britton-desktop",
+        &[],
+    )?;
+    assert!(matches!(outcome, kiln_fleet_core::ClaimOutcome::Granted(_)));
+    assert_eq!(
+        dispatcher
+            .store
+            .fleet_state()?
+            .claims
+            .live(now_ms + 40)
+            .count(),
+        1
+    );
+
+    // Stopping the session fails on `herdr.interrupt` / `herdr.close_workspace` (host unreachable),
+    // yet MUST STILL release the attempt's Kiln claim while leaving pane/worktree finalizers pending!
+    let stop_res = dispatcher.stop(&herdr, &session.identity, now_ms + 50);
+    assert!(
+        stop_res.is_err(),
+        "stop must report failure so HerdrPaneClosed/WorktreePruned remain pending for retry"
+    );
+    assert_eq!(
+        dispatcher
+            .store
+            .fleet_state()?
+            .claims
+            .live(now_ms + 60)
+            .count(),
+        0,
+        "Kiln claims MUST be released even when herdr.interrupt/close_workspace fail!"
+    );
+    let finalizers = dispatcher.store.fleet_finalizers()?;
+    let fin_state = finalizers
+        .get(attempt_id.as_str())
+        .ok_or("expected finalizer state for attempt")?;
+    assert!(
+        !fin_state
+            .pending
+            .contains(&kiln_fleet_core::finalizers::FinalizerKey::ClaimReleased),
+        "ClaimReleased finalizer must be completed"
+    );
+    assert!(
+        fin_state
+            .pending
+            .contains(&kiln_fleet_core::finalizers::FinalizerKey::HerdrPaneClosed),
+        "HerdrPaneClosed must remain pending for retry"
+    );
+    assert!(
+        fin_state
+            .pending
+            .contains(&kiln_fleet_core::finalizers::FinalizerKey::WorktreePruned),
+        "WorktreePruned must remain pending for retry"
+    );
+    Ok(())
+}

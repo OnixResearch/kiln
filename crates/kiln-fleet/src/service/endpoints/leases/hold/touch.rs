@@ -127,14 +127,7 @@ impl crate::gateway::core::Service {
             .unwrap_or(self.config.machine.as_str());
         let mut pool = self.open("POST /v1/claims/{id}/touched")?;
         let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
-        let (target_identity, target_fence) = self.resolve_reconciled_claim_target(
-            implementer,
-            "touched",
-            identity,
-            payload.fence,
-            payload.reconcile_target.as_ref(),
-            now_ms,
-        )?;
+        let (target_identity, target_fence) = (identity, payload.fence);
         self.holder_check(implementer, machine, &target_identity)?;
         let (outcome, _) = implementer
             .fleet_claim(

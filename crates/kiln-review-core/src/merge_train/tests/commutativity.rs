@@ -37,7 +37,12 @@ fn sample_derivation(tag: char, op_kind: &str, early_cutoff_hit: bool) -> Transf
     }
 }
 
-fn commutative_proof(pr_a: u64, pr_b: u64, base_sha: &str, disjoint_paths: bool) -> CommutativityProof {
+fn commutative_proof(
+    pr_a: u64,
+    pr_b: u64,
+    base_sha: &str,
+    disjoint_paths: bool,
+) -> CommutativityProof {
     CommutativityProof {
         pr_a,
         pr_b,
@@ -138,9 +143,11 @@ fn commutative_parallel_falls_back_when_proof_missing_or_diverging() {
     must_ok(div_state.apply(set_paths_cmd(1, &["src/shared.rs"])));
     must_ok(div_state.apply(set_paths_cmd(2, &["src/shared.rs"])));
     must_ok(div_state.apply(set_paths_cmd(3, &["src/disjoint.rs"])));
-    must_ok(div_state.apply(MergeTrainCommand::RecordCommutativityProof {
-        proof: diverging_proof(1, 2, "base-div-0"),
-    }));
+    must_ok(
+        div_state.apply(MergeTrainCommand::RecordCommutativityProof {
+            proof: diverging_proof(1, 2, "base-div-0"),
+        }),
+    );
 
     let div_verdict = evaluate_batch_commutativity(
         &div_state.queued,
@@ -240,7 +247,10 @@ fn record_commutativity_proof_rejects_wrong_base_sha_and_invalid_inputs_fail_clo
     let self_pair = state.apply(MergeTrainCommand::RecordCommutativityProof {
         proof: commutative_proof(1, 1, "base-real-1", false),
     });
-    assert!(matches!(self_pair, Err(MergeTrainError::InvalidInput { .. })));
+    assert!(matches!(
+        self_pair,
+        Err(MergeTrainError::InvalidInput { .. })
+    ));
 
     // Zero PR rejected.
     let zero_pr = state.apply(MergeTrainCommand::RecordCommutativityProof {
@@ -640,9 +650,7 @@ fn legacy_merge_train_state_with_active_batch_deserializes_backward_compatibly()
         decoded.queued.first().and_then(|e| e.derivation.as_ref()),
         None
     );
-    assert!(
-        !must_some(decoded.active_batch.as_ref()).commutative_batch_verified
-    );
+    assert!(!must_some(decoded.active_batch.as_ref()).commutative_batch_verified);
 
     // Roundtrip a populated CommutativeParallel state cleanly.
     let mut state = commutative_state("base-rt-0", 3);
@@ -831,12 +839,16 @@ fn proofs_are_invalidated_on_set_touched_paths_conflict_kickback_and_bisect_ejec
     must_ok(bisect_state.apply(set_paths_cmd(10, &["src/x.rs"])));
     must_ok(bisect_state.apply(set_paths_cmd(11, &["src/y.rs"])));
     must_ok(bisect_state.apply(set_paths_cmd(12, &["src/z.rs"])));
-    must_ok(bisect_state.apply(MergeTrainCommand::RecordCommutativityProof {
-        proof: commutative_proof(10, 11, "base-bisect-inv-0", true),
-    }));
-    must_ok(bisect_state.apply(MergeTrainCommand::RecordCommutativityProof {
-        proof: commutative_proof(11, 12, "base-bisect-inv-0", true),
-    }));
+    must_ok(
+        bisect_state.apply(MergeTrainCommand::RecordCommutativityProof {
+            proof: commutative_proof(10, 11, "base-bisect-inv-0", true),
+        }),
+    );
+    must_ok(
+        bisect_state.apply(MergeTrainCommand::RecordCommutativityProof {
+            proof: commutative_proof(11, 12, "base-bisect-inv-0", true),
+        }),
+    );
     let (b_pair, _) = must_some(must_ok(bisect_state.plan_next_batch(11_000, false)));
     assert_eq!(b_pair.pr_numbers(), vec![10, 11]);
 
@@ -847,7 +859,9 @@ fn proofs_are_invalidated_on_set_touched_paths_conflict_kickback_and_bisect_ejec
         reason: Some("pair failed".to_string()),
         completed_at_ms: 12_000,
     }));
-    let probe_first_id = must_some(bisect_state.active_batch.as_ref()).batch_id.clone();
+    let probe_first_id = must_some(bisect_state.active_batch.as_ref())
+        .batch_id
+        .clone();
 
     // [10] fails individually -> PR 10 ejected as single culprit without advancing base SHA.
     must_ok(bisect_state.record_batch_ci_result(BatchCiResult::Failed {
@@ -945,10 +959,7 @@ fn malformed_proof_and_empty_base_sha_fail_closed_in_evaluator_and_preview() {
     let preview_no_base = must_some(no_base.preview_next_batch(11_000));
     assert_eq!(preview_no_base.planned_prs, vec![1]);
     assert_eq!(preview_no_base.skipped_prs.len(), 1);
-    assert_eq!(
-        must_some(preview_no_base.skipped_prs.first()).pr_number,
-        2
-    );
+    assert_eq!(must_some(preview_no_base.skipped_prs.first()).pr_number, 2);
 
     // Same when target_base_sha is whitespace-only.
     no_base.target_base_sha = Some("   ".to_string());

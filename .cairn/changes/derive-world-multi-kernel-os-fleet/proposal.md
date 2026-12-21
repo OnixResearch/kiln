@@ -11,3 +11,8 @@ Note on Rising-Tide claim hygiene: `onixresearch/onixos .cairn` is currently hel
 - Register `derive-world-multi-kernel-os-fleet` in Kiln's `derive-world` Cairn DAG linked onto `derive-world-onixos-intent-recipes`, `derive-world-kiln-autonomous-factory`, `derive-world-aspen-silicon-to-world`, `derive-world-chaoscontrol-hypervisor`, and `derive-world-proof-cutoff-continuum`.
 - Add 9-node typed Lattice workflow `workflows/derive-world-wave12-multi-kernel-os.ncl` gated on `GENERATION_SEAL=ZERO_EXCLUSION`.
 - Upstream peer change: `OnixResearch/basalt/.cairn/changes/derive-world-multi-kernel-os-fleet`.
+
+## Impact
+
+- **Repos**: `OnixResearch/kiln`, `OnixResearch/basalt`, `OnixResearch/onixos`.
+- **Workflow Gate**: Validated by `workflows/derive-world-wave12-multi-kernel-os.ncl`.

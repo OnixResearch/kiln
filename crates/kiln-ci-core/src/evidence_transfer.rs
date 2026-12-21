@@ -182,7 +182,10 @@ impl fmt::Display for EvidenceTransferError {
                 max,
             } => write!(f, "{collection} length {count} exceeds bound {max}"),
             Self::InvalidIdentifier { field } => {
-                write!(f, "identifier field '{field}' is empty, oversized, or invalid")
+                write!(
+                    f,
+                    "identifier field '{field}' is empty, oversized, or invalid"
+                )
             }
             Self::DuplicateReceiptId { receipt_id } => {
                 write!(f, "duplicate evidence receipt_id '{receipt_id}'")
@@ -504,7 +507,8 @@ fn compute_transfer_attestation_digest(
         push_framed_bytes(&mut framed, value.as_bytes(), label)
             .map_err(|_| EvidenceTransferError::EncodingFailed)?;
     }
-    let count = u32::try_from(transferred.len()).map_err(|_| EvidenceTransferError::EncodingFailed)?;
+    let count =
+        u32::try_from(transferred.len()).map_err(|_| EvidenceTransferError::EncodingFailed)?;
     framed.extend_from_slice(&count.to_le_bytes());
     for item in transferred {
         push_framed_bytes(&mut framed, item.original_receipt_id.as_bytes(), "id")
@@ -530,11 +534,8 @@ mod tests {
         core::iter::repeat_n(ch, BLAKE3_HEX_LEN).collect()
     }
 
-    fn candidate_id() -> CandidateId {
-        match CandidateId::new("cand-wave5-001") {
-            Ok(id) => id,
-            Err(_) => unreachable!(),
-        }
+    fn candidate_id() -> Result<CandidateId, String> {
+        CandidateId::new("cand-wave5-001").map_err(|err| err.message)
     }
 
     fn valid_receipts(source_tree_id: &str) -> Vec<VerifiableEvidenceReceipt> {
@@ -567,12 +568,13 @@ mod tests {
     }
 
     #[test]
-    fn transfers_octet_test_and_noble_receipts_on_observable_preserving_wasm_rebase() {
+    fn transfers_octet_test_and_noble_receipts_on_observable_preserving_wasm_rebase()
+    -> Result<(), String> {
         let src = hex64('a');
         let dst = hex64('b');
         let req = ReplayEvidenceTransferRequest {
             policy_schema: REVISION_CLASSIFICATION_POLICY_SCHEMA.to_string(),
-            candidate_id: candidate_id(),
+            candidate_id: candidate_id()?,
             source_tree_id: src.clone(),
             rebased_tree_id: dst.clone(),
             classification: RevisionClassificationKind::ObservablePreservingWasmRebase {
@@ -598,18 +600,22 @@ mod tests {
             for item in &transferred_receipts {
                 assert_eq!(item.rebased_tree_id, dst);
                 assert!(is_canonical_blake3_hex(&item.transferred_receipt_digest));
-                assert_ne!(item.transferred_receipt_digest, item.original_receipt_digest);
+                assert_ne!(
+                    item.transferred_receipt_digest,
+                    item.original_receipt_digest
+                );
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn semantic_delta_forces_fresh_verification() {
+    fn semantic_delta_forces_fresh_verification() -> Result<(), String> {
         let src = hex64('a');
         let dst = hex64('c');
         let req = ReplayEvidenceTransferRequest {
             policy_schema: REVISION_CLASSIFICATION_POLICY_SCHEMA.to_string(),
-            candidate_id: candidate_id(),
+            candidate_id: candidate_id()?,
             source_tree_id: src.clone(),
             rebased_tree_id: dst.clone(),
             classification: RevisionClassificationKind::SemanticDelta {
@@ -634,10 +640,11 @@ mod tests {
                 ],
             }
         );
+        Ok(())
     }
 
     #[test]
-    fn failed_receipt_or_unlocked_pack_cannot_transfer() {
+    fn failed_receipt_or_unlocked_pack_cannot_transfer() -> Result<(), String> {
         let src = hex64('a');
         let dst = hex64('d');
         let mut receipts = valid_receipts(&src);
@@ -646,7 +653,7 @@ mod tests {
         }
         let failed_req = ReplayEvidenceTransferRequest {
             policy_schema: REVISION_CLASSIFICATION_POLICY_SCHEMA.to_string(),
-            candidate_id: candidate_id(),
+            candidate_id: candidate_id()?,
             source_tree_id: src.clone(),
             rebased_tree_id: dst.clone(),
             classification: RevisionClassificationKind::ObservablePreservingWasmRebase {
@@ -666,7 +673,7 @@ mod tests {
 
         let unlocked_req = ReplayEvidenceTransferRequest {
             policy_schema: REVISION_CLASSIFICATION_POLICY_SCHEMA.to_string(),
-            candidate_id: candidate_id(),
+            candidate_id: candidate_id()?,
             source_tree_id: src.clone(),
             rebased_tree_id: dst,
             classification: RevisionClassificationKind::ObservablePreservingWasmRebase {
@@ -682,5 +689,6 @@ mod tests {
                 reason: EvidenceTransferError::UnlockedWasmPackRef { .. }
             }
         ));
+        Ok(())
     }
 }

@@ -1,10 +1,32 @@
 //! Bounded subprocess deploy driver backed by `crate::exec::Child`.
 
 const DEFAULT_MAX_OUTPUT_BYTES_U64: u64 = 65_536;
+/// Safe fallback `PATH` passed to `onix-deploy` when ambient `PATH` is unset.
+const DEFAULT_DEPLOY_PATH: &str = "/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin";
 
 const _: () = {
     assert!(DEFAULT_MAX_OUTPUT_BYTES_U64 == super::port::DEFAULT_DEPLOY_MAX_OUTPUT_BYTES as u64);
 };
+
+/// Collect the explicit safe runtime environment (`PATH`, `HOME`,
+/// `SSH_AUTH_SOCK` when present) passed to `onix-deploy` under
+/// `EnvironmentMode::Clear`.
+#[must_use]
+pub(crate) fn collect_runtime_env_from(
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let mut env = Vec::with_capacity(3);
+    let path_val = lookup("PATH")
+        .filter(|val| !val.is_empty())
+        .unwrap_or_else(|| std::ffi::OsString::from(DEFAULT_DEPLOY_PATH));
+    env.push((std::ffi::OsString::from("PATH"), path_val));
+    for key in ["HOME", "SSH_AUTH_SOCK"] {
+        if let Some(val) = lookup(key).filter(|v| !v.is_empty()) {
+            env.push((std::ffi::OsString::from(key), val));
+        }
+    }
+    env
+}
 
 /// Bounded subprocess [`super::port::DeployDriver`] invoking `onix-deploy` (and
 /// an optional cleanup helper binary) through `bounded-exec` when explicitly
@@ -21,7 +43,8 @@ pub struct SubprocessDeployDriver {
 
 impl SubprocessDeployDriver {
     /// Construct a bounded subprocess deploy driver pointing at `deploy_binary`
-    /// (typically `onix-deploy`) and `working_dir`.
+    /// (typically `onix-deploy`) and `working_dir`, seeded with safe explicit
+    /// runtime environment variables (`PATH`, `HOME`, `SSH_AUTH_SOCK` when set).
     #[must_use]
     pub fn new(deploy_binary: std::path::PathBuf, working_dir: std::path::PathBuf) -> Self {
         Self {
@@ -30,7 +53,7 @@ impl SubprocessDeployDriver {
             cleanup_binary: None,
             timeout_ms: super::port::DEFAULT_DEPLOY_TIMEOUT_MS,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES_U64,
-            environment: Vec::new(),
+            environment: collect_runtime_env_from(crate::runtime::env_var_os),
         }
     }
 
@@ -55,21 +78,55 @@ impl SubprocessDeployDriver {
         self
     }
 
-    /// Append an explicit environment variable passed to the cleared child
-    /// environment.
+    /// Set or override an explicit environment variable passed to the cleared
+    /// child environment.
     #[must_use]
     pub fn with_env(
         mut self,
         name: impl Into<std::ffi::OsString>,
         value: impl Into<std::ffi::OsString>,
     ) -> Self {
-        self.environment.push((name.into(), value.into()));
+        let key = name.into();
+        let val = value.into();
+        self.environment.retain(|(existing, _)| existing != &key);
+        self.environment.push((key, val));
         self
     }
 
     #[must_use]
     pub fn deploy_binary(&self) -> &std::path::Path {
         &self.deploy_binary
+    }
+
+    /// Compute the effective child environment list for one deploy invocation.
+    #[must_use]
+    pub(crate) fn deploy_env_entries(
+        &self,
+        target_rev: &str,
+        claim_id: Option<&str>,
+        claim_fence: Option<u64>,
+    ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        let mut entries = self.environment.clone();
+        entries.retain(|(k, _)| {
+            k != "KILN_TARGET_REV" && k != "KILN_DEPLOY_CLAIM_ID" && k != "KILN_DEPLOY_FENCE"
+        });
+        entries.push((
+            std::ffi::OsString::from("KILN_TARGET_REV"),
+            std::ffi::OsString::from(target_rev),
+        ));
+        if let Some(id) = claim_id {
+            entries.push((
+                std::ffi::OsString::from("KILN_DEPLOY_CLAIM_ID"),
+                std::ffi::OsString::from(id),
+            ));
+        }
+        if let Some(fence) = claim_fence {
+            entries.push((
+                std::ffi::OsString::from("KILN_DEPLOY_FENCE"),
+                std::ffi::OsString::from(fence.to_string()),
+            ));
+        }
+        entries
     }
 
     fn max_output_limit(&self) -> Result<usize, String> {
@@ -81,8 +138,21 @@ impl SubprocessDeployDriver {
 
 impl super::port::DeployDriver for SubprocessDeployDriver {
     fn run_deploy(&self, host: &str, target_rev: &str) -> Result<(), String> {
+        self.run_deploy_with_claim(host, target_rev, None, None)
+    }
+
+    fn run_deploy_with_claim(
+        &self,
+        host: &str,
+        target_rev: &str,
+        claim_id: Option<&str>,
+        claim_fence: Option<u64>,
+    ) -> Result<(), String> {
         super::port::validate_driver_host(host)?;
         super::port::validate_driver_arg("target_rev", target_rev)?;
+        if let Some(id) = claim_id {
+            super::port::validate_driver_arg("claim_id", id)?;
+        }
         let max_output_bytes = self.max_output_limit()?;
         let mut child = crate::exec::Child::new(
             &self.deploy_binary,
@@ -90,10 +160,9 @@ impl super::port::DeployDriver for SubprocessDeployDriver {
             self.timeout_ms,
             max_output_bytes,
         )
-        .arg(host)
-        .env("KILN_TARGET_REV", target_rev);
-        for (name, value) in &self.environment {
-            child = child.env(name.clone(), value.clone());
+        .arg(host);
+        for (name, value) in self.deploy_env_entries(target_rev, claim_id, claim_fence) {
+            child = child.env(name, value);
         }
         child.run()?.require_success().map(|_| ())
     }

@@ -905,10 +905,7 @@ where
             Ok((loaded, outbox_store))
         }) {
             Ok((loaded, outbox_store)) => (loaded, Some(outbox_store)),
-            Err(_) => (
-                StatusOutbox::new(limits).unwrap_or_else(|_| unreachable!()),
-                None,
-            ),
+            Err(_) => (StatusOutbox::reviewed(), None),
         };
         let run_lanes = seed_run_lanes(&outbox);
         Self {

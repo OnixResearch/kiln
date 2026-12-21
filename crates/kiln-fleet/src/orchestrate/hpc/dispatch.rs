@@ -24,7 +24,24 @@ impl super::service::SlurmClusterBridge {
         let cfg = self.require_enabled()?;
         super::codec::validate_submit_request(cfg, req)?;
 
+        let _submit_guard =
+            self.submit_lock
+                .lock()
+                .map_err(|_| super::fault::SlurmError::Unavailable {
+                    code: "slurm_submit_lock_poisoned",
+                    message: "slurm submission lock is poisoned".to_owned(),
+                })?;
+
         let current_status = self.status(now_ms);
+        if let Some(status_error) = current_status.error {
+            return Err(super::fault::SlurmError::Unavailable {
+                code: "slurm_squeue_unavailable",
+                message: format!(
+                    "refusing sbatch on cluster '{}' while slurm status/squeue is unavailable: {status_error}",
+                    cfg.cluster
+                ),
+            });
+        }
         if current_status.active_jobs >= cfg.max_in_flight {
             return Err(super::fault::SlurmError::Conflict {
                 code: "slurm_max_in_flight",

@@ -122,9 +122,10 @@ impl RadicleJobShell {
             COMMIT_AUTHOR_NAME,
             COMMIT_AUTHOR_EMAIL,
         )?;
+        let type_name = JobCob::type_name_static().map_err(PortFailure::Domain)?;
         reduce(
             &GitCobStore::new(opened.repository()),
-            JobCob::type_name_static(),
+            type_name,
             crate::status::shell::parse_cob_object_id(
                 object,
                 "job_object_identity_invalid",
@@ -184,7 +185,9 @@ impl RadicleJobShell {
         }
 
         let encoded = encoded_actions(plan, &actions)?;
-        let type_name = JobCob::type_name_static().clone();
+        let type_name = JobCob::type_name_static()
+            .map_err(PortFailure::Domain)?
+            .clone();
         let signer = self.resolver.resolve(reason)?;
         if resolved_signer_identity(&signer)? != signer_identity {
             return Err(PortFailure::Domain(Diagnostic::new(
@@ -337,7 +340,9 @@ impl RadicleJobShell {
         namespace: &PublicKey,
         revision: Oid,
     ) -> PortResult<JobTarget> {
-        let type_name = JobCob::type_name_static().clone();
+        let type_name = JobCob::type_name_static()
+            .map_err(PortFailure::Domain)?
+            .clone();
         if let Some(declared) = &plan.object_id {
             let object_id = crate::status::shell::parse_cob_object_id(
                 declared,
@@ -372,17 +377,15 @@ impl RadicleJobShell {
                 matched.push((object_id, job, our_head));
             }
         }
-        match matched.len() {
-            0 => Ok(JobTarget::New),
-            1 => {
-                let (object_id, job, our_head) = matched.pop().unwrap_or_else(|| unreachable!());
-                Ok(JobTarget::Existing {
-                    object_id,
-                    job,
-                    our_head,
-                })
-            }
-            _ => Err(PortFailure::Domain(Diagnostic::new(
+        let mut iter = matched.into_iter();
+        match (iter.next(), iter.next()) {
+            (None, _) => Ok(JobTarget::New),
+            (Some((object_id, job, our_head)), None) => Ok(JobTarget::Existing {
+                object_id,
+                job,
+                our_head,
+            }),
+            (Some(_), Some(_)) => Err(PortFailure::Domain(Diagnostic::new(
                 "job_identity_ambiguous",
                 "job_plan.object_id",
                 "More than one job object binds the requested commit",
@@ -399,7 +402,9 @@ impl RadicleJobShell {
         namespace: &PublicKey,
     ) -> PortResult<JobObservation> {
         let store = GitCobStore::new(repo);
-        let type_name = JobCob::type_name_static().clone();
+        let type_name = JobCob::type_name_static()
+            .map_err(PortFailure::Domain)?
+            .clone();
         let job = reduce(&store, &type_name, object_id)?;
         let uuid = run_uuid(&plan.repository, &plan.revision, &plan.run_id);
         let run = job.run(&namespace.to_string(), &uuid).ok_or_else(|| {

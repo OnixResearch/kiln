@@ -1022,14 +1022,8 @@ fn hc_backend_fails_unsupported_and_missing_targets_cleanly() {
 
     // Invalid worktree arguments on hc must fail closed before spawning.
     assert_eq!(
-        failure(client.create_worktree(
-            "britton-desktop",
-            "other/repo",
-            BRANCH,
-            BASE,
-            &attempt()
-        ))
-        .class,
+        failure(client.create_worktree("britton-desktop", "other/repo", BRANCH, BASE, &attempt()))
+            .class,
         FailureClass::Rejected
     );
     assert_eq!(
@@ -1085,7 +1079,8 @@ fn hc_backend_fails_unsupported_and_missing_targets_cleanly() {
         "{argv_log}"
     );
     assert!(
-        argv_log.contains("exec --on aspen3 -- git -C /srv/kiln/src/kiln worktree list --porcelain"),
+        argv_log
+            .contains("exec --on aspen3 -- git -C /srv/kiln/src/kiln worktree list --porcelain"),
         "{argv_log}"
     );
 
@@ -1182,4 +1177,203 @@ fn hc_json_kind_errors_classify_not_found_as_rejected_and_internal_as_unknown() 
     let internal = failure(client.close_workspace("aspen3", "t9z"));
     assert_eq!(internal.class, FailureClass::Unknown);
     assert!(internal.is_code("internal"));
+}
+
+#[test]
+fn hc_close_workspace_accepts_worktree_path_prunes_worktree_and_start_agent_passes_env() {
+    LazyLock::force(&HC_EXECUTABLE);
+    let dir = tempfile::tempdir().unwrap_or_else(|err| unreachable!("{err}"));
+    let home = dir.path();
+    let client = HerdrClient::new(hc_inventory(home)).unwrap_or_else(|err| unreachable!("{err}"));
+    fs::write(
+        home.join("run.out"),
+        r#"{"address":"aspen3/t7q","state":"live"}"#,
+    )
+    .unwrap_or_else(|_| unreachable!());
+    fs::write(home.join("kill.out"), "").unwrap_or_else(|_| unreachable!());
+    fs::write(home.join("exec.out"), "").unwrap_or_else(|_| unreachable!());
+
+    // 1. start_agent_with_env injects CARGO_TARGET_DIR, CARGO_INCREMENTAL, RUSTC_WRAPPER,
+    //    and ONIX_MANTLE_STATE_DIR into `hc run ... -- env K=V ... <kind>`.
+    let extra_env = vec![
+        (
+            "CARGO_TARGET_DIR".to_owned(),
+            "/srv/kiln/worktrees/abcdef012345/.kiln-target".to_owned(),
+        ),
+        ("CARGO_INCREMENTAL".to_owned(), "0".to_owned()),
+        (
+            "RUSTC_WRAPPER".to_owned(),
+            "/nix/store/fake-mantle/bin/mantle-rustc-wrapper".to_owned(),
+        ),
+        (
+            "ONIX_MANTLE_STATE_DIR".to_owned(),
+            "/var/lib/mantle".to_owned(),
+        ),
+    ];
+    let started = client
+        .start_agent_with_env(
+            "aspen3",
+            "/srv/kiln/worktrees/abcdef012345",
+            NAME,
+            AgentKind::Claude,
+            &extra_env,
+        )
+        .unwrap_or_else(|err| unreachable!("{err}"));
+    assert_eq!(started.agent.pane_id, "t7q");
+
+    // 2. close_workspace accepts an absolute worktree path under worktree_root (no `/` rejection!)
+    //    and invokes BOTH `hc kill` AND `hc exec --on aspen3 -- git -C ... worktree remove --force --force <path>`.
+    client
+        .close_workspace("aspen3", "/srv/kiln/worktrees/abcdef012345")
+        .unwrap_or_else(|err| unreachable!("{err}"));
+
+    let argv: Vec<String> = fs::read_to_string(home.join("hc-argv.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        argv.first().is_some_and(|line| line.contains(
+            "env CARGO_TARGET_DIR=/srv/kiln/worktrees/abcdef012345/.kiln-target CARGO_INCREMENTAL=0 RUSTC_WRAPPER=/nix/store/fake-mantle/bin/mantle-rustc-wrapper ONIX_MANTLE_STATE_DIR=/var/lib/mantle claude"
+        )),
+        "start_agent_with_env must inject boot env into hc run argv: {argv:?}"
+    );
+    assert!(
+        argv.iter()
+            .any(|line| line == "kill aspen3/kiln-abcdef012345"),
+        "close_workspace must kill derived agent handle: {argv:?}"
+    );
+    assert!(
+        argv.iter().any(|line| {
+            line == "exec --on aspen3 -- git -C /srv/kiln/src/kiln worktree remove --force --force /srv/kiln/worktrees/abcdef012345"
+        }),
+        "close_workspace must prune git worktree on Hc backend: {argv:?}"
+    );
+
+    // 3. Reject worktree paths escaping worktree_root fail-closed!
+    assert_eq!(
+        failure(client.close_workspace("aspen3", "/etc/passwd")).class,
+        FailureClass::Rejected
+    );
+    assert_eq!(
+        failure(client.close_workspace("aspen3", "/srv/kiln/worktrees/../escape")).class,
+        FailureClass::Rejected
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn hc_local_close_workspace_with_worktree_rejects_symlink_escape_and_preserves_outside_dir() {
+    LazyLock::force(&HC_EXECUTABLE);
+    let dir = tempfile::tempdir().unwrap_or_else(|err| unreachable!("{err}"));
+    let home = dir.path().join("home");
+    let worktree_root = dir.path().join("worktrees");
+    let outside = dir.path().join("outside-victim");
+    let outside_target = outside.join(".kiln-target");
+    let outside_sub_target = outside.join("sub").join(".kiln-target");
+    fs::create_dir_all(&home).unwrap_or_else(|err| unreachable!("{err}"));
+    fs::create_dir_all(&worktree_root).unwrap_or_else(|err| unreachable!("{err}"));
+    fs::create_dir_all(&outside_target).unwrap_or_else(|err| unreachable!("{err}"));
+    fs::create_dir_all(&outside_sub_target).unwrap_or_else(|err| unreachable!("{err}"));
+    fs::write(outside.join("important.txt"), "do-not-delete")
+        .unwrap_or_else(|err| unreachable!("{err}"));
+    fs::write(outside_target.join("keep.txt"), "do-not-delete")
+        .unwrap_or_else(|err| unreachable!("{err}"));
+    fs::write(outside_sub_target.join("keep2.txt"), "do-not-delete")
+        .unwrap_or_else(|err| unreachable!("{err}"));
+
+    let mut inv = hc_inventory(&home);
+    inv.machines[0].worktree_root = worktree_root.to_string_lossy().into_owned();
+    let client = HerdrClient::new(inv).unwrap_or_else(|err| unreachable!("{err}"));
+    fs::write(home.join("kill.out"), "").unwrap_or_else(|err| unreachable!("{err}"));
+    fs::write(home.join("exec.out"), "").unwrap_or_else(|err| unreachable!("{err}"));
+
+    // 1. Direct symlink inside worktree_root pointing to outside directory containing `.kiln-target`.
+    let direct_link = worktree_root.join("abcdef012345");
+    std::os::unix::fs::symlink(&outside, &direct_link).unwrap_or_else(|err| unreachable!("{err}"));
+    let direct_link_str = direct_link.to_string_lossy().into_owned();
+    let direct_err = failure(client.close_workspace_with_worktree(
+        "britton-desktop",
+        "t7q",
+        Some(&direct_link_str),
+        Some("OnixResearch/kiln"),
+    ));
+    assert_eq!(direct_err.class, FailureClass::Rejected);
+    assert!(
+        direct_err.detail.contains("symlinked local worktree"),
+        "expected symlink rejection, got: {}",
+        direct_err.detail
+    );
+    assert!(
+        outside.join("important.txt").exists() && outside_target.join("keep.txt").exists(),
+        "direct symlink escape must leave outside directory and its .kiln-target intact"
+    );
+
+    // 2. Intermediate symlink inside worktree_root pointing to outside directory (`worktrees/nested/sub`).
+    let intermediate_link = worktree_root.join("nested");
+    std::os::unix::fs::symlink(&outside, &intermediate_link)
+        .unwrap_or_else(|err| unreachable!("{err}"));
+    let nested_sub_str = intermediate_link.join("sub").to_string_lossy().into_owned();
+    let intermediate_err = failure(client.close_workspace_with_worktree(
+        "britton-desktop",
+        "t7q",
+        Some(&nested_sub_str),
+        Some("OnixResearch/kiln"),
+    ));
+    assert_eq!(intermediate_err.class, FailureClass::Rejected);
+    assert!(
+        intermediate_err.detail.contains("escaping worktree_root"),
+        "expected canonical escape rejection, got: {}",
+        intermediate_err.detail
+    );
+    assert!(
+        outside_sub_target.join("keep2.txt").exists(),
+        "intermediate symlink escape must leave outside subdirectory and .kiln-target intact"
+    );
+
+    // 3. Real worktree directory containing a symlinked `.kiln-target` pointing outside.
+    let wt_with_symlink_target = worktree_root.join("111122223333");
+    fs::create_dir_all(&wt_with_symlink_target).unwrap_or_else(|err| unreachable!("{err}"));
+    std::os::unix::fs::symlink(&outside, wt_with_symlink_target.join(".kiln-target"))
+        .unwrap_or_else(|err| unreachable!("{err}"));
+    let wt_symlink_target_str = wt_with_symlink_target.to_string_lossy().into_owned();
+    let target_link_err = failure(client.close_workspace_with_worktree(
+        "britton-desktop",
+        "t7q",
+        Some(&wt_symlink_target_str),
+        Some("OnixResearch/kiln"),
+    ));
+    assert_eq!(target_link_err.class, FailureClass::Rejected);
+    assert!(
+        target_link_err.detail.contains("symlinked `.kiln-target`"),
+        "expected symlinked .kiln-target rejection, got: {}",
+        target_link_err.detail
+    );
+    assert!(
+        outside.join("important.txt").exists() && outside_target.join("keep.txt").exists(),
+        "symlinked .kiln-target must not be followed or delete outside directory"
+    );
+
+    // 4. Legitimate real directory inside worktree_root with real `.kiln-target` IS safely removed.
+    let real_wt = worktree_root.join("444455556666");
+    fs::create_dir_all(real_wt.join(".kiln-target")).unwrap_or_else(|err| unreachable!("{err}"));
+    fs::write(real_wt.join(".kiln-target").join("artifact.bin"), "ok")
+        .unwrap_or_else(|err| unreachable!("{err}"));
+    let real_wt_str = real_wt.to_string_lossy().into_owned();
+    client
+        .close_workspace_with_worktree(
+            "britton-desktop",
+            "t7q",
+            Some(&real_wt_str),
+            Some("OnixResearch/kiln"),
+        )
+        .unwrap_or_else(|err| unreachable!("legitimate local worktree must close cleanly: {err}"));
+    assert!(
+        !real_wt.exists(),
+        "legitimate local worktree should be removed"
+    );
+    assert!(
+        outside.join("important.txt").exists() && outside_target.join("keep.txt").exists(),
+        "outside directory must remain untouched"
+    );
 }

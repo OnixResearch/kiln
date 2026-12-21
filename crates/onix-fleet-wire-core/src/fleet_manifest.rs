@@ -1,8 +1,11 @@
 //! Canonical `onix.iroh-fleet.v1` fleet manifest contract, peer endpoint
 //! selector, and fail-closed Ed25519 public key parsing.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+use alloc::borrow::ToOwned;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt;
 
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
@@ -289,7 +292,7 @@ impl fmt::Display for FleetManifestError {
     }
 }
 
-impl std::error::Error for FleetManifestError {}
+impl core::error::Error for FleetManifestError {}
 
 /// Validate and parse a canonical lowercase 64-hex Ed25519 public key / Iroh `EndpointId`.
 ///
@@ -735,6 +738,8 @@ fn checked_usize_to_u64(value: usize) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+
     use ed25519_dalek::SigningKey;
 
     use super::*;

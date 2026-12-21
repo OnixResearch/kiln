@@ -27,3 +27,9 @@ r[derive.w8.dst_remediate] Control-plane and rollout failures MUST capture deter
 r[derive.w8.microvm_guest_move] Untrusted PR recipes and `fod_inference` agents MUST execute inside `kiln-microvm` / `kiln-adapter-celld` workers supporting live `placement-guest-move` during zero-downtime host drains.
 
 r[derive.w8.multiforge_gate] Every incoming patch from GitHub, Radicle COBs, Tangled, or Patchgate MUST pass `secret-screen-core`, `cargo-octet seams --fail-on-weaker-drift`, `compiler-lab validate vein-equiv`, `kamacite-validate`, and `VerifiedBitForBit` quorum while emitting structured CDEvents.
+
+#### Scenario: Multi-forge patch fails closed when any verification gate rejects
+
+- GIVEN an incoming patch from GitHub, Radicle, Tangled, or Patchgate
+- WHEN any required secret-screen, semantic-drift, or quorum-verification gate fails
+- THEN Kiln rejects landing and emits a structured failure CDEvent without mutating trunk

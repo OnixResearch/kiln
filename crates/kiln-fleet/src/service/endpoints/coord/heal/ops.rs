@@ -218,14 +218,59 @@ impl crate::gateway::core::Service {
 
     pub(in crate::gateway) fn remediate_apply(
         &self,
-        machine: &str,
+        principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
         body: &[u8],
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
-        self.operator_or_token(machine)?;
         let parsed: RemediateApplyBody = crate::gateway::core::diag::parse_body(body)?;
+        let is_admin = if principal.token_id.is_some() {
+            principal.is_admin()
+        } else {
+            self.is_effective_operator(principal.machine.as_str())
+        };
+        if !is_admin {
+            if principal.token_id.is_none() {
+                return Err(crate::gateway::core::err_reply(
+                    403,
+                    "fleet_operator",
+                    "only an operator machine or authorized API token may apply remediation",
+                ));
+            }
+            if !kiln_fleet_core::tokens::role_permits(
+                principal.role,
+                kiln_fleet_core::tokens::ApiTokenAction::ManageEffects,
+            ) {
+                return Err(crate::gateway::core::err_reply(
+                    403,
+                    "fleet_token",
+                    "api token role does not permit remediation application",
+                ));
+            }
+            let repo_trimmed = parsed.report.repository.trim();
+            let repo_allowed = !repo_trimmed.is_empty()
+                && principal.allowed_repos.iter().any(|pattern| {
+                    kiln_fleet_core::tokens::repo_matches_scope(repo_trimmed, pattern)
+                });
+            if !repo_allowed {
+                return Err(crate::gateway::core::err_reply(
+                    403,
+                    "fleet_token_repo_denied",
+                    format!(
+                        "api token `{}` is not authorized to apply remediation for repository `{}`",
+                        principal.display_name(),
+                        parsed.report.repository
+                    ),
+                ));
+            }
+        }
         let report = build_failure_report(parsed.report, now_ms);
-        let policy = parsed.policy.unwrap_or_else(default_remediation_policy);
+        // Strip caller-supplied RemediationPolicy overrides from non-admins so
+        // non-admins cannot bypass branch allowlists, attempt caps, or cooldowns.
+        let policy = if is_admin {
+            parsed.policy.unwrap_or_else(default_remediation_policy)
+        } else {
+            default_remediation_policy()
+        };
         let mut pool = self.open("POST /v1/remediate/apply")?;
         let outcome = crate::gateway::core::checked_out_mut(&mut pool)?
             .enqueue_remediation_work(&policy, &report, now_ms)
@@ -235,7 +280,7 @@ impl crate::gateway::core::Service {
         crate::log::info(
             "api.remediation_applied",
             serde_json::json!({
-                "actor": machine,
+                "actor": principal.display_name(),
                 "fingerprint": outcome.fingerprint,
                 "enqueued": outcome.enqueued,
                 "attempt_key": outcome.attempt_key,

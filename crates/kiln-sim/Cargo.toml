@@ -18,8 +18,10 @@ kiln-http-shell.workspace = true
 kiln-impl-core.workspace = true
 kiln-implementer.workspace = true
 kiln-provider-api.workspace = true
+kiln-review-core.workspace = true
 kiln-types.workspace = true
 kiln-web-service = { path = "../kiln-web-service" }
+molten-raft-core.workspace = true
 rusqlite.workspace = true
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json.workspace = true

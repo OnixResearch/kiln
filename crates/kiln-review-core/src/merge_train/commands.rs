@@ -7,9 +7,7 @@ use alloc::vec::Vec;
 use super::MAX_TOUCHED_PATHS_PER_ENTRY;
 use super::batch_id::BatchId;
 use super::bisect::bisect_entries_fifo;
-use super::commutativity::{
-    CommutativityProof, MAX_COMMUTATIVITY_PROOFS, TransformDerivationRef,
-};
+use super::commutativity::{CommutativityProof, MAX_COMMUTATIVITY_PROOFS, TransformDerivationRef};
 use super::conflict::{ConflictLocation, ConflictTriage, classify_conflicts};
 use super::error::MergeTrainError;
 use super::events::{MergeTrainEvent, MergeTrainEventKind};
@@ -18,6 +16,19 @@ use super::types::{
     CommandOutcome, EjectionReason, MergeTrainCommand, MergeTrainEffect, MergeTrainEntry,
 };
 use super::validation::{validate_actor, validate_ident, validate_reason, validate_repo_path};
+use super::vein_gate::{ProofCertVerificationBindings, VeinMergeTrainGateInput};
+
+struct EnqueueArgs {
+    pr_number: u64,
+    repository: String,
+    target_branch: String,
+    head_sha: String,
+    change_id: Option<String>,
+    author: String,
+    reviewed: bool,
+    last_green_ms: Option<u64>,
+    enqueued_at_ms: u64,
+}
 
 impl MergeTrainState {
     pub(super) fn apply_in_place(
@@ -35,7 +46,7 @@ impl MergeTrainState {
                 reviewed,
                 last_green_ms,
                 enqueued_at_ms,
-            } => self.handle_enqueue(
+            } => self.handle_enqueue(EnqueueArgs {
                 pr_number,
                 repository,
                 target_branch,
@@ -45,7 +56,7 @@ impl MergeTrainState {
                 reviewed,
                 last_green_ms,
                 enqueued_at_ms,
-            ),
+            }),
             MergeTrainCommand::PrSynchronized {
                 pr_number,
                 new_head_sha,
@@ -113,22 +124,112 @@ impl MergeTrainState {
             MergeTrainCommand::RecordCommutativityProof { proof } => {
                 self.handle_record_commutativity_proof(proof)
             }
+            MergeTrainCommand::EnqueueWithVeinGate {
+                pr_number,
+                repository,
+                target_branch,
+                head_sha,
+                change_id,
+                author,
+                reviewed,
+                last_green_ms,
+                enqueued_at_ms,
+                vein_gate_input,
+                vein_gate_bindings,
+            } => {
+                self.enforce_vein_gate_admission(
+                    pr_number,
+                    &head_sha,
+                    &vein_gate_input,
+                    &vein_gate_bindings,
+                )?;
+                self.handle_enqueue_core(EnqueueArgs {
+                    pr_number,
+                    repository,
+                    target_branch,
+                    head_sha,
+                    change_id,
+                    author,
+                    reviewed,
+                    last_green_ms,
+                    enqueued_at_ms,
+                })
+            }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn handle_enqueue(
-        &mut self,
+    fn enforce_vein_gate_admission(
+        &self,
         pr_number: u64,
-        repository: String,
-        target_branch: String,
-        head_sha: String,
-        change_id: Option<String>,
-        author: String,
-        reviewed: bool,
-        last_green_ms: Option<u64>,
-        enqueued_at_ms: u64,
+        head_sha: &str,
+        vein_gate_input: &VeinMergeTrainGateInput,
+        vein_gate_bindings: &ProofCertVerificationBindings,
+    ) -> Result<(), MergeTrainError> {
+        if vein_gate_input.pr_number != pr_number {
+            return Err(MergeTrainError::InvalidInput {
+                field: "vein_gate_input.pr_number".to_string(),
+                reason: format!(
+                    "vein gate input pr_number {} does not match enqueue pr_number {pr_number}",
+                    vein_gate_input.pr_number
+                ),
+            });
+        }
+        if vein_gate_input.head_sha != head_sha {
+            return Err(MergeTrainError::InvalidInput {
+                field: "vein_gate_input.head_sha".to_string(),
+                reason: format!(
+                    "vein gate input head_sha '{}' does not match enqueue head_sha '{head_sha}'",
+                    vein_gate_input.head_sha
+                ),
+            });
+        }
+        let verdict = self.evaluate_vein_gate_with_bindings(vein_gate_input, vein_gate_bindings);
+        if !verdict.admitted {
+            let summary = verdict
+                .rejections
+                .first()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "vein merge-train gate rejected PR".to_string());
+            return Err(MergeTrainError::VeinGateRejected {
+                pr_number,
+                gate_digest: verdict.gate_digest,
+                rejection_count: verdict.rejections.len(),
+                summary,
+            });
+        }
+        Ok(())
+    }
+
+    fn handle_enqueue(&mut self, args: EnqueueArgs) -> Result<CommandOutcome, MergeTrainError> {
+        if let Some(ref gate_cfg) = self.policy.vein_gate
+            && gate_cfg.enabled
+            && gate_cfg.enforce_on_enqueue
+        {
+            return Err(MergeTrainError::VeinGateRejected {
+                pr_number: args.pr_number,
+                gate_digest: String::new(),
+                rejection_count: 1,
+                summary: "bare Enqueue is rejected while Vein merge-train gate enforcement is enabled; use EnqueueWithVeinGate".to_string(),
+            });
+        }
+        self.handle_enqueue_core(args)
+    }
+
+    fn handle_enqueue_core(
+        &mut self,
+        args: EnqueueArgs,
     ) -> Result<CommandOutcome, MergeTrainError> {
+        let EnqueueArgs {
+            pr_number,
+            repository,
+            target_branch,
+            head_sha,
+            change_id,
+            author,
+            reviewed,
+            last_green_ms,
+            enqueued_at_ms,
+        } = args;
         self.policy.validate()?;
         if pr_number == 0 {
             return Err(MergeTrainError::InvalidInput {
@@ -690,7 +791,8 @@ impl MergeTrainState {
                 | MergeTrainError::StaleBatchBase { .. }
                 | MergeTrainError::TrainPaused
                 | MergeTrainError::ConflictLimitExceeded { .. }
-                | MergeTrainError::InvalidConflictPath { .. }) => other,
+                | MergeTrainError::InvalidConflictPath { .. }
+                | MergeTrainError::VeinGateRejected { .. }) => other,
             })?;
             canonical.insert(path);
         }
@@ -736,18 +838,25 @@ impl MergeTrainState {
             None => {
                 return Err(MergeTrainError::InvalidInput {
                     field: "target_base_sha".to_string(),
-                    reason:
-                        "target base SHA must be known before recording commutativity proofs"
-                            .to_string(),
+                    reason: "target base SHA must be known before recording commutativity proofs"
+                        .to_string(),
                 });
             }
         }
-        if !self.queued.iter().any(|entry| entry.pr_number == proof.pr_a) {
+        if !self
+            .queued
+            .iter()
+            .any(|entry| entry.pr_number == proof.pr_a)
+        {
             return Err(MergeTrainError::EntryNotFound {
                 pr_number: proof.pr_a,
             });
         }
-        if !self.queued.iter().any(|entry| entry.pr_number == proof.pr_b) {
+        if !self
+            .queued
+            .iter()
+            .any(|entry| entry.pr_number == proof.pr_b)
+        {
             return Err(MergeTrainError::EntryNotFound {
                 pr_number: proof.pr_b,
             });

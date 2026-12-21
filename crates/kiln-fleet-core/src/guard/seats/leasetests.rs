@@ -196,10 +196,7 @@ fn chaoscontrol_regression_clock_saturation_and_monotonic_fence_after_release_an
         .release("aspen3", "t11", "alice@onix.dev", false, t0 + 1_000)
         .unwrap_or_else(|e| unreachable!("release failed: {e:?}"));
     assert_eq!(released.fence, acquired.fence);
-    assert_eq!(
-        reg.state("aspen3", "t11", t0 + 2_000).fence,
-        acquired.fence
-    );
+    assert_eq!(reg.state("aspen3", "t11", t0 + 2_000).fence, acquired.fence);
 
     reg.sweep_expired(t0 + 60_000);
     assert_eq!(

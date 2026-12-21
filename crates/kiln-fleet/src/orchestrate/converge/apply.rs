@@ -15,6 +15,9 @@ pub struct ReconcileExecutor {
     pub(super) host_failures: std::collections::BTreeMap<String, u32>,
     pub(super) finalizer_attempts:
         std::collections::BTreeMap<(String, kiln_fleet_core::finalizers::FinalizerKey), (u32, u64)>,
+    /// Active `<machine> system` deploy claims held by this reconciler, keyed by machine label.
+    pub(super) active_deploy_claims:
+        std::collections::BTreeMap<String, (kiln_types::ContentId, u64)>,
 }
 
 impl std::fmt::Debug for ReconcileExecutor {
@@ -26,6 +29,7 @@ impl std::fmt::Debug for ReconcileExecutor {
             .field("max_consecutive_failures", &self.max_consecutive_failures)
             .field("host_failures", &self.host_failures)
             .field("finalizer_attempts", &self.finalizer_attempts)
+            .field("active_deploy_claims", &self.active_deploy_claims.len())
             .finish_non_exhaustive()
     }
 }
@@ -64,6 +68,7 @@ impl ReconcileExecutor {
             max_consecutive_failures: super::port::MAX_CONSECUTIVE_FAILURES,
             host_failures: std::collections::BTreeMap::new(),
             finalizer_attempts: std::collections::BTreeMap::new(),
+            active_deploy_claims: std::collections::BTreeMap::new(),
         }
     }
 
@@ -127,6 +132,18 @@ impl ReconcileExecutor {
         store: &mut kiln_implementer::Implementer,
         batch: super::model::ReconcilePlanBatch<'_>,
     ) -> super::model::ReconcileExecutionReport {
+        self.execute_plans_with_service(None, store, batch)
+    }
+
+    /// Execute one planned drift rollout wave and one planned finalizer cleanup
+    /// pass, routing mutations through `service`'s replicated Raft paths when
+    /// cluster replication is active and refusing execution on Raft followers.
+    pub(crate) fn execute_plans_with_service(
+        &mut self,
+        service: Option<&crate::api::Service>,
+        store: &mut kiln_implementer::Implementer,
+        batch: super::model::ReconcilePlanBatch<'_>,
+    ) -> super::model::ReconcileExecutionReport {
         let super::model::ReconcilePlanBatch {
             expected_rv,
             drift_plan,
@@ -143,10 +160,19 @@ impl ReconcileExecutor {
             finalizer_results: Vec::with_capacity(finalizer_plan.actions.len()),
             aborted_on_conflict: false,
         };
+        if service.is_some_and(|svc| svc.cluster().is_some() && !svc.is_commit_authority()) {
+            return report;
+        }
 
         for action in &drift_plan.actions {
-            let outcome =
-                self.execute_drift_action(store, &mut current_rv, action, foreign_claims, now_ms);
+            let outcome = self.execute_drift_action(
+                service,
+                store,
+                &mut current_rv,
+                action,
+                foreign_claims,
+                now_ms,
+            );
             let should_stop = matches!(
                 outcome,
                 super::model::ActionExecutionOutcome::ConflictFailClosed { .. }
@@ -169,7 +195,8 @@ impl ReconcileExecutor {
 
         if !report.aborted_on_conflict {
             for action in &finalizer_plan.actions {
-                let outcome = self.execute_finalizer_action(store, &mut current_rv, action, now_ms);
+                let outcome =
+                    self.execute_finalizer_action(service, store, &mut current_rv, action, now_ms);
                 let is_conflict = matches!(
                     outcome,
                     super::model::ActionExecutionOutcome::ConflictFailClosed { .. }

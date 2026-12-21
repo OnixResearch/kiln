@@ -4,8 +4,8 @@
     "derive-world-mantle-vcs-core"
   ],
   "groups": [
-    "derive-world",
-    "wave-2"
+    "feature:derive-world",
+    "feature:wave-2"
   ],
   "workflow_profile": {
     "id": "spec-driven",

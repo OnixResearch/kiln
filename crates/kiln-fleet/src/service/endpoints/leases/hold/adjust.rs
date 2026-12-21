@@ -56,7 +56,6 @@ struct WidenExec<'a> {
     new_scope: kiln_fleet_core::FleetScope,
     request_id: Option<&'a str>,
     idemp_payload: &'a serde_json::Value,
-    reconcile_target: Option<&'a ReconcileClaimTarget>,
     now_ms: u64,
 }
 
@@ -192,14 +191,7 @@ impl crate::gateway::core::Service {
         let (lease_ms, coordinator, foreign) = resolve(&exec.new_scope)?;
         let mut pool = self.open("POST /v1/claims/{id}/widen")?;
         let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
-        let (target_identity, target_fence) = self.resolve_reconciled_claim_target(
-            implementer,
-            "widen",
-            exec.identity,
-            exec.fence,
-            exec.reconcile_target,
-            exec.now_ms,
-        )?;
+        let (target_identity, target_fence) = (exec.identity, exec.fence);
         self.holder_check(implementer, exec.machine, &target_identity)?;
         let (outcome, _) = implementer
             .fleet_claim(
@@ -240,7 +232,7 @@ impl crate::gateway::core::Service {
         for item in payload.foreign {
             foreign.push(item.into_core()?);
         }
-        self.reconcile_next_fence_if_lagging(payload.leader_min_next_fence);
+        self.reconcile_next_fence_if_lagging(payload.leader_min_next_fence)?;
         let idemp_payload = serde_json::json!({
             "fence": payload.fence,
             "scope": new_scope.text(),
@@ -248,7 +240,6 @@ impl crate::gateway::core::Service {
         });
         let lease_ms = payload.lease_ms;
         let coordinator = payload.coordinator;
-        let reconcile_target = payload.reconcile_target;
         self.execute_widen(
             WidenExec {
                 machine,
@@ -257,7 +248,6 @@ impl crate::gateway::core::Service {
                 new_scope,
                 request_id: payload.request_id.as_deref(),
                 idemp_payload: &idemp_payload,
-                reconcile_target: reconcile_target.as_ref(),
                 now_ms,
             },
             |_| Ok((lease_ms, coordinator, foreign)),
@@ -318,21 +308,14 @@ impl crate::gateway::core::Service {
             .reconcile_target
             .as_ref()
             .and_then(|target| target.leader_next_fence);
-        self.reconcile_next_fence_if_lagging(leader_next_fence);
+        self.reconcile_next_fence_if_lagging(leader_next_fence)?;
         let coordinator = payload
             .coordinator
             .as_deref()
             .unwrap_or(self.config.machine.as_str());
         let mut pool = self.open("POST /v1/claims/{id}/release")?;
         let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
-        let (target_identity, target_fence) = self.resolve_reconciled_claim_target(
-            implementer,
-            "release",
-            identity,
-            payload.fence,
-            payload.reconcile_target.as_ref(),
-            now_ms,
-        )?;
+        let (target_identity, target_fence) = (identity, payload.fence);
         self.holder_check(implementer, machine, &target_identity)?;
         let release_note = payload.note.unwrap_or_default();
         let (outcome, _) = implementer
@@ -399,7 +382,6 @@ impl crate::gateway::core::Service {
                 new_scope,
                 request_id: body.request_id.as_deref(),
                 idemp_payload: &idemp_payload,
-                reconcile_target: None,
                 now_ms,
             },
             |scope| {
@@ -468,21 +450,14 @@ impl crate::gateway::core::Service {
         if let Some((_, _, Some(cached))) = idemp {
             return Ok(cached);
         }
-        self.reconcile_next_fence_if_lagging(payload.leader_min_next_fence);
+        self.reconcile_next_fence_if_lagging(payload.leader_min_next_fence)?;
         let coordinator = payload
             .coordinator
             .as_deref()
             .unwrap_or(self.config.machine.as_str());
         let mut pool = self.open("POST /v1/claims/{id}/narrow")?;
         let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
-        let (target_identity, target_fence) = self.resolve_reconciled_claim_target(
-            implementer,
-            "narrow",
-            identity,
-            payload.fence,
-            payload.reconcile_target.as_ref(),
-            now_ms,
-        )?;
+        let (target_identity, target_fence) = (identity, payload.fence);
         self.holder_check(implementer, machine, &target_identity)?;
         let (outcome, _) = implementer
             .fleet_claim(

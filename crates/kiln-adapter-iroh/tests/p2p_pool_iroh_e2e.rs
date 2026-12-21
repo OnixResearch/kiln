@@ -190,16 +190,12 @@ async fn iroh_loopback_quorum_nar_build_dispatch_verifies_bit_for_bit_agreement(
     let exec_a = Arc::new(DeterministicMemoryBuildExecutor::honest());
     let exec_b = Arc::new(DeterministicMemoryBuildExecutor::honest());
 
-    let state_a = Arc::new(Mutex::new(P2pPoolState::new(
-        "aspen3",
-        "alice",
-        default_cap(),
-    )?));
-    let state_b = Arc::new(Mutex::new(P2pPoolState::new(
-        "leviathan",
-        "bob",
-        default_cap(),
-    )?));
+    let mut initial_state_a = P2pPoolState::new("aspen3", "alice", default_cap())?;
+    initial_state_a.authorize_endpoint(coord_ep.id());
+    let state_a = Arc::new(Mutex::new(initial_state_a));
+    let mut initial_state_b = P2pPoolState::new("leviathan", "bob", default_cap())?;
+    initial_state_b.authorize_endpoint(coord_ep.id());
+    let state_b = Arc::new(Mutex::new(initial_state_b));
 
     let router_a = spawn_p2p_pool_router(
         builder_a_ep.clone(),
@@ -294,47 +290,40 @@ async fn iroh_loopback_divergent_builder_triggers_equivocation_quarantine_and_bl
     let exec_c = Arc::new(DeterministicMemoryBuildExecutor::honest());
     let exec_d = Arc::new(DeterministicMemoryBuildExecutor::honest());
 
+    let make_authorized_state =
+        |builder: &str,
+         owner: &str|
+         -> Result<Arc<Mutex<P2pPoolState>>, Box<dyn std::error::Error>> {
+            let mut st = P2pPoolState::new(builder, owner, default_cap())?;
+            st.authorize_endpoint(coord_ep.id());
+            Ok(Arc::new(Mutex::new(st)))
+        };
+
     let router_a = spawn_p2p_pool_router(
         honest_a_ep.clone(),
         P2pPoolProtocolHandler::new(
-            Arc::new(Mutex::new(P2pPoolState::new(
-                "honest-a",
-                "alice",
-                default_cap(),
-            )?)),
+            make_authorized_state("honest-a", "alice")?,
             Arc::clone(&exec_a) as Arc<_>,
         ),
     );
     let router_rogue = spawn_p2p_pool_router(
         rogue_b_ep.clone(),
         P2pPoolProtocolHandler::new(
-            Arc::new(Mutex::new(P2pPoolState::new(
-                "rogue-b",
-                "bob",
-                default_cap(),
-            )?)),
+            make_authorized_state("rogue-b", "bob")?,
             Arc::clone(&exec_rogue) as Arc<_>,
         ),
     );
     let router_c = spawn_p2p_pool_router(
         honest_c_ep.clone(),
         P2pPoolProtocolHandler::new(
-            Arc::new(Mutex::new(P2pPoolState::new(
-                "honest-c",
-                "carol",
-                default_cap(),
-            )?)),
+            make_authorized_state("honest-c", "carol")?,
             Arc::clone(&exec_c) as Arc<_>,
         ),
     );
     let router_d = spawn_p2p_pool_router(
         honest_d_ep.clone(),
         P2pPoolProtocolHandler::new(
-            Arc::new(Mutex::new(P2pPoolState::new(
-                "honest-d",
-                "dave",
-                default_cap(),
-            )?)),
+            make_authorized_state("honest-d", "dave")?,
             Arc::clone(&exec_d) as Arc<_>,
         ),
     );
@@ -478,17 +467,30 @@ async fn live_daemon_peers_file_discovery_status_and_iroh_quorum_build_dispatch(
 -> Result<(), Box<dyn std::error::Error>> {
     let tmp = tempfile::tempdir()?;
 
+    // Pre-provision coordinator's persisted key so we can authorize it on workers and include
+    // self in mantle-cas-peers.json, proving self-skipping + 32-byte key persistence work.
+    let coord_state_dir = tmp.path().join("state-coord");
+    let expected_coord_id = load_or_create_iroh_secret_key(Some(&coord_state_dir))?.public();
+    let key_bytes = std::fs::read(coord_state_dir.join(IROH_SECRET_KEY_FILENAME))?;
+    assert_eq!(key_bytes.len(), 32);
+
     // 1. Start two honest worker daemons with persisted Ed25519 Iroh secret keys.
     let exec_a = Arc::new(DeterministicMemoryBuildExecutor::honest());
     let exec_b = Arc::new(DeterministicMemoryBuildExecutor::honest());
 
     let mut cfg_a = daemon_test_config(tmp.path().join("worker-a.sock"), "aspen3", "alice");
     cfg_a.state_dir = Some(tmp.path().join("state-a"));
+    cfg_a
+        .trusted_builder_keys
+        .insert(expected_coord_id.to_string());
     let worker_a =
         start_p2p_pool_daemon_with_executor(cfg_a, Arc::clone(&exec_a) as Arc<_>).await?;
 
     let mut cfg_b = daemon_test_config(tmp.path().join("worker-b.sock"), "aspen2", "bob");
     cfg_b.state_dir = Some(tmp.path().join("state-b"));
+    cfg_b
+        .trusted_builder_keys
+        .insert(expected_coord_id.to_string());
     let worker_b =
         start_p2p_pool_daemon_with_executor(cfg_b, Arc::clone(&exec_b) as Arc<_>).await?;
 
@@ -502,13 +504,6 @@ async fn live_daemon_peers_file_discovery_status_and_iroh_quorum_build_dispatch(
         .first()
         .ok_or("worker_b missing bound socket")?
         .port();
-
-    // Pre-provision coordinator's persisted key so we can include self in mantle-cas-peers.json
-    // and prove self-skipping + 32-byte key persistence work end-to-end.
-    let coord_state_dir = tmp.path().join("state-coord");
-    let expected_coord_id = load_or_create_iroh_secret_key(Some(&coord_state_dir))?.public();
-    let key_bytes = std::fs::read(coord_state_dir.join(IROH_SECRET_KEY_FILENAME))?;
-    assert_eq!(key_bytes.len(), 32);
 
     let peers_json_path = tmp.path().join("mantle-cas-peers.json");
     let peers_manifest = serde_json::json!({
@@ -708,16 +703,16 @@ async fn live_daemon_iroh_equivocation_quarantines_peers_and_declines_when_insuf
         b"rogue-backdoor-nar",
     ));
 
-    let worker_honest = start_p2p_pool_daemon_with_executor(
-        daemon_test_config(tmp.path().join("honest.sock"), "honest-a", "alice"),
-        Arc::clone(&exec_honest) as Arc<_>,
-    )
-    .await?;
-    let worker_rogue = start_p2p_pool_daemon_with_executor(
-        daemon_test_config(tmp.path().join("rogue.sock"), "rogue-b", "bob"),
-        Arc::clone(&exec_rogue) as Arc<_>,
-    )
-    .await?;
+    let (coord_key_path, coord_id) = write_hex_secret_key(tmp.path(), "equiv-coord.key", 0x39)?;
+
+    let mut cfg_honest = daemon_test_config(tmp.path().join("honest.sock"), "honest-a", "alice");
+    cfg_honest.trusted_builder_keys.insert(coord_id.to_string());
+    let worker_honest =
+        start_p2p_pool_daemon_with_executor(cfg_honest, Arc::clone(&exec_honest) as Arc<_>).await?;
+    let mut cfg_rogue = daemon_test_config(tmp.path().join("rogue.sock"), "rogue-b", "bob");
+    cfg_rogue.trusted_builder_keys.insert(coord_id.to_string());
+    let worker_rogue =
+        start_p2p_pool_daemon_with_executor(cfg_rogue, Arc::clone(&exec_rogue) as Arc<_>).await?;
 
     let honest_addr = *worker_honest
         .bound_sockets()
@@ -731,6 +726,7 @@ async fn live_daemon_iroh_equivocation_quarantines_peers_and_declines_when_insuf
     // 2. Start coordinator daemon configured via `--peer=<endpoint_id>@<ip>:<port>`.
     let coord_sock = tmp.path().join("coord.sock");
     let mut cfg_coord = daemon_test_config(coord_sock.clone(), "coord-host", "carol");
+    cfg_coord.iroh_secret_key = Some(coord_key_path);
     cfg_coord.peers = vec![
         PeerCliSpec::parse(&format!("{}@{}", worker_honest.endpoint_id(), honest_addr))?,
         PeerCliSpec::parse(&format!("{}@{}", worker_rogue.endpoint_id(), rogue_addr))?,
@@ -892,6 +888,7 @@ async fn live_daemon_hex_secret_key_peer_port_override_self_filter_and_probe_pee
     // Start aspen1 first.
     let mut cfg_aspen1 = daemon_test_config(tmp.path().join("aspen1.sock"), "aspen1", "alice");
     cfg_aspen1.iroh_secret_key = Some(aspen1_key_path.clone());
+    cfg_aspen1.trusted_builder_keys.insert(coord_id.to_string());
     let worker_aspen1 = start_p2p_pool_daemon_with_executor(
         cfg_aspen1,
         Arc::new(DeterministicMemoryBuildExecutor::honest()),
@@ -1000,6 +997,7 @@ async fn live_daemon_hex_secret_key_peer_port_override_self_filter_and_probe_pee
     let mut cfg_aspen2 = daemon_test_config(tmp.path().join("aspen2.sock"), "aspen2", "bob");
     cfg_aspen2.iroh_secret_key = Some(aspen2_key_path);
     cfg_aspen2.listen_port = aspen2_port;
+    cfg_aspen2.trusted_builder_keys.insert(coord_id.to_string());
     let worker_aspen2 = start_p2p_pool_daemon_with_executor(
         cfg_aspen2,
         Arc::new(DeterministicMemoryBuildExecutor::honest()),
@@ -1033,7 +1031,7 @@ async fn live_daemon_two_peer_mantle_quorum_dispatch_zero_nix_store()
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempfile::tempdir()?;
-    let (coord_key, _) = write_hex_secret_key(tmp.path(), "coord.key", 0x51)?;
+    let (coord_key, coord_id) = write_hex_secret_key(tmp.path(), "coord.key", 0x51)?;
     let (w1_key, w1_id) = write_hex_secret_key(tmp.path(), "w1.key", 0x52)?;
     let (w2_key, w2_id) = write_hex_secret_key(tmp.path(), "w2.key", 0x53)?;
 
@@ -1055,6 +1053,7 @@ async fn live_daemon_two_peer_mantle_quorum_dispatch_zero_nix_store()
     // Start two live worker daemons with ZERO `nix-store` binary (explicit nonexistent path).
     let mut cfg_w1 = daemon_test_config(tmp.path().join("w1.sock"), "aspen1", "alice");
     cfg_w1.iroh_secret_key = Some(w1_key);
+    cfg_w1.trusted_builder_keys.insert(coord_id.to_string());
     cfg_w1.executor_kind = P2pPoolExecutorKind::Auto;
     cfg_w1.mantle_bin = mantle_bin.clone();
     cfg_w1.nix_store_bin = std::path::PathBuf::from("/nonexistent/nix-store");
@@ -1062,6 +1061,7 @@ async fn live_daemon_two_peer_mantle_quorum_dispatch_zero_nix_store()
 
     let mut cfg_w2 = daemon_test_config(tmp.path().join("w2.sock"), "aspen2", "bob");
     cfg_w2.iroh_secret_key = Some(w2_key);
+    cfg_w2.trusted_builder_keys.insert(coord_id.to_string());
     cfg_w2.executor_kind = P2pPoolExecutorKind::Mantle;
     cfg_w2.mantle_bin = mantle_bin.clone();
     cfg_w2.nix_store_bin = std::path::PathBuf::from("/nonexistent/nix-store");
@@ -1148,5 +1148,148 @@ async fn live_daemon_two_peer_mantle_quorum_dispatch_zero_nix_store()
     coord.shutdown().await?;
     worker_1.shutdown().await?;
     worker_2.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn iroh_unauthenticated_peer_rejected_from_build_dispatch_and_enroll_rate_limited()
+-> Result<(), Box<dyn std::error::Error>> {
+    use kiln_adapter_iroh::P2pPoolErrorCode;
+
+    let server_ep = bind_loopback_endpoint(61, vec![P2P_BUILDER_POOL_ALPN.to_vec()]).await?;
+    let rogue_ep = bind_loopback_endpoint(62, Vec::new()).await?;
+    let enrolling_ep = bind_loopback_endpoint(63, Vec::new()).await?;
+    let target = PeerDialTarget::DirectAddr(loopback_addr(&server_ep));
+
+    let clock_now = Arc::new(AtomicU64::new(50_000));
+    let clock_reader = Arc::clone(&clock_now);
+    let clock = PoolClock::from_fn(move || clock_reader.load(Ordering::SeqCst));
+
+    let mut initial_state = P2pPoolState::new("secure-builder", "britton", default_cap())?;
+    initial_state.enroll_bootstrap_device("britton", "ed25519:bootstrap")?;
+    let state = Arc::new(Mutex::new(initial_state));
+    let executor = Arc::new(DeterministicMemoryBuildExecutor::honest());
+    let handler = P2pPoolProtocolHandler::new(Arc::clone(&state), Arc::clone(&executor) as Arc<_>)
+        .with_clock(clock);
+    let router = spawn_p2p_pool_router(server_ep.clone(), handler);
+
+    // 1. With no pending enrollment and rogue_ep NOT in allowlist, AccessLimit rejects at accept!
+    let rogue_client =
+        P2pPoolClient::new(rogue_ep.clone()).with_rpc_timeout(Duration::from_secs(3));
+    let unauth_build = rogue_client
+        .build_dispatch(
+            &target,
+            "drv-hash-rce",
+            "/nix/store/cccccccccccccccccccccccccccccccc-evil.drv",
+            b"evil-payload",
+        )
+        .await;
+    assert!(
+        unauth_build.is_err(),
+        "unauthenticated peer must be rejected from BuildDispatch"
+    );
+    assert_eq!(
+        executor.invocation_count(),
+        0,
+        "executor must NEVER run for unauthenticated peer"
+    );
+
+    // 2. Even while an enrollment link code IS active, unauthenticated peers are STILL rejected
+    //    from BuildDispatch and PoolStatus with Unauthorized and 0 executor invocations!
+    let code = {
+        let mut guard = state.lock().await;
+        guard.issue_link_code("britton", "ed25519:bootstrap", &[0x77; 32], 50_000)?
+    };
+
+    let unauth_during_enroll = rogue_client
+        .build_dispatch(
+            &target,
+            "drv-hash-rce-2",
+            "/nix/store/cccccccccccccccccccccccccccccccc-evil2.drv",
+            b"evil-payload-2",
+        )
+        .await;
+    assert!(
+        matches!(
+            unauth_during_enroll,
+            Err(P2pPoolError::RemoteError {
+                code: P2pPoolErrorCode::Unauthorized,
+                ..
+            })
+        ),
+        "expected Unauthorized during enrollment window, got {unauth_during_enroll:?}"
+    );
+    assert!(matches!(
+        rogue_client.pool_status(&target).await,
+        Err(P2pPoolError::RemoteError {
+            code: P2pPoolErrorCode::Unauthorized,
+            ..
+        })
+    ));
+    assert_eq!(executor.invocation_count(), 0);
+
+    // 3. EnrollRedeem rejects spoofed endpoint key device_id and rate-limits after 5 failures!
+    let spoofed_device = format!("ed25519:{}", enrolling_ep.id());
+    let spoof_err = rogue_client
+        .enroll_redeem(&target, &code.token, &spoofed_device)
+        .await;
+    assert!(
+        matches!(
+            spoof_err,
+            Err(P2pPoolError::RemoteError {
+                code: P2pPoolErrorCode::LinkCodeRejected,
+                ..
+            })
+        ),
+        "spoofed device_id must fail closed, got {spoof_err:?}"
+    );
+
+    for _ in 0..4 {
+        let _ = rogue_client
+            .enroll_redeem(&target, "kiln-link-v1-bogus", "rogue-dev")
+            .await;
+    }
+    let rate_limited = rogue_client
+        .enroll_redeem(&target, &code.token, "rogue-dev")
+        .await;
+    assert!(
+        matches!(
+            rate_limited,
+            Err(P2pPoolError::RemoteError {
+                code: P2pPoolErrorCode::RateLimited,
+                ..
+            })
+        ),
+        "6th failed enrollment attempt must be rate-limited, got {rate_limited:?}"
+    );
+
+    // 4. Legitimate enrolling peer redeems the code bound to its own remote_id, becoming authorized!
+    let enrolling_client =
+        P2pPoolClient::new(enrolling_ep.clone()).with_rpc_timeout(Duration::from_secs(5));
+    let member = enrolling_client
+        .enroll_redeem(&target, &code.token, &spoofed_device)
+        .await?;
+    assert_eq!(member, "britton");
+    assert_eq!(
+        state
+            .lock()
+            .await
+            .enrolled_endpoint_for_device(&spoofed_device),
+        Some(enrolling_ep.id())
+    );
+    let artifact = enrolling_client
+        .build_dispatch(
+            &target,
+            "drv-hash-authorized",
+            "/nix/store/cccccccccccccccccccccccccccccccc-ok.drv",
+            b"ok",
+        )
+        .await?;
+    assert_eq!(artifact.builder_id, "secure-builder");
+    assert_eq!(executor.invocation_count(), 1);
+
+    router.shutdown().await?;
+    rogue_ep.close().await;
+    enrolling_ep.close().await;
     Ok(())
 }

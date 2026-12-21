@@ -7,15 +7,17 @@ use kiln_adapter_radicle::source::{
     RadicleSourceProfile, RadicleSourceResult, RadicleSourceSelection, admit_source_profile,
 };
 use kiln_ci_core::build::{BuildEvaluationOutcome, admit_build_evaluation};
-use kiln_ci_core::discovery::{DiscoveryEffectPlan, DiscoveryTerminal, admit_discovery_observation};
+use kiln_ci_core::discovery::{
+    DiscoveryEffectPlan, DiscoveryTerminal, admit_discovery_observation,
+};
 use kiln_ci_core::domain::{Outcome, Product};
 use kiln_ci_core::source::validate_resolution;
-use kiln_types::{
-    Alias, AttemptId, CandidateId, ContentId, EffectId, EvaluationId, ExternalRef, RunId,
-};
 use kiln_nix_build::{NixBuildIntent, plan_for_task};
 use kiln_onixos_pilot::WorkerResult;
 use kiln_provider_api::{TriggerEventKind, TriggerRequest};
+use kiln_types::{
+    Alias, AttemptId, CandidateId, ContentId, EffectId, EvaluationId, ExternalRef, RunId,
+};
 use serde::{Deserialize, Serialize};
 
 pub type Result<T, E = String> = std::result::Result<T, E>;
@@ -458,16 +460,34 @@ mod build_support;
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::build_support::{alias, config, content, intent};
+    use super::build_support;
     use super::*;
     use kiln_adapter_nix_eval::{NixEvalLimits, NixEvalRuntimeBinding};
-    use kiln_ci_core::build::{BuildCacheKind, BuildEvaluationObservation, BuildProductObservation};
+    use kiln_ci_core::build::{
+        BuildCacheKind, BuildEvaluationObservation, BuildProductObservation,
+    };
     use kiln_ci_core::discovery::*;
     use kiln_ci_core::source::{
         GitObjectFormat, GitResolutionFacts, SourceNativeFacts, SourceResolution,
     };
-    use kiln_types::{PipelineRevisionId, PolicyId, ProjectId, ProviderProfileId};
     use kiln_nix_build::plan_for_task;
+    use kiln_types::{PipelineRevisionId, PolicyId, ProjectId, ProviderProfileId};
+
+    fn content(character: char) -> ContentId {
+        build_support::content(character).unwrap_or_else(|_| unreachable!())
+    }
+
+    fn alias(value: &str) -> Alias {
+        build_support::alias(value).unwrap_or_else(|_| unreachable!())
+    }
+
+    fn config() -> NixBuildProfileConfig {
+        build_support::config().unwrap_or_else(|_| unreachable!())
+    }
+
+    fn intent() -> NixBuildIntent {
+        build_support::intent().unwrap_or_else(|_| unreachable!())
+    }
 
     fn observation(
         plan: &DiscoveryEffectPlan,

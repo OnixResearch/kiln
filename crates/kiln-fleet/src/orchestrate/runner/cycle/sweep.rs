@@ -359,15 +359,16 @@ pub(crate) fn has_claim_sweep_work(
     if has_expired_resource_lease {
         return true;
     }
-    registry.waiters.iter().any(|waiter| {
-        match registry.claims.get(&waiter.claim_identity) {
+    registry
+        .waiters
+        .iter()
+        .any(|waiter| match registry.claims.get(&waiter.claim_identity) {
             None => true,
             Some(claim) => {
                 !claim.is_live(now_ms)
                     || (now_ms >= waiter.auto_carve_at_ms && claim.scope.is_whole_repo())
             }
-        }
-    })
+        })
 }
 
 fn has_claim_sweep_work_in_store(
@@ -396,8 +397,8 @@ mod tests {
         let empty = kiln_fleet_core::FleetClaimRegistry::default();
         assert!(!has_claim_sweep_work(&empty, now_ms));
 
-        let scope = kiln_fleet_core::parse_scope("onix/kiln", "crates/a")
-            .map_err(|err| err.message)?;
+        let scope =
+            kiln_fleet_core::parse_scope("onix/kiln", "crates/a").map_err(|err| err.message)?;
         let ctx = kiln_fleet_core::ClaimContext {
             now_ms,
             attempts: &[],
@@ -445,7 +446,10 @@ mod tests {
         let bytes = encode_internal_dispatch_clock(1_700_000_123_456)?;
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
-        assert_eq!(value, serde_json::json!({ "now_ms": 1_700_000_123_456_u64 }));
+        assert_eq!(
+            value,
+            serde_json::json!({ "now_ms": 1_700_000_123_456_u64 })
+        );
         Ok(())
     }
 }

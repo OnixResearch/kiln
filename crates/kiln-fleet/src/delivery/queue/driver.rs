@@ -2,7 +2,9 @@
 //! [`kiln_ci_core::speculative_train`] and [`super::ledger::MergeTrainStore`]
 //! over `jj` + `branchfs` workspaces.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Bounded poll iterations inside a single `step()` call to avoid infinite loops.
 const MAX_SPECULATIVE_ADVANCES_PER_STEP: usize =
@@ -192,8 +194,8 @@ pub struct SubprocessSpeculativePort {
     max_output_bytes: u64,
     max_in_flight_gates: usize,
     instance_id: String,
-    active_workers: std::sync::Arc<std::sync::Mutex<BTreeSet<kiln_types::ContentId>>>,
-    receipt_io_lock: std::sync::Arc<std::sync::Mutex<()>>,
+    active_workers: Arc<std::sync::Mutex<BTreeMap<kiln_types::ContentId, Arc<AtomicBool>>>>,
+    receipt_io_lock: Arc<std::sync::Mutex<()>>,
 }
 
 impl SubprocessSpeculativePort {
@@ -217,8 +219,8 @@ impl SubprocessSpeculativePort {
             max_output_bytes: DEFAULT_SPECULATIVE_MAX_OUTPUT_BYTES,
             max_in_flight_gates: MAX_IN_FLIGHT_SPECULATIVE_GATES,
             instance_id: generate_port_instance_id(),
-            active_workers: std::sync::Arc::new(std::sync::Mutex::new(BTreeSet::new())),
-            receipt_io_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            active_workers: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            receipt_io_lock: Arc::new(std::sync::Mutex::new(())),
         }
     }
 
@@ -305,12 +307,12 @@ impl SubprocessSpeculativePort {
         work_dir: &std::path::Path,
         revset: &str,
     ) -> Result<String, String> {
-        let out = crate::exec::Child::new(
+        let out = with_runtime_path(crate::exec::Child::new(
             &self.jj_binary,
             work_dir,
             self.timeout_ms,
             self.max_output_bytes,
-        )
+        ))
         .args(["log", "-r", revset, "--no-graph", "-T", "commit_id"])
         .run()?
         .require_success()?
@@ -324,12 +326,12 @@ impl SubprocessSpeculativePort {
     }
 
     fn query_jj_parents_conflict(&self, work_dir: &std::path::Path) -> Result<bool, String> {
-        let out = crate::exec::Child::new(
+        let out = with_runtime_path(crate::exec::Child::new(
             &self.jj_binary,
             work_dir,
             self.timeout_ms,
             self.max_output_bytes,
-        )
+        ))
         .args(["log", "-r", "parents(@)", "--no-graph", "-T", "conflict"])
         .run()?
         .require_success()?
@@ -340,6 +342,32 @@ impl SubprocessSpeculativePort {
             other => Err(format!(
                 "speculative_jj_invalid_conflict_flag: unexpected conflict status '{other}'"
             )),
+        }
+    }
+
+    fn best_effort_unmount(&self, socket: &std::path::Path) {
+        if !socket.exists() {
+            return;
+        }
+        if let Err(error) = with_runtime_path(crate::exec::Child::new(
+            &self.branchfs_binary,
+            &self.repo_dir,
+            self.timeout_ms,
+            self.max_output_bytes,
+        ))
+        .arg("unmount")
+        .arg("--socket")
+        .arg(socket)
+        .run()
+        .and_then(crate::exec::Finished::require_success)
+        {
+            crate::log::warn(
+                "merge_train.branchfs_cleanup_unmount_failed",
+                serde_json::json!({
+                    "socket": socket.display().to_string(),
+                    "error": error,
+                }),
+            );
         }
     }
 
@@ -580,15 +608,117 @@ fn load_receipt_if_present(path: &std::path::Path) -> Result<Option<StackGateRec
     Ok(Some(receipt))
 }
 
+/// RAII cleanup guard ensuring a newly-mounted `branchfs` FUSE stack is
+/// deterministically unmounted if any subsequent `jj` operation or receipt
+/// write fails before materialization completes.
+struct BranchFsMountGuard<'a> {
+    port: &'a SubprocessSpeculativePort,
+    socket: std::path::PathBuf,
+    armed: bool,
+}
+
+impl<'a> BranchFsMountGuard<'a> {
+    fn new(port: &'a SubprocessSpeculativePort, socket: std::path::PathBuf) -> Self {
+        Self {
+            port,
+            socket,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BranchFsMountGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.port.best_effort_unmount(&self.socket);
+        }
+    }
+}
+
+fn run_child_with_cancellation(
+    child: crate::exec::Child,
+    cancel_flag: &AtomicBool,
+) -> Result<crate::exec::Finished, String> {
+    let name = child.program.file_name().map_or_else(
+        || "child".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    if cancel_flag.load(Ordering::Acquire) {
+        return Err(format!("{name} was cancelled"));
+    }
+    let max_output_bytes = child
+        .max_output_bytes
+        .and_then(|limit| usize::try_from(limit).ok())
+        .ok_or_else(|| format!("{name}: output bound exceeds host address space"))?;
+    let policy = bounded_exec::OutcomePolicy::new(vec![0], true, true)
+        .map_err(|_| format!("{name}: execution policy is invalid"))?;
+    let stdin_max_bytes = child
+        .input
+        .as_ref()
+        .map_or(crate::exec::STDIN_MAX_BYTES, |bytes| {
+            bytes.len().saturating_add(1)
+        });
+    let input = child
+        .input
+        .map_or(bounded_exec::Input::Null, bounded_exec::Input::Bytes);
+    let request = bounded_exec::RunRequest {
+        command: bounded_exec::CommandSpec {
+            program: child.program,
+            args: child.args,
+            current_dir: child.current_dir,
+            environment_mode: bounded_exec::EnvironmentMode::Clear,
+            environment: child.environment,
+            input,
+        },
+        limits: bounded_exec::ExecutionLimits {
+            timeout_ms: child.timeout_ms,
+            stdin_max_bytes,
+            stdout_max_bytes: max_output_bytes,
+            stderr_max_bytes: max_output_bytes,
+            poll_interval_ms: crate::exec::POLL_INTERVAL_MS,
+            teardown_timeout_ms: crate::exec::TEARDOWN_TIMEOUT_MS,
+        },
+        termination_scope: bounded_exec::TerminationScope::ProcessGroup,
+        outcome_policy: policy,
+    };
+    let output = bounded_exec::run_with_cancellation(request, cancel_flag)
+        .map_err(|error| format!("{name} could not run: {error}"))?;
+    match (output.completion, output.disposition) {
+        (bounded_exec::Completion::TimedOut, _) | (_, bounded_exec::Disposition::TimedOut) => {
+            Err(format!("{name} timed out"))
+        }
+        (bounded_exec::Completion::Cancelled, _) | (_, bounded_exec::Disposition::Cancelled) => {
+            Err(format!("{name} was cancelled"))
+        }
+        (_, bounded_exec::Disposition::OutputLimitExceeded(_)) => {
+            Err(format!("{name} output exceeds its bound"))
+        }
+        (
+            bounded_exec::Completion::Exited,
+            bounded_exec::Disposition::Succeeded | bounded_exec::Disposition::ExitFailed,
+        ) => Ok(crate::exec::Finished {
+            program: name,
+            exit_code: output.exit_code,
+            stdout: output.stdout.bytes,
+            stderr: output.stderr.bytes,
+        }),
+    }
+}
+
 fn evaluate_gate_execution(
     gate_mode: &GateMode,
     lattice_binary: &std::path::Path,
     work_dir: &std::path::Path,
     stack_identity: &kiln_types::ContentId,
     tested_rev: &str,
-    timeout_ms: u64,
-    max_output_bytes: u64,
+    limits: (u64, u64),
+    cancel_flag: &AtomicBool,
 ) -> (bool, String, GateRunReceipt) {
+    let (timeout_ms, max_output_bytes) = limits;
     let (mode_label, gate_id, mut child) = match gate_mode {
         GateMode::LatticeWorkflow { workflow_name } => (
             "lattice_workflow".to_owned(),
@@ -615,7 +745,7 @@ fn evaluate_gate_execution(
         .env("KILN_TESTED_REV", tested_rev)
         .env("CARGO_INCREMENTAL", "0");
 
-    match child.run() {
+    match run_child_with_cancellation(child, cancel_flag) {
         Ok(finished) => {
             let stdout_summary = truncate_utf8_summary(&finished.stdout);
             let stderr_summary = crate::exec::detail(&finished.stderr);
@@ -729,12 +859,12 @@ impl SpeculativeTrainPort for SubprocessSpeculativePort {
         let short: String = stack_identity.as_str().chars().take(12).collect();
         let branch_name = format!("mt-{short}-g{generation}");
 
-        let mount_child = crate::exec::Child::new(
+        let mount_child = with_runtime_path(crate::exec::Child::new(
             &self.branchfs_binary,
             &self.repo_dir,
             self.timeout_ms,
             self.max_output_bytes,
-        )
+        ))
         .arg("mount")
         .arg("--base")
         .arg(&self.repo_dir)
@@ -751,6 +881,8 @@ impl SpeculativeTrainPort for SubprocessSpeculativePort {
         .env("KILN_STACK_IDENTITY", stack_identity.as_str());
         mount_child.run()?.require_success()?;
 
+        let mut mount_guard = BranchFsMountGuard::new(self, socket);
+
         if !mountpoint.is_dir() {
             return Err(format!(
                 "speculative_workspace_missing: isolated mountpoint {} was not materialized (refusing repo_dir fallback)",
@@ -762,12 +894,12 @@ impl SpeculativeTrainPort for SubprocessSpeculativePort {
 
         // Checkout `base_commit_id` in the isolated workspace and apply each ordered
         // candidate revision cumulatively onto it.
-        crate::exec::Child::new(
+        with_runtime_path(crate::exec::Child::new(
             &self.jj_binary,
             &mountpoint,
             self.timeout_ms,
             self.max_output_bytes,
-        )
+        ))
         .args(["new", &base_commit_id])
         .run()?
         .require_success()?;
@@ -776,12 +908,12 @@ impl SpeculativeTrainPort for SubprocessSpeculativePort {
             base_commit_id.clone()
         } else {
             for change_id in jj_changes {
-                crate::exec::Child::new(
+                with_runtime_path(crate::exec::Child::new(
                     &self.jj_binary,
                     &mountpoint,
                     self.timeout_ms,
                     self.max_output_bytes,
-                )
+                ))
                 .args(["duplicate", change_id, "--insert-before", "@"])
                 .run()?
                 .require_success()?;
@@ -815,7 +947,9 @@ impl SpeculativeTrainPort for SubprocessSpeculativePort {
             .receipt_io_lock
             .lock()
             .map_err(|_| "speculative receipt IO lock poisoned".to_owned())?;
-        persist_receipt_atomic(&self.receipt_path(stack_identity), &receipt)
+        persist_receipt_atomic(&self.receipt_path(stack_identity), &receipt)?;
+        mount_guard.disarm();
+        Ok(())
     }
 
     fn launch_speculative_gate(
@@ -836,7 +970,7 @@ impl SpeculativeTrainPort for SubprocessSpeculativePort {
 
         let receipt_path = self.receipt_path(stack_identity);
         let expected_mountpoint = self.stack_path("mounts", "", stack_identity);
-        let (work_dir, tested_rev) = {
+        let (work_dir, tested_rev, cancel_flag) = {
             let _io_guard = self
                 .receipt_io_lock
                 .lock()
@@ -867,7 +1001,7 @@ impl SpeculativeTrainPort for SubprocessSpeculativePort {
                 .active_workers
                 .lock()
                 .map_err(|_| "speculative gate active workers lock poisoned".to_owned())?;
-            if workers.contains(stack_identity) {
+            if workers.contains_key(stack_identity) {
                 return Err(format!(
                     "speculative_gate_already_running: stack {} already has an active gate worker",
                     stack_identity.as_str()
@@ -890,15 +1024,16 @@ impl SpeculativeTrainPort for SubprocessSpeculativePort {
             };
             receipt.gate_output = None;
             persist_receipt_atomic(&receipt_path, &receipt)?;
-            workers.insert(stack_identity.clone());
-            (receipt.workspace_dir, tested_rev)
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            workers.insert(stack_identity.clone(), Arc::clone(&cancel_flag));
+            (receipt.workspace_dir, tested_rev, cancel_flag)
         };
 
         let lattice_binary = self.lattice_binary.clone();
         let timeout_ms = self.timeout_ms;
         let max_output_bytes = self.max_output_bytes;
-        let active_workers = std::sync::Arc::clone(&self.active_workers);
-        let receipt_io_lock = std::sync::Arc::clone(&self.receipt_io_lock);
+        let active_workers = Arc::clone(&self.active_workers);
+        let receipt_io_lock = Arc::clone(&self.receipt_io_lock);
         let id_owned = stack_identity.clone();
         let instance_id = self.instance_id.clone();
 
@@ -914,8 +1049,8 @@ impl SpeculativeTrainPort for SubprocessSpeculativePort {
                     &work_dir,
                     &id_owned,
                     &tested_rev,
-                    timeout_ms,
-                    max_output_bytes,
+                    (timeout_ms, max_output_bytes),
+                    &cancel_flag,
                 );
                 let completed_ms = crate::runtime::now_epoch_ms();
                 if let Ok(_io_guard) = receipt_io_lock.lock()
@@ -998,7 +1133,7 @@ impl SpeculativeTrainPort for SubprocessSpeculativePort {
                         .active_workers
                         .lock()
                         .map_err(|_| "speculative gate active workers lock poisoned".to_owned())?;
-                    worker_instance_id == &self.instance_id && workers.contains(stack_identity)
+                    worker_instance_id == &self.instance_id && workers.contains_key(stack_identity)
                 };
                 if is_live {
                     return Ok(SpeculativeGateOutcome::Pending);
@@ -1144,12 +1279,12 @@ impl SpeculativeTrainPort for SubprocessSpeculativePort {
             )?;
         }
 
-        crate::exec::Child::new(
+        with_runtime_path(crate::exec::Child::new(
             &self.jj_binary,
             &self.repo_dir,
             self.timeout_ms,
             self.max_output_bytes,
-        )
+        ))
         .args([
             "bookmark",
             "set",
@@ -1175,6 +1310,16 @@ impl SpeculativeTrainPort for SubprocessSpeculativePort {
         stack_identity: &kiln_types::ContentId,
         reason: kiln_ci_core::speculative_train::AbortReason,
     ) -> Result<(), String> {
+        // Signal any running background speculative gate thread to cancel promptly
+        // BEFORE unmounting FUSE so it does not keep running inside an unmounted path.
+        let signalled_worker = if let Ok(workers) = self.active_workers.lock()
+            && let Some(cancel_flag) = workers.get(stack_identity)
+        {
+            cancel_flag.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        };
         let receipt_path = self.receipt_path(stack_identity);
         if let Ok(_io_guard) = self.receipt_io_lock.lock()
             && let Ok(Some(mut current)) = load_receipt_if_present(&receipt_path)
@@ -1190,16 +1335,30 @@ impl SpeculativeTrainPort for SubprocessSpeculativePort {
             };
             let _ = persist_receipt_atomic(&receipt_path, &current);
         }
+        if signalled_worker {
+            // Bounded grace wait (up to 500ms) for the cancelled gate child to tear down
+            // before unmounting its FUSE workspace.
+            for _ in 0..50 {
+                let still_running = self
+                    .active_workers
+                    .lock()
+                    .is_ok_and(|workers| workers.contains_key(stack_identity));
+                if !still_running {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
         let socket = self.stack_path("sockets", ".sock", stack_identity);
         if !socket.exists() {
             return Ok(());
         }
-        crate::exec::Child::new(
+        with_runtime_path(crate::exec::Child::new(
             &self.branchfs_binary,
             &self.repo_dir,
             self.timeout_ms,
             self.max_output_bytes,
-        )
+        ))
         .arg("unmount")
         .arg("--socket")
         .arg(&socket)
@@ -1739,7 +1898,7 @@ impl MergeTrainDriver {
                         }
                     };
                     report.landed_prefixes.push(candidates.clone());
-                    self.reconcile_landed_prs_in_store(candidates, &new_base, now_ms);
+                    self.reconcile_landed_prs_in_store(candidates, &new_base, now_ms)?;
                     landed_new_base = Some(new_base);
                 }
                 kiln_ci_core::speculative_train::TrainEffect::AbortBranchfsStack {
@@ -1756,7 +1915,7 @@ impl MergeTrainDriver {
                     report
                         .evicted_candidates
                         .push((candidate_id.clone(), reason.clone()));
-                    self.reconcile_evicted_pr_in_store(candidate_id, reason, now_ms);
+                    self.reconcile_evicted_pr_in_store(candidate_id, reason, now_ms)?;
                 }
                 kiln_ci_core::speculative_train::TrainEffect::ScheduleBisectProbe {
                     plan, ..
@@ -1821,23 +1980,21 @@ impl MergeTrainDriver {
         candidates: &[kiln_types::CandidateId],
         new_base: &kiln_types::ContentId,
         now_ms: u64,
-    ) {
-        let Ok(mt_state) = self.store.load_state() else {
-            return;
-        };
+    ) -> Result<(), String> {
+        let mt_state = self.store.load_state()?;
         let landed_prs: Vec<u64> = candidates
             .iter()
             .filter_map(parse_pr_candidate_id)
             .collect();
         if landed_prs.is_empty() {
-            return;
+            return Ok(());
         }
         let repo = mt_state.repository.clone().unwrap_or_default();
         let target_branch = mt_state.target_branch.clone();
         if let Some(batch) = &mt_state.active_batch
             && batch.pr_numbers().iter().all(|pr| landed_prs.contains(pr))
         {
-            let _ = self.store.apply(
+            match self.store.apply(
                 kiln_review_core::merge_train::MergeTrainCommand::RecordBatchCiResult(
                     kiln_review_core::merge_train::BatchCiResult::Passed {
                         batch_id: batch.batch_id.clone(),
@@ -1848,17 +2005,61 @@ impl MergeTrainDriver {
                     },
                 ),
                 now_ms,
-            );
+            ) {
+                Ok(_) => {}
+                Err(super::ledger::MergeTrainStoreError::Domain(error)) => {
+                    crate::log::warn(
+                        "merge_train.record_batch_passed_domain_skipped",
+                        serde_json::json!({
+                            "batch_id": batch.batch_id,
+                            "landed_prs": landed_prs,
+                            "error": error.to_string(),
+                        }),
+                    );
+                }
+                Err(error) => {
+                    crate::log::warn(
+                        "merge_train.record_batch_passed_store_failed",
+                        serde_json::json!({
+                            "batch_id": batch.batch_id,
+                            "landed_prs": landed_prs,
+                            "error": error.to_string(),
+                        }),
+                    );
+                    return Err(error.to_string());
+                }
+            }
         } else {
             for pr in &landed_prs {
-                let _ = self.store.apply(
+                match self.store.apply(
                     kiln_review_core::merge_train::MergeTrainCommand::Dequeue {
                         pr_number: *pr,
                         actor: "kiln-speculative-train".to_owned(),
                         reason: format!("landed onto {}", new_base.as_str()),
                     },
                     now_ms,
-                );
+                ) {
+                    Ok(_) => {}
+                    Err(super::ledger::MergeTrainStoreError::Domain(error)) => {
+                        crate::log::warn(
+                            "merge_train.landed_dequeue_domain_skipped",
+                            serde_json::json!({
+                                "pr_number": pr,
+                                "error": error.to_string(),
+                            }),
+                        );
+                    }
+                    Err(error) => {
+                        crate::log::warn(
+                            "merge_train.landed_dequeue_store_failed",
+                            serde_json::json!({
+                                "pr_number": pr,
+                                "error": error.to_string(),
+                            }),
+                        );
+                        return Err(error.to_string());
+                    }
+                }
             }
         }
         emit_driver_hook(
@@ -1872,6 +2073,7 @@ impl MergeTrainDriver {
             .with_pr_numbers(landed_prs)
             .with_base_sha(new_base.as_str().to_owned()),
         );
+        Ok(())
     }
 
     fn reconcile_evicted_pr_in_store(
@@ -1879,13 +2081,11 @@ impl MergeTrainDriver {
         candidate_id: &kiln_types::CandidateId,
         reason: &kiln_ci_core::speculative_train::EvictionReason,
         now_ms: u64,
-    ) {
+    ) -> Result<(), String> {
         let Some(pr_number) = parse_pr_candidate_id(candidate_id) else {
-            return;
+            return Ok(());
         };
-        let Ok(mt_state) = self.store.load_state() else {
-            return;
-        };
+        let mt_state = self.store.load_state()?;
         let repo = mt_state.repository.clone().unwrap_or_default();
         let target_branch = mt_state.target_branch;
         let reason_text = format!("speculative train evicted culprit: {reason:?}");
@@ -1901,14 +2101,35 @@ impl MergeTrainDriver {
             },
         );
         super::failure_trace::emit_failure_trace(&trace_record);
-        let _ = self.store.apply(
+        match self.store.apply(
             kiln_review_core::merge_train::MergeTrainCommand::Dequeue {
                 pr_number,
                 actor: "kiln-speculative-train".to_owned(),
                 reason: reason_text.clone(),
             },
             now_ms,
-        );
+        ) {
+            Ok(_) => {}
+            Err(super::ledger::MergeTrainStoreError::Domain(error)) => {
+                crate::log::warn(
+                    "merge_train.evicted_dequeue_domain_skipped",
+                    serde_json::json!({
+                        "pr_number": pr_number,
+                        "error": error.to_string(),
+                    }),
+                );
+            }
+            Err(error) => {
+                crate::log::warn(
+                    "merge_train.evicted_dequeue_store_failed",
+                    serde_json::json!({
+                        "pr_number": pr_number,
+                        "error": error.to_string(),
+                    }),
+                );
+                return Err(error.to_string());
+            }
+        }
         emit_driver_hook(
             &self.hooks,
             kiln_review_core::merge_train::MergeTrainEvent::new(
@@ -1920,6 +2141,7 @@ impl MergeTrainDriver {
             .with_pr_numbers(vec![pr_number])
             .with_details(reason_text),
         );
+        Ok(())
     }
 
     fn emit_driver_kickback_trace(

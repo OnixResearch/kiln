@@ -53,7 +53,8 @@ impl super::Dispatcher {
         probe: F,
     ) -> Result<(), String>
     where
-        F: Fn(&kiln_fleet_core::FleetSession) -> Option<kiln_adapter_herdr::AgentObservation> + Sync,
+        F: Fn(&kiln_fleet_core::FleetSession) -> Option<kiln_adapter_herdr::AgentObservation>
+            + Sync,
     {
         let state = self.store.fleet_state()?;
         let mut placing_ids = Vec::new();
@@ -311,7 +312,8 @@ mod tests {
             }]
         });
         let inventory_text = serde_json::to_string(&inventory).map_err(|err| err.to_string())?;
-        std::fs::write(&inventory_path, inventory_text.as_bytes()).map_err(|err| err.to_string())?;
+        std::fs::write(&inventory_path, inventory_text.as_bytes())
+            .map_err(|err| err.to_string())?;
 
         let config_doc = serde_json::json!({
             "schema": "kiln.fleet.v1",
@@ -380,12 +382,8 @@ mod tests {
                 priority: 50_u8.saturating_sub(idx),
                 aliases: vec![kiln_impl_core::SourceRef {
                     kind: kiln_impl_core::WorkSourceKind::CairnTask,
-                    source: kiln_types::ExternalRef::new(
-                        "cairn",
-                        "task",
-                        &format!("t-{idx}"),
-                    )
-                    .map_err(|err| err.message)?,
+                    source: kiln_types::ExternalRef::new("cairn", "task", &format!("t-{idx}"))
+                        .map_err(|err| err.message)?,
                     native_id: format!("t-{idx}"),
                     version: content('c', idx)?,
                 }],
@@ -463,8 +461,7 @@ mod tests {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
                 while std::time::Instant::now() < deadline {
                     if fast_completed.load(std::sync::atomic::Ordering::Acquire) >= 9 {
-                        slow_observed_fast_done
-                            .store(true, std::sync::atomic::Ordering::Release);
+                        slow_observed_fast_done.store(true, std::sync::atomic::Ordering::Release);
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(5));

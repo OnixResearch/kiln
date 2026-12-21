@@ -194,15 +194,17 @@ impl crate::gateway::core::Service {
             derivation,
             now_ms,
         )?;
-        emit_enqueued_hook(&EnqueueHookInput {
-            hooks: &self.config.merge_train_hooks,
-            status: &status,
-            outcome: &outcome,
-            repository: &repository,
-            pr_number: parsed.pr_number,
-            actor: &actor,
-            now_ms,
-        });
+        if !self.config.merge_train_hooks.is_empty() && self.is_commit_authority() {
+            emit_enqueued_hook(&EnqueueHookInput {
+                hooks: &self.config.merge_train_hooks,
+                status: &status,
+                outcome: &outcome,
+                repository: &repository,
+                pr_number: parsed.pr_number,
+                actor: &actor,
+                now_ms,
+            });
+        }
         crate::log::info(
             "api.merge_train_enqueued",
             serde_json::json!({
@@ -239,14 +241,16 @@ impl crate::gateway::core::Service {
             .merge_train
             .apply(command, now_ms)
             .map_err(crate::gateway::core::diag::mappers::merge_train_error_response)?;
-        emit_dequeued_hook(&DequeueHookInput {
-            hooks: &self.config.merge_train_hooks,
-            status: &status,
-            pr_number: parsed.pr_number,
-            actor: &actor,
-            reason: &reason,
-            now_ms,
-        });
+        if !self.config.merge_train_hooks.is_empty() && self.is_commit_authority() {
+            emit_dequeued_hook(&DequeueHookInput {
+                hooks: &self.config.merge_train_hooks,
+                status: &status,
+                pr_number: parsed.pr_number,
+                actor: &actor,
+                reason: &reason,
+                now_ms,
+            });
+        }
         crate::log::info(
             "api.merge_train_dequeued",
             serde_json::json!({
@@ -257,5 +261,200 @@ impl crate::gateway::core::Service {
             }),
         );
         Ok(super::merge_train_reply(&actor, machine, &status, &outcome))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn build_cluster_service(
+        root: &std::path::Path,
+        node_name: &str,
+        hook_exe: &std::path::Path,
+    ) -> Result<std::sync::Arc<crate::gateway::core::Service>, String> {
+        let enrollment = kiln_impl_core::Enrollment {
+            repositories: std::collections::BTreeSet::from(["onixresearch/kiln".to_owned()]),
+            actors: std::collections::BTreeSet::from(["operator".to_owned()]),
+        };
+        let enrollment_path = root.join(format!("{node_name}-enrollment.json"));
+        std::fs::write(
+            &enrollment_path,
+            serde_json::to_vec(&enrollment).map_err(|err| err.to_string())?,
+        )
+        .map_err(|err| err.to_string())?;
+        let doc = serde_json::json!({
+            "schema": "kiln.fleet.v1",
+            "machine": "britton-desktop",
+            "listen": ["127.0.0.1:8095"],
+            "peers": {},
+            "operators": ["britton-desktop"],
+            "tailscale": root.join("tailscale"),
+            "implementer": {
+                "database": root.join(format!("{node_name}.sqlite")),
+                "enrollment": enrollment_path,
+            },
+            "inventory": root.join("inventory.json"),
+            "swarm": null,
+            "capture": null,
+            "policy": {},
+            "dispatch": { "enabled": false, "kinds": [] },
+            "authority_operator": "britton-desktop",
+            "merge_train_hooks": [{
+                "id": "test-hook",
+                "events": ["enqueued"],
+                "executable": hook_exe,
+                "args": ["--help"],
+                "timeout_ms": 2000,
+                "enabled": true
+            }]
+        });
+        let config = crate::config::FleetConfig::from_json(
+            &serde_json::to_vec(&doc).map_err(|err| err.to_string())?,
+        )?;
+        Ok(std::sync::Arc::new(crate::gateway::core::Service::new(
+            config,
+        )?))
+    }
+
+    #[test]
+    fn cluster_attached_replicated_merge_train_enqueue_does_not_deadlock_and_followers_skip_hooks()
+    -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+        let hook_exe = std::env::current_exe().map_err(|err| err.to_string())?;
+        let key = crate::orchestrate::plane::cluster::ClusterKey::derive(
+            b"0123456789abcdef0123456789abcdef",
+        )
+        .map_err(|err| err.to_string())?;
+
+        let names = ["node-a", "node-b", "node-c"];
+        let mut addrs = Vec::with_capacity(names.len());
+        let mut listeners = Vec::with_capacity(names.len());
+        for _ in &names {
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").map_err(|err| err.to_string())?;
+            addrs.push(listener.local_addr().map_err(|err| err.to_string())?);
+            listeners.push(listener);
+        }
+        drop(listeners);
+
+        let mut nodes = Vec::with_capacity(names.len());
+        for (idx, name) in names.iter().enumerate() {
+            let service = build_cluster_service(dir.path(), name, &hook_exe)?;
+            let mut peers = std::collections::BTreeMap::new();
+            for (other_idx, other_name) in names.iter().enumerate() {
+                if other_idx != idx
+                    && let Some(&addr) = addrs.get(other_idx)
+                {
+                    peers.insert((*other_name).to_owned(), addr);
+                }
+            }
+            let listen = *addrs.get(idx).ok_or("missing bound address")?;
+            let settings =
+                crate::orchestrate::plane::ClusterSettings::new(name, listen, peers, key.clone())
+                    .with_bootstrap(idx == 0);
+            let cluster = std::sync::Arc::new(
+                crate::orchestrate::plane::ClusterCoordinator::start_with_snapshotter(
+                    settings,
+                    service.replica_applier(),
+                    service.replica_snapshotter(),
+                )
+                .map_err(|err| err.to_string())?,
+            );
+            service.attach_cluster(std::sync::Arc::clone(&cluster));
+            nodes.push(((*name).to_owned(), service, cluster));
+        }
+
+        // Wait up to 8s for a ready leader.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let leader_idx = loop {
+            if let Some(idx) = nodes
+                .iter()
+                .position(|(_, svc, _)| svc.is_commit_authority())
+            {
+                break idx;
+            }
+            if std::time::Instant::now() >= deadline {
+                for (_, _, cluster) in &nodes {
+                    let _ = cluster.shutdown();
+                }
+                return Err("timed out waiting for 3-node cluster leader election".to_owned());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+
+        // Enqueue PR #42 on the leader; if KilnStateMachine::apply deadlocked on
+        // self.is_commit_authority(), this call would block forever / timeout!
+        let enqueue_req = crate::http::Request::new(
+            "POST".into(),
+            "/v1/merge-train/enqueue".into(),
+            None,
+            serde_json::json!({
+                "pr_number": 42,
+                "repository": "onixresearch/kiln",
+                "head_sha": "0123456789abcdef0123456789abcdef01234567",
+                "author": "britton",
+                "actor": "britton-desktop",
+                "reviewed": true,
+                "last_green_ms": 1_800_000_000_000u64
+            })
+            .to_string()
+            .into_bytes(),
+        );
+        let leader_svc = &nodes.get(leader_idx).ok_or("leader index out of range")?.1;
+        let resp = leader_svc.route("britton-desktop", &enqueue_req, 1_800_000_000_000);
+        assert_eq!(
+            resp.status, 200,
+            "replicated merge-train enqueue must succeed without apply-thread deadlock: {}",
+            resp.body
+        );
+
+        // Verify all followers see PR #42 replicated AND report is_commit_authority() == false
+        // (so followers never fire external merge-train hooks during replicated apply).
+        let converge_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        for (idx, (name, svc, _)) in nodes.iter().enumerate() {
+            if idx != leader_idx {
+                assert!(
+                    !svc.is_commit_authority(),
+                    "follower {name} must NOT report commit authority (hooks must stay suppressed)"
+                );
+            }
+            loop {
+                let status_req = crate::http::Request::new(
+                    "GET".into(),
+                    "/v1/merge-train/status".into(),
+                    None,
+                    Vec::new(),
+                );
+                let status_resp = svc.route("britton-desktop", &status_req, 1_800_000_001_000);
+                let has_pr_42 = status_resp
+                    .body
+                    .pointer("/queue")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|queue| {
+                        queue.iter().any(|item| {
+                            item.pointer("/entry/pr_number")
+                                .and_then(serde_json::Value::as_u64)
+                                == Some(42)
+                        })
+                    });
+                if has_pr_42 {
+                    break;
+                }
+                if std::time::Instant::now() >= converge_deadline {
+                    for (_, _, cluster) in &nodes {
+                        let _ = cluster.shutdown();
+                    }
+                    return Err(format!(
+                        "node {name} did not replicate PR #42: {}",
+                        status_resp.body
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+
+        for (_, _, cluster) in &nodes {
+            let _ = cluster.shutdown();
+        }
+        Ok(())
     }
 }

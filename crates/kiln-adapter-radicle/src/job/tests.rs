@@ -17,7 +17,7 @@ const LOG: &str = "https://ci.example.invalid/runs/1";
 
 fn profile() -> RadicleJobProfile {
     let (rids, node, decl, exec) = fixture_profile_inputs(ALLOWED_RID, SEED);
-    RadicleJobProfile::pinned(rids, node, decl, exec)
+    RadicleJobProfile::pinned(rids, node, decl, exec).unwrap_or_else(|_| unreachable!())
 }
 
 fn plan(repository: &str) -> JobPlan {

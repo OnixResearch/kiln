@@ -150,7 +150,10 @@ fn orphan_grace_window_transitions_alive_missing_reappear_and_reap() {
     assert_eq!(eval1.alive, alloc::vec![claim.identity.clone()]);
     assert!(eval1.orphaned.is_empty());
     assert!(eval1.reaped.is_empty());
-    let seen = reg.claims.get(&claim.identity).unwrap_or_else(|| unreachable!());
+    let seen = reg
+        .claims
+        .get(&claim.identity)
+        .unwrap_or_else(|| unreachable!());
     assert_eq!(seen.last_heartbeat_ms, Some(t1));
     assert_eq!(seen.orphaned_since_ms, None);
 
@@ -168,7 +171,10 @@ fn orphan_grace_window_transitions_alive_missing_reappear_and_reap() {
     assert!(eff2.is_empty());
     assert_eq!(eval2.orphaned, alloc::vec![claim.identity.clone()]);
     assert!(eval2.reaped.is_empty());
-    let marked = reg.claims.get(&claim.identity).unwrap_or_else(|| unreachable!());
+    let marked = reg
+        .claims
+        .get(&claim.identity)
+        .unwrap_or_else(|| unreachable!());
     assert_eq!(marked.state, super::super::ClaimState::Open);
     assert_eq!(marked.orphaned_since_ms, Some(t2));
     assert!(marked.is_orphaned());
@@ -183,7 +189,10 @@ fn orphan_grace_window_transitions_alive_missing_reappear_and_reap() {
         unreachable!("expected LivenessEvaluated");
     };
     assert_eq!(eval3.alive, alloc::vec![claim.identity.clone()]);
-    let recovered = reg.claims.get(&claim.identity).unwrap_or_else(|| unreachable!());
+    let recovered = reg
+        .claims
+        .get(&claim.identity)
+        .unwrap_or_else(|| unreachable!());
     assert_eq!(recovered.orphaned_since_ms, None);
     assert_eq!(recovered.last_heartbeat_ms, Some(t3));
 
@@ -212,7 +221,10 @@ fn orphan_grace_window_transitions_alive_missing_reappear_and_reap() {
     assert!(eff5.is_empty());
     assert_eq!(eval5.orphaned, alloc::vec![claim.identity.clone()]);
     assert!(eval5.reaped.is_empty());
-    let still_open = reg.claims.get(&claim.identity).unwrap_or_else(|| unreachable!());
+    let still_open = reg
+        .claims
+        .get(&claim.identity)
+        .unwrap_or_else(|| unreachable!());
     assert_eq!(still_open.state, super::super::ClaimState::Open);
     assert_eq!(still_open.orphaned_since_ms, Some(t4));
 
@@ -230,7 +242,10 @@ fn orphan_grace_window_transitions_alive_missing_reappear_and_reap() {
     assert_eq!(eval6.reaped, alloc::vec![claim.identity.clone()]);
     assert!(eval6.orphaned.is_empty());
     assert_eq!(reg.waiter_count(), 0);
-    let reaped = reg.claims.get(&claim.identity).unwrap_or_else(|| unreachable!());
+    let reaped = reg
+        .claims
+        .get(&claim.identity)
+        .unwrap_or_else(|| unreachable!());
     assert_eq!(
         reaped.state,
         super::super::ClaimState::Released {
@@ -387,7 +402,11 @@ fn liveness_validation_rejects_zero_pid_and_invalid_block_ids() {
         "fleet_claim_liveness"
     );
     assert_eq!(
-        super::refused_code(&reg, liveness_cmd("aspen3", &[], &["bad block"], None), &ctx),
+        super::refused_code(
+            &reg,
+            liveness_cmd("aspen3", &[], &["bad block"], None),
+            &ctx
+        ),
         "fleet_claim_liveness"
     );
 }

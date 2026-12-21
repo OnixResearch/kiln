@@ -118,14 +118,13 @@ pub struct RadicleStatusProfile {
 }
 
 impl RadicleStatusProfile {
-    #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn pinned(
         allowed_rids: BTreeSet<String>,
         signer_identity: ExternalRef,
         signer: SecretSpecDeclaration,
         executable: PinnedSecretSpecExecutable,
-    ) -> Self {
+    ) -> kiln_types::CoreResult<Self> {
         Self::pinned_for(
             PINNED_PROFILE_ID,
             CI_JOB_TYPE_NAME,
@@ -137,7 +136,6 @@ impl RadicleStatusProfile {
         )
     }
 
-    #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn pinned_for(
         profile_id: &str,
@@ -147,9 +145,9 @@ impl RadicleStatusProfile {
         signer_identity: ExternalRef,
         signer: SecretSpecDeclaration,
         executable: PinnedSecretSpecExecutable,
-    ) -> Self {
-        Self {
-            id: ProviderProfileId::new(profile_id).unwrap_or_else(|_| unreachable!()),
+    ) -> kiln_types::CoreResult<Self> {
+        Ok(Self {
+            id: ProviderProfileId::new(profile_id)?,
             platform: PINNED_PLATFORM.to_string(),
             radicle_cohort: PINNED_RADICLE_COHORT.to_string(),
             radicle_cob_version: PINNED_RADICLE_COB_VERSION.to_string(),
@@ -179,7 +177,7 @@ impl RadicleStatusProfile {
             allow_merge_authority: false,
             allow_canonical_state_mutation: false,
             non_claims: non_claims.iter().map(ToString::to_string).collect(),
-        }
+        })
     }
 }
 

@@ -236,7 +236,8 @@ fn fixture() -> Fixture {
                 blake3: PINNED_SECRETSPEC_EXECUTABLE_BLAKE3.into(),
                 version: PINNED_SECRETSPEC_VERSION.into(),
             },
-        ),
+        )
+        .unwrap_or_else(|error| unreachable!("fixture operation failed: {error:?}")),
         log_url_prefix: "https://ci.example.invalid/run/".into(),
     };
     let result = Fixture {
@@ -497,7 +498,8 @@ fn terminal_patch_results_publish_real_disposable_jobs_for_each_exact_oid() {
             blake3: signer.blake3.as_str().to_owned(),
             version: PINNED_SECRETSPEC_VERSION.into(),
         },
-    );
+    )
+    .unwrap_or_else(|error| unreachable!("fixture operation failed: {error:?}"));
     f.profile.enable_native_fixtures();
     let first = f
         .profile
