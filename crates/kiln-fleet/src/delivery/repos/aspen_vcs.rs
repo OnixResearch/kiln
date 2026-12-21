@@ -88,6 +88,13 @@ impl AspenTreeSnapshot {
                 });
             }
         }
+        let prefix_conflicts = detect_path_prefix_conflicts(&entries);
+        if let Some(first_conflict) = prefix_conflicts.first() {
+            return Err(AspenVcsError::InvalidPath {
+                path: first_conflict.clone(),
+                reason: "file path collides with directory prefix of another entry".to_owned(),
+            });
+        }
         let tree_root = Self::compute_tree_root(&repo_id, &entries);
         Ok(Self {
             schema: ASPEN_VCS_TREE_SCHEMA.to_owned(),
@@ -151,6 +158,13 @@ impl AspenTreeSnapshot {
                     max: MAX_ASPEN_BLOB_BYTES,
                 });
             }
+        }
+        let prefix_conflicts = detect_path_prefix_conflicts(&self.entries);
+        if let Some(first_conflict) = prefix_conflicts.first() {
+            return Err(AspenVcsError::InvalidPath {
+                path: first_conflict.clone(),
+                reason: "file path collides with directory prefix of another entry".to_owned(),
+            });
         }
         let expected = Self::compute_tree_root(&self.repo_id, &self.entries);
         if self.tree_root != expected {
@@ -784,7 +798,8 @@ impl AspenVcsWorkspaceBackend {
 
         ensure_plain_dir(workspace_dir)?;
 
-        // Materialize every file from verified Aspen CAS blobs using kernel CoW copy (`fs::copy`).
+        // Materialize every file from verified Aspen CAS blobs using kernel CoW copy (`fs::copy`),
+        // validating and creating every intermediate directory component one step at a time.
         let mut materialized_file_count: usize = 0;
         for (rel_path, entry) in &snapshot.entries {
             validate_relative_path(rel_path)?;
@@ -797,10 +812,13 @@ impl AspenVcsWorkspaceBackend {
                 });
             }
             let blob_path = self.blob_path(&entry.blake3_digest)?;
-            let target_path = workspace_dir.join(rel_path);
-            if let Some(parent) = target_path.parent() {
-                ensure_plain_dir(parent)?;
+            let rel = Path::new(rel_path);
+            if let Some(rel_parent) = rel.parent()
+                && !rel_parent.as_os_str().is_empty()
+            {
+                ensure_plain_dir_under(workspace_dir, rel_parent)?;
             }
+            let target_path = workspace_dir.join(rel);
             reject_if_symlink(&target_path)?;
             fs::copy(&blob_path, &target_path).map_err(|err| AspenVcsError::Io {
                 operation: "cow_materialize_file",
@@ -813,8 +831,8 @@ impl AspenVcsWorkspaceBackend {
         // (`probe/jujutsu.rs::single_jj_operation_head`) observe the shared lineage seamlessly.
         let shared_repo = self.shared_jj_repo_dir(repo_id)?;
         self.ensure_shared_jj_repo_layout(repo_id)?;
+        ensure_plain_dir_under(workspace_dir, Path::new(".jj"))?;
         let jj_dir = workspace_dir.join(".jj");
-        ensure_plain_dir(&jj_dir)?;
         let repo_pointer = shared_repo.to_string_lossy().into_owned();
         write_atomic_file(&jj_dir.join("repo"), repo_pointer.as_bytes())?;
 
@@ -828,8 +846,8 @@ impl AspenVcsWorkspaceBackend {
             base_op_head: base_op_head.to_owned(),
             base_entries: snapshot.entries,
         };
+        ensure_plain_dir_under(workspace_dir, Path::new(ASPEN_VCS_METADATA_DIR))?;
         let meta_dir = workspace_dir.join(ASPEN_VCS_METADATA_DIR);
-        ensure_plain_dir(&meta_dir)?;
         let manifest_bytes =
             serde_json::to_vec_pretty(&manifest).map_err(|err| AspenVcsError::Codec {
                 detail: err.to_string(),
@@ -855,9 +873,11 @@ impl AspenVcsWorkspaceBackend {
         created_at_ms: u64,
     ) -> Result<AspenFlushReceipt, AspenVcsError> {
         reject_if_symlink(workspace_dir)?;
-        let manifest_path = workspace_dir
-            .join(ASPEN_VCS_METADATA_DIR)
-            .join("workspace.json");
+        let meta_dir = workspace_dir.join(ASPEN_VCS_METADATA_DIR);
+        reject_if_symlink(&meta_dir)?;
+        let jj_dir = workspace_dir.join(".jj");
+        reject_if_symlink(&jj_dir)?;
+        let manifest_path = meta_dir.join("workspace.json");
         reject_if_symlink(&manifest_path)?;
         let manifest_bytes = read_bounded_file(&manifest_path, MAX_ASPEN_JSON_BYTES)?;
         let manifest: AspenWorkspaceManifest =
@@ -960,6 +980,8 @@ impl AspenVcsWorkspaceBackend {
             serde_json::to_vec_pretty(&updated_manifest).map_err(|err| AspenVcsError::Codec {
                 detail: err.to_string(),
             })?;
+        reject_if_symlink(&meta_dir)?;
+        reject_if_symlink(&manifest_path)?;
         write_atomic_file(&manifest_path, &updated_bytes)?;
 
         Ok(AspenFlushReceipt {
@@ -1092,6 +1114,11 @@ impl AspenVcsWorkspaceBackend {
             }
         }
 
+        let prefix_conflicts = detect_path_prefix_conflicts(&merged_entries);
+        conflicting_paths.extend(prefix_conflicts);
+        conflicting_paths.sort();
+        conflicting_paths.dedup();
+
         if !conflicting_paths.is_empty() {
             return Err(AspenVcsError::MergeConflict { conflicting_paths });
         }
@@ -1119,10 +1146,25 @@ impl AspenVcsWorkspaceBackend {
 
     fn ensure_shared_jj_repo_layout(&self, repo_id: &str) -> Result<(), AspenVcsError> {
         let repo_dir = self.shared_jj_repo_dir(repo_id)?;
-        ensure_plain_dir(&repo_dir.join("op_heads").join("heads"))?;
-        ensure_plain_dir(&repo_dir.join("op_heads").join("records"))?;
+        ensure_plain_dir_under(
+            &self.cas_root,
+            &Path::new("repos")
+                .join(repo_id)
+                .join("op_heads")
+                .join("heads"),
+        )?;
+        ensure_plain_dir_under(
+            &self.cas_root,
+            &Path::new("repos")
+                .join(repo_id)
+                .join("op_heads")
+                .join("records"),
+        )?;
+        ensure_plain_dir_under(
+            &self.cas_root,
+            &Path::new("repos").join(repo_id).join("store"),
+        )?;
         let store_dir = repo_dir.join("store");
-        ensure_plain_dir(&store_dir)?;
         let store_type_path = store_dir.join("type");
         if !store_type_path.exists() {
             write_atomic_file(
@@ -1261,9 +1303,19 @@ impl AspenVcsWorkspaceBackend {
 /// dispatchers to bypass SSH `git-upload-pack` capture completely).
 #[must_use]
 pub fn is_aspen_backed_workspace(workspace_dir: &Path) -> bool {
-    let manifest_path = workspace_dir
-        .join(ASPEN_VCS_METADATA_DIR)
-        .join("workspace.json");
+    if reject_if_symlink(workspace_dir).is_err() {
+        return false;
+    }
+    let meta_dir = workspace_dir.join(ASPEN_VCS_METADATA_DIR);
+    if !fs::symlink_metadata(&meta_dir)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+    {
+        return false;
+    }
+    if reject_if_symlink(&workspace_dir.join(".jj")).is_err() {
+        return false;
+    }
+    let manifest_path = meta_dir.join("workspace.json");
     fs::symlink_metadata(&manifest_path)
         .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
 }
@@ -1271,9 +1323,19 @@ pub fn is_aspen_backed_workspace(workspace_dir: &Path) -> bool {
 /// Read-only inspection of an Aspen CAS-backed workspace and its shared `jj` `op_heads`.
 #[must_use]
 pub fn inspect_aspen_workspace(workspace_dir: &Path) -> Option<AspenWorkspaceSummary> {
-    let manifest_path = workspace_dir
-        .join(ASPEN_VCS_METADATA_DIR)
-        .join("workspace.json");
+    if reject_if_symlink(workspace_dir).is_err() {
+        return None;
+    }
+    let meta_dir = workspace_dir.join(ASPEN_VCS_METADATA_DIR);
+    if !fs::symlink_metadata(&meta_dir)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+    {
+        return None;
+    }
+    if reject_if_symlink(&workspace_dir.join(".jj")).is_err() {
+        return None;
+    }
+    let manifest_path = meta_dir.join("workspace.json");
     if reject_if_symlink(&manifest_path).is_err() {
         return None;
     }
@@ -1293,7 +1355,15 @@ pub fn inspect_aspen_workspace(workspace_dir: &Path) -> Option<AspenWorkspaceSum
 }
 
 fn read_workspace_jj_op_heads(workspace_dir: &Path) -> Option<Vec<String>> {
+    if reject_if_symlink(workspace_dir).is_err() {
+        return None;
+    }
     let dot_jj = workspace_dir.join(".jj");
+    if !fs::symlink_metadata(&dot_jj)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+    {
+        return None;
+    }
     let repo_ptr = dot_jj.join("repo");
     let meta = fs::symlink_metadata(&repo_ptr).ok()?;
     if meta.file_type().is_symlink() {
@@ -1315,7 +1385,17 @@ fn read_workspace_jj_op_heads(workspace_dir: &Path) -> Option<Vec<String>> {
     } else {
         return None;
     };
-    let heads_dir = repo_dir.join("op_heads").join("heads");
+    if reject_if_symlink(&repo_dir).is_err() {
+        return None;
+    }
+    let op_heads_dir = repo_dir.join("op_heads");
+    if reject_if_symlink(&op_heads_dir).is_err() {
+        return None;
+    }
+    let heads_dir = op_heads_dir.join("heads");
+    if reject_if_symlink(&heads_dir).is_err() {
+        return None;
+    }
     let entries = fs::read_dir(&heads_dir).ok()?;
     let mut heads = Vec::new();
     for entry in entries.take(MAX_ASPEN_OP_HEADS) {
@@ -1399,8 +1479,9 @@ pub fn validate_identifier(field: &'static str, value: &str) -> Result<(), Aspen
     Ok(())
 }
 
-/// Validate a normalized relative file path inside an Aspen VCS tree (fail-closed against
-/// absolute paths, parent traversal, backslashes, control chars, and reserved VCS dirs).
+/// Validate a canonical relative file path inside an Aspen VCS tree (fail-closed against
+/// absolute paths, empty segments / `a//b`, `.` / `..` traversal, Windows drive prefixes `C:...`,
+/// backslashes, control characters / NUL, and reserved VCS metadata dirs).
 pub fn validate_relative_path(path: &str) -> Result<(), AspenVcsError> {
     if path.is_empty() || path.len() > MAX_ASPEN_PATH_BYTES {
         return Err(AspenVcsError::InvalidPath {
@@ -1408,52 +1489,71 @@ pub fn validate_relative_path(path: &str) -> Result<(), AspenVcsError> {
             reason: format!("length must be in 1..={MAX_ASPEN_PATH_BYTES}"),
         });
     }
-    if path.starts_with('/') || path.ends_with('/') || path.contains('\\') {
+    if path.contains('\\') {
         return Err(AspenVcsError::InvalidPath {
             path: path.to_owned(),
-            reason: "must be a clean forward-slash relative path".to_owned(),
+            reason: "backslashes are forbidden in canonical Aspen VCS paths".to_owned(),
         });
     }
     if path.chars().any(|ch| ch.is_control() || ch == '\0') {
         return Err(AspenVcsError::InvalidPath {
             path: path.to_owned(),
-            reason: "must not contain control characters".to_owned(),
+            reason: "must not contain control characters or NUL bytes".to_owned(),
         });
     }
-    let mut component_count: usize = 0;
-    for comp in Path::new(path).components() {
-        match comp {
-            Component::Normal(segment) => {
-                let text = segment.to_string_lossy();
-                if component_count == 0
-                    && matches!(text.as_ref(), ".git" | ".jj" | ASPEN_VCS_METADATA_DIR)
-                {
-                    return Err(AspenVcsError::InvalidPath {
-                        path: path.to_owned(),
-                        reason: "reserved VCS metadata directory is not allowed in tree entries"
-                            .to_owned(),
-                    });
-                }
-                component_count = component_count.saturating_add(1);
-            }
-            Component::CurDir
-            | Component::ParentDir
-            | Component::RootDir
-            | Component::Prefix(_) => {
-                return Err(AspenVcsError::InvalidPath {
-                    path: path.to_owned(),
-                    reason: "traversal or rooted path component is forbidden".to_owned(),
-                });
-            }
+    let mut segment_count: usize = 0;
+    for (index, segment) in path.split('/').enumerate() {
+        if segment.is_empty() {
+            return Err(AspenVcsError::InvalidPath {
+                path: path.to_owned(),
+                reason: "empty path segment (leading/trailing '/' or '//') is forbidden".to_owned(),
+            });
         }
+        if segment == "." || segment == ".." {
+            return Err(AspenVcsError::InvalidPath {
+                path: path.to_owned(),
+                reason: "'.' and '..' traversal segments are forbidden".to_owned(),
+            });
+        }
+        if segment.contains(':') {
+            return Err(AspenVcsError::InvalidPath {
+                path: path.to_owned(),
+                reason: "':' (drive prefixes / alternate streams) is forbidden in path segments"
+                    .to_owned(),
+            });
+        }
+        if index == 0 && matches!(segment, ".git" | ".jj" | ASPEN_VCS_METADATA_DIR) {
+            return Err(AspenVcsError::InvalidPath {
+                path: path.to_owned(),
+                reason: "reserved VCS metadata directory is not allowed in tree entries".to_owned(),
+            });
+        }
+        segment_count = segment_count.saturating_add(1);
     }
-    if component_count == 0 {
+    if segment_count == 0 {
         return Err(AspenVcsError::InvalidPath {
             path: path.to_owned(),
             reason: "path must contain at least one normal segment".to_owned(),
         });
     }
     Ok(())
+}
+
+/// Detect file-vs-directory prefix collisions (e.g. `"foo"` alongside `"foo/bar.txt"`).
+fn detect_path_prefix_conflicts(entries: &BTreeMap<String, AspenTreeEntry>) -> Vec<String> {
+    let mut conflicts = BTreeSet::new();
+    for path in entries.keys() {
+        for (slash_idx, ch) in path.char_indices() {
+            if ch == '/'
+                && let Some(prefix) = path.get(..slash_idx)
+                && entries.contains_key(prefix)
+            {
+                conflicts.insert(prefix.to_owned());
+                conflicts.insert(path.clone());
+            }
+        }
+    }
+    conflicts.into_iter().collect()
 }
 
 /// Validate a canonical 64-char lowercase BLAKE3 hex digest.
@@ -1511,7 +1611,68 @@ fn ensure_plain_dir(dir: &Path) -> Result<(), AspenVcsError> {
         operation: "create_dir_all",
         detail: err.to_string(),
     })?;
-    reject_if_symlink(dir)
+    let meta = fs::symlink_metadata(dir).map_err(|err| AspenVcsError::Io {
+        operation: "stat_dir",
+        detail: err.to_string(),
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(AspenVcsError::SymlinkRejected {
+            path: dir.display().to_string(),
+        });
+    }
+    if !meta.is_dir() {
+        return Err(AspenVcsError::Io {
+            operation: "verify_plain_dir",
+            detail: format!("`{}` exists and is not a directory", dir.display()),
+        });
+    }
+    Ok(())
+}
+
+/// Walk `rel_dir` beneath `base` one path component at a time, rejecting any existing
+/// symlink or non-directory component before creating the next segment (never blind `create_dir_all`).
+fn ensure_plain_dir_under(base: &Path, rel_dir: &Path) -> Result<(), AspenVcsError> {
+    reject_if_symlink(base)?;
+    let mut cursor = base.to_path_buf();
+    for component in rel_dir.components() {
+        let Component::Normal(segment) = component else {
+            return Err(AspenVcsError::InvalidPath {
+                path: rel_dir.display().to_string(),
+                reason: "only normal relative path segments are permitted beneath workspace root"
+                    .to_owned(),
+            });
+        };
+        cursor.push(segment);
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(AspenVcsError::SymlinkRejected {
+                        path: cursor.display().to_string(),
+                    });
+                }
+                if !meta.is_dir() {
+                    return Err(AspenVcsError::Io {
+                        operation: "verify_intermediate_dir",
+                        detail: format!("`{}` exists and is not a directory", cursor.display()),
+                    });
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&cursor).map_err(|create_err| AspenVcsError::Io {
+                    operation: "create_intermediate_dir",
+                    detail: create_err.to_string(),
+                })?;
+                reject_if_symlink(&cursor)?;
+            }
+            Err(err) => {
+                return Err(AspenVcsError::Io {
+                    operation: "stat_intermediate_dir",
+                    detail: err.to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, AspenVcsError> {

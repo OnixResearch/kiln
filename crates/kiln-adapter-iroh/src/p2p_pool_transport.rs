@@ -87,6 +87,25 @@ const BAO_OUTPUT_MANIFEST_DOMAIN: &str = "kiln.liquid.bao-build-receipt-digest.v
 const BAO_OUTBOARD_CHUNK_DOMAIN: &str = "kiln.liquid.bao-outboard-1k.v1";
 const MAX_BAO_PATH_BYTES: usize = 1_024;
 const MAX_BAO_RECIPE_REF_BYTES: usize = 512;
+const MAX_BAO_ACTOR_ID_BYTES: usize = 256;
+
+fn update_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    hasher.update(&len.to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn validate_bao_actor_id(field: &str, value: &str) -> Result<(), P2pPoolError> {
+    if value.trim().is_empty()
+        || value.len() > MAX_BAO_ACTOR_ID_BYTES
+        || value.chars().any(char::is_control)
+    {
+        return Err(P2pPoolError::InvalidResponse(format!(
+            "receipt {field} must be non-empty, <= {MAX_BAO_ACTOR_ID_BYTES} bytes, and free of control characters"
+        )));
+    }
+    Ok(())
+}
 
 /// Compile unit ecosystem carried over [`P2P_BUILDER_POOL_ALPN`] without SSH `nix copy`.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -162,18 +181,12 @@ impl BaoBuildDispatchManifest {
     #[must_use]
     pub fn compute_digest(&self) -> String {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(BAO_INPUT_MANIFEST_DOMAIN.as_bytes());
-        hasher.update(&[0]);
-        hasher.update(self.schema.as_bytes());
-        hasher.update(&[0]);
-        hasher.update(self.unit_id.as_bytes());
-        hasher.update(&[0]);
-        hasher.update(self.unit_kind.as_str().as_bytes());
-        hasher.update(&[0]);
-        hasher.update(self.target_triple.as_bytes());
-        hasher.update(&[0]);
-        hasher.update(self.recipe_ref.as_bytes());
-        hasher.update(&[0]);
+        update_len_prefixed(&mut hasher, BAO_INPUT_MANIFEST_DOMAIN.as_bytes());
+        update_len_prefixed(&mut hasher, self.schema.as_bytes());
+        update_len_prefixed(&mut hasher, self.unit_id.as_bytes());
+        update_len_prefixed(&mut hasher, self.unit_kind.as_str().as_bytes());
+        update_len_prefixed(&mut hasher, self.target_triple.as_bytes());
+        update_len_prefixed(&mut hasher, self.recipe_ref.as_bytes());
         let count = u64::try_from(self.input_entries.len()).unwrap_or(u64::MAX);
         hasher.update(&count.to_le_bytes());
         for entry in &self.input_entries {
@@ -256,11 +269,8 @@ impl BaoBuildOutputManifest {
         let unit_id = unit_id.into();
         let target_triple = target_triple.into();
         let input_manifest_digest = input_manifest_digest.into();
-        if builder_id.trim().is_empty() || owner_id.trim().is_empty() {
-            return Err(P2pPoolError::InvalidResponse(
-                "builder_id and owner_id must be non-empty".to_owned(),
-            ));
-        }
+        validate_bao_actor_id("builder_id", &builder_id)?;
+        validate_bao_actor_id("owner_id", &owner_id)?;
         output_entries.sort_by(|a, b| a.logical_path.cmp(&b.logical_path));
         let mut receipt = Self {
             schema: BAO_BUILD_RECEIPT_SCHEMA.to_owned(),
@@ -281,20 +291,13 @@ impl BaoBuildOutputManifest {
     #[must_use]
     pub fn compute_digest(&self) -> String {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(BAO_OUTPUT_MANIFEST_DOMAIN.as_bytes());
-        hasher.update(&[0]);
-        hasher.update(self.schema.as_bytes());
-        hasher.update(&[0]);
-        hasher.update(self.builder_id.as_bytes());
-        hasher.update(&[0]);
-        hasher.update(self.owner_id.as_bytes());
-        hasher.update(&[0]);
-        hasher.update(self.unit_id.as_bytes());
-        hasher.update(&[0]);
-        hasher.update(self.target_triple.as_bytes());
-        hasher.update(&[0]);
-        hasher.update(self.input_manifest_digest.as_bytes());
-        hasher.update(&[0]);
+        update_len_prefixed(&mut hasher, BAO_OUTPUT_MANIFEST_DOMAIN.as_bytes());
+        update_len_prefixed(&mut hasher, self.schema.as_bytes());
+        update_len_prefixed(&mut hasher, self.builder_id.as_bytes());
+        update_len_prefixed(&mut hasher, self.owner_id.as_bytes());
+        update_len_prefixed(&mut hasher, self.unit_id.as_bytes());
+        update_len_prefixed(&mut hasher, self.target_triple.as_bytes());
+        update_len_prefixed(&mut hasher, self.input_manifest_digest.as_bytes());
         let count = u64::try_from(self.output_entries.len()).unwrap_or(u64::MAX);
         hasher.update(&count.to_le_bytes());
         for entry in &self.output_entries {
@@ -310,11 +313,8 @@ impl BaoBuildOutputManifest {
                 self.schema
             )));
         }
-        if self.builder_id.trim().is_empty() || self.owner_id.trim().is_empty() {
-            return Err(P2pPoolError::InvalidResponse(
-                "receipt builder_id and owner_id must be non-empty".to_owned(),
-            ));
-        }
+        validate_bao_actor_id("builder_id", &self.builder_id)?;
+        validate_bao_actor_id("owner_id", &self.owner_id)?;
         parse_blake3_hex(&self.unit_id).ok_or_else(|| {
             P2pPoolError::InvalidResponse("receipt unit_id is not canonical BLAKE3 hex".to_owned())
         })?;
@@ -460,9 +460,9 @@ fn validate_bao_logical_path(path: &str) -> Result<(), P2pPoolError> {
         )));
     }
     for segment in path.split('/') {
-        if segment.is_empty() || segment == "." || segment == ".." {
+        if segment.is_empty() || segment == "." || segment == ".." || segment.contains(':') {
             return Err(P2pPoolError::InvalidRequest(format!(
-                "traversal or empty segment rejected in Bao CAS logical_path `{path}`"
+                "traversal, empty, or colon-bearing segment rejected in Bao CAS logical_path `{path}`"
             )));
         }
     }
@@ -471,6 +471,7 @@ fn validate_bao_logical_path(path: &str) -> Result<(), P2pPoolError> {
 
 fn validate_bao_cas_entries(entries: &[BaoCasEntry]) -> Result<(), P2pPoolError> {
     let mut seen_paths = BTreeSet::new();
+    let mut seen_digests: BTreeMap<&str, (&str, u64)> = BTreeMap::new();
     for entry in entries {
         validate_bao_logical_path(&entry.logical_path)?;
         if !seen_paths.insert(entry.logical_path.as_str()) {
@@ -491,6 +492,19 @@ fn validate_bao_cas_entries(entries: &[BaoCasEntry]) -> Result<(), P2pPoolError>
                 entry.logical_path
             ))
         })?;
+        if let Some(&(prev_outboard, prev_len)) = seen_digests.get(entry.blake3_digest.as_str()) {
+            if prev_outboard != entry.bao_outboard_blake3.as_str() || prev_len != entry.byte_len {
+                return Err(P2pPoolError::InvalidRequest(format!(
+                    "contradictory Bao CAS metadata for shared blake3_digest `{}` on `{}`",
+                    entry.blake3_digest, entry.logical_path
+                )));
+            }
+        } else {
+            seen_digests.insert(
+                entry.blake3_digest.as_str(),
+                (entry.bao_outboard_blake3.as_str(), entry.byte_len),
+            );
+        }
     }
     Ok(())
 }
@@ -500,9 +514,12 @@ fn verify_inline_bao_blobs(
     inline_blobs: &BTreeMap<String, Vec<u8>>,
     owner_label: &str,
 ) -> Result<(), P2pPoolError> {
-    let mut expected_by_digest: BTreeMap<&str, &BaoCasEntry> = BTreeMap::new();
+    let mut expected_by_digest: BTreeMap<&str, Vec<&BaoCasEntry>> = BTreeMap::new();
     for entry in entries {
-        expected_by_digest.insert(entry.blake3_digest.as_str(), entry);
+        expected_by_digest
+            .entry(entry.blake3_digest.as_str())
+            .or_default()
+            .push(entry);
     }
 
     let mut total_bytes: usize = 0;
@@ -514,7 +531,7 @@ fn verify_inline_bao_blobs(
                 max: MAX_BAO_INLINE_PAYLOAD_BYTES,
             });
         }
-        let Some(entry) = expected_by_digest.get(claimed_digest.as_str()) else {
+        let Some(matching_entries) = expected_by_digest.get(claimed_digest.as_str()) else {
             return Err(P2pPoolError::InvalidRequest(format!(
                 "inline blob `{claimed_digest}` is not referenced by manifest entries"
             )));
@@ -528,20 +545,22 @@ fn verify_inline_bao_blobs(
             });
         }
         let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        if actual_len != entry.byte_len {
-            return Err(P2pPoolError::DigestMismatch {
-                builder_id: owner_label.to_owned(),
-                claimed: format!("{} ({} bytes)", entry.blake3_digest, entry.byte_len),
-                computed: format!("{actual_digest} ({actual_len} bytes)"),
-            });
-        }
         let actual_outboard = compute_bao_outboard_blake3(bytes);
-        if actual_outboard != entry.bao_outboard_blake3 {
-            return Err(P2pPoolError::DigestMismatch {
-                builder_id: owner_label.to_owned(),
-                claimed: entry.bao_outboard_blake3.clone(),
-                computed: actual_outboard,
-            });
+        for entry in matching_entries {
+            if actual_len != entry.byte_len {
+                return Err(P2pPoolError::DigestMismatch {
+                    builder_id: owner_label.to_owned(),
+                    claimed: format!("{} ({} bytes)", entry.blake3_digest, entry.byte_len),
+                    computed: format!("{actual_digest} ({actual_len} bytes)"),
+                });
+            }
+            if actual_outboard != entry.bao_outboard_blake3 {
+                return Err(P2pPoolError::DigestMismatch {
+                    builder_id: owner_label.to_owned(),
+                    claimed: entry.bao_outboard_blake3.clone(),
+                    computed: actual_outboard,
+                });
+            }
         }
     }
     Ok(())
@@ -2426,7 +2445,18 @@ impl P2pPoolClient {
                 .dispatch_bao_manifest_build(target, manifest, inline_input_blobs)
                 .await
             {
-                Ok(result) => return Ok((host_id.clone(), result)),
+                Ok(result) => {
+                    if !host_id.is_empty() && result.receipt.builder_id != *host_id {
+                        last_error = Some(P2pPoolError::IdentityMismatch {
+                            expected_builder: host_id.clone(),
+                            actual_builder: result.receipt.builder_id,
+                            expected_owner: String::new(),
+                            actual_owner: result.receipt.owner_id,
+                        });
+                        continue;
+                    }
+                    return Ok((host_id.clone(), result));
+                }
                 Err(err) => {
                     last_error = Some(err);
                 }
@@ -5598,6 +5628,108 @@ mod tests {
         assert!(matches!(
             verify_inline_bao_blobs(&m1.input_entries, &bad_inline, "client"),
             Err(P2pPoolError::DigestMismatch { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn bao_manifest_rejects_contradictory_duplicate_digests_and_actor_id_collisions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let payload = b"shared-content-bytes";
+        let entry_1 = compute_bao_cas_entry("crates/a/src.rs", payload)?;
+        let mut entry_2_conflict_len = entry_1.clone();
+        entry_2_conflict_len.logical_path = "crates/b/src.rs".to_owned();
+        entry_2_conflict_len.byte_len = entry_1.byte_len.saturating_add(1);
+
+        let unit_id = blake3_hash_hex(b"dup-digest-unit");
+
+        // B3: Same blake3_digest with conflicting byte_len MUST fail closed.
+        assert!(matches!(
+            BaoBuildDispatchManifest::new(
+                unit_id.clone(),
+                BaoBuildUnitKind::Cargo,
+                "x86_64-linux",
+                "cargo:dup",
+                vec![entry_1.clone(), entry_2_conflict_len],
+            ),
+            Err(P2pPoolError::InvalidRequest(_))
+        ));
+
+        // B3: Same blake3_digest with conflicting bao_outboard_blake3 MUST fail closed.
+        let mut entry_2_conflict_outboard = entry_1.clone();
+        entry_2_conflict_outboard.logical_path = "crates/c/src.rs".to_owned();
+        entry_2_conflict_outboard.bao_outboard_blake3 = blake3_hash_hex(b"bogus-outboard");
+        assert!(matches!(
+            BaoBuildDispatchManifest::new(
+                unit_id.clone(),
+                BaoBuildUnitKind::Cargo,
+                "x86_64-linux",
+                "cargo:dup",
+                vec![entry_1.clone(), entry_2_conflict_outboard],
+            ),
+            Err(P2pPoolError::InvalidRequest(_))
+        ));
+
+        // B3: Identical content at two paths with consistent metadata is valid and verified.
+        let mut entry_2_consistent = entry_1.clone();
+        entry_2_consistent.logical_path = "crates/d/src.rs".to_owned();
+        let valid_dup = BaoBuildDispatchManifest::new(
+            unit_id.clone(),
+            BaoBuildUnitKind::Cargo,
+            "x86_64-linux",
+            "cargo:dup",
+            vec![entry_1.clone(), entry_2_consistent],
+        )?;
+        let inline = BTreeMap::from([(entry_1.blake3_digest.clone(), payload.to_vec())]);
+        verify_inline_bao_blobs(&valid_dup.input_entries, &inline, "client")?;
+
+        // B4: Control characters (including NUL) and oversized builder_id/owner_id fail closed,
+        // and length-prefixed compute_digest never collides on shifted NUL boundaries.
+        let out_entry = compute_bao_cas_entry("out/artifact.bin", b"ok")?;
+        assert!(matches!(
+            BaoBuildOutputManifest::new(
+                "aspen\0evil",
+                "britton",
+                unit_id.clone(),
+                "x86_64-linux",
+                valid_dup.manifest_digest.clone(),
+                vec![out_entry.clone()],
+            ),
+            Err(P2pPoolError::InvalidResponse(_))
+        ));
+        assert!(matches!(
+            BaoBuildOutputManifest::new(
+                "a".repeat(MAX_BAO_ACTOR_ID_BYTES + 1),
+                "britton",
+                unit_id.clone(),
+                "x86_64-linux",
+                valid_dup.manifest_digest.clone(),
+                vec![out_entry.clone()],
+            ),
+            Err(P2pPoolError::InvalidResponse(_))
+        ));
+
+        let raw_a = BaoBuildOutputManifest {
+            schema: BAO_BUILD_RECEIPT_SCHEMA.to_owned(),
+            builder_id: "a\0b".to_owned(),
+            owner_id: "c".to_owned(),
+            unit_id: unit_id.clone(),
+            target_triple: "x86_64-linux".to_owned(),
+            input_manifest_digest: valid_dup.manifest_digest.clone(),
+            output_entries: vec![out_entry.clone()],
+            output_manifest_digest: String::new(),
+        };
+        let raw_b = BaoBuildOutputManifest {
+            builder_id: "a".to_owned(),
+            owner_id: "b\0c".to_owned(),
+            ..raw_a.clone()
+        };
+        assert_ne!(raw_a.compute_digest(), raw_b.compute_digest());
+
+        // B1 defense-in-depth on Bao logical paths too (colon/drive prefix rejected).
+        assert!(matches!(
+            compute_bao_cas_entry("C:/Windows/System32/evil", b"nope"),
+            Err(P2pPoolError::InvalidRequest(_))
         ));
         Ok(())
     }

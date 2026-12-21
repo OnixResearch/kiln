@@ -1273,18 +1273,34 @@ async fn iroh_loopback_bao_manifest_roundtrip_digest_integrity_and_ranked_fallba
         Err(P2pPoolError::DigestMismatch { .. })
     ));
 
-    // D. Ranked fallback walks [tampered, wrong-arch, honest] over Iroh QUIC and lands on honest!
+    // D. Ranked fallback walks [tampered, wrong-arch, impersonating-host-id, honest] over Iroh
+    // QUIC, rejecting identity spoofing fail-closed and landing on the verified honest peer!
     let ranked = vec![
         ("rogue-x86".to_owned(), tampered_target),
         ("aspen-arm".to_owned(), arm_target),
-        ("aspen2-x86".to_owned(), good_target),
+        ("expected-other-host".to_owned(), good_target.clone()),
+        ("aspen2-x86".to_owned(), good_target.clone()),
     ];
     let (selected_host, fallback_res) = client
         .dispatch_bao_manifest_with_fallback(&ranked, &manifest, &inline_inputs)
         .await?;
     assert_eq!(selected_host, "aspen2-x86");
     assert_eq!(fallback_res.receipt, direct.receipt);
-    assert_eq!(good_bao_exec.invocation_count(), 2);
+    assert_eq!(good_bao_exec.invocation_count(), 3);
+
+    // E. When only an impersonating peer is in ranked_targets, fallback returns IdentityMismatch.
+    let spoof_only = vec![("wrong-expected-host".to_owned(), good_target)];
+    let spoof_err = client
+        .dispatch_bao_manifest_with_fallback(&spoof_only, &manifest, &inline_inputs)
+        .await;
+    assert!(matches!(
+        spoof_err,
+        Err(P2pPoolError::IdentityMismatch {
+            expected_builder,
+            actual_builder,
+            ..
+        }) if expected_builder == "wrong-expected-host" && actual_builder == "aspen2-x86"
+    ));
 
     good_router.shutdown().await?;
     arm_router.shutdown().await?;

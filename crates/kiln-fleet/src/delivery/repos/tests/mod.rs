@@ -380,6 +380,22 @@ fn aspen_vcs_fail_closed_path_and_digest_tamper_guards() -> Result<(), Box<dyn s
         Err(super::AspenVcsError::InvalidPath { .. })
     ));
     assert!(matches!(
+        super::validate_relative_path("a//b.rs"),
+        Err(super::AspenVcsError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        super::validate_relative_path("a/./b.rs"),
+        Err(super::AspenVcsError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        super::validate_relative_path("C:/Users/evil.rs"),
+        Err(super::AspenVcsError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        super::validate_relative_path("C:evil.rs"),
+        Err(super::AspenVcsError::InvalidPath { .. })
+    ));
+    assert!(matches!(
         super::validate_relative_path(".git/config"),
         Err(super::AspenVcsError::InvalidPath { .. })
     ));
@@ -414,6 +430,127 @@ fn aspen_vcs_fail_closed_path_and_digest_tamper_guards() -> Result<(), Box<dyn s
             &tmp.path().join("ws-tamper"),
         ),
         Err(super::AspenVcsError::BlobDigestMismatch { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn aspen_merge_detects_file_vs_directory_prefix_conflict() -> Result<(), Box<dyn std::error::Error>>
+{
+    let tmp = tempfile::tempdir()?;
+    let backend = super::AspenVcsWorkspaceBackend::open(tmp.path().join("cas-prefix"))?;
+
+    let initial = std::collections::BTreeMap::from([("README.md".to_owned(), b"root\n".to_vec())]);
+    let (_seed_tree, seed_op) =
+        backend.import_tree_from_files("prefix-repo", "coord", &initial, 10)?;
+
+    let ws_file = tmp.path().join("ws-file");
+    let ws_dir = tmp.path().join("ws-dir");
+    backend.spawn_cow_workspace(
+        "prefix-repo",
+        "ws-file",
+        "agent-1",
+        Some(&seed_op.op_id),
+        &ws_file,
+    )?;
+    backend.spawn_cow_workspace(
+        "prefix-repo",
+        "ws-dir",
+        "agent-2",
+        Some(&seed_op.op_id),
+        &ws_dir,
+    )?;
+
+    // Agent 1 creates file `foo`; Agent 2 creates `foo/bar.txt`.
+    std::fs::write(ws_file.join("foo"), b"file-at-foo\n")?;
+    std::fs::create_dir_all(ws_dir.join("foo"))?;
+    std::fs::write(ws_dir.join("foo/bar.txt"), b"nested-under-foo\n")?;
+
+    backend.flush_overlay(&ws_file, 20)?;
+    backend.flush_overlay(&ws_dir, 21)?;
+
+    assert_eq!(
+        backend.merge_concurrent_op_heads("prefix-repo", "merger", "ws-merge", 30),
+        Err(super::AspenVcsError::MergeConflict {
+            conflicting_paths: vec!["foo".to_owned(), "foo/bar.txt".to_owned()],
+        })
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn aspen_vcs_rejects_intermediate_directory_and_metadata_symlinks()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir()?;
+    let backend = super::AspenVcsWorkspaceBackend::open(tmp.path().join("cas-sym"))?;
+    let files = std::collections::BTreeMap::from([(
+        "nested/sub/file.txt".to_owned(),
+        b"payload\n".to_vec(),
+    )]);
+    let (_tree, op) = backend.import_tree_from_files("sym-repo", "coord", &files, 100)?;
+
+    // 1. Pre-planted intermediate directory symlink inside workspace MUST fail closed on spawn.
+    let outside = tmp.path().join("outside-target");
+    std::fs::create_dir_all(&outside)?;
+    let ws_bad_inter = tmp.path().join("ws-bad-inter");
+    std::fs::create_dir_all(&ws_bad_inter)?;
+    symlink(&outside, ws_bad_inter.join("nested"))?;
+
+    assert!(matches!(
+        backend.spawn_cow_workspace(
+            "sym-repo",
+            "ws-bad-inter",
+            "agent",
+            Some(&op.op_id),
+            &ws_bad_inter,
+        ),
+        Err(super::AspenVcsError::SymlinkRejected { .. })
+    ));
+    assert!(!outside.join("sub").exists());
+
+    // 2. Symlinked `.aspen-vcs` metadata dir MUST fail closed on flush, is_aspen_backed, inspect.
+    let ws_meta_sym = tmp.path().join("ws-meta-sym");
+    let handle = backend.spawn_cow_workspace(
+        "sym-repo",
+        "ws-meta-sym",
+        "agent",
+        Some(&op.op_id),
+        &ws_meta_sym,
+    )?;
+    assert_eq!(handle.materialized_file_count, 1);
+
+    let real_meta = tmp.path().join("moved-meta");
+    std::fs::rename(ws_meta_sym.join(super::ASPEN_VCS_METADATA_DIR), &real_meta)?;
+    symlink(&real_meta, ws_meta_sym.join(super::ASPEN_VCS_METADATA_DIR))?;
+
+    assert!(!super::is_aspen_backed_workspace(&ws_meta_sym));
+    assert!(super::inspect_aspen_workspace(&ws_meta_sym).is_none());
+    assert!(matches!(
+        backend.flush_overlay(&ws_meta_sym, 200),
+        Err(super::AspenVcsError::SymlinkRejected { .. })
+    ));
+
+    // 3. Symlinked `.jj` dir MUST fail closed on flush, is_aspen_backed, and inspect.
+    let ws_jj_sym = tmp.path().join("ws-jj-sym");
+    backend.spawn_cow_workspace(
+        "sym-repo",
+        "ws-jj-sym",
+        "agent",
+        Some(&op.op_id),
+        &ws_jj_sym,
+    )?;
+    let real_jj = tmp.path().join("moved-jj");
+    std::fs::rename(ws_jj_sym.join(".jj"), &real_jj)?;
+    symlink(&real_jj, ws_jj_sym.join(".jj"))?;
+
+    assert!(!super::is_aspen_backed_workspace(&ws_jj_sym));
+    assert!(super::inspect_aspen_workspace(&ws_jj_sym).is_none());
+    assert!(matches!(
+        backend.flush_overlay(&ws_jj_sym, 201),
+        Err(super::AspenVcsError::SymlinkRejected { .. })
     ));
     Ok(())
 }

@@ -857,9 +857,15 @@ impl LiquidBuildDispatcher {
         let mut any_supports_target = false;
         let mut eligible: Vec<ScoredLiquidCandidate<'_>> = Vec::new();
         let mut excluded_count: usize = 0;
+        let mut seen_host_ids: BTreeSet<&str> = BTreeSet::new();
 
         for offer in offers {
             offer.validate()?;
+            if !seen_host_ids.insert(offer.host_id.as_str()) {
+                return Err(PlacementError::InvalidRequest {
+                    reason: format!("duplicate offer host_id `{}`", offer.host_id),
+                });
+            }
             let target_match =
                 offer.match_target(request.target_triple, request.allow_cross_target);
             let Some(is_cross_target) = target_match else {
@@ -1561,5 +1567,24 @@ mod tests {
             plans.get(1).map(|p| p.primary.host_id.as_str()),
             Some("host-b")
         );
+    }
+
+    #[test]
+    fn liquid_dispatcher_rejects_duplicate_host_id_offers_fail_closed() {
+        let dispatcher = LiquidBuildDispatcher::with_default_policy();
+        let offer_1 = liquid_offer(
+            "aspen2",
+            BuildTargetTriple::X86_64Linux,
+            LinkFabricTier::Thunderbolt,
+            40_000,
+        );
+        let mut offer_2 = offer_1.clone();
+        offer_2.offer_revision = 8;
+
+        let req = liquid_request(CompileUnitKind::Cargo, BuildTargetTriple::X86_64Linux, &[]);
+        assert!(matches!(
+            dispatcher.plan(&[offer_1, offer_2], &req),
+            Err(PlacementError::InvalidRequest { .. })
+        ));
     }
 }
