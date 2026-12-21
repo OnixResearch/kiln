@@ -81,6 +81,7 @@ pub struct LivePair {
     pub dst_snap: std::path::PathBuf,
     pub src_server: crate::mockch::MockChServer,
     pub dst_server: crate::mockch::MockChServer,
+    pub lattice_server: crate::mocklattice::MockLatticeServer,
 }
 
 pub fn setup_live_pair(
@@ -100,6 +101,7 @@ pub fn setup_live_pair(
     )?;
     let dst_server =
         crate::mockch::MockChServer::start(dir.path(), &format!("ch-dst-{prefix}"), dst_restore)?;
+    let lattice_server = crate::mocklattice::MockLatticeServer::start()?;
     Ok(LivePair {
         _dir: dir,
         service,
@@ -107,6 +109,7 @@ pub fn setup_live_pair(
         dst_snap,
         src_server,
         dst_server,
+        lattice_server,
     })
 }
 
@@ -115,20 +118,26 @@ pub fn build_provider(
     req: &kiln_fleet_core::guest_move::GuestMoveRequest,
 ) -> Result<kiln_fleet::guest_move::CloudHypervisorGuestMoveProvider, String> {
     let source = test_source(req, "src-host")?;
+    let lattice = kiln_fleet::guest_move::LiveLatticeGuestReconnectAdapter::new(
+        kiln_fleet::guest_move::LatticeReconnectTarget::Tcp(pair.lattice_server.addr),
+    );
     let provider = kiln_fleet::guest_move::CloudHypervisorGuestMoveProvider::new([
         kiln_fleet::guest_move::CloudHypervisorEndpoint {
             machine: "src-host".into(),
             api_socket: pair.src_server.socket_path.clone(),
             snapshot_dir: pair.src_snap.clone(),
             max_slots: 4,
+            overlay_interface: Some("overlay-src0".into()),
         },
         kiln_fleet::guest_move::CloudHypervisorEndpoint {
             machine: "dst-host".into(),
             api_socket: pair.dst_server.socket_path.clone(),
             snapshot_dir: pair.dst_snap.clone(),
             max_slots: 4,
+            overlay_interface: Some("overlay-dst0".into()),
         },
     ])?
+    .with_lattice_reconnect(lattice)
     .with_source(source);
     Ok(provider)
 }

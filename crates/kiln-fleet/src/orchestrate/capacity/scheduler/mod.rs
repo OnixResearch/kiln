@@ -16,6 +16,14 @@ pub struct Capabilities {
 #[must_use]
 pub fn capabilities(service: &crate::api::Service) -> Capabilities {
     let is_enabled = service.config.dispatch.enabled && service.herdr_client().is_some();
+    let is_active_move_ready = crate::guest_move::active_move_prerequisites_satisfied(service);
+    let active_move_reason = if is_active_move_ready {
+        "Cloud Hypervisor live guest-move with Molten Raft (epoch, placement_fence) ownership fencing and live Lattice reconnect is enabled."
+    } else if !service.config.active_move {
+        "Active running guest move is disabled by configuration (active_move = false)."
+    } else {
+        "No configured owner can commit a fenced cross-host checkpoint handoff and resume."
+    };
     Capabilities {
         split: is_enabled,
         move_workload: is_enabled,
@@ -24,8 +32,8 @@ pub fn capabilities(service: &crate::api::Service) -> Capabilities {
         } else {
             "The Herdr dispatch owner is not configured."
         },
-        active_move: false,
-        active_move_reason: "No configured owner can commit a fenced cross-host checkpoint handoff and resume.",
+        active_move: is_active_move_ready,
+        active_move_reason,
     }
 }
 

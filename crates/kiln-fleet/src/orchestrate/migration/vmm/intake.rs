@@ -1,4 +1,4 @@
-//! Admission, placement grant, and source fencing for Cloud Hypervisor.
+//! Admission, Raft-fenced placement grant, and source resource fencing for Cloud Hypervisor.
 
 impl super::super::port::GuestMoveAdmission for super::CloudHypervisorGuestMoveProvider {
     fn check_available(&self) -> Result<(), String> {
@@ -23,6 +23,16 @@ impl super::super::port::GuestMoveAdmission for super::CloudHypervisorGuestMoveP
                 ));
             }
         }
+        self.raft_fence
+            .check_quorum()
+            .map_err(|cause| format!("fleet_placement_unavailable: {cause}"))?;
+        let Some(lattice) = &self.lattice_reconnect else {
+            return Err(
+                "fleet_placement_unavailable: guest_move_unsupported: live Lattice guest-reconnect adapter is not configured; failing closed"
+                    .into(),
+            );
+        };
+        lattice.check_available()?;
         Ok(())
     }
 
@@ -91,34 +101,8 @@ impl super::super::port::GuestMoveAdmission for super::CloudHypervisorGuestMoveP
                 cause: "Cloud Hypervisor source or destination socket unavailable during placement grant".into(),
             });
         }
-        let target_ver = plan.target_placement_version.to_string();
-        let fence_str = plan.request.fence.to_string();
-        let grant_id = super::blake3_content_id(
-            "kiln.ch.placement-grant.v1",
-            &[
-                plan.identity.as_str(),
-                &plan.request.destination,
-                &target_ver,
-            ],
-        )?;
-        let source_resources_fenced = super::blake3_content_id(
-            "kiln.ch.source-fence.v1",
-            &[plan.identity.as_str(), &plan.source_host, &fence_str],
-        )?;
-        Ok(super::super::wire::ProviderStepReply::Confirmed(
-            kiln_fleet_core::guest_move::DestinationPlacementGrant {
-                plan: plan.identity.clone(),
-                attempt: plan.request.attempt.clone(),
-                session: plan.request.session.clone(),
-                fence: plan.request.fence,
-                source_host: plan.source_host.clone(),
-                source_placement_version: plan.request.placement_version,
-                destination_host: plan.request.destination.clone(),
-                destination_placement_version: plan.target_placement_version,
-                grant_id,
-                source_resources_fenced,
-            },
-        ))
+        // Commit monotonic `(epoch, placement_fence)` ownership transfer via real Raft quorum.
+        self.raft_fence.grant_destination_placement(plan)
     }
 
     fn fence_source_resources(
@@ -127,13 +111,6 @@ impl super::super::port::GuestMoveAdmission for super::CloudHypervisorGuestMoveP
         grant: &kiln_fleet_core::guest_move::DestinationPlacementGrant,
     ) -> Result<super::super::wire::ProviderStepReply<kiln_types::ContentId>, String> {
         let _ = self.endpoint(&plan.source_host)?;
-        if grant.plan != plan.identity {
-            return Ok(super::super::wire::ProviderStepReply::Failed {
-                cause: "placement grant identity does not match active move plan".into(),
-            });
-        }
-        Ok(super::super::wire::ProviderStepReply::Confirmed(
-            grant.source_resources_fenced.clone(),
-        ))
+        self.raft_fence.fence_source_resources(plan, grant)
     }
 }

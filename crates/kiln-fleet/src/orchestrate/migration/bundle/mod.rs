@@ -2,9 +2,13 @@
 
 pub(super) mod chunks;
 pub(super) mod guard;
+pub(super) mod iroh_bao;
 pub(super) mod merkle;
 pub(super) mod relay;
 pub(super) mod scan;
+
+/// Canonical filename for a sealed coding-agent session handoff inside a checkpoint dir.
+pub const CODING_AGENT_HANDOFF_FILENAME: &str = "coding-agent-handoff.json";
 
 /// Maximum total bytes hashed or copied for one guest checkpoint snapshot.
 pub const MAX_CH_SNAPSHOT_BYTES: u64 = 512 * 1_024 * 1_024;

@@ -2,12 +2,23 @@
 
 mod advance;
 mod build;
+mod coding_agent;
 mod machine;
+mod overlay;
 #[cfg(test)]
 mod tests;
 mod types;
 
 pub use build::plan_guest_move;
+pub use coding_agent::{
+    CODING_AGENT_HANDOFF_SCHEMA, ClaimLeaseToken, CodingAgentHandoffInput,
+    CodingAgentSessionHandoff, MAX_CLAIM_SCOPE_BYTES, MAX_HANDOFF_CLAIMS, MAX_JJ_OP_ID_BYTES,
+    MAX_PTY_SCROLLBACK_BYTES,
+};
+pub use overlay::{
+    DEFAULT_OVERLAY_MTU, GUEST_OVERLAY_SCHEMA, GuestOverlayEndpoint, MAX_OVERLAY_ADDR_BYTES,
+    MAX_OVERLAY_ATTACHMENT_BYTES, MAX_OVERLAY_MTU, MIN_OVERLAY_MTU, OverlayRouteAttachment,
+};
 pub use types::{
     DestinationAdmission, DestinationPlacementGrant, GuestCompatibilityProfile, GuestMovePlan,
     GuestMoveRequest, GuestMoveSource, GuestMoveStepKind, GuestMoveStepStatus, GuestMoveSubmit,

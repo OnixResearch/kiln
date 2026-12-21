@@ -142,6 +142,35 @@ impl super::FleetConfig {
                     kiln_fleet_core::live_policy::MAX_MACHINE_SLOT_CAP
                 ));
             }
+            if let Some(iface) = &endpoint.overlay_interface
+                && (iface.trim().is_empty()
+                    || iface.len() > kiln_fleet_core::guest_move::MAX_OVERLAY_ATTACHMENT_BYTES
+                    || iface.chars().any(|c| c.is_control() || c.is_whitespace()))
+            {
+                return Err(format!(
+                    "cloud_hypervisor_endpoints machine {:?} overlay_interface {:?} is invalid",
+                    endpoint.machine, iface
+                ));
+            }
+        }
+        if let Some(raw_lattice) = &self.lattice_reconnect_endpoint {
+            let _parsed = crate::guest_move::LatticeReconnectTarget::parse(raw_lattice)?;
+        }
+        if !self.aspen_placement_voters.is_empty() {
+            if self.aspen_placement_voters.len() != 3 && self.aspen_placement_voters.len() != 5 {
+                return Err(format!(
+                    "aspen_placement_voters must contain 3 or 5 voters, got {}",
+                    self.aspen_placement_voters.len()
+                ));
+            }
+            let mut seen_voters = std::collections::BTreeSet::new();
+            for voter in &self.aspen_placement_voters {
+                if !super::machine_label(voter) || !seen_voters.insert(voter.as_str()) {
+                    return Err(format!(
+                        "aspen_placement_voters entry {voter:?} is invalid or duplicated"
+                    ));
+                }
+            }
         }
         Ok(())
     }

@@ -354,3 +354,106 @@ fn chaos_regressions_mark_uncertain_order_terminal_absorption_and_reconcile_auth
     assert_eq!(state.outcome, super::GuestMoveOutcome::RestoreFailedPaused);
     Ok(())
 }
+
+#[test]
+fn overlay_endpoint_preserves_host_agnostic_identity_and_enforces_monotonic_rebind()
+-> crate::types::CoreResult<()> {
+    let ep = super::GuestOverlayEndpoint::allocate(id('9'), "host-a", 1, 5, "tap-guest0", true)?;
+    ep.validate()?;
+    assert!(ep.overlay_ipv6.starts_with("fd6b:696c:6e00:"));
+    assert!(
+        ep.overlay_ipv4
+            .as_deref()
+            .is_some_and(|v4| v4.starts_with("100.96."))
+    );
+
+    // Same-host rebind or stale epoch/fence must fail closed.
+    assert!(ep.rebind_for_destination("host-a", 2, 5, "tap-b").is_err());
+    assert!(ep.rebind_for_destination("host-b", 1, 5, "tap-b").is_err());
+    assert!(ep.rebind_for_destination("host-b", 2, 4, "tap-b").is_err());
+
+    let rebound = ep.rebind_for_destination("host-b", 2, 5, "tap-guest0-b")?;
+    rebound.validate()?;
+    assert_eq!(rebound.guest_id, ep.guest_id);
+    assert_eq!(rebound.overlay_ipv6, ep.overlay_ipv6);
+    assert_eq!(rebound.overlay_ipv4, ep.overlay_ipv4);
+    assert_eq!(rebound.route_attachment.host, "host-b");
+    assert_eq!(rebound.route_attachment.epoch, 2);
+    assert_ne!(rebound.binding_digest, ep.binding_digest);
+
+    // Reject static per-host /24 bridge subnet tampering.
+    let mut static_bridge = rebound;
+    static_bridge.overlay_ipv4 = Some("192.168.100.42".into());
+    assert!(static_bridge.validate().is_err());
+    Ok(())
+}
+
+#[test]
+fn coding_agent_session_handoff_seals_verifies_and_rejects_tampering()
+-> crate::types::CoreResult<()> {
+    let src = source();
+    let plan = super::plan_guest_move(&src, &request(&src, "host-b"), &destination("host-b"), &[])?;
+    let initial_overlay = super::GuestOverlayEndpoint::allocate(
+        src.session.clone(),
+        &src.source_host,
+        src.placement_version,
+        src.fence,
+        "vsock-10240",
+        true,
+    )?;
+    let dest_overlay = initial_overlay.rebind_for_destination(
+        &plan.request.destination,
+        plan.target_placement_version,
+        plan.request.fence,
+        "vsock-10240",
+    )?;
+    let pty = b"$ cargo test -p kiln-fleet\r\ntest result: ok. 42 passed\r\n".to_vec();
+    let handoff = super::CodingAgentSessionHandoff::seal(super::CodingAgentHandoffInput {
+        attempt: src.attempt.clone(),
+        session: src.session.clone(),
+        source_host: src.source_host.clone(),
+        destination_host: plan.request.destination.clone(),
+        epoch: plan.target_placement_version,
+        placement_fence: plan.request.fence,
+        pty_scrollback_bytes: pty.clone(),
+        jj_op_id: "0123456789abcdef0123456789abcdef".into(),
+        aspen_cas_tree_digest: id('c'),
+        active_claims: alloc::vec![super::ClaimLeaseToken {
+            claim_id: id('d'),
+            scope: "OnixResearch/kiln crates/kiln-fleet".into(),
+            fence_token: 7,
+            lease_expires_ms: 90_000,
+        }],
+        overlay_endpoint: Some(dest_overlay),
+    })?;
+    handoff.verify_against_plan(&plan)?;
+    assert_eq!(handoff.pty_scrollback_bytes, pty);
+
+    // Tampered PTY scrollback must fail closed.
+    let mut tampered_pty = handoff.clone();
+    tampered_pty.pty_scrollback_bytes.push(b'!');
+    assert!(tampered_pty.verify_against_plan(&plan).is_err());
+
+    // Stale fence/epoch must fail closed.
+    assert!(
+        handoff
+            .verify(
+                &src.attempt,
+                &src.session,
+                plan.target_placement_version - 1,
+                plan.request.fence
+            )
+            .is_err()
+    );
+    assert!(
+        handoff
+            .verify(
+                &src.attempt,
+                &src.session,
+                plan.target_placement_version,
+                plan.request.fence + 1
+            )
+            .is_err()
+    );
+    Ok(())
+}

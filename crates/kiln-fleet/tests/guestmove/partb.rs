@@ -136,6 +136,7 @@ fn assert_invalid_endpoint_and_default_providers(dir: &std::path::Path) -> Resul
             api_socket: dir.join("does-not-exist.sock"),
             snapshot_dir: dir.join("snap-src"),
             max_slots: 2,
+            overlay_interface: None,
         },
     ])?;
     let missing_err = missing_socket_provider
@@ -150,6 +151,7 @@ fn assert_invalid_endpoint_and_default_providers(dir: &std::path::Path) -> Resul
             api_socket: dir.join("ok.sock"),
             snapshot_dir: std::path::PathBuf::from("/tmp/snap/../escape"),
             max_slots: 2,
+            overlay_interface: None,
         },
     ])
     .err()
