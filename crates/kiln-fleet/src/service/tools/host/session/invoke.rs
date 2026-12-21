@@ -88,8 +88,19 @@ impl super::McpServer {
                         started_ms,
                         finished_ms: self.tracker.now_ms(),
                     };
+                    let is_claim_grant = matches!(
+                        req.tracking,
+                        super::super::actions::ClaimTrackEffect::Claim { .. }
+                    ) && (200..300).contains(&status);
                     self.apply_tracking(req.tracking, meta, &value);
-                    let payload = serde_json::json!({ "status": status, "response": value });
+                    let mut payload = serde_json::json!({ "status": status, "response": value });
+                    if is_claim_grant
+                        && let Some(brief) = super::preflight::query_claim_preflight(&value)
+                        && let Ok(brief_json) = serde_json::to_value(brief)
+                        && let Some(obj) = payload.as_object_mut()
+                    {
+                        obj.insert("mneme_preflight".to_owned(), brief_json);
+                    }
                     (
                         !(200..300).contains(&status),
                         payload.clone(),

@@ -1,0 +1,48 @@
+# OnixResearch/kiln architectural contracts, crate layers, and claim invariants.
+# Checked zero-write via `mneme check docs/architecture.mneme --strict --json`.
+
+scope project:kiln-architecture
+
+declare functional crate_layer
+declare functional claim_authority
+declare inertial unsafe_policy
+
+propose c_kiln_types: kiln-types crate_layer pure-core source "Cargo.toml"
+ratify c_kiln_types by architecture-owner because "Shared no_std content identities and primitive value types"
+
+propose c_kiln_ci_core: kiln-ci-core crate_layer pure-core source "Cargo.toml"
+ratify c_kiln_ci_core by architecture-owner because "Pure no_std CI scheduling, failure triage, Mneme recall, and claim pre-flight core"
+
+propose c_kiln_review_core: kiln-review-core crate_layer pure-core source "Cargo.toml"
+ratify c_kiln_review_core by architecture-owner because "Pure code review state machine and policy evaluation"
+
+propose c_kiln_impl_core: kiln-impl-core crate_layer pure-core source "Cargo.toml"
+ratify c_kiln_impl_core by architecture-owner because "Pure implementation orchestration and attempt state machine"
+
+propose c_kiln_fleet_core: kiln-fleet-core crate_layer pure-core source "Cargo.toml"
+ratify c_kiln_fleet_core by architecture-owner because "Pure fleet coordination, lease bounds, and renewal policy"
+
+propose c_kiln_core: kiln-core crate_layer pure-core source "Cargo.toml"
+ratify c_kiln_core by architecture-owner because "Core domain orchestration state transitions"
+
+propose c_kiln_observe_core: kiln-observe-core crate_layer pure-core source "Cargo.toml"
+ratify c_kiln_observe_core by architecture-owner because "Pure observability and telemetry projection core"
+
+propose c_kiln_http_shell: kiln-http-shell crate_layer imperative-shell source "Cargo.toml"
+ratify c_kiln_http_shell by architecture-owner because "Bounded HTTP transport shell"
+
+propose c_kiln_forge_shell: kiln-forge-shell crate_layer imperative-shell source "Cargo.toml"
+ratify c_kiln_forge_shell by architecture-owner because "Forge adapter imperative shell"
+
+propose c_kiln_fleet: kiln-fleet crate_layer fleet-service source "Cargo.toml"
+ratify c_kiln_fleet by architecture-owner because "Fleet MCP server, claim authority client, and Mneme pre-flight adapter"
+
+propose c_kiln_cli: kiln-cli crate_layer cli-shell source "Cargo.toml"
+ratify c_kiln_cli by architecture-owner because "Primary Kiln command-line entrypoint"
+
+propose c_claim_authority: fleet claim_authority fenced-lease source "crates/kiln-fleet-core/src/lib.rs"
+ratify c_claim_authority by architecture-owner because "All shared-repo edits require fenced narrow unit claims"
+
+event e_unsafe_forbid at 2026-12-21T00:00:00Z accepted { sets repo unsafe_policy forbidden; }
+
+rule pure_core_crate(C) :- assertion(C, crate_layer, "pure-core", A).

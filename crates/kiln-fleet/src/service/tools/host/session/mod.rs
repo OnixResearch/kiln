@@ -2,6 +2,7 @@
 
 mod digest;
 mod invoke;
+mod preflight;
 
 use std::io::BufRead;
 use std::io::Write;
