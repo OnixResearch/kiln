@@ -40,8 +40,9 @@ pub use conflict::{
 pub use error::MergeTrainError;
 pub use events::{MergeTrainEvent, MergeTrainEventKind, MergeTrainMetrics};
 pub use playbook::{
-    MNEME_PLAYBOOK_ENTRY_DOMAIN_V1, MNEME_PLAYBOOK_ENTRY_SCHEMA_V1, MnemePlaybookFailureEntry,
-    PlaybookSeverity, build_mneme_playbook_entries, build_mneme_playbook_entry,
+    MAX_ROLLING_PLAYBOOK_ENTRIES, MNEME_PLAYBOOK_ENTRY_DOMAIN_V1, MNEME_PLAYBOOK_ENTRY_SCHEMA_V1,
+    MnemePlaybookFailureEntry, PlaybookSeverity, build_mneme_playbook_entries,
+    build_mneme_playbook_entry, merge_playbook_entries,
 };
 pub use policy::{BatchGroupingMode, MergeTrainPolicy, MergeTrainPolicySummary};
 pub use state::{

@@ -27,6 +27,10 @@ pub const MNEME_PLAYBOOK_ENTRY_SCHEMA_V1: &str = "kiln.mneme-playbook-entry.v1";
 /// Domain-separation prefix for deterministic [`MnemePlaybookFailureEntry::entry_digest`] hashes.
 pub const MNEME_PLAYBOOK_ENTRY_DOMAIN_V1: &str = "kiln.merge_train.mneme_playbook_entry.v1";
 
+/// Safe upper bound on entries retained in a rolling Mneme playbook store by
+/// [`merge_playbook_entries`].
+pub const MAX_ROLLING_PLAYBOOK_ENTRIES: usize = 256;
+
 /// Severity tier for a Mneme playbook failure entry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -70,8 +74,15 @@ pub struct MnemePlaybookFailureEntry {
     /// Concrete remediation / lesson for future agent sessions (`mneme playbook`).
     pub remediation: String,
     /// Sorted, deduplicated list of affected repository-relative file paths.
+    ///
+    /// Always populated from concrete source/certificate paths (filtering out
+    /// synthetic `<...>` placeholders) so downstream consumers such as
+    /// `cairn change create --mneme-playbook` and `vein_preflight` can scope
+    /// guidance to the exact files involved.
     pub affected_files: Vec<String>,
-    /// Optional concrete failing input witness (e.g. `full_input_witness` or `counterexample`).
+    /// Optional concrete failing input witness (preferring `full_input_witness`,
+    /// falling back to `counterexample` when absent or empty) so future agent
+    /// sessions see the exact rejected input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failing_input_witness: Option<String>,
     /// Optional receipt or gate BLAKE3 digest for provenance linkage.
@@ -188,7 +199,11 @@ pub fn build_mneme_playbook_entry(
             if let Some(ce) = counterexample {
                 summary.push_str(&format!(" Counterexample: {ce}."));
             }
-            let witness = full_input_witness.clone().or_else(|| counterexample.clone());
+            let witness = full_input_witness
+                .as_deref()
+                .filter(|value| !value.is_empty())
+                .or_else(|| counterexample.as_deref().filter(|value| !value.is_empty()))
+                .map(ToString::to_string);
             EntryDraft {
                 rule: "vein.weaker_semantic_drift",
                 category: "semantic_drift",
@@ -403,6 +418,38 @@ pub fn build_mneme_playbook_entries(
     }
 
     let mut entries: Vec<MnemePlaybookFailureEntry> = by_digest.into_values().collect();
+    sort_playbook_entries(&mut entries);
+    entries
+}
+
+/// Pure rolling-store merge combining `existing` and `incoming` Mneme playbook
+/// entries into a deterministic, deduplicated, bounded list.
+///
+/// Entries are deduplicated by [`MnemePlaybookFailureEntry::entry_digest`]
+/// (with `incoming` taking precedence on digest match), sorted deterministically
+/// by severity, rule, affected files, witness, and digest, and truncated to
+/// [`MAX_ROLLING_PLAYBOOK_ENTRIES`] so local rolling stores stay bounded while
+/// retaining the highest-severity entries.
+#[must_use]
+pub fn merge_playbook_entries(
+    existing: &[MnemePlaybookFailureEntry],
+    incoming: &[MnemePlaybookFailureEntry],
+) -> Vec<MnemePlaybookFailureEntry> {
+    let mut by_digest: BTreeMap<String, MnemePlaybookFailureEntry> = BTreeMap::new();
+    for entry in existing {
+        by_digest.insert(entry.entry_digest.clone(), entry.clone());
+    }
+    for entry in incoming {
+        by_digest.insert(entry.entry_digest.clone(), entry.clone());
+    }
+
+    let mut merged: Vec<MnemePlaybookFailureEntry> = by_digest.into_values().collect();
+    sort_playbook_entries(&mut merged);
+    merged.truncate(MAX_ROLLING_PLAYBOOK_ENTRIES);
+    merged
+}
+
+fn sort_playbook_entries(entries: &mut [MnemePlaybookFailureEntry]) {
     entries.sort_by(|left, right| {
         (
             left.severity,
@@ -419,7 +466,6 @@ pub fn build_mneme_playbook_entries(
                 right.entry_digest.as_str(),
             ))
     });
-    entries
 }
 
 fn collect_real_file(path: &str) -> Vec<String> {
@@ -711,5 +757,102 @@ mod tests {
         );
         assert_eq!(entry.receipt_digest.as_deref(), Some(envelope.as_str()));
         assert_eq!(entry.rule, "vein.cert_blake3_mismatch");
+    }
+
+    #[test]
+    fn weaker_drift_falls_back_to_counterexample_when_full_witness_absent_or_empty() {
+        let with_none = build_mneme_playbook_entry(
+            &VeinGateRejectionReason::WeakerSemanticDrift {
+                function_name: "check_hex".to_string(),
+                file_path: "crates/a/src/lib.rs".to_string(),
+                full_input_witness: None,
+                counterexample: Some("x = 'G'".to_string()),
+            },
+            None,
+        );
+        assert_eq!(with_none.failing_input_witness.as_deref(), Some("x = 'G'"));
+        assert_eq!(
+            with_none.affected_files,
+            vec!["crates/a/src/lib.rs".to_string()]
+        );
+
+        let with_empty = build_mneme_playbook_entry(
+            &VeinGateRejectionReason::WeakerSemanticDrift {
+                function_name: "check_hex".to_string(),
+                file_path: "crates/a/src/lib.rs".to_string(),
+                full_input_witness: Some(String::new()),
+                counterexample: Some("x = 'G'".to_string()),
+            },
+            None,
+        );
+        assert_eq!(with_empty.failing_input_witness.as_deref(), Some("x = 'G'"));
+    }
+
+    #[test]
+    fn merge_playbook_entries_deduplicates_and_orders_deterministically() {
+        let critical_a = build_mneme_playbook_entry(
+            &VeinGateRejectionReason::WeakerSemanticDrift {
+                function_name: "fn_a".to_string(),
+                file_path: "crates/a/src/lib.rs".to_string(),
+                full_input_witness: Some("witness_a".to_string()),
+                counterexample: None,
+            },
+            None,
+        );
+        let critical_b = build_mneme_playbook_entry(
+            &VeinGateRejectionReason::WeakerSemanticDrift {
+                function_name: "fn_b".to_string(),
+                file_path: "crates/b/src/lib.rs".to_string(),
+                full_input_witness: Some("witness_b".to_string()),
+                counterexample: None,
+            },
+            None,
+        );
+        let medium = build_mneme_playbook_entry(
+            &VeinGateRejectionReason::InvalidChangedPath {
+                path: "../bad".to_string(),
+            },
+            None,
+        );
+
+        let merged_ab = merge_playbook_entries(
+            &[medium.clone(), critical_b.clone()],
+            &[critical_a.clone(), critical_b.clone()],
+        );
+        let merged_ba = merge_playbook_entries(
+            core::slice::from_ref(&critical_a),
+            &[medium.clone(), critical_b.clone(), critical_a.clone()],
+        );
+        assert_eq!(merged_ab, merged_ba);
+        assert_eq!(merged_ab.len(), 3);
+        assert_eq!(merged_ab.first(), Some(&critical_a));
+        assert_eq!(merged_ab.get(1), Some(&critical_b));
+        assert_eq!(merged_ab.get(2), Some(&medium));
+    }
+
+    #[test]
+    fn merge_playbook_entries_enforces_bounded_cap_preserving_highest_severity() {
+        let mut existing = Vec::new();
+        for idx in 0..MAX_ROLLING_PLAYBOOK_ENTRIES {
+            existing.push(build_mneme_playbook_entry(
+                &VeinGateRejectionReason::InvalidChangedPath {
+                    path: format!("../bad-{idx:04}"),
+                },
+                None,
+            ));
+        }
+        let critical = build_mneme_playbook_entry(
+            &VeinGateRejectionReason::WeakerSemanticDrift {
+                function_name: "is_valid_digest".to_string(),
+                file_path: "crates/core/src/lib.rs".to_string(),
+                full_input_witness: Some("b3:UPPER".to_string()),
+                counterexample: None,
+            },
+            None,
+        );
+
+        let merged = merge_playbook_entries(&existing, core::slice::from_ref(&critical));
+        assert_eq!(merged.len(), MAX_ROLLING_PLAYBOOK_ENTRIES);
+        assert_eq!(merged.first(), Some(&critical));
     }
 }

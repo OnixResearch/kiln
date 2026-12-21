@@ -8,13 +8,14 @@
 //! `kiln.mneme-playbook-entry.v1` failure payloads for `mneme playbook`.
 
 use std::collections::BTreeSet;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use kiln_review_core::{
     MNEME_PLAYBOOK_ENTRY_SCHEMA_V1, MnemePlaybookFailureEntry, OctetSeamDriftReport,
     ProofCertGateConfig, VeinGateRejectionReason, VeinMergeTrainGate, VeinMergeTrainGateInput,
-    build_mneme_playbook_entries, parse_kamacite_receipt_json, parse_vein_drift_report_json,
+    build_mneme_playbook_entries, merge_playbook_entries, parse_kamacite_receipt_json,
+    parse_vein_drift_report_json,
 };
 use serde::{Deserialize, Serialize};
 
@@ -31,10 +32,11 @@ const MAX_SUBPROCESS_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const SUBPROCESS_POLL_MS: u64 = 10;
 const GIT_MAX_POLLS: usize = 300;
 const VEIN_BIN_MAX_POLLS: usize = 3_000;
+const MNEME_BIN_MAX_POLLS: usize = 300;
 const PLAYBOOK_FILE_MODE: u32 = 0o644;
 
 const PRE_COMMIT_USAGE: &str = "usage:
-  kiln-fleet pre-commit-vein-gate [--repo PATH] [--diff-base REV] [--changed-files PATH...] [--vein-report PATH] [--octet-report PATH] [--kamacite-receipt PATH]... [--vein-bin PATH] [--emit-playbook PATH] [--json]";
+  kiln-fleet pre-commit-vein-gate [--repo PATH] [--diff-base REV] [--changed-files PATH...] [--vein-report PATH] [--octet-report PATH] [--kamacite-receipt PATH]... [--vein-bin PATH] [--emit-playbook PATH] [--ingest-mneme PATH] [--mneme-bin PATH] [--json]";
 
 /// Parsed CLI options for `kiln-fleet pre-commit-vein-gate`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -47,6 +49,8 @@ pub struct PreCommitVeinGateOptions {
     pub kamacite_receipts: Vec<PathBuf>,
     pub vein_bin: Option<PathBuf>,
     pub emit_playbook: Option<PathBuf>,
+    pub ingest_mneme: Option<PathBuf>,
+    pub mneme_bin: Option<PathBuf>,
     pub json: bool,
 }
 
@@ -76,6 +80,10 @@ pub struct PreCommitVeinGateOutput {
     pub playbook_entries: Vec<MnemePlaybookFailureEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playbook_written_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playbook_store_path: Option<String>,
+    #[serde(default)]
+    pub mneme_ingested: bool,
     pub elapsed_ms: u64,
 }
 
@@ -104,6 +112,8 @@ fn parse_options(arguments: &[String]) -> Result<PreCommitVeinGateOptions, super
     let mut kamacite_receipts: Vec<PathBuf> = Vec::new();
     let mut vein_bin: Option<PathBuf> = None;
     let mut emit_playbook: Option<PathBuf> = None;
+    let mut ingest_mneme: Option<PathBuf> = None;
+    let mut mneme_bin: Option<PathBuf> = None;
     let mut json = false;
 
     let mut index = 0usize;
@@ -161,6 +171,18 @@ fn parse_options(arguments: &[String]) -> Result<PreCommitVeinGateOptions, super
                     return Err(super::args::Usage("--emit-playbook is repeated".to_owned()));
                 }
             }
+            "--ingest-mneme" => {
+                let value = next_value(arguments, &mut index, "--ingest-mneme")?;
+                if ingest_mneme.replace(PathBuf::from(value)).is_some() {
+                    return Err(super::args::Usage("--ingest-mneme is repeated".to_owned()));
+                }
+            }
+            "--mneme-bin" => {
+                let value = next_value(arguments, &mut index, "--mneme-bin")?;
+                if mneme_bin.replace(PathBuf::from(value)).is_some() {
+                    return Err(super::args::Usage("--mneme-bin is repeated".to_owned()));
+                }
+            }
             "--json" => {
                 json = true;
             }
@@ -179,6 +201,8 @@ fn parse_options(arguments: &[String]) -> Result<PreCommitVeinGateOptions, super
         kamacite_receipts,
         vein_bin,
         emit_playbook,
+        ingest_mneme,
+        mneme_bin,
         json,
     })
 }
@@ -303,23 +327,48 @@ fn evaluate_local(
     let verdict = VeinMergeTrainGate::new(config).evaluate(&input);
     let playbook_entries = build_mneme_playbook_entries(&verdict);
 
-    let playbook_written_to = if !verdict.admitted {
+    let mut playbook_written_to = None;
+    let mut playbook_store_path = None;
+    let mut mneme_ingested = false;
+
+    if !verdict.admitted {
+        let single_payload = MnemePlaybookPayloadV1 {
+            schema: MNEME_PLAYBOOK_ENTRY_SCHEMA_V1.to_owned(),
+            gate_digest: verdict.gate_digest.clone(),
+            diff_base: options.diff_base.clone(),
+            entry_count: playbook_entries.len(),
+            entries: playbook_entries.clone(),
+        };
+
         if let Some(ref playbook_path) = options.emit_playbook {
-            let payload = MnemePlaybookPayloadV1 {
-                schema: MNEME_PLAYBOOK_ENTRY_SCHEMA_V1.to_owned(),
-                gate_digest: verdict.gate_digest.clone(),
-                diff_base: options.diff_base.clone(),
-                entry_count: playbook_entries.len(),
-                entries: playbook_entries.clone(),
-            };
-            write_playbook_payload(playbook_path, &payload)?;
-            Some(playbook_path.display().to_string())
+            write_playbook_payload(playbook_path, &single_payload)?;
+            playbook_written_to = Some(playbook_path.display().to_string());
+        }
+
+        let store_payload = if let Some(ref store_path) = options.ingest_mneme {
+            let merged_payload = ingest_rolling_playbook_store(
+                store_path,
+                &verdict.gate_digest,
+                &options.diff_base,
+                &playbook_entries,
+            )?;
+            playbook_store_path = Some(store_path.display().to_string());
+            Some(merged_payload)
         } else {
             None
+        };
+
+        if let Some(ref mneme_bin) = options.mneme_bin {
+            let payload_for_bin = store_payload.as_ref().unwrap_or(&single_payload);
+            let file_hint = options
+                .ingest_mneme
+                .as_deref()
+                .or(options.emit_playbook.as_deref());
+            mneme_ingested = invoke_mneme_bin_best_effort(mneme_bin, file_hint, payload_for_bin);
+        } else if playbook_store_path.is_some() {
+            mneme_ingested = true;
         }
-    } else {
-        None
-    };
+    }
 
     let elapsed_ms = crate::runtime::now_monotonic_ms().saturating_sub(start_ms);
 
@@ -334,6 +383,8 @@ fn evaluate_local(
         violations: verdict.rejections,
         playbook_entries,
         playbook_written_to,
+        playbook_store_path,
+        mneme_ingested,
         elapsed_ms,
     })
 }
@@ -637,6 +688,87 @@ fn write_playbook_payload(path: &Path, payload: &MnemePlaybookPayloadV1) -> Resu
     publish_atomic_bytes(path, encoded.as_bytes(), &spec)
 }
 
+fn ingest_rolling_playbook_store(
+    store_path: &Path,
+    gate_digest: &str,
+    diff_base: &str,
+    incoming: &[MnemePlaybookFailureEntry],
+) -> Result<MnemePlaybookPayloadV1, String> {
+    let existing = if store_path.exists() {
+        let raw = read_bounded_utf8(store_path)?;
+        if raw.trim().is_empty() {
+            Vec::new()
+        } else if let Ok(payload) = serde_json::from_str::<MnemePlaybookPayloadV1>(&raw) {
+            payload.entries
+        } else {
+            serde_json::from_str::<Vec<MnemePlaybookFailureEntry>>(&raw).map_err(|err| {
+                format!(
+                    "failed to parse existing playbook store {}: {err}",
+                    store_path.display()
+                )
+            })?
+        }
+    } else {
+        Vec::new()
+    };
+
+    let merged_entries = merge_playbook_entries(&existing, incoming);
+    let payload = MnemePlaybookPayloadV1 {
+        schema: MNEME_PLAYBOOK_ENTRY_SCHEMA_V1.to_owned(),
+        gate_digest: gate_digest.to_owned(),
+        diff_base: diff_base.to_owned(),
+        entry_count: merged_entries.len(),
+        entries: merged_entries,
+    };
+    write_playbook_payload(store_path, &payload)?;
+    Ok(payload)
+}
+
+fn invoke_mneme_bin_best_effort(
+    mneme_bin: &Path,
+    file_hint: Option<&Path>,
+    payload: &MnemePlaybookPayloadV1,
+) -> bool {
+    let mut command = std::process::Command::new(mneme_bin);
+    command.args(["playbook", "ingest"]);
+    let write_stdin = match file_hint {
+        Some(path) => {
+            command.arg("--input").arg(path);
+            command.stdin(std::process::Stdio::null());
+            false
+        }
+        None => {
+            command.arg("--stdin");
+            command.stdin(std::process::Stdio::piped());
+            true
+        }
+    };
+    command
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+
+    if write_stdin {
+        let Ok(encoded) = serde_json::to_vec(payload) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        };
+        if let Some(mut stdin) = child.stdin.take()
+            && stdin.write_all(&encoded).is_err()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+    }
+
+    wait_bounded(&mut child, MNEME_BIN_MAX_POLLS).is_some_and(|status| status.success())
+}
+
 fn write_human_report(
     output: &PreCommitVeinGateOutput,
     writer: &mut dyn std::io::Write,
@@ -683,6 +815,13 @@ fn write_human_report(
             path,
             output.playbook_entries.len(),
             MNEME_PLAYBOOK_ENTRY_SCHEMA_V1
+        )?;
+    }
+    if let Some(ref path) = output.playbook_store_path {
+        writeln!(
+            writer,
+            "  playbook-store: updated {} (mneme_ingested={}, schema={})",
+            path, output.mneme_ingested, MNEME_PLAYBOOK_ENTRY_SCHEMA_V1
         )?;
     }
     Ok(())
