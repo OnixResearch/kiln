@@ -31,8 +31,11 @@ pub use self::ops::init::create_change;
 pub use self::ops::mutate::{
     archive_change, update_artifact, update_artifact_cas, update_dependency,
 };
-pub use self::ops::query::{get_detail, list_changes, validate_change};
+pub use self::ops::query::{
+    get_detail, list_changes, validate_change, validate_change_with_projects,
+};
 pub use self::rules::{
-    format_archive_date_utc, has_dependency_cycle, parse_dependencies, strip_archive_date_prefix,
-    validate_change_gates,
+    EMBEDDED_DEFAULT_CAIRN_POLICY_JSON, format_archive_date_utc, has_dependency_cycle,
+    load_effective_cairn_policy, parse_dependencies, strip_archive_date_prefix,
+    validate_change_gates, validate_change_with_cairn_core,
 };

@@ -79,15 +79,42 @@ pub fn get_detail(
     Ok(detail)
 }
 
-/// Validate structural gates and dependency graph for a Cairn change.
+/// Validate structural gates, `cairn-core` policy rules, and dependency graph
+/// (including `external_depends_on` blockers) for a Cairn change.
 ///
+/// Uses the repository's `cairn-policy/generated/cairn-policy.json` when present,
+/// or Cairn's embedded canonical default policy fallback otherwise.
 /// If `cairn_executable` is configured, also runs `cairn validate --root <checkout> --strict`
 /// and merges any diagnostics into the validation result.
 ///
 /// # Errors
-/// Returns `Invalid` for malformed identifiers or `NotFound` if the change is missing.
+/// Returns `Invalid` for malformed identifiers or policy, or `NotFound` if the change is missing.
 pub fn validate_change(
     project: &crate::projects::ProjectRecord,
+    raw_change_id: &str,
+    cairn_executable: Option<&std::path::Path>,
+) -> Result<super::super::model::CairnValidationResult, super::super::model::CairnError> {
+    validate_change_with_projects(
+        project,
+        std::slice::from_ref(project),
+        raw_change_id,
+        cairn_executable,
+    )
+}
+
+/// Validate a Cairn change with cross-project `external_depends_on` blocker
+/// resolution across enrolled projects.
+///
+/// An `external_depends_on` entry `<owner>/<repo>:<change_id>` is considered
+/// resolved ONLY when an enrolled project matching `<owner>/<repo>` (case-insensitive)
+/// has a local checkout containing `<change_id>` in `.cairn/archive/`.
+///
+/// # Errors
+/// Returns `Invalid` for malformed identifiers or unreadable repo policy, or
+/// `NotFound` if the change is missing.
+pub fn validate_change_with_projects(
+    project: &crate::projects::ProjectRecord,
+    enrolled_projects: &[crate::projects::ProjectRecord],
     raw_change_id: &str,
     cairn_executable: Option<&std::path::Path>,
 ) -> Result<super::super::model::CairnValidationResult, super::super::model::CairnError> {
@@ -96,9 +123,13 @@ pub fn validate_change(
     let checkout = super::super::storage::fsops::require_checkout(project)?;
     super::super::storage::disk::resolve_change_dir(checkout, &change_id, false).map(|_| ())?;
 
+    let policy = super::super::rules::load_effective_cairn_policy(checkout)
+        .map_err(|msg| super::super::model::CairnError::invalid("cairn_policy_invalid", msg))?;
+
     let all_items = super::super::storage::index::scan_repo_changes(project, true)?;
     let mut active_graph: std::collections::BTreeMap<String, Vec<String>> =
         std::collections::BTreeMap::new();
+    let mut active_details: Vec<super::super::model::CairnChangeDetail> = Vec::new();
     let mut archived_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut target_pair = None;
 
@@ -110,6 +141,7 @@ pub fn validate_change(
         } else {
             if active_graph.len() < super::super::model::MAX_CAIRN_CHANGES_SCAN * 2 {
                 active_graph.insert(summary.change_id.clone(), detail.depends_on.clone());
+                active_details.push(detail.clone());
             }
             if summary.change_id == change_id {
                 target_pair = Some((summary, detail));
@@ -124,9 +156,20 @@ pub fn validate_change(
         ));
     };
 
-    let (errors, warnings) =
-        super::super::rules::validate_change_gates(&detail, &active_graph, &archived_ids);
-    let mut diagnostics = ValidationDiagnostics { errors, warnings };
+    let resolved_external_deps =
+        resolve_external_dependencies(&detail.external_depends_on, enrolled_projects);
+    let outcome = super::super::rules::validate_change_with_cairn_core(
+        &detail,
+        &active_details,
+        &active_graph,
+        &archived_ids,
+        &resolved_external_deps,
+        &policy,
+    );
+    let mut diagnostics = ValidationDiagnostics {
+        errors: outcome.errors,
+        warnings: outcome.warnings,
+    };
 
     if let Some(cairn_bin) = cairn_executable {
         run_external_validate(cairn_bin, checkout, &mut diagnostics);
@@ -139,10 +182,40 @@ pub fn validate_change(
         stage: summary.stage,
         errors: diagnostics.errors,
         warnings: diagnostics.warnings,
+        unresolved_external_deps: outcome.unresolved_external_deps,
         task_done: summary.task_done,
         task_total: summary.task_total,
         tasks_complete: summary.tasks_complete,
     })
+}
+
+fn resolve_external_dependencies(
+    external_deps: &[String],
+    enrolled_projects: &[crate::projects::ProjectRecord],
+) -> std::collections::BTreeSet<String> {
+    let mut resolved = std::collections::BTreeSet::new();
+    for ext_ref in external_deps {
+        let Some((repo_part, target_change)) = ext_ref.split_once(':') else {
+            continue;
+        };
+        let normalized_repo = repo_part.trim().to_ascii_lowercase();
+        let target_change = target_change.trim();
+        let Some(peer_project) = enrolled_projects
+            .iter()
+            .find(|proj| proj.repository.eq_ignore_ascii_case(&normalized_repo))
+        else {
+            continue;
+        };
+        let Some(peer_checkout) = peer_project.checkout.as_deref() else {
+            continue;
+        };
+        if super::super::storage::disk::find_existing_archived_dir(peer_checkout, target_change)
+            .is_some()
+        {
+            resolved.insert(ext_ref.clone());
+        }
+    }
+    resolved
 }
 
 struct ValidationDiagnostics {

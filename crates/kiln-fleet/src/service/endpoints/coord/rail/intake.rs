@@ -141,6 +141,56 @@ fn apply_merge_train_enqueue(
 }
 
 impl crate::gateway::core::Service {
+    /// Fail-closed Cairn change validation before admitting a `change_id`-bound
+    /// PR onto the merge train.
+    fn enforce_merge_train_cairn_gate(
+        &self,
+        pr_number: u64,
+        repository: &str,
+        change_id: &str,
+    ) -> Result<(), crate::gateway::core::ReplyErr> {
+        let Ok(project) = self.projects.get(repository) else {
+            return Ok(());
+        };
+        if project.checkout.is_none() {
+            return Ok(());
+        }
+        let enrolled_projects = self.projects.list().unwrap_or_default();
+        let validation = crate::cairn_lifecycle::validate_change_with_projects(
+            &project,
+            &enrolled_projects,
+            change_id,
+            None,
+        )
+        .map_err(|err| {
+            crate::gateway::core::err_reply(
+                409,
+                "fleet_merge_train_cairn_gate_rejected",
+                format!(
+                    "PR #{pr_number} cannot enter merge train: cairn change `{change_id}` validation failed ({err:?})"
+                ),
+            )
+        })?;
+        let verdict = kiln_review_core::merge_train::CairnChangeAdmissionVerdict {
+            change_id: validation.change_id,
+            passed: validation.passed,
+            errors: validation.errors,
+            unresolved_external_deps: validation.unresolved_external_deps,
+        };
+        kiln_review_core::merge_train::evaluate_cairn_change_admission(
+            pr_number,
+            Some(change_id),
+            Some(&verdict),
+            &kiln_review_core::merge_train::CairnMergeTrainGateConfig::strict(),
+        )
+        .map_err(|err| {
+            crate::gateway::core::diag::mappers::merge_train_error_response(
+                crate::merge_train::MergeTrainStoreError::Domain(err),
+            )
+            .into()
+        })
+    }
+
     pub(in crate::gateway) fn merge_train_status(
         &self,
         request: &crate::http::Request,
@@ -174,6 +224,9 @@ impl crate::gateway::core::Service {
             .unwrap_or_else(|| kiln_review_core::merge_train::DEFAULT_TARGET_BRANCH.to_owned());
         let enqueued_at_ms = parsed.enqueued_at_ms.unwrap_or(now_ms);
         let repository = parsed.repository;
+        if let Some(ref change_id) = parsed.change_id {
+            self.enforce_merge_train_cairn_gate(parsed.pr_number, &repository, change_id)?;
+        }
         let enqueue_command = kiln_review_core::merge_train::MergeTrainCommand::Enqueue {
             pr_number: parsed.pr_number,
             repository: repository.clone(),
@@ -455,6 +508,106 @@ mod tests {
         for (_, _, cluster) in &nodes {
             let _ = cluster.shutdown();
         }
+        Ok(())
+    }
+
+    #[test]
+    fn merge_train_enqueue_fails_closed_on_invalid_or_blocked_cairn_change() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+        let hook_exe = std::env::current_exe().map_err(|err| err.to_string())?;
+        let service = build_cluster_service(dir.path(), "single-node", &hook_exe)?;
+        let checkout = dir.path().join("kiln-repo");
+        std::fs::create_dir_all(&checkout).map_err(|err| err.to_string())?;
+
+        service
+            .projects
+            .enroll(
+                "onixresearch/kiln",
+                Some("kiln"),
+                Some(&checkout),
+                crate::projects::ProjectMode::Dispatchable,
+                1_800_000_000_000,
+            )
+            .map_err(|err| format!("{err:?}"))?;
+        let project = service
+            .projects
+            .get("onixresearch/kiln")
+            .map_err(|err| format!("{err:?}"))?;
+
+        // Create a valid policy-compliant Cairn change.
+        crate::cairn_lifecycle::create_change(
+            &project,
+            "valid-mt-change",
+            "Deliver merge-train gated feature",
+            Some("train"),
+            None,
+        )
+        .map_err(|err| format!("{err:?}"))?;
+
+        // Create a second change and corrupt its metadata.json with typo key `depend_on`.
+        crate::cairn_lifecycle::create_change(
+            &project,
+            "broken-mt-change",
+            "Deliver broken metadata change",
+            Some("train"),
+            None,
+        )
+        .map_err(|err| format!("{err:?}"))?;
+        std::fs::write(
+            checkout.join(".cairn/changes/broken-mt-change/metadata.json"),
+            r#"{"depend_on": ["valid-mt-change"]}"#,
+        )
+        .map_err(|err| err.to_string())?;
+
+        // 1. Malformed Cairn change MUST fail closed with 409 before entering the merge train.
+        let bad_req = crate::http::Request::new(
+            "POST".into(),
+            "/v1/merge-train/enqueue".into(),
+            None,
+            serde_json::json!({
+                "pr_number": 901,
+                "repository": "onixresearch/kiln",
+                "head_sha": "0123456789abcdef0123456789abcdef01234567",
+                "change_id": "broken-mt-change",
+                "author": "britton",
+                "actor": "britton-desktop",
+                "reviewed": true,
+                "last_green_ms": 1_800_000_000_000u64
+            })
+            .to_string()
+            .into_bytes(),
+        );
+        let bad_resp = service.route("britton-desktop", &bad_req, 1_800_000_000_000);
+        assert_eq!(
+            bad_resp.status, 409,
+            "malformed Cairn change must fail closed with HTTP 409: {}",
+            bad_resp.body
+        );
+
+        // 2. Valid policy-compliant Cairn change is admitted cleanly (HTTP 200).
+        let ok_req = crate::http::Request::new(
+            "POST".into(),
+            "/v1/merge-train/enqueue".into(),
+            None,
+            serde_json::json!({
+                "pr_number": 902,
+                "repository": "onixresearch/kiln",
+                "head_sha": "abcdef0123456789abcdef0123456789abcdef01",
+                "change_id": "valid-mt-change",
+                "author": "britton",
+                "actor": "britton-desktop",
+                "reviewed": true,
+                "last_green_ms": 1_800_000_000_000u64
+            })
+            .to_string()
+            .into_bytes(),
+        );
+        let ok_resp = service.route("britton-desktop", &ok_req, 1_800_000_000_000);
+        assert_eq!(
+            ok_resp.status, 200,
+            "valid Cairn change must be admitted to merge train: {}",
+            ok_resp.body
+        );
         Ok(())
     }
 }

@@ -111,7 +111,19 @@ pub struct CairnChangeDetail {
     pub tasks: String,
     pub task_items: Vec<TaskItem>,
     pub depends_on: Vec<String>,
+    #[serde(
+        default = "crate::runtime::default_empty_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub external_depends_on: Vec<String>,
     pub specs: Vec<String>,
+    #[serde(
+        default = "crate::runtime::default_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub metadata_json: Option<String>,
+    #[serde(skip)]
+    pub delta_spec_docs: Vec<(String, String)>,
     #[serde(default = "crate::runtime::default_empty_string")]
     pub proposal_blake3: String,
     #[serde(default = "crate::runtime::default_empty_string")]
@@ -131,6 +143,11 @@ pub struct CairnValidationResult {
     pub stage: CairnStage,
     pub errors: Vec<String>,
     pub warnings: Vec<String>,
+    #[serde(
+        default = "crate::runtime::default_empty_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub unresolved_external_deps: Vec<String>,
     pub task_done: u32,
     pub task_total: u32,
     #[serde(default = "crate::runtime::default_false")]

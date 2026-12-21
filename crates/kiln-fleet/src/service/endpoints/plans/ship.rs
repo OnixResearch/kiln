@@ -141,8 +141,13 @@ impl crate::gateway::core::Service {
                 ),
             ));
         }
-        let validation = crate::cairn_lifecycle::validate_change(
+        let enrolled_projects = self
+            .projects
+            .list()
+            .map_err(crate::gateway::core::diag::mappers::project_error_response)?;
+        let validation = crate::cairn_lifecycle::validate_change_with_projects(
             &project,
+            &enrolled_projects,
             parsed.change_id.as_str(),
             self.config.cairn_executable.as_deref(),
         )
@@ -359,8 +364,13 @@ impl crate::gateway::core::Service {
                 ),
             ));
         }
-        let validation = crate::cairn_lifecycle::validate_change(
+        let enrolled_projects = self
+            .projects
+            .list()
+            .map_err(crate::gateway::core::diag::mappers::project_error_response)?;
+        let validation = crate::cairn_lifecycle::validate_change_with_projects(
             &project,
+            &enrolled_projects,
             parsed.change_id.as_str(),
             self.config.cairn_executable.as_deref(),
         )

@@ -13,6 +13,7 @@
 mod batch_id;
 mod batching;
 mod bisect;
+pub mod cairn_gate;
 mod commands;
 mod commutativity;
 mod conflict;
@@ -31,6 +32,9 @@ pub mod vein_gate;
 mod tests;
 
 pub use batch_id::{BatchId, compute_batch_id};
+pub use cairn_gate::{
+    CairnChangeAdmissionVerdict, CairnMergeTrainGateConfig, evaluate_cairn_change_admission,
+};
 pub use commutativity::{
     BatchCommutativityVerdict, CommutativityProof, MAX_COMMUTATIVITY_PROOFS,
     TransformDerivationRef, evaluate_batch_commutativity,

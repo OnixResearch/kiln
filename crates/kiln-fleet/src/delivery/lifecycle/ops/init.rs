@@ -108,19 +108,49 @@ fn scaffold_with_cli(
 }
 
 fn scaffold_native(spec: &ScaffoldSpec<'_>) -> Result<(), super::super::model::CairnError> {
-    std::fs::create_dir_all(spec.change_dir.join("specs")).map_err(|err| {
+    let domain_slug = spec.domain.map_or_else(
+        || super::super::markdown::canonical_lifecycle_segment(spec.change_id),
+        super::super::markdown::canonical_lifecycle_segment,
+    );
+    let req_id = super::super::markdown::native_requirement_id(spec.change_id, spec.domain);
+    let spec_topic_dir = spec.change_dir.join("specs").join(&domain_slug);
+    std::fs::create_dir_all(&spec_topic_dir).map_err(|err| {
         super::super::storage::disk::map_io_write_error(
             "cairn_write_failed",
-            format!("cannot create `{}`", spec.change_dir.display()),
+            format!("cannot create `{}`", spec_topic_dir.display()),
             &err,
         )
     })?;
     let proposal =
         super::super::markdown::render_native_proposal(spec.change_id, spec.request, spec.domain);
+    let design = super::super::markdown::render_native_design(spec.change_id, &req_id);
+    let tasks = super::super::markdown::render_native_tasks(spec.change_id, &req_id);
+    let delta_spec = super::super::markdown::render_native_spec(
+        spec.change_id,
+        spec.request,
+        &domain_slug,
+        &req_id,
+    );
+    let metadata = super::super::markdown::render_native_metadata();
+
     super::super::storage::disk::write_file_atomic(
         &spec.change_dir.join("proposal.md"),
         proposal.as_bytes(),
     )?;
-    super::super::storage::disk::write_file_atomic(&spec.change_dir.join("design.md"), b"")?;
-    super::super::storage::disk::write_file_atomic(&spec.change_dir.join("tasks.md"), b"")
+    super::super::storage::disk::write_file_atomic(
+        &spec.change_dir.join("design.md"),
+        design.as_bytes(),
+    )?;
+    super::super::storage::disk::write_file_atomic(
+        &spec.change_dir.join("tasks.md"),
+        tasks.as_bytes(),
+    )?;
+    super::super::storage::disk::write_file_atomic(
+        &spec_topic_dir.join("spec.md"),
+        delta_spec.as_bytes(),
+    )?;
+    super::super::storage::disk::write_file_atomic(
+        &spec.change_dir.join("metadata.json"),
+        metadata.as_bytes(),
+    )
 }

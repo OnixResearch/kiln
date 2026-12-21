@@ -165,13 +165,91 @@ fn truncate_summary(raw: &str, fallback: &str) -> String {
     cleaned.get(..end).unwrap_or(fallback).trim().to_owned()
 }
 
-/// Deterministic native scaffold template for `proposal.md`.
+/// Sanitize a domain or change identifier into a canonical lowercase Cairn lifecycle segment.
+#[must_use]
+pub fn canonical_lifecycle_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_sep = true;
+    for byte in raw.bytes() {
+        let lower = byte.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            out.push(char::from(lower));
+            prev_sep = false;
+        } else if !prev_sep && matches!(lower, b'-' | b'_' | b'.') {
+            out.push('_');
+            prev_sep = true;
+        }
+    }
+    let trimmed = out.trim_matches('_').to_owned();
+    if trimmed.is_empty() {
+        "core".to_owned()
+    } else {
+        trimmed
+    }
+}
+
+/// Derive a canonical bare `r[...]` requirement identifier for a scaffolded change.
+#[must_use]
+pub fn native_requirement_id(change_id: &str, domain: Option<&str>) -> String {
+    let domain_seg = domain.map_or_else(
+        || canonical_lifecycle_segment(change_id),
+        canonical_lifecycle_segment,
+    );
+    let change_seg = canonical_lifecycle_segment(change_id);
+    if domain_seg == change_seg {
+        format!("{domain_seg}.delivery")
+    } else {
+        format!("{domain_seg}.{change_seg}")
+    }
+}
+
+/// Deterministic policy-compliant native scaffold template for `proposal.md`.
 #[must_use]
 pub fn render_native_proposal(change_id: &str, request: &str, domain: Option<&str>) -> String {
-    match domain {
-        Some(domain) => {
-            format!("---\ndomain: {domain}\n---\n\n# Proposal: {change_id}\n\n## Why\n{request}\n")
-        }
-        None => format!("# Proposal: {change_id}\n\n## Why\n{request}\n"),
-    }
+    let domain_label = domain.map_or_else(
+        || canonical_lifecycle_segment(change_id),
+        canonical_lifecycle_segment,
+    );
+    let header = match domain {
+        Some(domain) => format!("---\ndomain: {domain}\n---\n\n"),
+        None => String::new(),
+    };
+    format!(
+        "{header}# Proposal: {change_id}\n\n## Why\n\n{request}\n\n## What Changes\n\n- Deliver scoped behavior for `{change_id}` under domain `{domain_label}`.\n\n## Impact\n\n- Scoped specification delta and implementation artifacts for `{change_id}`.\n"
+    )
+}
+
+/// Deterministic policy-compliant native scaffold template for `design.md`.
+#[must_use]
+pub fn render_native_design(change_id: &str, req_id: &str) -> String {
+    format!(
+        "# Design: {change_id}\n\n## Architecture\n\nDeterministic implementation boundary for `{change_id}` satisfying `r[{req_id}]`.\n"
+    )
+}
+
+/// Deterministic policy-compliant native scaffold template for `specs/<domain>/spec.md`.
+#[must_use]
+pub fn render_native_spec(
+    change_id: &str,
+    request: &str,
+    domain_slug: &str,
+    req_id: &str,
+) -> String {
+    format!(
+        "# Specification: {domain_slug}\n\n### Requirement: {change_id} delivery contract\n\nr[{req_id}]\n\nThe system MUST satisfy the scoped delivery contract for `{change_id}`: {request}.\n\n#### Scenario: Positive path\n\n- GIVEN a valid `{change_id}` change state\n- WHEN the scoped operation runs\n- THEN the expected outcome holds deterministically.\n"
+    )
+}
+
+/// Deterministic policy-compliant native scaffold template for `tasks.md`.
+#[must_use]
+pub fn render_native_tasks(change_id: &str, req_id: &str) -> String {
+    format!(
+        "# Tasks: {change_id}\n\n- [ ] [serial] Deliver core logic and regression coverage for `{change_id}` r[{req_id}]\n"
+    )
+}
+
+/// Deterministic policy-compliant native scaffold template for `metadata.json`.
+#[must_use]
+pub fn render_native_metadata() -> String {
+    "{\n  \"groups\": [\n    \"current\"\n  ],\n  \"status\": \"planned\",\n  \"workflow_profile\": {\n    \"id\": \"spec-driven\",\n    \"source\": \"change_create\",\n    \"version\": 1\n  }\n}\n".to_owned()
 }

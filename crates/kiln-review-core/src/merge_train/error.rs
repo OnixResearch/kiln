@@ -77,6 +77,12 @@ pub enum MergeTrainError {
         rejection_count: usize,
         summary: String,
     },
+    CairnGateRejected {
+        pr_number: u64,
+        change_id: String,
+        rejection_count: usize,
+        summary: String,
+    },
 }
 
 impl MergeTrainError {
@@ -105,6 +111,7 @@ impl MergeTrainError {
             Self::ConflictLimitExceeded { .. } => "conflict_limit_exceeded",
             Self::InvalidConflictPath { .. } => "invalid_conflict_path",
             Self::VeinGateRejected { .. } => "vein_gate_rejected",
+            Self::CairnGateRejected { .. } => "cairn_gate_rejected",
         }
     }
 
@@ -123,6 +130,7 @@ impl MergeTrainError {
                 | Self::MissingGreenCi { .. }
                 | Self::StaleGreenCi { .. }
                 | Self::VeinGateRejected { .. }
+                | Self::CairnGateRejected { .. }
         )
     }
 }
@@ -213,6 +221,15 @@ impl fmt::Display for MergeTrainError {
             } => write!(
                 f,
                 "PR #{pr_number} rejected by Vein merge-train gate (digest={gate_digest}, rejections={rejection_count}): {summary}"
+            ),
+            Self::CairnGateRejected {
+                pr_number,
+                change_id,
+                rejection_count,
+                summary,
+            } => write!(
+                f,
+                "PR #{pr_number} rejected by Cairn merge-train gate (change_id={change_id}, rejections={rejection_count}): {summary}"
             ),
         }
     }

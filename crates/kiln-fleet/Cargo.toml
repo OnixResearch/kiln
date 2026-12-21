@@ -26,6 +26,7 @@ bounded-cache-core.workspace = true
 bounded-exec.workspace = true
 bounded-observability-core.workspace = true
 bounded-observability-identity.workspace = true
+cairn-core.workspace = true
 durable-file-publication.workspace = true
 ed25519-dalek.workspace = true
 getrandom.workspace = true

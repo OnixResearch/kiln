@@ -24,7 +24,20 @@ pub(super) fn detail_with_deps(
     change_id: &str,
     depends_on: Vec<String>,
 ) -> super::CairnChangeDetail {
-    let tasks = "- [ ] Complete implementation\n".to_owned();
+    let req_id = super::markdown::native_requirement_id(change_id, Some("core"));
+    let proposal = super::markdown::render_native_proposal(
+        change_id,
+        "Deliver validated core behavior",
+        Some("core"),
+    );
+    let design = super::markdown::render_native_design(change_id, &req_id);
+    let tasks = super::markdown::render_native_tasks(change_id, &req_id);
+    let spec = super::markdown::render_native_spec(
+        change_id,
+        "Deliver validated core behavior",
+        "core",
+        &req_id,
+    );
     let task_items = super::parse_task_items(&tasks);
     super::CairnChangeDetail {
         repository: "onixresearch/kiln".to_owned(),
@@ -32,12 +45,15 @@ pub(super) fn detail_with_deps(
         stage: super::CairnStage::Ready,
         archived: false,
         tasks_complete: false,
-        proposal: "# Proposal\nValid proposal body.\n".to_owned(),
-        design: "# Design\nPure functional core.\n".to_owned(),
+        proposal,
+        design,
         tasks,
         task_items,
         depends_on,
-        specs: vec!["specs/core.md".to_owned()],
+        external_depends_on: Vec::new(),
+        specs: vec!["specs/core/spec.md".to_owned()],
+        metadata_json: Some(super::markdown::render_native_metadata()),
+        delta_spec_docs: vec![("specs/core/spec.md".to_owned(), spec)],
         proposal_blake3: String::new(),
         design_blake3: String::new(),
         tasks_blake3: String::new(),

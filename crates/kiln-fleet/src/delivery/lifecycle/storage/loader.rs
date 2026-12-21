@@ -7,6 +7,8 @@ struct LoadedChange {
     tasks: String,
     task_items: Vec<super::super::model::TaskItem>,
     depends_on: Vec<String>,
+    external_depends_on: Vec<String>,
+    metadata_json: Option<String>,
 }
 
 fn load_change_core(
@@ -31,6 +33,9 @@ fn load_change_core(
     let (task_done, task_total) = super::super::rules::count_task_progress(&task_items);
     let stage =
         super::super::markdown::classify_stage(is_archived, &proposal, &design, &tasks, task_total);
+    let (parsed_meta, _) =
+        cairn_core::verified::repo::parse_change_metadata(change_id, meta_raw.as_deref());
+    let external_depends_on = parsed_meta.external_depends_on;
     let depends_on = super::super::rules::parse_dependencies(
         deps_raw.as_deref(),
         &proposal,
@@ -43,6 +48,7 @@ fn load_change_core(
         &design_path,
         &tasks_path,
         &deps_path,
+        &metadata_path,
     ]);
     let is_tasks_complete =
         kiln_fleet_core::cairn_dag::cairn_change_tasks_complete(task_done, task_total);
@@ -76,6 +82,8 @@ fn load_change_core(
         tasks,
         task_items,
         depends_on,
+        external_depends_on,
+        metadata_json: meta_raw,
     })
 }
 
@@ -145,6 +153,7 @@ pub(in crate::delivery::lifecycle) fn read_change_dir(
 > {
     let loaded = load_change_core(repository, change_id, dir, is_archived)?;
     let specs = super::fsops::collect_specs(dir);
+    let delta_spec_docs = super::fsops::collect_spec_docs(dir, &specs);
     let (proposal_blake3, design_blake3, tasks_blake3, content_blake3) =
         compute_digests(&loaded.proposal, &loaded.design, &loaded.tasks);
 
@@ -159,7 +168,10 @@ pub(in crate::delivery::lifecycle) fn read_change_dir(
         tasks: loaded.tasks,
         task_items: loaded.task_items,
         depends_on: loaded.depends_on,
+        external_depends_on: loaded.external_depends_on,
         specs,
+        metadata_json: loaded.metadata_json,
+        delta_spec_docs,
         proposal_blake3,
         design_blake3,
         tasks_blake3,

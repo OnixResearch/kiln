@@ -126,6 +126,20 @@ pub(in crate::delivery::lifecycle) fn collect_specs(change_dir: &std::path::Path
     state.out
 }
 
+pub(in crate::delivery::lifecycle) fn collect_spec_docs(
+    change_dir: &std::path::Path,
+    specs: &[String],
+) -> Vec<(String, String)> {
+    let mut docs = Vec::with_capacity(specs.len());
+    for rel in specs.iter().take(super::super::model::MAX_CAIRN_SPECS_SCAN) {
+        let full_path = change_dir.join(rel);
+        if let Ok(Some(markdown)) = read_optional_bounded(&full_path) {
+            docs.push((rel.clone(), markdown));
+        }
+    }
+    docs
+}
+
 fn scan_specs_dir_step(
     root: &std::path::Path,
     current: &std::path::Path,

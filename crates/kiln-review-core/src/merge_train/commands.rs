@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use super::MAX_TOUCHED_PATHS_PER_ENTRY;
 use super::batch_id::BatchId;
 use super::bisect::bisect_entries_fifo;
+use super::cairn_gate::{CairnMergeTrainGateConfig, evaluate_cairn_change_admission};
 use super::commutativity::{CommutativityProof, MAX_COMMUTATIVITY_PROOFS, TransformDerivationRef};
 use super::conflict::{ConflictLocation, ConflictTriage, classify_conflicts};
 use super::error::MergeTrainError;
@@ -155,6 +156,41 @@ impl MergeTrainState {
                     enqueued_at_ms,
                 })
             }
+            MergeTrainCommand::EnqueueWithCairnGate {
+                pr_number,
+                repository,
+                target_branch,
+                head_sha,
+                change_id,
+                author,
+                reviewed,
+                last_green_ms,
+                enqueued_at_ms,
+                cairn_gate_verdict,
+            } => {
+                let effective_cfg = self
+                    .policy
+                    .cairn_gate
+                    .clone()
+                    .unwrap_or_else(CairnMergeTrainGateConfig::strict);
+                evaluate_cairn_change_admission(
+                    pr_number,
+                    change_id.as_deref(),
+                    Some(&cairn_gate_verdict),
+                    &effective_cfg,
+                )?;
+                self.handle_enqueue_core(EnqueueArgs {
+                    pr_number,
+                    repository,
+                    target_branch,
+                    head_sha,
+                    change_id,
+                    author,
+                    reviewed,
+                    last_green_ms,
+                    enqueued_at_ms,
+                })
+            }
         }
     }
 
@@ -210,6 +246,18 @@ impl MergeTrainState {
                 gate_digest: String::new(),
                 rejection_count: 1,
                 summary: "bare Enqueue is rejected while Vein merge-train gate enforcement is enabled; use EnqueueWithVeinGate".to_string(),
+            });
+        }
+        if let Some(ref cairn_cfg) = self.policy.cairn_gate
+            && cairn_cfg.enabled
+            && cairn_cfg.enforce_on_enqueue
+            && (cairn_cfg.require_change_id || args.change_id.is_some())
+        {
+            return Err(MergeTrainError::CairnGateRejected {
+                pr_number: args.pr_number,
+                change_id: args.change_id.clone().unwrap_or_default(),
+                rejection_count: 1,
+                summary: "bare Enqueue is rejected while Cairn merge-train gate enforcement is enabled; use EnqueueWithCairnGate".to_string(),
             });
         }
         self.handle_enqueue_core(args)
@@ -792,7 +840,8 @@ impl MergeTrainState {
                 | MergeTrainError::TrainPaused
                 | MergeTrainError::ConflictLimitExceeded { .. }
                 | MergeTrainError::InvalidConflictPath { .. }
-                | MergeTrainError::VeinGateRejected { .. }) => other,
+                | MergeTrainError::VeinGateRejected { .. }
+                | MergeTrainError::CairnGateRejected { .. }) => other,
             })?;
             canonical.insert(path);
         }

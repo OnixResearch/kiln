@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
 use super::batch_id::BatchId;
+use super::cairn_gate::CairnChangeAdmissionVerdict;
 use super::commutativity::{CommutativityProof, TransformDerivationRef};
 use super::conflict::ConflictLocation;
 use super::vein_gate::{ProofCertVerificationBindings, VeinMergeTrainGateInput};
@@ -207,6 +208,20 @@ pub enum MergeTrainCommand {
         vein_gate_input: VeinMergeTrainGateInput,
         #[serde(default)]
         vein_gate_bindings: ProofCertVerificationBindings,
+    },
+    /// Enqueue a PR with an explicit Cairn change validation admission verdict
+    /// evaluated fail-closed inside [`super::state::MergeTrainState::apply`].
+    EnqueueWithCairnGate {
+        pr_number: u64,
+        repository: String,
+        target_branch: String,
+        head_sha: String,
+        change_id: Option<String>,
+        author: String,
+        reviewed: bool,
+        last_green_ms: Option<u64>,
+        enqueued_at_ms: u64,
+        cairn_gate_verdict: CairnChangeAdmissionVerdict,
     },
 }
 

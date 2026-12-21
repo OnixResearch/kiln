@@ -4,6 +4,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
+use super::cairn_gate::CairnMergeTrainGateConfig;
 use super::conflict::{AllowlistRule, MechanicalAllowlist};
 use super::error::MergeTrainError;
 use super::validation::{is_forbidden_main_branch, validate_ident};
@@ -55,6 +56,9 @@ pub struct MergeTrainPolicy {
     /// Optional proof-carrying Vein / Octet / Kamacite pre-merge gate configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vein_gate: Option<ProofCertGateConfig>,
+    /// Optional fail-closed Cairn change validation admission gate configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cairn_gate: Option<CairnMergeTrainGateConfig>,
 }
 
 impl Default for MergeTrainPolicy {
@@ -74,6 +78,7 @@ impl Default for MergeTrainPolicy {
             max_fifo_skips: DEFAULT_MAX_FIFO_SKIPS,
             idle_fast_flush_ms: None,
             vein_gate: None,
+            cairn_gate: None,
         }
     }
 }
@@ -83,6 +88,13 @@ impl MergeTrainPolicy {
     #[must_use]
     pub fn with_vein_gate(mut self, gate: ProofCertGateConfig) -> Self {
         self.vein_gate = Some(gate);
+        self
+    }
+
+    /// Attaches a fail-closed Cairn change validation admission gate configuration.
+    #[must_use]
+    pub fn with_cairn_gate(mut self, gate: CairnMergeTrainGateConfig) -> Self {
+        self.cairn_gate = Some(gate);
         self
     }
     /// Ergonomic autonomous factory policy: `ConflictAware` grouping with bounded

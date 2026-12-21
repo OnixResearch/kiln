@@ -124,63 +124,278 @@ pub(super) fn count_task_progress(items: &[super::model::TaskItem]) -> (u32, u32
     (completed, total)
 }
 
-/// Pure structural + dependency-graph gate validator for a Cairn change.
+/// Embedded canonical Cairn default policy JSON (from unified `vendor/cairn`)
+/// used as a deterministic fallback whenever a repository checkout does not
+/// carry its own `cairn-policy/generated/cairn-policy.json`.
+pub const EMBEDDED_DEFAULT_CAIRN_POLICY_JSON: &str =
+    include_str!("../../../../../vendor/cairn/cairn-policy/generated/cairn-policy.json");
+
+/// Relative path where repositories ship their generated Cairn policy JSON.
+pub const REPO_CAIRN_POLICY_REL_PATH: &str = "cairn-policy/generated/cairn-policy.json";
+
+/// Maximum policy JSON file size admitted from a repository checkout (2 MiB).
+const MAX_REPO_CAIRN_POLICY_BYTES: u64 = 2 * 1_024 * 1_024;
+
+/// Parse the embedded canonical Cairn default policy via `cairn-core`.
+///
+/// # Errors
+/// Returns an error if the vendored embedded policy fails `cairn-core` parsing.
+pub fn parse_embedded_default_cairn_policy() -> Result<cairn_core::Policy, String> {
+    cairn_core::parse_policy_json(EMBEDDED_DEFAULT_CAIRN_POLICY_JSON)
+        .map_err(|err| format!("failed to parse embedded default cairn policy: {err}"))
+}
+
+/// Load the effective `cairn-core` policy for `checkout`: uses the repository's
+/// `cairn-policy/generated/cairn-policy.json` when present (failing closed if
+/// unreadable or malformed), or falls back to the embedded canonical Cairn
+/// default policy when absent.
+///
+/// # Errors
+/// Returns a diagnostic if a present repo policy is unsafe, oversized,
+/// unreadable, or rejected by `cairn-core::parse_policy_json`.
+pub fn load_effective_cairn_policy(
+    checkout: &std::path::Path,
+) -> Result<cairn_core::Policy, String> {
+    let repo_policy_path = checkout.join(REPO_CAIRN_POLICY_REL_PATH);
+    match std::fs::symlink_metadata(&repo_policy_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "repository cairn policy `{}` must be a regular file",
+                    repo_policy_path.display()
+                ));
+            }
+            if meta.len() > MAX_REPO_CAIRN_POLICY_BYTES {
+                return Err(format!(
+                    "repository cairn policy `{}` exceeds {} bytes",
+                    repo_policy_path.display(),
+                    MAX_REPO_CAIRN_POLICY_BYTES
+                ));
+            }
+            let raw = std::fs::read_to_string(&repo_policy_path).map_err(|err| {
+                format!(
+                    "failed to read repository cairn policy `{}`: {err}",
+                    repo_policy_path.display()
+                )
+            })?;
+            cairn_core::parse_policy_json(&raw).map_err(|err| {
+                format!(
+                    "repository cairn policy `{}` failed cairn-core validation: {err}",
+                    repo_policy_path.display()
+                )
+            })
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            parse_embedded_default_cairn_policy()
+        }
+        Err(err) => Err(format!(
+            "failed to inspect repository cairn policy `{}`: {err}",
+            repo_policy_path.display()
+        )),
+    }
+}
+
+/// Pure output from real `cairn-core` change gate validation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CairnCoreValidationOutcome {
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub unresolved_external_deps: Vec<String>,
+}
+
+/// Build a canonical `cairn-core` [`cairn_core::ChangeStatus`] from a loaded
+/// [`super::model::CairnChangeDetail`].
+#[must_use]
+pub fn detail_to_cairn_change_status(
+    detail: &super::model::CairnChangeDetail,
+) -> cairn_core::ChangeStatus {
+    cairn_core::build_change_status(cairn_core::ChangeSource {
+        name: detail.change_id.clone(),
+        path: format!(".cairn/changes/{}", detail.change_id),
+        has_proposal: !detail.proposal.trim().is_empty(),
+        has_design: !detail.design.trim().is_empty(),
+        has_tasks: !detail.tasks.trim().is_empty(),
+        delta_specs: detail.specs.clone(),
+        executable_contracts: Vec::new(),
+        tasks_markdown: (!detail.tasks.trim().is_empty()).then(|| detail.tasks.clone()),
+        metadata_json: detail.metadata_json.clone(),
+    })
+}
+
+/// Real `cairn-core` structural, substance, metadata, task-marker, and
+/// dependency-graph validator (including fail-closed `external_depends_on`
+/// blocker enforcement).
+#[must_use]
+pub fn validate_change_with_cairn_core(
+    detail: &super::model::CairnChangeDetail,
+    active_details: &[super::model::CairnChangeDetail],
+    active_graph: &std::collections::BTreeMap<String, Vec<String>>,
+    archived_ids: &std::collections::BTreeSet<String>,
+    resolved_external_deps: &std::collections::BTreeSet<String>,
+    policy: &cairn_core::Policy,
+) -> CairnCoreValidationOutcome {
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    let mut unresolved_external_deps = Vec::new();
+
+    if detail.archived {
+        errors.push("archived changes cannot pass active gates".to_owned());
+        return CairnCoreValidationOutcome {
+            errors,
+            warnings,
+            unresolved_external_deps,
+        };
+    }
+
+    let target_status = detail_to_cairn_change_status(detail);
+
+    // 1. Fail-closed metadata schema issues from `cairn-core` (e.g. unknown keys like `depend_on`).
+    for issue in &target_status.metadata_issues {
+        push_bounded_unique(&mut errors, issue.clone());
+    }
+
+    // 2. Full `cairn-core` change & dependency-graph validation over all active + archived changes.
+    let mut statuses: Vec<cairn_core::ChangeStatus> =
+        Vec::with_capacity(active_details.len().max(1));
+    let mut saw_target = false;
+    for active in active_details {
+        if active.change_id == detail.change_id {
+            statuses.push(target_status.clone());
+            saw_target = true;
+        } else {
+            statuses.push(detail_to_cairn_change_status(active));
+        }
+    }
+    if !saw_target {
+        statuses.push(target_status.clone());
+    }
+    let archived_list: Vec<String> = archived_ids.iter().cloned().collect();
+    let change_prefix = format!("{}:", detail.change_id);
+    for issue in cairn_core::validate_changes_with_archives(&statuses, &archived_list, policy) {
+        if issue.starts_with(&change_prefix) || issue.contains(&detail.change_id) {
+            push_bounded_unique(&mut errors, issue);
+        }
+    }
+
+    // 3. Real `cairn-core` lifecycle gate evaluation (`proposal.md`, `design.md`,
+    //    `tasks.md` `[serial]`/`[parallel]` markers + `r[...]` links, and delta specs).
+    let delta_specs: Vec<cairn_core::GateArtifact> = detail
+        .delta_spec_docs
+        .iter()
+        .map(|(rel, markdown)| cairn_core::GateArtifact {
+            path: format!(".cairn/changes/{}/{rel}", detail.change_id),
+            markdown: markdown.clone(),
+        })
+        .collect();
+    let gate_snapshot = cairn_core::GateSnapshot {
+        change: target_status.clone(),
+        proposal: (!detail.proposal.trim().is_empty()).then(|| cairn_core::GateArtifact {
+            path: format!(".cairn/changes/{}/proposal.md", detail.change_id),
+            markdown: detail.proposal.clone(),
+        }),
+        design: (!detail.design.trim().is_empty()).then(|| cairn_core::GateArtifact {
+            path: format!(".cairn/changes/{}/design.md", detail.change_id),
+            markdown: detail.design.clone(),
+        }),
+        tasks: (!detail.tasks.trim().is_empty()).then(|| cairn_core::GateArtifact {
+            path: format!(".cairn/changes/{}/tasks.md", detail.change_id),
+            markdown: detail.tasks.clone(),
+        }),
+        delta_specs,
+    };
+    let gate_report =
+        cairn_core::evaluate_gate_snapshot(&gate_snapshot, cairn_core::GateStage::Tasks, policy);
+    for issue in gate_report.issues {
+        push_bounded_unique(&mut errors, issue.message);
+    }
+
+    // 4. Enforce `dependencies.json` + frontmatter + metadata dependency DAG invariants.
+    for dep in &detail.depends_on {
+        if dep == &detail.change_id {
+            push_bounded_unique(
+                &mut errors,
+                format!("self-dependency on `{dep}` is forbidden"),
+            );
+        } else if !active_graph.contains_key(dep) && !archived_ids.contains(dep) {
+            push_bounded_unique(
+                &mut errors,
+                format!("depends_on target `{dep}` does not exist"),
+            );
+        }
+    }
+    if has_dependency_cycle(active_graph, &detail.change_id) {
+        push_bounded_unique(
+            &mut errors,
+            format!("dependency cycle detected involving `{}`", detail.change_id),
+        );
+    }
+
+    // 5. Enforce `external_depends_on` blockers fail-closed.
+    let mut external_deps: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for ext in &target_status.metadata.external_depends_on {
+        external_deps.insert(ext.as_str());
+    }
+    for ext in &detail.external_depends_on {
+        external_deps.insert(ext.as_str());
+    }
+    for ext_dep in external_deps {
+        if !resolved_external_deps.contains(ext_dep) {
+            unresolved_external_deps.push(ext_dep.to_owned());
+            push_bounded_unique(
+                &mut errors,
+                format!(
+                    "{}: external_depends_on blocker unresolved: `{ext_dep}`",
+                    detail.change_id
+                ),
+            );
+        }
+    }
+
+    let (task_done, task_total) = count_task_progress(&detail.task_items);
+    if kiln_fleet_core::cairn_dag::cairn_change_tasks_complete(task_done, task_total) {
+        push_bounded_unique(
+            &mut warnings,
+            format!(
+                "all {task_done}/{task_total} tasks are already complete — archive instead of promoting"
+            ),
+        );
+    }
+
+    CairnCoreValidationOutcome {
+        errors,
+        warnings,
+        unresolved_external_deps,
+    }
+}
+
+fn push_bounded_unique(list: &mut Vec<String>, message: String) {
+    if list.len() < super::model::MAX_VALIDATION_DIAGNOSTICS && !list.contains(&message) {
+        list.push(message);
+    }
+}
+
+/// Pure structural + dependency-graph gate validator for a Cairn change, backed
+/// by `cairn-core` and Cairn's embedded default policy.
 #[must_use]
 pub fn validate_change_gates(
     detail: &super::model::CairnChangeDetail,
     active_graph: &std::collections::BTreeMap<String, Vec<String>>,
     archived_ids: &std::collections::BTreeSet<String>,
 ) -> (Vec<String>, Vec<String>) {
-    let mut errors = Vec::new();
-    let mut warnings = Vec::new();
-
-    if detail.archived {
-        errors.push("archived changes cannot pass active gates".to_owned());
-    }
-    if detail.proposal.trim().is_empty() {
-        errors.push("proposal.md is missing or empty".to_owned());
-    }
-    if detail.design.trim().is_empty() {
-        errors.push("design.md is missing or empty".to_owned());
-    }
-    if detail.tasks.trim().is_empty() {
-        errors.push("tasks.md is missing or empty".to_owned());
-    } else if detail.task_items.is_empty() {
-        errors.push(
-            "tasks.md must contain at least 1 checklist item (`- [ ]` or `- [x]`)".to_owned(),
-        );
-    }
-
-    for dep in &detail.depends_on {
-        if errors.len() >= super::model::MAX_VALIDATION_DIAGNOSTICS {
-            break;
-        }
-        if dep == &detail.change_id {
-            errors.push(format!("self-dependency on `{dep}` is forbidden"));
-        } else if !active_graph.contains_key(dep) && !archived_ids.contains(dep) {
-            errors.push(format!("depends_on target `{dep}` does not exist"));
-        }
-    }
-
-    if has_dependency_cycle(active_graph, &detail.change_id) {
-        errors.push(format!(
-            "dependency cycle detected involving `{}`",
-            detail.change_id
-        ));
-    }
-
-    if detail.specs.is_empty() {
-        warnings.push("no specs/*.md delta files found".to_owned());
-    }
-
-    let (task_done, task_total) = count_task_progress(&detail.task_items);
-    if kiln_fleet_core::cairn_dag::cairn_change_tasks_complete(task_done, task_total) {
-        warnings.push(format!(
-            "all {task_done}/{task_total} tasks are already complete — archive instead of promoting"
-        ));
-    }
-
-    (errors, warnings)
+    let policy = match parse_embedded_default_cairn_policy() {
+        Ok(policy) => policy,
+        Err(err) => return (vec![err], Vec::new()),
+    };
+    let resolved_external = std::collections::BTreeSet::new();
+    let outcome = validate_change_with_cairn_core(
+        detail,
+        std::slice::from_ref(detail),
+        active_graph,
+        archived_ids,
+        &resolved_external,
+        &policy,
+    );
+    (outcome.errors, outcome.warnings)
 }
 
 /// Pure iterative DFS cycle check starting from `start` over `graph`.
