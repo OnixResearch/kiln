@@ -59,7 +59,7 @@ pub const USAGE: &str = "usage:
   kiln-fleet placement-plan --local --input PATH
   kiln-fleet mantle-plan --local --input PATH
   kiln-fleet pre-commit-vein-gate [--repo PATH] [--diff-base REV] [--changed-files PATH...] [--vein-report PATH] [--octet-report PATH] [--kamacite-receipt PATH]... [--vein-bin PATH] [--fleet-index PATH] [--octet-bin PATH] [--octet-cache-dir PATH] [--mneme-guards PATH] [--emit-playbook PATH] [--ingest-mneme PATH] [--mneme-bin PATH] [--json]
-  kiln-fleet mneme-compile-guards --store PLAYBOOK_JSON --out COMPILED_JSON [--json]
+  kiln-fleet mneme-compile-guards --store PLAYBOOK_JSON --out COMPILED_JSON [--no-promote-legacy] [--json]
   kiln-fleet mneme-record-incident --store PLAYBOOK_JSON (--from-chaoscontrol REPORT_JSON | --rule-id ID --pattern STR --rationale TEXT [--scope GLOB] [--replacement HINT] [--seed N] [--severity error|warning]) [--compile-out COMPILED_JSON] [--json]
   kiln-fleet install-shift-left-hooks [--repo PATH | --workspace-root DIR | --install-git-template [--template-dir DIR] [--set-global-config]] [--only-clean] [--fleet-index PATH] [--playbook-store PATH] [--vein-bin PATH] [--octet-bin PATH] [--octet-cache-dir PATH] [--kiln-bin PATH] [--dry-run] [--json]
   kiln-fleet speculative-plan (--local --input PATH | --live (--rev REV [--arch ARCHES] [--repo OWNER/REPO] [--change-id ID] | --input PATH) [--server URL])

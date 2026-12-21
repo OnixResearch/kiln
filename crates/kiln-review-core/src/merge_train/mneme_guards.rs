@@ -391,16 +391,39 @@ pub fn compute_guard_rule_blake3(
 /// Pure compiler turning a slice of [`MnemePlaybookFailureEntry`] records into a
 /// deterministic, deduplicated [`CompiledMnemeGuardPack`] (`mneme-compiled-guards.v1`).
 ///
+/// Auto-promotes structured legacy entries (entries without an explicit
+/// `executable_guard`) via [`synthesize_legacy_guard_rule`] as non-blocking
+/// `"warning"` rules while preserving explicit guards and their declared severities.
 /// Rules are normalized, deduplicated by `rule_blake3`, and sorted deterministically
 /// by `(rule_id, rule_blake3)`.
 #[must_use]
 pub fn compile_mneme_guards(
     playbook_store: &[MnemePlaybookFailureEntry],
 ) -> CompiledMnemeGuardPack {
+    compile_mneme_guards_with_options(playbook_store, true)
+}
+
+/// Pure compiler turning a slice of [`MnemePlaybookFailureEntry`] records into a
+/// deterministic, deduplicated [`CompiledMnemeGuardPack`] (`mneme-compiled-guards.v1`),
+/// with explicit control over whether structured legacy entries without an
+/// `executable_guard` are auto-promoted via [`synthesize_legacy_guard_rule`].
+///
+/// Rules are normalized, deduplicated by `rule_blake3`, and sorted deterministically
+/// by `(rule_id, rule_blake3)`.
+#[must_use]
+pub fn compile_mneme_guards_with_options(
+    playbook_store: &[MnemePlaybookFailureEntry],
+    promote_legacy: bool,
+) -> CompiledMnemeGuardPack {
     let mut by_blake3: BTreeMap<String, CompiledGuardRule> = BTreeMap::new();
     for entry in playbook_store {
-        if let Some(ref guard) = entry.executable_guard {
-            let compiled = CompiledGuardRule::from_executable(guard);
+        let compiled_opt = match entry.executable_guard {
+            Some(ref guard) => Some(CompiledGuardRule::from_executable(guard)),
+            None if promote_legacy => synthesize_legacy_guard_rule(entry)
+                .map(|synthesized| CompiledGuardRule::from_executable(&synthesized)),
+            None => None,
+        };
+        if let Some(compiled) = compiled_opt {
             if compiled.rule_id.is_empty() {
                 continue;
             }
@@ -422,6 +445,590 @@ pub fn compile_mneme_guards(
         compiled_blake3,
         source_playbook_entries: playbook_store.len(),
         rules,
+    }
+}
+
+/// Minimum character length for a standalone concrete identifier/pattern
+/// auto-promoted from a legacy [`MnemePlaybookFailureEntry`].
+const MIN_LEGACY_SYMBOL_LEN: usize = 6;
+
+/// Maximum character length for an auto-promoted legacy symbol/pattern.
+const MAX_LEGACY_SYMBOL_LEN: usize = 128;
+
+/// Maximum character length for the slug suffix in `legacy.<category>.<slug>`.
+const MAX_LEGACY_RULE_SLUG_LEN: usize = 64;
+
+const GENERIC_LEGACY_IDENTIFIERS: &[&str] = &[
+    "anonymous",
+    "unknown",
+    "default",
+    "string",
+    "option",
+    "result",
+    "vector",
+    "object",
+    "struct",
+    "method",
+    "function",
+    "module",
+    "origin",
+    "master",
+    "branch",
+    "commit",
+    "source",
+    "target",
+    "config",
+    "policy",
+    "legacy",
+    "witness",
+    "report",
+    "status",
+    "failed",
+    "errors",
+    "warning",
+    "critical",
+    "placeholder",
+];
+
+const EXCLUDED_LEGACY_RULES: &[&str] = &[
+    "vein.drift_scan_command_failed",
+    "vein.missing_drift_report",
+    "vein.invalid_config",
+    "vein.input_limit_exceeded",
+    "vein.invalid_changed_path",
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LegacyGuardCategory {
+    SemanticDrift,
+    Octet,
+    Kamacite,
+}
+
+struct DomainBoundaryDriftSpec<'a> {
+    symbol: &'a str,
+    leaf: &'a str,
+    raw_type: &'a str,
+    target_type: Option<&'a str>,
+    use_import: Option<&'a str>,
+}
+
+/// Pure, deterministic synthesizer that promotes high-signal legacy
+/// [`MnemePlaybookFailureEntry`] records (without an explicit `executable_guard`)
+/// into non-blocking `"warning"` [`ExecutableGuardRule`]s.
+///
+/// Returns `None` when:
+/// - `entry.executable_guard` is already present (explicit guards are never overwritten),
+/// - the entry references `<anonymous>` / `<unknown>` or carries a single-character
+///   witness (such as `_` or `E`),
+/// - the entry represents a command/infrastructure failure (`vein.drift_scan_command_failed`,
+///   `vein.missing_drift_report`, etc.) rather than a concrete code symbol/pattern, or
+/// - no concrete, high-signal, non-generic identifier or code pattern (`>= 6` chars)
+///   can be extracted.
+#[must_use]
+pub fn synthesize_legacy_guard_rule(
+    entry: &MnemePlaybookFailureEntry,
+) -> Option<ExecutableGuardRule> {
+    if entry.executable_guard.is_some() {
+        return None;
+    }
+    if contains_anonymous_placeholder(&entry.title)
+        || contains_anonymous_placeholder(&entry.summary)
+    {
+        return None;
+    }
+    if let Some(ref witness) = entry.failing_input_witness {
+        let trimmed = witness.trim();
+        if !trimmed.is_empty() && trimmed.len() <= 1 {
+            return None;
+        }
+    }
+
+    let category_lower = entry.category.trim().to_ascii_lowercase();
+    let rule_lower = entry.rule.trim().to_ascii_lowercase();
+    if EXCLUDED_LEGACY_RULES.iter().any(|rule| *rule == rule_lower) {
+        return None;
+    }
+
+    let legacy_category = classify_legacy_category(&category_lower, &rule_lower)?;
+    let real_files: Vec<&str> = entry
+        .affected_files
+        .iter()
+        .map(|path| normalize_rel_path(path))
+        .filter(|path| !path.is_empty() && !path.starts_with('<') && !path.contains(".."))
+        .collect();
+
+    let cat_slug = sanitize_legacy_slug(&category_lower);
+
+    match legacy_category {
+        LegacyGuardCategory::SemanticDrift => {
+            if let Some(spec) = entry
+                .failing_input_witness
+                .as_deref()
+                .and_then(|witness| parse_domain_boundary_drift_witness(witness, &entry.title))
+                .or_else(|| parse_domain_boundary_drift_witness(&entry.summary, &entry.title))
+            {
+                let match_pattern = format!("{}: {}", spec.leaf, spec.raw_type);
+                let scope_glob = infer_legacy_scope_glob(&real_files, false);
+                let replacement_hint = match (spec.target_type, spec.use_import) {
+                    (Some(target), Some(use_stmt)) => {
+                        Some(format!("{}: {target} ({use_stmt})", spec.leaf))
+                    }
+                    (Some(target), None) => Some(format!("{}: {target}", spec.leaf)),
+                    (None, _) => normalize_opt_str(Some(entry.remediation.as_str())),
+                };
+                let sym_slug = sanitize_legacy_slug(spec.symbol);
+                let rule_id = format!("legacy.{cat_slug}.{sym_slug}");
+                let rationale = match spec.target_type {
+                    Some(target) => format!(
+                        "Auto-promoted legacy {cat_slug} guard for `{}`: avoid raw `{}` on domain boundary (prefer `{target}`)",
+                        spec.symbol, spec.raw_type
+                    ),
+                    None => format!(
+                        "Auto-promoted legacy {cat_slug} guard for `{}`: avoid raw `{}` on domain boundary",
+                        spec.symbol, spec.raw_type
+                    ),
+                };
+                return Some(ExecutableGuardRule::new(
+                    rule_id,
+                    GuardRuleKind::ForbiddenCallPattern {
+                        match_pattern,
+                        scope_glob,
+                        replacement_hint,
+                    },
+                    "warning",
+                    rationale,
+                ));
+            }
+
+            let symbol = extract_concrete_symbol(&entry.title)
+                .or_else(|| extract_concrete_symbol(&entry.summary))?;
+            let scope_glob = infer_legacy_scope_glob(&real_files, false);
+            let replacement_hint = normalize_opt_str(Some(entry.remediation.as_str()));
+            let sym_slug = sanitize_legacy_slug(symbol);
+            let rule_id = format!("legacy.{cat_slug}.{sym_slug}");
+            let rationale = build_legacy_rationale(&cat_slug, symbol, entry);
+            Some(ExecutableGuardRule::new(
+                rule_id,
+                GuardRuleKind::ForbiddenCallPattern {
+                    match_pattern: symbol.to_string(),
+                    scope_glob,
+                    replacement_hint,
+                },
+                "warning",
+                rationale,
+            ))
+        }
+        LegacyGuardCategory::Octet => {
+            let pattern = extract_concrete_pattern_from_entry(entry)?;
+            if real_files.is_empty() && !is_high_signal_pattern(pattern) {
+                return None;
+            }
+            let scope_glob = infer_legacy_scope_glob(&real_files, false);
+            let replacement_hint = normalize_opt_str(Some(entry.remediation.as_str()));
+            let sym_slug = sanitize_legacy_slug(pattern);
+            let rule_id = format!("legacy.octet.{sym_slug}");
+            let rationale = build_legacy_rationale("octet", pattern, entry);
+            Some(ExecutableGuardRule::new(
+                rule_id,
+                GuardRuleKind::ForbiddenCallPattern {
+                    match_pattern: pattern.to_string(),
+                    scope_glob,
+                    replacement_hint,
+                },
+                "warning",
+                rationale,
+            ))
+        }
+        LegacyGuardCategory::Kamacite => {
+            let pattern = extract_concrete_pattern_from_entry(entry)?;
+            if real_files.is_empty() && !is_high_signal_pattern(pattern) {
+                return None;
+            }
+            let prefer_nickel = real_files.iter().any(|path| has_ascii_ext(path, ".ncl"))
+                || entry.title.to_ascii_lowercase().contains("nickel")
+                || entry.summary.to_ascii_lowercase().contains(".ncl")
+                || entry
+                    .tags
+                    .iter()
+                    .any(|tag| tag.eq_ignore_ascii_case("nickel"));
+            let scope_glob = infer_legacy_scope_glob(&real_files, prefer_nickel);
+            let replacement_hint = normalize_opt_str(Some(entry.remediation.as_str()));
+            let sym_slug = sanitize_legacy_slug(pattern);
+            let rule_id = format!("legacy.kamacite.{sym_slug}");
+            let rationale = build_legacy_rationale("kamacite", pattern, entry);
+            Some(ExecutableGuardRule::new(
+                rule_id,
+                GuardRuleKind::ForbiddenCallPattern {
+                    match_pattern: pattern.to_string(),
+                    scope_glob,
+                    replacement_hint,
+                },
+                "warning",
+                rationale,
+            ))
+        }
+    }
+}
+
+fn contains_anonymous_placeholder(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("<anonymous>") || lower.contains("<unknown>") || lower.contains("<none>")
+}
+
+fn classify_legacy_category(category_lower: &str, rule_lower: &str) -> Option<LegacyGuardCategory> {
+    if category_lower == "semantic_drift" || category_lower == "weaker_drift" {
+        if rule_lower.contains("failed")
+            || rule_lower.contains("missing_")
+            || rule_lower.contains("invalid_")
+        {
+            return None;
+        }
+        return Some(LegacyGuardCategory::SemanticDrift);
+    }
+    if category_lower == "octet"
+        || rule_lower.starts_with("octet.")
+        || rule_lower.starts_with("octet::")
+    {
+        return Some(LegacyGuardCategory::Octet);
+    }
+    if category_lower == "kamacite" || rule_lower.starts_with("kamacite.") {
+        return Some(LegacyGuardCategory::Kamacite);
+    }
+    None
+}
+
+fn parse_domain_boundary_drift_witness<'a>(
+    witness: &'a str,
+    title: &'a str,
+) -> Option<DomainBoundaryDriftSpec<'a>> {
+    const RAW_TYPE_MARKER: &str = "uses raw string type `";
+    const BOUNDARY_PARSE_MARKER: &str = "parse at the boundary using `";
+    const USE_STMT_MARKER: &str = "`use ";
+
+    let marker_idx = witness.find(RAW_TYPE_MARKER)?;
+    let after_marker = witness.get(marker_idx.saturating_add(RAW_TYPE_MARKER.len())..)?;
+    let raw_type_end = after_marker.find('`')?;
+    let raw_type = after_marker.get(..raw_type_end)?.trim();
+    if raw_type.is_empty()
+        || raw_type.len() > 48
+        || raw_type
+            .bytes()
+            .any(|b| b == b'\n' || b == b'\r' || b.is_ascii_control())
+    {
+        return None;
+    }
+
+    let before_marker = witness.get(..marker_idx)?;
+    let symbol = extract_last_backticked(before_marker)
+        .filter(|candidate| is_high_signal_symbol(candidate))
+        .or_else(|| extract_concrete_symbol(title))?;
+
+    let leaf = symbol.rsplit("::").next().unwrap_or(symbol);
+    if leaf.len() < 3 || !is_valid_rust_ident(leaf) || leaf == "_" {
+        return None;
+    }
+
+    let rest = after_marker
+        .get(raw_type_end.saturating_add(1)..)
+        .unwrap_or("");
+    let target_type = rest.find(BOUNDARY_PARSE_MARKER).and_then(|idx| {
+        let tail = rest.get(idx.saturating_add(BOUNDARY_PARSE_MARKER.len())..)?;
+        let end = tail.find('`')?;
+        let candidate = tail.get(..end)?.trim();
+        (!candidate.is_empty() && candidate.len() <= 64).then_some(candidate)
+    });
+    let use_import = rest.find(USE_STMT_MARKER).and_then(|idx| {
+        let tail = rest.get(idx.saturating_add(1)..)?;
+        let end = tail.find('`')?;
+        let candidate = tail.get(..end)?.trim();
+        (candidate.starts_with("use ") && candidate.len() <= 128).then_some(candidate)
+    });
+
+    Some(DomainBoundaryDriftSpec {
+        symbol,
+        leaf,
+        raw_type,
+        target_type,
+        use_import,
+    })
+}
+
+fn extract_last_backticked(text: &str) -> Option<&str> {
+    let mut last: Option<&str> = None;
+    let bytes = text.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes.get(idx).copied() == Some(b'`') {
+            let start = idx.saturating_add(1);
+            let mut end = start;
+            while end < bytes.len() && bytes.get(end).copied() != Some(b'`') {
+                if bytes.get(end).copied() == Some(b'\n') {
+                    break;
+                }
+                end = end.saturating_add(1);
+            }
+            if bytes.get(end).copied() == Some(b'`') {
+                if let Some(slice) = text.get(start..end) {
+                    last = Some(slice.trim());
+                }
+                idx = end.saturating_add(1);
+                continue;
+            }
+        }
+        idx = idx.saturating_add(1);
+    }
+    last
+}
+
+fn extract_quoted_candidates(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut candidates = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < bytes.len() {
+        let Some(&b) = bytes.get(idx) else {
+            break;
+        };
+        if b == b'`' {
+            let start = idx.saturating_add(1);
+            let mut end = start;
+            while end < bytes.len()
+                && bytes.get(end).copied() != Some(b'`')
+                && bytes.get(end).copied() != Some(b'\n')
+            {
+                end = end.saturating_add(1);
+            }
+            if bytes.get(end).copied() == Some(b'`') {
+                if let Some(slice) = text.get(start..end) {
+                    let trimmed = slice.trim();
+                    if !trimmed.is_empty() {
+                        candidates.push(trimmed);
+                    }
+                }
+                idx = end.saturating_add(1);
+                continue;
+            }
+        } else if b == b'\'' {
+            let prev_allows_quote = idx == 0
+                || bytes
+                    .get(idx.saturating_sub(1))
+                    .is_some_and(|prev| !prev.is_ascii_alphanumeric() && *prev != b'_');
+            if prev_allows_quote {
+                let start = idx.saturating_add(1);
+                let mut end = start;
+                while end < bytes.len()
+                    && bytes.get(end).copied() != Some(b'\'')
+                    && bytes.get(end).copied() != Some(b'\n')
+                {
+                    end = end.saturating_add(1);
+                }
+                if bytes.get(end).copied() == Some(b'\'') {
+                    if let Some(slice) = text.get(start..end) {
+                        let trimmed = slice.trim();
+                        if !trimmed.is_empty() {
+                            candidates.push(trimmed);
+                        }
+                    }
+                    idx = end.saturating_add(1);
+                    continue;
+                }
+            }
+        }
+        idx = idx.saturating_add(1);
+    }
+
+    candidates
+}
+
+fn extract_concrete_symbol(text: &str) -> Option<&str> {
+    extract_quoted_candidates(text)
+        .into_iter()
+        .find(|candidate| is_high_signal_symbol(candidate))
+}
+
+fn extract_concrete_pattern_from_entry(entry: &MnemePlaybookFailureEntry) -> Option<&str> {
+    if let Some(ref witness) = entry.failing_input_witness {
+        if let Some(quoted) = extract_quoted_candidates(witness)
+            .into_iter()
+            .find(|candidate| is_high_signal_pattern(candidate))
+        {
+            return Some(quoted);
+        }
+        let trimmed = witness.trim();
+        if is_high_signal_pattern(trimmed) {
+            return Some(trimmed);
+        }
+    }
+    if let Some(quoted) = extract_quoted_candidates(&entry.title)
+        .into_iter()
+        .find(|candidate| is_high_signal_pattern(candidate))
+    {
+        return Some(quoted);
+    }
+    extract_quoted_candidates(&entry.summary)
+        .into_iter()
+        .find(|candidate| is_high_signal_pattern(candidate))
+}
+
+fn is_valid_rust_ident(ident: &str) -> bool {
+    let mut bytes = ident.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_high_signal_symbol(raw: &str) -> bool {
+    let candidate = raw.trim();
+    if candidate.len() < MIN_LEGACY_SYMBOL_LEN || candidate.len() > MAX_LEGACY_SYMBOL_LEN {
+        return false;
+    }
+    if candidate.contains('<')
+        || candidate.contains('>')
+        || candidate.contains('/')
+        || candidate.contains('\\')
+        || candidate
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return false;
+    }
+    if candidate.starts_with(':')
+        || candidate.ends_with(':')
+        || candidate.starts_with('.')
+        || candidate.ends_with('.')
+    {
+        return false;
+    }
+
+    if candidate.contains("::") {
+        let mut segment_count = 0usize;
+        let mut has_substantial_segment = false;
+        for segment in candidate.split("::") {
+            if !is_valid_rust_ident(segment) || segment == "_" {
+                return false;
+            }
+            if segment.len() >= 4 {
+                has_substantial_segment = true;
+            }
+            segment_count = segment_count.saturating_add(1);
+        }
+        return segment_count >= 2 && has_substantial_segment;
+    }
+
+    if !is_valid_rust_ident(candidate) || candidate.starts_with('_') {
+        return false;
+    }
+    let lower = candidate.to_ascii_lowercase();
+    if GENERIC_LEGACY_IDENTIFIERS
+        .iter()
+        .any(|generic| *generic == lower)
+    {
+        return false;
+    }
+    let has_underscore = candidate.contains('_');
+    let has_upper = candidate.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = candidate.bytes().any(|b| b.is_ascii_lowercase());
+    has_underscore || (has_upper && has_lower)
+}
+
+fn is_high_signal_pattern(raw: &str) -> bool {
+    let candidate = raw.trim();
+    if is_high_signal_symbol(candidate) {
+        return true;
+    }
+    if candidate.len() < MIN_LEGACY_SYMBOL_LEN || candidate.len() > MAX_LEGACY_SYMBOL_LEN {
+        return false;
+    }
+    if candidate.contains('<')
+        || candidate.contains('>')
+        || candidate.contains('/')
+        || candidate.contains('\\')
+        || candidate
+            .bytes()
+            .any(|b| b == b'\n' || b == b'\r' || b.is_ascii_control())
+    {
+        return false;
+    }
+    if has_ascii_ext(candidate, ".rs")
+        || has_ascii_ext(candidate, ".ncl")
+        || has_ascii_ext(candidate, ".toml")
+        || has_ascii_ext(candidate, ".json")
+        || has_ascii_ext(candidate, ".lean")
+        || has_ascii_ext(candidate, ".nix")
+        || has_ascii_ext(candidate, ".md")
+    {
+        return false;
+    }
+    let space_count = candidate.bytes().filter(|b| *b == b' ').count();
+    if space_count > 1 {
+        return false;
+    }
+    let alpha_count = candidate.bytes().filter(u8::is_ascii_alphabetic).count();
+    let has_code_punct = candidate.contains("::")
+        || candidate.contains('.')
+        || candidate.contains('(')
+        || candidate.contains('!')
+        || candidate.contains(": ");
+    alpha_count >= 4 && has_code_punct
+}
+
+fn infer_legacy_scope_glob(real_files: &[&str], prefer_nickel: bool) -> Option<String> {
+    if let [single] = real_files {
+        return Some((*single).to_string());
+    }
+    if !real_files.is_empty() {
+        if real_files.iter().all(|path| has_ascii_ext(path, ".ncl")) {
+            return Some("**/*.ncl".to_string());
+        }
+        if real_files.iter().all(|path| has_ascii_ext(path, ".rs")) {
+            return Some("**/*.rs".to_string());
+        }
+    }
+    if prefer_nickel {
+        Some("**/*.ncl".to_string())
+    } else {
+        Some("**/*.rs".to_string())
+    }
+}
+
+fn build_legacy_rationale(
+    cat_slug: &str,
+    symbol_or_pattern: &str,
+    entry: &MnemePlaybookFailureEntry,
+) -> String {
+    let title = entry.title.trim();
+    if title.is_empty() {
+        format!("Auto-promoted legacy {cat_slug} guard for `{symbol_or_pattern}`")
+    } else {
+        format!("Auto-promoted legacy {cat_slug} guard for `{symbol_or_pattern}`: {title}")
+    }
+}
+
+fn sanitize_legacy_slug(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_underscore = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_underscore = false;
+        } else if !prev_underscore && !out.is_empty() {
+            out.push('_');
+            prev_underscore = true;
+        }
+        if out.len() >= MAX_LEGACY_RULE_SLUG_LEN {
+            break;
+        }
+    }
+    let trimmed = out.trim_end_matches('_');
+    if trimmed.is_empty() {
+        "entry".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -2277,5 +2884,296 @@ in
         ));
         assert!(matches_scope_glob("config/field-contracts.ncl", "**/*.ncl"));
         assert!(!matches_scope_glob("config/field-contracts.ncl", "**/*.rs"));
+    }
+
+    #[test]
+    fn legacy_semantic_drift_domain_boundary_entry_promotes_to_warning_guard() -> Result<(), String>
+    {
+        let entry_a = build_mneme_playbook_entry(
+            &VeinGateRejectionReason::WeakerSemanticDrift {
+                function_name: "SpeculativeWorkTicket::commit_sha".to_string(),
+                file_path: "crates/kiln-fleet/src/orchestrate/runner/cycle/rollout_loop.rs"
+                    .to_string(),
+                full_input_witness: Some(
+                    "public struct field `SpeculativeWorkTicket::commit_sha` uses raw string type `String` for registered domain boundary `GitRevision`; parse at the boundary using `GitRevision` (`use content_identity_core::GitRevision;`)"
+                        .to_string(),
+                ),
+                counterexample: None,
+            },
+            Some("ce38cc5d570ca97973534e50c865ecd29e303d2c8c699bf62244119938ed8828"),
+        );
+        // Duplicate incident with a different receipt_digest must deduplicate cleanly.
+        let entry_b = build_mneme_playbook_entry(
+            &VeinGateRejectionReason::WeakerSemanticDrift {
+                function_name: "SpeculativeWorkTicket::commit_sha".to_string(),
+                file_path: "crates/kiln-fleet/src/orchestrate/runner/cycle/rollout_loop.rs"
+                    .to_string(),
+                full_input_witness: Some(
+                    "public struct field `SpeculativeWorkTicket::commit_sha` uses raw string type `String` for registered domain boundary `GitRevision`; parse at the boundary using `GitRevision` (`use content_identity_core::GitRevision;`)"
+                        .to_string(),
+                ),
+                counterexample: None,
+            },
+            Some("d26a0522d9f7dd00fb51e25922d1ed5757950e107d97449eddbce18a0c8aeaed"),
+        );
+        let param_entry = build_mneme_playbook_entry(
+            &VeinGateRejectionReason::WeakerSemanticDrift {
+                function_name: "SpeculativeWorkAdmissionBridge::ticket_key::commit_sha"
+                    .to_string(),
+                file_path: "crates/kiln-fleet/src/orchestrate/runner/cycle/rollout_loop.rs"
+                    .to_string(),
+                full_input_witness: Some(
+                    "public function parameter `SpeculativeWorkAdmissionBridge::ticket_key::commit_sha` uses raw string type `&str` for registered domain boundary `GitRevision`; parse at the boundary using `&GitRevision` (`use content_identity_core::GitRevision;`)"
+                        .to_string(),
+                ),
+                counterexample: None,
+            },
+            None,
+        );
+
+        let synthesized = synthesize_legacy_guard_rule(&entry_a)
+            .ok_or_else(|| "expected synthesized legacy guard".to_string())?;
+        assert_eq!(
+            synthesized.rule_id,
+            "legacy.semantic_drift.speculativeworkticket_commit_sha"
+        );
+        assert_eq!(synthesized.severity, "warning");
+        assert!(is_canonical_blake3_hex(&synthesized.rule_blake3));
+        assert_eq!(
+            synthesized.kind,
+            GuardRuleKind::ForbiddenCallPattern {
+                match_pattern: "commit_sha: String".to_string(),
+                scope_glob: Some(
+                    "crates/kiln-fleet/src/orchestrate/runner/cycle/rollout_loop.rs".to_string()
+                ),
+                replacement_hint: Some(
+                    "commit_sha: GitRevision (use content_identity_core::GitRevision;)".to_string()
+                ),
+            }
+        );
+
+        let pack = compile_mneme_guards(&[entry_a, entry_b, param_entry]);
+        assert_eq!(pack.source_playbook_entries, 3);
+        assert_eq!(pack.rules.len(), 2);
+        assert!(pack.rules.iter().all(|rule| rule.severity == "warning"));
+
+        // Verify evaluation triggers warning on raw String / &str in scoped file,
+        // and produces zero false positives when tightened or in other files.
+        let bad_src =
+            "pub struct SpeculativeWorkTicket {\n    pub commit_sha: String,\n}\n".to_string();
+        let good_src =
+            "pub struct SpeculativeWorkTicket {\n    pub commit_sha: GitRevision,\n}\n".to_string();
+        let violations = evaluate_compiled_guards(
+            &pack,
+            &[
+                (
+                    "crates/kiln-fleet/src/orchestrate/runner/cycle/rollout_loop.rs".to_string(),
+                    bad_src.clone(),
+                ),
+                ("crates/other/src/lib.rs".to_string(), bad_src),
+            ],
+        );
+        assert_eq!(violations.len(), 1);
+        let first = violations
+            .first()
+            .ok_or_else(|| "expected one violation".to_string())?;
+        assert_eq!(first.severity, "warning");
+        assert!(!first.is_error());
+        assert_eq!(first.matched_pattern, "commit_sha: String");
+
+        let clean = evaluate_compiled_guards(
+            &pack,
+            &[(
+                "crates/kiln-fleet/src/orchestrate/runner/cycle/rollout_loop.rs".to_string(),
+                good_src,
+            )],
+        );
+        assert!(
+            clean.is_empty(),
+            "expected 0 violations after fix: {clean:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_promotion_skips_anonymous_single_char_witnesses_and_command_failures() {
+        let anon_underscore = build_mneme_playbook_entry(
+            &VeinGateRejectionReason::ConcreteWitnessDivergence {
+                function_name: "<anonymous>".to_string(),
+                file_path: "crates/kiln-review-core/src/merge_train/mneme_guards.rs".to_string(),
+                relation: crate::merge_train::vein_gate::DriftRelation::Incomparable,
+                full_input_witness: "_".to_string(),
+            },
+            None,
+        );
+        let anon_e = build_mneme_playbook_entry(
+            &VeinGateRejectionReason::ConcreteWitnessDivergence {
+                function_name: "<anonymous>".to_string(),
+                file_path: "tools/noble-pcc-self/src/nld1_cic.rs".to_string(),
+                relation: crate::merge_train::vein_gate::DriftRelation::Incomparable,
+                full_input_witness: "E".to_string(),
+            },
+            None,
+        );
+        let scan_failed = build_mneme_playbook_entry(
+            &VeinGateRejectionReason::DriftScanCommandFailed {
+                diff_base: "HEAD".to_string(),
+            },
+            None,
+        );
+        let missing_report =
+            build_mneme_playbook_entry(&VeinGateRejectionReason::MissingDriftReport, None);
+        let short_witness_entry = build_mneme_playbook_entry(
+            &VeinGateRejectionReason::ConcreteWitnessDivergence {
+                function_name: "validate_store_id".to_string(),
+                file_path: "crates/kiln-types/src/lib.rs".to_string(),
+                relation: crate::merge_train::vein_gate::DriftRelation::Incomparable,
+                full_input_witness: "E".to_string(),
+            },
+            None,
+        );
+        let short_symbol = MnemePlaybookFailureEntry {
+            schema: MNEME_PLAYBOOK_ENTRY_SCHEMA_V1.to_string(),
+            entry_digest: "b".repeat(64),
+            rule: "octet.short".to_string(),
+            category: "octet".to_string(),
+            severity: PlaybookSeverity::High,
+            title: "Octet warning on 'HEAD' in 'lib.rs'".to_string(),
+            summary: "Generic short symbol 'foo' in 'rollout_loop.rs'".to_string(),
+            remediation: "Fix it".to_string(),
+            affected_files: vec!["crates/a/src/lib.rs".to_string()],
+            failing_input_witness: Some("_".to_string()),
+            receipt_digest: None,
+            tags: vec!["octet".to_string()],
+            executable_guard: None,
+            incident_origin: None,
+        };
+
+        for noisy in [
+            &anon_underscore,
+            &anon_e,
+            &scan_failed,
+            &missing_report,
+            &short_witness_entry,
+            &short_symbol,
+        ] {
+            assert!(
+                synthesize_legacy_guard_rule(noisy).is_none(),
+                "expected noisy entry `{}` to be skipped",
+                noisy.title
+            );
+        }
+
+        let pack = compile_mneme_guards(&[
+            anon_underscore,
+            anon_e,
+            scan_failed,
+            missing_report,
+            short_witness_entry,
+            short_symbol,
+        ]);
+        assert!(
+            pack.rules.is_empty(),
+            "noisy entries must produce 0 rules, got {:?}",
+            pack.rules
+        );
+    }
+
+    #[test]
+    fn legacy_promotion_supports_general_drift_octet_kamacite_and_preserves_explicit_guards()
+    -> Result<(), String> {
+        let general_drift = build_mneme_playbook_entry(
+            &VeinGateRejectionReason::WeakerSemanticDrift {
+                function_name: "SpeculativeWorkAdmissionBridge::ticket_id".to_string(),
+                file_path: "crates/kiln-fleet/src/rollout.rs".to_string(),
+                full_input_witness: Some("empty ticket_id accepted".to_string()),
+                counterexample: None,
+            },
+            None,
+        );
+        let octet_legacy = MnemePlaybookFailureEntry {
+            schema: MNEME_PLAYBOOK_ENTRY_SCHEMA_V1.to_string(),
+            entry_digest: "c".repeat(64),
+            rule: "octet.no_wall_clock_sleep".to_string(),
+            category: "octet".to_string(),
+            severity: PlaybookSeverity::High,
+            title: "Forbidden wall-clock sleep `std::thread::sleep`".to_string(),
+            summary: "Avoid calling `std::thread::sleep` in deterministic state machines."
+                .to_string(),
+            remediation: "Use simulated clock advance".to_string(),
+            affected_files: vec!["crates/kiln-sim/src/lib.rs".to_string()],
+            failing_input_witness: Some("std::thread::sleep".to_string()),
+            receipt_digest: None,
+            tags: vec!["octet".to_string()],
+            executable_guard: None,
+            incident_origin: None,
+        };
+        let kamacite_legacy = MnemePlaybookFailureEntry {
+            schema: MNEME_PLAYBOOK_ENTRY_SCHEMA_V1.to_string(),
+            entry_digest: "d".repeat(64),
+            rule: "kamacite.contract_drift".to_string(),
+            category: "kamacite".to_string(),
+            severity: PlaybookSeverity::High,
+            title: "Kamacite Nickel contract `Blake3Hex` weakened".to_string(),
+            summary: "Contract `Blake3Hex` allowed uppercase hex".to_string(),
+            remediation: "Enforce 64 lowercase hex digits".to_string(),
+            affected_files: vec!["config/contracts.ncl".to_string()],
+            failing_input_witness: None,
+            receipt_digest: None,
+            tags: vec!["kamacite".to_string(), "nickel".to_string()],
+            executable_guard: None,
+            incident_origin: None,
+        };
+        let explicit_entry = build_manual_incident_entry(&ManualIncidentSpec {
+            rule_id: "explicit-ban-todo",
+            match_pattern: "todo!(",
+            rationale: "Never leave todo! macros in production",
+            scope_glob: Some("**/*.rs"),
+            replacement_hint: Some("return Err(...)"),
+            seed: None,
+            severity: Some("error"),
+        })?;
+
+        // Explicit entries are never synthesized as legacy rules.
+        assert!(synthesize_legacy_guard_rule(&explicit_entry).is_none());
+
+        let all_entries = vec![general_drift, octet_legacy, kamacite_legacy, explicit_entry];
+        let promoted_pack = compile_mneme_guards_with_options(&all_entries, true);
+        assert_eq!(promoted_pack.rules.len(), 4);
+
+        let explicit_rule = promoted_pack
+            .rules
+            .iter()
+            .find(|r| r.rule_id == "explicit-ban-todo")
+            .ok_or_else(|| "missing explicit rule".to_string())?;
+        assert_eq!(explicit_rule.severity, "error");
+
+        let legacy_rules: Vec<&CompiledGuardRule> = promoted_pack
+            .rules
+            .iter()
+            .filter(|r| r.rule_id.starts_with("legacy."))
+            .collect();
+        assert_eq!(legacy_rules.len(), 3);
+        assert!(legacy_rules.iter().all(|r| r.severity == "warning"));
+        assert!(legacy_rules.iter().any(|r| {
+            r.rule_id == "legacy.kamacite.blake3hex"
+                && r.scope_glob.as_deref() == Some("config/contracts.ncl")
+        }));
+        assert!(legacy_rules.iter().any(|r| {
+            r.rule_id == "legacy.octet.std_thread_sleep" && r.match_pattern == "std::thread::sleep"
+        }));
+        assert!(legacy_rules.iter().any(|r| {
+            r.rule_id == "legacy.semantic_drift.speculativeworkadmissionbridge_ticket_id"
+                && r.match_pattern == "SpeculativeWorkAdmissionBridge::ticket_id"
+        }));
+
+        // Opting out of legacy promotion leaves only the explicit error rule.
+        let explicit_only = compile_mneme_guards_with_options(&all_entries, false);
+        assert_eq!(explicit_only.rules.len(), 1);
+        assert_eq!(
+            explicit_only.rules.first().map(|r| r.rule_id.as_str()),
+            Some("explicit-ban-todo")
+        );
+        Ok(())
     }
 }

@@ -1,6 +1,6 @@
 //! CLI subcommands for Wave 47 closed-loop bug immunity:
 //!
-//! - `kiln-fleet mneme-compile-guards --store <PLAYBOOK_JSON> --out <COMPILED_JSON> [--json]`
+//! - `kiln-fleet mneme-compile-guards --store <PLAYBOOK_JSON> --out <COMPILED_JSON> [--no-promote-legacy] [--json]`
 //! - `kiln-fleet mneme-record-incident --store <PLAYBOOK_JSON> (--from-chaoscontrol <REPORT_JSON> | --rule-id <ID> --pattern <STR> --rationale <TEXT> [--scope <GLOB>] [--replacement <HINT>] [--seed <N>] [--severity <error|warning>]) [--compile-out <COMPILED_JSON>] [--json]`
 
 use std::io::Read as _;
@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use kiln_review_core::{
     CompiledGuardRule, CompiledMnemeGuardPack, MNEME_COMPILED_GUARDS_SCHEMA_V1,
     MNEME_PLAYBOOK_ENTRY_SCHEMA_V1, ManualIncidentSpec, MnemePlaybookFailureEntry,
-    build_manual_incident_entry, compile_mneme_guards, incident_from_chaoscontrol_report,
-    merge_playbook_entries,
+    build_manual_incident_entry, compile_mneme_guards, compile_mneme_guards_with_options,
+    incident_from_chaoscontrol_report, merge_playbook_entries,
 };
 use serde::{Deserialize, Serialize};
 
@@ -30,7 +30,7 @@ const MAX_COMPILED_PACK_BYTES: usize = 4 * 1024 * 1024;
 const GUARD_FILE_MODE: u32 = 0o644;
 
 const COMPILE_GUARDS_USAGE: &str = "usage:
-  kiln-fleet mneme-compile-guards --store PLAYBOOK_JSON --out COMPILED_JSON [--json]";
+  kiln-fleet mneme-compile-guards --store PLAYBOOK_JSON --out COMPILED_JSON [--no-promote-legacy] [--json]";
 
 const RECORD_INCIDENT_USAGE: &str = "usage:
   kiln-fleet mneme-record-incident --store PLAYBOOK_JSON (--from-chaoscontrol REPORT_JSON | --rule-id ID --pattern STR --rationale TEXT [--scope GLOB] [--replacement HINT] [--seed N] [--severity error|warning]) [--compile-out COMPILED_JSON] [--json]";
@@ -40,6 +40,7 @@ const RECORD_INCIDENT_USAGE: &str = "usage:
 pub struct MnemeCompileGuardsOptions {
     pub store: PathBuf,
     pub out: PathBuf,
+    pub promote_legacy: bool,
     pub json: bool,
 }
 
@@ -131,6 +132,7 @@ fn parse_compile_options(
 ) -> Result<MnemeCompileGuardsOptions, super::args::Usage> {
     let mut store: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;
+    let mut promote_legacy = true;
     let mut json = false;
 
     let mut index = 0usize;
@@ -149,6 +151,9 @@ fn parse_compile_options(
                     return Err(super::args::Usage("--out is repeated".to_owned()));
                 }
             }
+            "--no-promote-legacy" => {
+                promote_legacy = false;
+            }
             "--json" => {
                 json = true;
             }
@@ -160,7 +165,12 @@ fn parse_compile_options(
 
     let store = store.ok_or_else(|| super::args::Usage("--store is required".to_owned()))?;
     let out = out.ok_or_else(|| super::args::Usage("--out is required".to_owned()))?;
-    Ok(MnemeCompileGuardsOptions { store, out, json })
+    Ok(MnemeCompileGuardsOptions {
+        store,
+        out,
+        promote_legacy,
+        json,
+    })
 }
 
 fn parse_record_options(
@@ -371,7 +381,7 @@ fn run_compile_guards(
     options: &MnemeCompileGuardsOptions,
 ) -> Result<MnemeCompileGuardsOutput, String> {
     let entries = load_playbook_store_entries(&options.store)?;
-    let pack = compile_mneme_guards(&entries);
+    let pack = compile_mneme_guards_with_options(&entries, options.promote_legacy);
     write_compiled_guard_pack(&options.out, &pack)?;
     Ok(MnemeCompileGuardsOutput {
         schema: pack.schema,

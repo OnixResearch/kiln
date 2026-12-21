@@ -610,3 +610,284 @@ fn gate5_enforces_kamacite_nickel_tightening_and_vein_weaker_drift_rules_end_to_
     assert!(pass_parsed.mneme_guard_violations.is_empty());
     Ok(())
 }
+
+#[test]
+fn legacy_structured_playbook_entries_auto_promote_skip_noise_and_respect_no_promote_flag()
+-> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|err| format!("tempdir failed: {err}"))?;
+    let repo_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).map_err(|err| format!("mkdir failed: {err}"))?;
+    let store_path = dir.path().join("legacy-store.json");
+    let compiled_default = dir.path().join("compiled-default.json");
+    let compiled_no_promote = dir.path().join("compiled-no-promote.json");
+    let drift_report_path = dir.path().join("clean-drift.json");
+    write_text(&drift_report_path, clean_drift_json())?;
+
+    // Seed a realistic mixed legacy store mirroring live fleet entries:
+    // - 2 noisy `<anonymous>` entries with 1-char witnesses (`_`, `E`) -> must be skipped
+    // - 1 `vein.drift_scan_command_failed` entry against `'HEAD'` -> must be skipped
+    // - 2 duplicate `SpeculativeWorkTicket::commit_sha` entries (different receipt_digest) -> deduplicate to 1 warning rule
+    // - 1 `SpeculativeWorkAdmissionBridge::ticket_key::commit_sha` entry -> 1 warning rule
+    // - 1 `Aarch64CompileReport::blake3_hex` entry -> 1 warning rule
+    let legacy_store = format!(
+        r#"{{
+            "schema": "{MNEME_PLAYBOOK_ENTRY_SCHEMA_V1}",
+            "gate_digest": "d26a0522d9f7dd00fb51e25922d1ed5757950e107d97449eddbce18a0c8aeaed",
+            "diff_base": "HEAD",
+            "entry_count": 7,
+            "entries": [
+                {{
+                    "schema": "{MNEME_PLAYBOOK_ENTRY_SCHEMA_V1}",
+                    "entry_digest": "fdce1fff0742a19b72e1517ca05fd95cff2695c4851622b4bae9b42d3f15fce9",
+                    "rule": "vein.concrete_witness_divergence",
+                    "category": "semantic_drift",
+                    "severity": "critical",
+                    "title": "Concrete semantic divergence (incomparable) in '<anonymous>'",
+                    "summary": "Function '<anonymous>' in 'crates/kiln-review-core/src/merge_train/mneme_guards.rs' has incomparable semantic drift backed by a concrete failing input witness.",
+                    "remediation": "Inspect '<anonymous>' before committing.",
+                    "affected_files": ["crates/kiln-review-core/src/merge_train/mneme_guards.rs"],
+                    "failing_input_witness": "_",
+                    "tags": ["semantic_drift"]
+                }},
+                {{
+                    "schema": "{MNEME_PLAYBOOK_ENTRY_SCHEMA_V1}",
+                    "entry_digest": "44d9c1fdf8567095cb97ce81d2d859816432c91dcd688e7521b83d0e7433c381",
+                    "rule": "vein.concrete_witness_divergence",
+                    "category": "semantic_drift",
+                    "severity": "critical",
+                    "title": "Concrete semantic divergence (incomparable) in '<anonymous>'",
+                    "summary": "Function '<anonymous>' in 'tools/noble-pcc-self/src/nld1_cic.rs' has incomparable semantic drift backed by a concrete failing input witness.",
+                    "remediation": "Inspect '<anonymous>' before committing.",
+                    "affected_files": ["tools/noble-pcc-self/src/nld1_cic.rs"],
+                    "failing_input_witness": "E",
+                    "tags": ["semantic_drift"]
+                }},
+                {{
+                    "schema": "{MNEME_PLAYBOOK_ENTRY_SCHEMA_V1}",
+                    "entry_digest": "36517f2554317e2bc92664fad18290b7ba8783e5da115a547d9e470889f4556a",
+                    "rule": "vein.drift_scan_command_failed",
+                    "category": "semantic_drift",
+                    "severity": "high",
+                    "title": "Semantic drift scan command failed against 'HEAD'",
+                    "summary": "The Vein/Octet semantic drift scan failed against diff base 'HEAD'.",
+                    "remediation": "Re-run cargo-octet seams locally.",
+                    "affected_files": [],
+                    "tags": ["semantic_drift"]
+                }},
+                {{
+                    "schema": "{MNEME_PLAYBOOK_ENTRY_SCHEMA_V1}",
+                    "entry_digest": "dfd9ca06e62633d92690029d7374d62d23edad276128132423cd1937a98a0de5",
+                    "rule": "vein.weaker_semantic_drift",
+                    "category": "semantic_drift",
+                    "severity": "critical",
+                    "title": "Strictly-weaker semantic drift in 'SpeculativeWorkAdmissionBridge::ticket_key::commit_sha'",
+                    "summary": "Function 'SpeculativeWorkAdmissionBridge::ticket_key::commit_sha' in 'crates/kiln-fleet/src/orchestrate/runner/cycle/rollout_loop.rs' introduced strictly-weaker semantic drift.",
+                    "remediation": "Tighten 'SpeculativeWorkAdmissionBridge::ticket_key::commit_sha'.",
+                    "affected_files": ["crates/kiln-fleet/src/orchestrate/runner/cycle/rollout_loop.rs"],
+                    "failing_input_witness": "public function parameter `SpeculativeWorkAdmissionBridge::ticket_key::commit_sha` uses raw string type `&str` for registered domain boundary `GitRevision`; parse at the boundary using `&GitRevision` (`use content_identity_core::GitRevision;`)",
+                    "receipt_digest": "ce38cc5d570ca97973534e50c865ecd29e303d2c8c699bf62244119938ed8828",
+                    "tags": ["semantic_drift"]
+                }},
+                {{
+                    "schema": "{MNEME_PLAYBOOK_ENTRY_SCHEMA_V1}",
+                    "entry_digest": "0e61045c3b3c2511cfdba55a3d41800e19277dee3b3e310505a9096a63265293",
+                    "rule": "vein.weaker_semantic_drift",
+                    "category": "semantic_drift",
+                    "severity": "critical",
+                    "title": "Strictly-weaker semantic drift in 'SpeculativeWorkTicket::commit_sha'",
+                    "summary": "Function 'SpeculativeWorkTicket::commit_sha' in 'crates/kiln-fleet/src/orchestrate/runner/cycle/rollout_loop.rs' introduced strictly-weaker semantic drift.",
+                    "remediation": "Tighten 'SpeculativeWorkTicket::commit_sha'.",
+                    "affected_files": ["crates/kiln-fleet/src/orchestrate/runner/cycle/rollout_loop.rs"],
+                    "failing_input_witness": "public struct field `SpeculativeWorkTicket::commit_sha` uses raw string type `String` for registered domain boundary `GitRevision`; parse at the boundary using `GitRevision` (`use content_identity_core::GitRevision;`)",
+                    "receipt_digest": "ce38cc5d570ca97973534e50c865ecd29e303d2c8c699bf62244119938ed8828",
+                    "tags": ["semantic_drift"]
+                }},
+                {{
+                    "schema": "{MNEME_PLAYBOOK_ENTRY_SCHEMA_V1}",
+                    "entry_digest": "4eaa80462ca1ead1067f1a94d7899a19d2b4e14ae6fd86fbc276f1ba60f6fe19",
+                    "rule": "vein.weaker_semantic_drift",
+                    "category": "semantic_drift",
+                    "severity": "critical",
+                    "title": "Strictly-weaker semantic drift in 'SpeculativeWorkTicket::commit_sha'",
+                    "summary": "Function 'SpeculativeWorkTicket::commit_sha' in 'crates/kiln-fleet/src/orchestrate/runner/cycle/rollout_loop.rs' introduced strictly-weaker semantic drift.",
+                    "remediation": "Tighten 'SpeculativeWorkTicket::commit_sha'.",
+                    "affected_files": ["crates/kiln-fleet/src/orchestrate/runner/cycle/rollout_loop.rs"],
+                    "failing_input_witness": "public struct field `SpeculativeWorkTicket::commit_sha` uses raw string type `String` for registered domain boundary `GitRevision`; parse at the boundary using `GitRevision` (`use content_identity_core::GitRevision;`)",
+                    "receipt_digest": "d26a0522d9f7dd00fb51e25922d1ed5757950e107d97449eddbce18a0c8aeaed",
+                    "tags": ["semantic_drift"]
+                }},
+                {{
+                    "schema": "{MNEME_PLAYBOOK_ENTRY_SCHEMA_V1}",
+                    "entry_digest": "bf9f88f040263176e3e15f5c58b33e6a06c585cc8b516288ddd0d3c425c60038",
+                    "rule": "vein.weaker_semantic_drift",
+                    "category": "semantic_drift",
+                    "severity": "critical",
+                    "title": "Strictly-weaker semantic drift in 'Aarch64CompileReport::blake3_hex'",
+                    "summary": "Function 'Aarch64CompileReport::blake3_hex' in 'crates/noble-lower/src/aarch64_lower.rs' introduced strictly-weaker semantic drift.",
+                    "remediation": "Tighten 'Aarch64CompileReport::blake3_hex'.",
+                    "affected_files": ["crates/noble-lower/src/aarch64_lower.rs"],
+                    "failing_input_witness": "public struct field `Aarch64CompileReport::blake3_hex` uses raw string type `String` for registered domain boundary `Blake3Hex`; parse at the boundary using `Blake3Hex` (`use content_identity_core::Blake3Hex;`)",
+                    "receipt_digest": "d7deae275eaa3c33b55e0b937b5f1c59e1b4768c2ea31ea0b1db63dc22d168d9",
+                    "tags": ["semantic_drift"]
+                }}
+            ]
+        }}"#
+    );
+    write_text(&store_path, &legacy_store)?;
+
+    // Also record one explicit `error`-severity incident alongside the legacy entries.
+    let rec_explicit = Command::new(bin_path())
+        .args([
+            "mneme-record-incident",
+            "--store",
+            &store_path.display().to_string(),
+            "--rule-id",
+            "explicit-no-panic",
+            "--pattern",
+            "panic!(",
+            "--rationale",
+            "Do not panic in production fleet code",
+            "--scope",
+            "crates/**/src/**/*.rs",
+            "--severity",
+            "error",
+            "--json",
+        ])
+        .output()
+        .map_err(|err| format!("mneme-record-incident failed: {err}"))?;
+    assert!(rec_explicit.status.success());
+
+    // 1. Default compile auto-promotes concrete legacy entries as `warning` while
+    //    keeping explicit rules as `error` and skipping noisy `<anonymous>`/`_`/`E`/`HEAD`.
+    let compile_default_out = Command::new(bin_path())
+        .args([
+            "mneme-compile-guards",
+            "--store",
+            &store_path.display().to_string(),
+            "--out",
+            &compiled_default.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .map_err(|err| format!("mneme-compile-guards default failed: {err}"))?;
+    assert!(
+        compile_default_out.status.success(),
+        "compile failed: {}",
+        String::from_utf8_lossy(&compile_default_out.stderr)
+    );
+    let default_parsed: MnemeCompileGuardsOutput =
+        serde_json::from_slice(&compile_default_out.stdout)
+            .map_err(|err| format!("parse default compile JSON failed: {err}"))?;
+    assert_eq!(default_parsed.source_playbook_entries, 8);
+    assert_eq!(default_parsed.rule_count, 4);
+
+    let rule_ids: Vec<&str> = default_parsed
+        .rules
+        .iter()
+        .map(|r| r.rule_id.as_str())
+        .collect();
+    assert_eq!(
+        rule_ids,
+        vec![
+            "explicit-no-panic",
+            "legacy.semantic_drift.aarch64compilereport_blake3_hex",
+            "legacy.semantic_drift.speculativeworkadmissionbridge_ticket_key_commit_sha",
+            "legacy.semantic_drift.speculativeworkticket_commit_sha",
+        ]
+    );
+    assert_eq!(
+        default_parsed
+            .rules
+            .iter()
+            .find(|r| r.rule_id == "explicit-no-panic")
+            .map(|r| r.severity.as_str()),
+        Some("error")
+    );
+    assert!(
+        default_parsed
+            .rules
+            .iter()
+            .filter(|r| r.rule_id.starts_with("legacy."))
+            .all(|r| r.severity == "warning")
+    );
+    assert!(
+        default_parsed
+            .rules
+            .iter()
+            .all(|r| !r.match_pattern.contains("anonymous")
+                && r.match_pattern != "_"
+                && r.match_pattern != "E"
+                && r.match_pattern != "HEAD")
+    );
+
+    // 2. `--no-promote-legacy` compiles ONLY explicit `executable_guard` rules.
+    let compile_no_promote_out = Command::new(bin_path())
+        .args([
+            "mneme-compile-guards",
+            "--store",
+            &store_path.display().to_string(),
+            "--out",
+            &compiled_no_promote.display().to_string(),
+            "--no-promote-legacy",
+            "--json",
+        ])
+        .output()
+        .map_err(|err| format!("mneme-compile-guards --no-promote-legacy failed: {err}"))?;
+    assert!(compile_no_promote_out.status.success());
+    let no_promote_parsed: MnemeCompileGuardsOutput =
+        serde_json::from_slice(&compile_no_promote_out.stdout)
+            .map_err(|err| format!("parse no-promote compile JSON failed: {err}"))?;
+    assert_eq!(no_promote_parsed.rule_count, 1);
+    assert_eq!(
+        no_promote_parsed.rules.first().map(|r| r.rule_id.as_str()),
+        Some("explicit-no-panic")
+    );
+
+    // 3. Gate #5 surfaces the promoted legacy warning without blocking commits.
+    let rollout_file =
+        repo_dir.join("crates/kiln-fleet/src/orchestrate/runner/cycle/rollout_loop.rs");
+    write_text(
+        &rollout_file,
+        "pub struct SpeculativeWorkTicket {\n    pub commit_sha: String,\n}\n",
+    )?;
+    let gate_out = Command::new(bin_path())
+        .args([
+            "pre-commit-vein-gate",
+            "--repo",
+            &repo_dir.display().to_string(),
+            "--changed-files",
+            "crates/kiln-fleet/src/orchestrate/runner/cycle/rollout_loop.rs",
+            "--vein-report",
+            &drift_report_path.display().to_string(),
+            "--mneme-guards",
+            &compiled_default.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .map_err(|err| format!("pre-commit-vein-gate failed: {err}"))?;
+    assert!(
+        gate_out.status.success(),
+        "promoted legacy warning should not block commit; stderr={}",
+        String::from_utf8_lossy(&gate_out.stderr)
+    );
+    let gate_parsed: PreCommitVeinGateOutput = serde_json::from_slice(&gate_out.stdout)
+        .map_err(|err| format!("parse gate JSON failed: {err}"))?;
+    assert!(gate_parsed.passed);
+    assert_eq!(gate_parsed.mneme_guard_violations.len(), 1);
+    let warn = gate_parsed
+        .mneme_guard_violations
+        .first()
+        .ok_or_else(|| "expected legacy warning violation".to_owned())?;
+    assert_eq!(
+        warn.rule_id,
+        "legacy.semantic_drift.speculativeworkticket_commit_sha"
+    );
+    assert_eq!(warn.severity, "warning");
+    assert_eq!(warn.matched_pattern, "commit_sha: String");
+    assert!(
+        warn.replacement_hint
+            .as_deref()
+            .is_some_and(|hint| hint.contains("GitRevision"))
+    );
+    Ok(())
+}
