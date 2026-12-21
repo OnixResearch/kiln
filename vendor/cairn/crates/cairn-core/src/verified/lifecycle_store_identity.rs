@@ -1,0 +1,1440 @@
+//! Pure lifecycle-store identity admission and local locator transitions.
+//!
+//! The shell supplies canonical source identities and normalized checkout-path
+//! text after it performs filesystem, symlink, capability, and lock checks.
+//! This module treats checkout paths as opaque local display facts. It performs
+//! no I/O and makes no claim about path existence, ownership, or safety.
+
+// r[impl cairn.lifecycle_stores.identity]
+// r[impl cairn.lifecycle_stores.locator]
+// r[impl cairn.lifecycle_stores.functional_boundary.pure]
+// r[impl cairn.lifecycle_stores.receipts]
+
+pub const LIFECYCLE_STORE_IDENTITY_SCHEMA_V1: &str = "cairn.lifecycle-store-identity.v1";
+pub const LIFECYCLE_STORE_LOCATOR_SCHEMA_V1: &str = "cairn.lifecycle-store-locator.v1";
+pub const LIFECYCLE_STORE_LOCATOR_PLAN_SCHEMA_V1: &str = "cairn.lifecycle-store-locator-plan.v1";
+pub const LIFECYCLE_STORE_LOCAL_EVIDENCE_CLASS: &str = "local-only";
+pub const LIFECYCLE_STORE_PORTABLE_FACT_CLASS: &str = "portable-facts";
+pub const LIFECYCLE_STORE_IDENTITY_OBSERVATION_NON_CLAIM: &str =
+    "store identity proves only the observed checked projection and native lifecycle identity";
+pub const LIFECYCLE_STORE_IDENTITY_REMOTE_NON_CLAIM: &str =
+    "store identity does not prove remote freshness, ownership, trust, or VCS synchronization";
+pub const LIFECYCLE_STORE_IDENTITY_READINESS_NON_CLAIM: &str = "store identity does not prove requirement truth, implementation, lifecycle readiness, or release eligibility";
+pub const LIFECYCLE_STORE_IDENTITY_NON_CLAIMS: &[&str] = &[
+    LIFECYCLE_STORE_IDENTITY_OBSERVATION_NON_CLAIM,
+    LIFECYCLE_STORE_IDENTITY_REMOTE_NON_CLAIM,
+    LIFECYCLE_STORE_IDENTITY_READINESS_NON_CLAIM,
+];
+pub const LIFECYCLE_STORE_LOCATOR_NON_CLAIM: &str =
+    "registration proves only one machine-local locator mapping";
+pub const LIFECYCLE_STORE_REQUIRED_NON_CLAIMS: &[&str] = &[
+    "a valid store proves only a bounded native lifecycle identity at one observed local path",
+    LIFECYCLE_STORE_LOCATOR_NON_CLAIM,
+    "references do not prove truth, freshness, ownership, implementation, or requirement satisfaction",
+    "references do not satisfy dependencies, gates, evidence, lifecycle policy, or release policy",
+    "worksets do not select lifecycle roots or authorize member mutation",
+    "opener plans and process observations do not prove editor state, retained folders, or saved work",
+    "store and context commands do not perform VCS, network, credential, or hosting-service transport",
+    "local locator and workset receipts are local-only and are not release evidence by default",
+    "portable hashes exclude absolute host paths and do not prove cross-machine trust",
+    "lifecycle store outputs do not prove lifecycle readiness or release eligibility",
+];
+
+pub const LIFECYCLE_STORE_ID_MAX_BYTES: usize = 64;
+pub const LIFECYCLE_STORE_REMOTE_HINT_MAX_BYTES: usize = 2_048;
+pub const LIFECYCLE_STORE_NON_CLAIM_MAX_BYTES: usize = 512;
+pub const LIFECYCLE_STORE_NON_CLAIMS_MAX_COUNT: usize = 32;
+pub const LIFECYCLE_STORE_CHECKOUT_PATH_MAX_BYTES: usize = 4_096;
+pub const LIFECYCLE_STORE_LOCATOR_MAX_MAPPINGS: usize = 256;
+pub const LIFECYCLE_STORE_DIAGNOSTIC_MAX_COUNT: usize = 256;
+pub const BLAKE3_IDENTITY_HEX_LENGTH: usize = 64;
+
+const STORE_IDENTITY_DOMAIN: &str = "cairn-lifecycle-store-identity-v1";
+const LOCATOR_LOCAL_STATE_DOMAIN: &str = "cairn-lifecycle-store-locator-local-state-v1";
+const LOCATOR_PORTABLE_STATE_DOMAIN: &str = "cairn-lifecycle-store-locator-portable-state-v1";
+
+pub const DIAGNOSTIC_SCHEMA_UNSUPPORTED: &str = "lifecycle_store.identity.invalid";
+pub const DIAGNOSTIC_STORE_ID_INVALID: &str = "lifecycle_store.identity.invalid";
+pub const DIAGNOSTIC_REMOTE_HINT_UNSAFE: &str = "lifecycle_store.remote.unsafe";
+pub const DIAGNOSTIC_SOURCE_IDENTITY_INVALID: &str = "lifecycle_store.identity.invalid";
+pub const DIAGNOSTIC_NON_CLAIM_BOUND_EXCEEDED: &str = "lifecycle_store.identity.invalid";
+pub const DIAGNOSTIC_NON_CLAIM_UNSAFE: &str = "lifecycle_store.identity.invalid";
+pub const DIAGNOSTIC_NON_CLAIM_DUPLICATE: &str = "lifecycle_store.identity.invalid";
+pub const DIAGNOSTIC_NON_CLAIM_MISSING: &str = "lifecycle_store.identity.invalid";
+pub const DIAGNOSTIC_LOCATOR_SCHEMA_UNSUPPORTED: &str = "lifecycle_store.identity.invalid";
+pub const DIAGNOSTIC_LOCATOR_MAPPING_BOUND_EXCEEDED: &str = "lifecycle_store.identity.invalid";
+pub const DIAGNOSTIC_CHECKOUT_PATH_UNSAFE: &str = "lifecycle_store.identity.invalid";
+pub const DIAGNOSTIC_STORE_IDENTITY_INVALID: &str = "lifecycle_store.identity.invalid";
+pub const DIAGNOSTIC_LOCATOR_STATE_IDENTITY_INVALID: &str = "lifecycle_store.identity.invalid";
+pub const DIAGNOSTIC_LOCATOR_STATE_IDENTITY_STALE: &str = "lifecycle_store.identity.invalid";
+pub const DIAGNOSTIC_DUPLICATE_ID: &str = "lifecycle_store.locator.duplicate_id";
+pub const DIAGNOSTIC_DUPLICATE_PATH: &str = "lifecycle_store.locator.duplicate_path";
+pub const DIAGNOSTIC_IDENTITY_CHANGED: &str = "lifecycle_store.locator.identity_changed";
+pub const DIAGNOSTIC_STORE_UNKNOWN: &str = "lifecycle_store.identity.invalid";
+pub const DIAGNOSTIC_PLAN_BLOCKED: &str = "lifecycle_store.locator.stale_plan";
+pub const DIAGNOSTIC_PLAN_HASH_MISMATCH: &str = "lifecycle_store.locator.stale_plan";
+pub const DIAGNOSTIC_PORTABLE_HASH_MISMATCH: &str = "lifecycle_store.locator.stale_plan";
+pub const DIAGNOSTIC_PLAN_STALE: &str = "lifecycle_store.locator.stale_plan";
+pub const DIAGNOSTIC_PLAN_NEXT_STATE_MISSING: &str = "lifecycle_store.locator.stale_plan";
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(transparent)]
+pub struct Id(String);
+
+impl Id {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(transparent)]
+pub struct RemoteHint(String);
+
+impl RemoteHint {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(transparent)]
+pub struct NonClaim(String);
+
+impl NonClaim {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(transparent)]
+pub struct Digest(String);
+
+impl Digest {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn from_computed(value: String) -> Self {
+        debug_assert!(is_digest(&value));
+        Self(value)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(transparent)]
+pub struct CheckoutPath(String);
+
+impl CheckoutPath {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Projection {
+    pub schema: String,
+    pub store_id: String,
+    pub remote_hint: Option<String>,
+    #[serde(default)]
+    pub non_claims: Vec<String>,
+    #[serde(rename = "source_blake3")]
+    pub source_identity: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Admitted {
+    pub schema: String,
+    pub store_id: Id,
+    pub remote_hint: Option<RemoteHint>,
+    pub non_claims: Vec<NonClaim>,
+    #[serde(rename = "source_blake3")]
+    pub source_identity: Digest,
+    pub store_identity: Digest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct Diagnostic {
+    pub code: String,
+    #[serde(rename = "field_path")]
+    pub field: String,
+    pub subject: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Admission {
+    pub valid: bool,
+    pub identity: Option<Admitted>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MappingProjection {
+    pub store_id: String,
+    pub checkout_path: String,
+    pub store_identity: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LocatorProjection {
+    pub schema: String,
+    #[serde(default, rename = "entries")]
+    pub mappings: Vec<MappingProjection>,
+    #[serde(rename = "state_hash")]
+    pub state_identity: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+pub struct Mapping {
+    pub store_id: Id,
+    pub checkout_path: CheckoutPath,
+    pub store_identity: Digest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LocatorState {
+    pub schema: String,
+    pub mappings: Vec<Mapping>,
+    pub state_identity: Digest,
+    pub portable_state_identity: Digest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LocatorAdmission {
+    pub valid: bool,
+    pub state: Option<LocatorState>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocatorOperation {
+    Register,
+    Unregister,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LocatorLocalFacts {
+    pub evidence_class: String,
+    pub operation: LocatorOperation,
+    pub store_id: String,
+    pub checkout_path: Option<String>,
+    #[serde(rename = "expected_prior_state_hash")]
+    pub expected_prior_state_identity: String,
+    #[serde(rename = "next_state_hash")]
+    pub next_state_identity: Option<String>,
+    pub non_claims: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LocatorPortableFacts {
+    pub fact_class: String,
+    pub operation: LocatorOperation,
+    pub store_id: String,
+    pub store_identity: Option<String>,
+    pub expected_prior_portable_state_identity: String,
+    pub next_portable_state_identity: Option<String>,
+    pub changed: bool,
+    pub non_claims: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LocatorPlan {
+    pub schema: String,
+    pub blocked: bool,
+    pub changed: bool,
+    #[serde(rename = "expected_prior_state_hash")]
+    pub expected_prior_state_identity: String,
+    pub expected_prior_portable_state_identity: String,
+    pub next_state: Option<LocatorState>,
+    pub local_facts: LocatorLocalFacts,
+    pub portable_facts: LocatorPortableFacts,
+    pub diagnostics: Vec<Diagnostic>,
+    pub portable_hash: String,
+    pub plan_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LocatorApplication {
+    pub accepted: bool,
+    pub next_state: Option<LocatorState>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Admit a checked runtime projection without reading its Nickel source.
+#[must_use]
+pub fn admit(projection: &Projection) -> Admission {
+    let mut diagnostics = Vec::new();
+    validate_schema(&projection.schema, &mut diagnostics);
+    let store_id = parse_id(&projection.store_id, "store_id", &mut diagnostics);
+    let remote_hint = parse_remote_hint(&projection.remote_hint, &mut diagnostics);
+    let non_claims = parse_non_claims(&projection.non_claims, &mut diagnostics);
+    let source_identity = parse_digest(
+        &projection.source_identity,
+        "source_blake3",
+        DIAGNOSTIC_SOURCE_IDENTITY_INVALID,
+        &mut diagnostics,
+    );
+    sort_diagnostics(&mut diagnostics);
+
+    let identity = if diagnostics.is_empty() {
+        assemble(store_id, remote_hint, non_claims, source_identity)
+    } else {
+        None
+    };
+    let admission = Admission {
+        valid: identity.is_some(),
+        identity,
+        diagnostics,
+    };
+    debug_assert_eq!(admission.valid, admission.diagnostics.is_empty());
+    admission
+}
+
+/// Return canonical JSON bytes as text for the admitted store identity.
+#[must_use]
+pub fn material(identity: &Admitted) -> String {
+    canonical_material(
+        &identity.schema,
+        identity.store_id.as_str(),
+        identity.remote_hint.as_ref().map(|value| value.as_str()),
+        &identity
+            .non_claims
+            .iter()
+            .map(|value| value.as_str().to_string())
+            .collect::<Vec<_>>(),
+        identity.source_identity.as_str(),
+    )
+}
+
+/// Hash canonical source material that the shell or export boundary supplies.
+#[must_use]
+pub fn source_digest(canonical_source_material: &[u8]) -> String {
+    super::evidence::blake3_hex(canonical_source_material)
+}
+
+#[must_use]
+pub fn empty_locator() -> LocatorState {
+    build_locator_state(Vec::new())
+}
+
+#[must_use]
+pub fn locator_projection(state: &LocatorState) -> LocatorProjection {
+    let mappings = state
+        .mappings
+        .iter()
+        .map(|mapping| MappingProjection {
+            store_id: mapping.store_id.as_str().to_string(),
+            checkout_path: mapping.checkout_path.as_str().to_string(),
+            store_identity: mapping.store_identity.as_str().to_string(),
+        })
+        .collect();
+    LocatorProjection {
+        schema: state.schema.clone(),
+        mappings,
+        state_identity: state.state_identity.as_str().to_string(),
+    }
+}
+
+/// Admit persisted locator values after the shell loads bytes.
+#[must_use]
+pub fn admit_locator(projection: &LocatorProjection) -> LocatorAdmission {
+    let mut diagnostics = Vec::new();
+    validate_locator_schema(&projection.schema, &mut diagnostics);
+    validate_mapping_count(projection.mappings.len(), &mut diagnostics);
+    let mappings = parse_locator_mappings(&projection.mappings, &mut diagnostics);
+    validate_mapping_uniqueness(&mappings, &mut diagnostics);
+    let stated_identity = parse_digest(
+        &projection.state_identity,
+        "state_identity",
+        DIAGNOSTIC_LOCATOR_STATE_IDENTITY_INVALID,
+        &mut diagnostics,
+    );
+    let expected_identity = local_state_digest(&mappings);
+    if stated_identity
+        .as_ref()
+        .is_some_and(|identity| identity.as_str() != expected_identity)
+    {
+        push_diagnostic(
+            &mut diagnostics,
+            DIAGNOSTIC_LOCATOR_STATE_IDENTITY_STALE,
+            "state_identity",
+            "",
+            "locator state identity does not bind the canonical local mappings",
+        );
+    }
+    sort_diagnostics(&mut diagnostics);
+    let state = diagnostics
+        .is_empty()
+        .then(|| build_locator_state(mappings));
+    let admission = LocatorAdmission {
+        valid: state.is_some(),
+        state,
+        diagnostics,
+    };
+    debug_assert_eq!(admission.valid, admission.diagnostics.is_empty());
+    admission
+}
+
+/// Plan one registration over already admitted identity and shell-normalized path text.
+#[must_use]
+pub fn plan_registration(
+    current: &LocatorState,
+    identity: &Admitted,
+    checkout_path: &str,
+) -> LocatorPlan {
+    let mut diagnostics = Vec::new();
+    validate_admitted_locator_state(current, &mut diagnostics);
+    validate_admitted(identity, &mut diagnostics);
+    let checkout_path = parse_checkout_path(checkout_path, "checkout_path", &mut diagnostics);
+    let proposed_mapping = checkout_path.map(|checkout_path| Mapping {
+        store_id: identity.store_id.clone(),
+        checkout_path,
+        store_identity: identity.store_identity.clone(),
+    });
+    let exact_mapping_exists = proposed_mapping
+        .as_ref()
+        .is_some_and(|mapping| inspect_registration_conflicts(current, mapping, &mut diagnostics));
+    if proposed_mapping.is_some()
+        && !exact_mapping_exists
+        && current.mappings.len() >= LIFECYCLE_STORE_LOCATOR_MAX_MAPPINGS
+    {
+        push_diagnostic(
+            &mut diagnostics,
+            DIAGNOSTIC_LOCATOR_MAPPING_BOUND_EXCEEDED,
+            "mappings",
+            identity.store_id.as_str(),
+            "registration would exceed the reviewed locator mapping bound",
+        );
+    }
+    sort_diagnostics(&mut diagnostics);
+
+    let next_state = if diagnostics.is_empty() {
+        next_registration_state(current, proposed_mapping.as_ref(), exact_mapping_exists)
+    } else {
+        None
+    };
+    build_locator_plan(
+        current,
+        LocatorOperation::Register,
+        identity.store_id.as_str(),
+        proposed_mapping.as_ref(),
+        next_state,
+        diagnostics,
+    )
+}
+
+/// Plan one unregister operation without changing the supplied state.
+#[must_use]
+pub fn plan_unregistration(current: &LocatorState, store_id: &str) -> LocatorPlan {
+    let mut diagnostics = Vec::new();
+    validate_admitted_locator_state(current, &mut diagnostics);
+    let store_id = parse_id(store_id, "store_id", &mut diagnostics);
+    let mapping = store_id.as_ref().and_then(|store_id| {
+        current
+            .mappings
+            .iter()
+            .find(|mapping| &mapping.store_id == store_id)
+            .cloned()
+    });
+    if store_id.is_some() && mapping.is_none() {
+        push_diagnostic(
+            &mut diagnostics,
+            DIAGNOSTIC_STORE_UNKNOWN,
+            "store_id",
+            store_id.as_ref().map_or("", Id::as_str),
+            "store ID does not resolve to a local locator mapping",
+        );
+    }
+    sort_diagnostics(&mut diagnostics);
+    let next_state = if diagnostics.is_empty() {
+        mapping
+            .as_ref()
+            .map(|mapping| next_unregistration_state(current, mapping))
+    } else {
+        None
+    };
+    build_locator_plan(
+        current,
+        LocatorOperation::Unregister,
+        store_id.as_ref().map_or("", Id::as_str),
+        mapping.as_ref(),
+        next_state,
+        diagnostics,
+    )
+}
+
+/// Recheck a reviewed plan against the current admitted state.
+///
+/// The returned state is a value for the shell to serialize atomically. This
+/// function does not lock, write, rename, or otherwise mutate local state.
+#[must_use]
+pub fn apply_locator_plan(current: &LocatorState, plan: &LocatorPlan) -> LocatorApplication {
+    let mut diagnostics = plan.diagnostics.clone();
+    diagnostics.extend(validate_plan_integrity(plan));
+    validate_admitted_locator_state(current, &mut diagnostics);
+    if let Some(next_state) = &plan.next_state {
+        validate_admitted_locator_state(next_state, &mut diagnostics);
+    }
+    if plan.blocked {
+        push_diagnostic(
+            &mut diagnostics,
+            DIAGNOSTIC_PLAN_BLOCKED,
+            "plan.blocked",
+            "",
+            "a blocked locator plan cannot produce a replacement state",
+        );
+    }
+    if current.state_identity.as_str() != plan.expected_prior_state_identity
+        || current.portable_state_identity.as_str() != plan.expected_prior_portable_state_identity
+    {
+        push_diagnostic(
+            &mut diagnostics,
+            DIAGNOSTIC_PLAN_STALE,
+            "expected_prior_state_identity",
+            "",
+            "current locator state does not match the reviewed expected prior state",
+        );
+    }
+    if plan.next_state.is_none() {
+        push_diagnostic(
+            &mut diagnostics,
+            DIAGNOSTIC_PLAN_NEXT_STATE_MISSING,
+            "next_state",
+            "",
+            "an accepted locator plan must contain one canonical next state",
+        );
+    }
+    sort_diagnostics(&mut diagnostics);
+    let next_state = if diagnostics.is_empty() {
+        plan.next_state.clone()
+    } else {
+        None
+    };
+    let application = LocatorApplication {
+        accepted: next_state.is_some(),
+        next_state,
+        diagnostics,
+    };
+    debug_assert_eq!(application.accepted, application.diagnostics.is_empty());
+    application
+}
+
+#[must_use]
+pub fn plan_hash(plan: &LocatorPlan) -> String {
+    let mut value = serde_json::to_value(plan).unwrap_or(serde_json::Value::Null);
+    if let Some(object) = value.as_object_mut() {
+        object.remove("plan_hash");
+    }
+    super::evidence::canonical_json_hash(&value)
+}
+
+#[must_use]
+pub fn portable_hash(facts: &LocatorPortableFacts) -> String {
+    let value = serde_json::to_value(facts).unwrap_or(serde_json::Value::Null);
+    super::evidence::canonical_json_hash(&value)
+}
+
+fn validate_schema(schema: &str, diagnostics: &mut Vec<Diagnostic>) {
+    if schema != LIFECYCLE_STORE_IDENTITY_SCHEMA_V1 {
+        push_diagnostic(
+            diagnostics,
+            DIAGNOSTIC_SCHEMA_UNSUPPORTED,
+            "schema",
+            "",
+            "lifecycle-store identity schema is unsupported",
+        );
+    }
+}
+
+fn validate_admitted(identity: &Admitted, diagnostics: &mut Vec<Diagnostic>) {
+    let projection = Projection {
+        schema: identity.schema.clone(),
+        store_id: identity.store_id.as_str().to_string(),
+        remote_hint: identity
+            .remote_hint
+            .as_ref()
+            .map(|value| value.as_str().to_string()),
+        non_claims: identity
+            .non_claims
+            .iter()
+            .map(|value| value.as_str().to_string())
+            .collect(),
+        source_identity: identity.source_identity.as_str().to_string(),
+    };
+    let admission = admit(&projection);
+    diagnostics.extend(admission.diagnostics);
+    if admission.identity.as_ref() != Some(identity) {
+        push_diagnostic(
+            diagnostics,
+            DIAGNOSTIC_STORE_IDENTITY_INVALID,
+            "store_identity",
+            identity.store_id.as_str(),
+            "admitted store identity does not bind its current canonical fields",
+        );
+    }
+}
+
+fn parse_id(value: &str, field: &str, diagnostics: &mut Vec<Diagnostic>) -> Option<Id> {
+    let length_valid = !value.is_empty() && value.len() <= LIFECYCLE_STORE_ID_MAX_BYTES;
+    let prefix_valid = value
+        .as_bytes()
+        .first()
+        .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+    let alphabet_valid = value.bytes().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+    });
+    if length_valid && prefix_valid && alphabet_valid {
+        Some(Id(value.to_string()))
+    } else {
+        push_diagnostic(
+            diagnostics,
+            DIAGNOSTIC_STORE_ID_INVALID,
+            field,
+            "",
+            "store ID must match the bounded lowercase ASCII store-ID policy",
+        );
+        None
+    }
+}
+
+fn parse_remote_hint(
+    value: &Option<String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<RemoteHint> {
+    let Some(value) = value else {
+        return None;
+    };
+    if is_safe_remote_hint(value) {
+        Some(RemoteHint(value.clone()))
+    } else {
+        push_diagnostic(
+            diagnostics,
+            DIAGNOSTIC_REMOTE_HINT_UNSAFE,
+            "remote_hint",
+            "",
+            "remote hint must match the bounded informational remote policy",
+        );
+        None
+    }
+}
+
+fn parse_non_claims(values: &[String], diagnostics: &mut Vec<Diagnostic>) -> Vec<NonClaim> {
+    if values.len() > LIFECYCLE_STORE_NON_CLAIMS_MAX_COUNT {
+        push_diagnostic(
+            diagnostics,
+            DIAGNOSTIC_NON_CLAIM_BOUND_EXCEEDED,
+            "non_claims",
+            "",
+            "non-claim count exceeds the reviewed bound",
+        );
+    }
+    let mut accepted = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (index, value) in values.iter().enumerate() {
+        let field = format!("non_claims[{index}]");
+        if !is_safe_bounded_text(value, LIFECYCLE_STORE_NON_CLAIM_MAX_BYTES) {
+            push_diagnostic(
+                diagnostics,
+                DIAGNOSTIC_NON_CLAIM_UNSAFE,
+                &field,
+                "",
+                "non-claim must be non-empty bounded text without controls or surrounding whitespace",
+            );
+            continue;
+        }
+        if !seen.insert(value.as_str()) {
+            push_diagnostic(
+                diagnostics,
+                DIAGNOSTIC_NON_CLAIM_DUPLICATE,
+                &field,
+                "",
+                "non-claim values must be unique",
+            );
+            continue;
+        }
+        accepted.push(NonClaim(value.clone()));
+    }
+    accepted.sort();
+    for required in LIFECYCLE_STORE_IDENTITY_NON_CLAIMS {
+        if !accepted.iter().any(|value| value.as_str() == *required) {
+            push_diagnostic(
+                diagnostics,
+                DIAGNOSTIC_NON_CLAIM_MISSING,
+                "non_claims",
+                "",
+                &format!("required lifecycle-store identity non-claim is missing: {required}"),
+            );
+        }
+    }
+    accepted
+}
+
+fn assemble(
+    store_id: Option<Id>,
+    remote_hint: Option<RemoteHint>,
+    non_claims: Vec<NonClaim>,
+    source_identity: Option<Digest>,
+) -> Option<Admitted> {
+    let (Some(store_id), Some(source_identity)) = (store_id, source_identity) else {
+        return None;
+    };
+    let non_claim_text = non_claims
+        .iter()
+        .map(|value| value.as_str().to_string())
+        .collect::<Vec<_>>();
+    let material = canonical_material(
+        LIFECYCLE_STORE_IDENTITY_SCHEMA_V1,
+        store_id.as_str(),
+        remote_hint.as_ref().map(RemoteHint::as_str),
+        &non_claim_text,
+        source_identity.as_str(),
+    );
+    let store_identity = Digest::from_computed(super::evidence::blake3_hex(material.as_bytes()));
+    Some(Admitted {
+        schema: LIFECYCLE_STORE_IDENTITY_SCHEMA_V1.to_string(),
+        store_id,
+        remote_hint,
+        non_claims,
+        source_identity,
+        store_identity,
+    })
+}
+
+fn canonical_material(
+    schema: &str,
+    store_id: &str,
+    remote_hint: Option<&str>,
+    non_claims: &[String],
+    source_identity: &str,
+) -> String {
+    super::evidence::canonical_json(&serde_json::json!({
+        "domain": STORE_IDENTITY_DOMAIN,
+        "schema": schema,
+        "store_id": store_id,
+        "remote_hint": remote_hint,
+        "non_claims": non_claims,
+        "source_blake3": source_identity,
+    }))
+}
+
+fn validate_locator_schema(schema: &str, diagnostics: &mut Vec<Diagnostic>) {
+    if schema != LIFECYCLE_STORE_LOCATOR_SCHEMA_V1 {
+        push_diagnostic(
+            diagnostics,
+            DIAGNOSTIC_LOCATOR_SCHEMA_UNSUPPORTED,
+            "schema",
+            "",
+            "lifecycle-store locator schema is unsupported",
+        );
+    }
+}
+
+fn validate_mapping_count(count: usize, diagnostics: &mut Vec<Diagnostic>) {
+    if count > LIFECYCLE_STORE_LOCATOR_MAX_MAPPINGS {
+        push_diagnostic(
+            diagnostics,
+            DIAGNOSTIC_LOCATOR_MAPPING_BOUND_EXCEEDED,
+            "mappings",
+            "",
+            "locator mapping count exceeds the reviewed bound",
+        );
+    }
+}
+
+fn validate_admitted_locator_state(state: &LocatorState, diagnostics: &mut Vec<Diagnostic>) {
+    validate_locator_schema(&state.schema, diagnostics);
+    validate_mapping_count(state.mappings.len(), diagnostics);
+    validate_mapping_uniqueness(&state.mappings, diagnostics);
+    let expected_local = local_state_digest(&state.mappings);
+    if state.state_identity.as_str() != expected_local {
+        push_diagnostic(
+            diagnostics,
+            DIAGNOSTIC_LOCATOR_STATE_IDENTITY_STALE,
+            "state_identity",
+            "",
+            "admitted locator state identity does not bind its current local mappings",
+        );
+    }
+    let expected_portable = portable_state_digest(&state.mappings);
+    if state.portable_state_identity.as_str() != expected_portable {
+        push_diagnostic(
+            diagnostics,
+            DIAGNOSTIC_LOCATOR_STATE_IDENTITY_STALE,
+            "portable_state_identity",
+            "",
+            "admitted portable state identity does not bind its current semantic mappings",
+        );
+    }
+}
+
+fn parse_locator_mappings(
+    values: &[MappingProjection],
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<Mapping> {
+    let mut mappings = Vec::new();
+    for (index, value) in values.iter().enumerate() {
+        let store_id = parse_id(
+            &value.store_id,
+            &format!("mappings[{index}].store_id"),
+            diagnostics,
+        );
+        let checkout_path = parse_checkout_path(
+            &value.checkout_path,
+            &format!("mappings[{index}].checkout_path"),
+            diagnostics,
+        );
+        let store_identity = parse_digest(
+            &value.store_identity,
+            &format!("mappings[{index}].store_identity"),
+            DIAGNOSTIC_STORE_IDENTITY_INVALID,
+            diagnostics,
+        );
+        if let (Some(store_id), Some(checkout_path), Some(store_identity)) =
+            (store_id, checkout_path, store_identity)
+        {
+            mappings.push(Mapping {
+                store_id,
+                checkout_path,
+                store_identity,
+            });
+        }
+    }
+    mappings.sort();
+    mappings
+}
+
+fn parse_checkout_path(
+    value: &str,
+    field: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<CheckoutPath> {
+    if is_safe_bounded_text(value, LIFECYCLE_STORE_CHECKOUT_PATH_MAX_BYTES) {
+        Some(CheckoutPath(value.to_string()))
+    } else {
+        push_diagnostic(
+            diagnostics,
+            DIAGNOSTIC_CHECKOUT_PATH_UNSAFE,
+            field,
+            "",
+            "checkout path text must be non-empty, bounded, and free of controls or surrounding whitespace",
+        );
+        None
+    }
+}
+
+fn parse_digest(
+    value: &str,
+    field: &str,
+    code: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<Digest> {
+    if is_digest(value) {
+        Some(Digest(value.to_string()))
+    } else {
+        push_diagnostic(
+            diagnostics,
+            code,
+            field,
+            "",
+            "identity must be 64 lowercase BLAKE3 hexadecimal characters",
+        );
+        None
+    }
+}
+
+fn validate_mapping_uniqueness(mappings: &[Mapping], diagnostics: &mut Vec<Diagnostic>) {
+    let mut ids = std::collections::BTreeSet::new();
+    let mut paths = std::collections::BTreeSet::new();
+    for mapping in mappings {
+        if !ids.insert(mapping.store_id.as_str()) {
+            push_diagnostic(
+                diagnostics,
+                DIAGNOSTIC_DUPLICATE_ID,
+                "mappings.store_id",
+                mapping.store_id.as_str(),
+                "locator store IDs must be unique",
+            );
+        }
+        if !paths.insert(mapping.checkout_path.as_str()) {
+            push_diagnostic(
+                diagnostics,
+                DIAGNOSTIC_DUPLICATE_PATH,
+                "mappings.checkout_path",
+                mapping.store_id.as_str(),
+                "locator checkout paths must be unique after shell normalization",
+            );
+        }
+    }
+}
+
+fn inspect_registration_conflicts(
+    current: &LocatorState,
+    proposed: &Mapping,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> bool {
+    let mut exact_mapping_exists = false;
+    for existing in &current.mappings {
+        let same_id = existing.store_id == proposed.store_id;
+        let same_path = existing.checkout_path == proposed.checkout_path;
+        let same_identity = existing.store_identity == proposed.store_identity;
+        if same_id && same_path && same_identity {
+            exact_mapping_exists = true;
+            continue;
+        }
+        if same_id && !same_identity {
+            push_diagnostic(
+                diagnostics,
+                DIAGNOSTIC_IDENTITY_CHANGED,
+                "store_identity",
+                proposed.store_id.as_str(),
+                "registered store identity differs from the admitted store identity",
+            );
+        }
+        if same_id && !same_path {
+            push_diagnostic(
+                diagnostics,
+                DIAGNOSTIC_DUPLICATE_ID,
+                "store_id",
+                proposed.store_id.as_str(),
+                "store ID already maps to a different normalized checkout path",
+            );
+        }
+        if same_path && !same_id {
+            push_diagnostic(
+                diagnostics,
+                DIAGNOSTIC_DUPLICATE_PATH,
+                "checkout_path",
+                proposed.store_id.as_str(),
+                "normalized checkout path already maps to a different store ID",
+            );
+        }
+    }
+    exact_mapping_exists
+}
+
+fn next_registration_state(
+    current: &LocatorState,
+    proposed: Option<&Mapping>,
+    exact_mapping_exists: bool,
+) -> Option<LocatorState> {
+    let proposed = proposed?;
+    if exact_mapping_exists {
+        return Some(current.clone());
+    }
+    if current.mappings.len() >= LIFECYCLE_STORE_LOCATOR_MAX_MAPPINGS {
+        return None;
+    }
+    let mut mappings = current.mappings.clone();
+    mappings.push(proposed.clone());
+    Some(build_locator_state(mappings))
+}
+
+fn next_unregistration_state(current: &LocatorState, removed: &Mapping) -> LocatorState {
+    let mappings = current
+        .mappings
+        .iter()
+        .filter(|mapping| *mapping != removed)
+        .cloned()
+        .collect();
+    build_locator_state(mappings)
+}
+
+fn build_locator_state(mut mappings: Vec<Mapping>) -> LocatorState {
+    mappings.sort();
+    debug_assert!(mappings.len() <= LIFECYCLE_STORE_LOCATOR_MAX_MAPPINGS);
+    debug_assert!(mapping_ids_are_unique(&mappings));
+    debug_assert!(mapping_paths_are_unique(&mappings));
+    let state_identity = local_state_digest(&mappings);
+    let portable_state_identity = portable_state_digest(&mappings);
+    LocatorState {
+        schema: LIFECYCLE_STORE_LOCATOR_SCHEMA_V1.to_string(),
+        mappings,
+        state_identity: Digest::from_computed(state_identity),
+        portable_state_identity: Digest::from_computed(portable_state_identity),
+    }
+}
+
+fn local_state_digest(mappings: &[Mapping]) -> String {
+    super::evidence::canonical_json_hash(&serde_json::json!({
+        "domain": LOCATOR_LOCAL_STATE_DOMAIN,
+        "schema": LIFECYCLE_STORE_LOCATOR_SCHEMA_V1,
+        "mappings": mappings,
+    }))
+}
+
+fn portable_state_digest(mappings: &[Mapping]) -> String {
+    let portable = mappings
+        .iter()
+        .map(|mapping| {
+            serde_json::json!({
+                "store_id": mapping.store_id.as_str(),
+                "store_identity": mapping.store_identity.as_str(),
+            })
+        })
+        .collect::<Vec<_>>();
+    super::evidence::canonical_json_hash(&serde_json::json!({
+        "domain": LOCATOR_PORTABLE_STATE_DOMAIN,
+        "schema": LIFECYCLE_STORE_LOCATOR_SCHEMA_V1,
+        "mappings": portable,
+    }))
+}
+
+fn mapping_ids_are_unique(mappings: &[Mapping]) -> bool {
+    let ids = mappings
+        .iter()
+        .map(|mapping| mapping.store_id.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    ids.len() == mappings.len()
+}
+
+fn mapping_paths_are_unique(mappings: &[Mapping]) -> bool {
+    let paths = mappings
+        .iter()
+        .map(|mapping| mapping.checkout_path.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    paths.len() == mappings.len()
+}
+
+fn build_locator_plan(
+    current: &LocatorState,
+    operation: LocatorOperation,
+    store_id: &str,
+    mapping: Option<&Mapping>,
+    next_state: Option<LocatorState>,
+    diagnostics: Vec<Diagnostic>,
+) -> LocatorPlan {
+    let changed = next_state
+        .as_ref()
+        .is_some_and(|state| state.state_identity != current.state_identity);
+    let next_state_identity = next_state
+        .as_ref()
+        .map(|state| state.state_identity.as_str().to_string());
+    let next_portable_state_identity = next_state
+        .as_ref()
+        .map(|state| state.portable_state_identity.as_str().to_string());
+    let local_facts = LocatorLocalFacts {
+        evidence_class: LIFECYCLE_STORE_LOCAL_EVIDENCE_CLASS.to_string(),
+        operation,
+        store_id: store_id.to_string(),
+        checkout_path: mapping.map(|mapping| mapping.checkout_path.as_str().to_string()),
+        expected_prior_state_identity: current.state_identity.as_str().to_string(),
+        next_state_identity,
+        non_claims: required_non_claims(),
+    };
+    let portable_facts = LocatorPortableFacts {
+        fact_class: LIFECYCLE_STORE_PORTABLE_FACT_CLASS.to_string(),
+        operation,
+        store_id: store_id.to_string(),
+        store_identity: mapping.map(|mapping| mapping.store_identity.as_str().to_string()),
+        expected_prior_portable_state_identity: current
+            .portable_state_identity
+            .as_str()
+            .to_string(),
+        next_portable_state_identity,
+        changed,
+        non_claims: required_non_claims(),
+    };
+    let portable_hash = portable_hash(&portable_facts);
+    let mut plan = LocatorPlan {
+        schema: LIFECYCLE_STORE_LOCATOR_PLAN_SCHEMA_V1.to_string(),
+        blocked: !diagnostics.is_empty(),
+        changed,
+        expected_prior_state_identity: current.state_identity.as_str().to_string(),
+        expected_prior_portable_state_identity: current
+            .portable_state_identity
+            .as_str()
+            .to_string(),
+        next_state,
+        local_facts,
+        portable_facts,
+        diagnostics,
+        portable_hash,
+        plan_hash: String::new(),
+    };
+    plan.plan_hash = plan_hash(&plan);
+    debug_assert_eq!(plan.blocked, !plan.diagnostics.is_empty());
+    debug_assert_eq!(plan.changed, plan.portable_facts.changed);
+    plan
+}
+
+fn validate_plan_integrity(plan: &LocatorPlan) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    let expected_portable_hash = portable_hash(&plan.portable_facts);
+    if expected_portable_hash != plan.portable_hash {
+        push_diagnostic(
+            &mut diagnostics,
+            DIAGNOSTIC_PORTABLE_HASH_MISMATCH,
+            "portable_hash",
+            &plan.portable_facts.store_id,
+            "portable hash does not bind canonical portable receipt facts",
+        );
+    }
+    let expected_plan_hash = plan_hash(plan);
+    if expected_plan_hash != plan.plan_hash {
+        push_diagnostic(
+            &mut diagnostics,
+            DIAGNOSTIC_PLAN_HASH_MISMATCH,
+            "plan_hash",
+            &plan.portable_facts.store_id,
+            "plan hash does not bind canonical local and portable facts",
+        );
+    }
+    diagnostics
+}
+
+fn required_non_claims() -> Vec<String> {
+    LIFECYCLE_STORE_REQUIRED_NON_CLAIMS
+        .iter()
+        .map(|value| (*value).to_string())
+        .collect()
+}
+
+fn is_safe_remote_hint(value: &str) -> bool {
+    let prefix_valid = value
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric);
+    prefix_valid
+        && value.len() <= LIFECYCLE_STORE_REMOTE_HINT_MAX_BYTES
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'+' | b'.' | b'_' | b':' | b'/' | b'@' | b'~' | b'-')
+        })
+}
+
+fn is_safe_bounded_text(value: &str, maximum_bytes: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= maximum_bytes
+        && value.trim() == value
+        && !value.chars().any(char::is_control)
+}
+
+fn is_digest(value: &str) -> bool {
+    value.len() == BLAKE3_IDENTITY_HEX_LENGTH
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn push_diagnostic(
+    diagnostics: &mut Vec<Diagnostic>,
+    code: &str,
+    field: &str,
+    subject: &str,
+    message: &str,
+) {
+    diagnostics.push(Diagnostic {
+        code: code.to_string(),
+        field: field.to_string(),
+        subject: subject.to_string(),
+        message: message.to_string(),
+    });
+}
+
+fn sort_diagnostics(diagnostics: &mut Vec<Diagnostic>) {
+    diagnostics.sort();
+    diagnostics.dedup();
+    if diagnostics.len() > LIFECYCLE_STORE_DIAGNOSTIC_MAX_COUNT {
+        diagnostics.truncate(LIFECYCLE_STORE_DIAGNOSTIC_MAX_COUNT - 1);
+        push_diagnostic(
+            diagnostics,
+            DIAGNOSTIC_NON_CLAIM_BOUND_EXCEEDED,
+            "diagnostics",
+            "",
+            "diagnostic count exceeded the reviewed bound and was deterministically truncated",
+        );
+        diagnostics.sort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SOURCE_HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const STORE_ALPHA: &str = "alpha";
+    const STORE_BETA: &str = "beta";
+    const PATH_ALPHA: &str = "/home/operator/alpha";
+    const PATH_ALPHA_OTHER: &str = "/srv/lifecycle/alpha";
+    const PATH_BETA: &str = "/home/operator/beta";
+
+    fn projection(store_id: &str) -> Projection {
+        Projection {
+            schema: LIFECYCLE_STORE_IDENTITY_SCHEMA_V1.to_string(),
+            store_id: store_id.to_string(),
+            remote_hint: Some(format!("https://example.invalid/{store_id}.git")),
+            non_claims: LIFECYCLE_STORE_IDENTITY_NON_CLAIMS
+                .iter()
+                .map(|value| (*value).to_string())
+                .collect(),
+            source_identity: SOURCE_HASH_A.to_string(),
+        }
+    }
+
+    fn admitted(store_id: &str) -> Admitted {
+        let admission = admit(&projection(store_id));
+        assert!(admission.valid, "{:?}", admission.diagnostics);
+        admission.identity.expect("valid identity")
+    }
+
+    fn apply(plan: &LocatorPlan) -> LocatorState {
+        let application = apply_locator_plan(&empty_locator(), plan);
+        assert!(application.accepted, "{:?}", application.diagnostics);
+        application.next_state.expect("accepted next state")
+    }
+
+    fn codes(diagnostics: &[Diagnostic]) -> Vec<&str> {
+        diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.code.as_str())
+            .collect()
+    }
+
+    #[test]
+    // r[verify cairn.lifecycle_stores.identity.valid]
+    fn valid_admission_is_typed_canonical_and_deterministic() {
+        let first = admit(&projection(STORE_ALPHA));
+        let second = admit(&projection(STORE_ALPHA));
+        assert!(first.valid, "{:?}", first.diagnostics);
+        assert_eq!(first, second);
+        let first = first.identity.expect("first identity");
+        let second = second.identity.expect("second identity");
+        assert_eq!(material(&first), material(&second));
+        assert_eq!(first.store_identity, second.store_identity);
+        assert_eq!(first.store_id.as_str(), STORE_ALPHA);
+        assert!(is_digest(first.store_identity.as_str()));
+        let serialized =
+            serde_json::to_value(projection(STORE_ALPHA)).expect("identity projection serializes");
+        assert_eq!(serialized["source_blake3"], SOURCE_HASH_A);
+        assert!(serialized.get("source_identity").is_none());
+    }
+
+    #[test]
+    // r[verify cairn.lifecycle_stores.identity.invalid]
+    fn unsafe_data_fails_with_sorted_diagnostics() {
+        let candidate = Projection {
+            schema: "unsupported".to_string(),
+            store_id: "../Bad\n".to_string(),
+            remote_hint: Some("https://example.invalid/repo\ncommand".to_string()),
+            non_claims: vec!["promotes trust\n".to_string()],
+            source_identity: SOURCE_HASH_A.to_ascii_uppercase(),
+        };
+        let report = admit(&candidate);
+        let repeated = admit(&candidate);
+        assert!(!report.valid);
+        assert!(report.identity.is_none());
+        assert_eq!(report, repeated);
+        let mut sorted = report.diagnostics.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(report.diagnostics, sorted);
+        let emitted_codes = codes(&report.diagnostics)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            emitted_codes,
+            std::collections::BTreeSet::from([
+                DIAGNOSTIC_SCHEMA_UNSUPPORTED,
+                DIAGNOSTIC_REMOTE_HINT_UNSAFE,
+            ])
+        );
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.field == "store_id"));
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.field == "source_blake3"));
+    }
+
+    #[test]
+    // r[verify cairn.lifecycle_stores.locator.register]
+    // r[verify cairn.lifecycle_stores.receipts.local_only]
+    fn valid_registration_and_unregistration_return_new_values() {
+        let empty = empty_locator();
+        let register = plan_registration(&empty, &admitted(STORE_ALPHA), PATH_ALPHA);
+        assert!(!register.blocked, "{:?}", register.diagnostics);
+        assert!(register.changed);
+        assert_eq!(
+            register.local_facts.evidence_class,
+            LIFECYCLE_STORE_LOCAL_EVIDENCE_CLASS
+        );
+        let registered = apply(&register);
+        assert_eq!(registered.mappings.len(), 1);
+        assert_eq!(registered.mappings[0].store_id.as_str(), STORE_ALPHA);
+        let locator_projection = locator_projection(&registered);
+        let read_back = admit_locator(&locator_projection);
+        assert!(read_back.valid, "{:?}", read_back.diagnostics);
+        assert_eq!(read_back.state.as_ref(), Some(&registered));
+        let serialized =
+            serde_json::to_value(locator_projection).expect("locator projection serializes");
+        assert!(serialized.get("entries").is_some());
+        assert!(serialized.get("state_hash").is_some());
+        assert!(serialized.get("mappings").is_none());
+
+        let unregister = plan_unregistration(&registered, STORE_ALPHA);
+        assert!(!unregister.blocked, "{:?}", unregister.diagnostics);
+        let application = apply_locator_plan(&registered, &unregister);
+        assert!(application.accepted, "{:?}", application.diagnostics);
+        assert!(application
+            .next_state
+            .expect("unregistered state")
+            .mappings
+            .is_empty());
+    }
+
+    #[test]
+    // r[verify cairn.lifecycle_stores.locator.conflict]
+    fn duplicate_ids_fail_without_a_next_state() {
+        let first = plan_registration(&empty_locator(), &admitted(STORE_ALPHA), PATH_ALPHA);
+        let current = apply(&first);
+        let conflict = plan_registration(&current, &admitted(STORE_ALPHA), PATH_ALPHA_OTHER);
+        assert!(conflict.blocked);
+        assert!(conflict.next_state.is_none());
+        assert_eq!(codes(&conflict.diagnostics), vec![DIAGNOSTIC_DUPLICATE_ID]);
+    }
+
+    #[test]
+    // r[verify cairn.lifecycle_stores.locator.conflict]
+    fn duplicate_checkout_paths_fail_without_a_next_state() {
+        let first = plan_registration(&empty_locator(), &admitted(STORE_ALPHA), PATH_ALPHA);
+        let current = apply(&first);
+        let conflict = plan_registration(&current, &admitted(STORE_BETA), PATH_ALPHA);
+        assert!(conflict.blocked);
+        assert!(conflict.next_state.is_none());
+        assert_eq!(
+            codes(&conflict.diagnostics),
+            vec![DIAGNOSTIC_DUPLICATE_PATH]
+        );
+    }
+
+    #[test]
+    // r[verify cairn.lifecycle_stores.locator.conflict]
+    fn changed_digest_fails_closed() {
+        let original_identity = admitted(STORE_ALPHA);
+        let first = plan_registration(&empty_locator(), &original_identity, PATH_ALPHA);
+        let current = apply(&first);
+        let mut changed_projection = projection(STORE_ALPHA);
+        changed_projection.remote_hint = Some("https://mirror.invalid/alpha.git".to_string());
+        let changed_admission = admit(&changed_projection);
+        assert!(
+            changed_admission.valid,
+            "{:?}",
+            changed_admission.diagnostics
+        );
+        let changed_identity = changed_admission.identity.expect("changed identity");
+        assert_ne!(
+            original_identity.store_identity,
+            changed_identity.store_identity
+        );
+
+        let conflict = plan_registration(&current, &changed_identity, PATH_ALPHA);
+        assert!(conflict.blocked);
+        assert!(conflict.next_state.is_none());
+        assert_eq!(
+            codes(&conflict.diagnostics),
+            vec![DIAGNOSTIC_IDENTITY_CHANGED]
+        );
+    }
+
+    #[test]
+    // r[verify cairn.lifecycle_stores.locator.conflict]
+    // r[verify cairn.lifecycle_stores.functional_boundary.shell]
+    fn stale_plan_is_rejected_without_returning_replacement_state() {
+        let empty = empty_locator();
+        let stale_plan = plan_registration(&empty, &admitted(STORE_ALPHA), PATH_ALPHA);
+        let intervening_plan = plan_registration(&empty, &admitted(STORE_BETA), PATH_BETA);
+        let current = apply(&intervening_plan);
+
+        let application = apply_locator_plan(&current, &stale_plan);
+        assert!(!application.accepted);
+        assert!(application.next_state.is_none());
+        assert_eq!(codes(&application.diagnostics), vec![DIAGNOSTIC_PLAN_STALE]);
+        assert_eq!(current.mappings[0].store_id.as_str(), STORE_BETA);
+    }
+
+    #[test]
+    // r[verify cairn.lifecycle_stores.locator.conflict]
+    fn tampered_admitted_values_fail_before_a_transition_is_returned() {
+        let empty = empty_locator();
+        let mut tampered_identity = admitted(STORE_ALPHA);
+        tampered_identity.store_identity = admitted(STORE_BETA).store_identity;
+        let blocked = plan_registration(&empty, &tampered_identity, PATH_ALPHA);
+        assert!(blocked.blocked);
+        assert!(blocked.next_state.is_none());
+        assert!(codes(&blocked.diagnostics).contains(&DIAGNOSTIC_STORE_IDENTITY_INVALID));
+
+        let register = plan_registration(&empty, &admitted(STORE_ALPHA), PATH_ALPHA);
+        let current = apply(&register);
+        let unregister = plan_unregistration(&current, STORE_ALPHA);
+        let mut tampered_current = current;
+        tampered_current.mappings.clear();
+        let application = apply_locator_plan(&tampered_current, &unregister);
+        assert!(!application.accepted);
+        assert!(application.next_state.is_none());
+        assert!(codes(&application.diagnostics).contains(&DIAGNOSTIC_LOCATOR_STATE_IDENTITY_STALE));
+    }
+
+    #[test]
+    // r[verify cairn.lifecycle_stores.receipts.portable]
+    fn local_paths_change_full_plan_hash_but_not_portable_hash() {
+        let empty = empty_locator();
+        let store = admitted(STORE_ALPHA);
+        let home_plan = plan_registration(&empty, &store, PATH_ALPHA);
+        let server_plan = plan_registration(&empty, &store, PATH_ALPHA_OTHER);
+        assert_ne!(home_plan.local_facts, server_plan.local_facts);
+        assert_ne!(home_plan.plan_hash, server_plan.plan_hash);
+        assert_eq!(home_plan.portable_facts, server_plan.portable_facts);
+        assert_eq!(home_plan.portable_hash, server_plan.portable_hash);
+    }
+
+    #[test]
+    // r[verify cairn.lifecycle_stores.locator.conflict]
+    fn locator_projection_rejects_duplicate_ids_paths_and_stale_digest() {
+        let first = admitted(STORE_ALPHA);
+        let second = admitted(STORE_BETA);
+        let projection = LocatorProjection {
+            schema: LIFECYCLE_STORE_LOCATOR_SCHEMA_V1.to_string(),
+            mappings: vec![
+                MappingProjection {
+                    store_id: first.store_id.as_str().to_string(),
+                    checkout_path: PATH_ALPHA.to_string(),
+                    store_identity: first.store_identity.as_str().to_string(),
+                },
+                MappingProjection {
+                    store_id: first.store_id.as_str().to_string(),
+                    checkout_path: PATH_BETA.to_string(),
+                    store_identity: first.store_identity.as_str().to_string(),
+                },
+                MappingProjection {
+                    store_id: second.store_id.as_str().to_string(),
+                    checkout_path: PATH_ALPHA.to_string(),
+                    store_identity: second.store_identity.as_str().to_string(),
+                },
+            ],
+            state_identity: SOURCE_HASH_A.to_string(),
+        };
+        let report = admit_locator(&projection);
+        assert!(!report.valid);
+        assert!(report.state.is_none());
+        assert_eq!(
+            codes(&report.diagnostics)
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+            std::collections::BTreeSet::from([
+                DIAGNOSTIC_DUPLICATE_ID,
+                DIAGNOSTIC_DUPLICATE_PATH,
+                DIAGNOSTIC_LOCATOR_STATE_IDENTITY_STALE,
+            ])
+        );
+    }
+}
