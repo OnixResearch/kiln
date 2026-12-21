@@ -145,7 +145,6 @@ exclude = [
   "vendor/lattice/crates/lattice-workflow-contract",
   "vendor/lattice/crates/lattice-workflow-contract/transport",
   "vendor/cairn",
-  "vendor/cairn-verifier",
   "vendor/valence",
   "vendor/artifact",
   "vendor/bounded-exec",
@@ -228,7 +227,7 @@ sanakirja = "=2.0.0-beta"
 lattice-workflow-contract = { path = "vendor/lattice/crates/lattice-workflow-contract" }
 lattice-workflow-transport = { path = "vendor/lattice/crates/lattice-workflow-contract/transport" }
 cairn-gate-contract = { path = "vendor/cairn/crates/cairn-gate-contract" }
-cairn-core = { path = "vendor/cairn-verifier/crates/cairn-core" }
+cairn-core = { path = "vendor/cairn/crates/cairn-core" }
 bounded-exec = { path = "vendor/bounded-exec/crates/bounded-exec" }
 bounded-exec-core = { path = "vendor/bounded-exec/crates/bounded-exec-core" }
 cap-root-core = { path = "vendor/cap-root/crates/cap-root-core" }

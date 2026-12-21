@@ -2,11 +2,11 @@
 # Import the pinned upstream Cairn policy files after verifying both local
 # snapshot hashes and upstream flake revision / NAR identity.
 
-const REVISION = "317d3ff648f01a5ea1572e6126f4dd71bc7afa99"
-const NAR_HASH = "sha256-8NcPYYKMZsOV86rxpQ5Wk61rKbCPBA9ZtbYE3pG1SqA="
-const SOURCE_DEFAULT_HASH = "18d7c4ec3985108cde68fd7022f51dd62b69f8e4d9c98c22c19e397301088fed"
-const SOURCE_CONTRACTS_HASH = "46ebe026e1b69bb6bee7e24947bd5d18be307e4d977100dd6f8f8fc696d1a15e"
-const PREVIOUS_DEFAULT_HASH = "6a031f3a92ae55bc79eb2417ccb7289c2aabdeda639570563d4cdb294bd316db"
+const REVISION = "ea31209158db4774216f438bc876a8aeefb26009"
+const NAR_HASH = "sha256-oblfZaXqwHF/q8+MPZuz4P0i23r8W6VoCzDNvKXm0vE="
+const SOURCE_DEFAULT_HASH = "c2e7f55a05c62123435c2e8041f9438cea30dc07807140a2e9736392a91c5617"
+const SOURCE_CONTRACTS_HASH = "938a34e05269bac04e7348df919f42ac363a11d3c4e39b44276d6aeb82b793c6"
+const PREVIOUS_DEFAULT_HASH = "18d7c4ec3985108cde68fd7022f51dd62b69f8e4d9c98c22c19e397301088fed"
 const PREVIOUS_CONTRACTS_HASH = "46ebe026e1b69bb6bee7e24947bd5d18be307e4d977100dd6f8f8fc696d1a15e"
 
 def actual-hash [path: string] {

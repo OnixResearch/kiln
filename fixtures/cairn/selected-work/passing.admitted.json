@@ -1,5 +1,5 @@
 {
-  "snapshot": "155d1093101f3cb663989c3fb86ac0b7a6a67af1346dc2ef655cbf90623f453c",
+  "snapshot": "b900127ebd318c4955b5e9d3385868bac4f9cd22aa7a72c496b546dfa8113de4",
   "intake": "typed_snapshot_v1",
   "producer_schema": "cairn.selected-work.v1",
   "selection": {
@@ -12,9 +12,9 @@
     "context": "0fc67d3d6a1315e8ee87392ec745e3ff3d0fb848e4bbad517366ac33b54918fb",
     "verification_subject": "0a3e89ab79c9698617e11e16cf9d512b1b455994e918928e736a758d591ec4f1",
     "dependencies": "25a78c4686effdbd529ba8f6ef8beda5ddadfa313cba1f0dc63733fb55546d6c",
-    "obligations": "20231f0b1fa644547f5d15d6f56b48c9f3a2328351f7c784c7991f224ad72c91",
+    "obligations": "b1ff123c76c13cafd59ef3fd5221298276535aa6b21f985c55cb59ee4e9b8ddc",
     "selection": "9f0d616d6a8c508b2c70d13059026486d708d61777eccc071196e4792d7b9943",
-    "observation": "66894e135597703f39950e8a4e286a105cfa264832eca3a6e60aa030bfee60aa"
+    "observation": "867b0f943a0f423a5d1888d7b42074f6b517ef503a9e31c010f1191b7d255194"
   },
   "source": {
     "revision_kind": "projection",
@@ -158,10 +158,10 @@
       "workflow_id": "verify",
       "workflow_version": 1,
       "definition_id": "verify",
-      "binding": "031e6407a4b62c51ab615ef80cdc91ee31043e8547c0d10e7e990390ac1a79f6",
+      "binding": "dbbd15049e501eafec0501d3918f00cc470f31dfe2c5054f1171ae2fb32af380",
       "intent": "a1b776a9b77c138f9a14f8d2e380d48824c9b994bf342cf3f1721a8804514f32",
       "workflow_policy": "0000000000000000000000000000000000000000000000000000000000000003",
-      "predicate": "30c30fddf9425bc8d0ae289ed28f711cbdb9f2ff06b47b4cd1de2324a9b5edaf",
+      "predicate": "4a204be8fec802b7281b0fb8a04f8c8fcd6e980ed69e81f9e100bd852c304801",
       "subject": "0a3e89ab79c9698617e11e16cf9d512b1b455994e918928e736a758d591ec4f1",
       "context": "0fc67d3d6a1315e8ee87392ec745e3ff3d0fb848e4bbad517366ac33b54918fb",
       "selected_alternatives": {
@@ -184,9 +184,9 @@
           "selection": "required",
           "conditions": [],
           "evidence": [],
-          "obligation": "c8b8102ce717f2489400a31476d596794b4d55eeb363a9ef7fc97beb42652501",
-          "guidance": "b8a20dd3d58b000b24b7473d239416a3cd561ba43f09055d0ba961133a6a3d15",
-          "condition": "adcff3034a4e089aa576e8a87c614c6df234775c53ef164a55671398ab8c6089"
+          "obligation": "3821d18d4c2bc39e182989fc36de5f7c027697de3e5308e40c65166c758fd580",
+          "guidance": "ed1a72811e0cb950b718c89412336550c078843ac501fca04adc0d94bcef33ca",
+          "condition": "5eabc117acc61f9433210778eb2012a691d595e04dc8efd89e09c0be1f619beb"
         },
         {
           "id": "verify.evidence.contract",
@@ -206,9 +206,9 @@
               "reference": "0fd4a3f8dd1a51bb76c442773856cae837fc218074efdf312a361dea4c62e72f"
             }
           ],
-          "obligation": "0ed18969ee3debf153bcce5a58506c796f4a764e50414252cb1426b064225f56",
-          "guidance": "3c4c2ecfee6101d1ac339b8351ac915c1a1101bf59c99cd5702480ef64209242",
-          "condition": "f18f7abeb8ac54d4e261b8441e11b4e36e6f085476f6c853d7bab8dd99565083"
+          "obligation": "0c89ae4054b0bbe6c081b1f197ddace208d4a41bb52bcfcbfdb311d58a74e195",
+          "guidance": "f2fa252f76d087de6f299d4b59147cf1163a30fc29b889304d424d24a68e5816",
+          "condition": "b5107a0de0c2cfd9cb7e2c45565fedba92fd9b386ce28aed3884ee13d2c46481"
         },
         {
           "id": "verify.evidence.pass-only",
@@ -228,9 +228,9 @@
               "reference": "4563ac87a421f1b6e0babae8cfe0b81f5225fd358f4dc512fe4eff41501503bd"
             }
           ],
-          "obligation": "578f7dfdd1c6e09644847e76d34deabdfc8efa9b4923cb6427985a3b0ac09f52",
-          "guidance": "49aeac9df0e1a454c70519ae3388b00bb7dfc5a55d4d684f89a5d4e7d5f85db2",
-          "condition": "a02709c00eab9a0327aa48bd5a493b6f030b92a966bfc52263041e5b5c4de98d"
+          "obligation": "bd37f07ec300274da4fd269fe0e7ecdb46d935cbf5a08b240e48dc0f27d95212",
+          "guidance": "68585c94b7ff885b219d2c3b0cf9c42a2f2744aa8defb35dd097cab48d8b3b34",
+          "condition": "5b862a0fb477d180adb9877076b5b381c5b5a22f6df287a9a38cce86f0c6275f"
         },
         {
           "id": "verify.evidence.freshness",
@@ -250,9 +250,9 @@
               "reference": "65dc0ed719eec9172cd343f16b5a60c289fb0de13367b651dc53a43b3cb53972"
             }
           ],
-          "obligation": "bdd852923f918f895106c20f899312ba16640e460e895efe0823a3cfc9e364af",
-          "guidance": "e0920f4a878b15c534247735e50a890b70a03f689eb2e64781b2bfcb6cb78178",
-          "condition": "7fbb197bc422fabaa6f9609e71087718e14795d50ca0728e621a4dee4a89b82a"
+          "obligation": "5da5f789529c93a43beaec6e5748210f014f492d1f92c4322799a4ae3971a6e6",
+          "guidance": "c48116b4e9d8e712971d24314b6498cd0e7b57e95391c4152920e2366d5efa4c",
+          "condition": "243889cd2cfaf9947b7ee3f519b7dd9fed341fdf0e9ecfcece1bfa2617eff2a2"
         },
         {
           "id": "verify.evidence.authority",
@@ -272,9 +272,9 @@
               "reference": "49f4149735ad199632956cab441373705df7b4e0ed0383fbd509cf7ea39a8fa7"
             }
           ],
-          "obligation": "f2d43f7b8b219a2ed72b4f3576746a34b050a755693b842404437c44c027faa3",
-          "guidance": "c289337523b7848fd7bdfb4c3247ae0c120595e0180b32cdb92e61ddf18e572a",
-          "condition": "35b7e85b9300115ce6c640841b5562710990004ad62069b7ccefac60b66aacba"
+          "obligation": "92ba5c73e23c58cd6837c0b784489ebb6bc0228f4af14d94b4cc153265468c11",
+          "guidance": "a544c7a6de2117afe496dbe3bbe3e73b6f5119ea7cad205681152e0f0d9c73fe",
+          "condition": "d3a745509eb40bc1294de8549f0ed365f0a7ddd3945cdb1ea541acf3b7536ae2"
         },
         {
           "id": "verify.traceability",
@@ -289,9 +289,9 @@
           "selection": "required",
           "conditions": [],
           "evidence": [],
-          "obligation": "7b1bab69dc984a87c4568c0012b6afca9bb2ec949f6caf27e26c50bbbb33add5",
-          "guidance": "e03f4d5cd449e465f0179ad62736784fd7d65ab8c3e1ba1206872b622d90a616",
-          "condition": "8f3122016c0835b90dfe7f5bb303d3cb1af72f9b9c12e38408fbdb1aeb387f0f"
+          "obligation": "9d1f25cb21a3c819fdf956d1a7fddb926e1b08384afc9cc79333b8e94cabea96",
+          "guidance": "1d1f250682a54472bede54612604a1a49e04a460a4166df90a1c2c8335e1f26d",
+          "condition": "76b3875887aafa1fdaf8674514feba77cada5279415320c81c05beecd16eef27"
         },
         {
           "id": "verify.traceability.contract",
@@ -311,9 +311,9 @@
               "reference": "0fd4a3f8dd1a51bb76c442773856cae837fc218074efdf312a361dea4c62e72f"
             }
           ],
-          "obligation": "21a389ed43953ae12923805165fe49887ea80b7311fa80609229d394f87f92e1",
-          "guidance": "da73f557929b6bdc92a187dc6c8cb77ff5bafe239f65a8568a31b726b372a902",
-          "condition": "0c08a6a17e7861f202ab3dbc985c856c17e4d79265f59d1ff894f1c900f25c70"
+          "obligation": "2f445abbc016d0ae4d526cc777cadb210741f3e411d4836dd5dd014b2081d505",
+          "guidance": "297df8dbc1e75408a32ee72ebb9b2f76bb74dfc4e9a64fe969e46d8e31617f27",
+          "condition": "872bb45b6865e1cf72127bcaa8ecf3a7353e6e23ffac3181293a01ae45b18daf"
         },
         {
           "id": "verify.traceability.freshness",
@@ -333,9 +333,9 @@
               "reference": "65dc0ed719eec9172cd343f16b5a60c289fb0de13367b651dc53a43b3cb53972"
             }
           ],
-          "obligation": "0a44c9def6b4fc12843ef68840da581281dba170819b3dfadcb3f1ea913b1649",
-          "guidance": "39fb09d172669fdf0e10831755b6ac0c400d9ec4f344262b620e0486cbd96b16",
-          "condition": "1045d91e70ab259884753f1a0e74afeba7fe8bc7ceca90da3d28512534c28bb2"
+          "obligation": "f83992b254d0ee4bf224da887ad76daeb6e0d064ba7cc68130397231893ba7f2",
+          "guidance": "6ac18da78931fa17e2b34fa38704c455256f60017ba559276e54da80f2c6167a",
+          "condition": "0c03c51c39b0d3133406e5fa38f0de9069374b46f999d1ab84b83dc4d6cdcff4"
         },
         {
           "id": "verify.traceability.claim",
@@ -355,9 +355,9 @@
               "reference": "5fb5ba9d27bb4642debff45e51a8bc4787ef9c4ff78f1b885aab2399647e4b6b"
             }
           ],
-          "obligation": "eafe0ab29cbf4e8ba275dc45afa5be53871899543c6e5754e215b57d2cdd451f",
-          "guidance": "f6023c6eac6b6727bfbf3584bc6ae194ad83eaee291038b0ba9c04b44edec603",
-          "condition": "5e2519ee7fcff552b5fea83c987f993ee72f71320d27056b2e40fce7b84bf987"
+          "obligation": "d5aaa7822e2a067ebc0b1b15c73ed7eac54095477908e9ebfefd2e2521871e9f",
+          "guidance": "9cab25cf5d6939527b3116a324073400d6bf4e0d4d2986de1253fb55f86b6abf",
+          "condition": "86d611d6fdf8361f1b46755b5ef3bffd926495a945b4d6253d6315b8c21453a8"
         },
         {
           "id": "verify.conditional.claim",
@@ -379,9 +379,9 @@
               "reference": "06855d32b0a5ef9108ca395da6775cceaf7ec0ae0124b39d0bdd2f31cf0c605f"
             }
           ],
-          "obligation": "9e03e18fe36b028f998db4d73738ee7ccbbfde56ef091da884d06007e0d684c7",
-          "guidance": "b6dd4118b2aa2fa63cbfcb2fddf8d32cd425f845a6ef09b159f848aa5383dd29",
-          "condition": "438c83ee3d122a74e70f011dc621f390b046cb40e5ab8564962bb3b69055c0b0"
+          "obligation": "fbb02cc16e415cfe078ac41728a973bfa861d12d8811bc55818245a1171af712",
+          "guidance": "6aedc8f3700c5f201a5cd1623517c876ea7171e00d8fa3fcd8edb4182999f9c9",
+          "condition": "afb871ab0a86c709316dcdf2e94a80bdb7745d6b66838383d23d86962e05c591"
         },
         {
           "id": "verify.conditional.claim.revision",
@@ -403,9 +403,9 @@
               "reference": "5fb5ba9d27bb4642debff45e51a8bc4787ef9c4ff78f1b885aab2399647e4b6b"
             }
           ],
-          "obligation": "1345e9bc65346736d0136094e612313bab8d7091172333cae62cf2611ce7c9d2",
-          "guidance": "d01b5fa7b4ae3e09f689e7f2b719bd1be1f8dd0c007f987958758b26ae5b8d6e",
-          "condition": "63bca595007f6781eb310be6f6d47078be426b275125373e39c5899279a21f7d"
+          "obligation": "80ecd45e5ecdded81c3c32ae96a96dca7e53fe47db76eef9ea46db0d7e17b5fe",
+          "guidance": "61dcfd34670838e0637be4de4561708430f12749320192d9edfd6d4577fa3324",
+          "condition": "c992047af3beeb2b6eebe1b52f839b83d83bc47280ba292df454559adb0520af"
         }
       ],
       "observations_supplied": true,
@@ -425,7 +425,7 @@
           "verify.conditional.claim"
         ],
         "remaining": [],
-        "report": "41163972d85e01b9c6b50fd01299da05e1445df905a7afdfa90151fe69eddc06"
+        "report": "eb92652ed44f888cf1a6e9ef311293f864ab066c280706ced9d8c8c001cd8728"
       }
     }
   }

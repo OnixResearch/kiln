@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "crates/cairn-core",
   "crates/cairn-gate-contract",
 ]
 resolver = "2"
@@ -13,19 +14,22 @@ version = "0.2.1"
 [workspace.dependencies]
 artifact-auth-core = { git = "https://github.com/OnixResearch/onix-artifact.git", rev = "e41340bec587b6d049b5cc518ec7db925dde84be", default-features = false }
 artifact-auth-ed25519 = { git = "https://github.com/OnixResearch/onix-artifact.git", rev = "e41340bec587b6d049b5cc518ec7db925dde84be", default-features = false }
-blake3 = "1.5"
+blake3 = { version = "1.8.2", default-features = false }
 bounded-exec = { git = "https://github.com/OnixResearch/bounded-exec.git", rev = "29dac88ecded94457572db3fdfaaaab95fa91525" }
 bounded-tree-core = { path = "vendor/bounded-tree-core" }
 bounded-tree-cap = { path = "vendor/bounded-tree-cap" }
 cap-root-core = { git = "https://github.com/OnixResearch/cap-root.git", rev = "b1911e42295887c399e17cad29ce298c2847f59d" }
 cap-fs-ext = "=4.0.2"
 cap-std = "4.0.2"
+content-identity-core = { git = "https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git", rev = "17a083188d360e09d0eb03b170b72a27a0977d88" }
 crossterm = "0.28"
 durable-file-publication = { git = "https://github.com/OnixResearch/durable-file-publication.git", rev = "6d5510ddb33860bf47a49b63085105c7ff88f4d5" }
 ed25519-dalek = "2.2"
 englishc = { git = "https://github.com/Aaryan-Kapoor/english-rs", rev = "336ed696eec73e5b9858c5d7952b54c8e93b9df9" }
 git2 = { version = "0.20.4", features = ["vendored-libgit2"], default-features = false }
 iddqd = "0.4.5"
+kiln-ci-core = { path = "../../crates/kiln-ci-core" }
+kiln-types = { path = "../../crates/kiln-types" }
 mantle-build-contract = { git = "https://github.com/OnixResearch/mantle.git", rev = "0bbab77e23ab95caa4e4184b9945cfaa5c8040e2" }
 nickel-export-core = { git = "https://github.com/OnixResearch/nickel-export", rev = "257fafc1c746f1faf156207043a4c826bfb16d49" }
 nonempty = "0.9"
@@ -36,10 +40,28 @@ radicle-crypto = { version = "0.17.0", features = ["ssh"] }
 radicle-oid = { version = "0.2.0", features = ["git2", "serde", "sha1", "std"], default-features = false }
 rat-nodegraph = { git = "https://github.com/brittonr/subwayrat.git", rev = "9d68c69f13ad5c4385e8c96ff727bd6a7a1f8dd2" }
 ratatui = "0.30"
-redb = "3.0.2"
+redb = "3.1.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(dylint_lib, values("octet"))'] }
+
+[workspace.lints.clippy]
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+dbg_macro = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
 
 [workspace.metadata.octet]
 default_scope = ["--workspace"]

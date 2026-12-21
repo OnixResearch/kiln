@@ -708,6 +708,8 @@ dependencies = [
  "artifact-auth-core",
  "artifact-auth-ed25519",
  "blake3",
+ "content-identity-core 0.1.0 (git+https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git?rev=17a083188d360e09d0eb03b170b72a27a0977d88)",
+ "ed25519-dalek 2.2.0",
  "iddqd",
  "kiln-ci-core",
  "kiln-types",
@@ -4074,6 +4076,7 @@ dependencies = [
  "blake3",
  "bounded-exec",
  "bounded-exec-core",
+ "cairn-gate-contract",
  "fs2",
  "git2",
  "kiln-adapter-animus",
@@ -4152,6 +4155,7 @@ dependencies = [
  "bounded-exec",
  "bounded-observability-core",
  "bounded-observability-identity",
+ "cairn-core",
  "durable-file-publication",
  "ed25519-dalek 2.2.0",
  "getrandom 0.3.4",
@@ -4504,6 +4508,7 @@ name = "kiln-review-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "cairn-gate-contract",
  "kiln-ci-core",
  "kiln-types",
  "serde",
@@ -4516,6 +4521,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
+ "cairn-gate-contract",
  "ed25519-dalek 2.2.0",
  "fs2",
  "getrandom 0.3.4",

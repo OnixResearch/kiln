@@ -1315,12 +1315,12 @@ fn read_repo_file(relative: &str) -> Result<String, String> {
 fn load_live_policy_and_schema() -> Result<(JsonValue, JsonValue, VendoredPolicySchema), String> {
     let kiln_policy_text = read_repo_file("cairn-policy/generated/cairn-policy.json")?;
     let vendored_policy_text =
-        read_repo_file("vendor/cairn-verifier/cairn-policy/generated/cairn-policy.json")?;
+        read_repo_file("vendor/cairn/cairn-policy/generated/cairn-policy.json")?;
     let schema_compat_rs = read_repo_file(
-        "vendor/cairn-verifier/crates/cairn-core/src/verified/policy/schema_compatibility.rs",
+        "vendor/cairn/crates/cairn-core/src/verified/policy/schema_compatibility.rs",
     )?;
     let workflow_model_rs = read_repo_file(
-        "vendor/cairn-verifier/crates/cairn-core/src/verified/generated_agent_workflow/model.rs",
+        "vendor/cairn/crates/cairn-core/src/verified/generated_agent_workflow/model.rs",
     )?;
 
     let kiln_policy = parse_json(&kiln_policy_text)?;
@@ -1437,7 +1437,15 @@ fn load_repo_changes() -> Result<(Vec<ChangePackageSnapshot>, BTreeSet<String>),
 #[test]
 fn cairn_pin_revisions_are_aligned_across_repo() -> Result<(), String> {
     let cairn_source = parse_json(&read_repo_file("vendor/cairn.source.json")?)?;
-    let verifier_source = parse_json(&read_repo_file("vendor/cairn-verifier.source.json")?)?;
+    if repo_root().join("vendor/cairn-verifier").exists()
+        || repo_root()
+            .join("vendor/cairn-verifier.source.json")
+            .exists()
+    {
+        return Err(String::from(
+            "dual Cairn vendor split resurrected: vendor/cairn-verifier* must remain collapsed into unified vendor/cairn",
+        ));
+    }
     let provenance = read_repo_file("cairn-policy/PROVENANCE.md")?;
     let import_script = read_repo_file("scripts/import-cairn-policy.nu")?;
     let flake_nix = read_repo_file("flake.nix")?;
@@ -1447,17 +1455,7 @@ fn cairn_pin_revisions_are_aligned_across_repo() -> Result<(), String> {
         .and_then(|obj| obj.get("source_commit"))
         .and_then(JsonValue::as_str)
         .ok_or_else(|| String::from("vendor/cairn.source.json missing source_commit"))?;
-    let verifier_commit = verifier_source
-        .as_object()
-        .and_then(|obj| obj.get("source_commit"))
-        .and_then(JsonValue::as_str)
-        .ok_or_else(|| String::from("vendor/cairn-verifier.source.json missing source_commit"))?;
 
-    if cairn_commit != verifier_commit {
-        return Err(format!(
-            "vendor pin drift: vendor/cairn.source.json={cairn_commit} != vendor/cairn-verifier.source.json={verifier_commit}"
-        ));
-    }
     if !provenance.contains(cairn_commit) {
         return Err(format!(
             "cairn-policy/PROVENANCE.md does not record pinned revision {cairn_commit}"

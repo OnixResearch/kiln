@@ -563,10 +563,6 @@ const PINNED_VENDOR_CARGO_LOCKS: &[(&str, &str)] = &[
         "d9d91cf0ddfe3605746971992dde9e7cd0658f7044322dfa0a5b57c1947e9f04",
     ),
     (
-        "vendor/cairn-verifier/Cargo.lock",
-        "3ba1c69d454aff77784c9e64b562d54d50794cb801709fe9d5dc0153b18b178d",
-    ),
-    (
         "vendor/heartwood-canonical/Cargo.lock",
         "1e291fa5c6f282e6249eacaeb5092d6ad0a33be330668563ae75df129bdd8aa5",
     ),
@@ -2309,7 +2305,7 @@ fn validate_vendor_amputation_manifests(
         let trimmed = line.split('#').next().unwrap_or("").trim();
         if trimmed.starts_with("kiln-core") && trimmed.contains("OnixResearch/kiln") {
             violations.push(String::from(
-                "vendor/cairn-verifier/Cargo.toml must not pin duplicate git kiln-core",
+                "vendor/cairn/Cargo.toml must not pin duplicate git kiln-core",
             ));
         }
     }
@@ -2349,8 +2345,8 @@ fn amputated_vendor_trees_and_duplicate_kiln_core_patch_absent() -> Result<(), S
 
     let root_cargo = fs::read_to_string(root.join("Cargo.toml"))
         .map_err(|err| format!("failed to read Cargo.toml: {err}"))?;
-    let cairn_verifier_cargo = fs::read_to_string(root.join("vendor/cairn-verifier/Cargo.toml"))
-        .map_err(|err| format!("failed to read vendor/cairn-verifier/Cargo.toml: {err}"))?;
+    let cairn_verifier_cargo = fs::read_to_string(root.join("vendor/cairn/Cargo.toml"))
+        .map_err(|err| format!("failed to read vendor/cairn/Cargo.toml: {err}"))?;
     let ucan_cargo = fs::read_to_string(root.join("vendor/ucan/Cargo.toml"))
         .map_err(|err| format!("failed to read vendor/ucan/Cargo.toml: {err}"))?;
 

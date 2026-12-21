@@ -11,6 +11,7 @@ base64.workspace = true
 blake3.workspace = true
 bounded-exec.workspace = true
 bounded-exec-core.workspace = true
+cairn-gate-contract.workspace = true
 fs2.workspace = true
 git2.workspace = true
 kiln-adapter-animus.workspace = true

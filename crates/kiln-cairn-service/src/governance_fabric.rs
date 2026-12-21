@@ -12,6 +12,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+pub use cairn_gate_contract::governance_fabric::{
+    ConcurrentFootprintVerdictV1, ConsistencyRefinementVerdictV1, FloatingCairnSyncTipV1,
+    PinnedWasmCairnPackV1, ProofCheckerKindV1, RefinementProofBindingV1, ReplayTrainOrderingEdgeV1,
+    ScopedClaimArchivePackV1,
+};
 use kiln_adapter_cairn::governance_fabric::{
     CommutativeSyncVerdict, PinnedWasmCairnPackSpec, is_locked_b3_cairn_pack,
 };
@@ -71,10 +76,16 @@ impl fmt::Display for GovernanceFabricError {
                 write!(f, "identifier '{field}' is empty, oversized, or invalid")
             }
             Self::InvalidDigest { field } => {
-                write!(f, "field '{field}' must be a canonical lowercase 64-hex BLAKE3 digest")
+                write!(
+                    f,
+                    "field '{field}' must be a canonical lowercase 64-hex BLAKE3 digest"
+                )
             }
             Self::DuplicateChangeId { change_id } => {
-                write!(f, "duplicate change_id '{change_id}' in concurrent footprints batch")
+                write!(
+                    f,
+                    "duplicate change_id '{change_id}' in concurrent footprints batch"
+                )
             }
             Self::BoundExceeded {
                 collection,
@@ -82,7 +93,10 @@ impl fmt::Display for GovernanceFabricError {
                 max,
             } => write!(f, "{collection} length {count} exceeds bound {max}"),
             Self::EmptyFootprints => {
-                write!(f, "at least one change footprint is required for non-interference check")
+                write!(
+                    f,
+                    "at least one change footprint is required for non-interference check"
+                )
             }
         }
     }

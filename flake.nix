@@ -25,7 +25,7 @@
     };
     nix-eval-jobs.url = "github:NixOS/nix-eval-jobs/a0cd02231c58974a6b5aaa3712069b071047162e";
     cairn = {
-      url = "github:OnixResearch/cairn/317d3ff648f01a5ea1572e6126f4dd71bc7afa99";
+      url = "github:OnixResearch/cairn/ea31209158db4774216f438bc876a8aeefb26009";
     };
     bombadil = {
       url = "github:antithesishq/bombadil/832faf4d953e2c56d1d901aca1bb2c3c3170221d";

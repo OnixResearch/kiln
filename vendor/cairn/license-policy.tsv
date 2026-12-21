@@ -1,9 +1,12 @@
 # kind	path	expected value or marker
 workspace-package-set	Cargo.toml	strict
 package	crates/cairn-core/Cargo.toml	MIT OR Apache-2.0
+package	crates/cairn-advisory/Cargo.toml	MIT OR Apache-2.0
+package	crates/cairn-tui/Cargo.toml	AGPL-3.0-or-later
 package	crates/cairn-cli/Cargo.toml	AGPL-3.0-or-later
 package	crates/cairn-gate-contract/Cargo.toml	MIT OR Apache-2.0
 package	crates/cairn-radicle-cob/Cargo.toml	MIT OR Apache-2.0
+package	crates/cairn-sim/Cargo.toml	MIT OR Apache-2.0
 artifact	LICENSES/MIT.txt	MIT License
 artifact	LICENSES/Apache-2.0.txt	Apache License
 artifact	LICENSES/AGPL-3.0-or-later.txt	GNU AFFERO GENERAL PUBLIC LICENSE

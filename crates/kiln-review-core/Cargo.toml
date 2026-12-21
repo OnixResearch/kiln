@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 blake3 = { version = "1.8.2", default-features = false }
+cairn-gate-contract.workspace = true
 kiln-ci-core.workspace = true
 kiln-types.workspace = true
 serde = { workspace = true, default-features = false, features = ["alloc", "derive"] }

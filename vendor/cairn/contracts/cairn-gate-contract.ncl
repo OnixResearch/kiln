@@ -55,10 +55,7 @@ let DiagnosticSeverity = std.contract.from_predicate (fun value =>
   value == "error" || value == "warning" || value == "info"
 ) in
 
-let Nullable = fun Contract =>
-  std.contract.custom (fun label value =>
-    if value == null then 'Ok value else std.contract.check Contract label value
-  )
+let Nullable = (import "./vein_shared.ncl").Nullable
 in
 
 let ToolCohort = {

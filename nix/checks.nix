@@ -528,7 +528,7 @@ eachSystem (
     # executable cohort stays at 15f00875, so its wire fixtures and
     # contract must remain byte-identical in the newer import.
     cairn-gate-cohort = pkgs.runCommand "kiln-cairn-gate-cohort" { } ''
-      test '${cairnGateRevision}' = '317d3ff648f01a5ea1572e6126f4dd71bc7afa99'
+      test '${cairnGateRevision}' = 'ea31209158db4774216f438bc876a8aeefb26009'
       test '${cairn.rev}' = '${cairnGateRevision}'
       cmp ${cairnGateSource}/fixtures/cairn-gate-contract/producer/fixtures-v1.json \
         ${self}/fixtures/cairn/gate-contract/15f00875562025e7ea7e0d1f4af24d1a2e2ac06f/producer-fixtures-v1.json

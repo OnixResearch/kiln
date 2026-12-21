@@ -11,137 +11,22 @@ use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+pub use cairn_gate_contract::recipe_verification::{
+    CANONICAL_BLAKE3_HEX_LENGTH, FodProvenanceBinding, OctetCheckBundleBinding,
+    RECIPE_VERIFICATION_ATTESTATION_DOMAIN_V1, RECIPE_VERIFICATION_RECEIPT_SCHEMA_V1,
+    REVIEW_SURFACE_PARTITION_DOMAIN_V1, RecipeDerivationMode, RecipeVerificationReceiptV1,
+    ReviewSurfacePartition, ReviewSurfaceSummary, compute_recipe_attestation_digest,
+    is_canonical_blake3_hex,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::change_review::ChecklistItem;
 
-/// Schema version for `cairn verify-recipe` verification receipts.
-pub const RECIPE_VERIFICATION_RECEIPT_SCHEMA_V1: &str = "cairn.recipe-verification-receipt.v1";
-
-/// Domain-separation prefix for deterministic receipt attestation digests.
-pub const RECIPE_VERIFICATION_ATTESTATION_DOMAIN_V1: &str =
-    "cairn.recipe-verification-receipt.attestation.v1";
-
-/// Domain-separation prefix for deterministic review-surface partition digests.
-pub const REVIEW_SURFACE_PARTITION_DOMAIN_V1: &str = "cairn.review-surface-partition.v1";
-
 /// Domain-separation prefix for deterministic Kiln recipe-verification gate digests.
 pub const RECIPE_VERIFICATION_GATE_DOMAIN_V1: &str = "kiln.review.recipe-verification-gate.v1";
 
-/// Exact length of a canonical lowercase hexadecimal BLAKE3-256 digest.
-pub const CANONICAL_BLAKE3_HEX_LENGTH: usize = 64;
-
 const ASCII_CONTROL_END_EXCLUSIVE: u8 = 32;
 const ASCII_DELETE: u8 = 127;
-
-/// Returns `true` iff `value` is a canonical 64-character lowercase hexadecimal BLAKE3 digest.
-#[must_use]
-pub fn is_canonical_blake3_hex(value: &str) -> bool {
-    kiln_types::is_hex64(value)
-}
-
-/// Derivation mode declared for a commit in a Cairn change range.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RecipeDerivationMode {
-    HermeticRecipe,
-    PijulResidual,
-    FodInference,
-}
-
-impl RecipeDerivationMode {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::HermeticRecipe => "hermetic_recipe",
-            Self::PijulResidual => "pijul_residual",
-            Self::FodInference => "fod_inference",
-        }
-    }
-}
-
-/// Review surface partition assigned to a verified commit derivation.
-// r[impl derive.cairn.review_partition]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewSurfacePartition {
-    /// Clean sandbox replay matched the committed tree; eligible for manual diff bypass.
-    VerifiedDerived,
-    /// Hand-edited residual delta; mandatory manual review.
-    IrreducibleDelta,
-    /// Fixed-output inference boundary; mandatory FOD provenance review.
-    FodPinnedBoundary,
-}
-
-impl ReviewSurfacePartition {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::VerifiedDerived => "verified_derived",
-            Self::IrreducibleDelta => "irreducible_delta",
-            Self::FodPinnedBoundary => "fod_pinned_boundary",
-        }
-    }
-
-    #[must_use]
-    pub const fn requires_manual_review(self) -> bool {
-        match self {
-            Self::VerifiedDerived => false,
-            Self::IrreducibleDelta | Self::FodPinnedBoundary => true,
-        }
-    }
-}
-
-/// Pinned fixed-output derivation (FOD) provenance required for `FodInference` commits.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FodProvenanceBinding {
-    pub expected_tree_id: String,
-    pub prompt_digest: String,
-    pub model_weights_blake3: String,
-    pub seed: u64,
-}
-
-/// BLAKE3-pinned checked-Rust Octet evidence bound to a receipt or change tip.
-// r[impl derive.cairn.octet_binding]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OctetCheckBundleBinding {
-    pub bundle_digest: String,
-    pub passed_checks: Vec<String>,
-    pub failed_checks: Vec<String>,
-}
-
-/// Canonical `cairn.recipe-verification-receipt.v1` wire receipt.
-// r[impl derive.cairn.verify_recipe]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RecipeVerificationReceiptV1 {
-    pub schema_version: String,
-    pub drv_id: String,
-    pub mode: RecipeDerivationMode,
-    pub claimed_tree_id: String,
-    pub replayed_tree_id: String,
-    pub recipe_digest: String,
-    pub tool_closure_digest: String,
-    pub review_partition: ReviewSurfacePartition,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fod_provenance: Option<FodProvenanceBinding>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub octet_bundle: Option<OctetCheckBundleBinding>,
-    pub attestation_digest: String,
-}
-
-/// Deterministic partition summary over a validated change range of receipts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReviewSurfaceSummary {
-    pub verified_mechanical_drvs: Vec<String>,
-    pub residual_review_drvs: Vec<String>,
-    pub fod_inference_drvs: Vec<String>,
-    pub manual_review_required: bool,
-    pub surface_digest: String,
-}
 
 /// Fail-closed validation and ingestion errors for recipe verification receipts.
 // r[impl derive.cairn.tamper_fail_closed]
@@ -504,56 +389,6 @@ pub fn validate_octet_check_bundle(
     Ok(())
 }
 
-/// Computes the deterministic domain-separated BLAKE3 attestation digest for a receipt.
-///
-/// Uses the exact same framing as `OnixResearch/cairn` (`cairn-gate-contract` and `cairn-core`).
-#[must_use]
-pub fn compute_recipe_attestation_digest(receipt: &RecipeVerificationReceiptV1) -> String {
-    let mut hasher = blake3::Hasher::new();
-    update_len_prefixed_str(&mut hasher, RECIPE_VERIFICATION_ATTESTATION_DOMAIN_V1);
-    update_len_prefixed_str(&mut hasher, &receipt.schema_version);
-    update_len_prefixed_str(&mut hasher, &receipt.drv_id);
-    update_len_prefixed_str(&mut hasher, receipt.mode.as_str());
-    update_len_prefixed_str(&mut hasher, &receipt.claimed_tree_id);
-    update_len_prefixed_str(&mut hasher, &receipt.replayed_tree_id);
-    update_len_prefixed_str(&mut hasher, &receipt.recipe_digest);
-    update_len_prefixed_str(&mut hasher, &receipt.tool_closure_digest);
-    update_len_prefixed_str(&mut hasher, receipt.review_partition.as_str());
-
-    match &receipt.fod_provenance {
-        None => {
-            hasher.update(&[0_u8]);
-        }
-        Some(fod) => {
-            hasher.update(&[1_u8]);
-            update_len_prefixed_str(&mut hasher, &fod.expected_tree_id);
-            update_len_prefixed_str(&mut hasher, &fod.prompt_digest);
-            update_len_prefixed_str(&mut hasher, &fod.model_weights_blake3);
-            hasher.update(&fod.seed.to_le_bytes());
-        }
-    }
-
-    match &receipt.octet_bundle {
-        None => {
-            hasher.update(&[0_u8]);
-        }
-        Some(bundle) => {
-            hasher.update(&[1_u8]);
-            update_len_prefixed_str(&mut hasher, &bundle.bundle_digest);
-            update_len_u64(&mut hasher, bundle.passed_checks.len());
-            for check in &bundle.passed_checks {
-                update_len_prefixed_str(&mut hasher, check);
-            }
-            update_len_u64(&mut hasher, bundle.failed_checks.len());
-            for check in &bundle.failed_checks {
-                update_len_prefixed_str(&mut hasher, check);
-            }
-        }
-    }
-
-    String::from(hasher.finalize().to_hex().as_str())
-}
-
 /// Validates a `cairn.recipe-verification-receipt.v1` receipt fail-closed.
 // r[impl derive.cairn.verify_recipe]
 // r[impl derive.cairn.tamper_fail_closed]
@@ -678,8 +513,7 @@ pub fn partition_review_surface(
         }
     }
 
-    let manual_review_required =
-        !residual_review_drvs.is_empty() || !fod_inference_drvs.is_empty();
+    let manual_review_required = !residual_review_drvs.is_empty() || !fod_inference_drvs.is_empty();
     let surface_digest = compute_surface_digest(
         &verified_mechanical_drvs,
         &residual_review_drvs,

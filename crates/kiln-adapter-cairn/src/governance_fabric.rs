@@ -11,16 +11,24 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+pub use cairn_gate_contract::governance_fabric::{
+    AnnotationDriftStatus, AnnotationDriftVerdictV1, ArchiveChunkRefV1, ArchivedScopedClaimEntryV1,
+    CairnInvocationSourceV1, ConcurrentFootprintVerdictV1, ConsistencyQueryResultV1,
+    ConsistencyRefinementVerdictV1, EvidenceTransferDecision, FloatingCairnSyncTipV1,
+    GovernanceFabricContractError, PinnedWasmCairnPackV1, ProofCheckerKindV1, QualAnnotationKindV1,
+    QualSpanDriftEntryV1, RefinementProofBindingV1, ReplayTrainOrderingEdgeV1,
+    RevisionEvidenceTransferV1, ScopedClaimArchivePackV1, TransferredReceiptKind,
+    TransferredReceiptRef, WASM_CAIRN_INTERFACE_V1, is_pinned_blake3_ref,
+};
 use kiln_ci_core::evidence_transfer::{
-    ReplayEvidenceTransferRequest, ReplayEvidenceTransferVerdict,
-    evaluate_replay_evidence_transfer,
+    ReplayEvidenceTransferRequest, ReplayEvidenceTransferVerdict, evaluate_replay_evidence_transfer,
 };
 use serde::{Deserialize, Serialize};
 
 /// Canonical schema version for repo-pinned WASM Cairn Operation Packs.
 pub const WASM_CAIRN_PACK_SCHEMA: &str = "cairn.wasm-operation-pack.v1";
-/// Canonical WIT interface for zero-syscall WASM Cairn Operation Packs.
-pub const WASM_CAIRN_INTERFACE: &str = "lattice:operation-pack/operation@1.0.0";
+/// Canonical WIT interface for zero-syscall WASM Cairn Operation Packs (imported from `cairn-gate-contract`).
+pub const WASM_CAIRN_INTERFACE: &str = WASM_CAIRN_INTERFACE_V1;
 /// Canonical schema version for commutative floating-tip `cairn sync` derivations.
 pub const FLOATING_SYNC_SCHEMA: &str = "cairn.floating-tip-sync.v1";
 /// Domain tag separating commutative `.cairn/specs/` floating-tip digests.
@@ -28,7 +36,7 @@ pub const FLOATING_SPECS_DIGEST_DOMAIN: &str = "cairn.floating-tip-sync.specs.v1
 /// Domain tag separating commutative sync verification proofs.
 pub const FLOATING_SYNC_PROOF_DOMAIN: &str = "cairn.floating-tip-sync.proof.v1";
 /// Required prefix for locked BLAKE3 WASM Cairn pack references.
-pub const LOCKED_B3_PREFIX: &str = "b3:";
+pub const LOCKED_B3_PREFIX: &str = cairn_gate_contract::BLAKE3_PREFIX;
 /// Maximum number of floating spec fragments aggregated in one `cairn sync`.
 pub const MAX_FLOATING_SPEC_FRAGMENTS: usize = 2048;
 /// Maximum UTF-8 byte length of repo/change/spec identifiers.
@@ -37,9 +45,7 @@ pub const MAX_CAIRN_GOV_ID_BYTES: usize = 256;
 /// Returns `true` iff `value` is a locked `b3:<64 lowercase hex>` digest ref.
 #[must_use]
 pub fn is_locked_b3_cairn_pack(value: &str) -> bool {
-    value
-        .strip_prefix(LOCKED_B3_PREFIX)
-        .is_some_and(kiln_types::is_hex64)
+    is_pinned_blake3_ref(value)
 }
 
 /// Fail-closed validation errors for Wave 5 Cairn governance adapter checks.
@@ -101,14 +107,20 @@ impl fmt::Display for CairnGovernanceError {
                 "Cairn pack ref '{pack_ref}' is not a locked b3:<64 lowercase hex> WASM pack"
             ),
             Self::AmbientFallbackForbidden => {
-                write!(f, "ambient $PATH cairn binary fallback is strictly forbidden")
+                write!(
+                    f,
+                    "ambient $PATH cairn binary fallback is strictly forbidden"
+                )
             }
             Self::AmbientHostImportForbidden { import_name } => write!(
                 f,
                 "ambient host import '{import_name}' is forbidden in pinned WASM Cairn packs"
             ),
             Self::InvalidDigest { field } => {
-                write!(f, "field '{field}' must be a canonical lowercase 64-hex BLAKE3 digest")
+                write!(
+                    f,
+                    "field '{field}' must be a canonical lowercase 64-hex BLAKE3 digest"
+                )
             }
             Self::InvalidIdentifier { field } => {
                 write!(f, "field '{field}' is empty, oversized, or invalid")

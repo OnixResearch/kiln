@@ -8,6 +8,7 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
 
 extern crate alloc;
 
@@ -17,13 +18,17 @@ extern crate alloc;
 // r[verify cairn.gate_interchange.boundary.scenario.scope]
 mod admission;
 mod binding;
+pub mod governance_fabric;
 mod model;
 mod primitive;
+pub mod recipe_verification;
 
 pub use admission::{build_result, validate_diagnostic, validate_request, validate_result};
 pub use binding::{request_identity, result_identity};
+pub use governance_fabric::*;
 pub use model::*;
 pub use primitive::*;
+pub use recipe_verification::*;
 
 #[cfg(test)]
 mod tests;

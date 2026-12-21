@@ -8,12 +8,8 @@ const PINS = {
     archive_blake3: "65c2190700bf8a5e6760116267935b151082be97ed2b0a2b62036e4917c0392d"
   }
   "cairn": {
-    source_commit: "317d3ff648f01a5ea1572e6126f4dd71bc7afa99"
-    archive_blake3: "f966f2a01a209a0d16954c4976eae0710076281d7bbb52ddfb8f63072fe51860"
-  }
-  "cairn-verifier": {
-    source_commit: "317d3ff648f01a5ea1572e6126f4dd71bc7afa99"
-    archive_blake3: "445f6e2919e65eef63db85d63e4c52e2a053ec2f86442856756c89ed08b6bf9a"
+    source_commit: "ea31209158db4774216f438bc876a8aeefb26009"
+    archive_blake3: "5845b6a96616933b20babae48184da47dbfc24c360d829eedc9045e516cc4b8c"
   }
   "cairn-kiln-core": {
     source_commit: "5d99f4e9bb954743443e340baece31256b4c53f1"

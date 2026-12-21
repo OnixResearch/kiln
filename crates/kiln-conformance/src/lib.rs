@@ -189,16 +189,31 @@ fn audit_application_contracts_at(
                 path.file_name().and_then(|value| value.to_str()) == Some("Cargo.toml");
             if is_rs || is_cargo_toml {
                 let text = fs::read_to_string(path)?;
-                let is_provider_runtime_helpers = path
+                let rel_normalized = path
                     .strip_prefix(root)
                     .ok()
                     .and_then(|rel| rel.to_str())
-                    .is_some_and(|rel| {
-                        rel.replace('\\', "/") == "crates/kiln-provider-api/src/runtime_helpers.rs"
-                    });
+                    .map(|rel| rel.replace('\\', "/"));
+                let is_provider_runtime_helpers = rel_normalized.as_deref()
+                    == Some("crates/kiln-provider-api/src/runtime_helpers.rs");
+                // `cairn-gate-contract` is a pure no_std wire-contract crate; allow
+                // `kiln-review-core::recipe_verification` to re-export its canonical
+                // Wave 1 types for compile-time schema parity without duplicating structs.
+                let is_review_core_recipe_contract = matches!(
+                    rel_normalized.as_deref(),
+                    Some(
+                        "crates/kiln-review-core/Cargo.toml"
+                            | "crates/kiln-review-core/src/recipe_verification.rs"
+                    )
+                );
                 findings.extend(audit_text(path, &text).into_iter().filter(|finding| {
                     !(is_provider_runtime_helpers
                         && matches!(finding.token, "std::fs" | "bounded_exec::" | "nix_store::"))
+                        && !(is_review_core_recipe_contract
+                            && matches!(
+                                finding.token,
+                                "cairn-gate-contract =" | "cairn_gate_contract::"
+                            ))
                 }));
             }
             Ok(())

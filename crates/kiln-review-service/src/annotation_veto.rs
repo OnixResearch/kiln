@@ -11,6 +11,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+pub use cairn_gate_contract::governance_fabric::AnnotationDriftStatus;
 use kiln_review_core::recipe_verification::ReviewSurfacePartition;
 use serde::{Deserialize, Serialize};
 
@@ -22,28 +23,6 @@ pub const QUAL_VETO_DECISION_DOMAIN: &str = "kiln.review.qual-annotation-veto.de
 pub const MAX_QUAL_CONCERNS: usize = 1024;
 /// Maximum UTF-8 byte length for identifiers and concern summaries.
 pub const MAX_REVIEW_FIELD_BYTES: usize = 512;
-
-/// `.qual` annotation drift classification emitted by Wave 5 governance checks.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AnnotationDriftStatus {
-    /// No unresolved blocking `.qual` concern intersects the candidate's semantic delta.
-    Clean,
-    /// One or more unresolved blocking `.qual` concerns intersect the candidate's
-    /// semantic delta; overrides `REVIEW_CLASS=verified_derived` and suspends Approval.
-    DriftVeto,
-}
-
-impl AnnotationDriftStatus {
-    /// Exact environment/gate signal string consumed by Lattice `Condition` nodes.
-    #[must_use]
-    pub const fn as_signal_str(self) -> &'static str {
-        match self {
-            Self::Clean => "ANNOTATION_DRIFT=CLEAN",
-            Self::DriftVeto => "ANNOTATION_DRIFT=DRIFT_VETO",
-        }
-    }
-}
 
 /// Review surface class for Wave 4 conditional Approval bypass routing.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -176,13 +155,19 @@ impl fmt::Display for AnnotationVetoError {
                 write!(f, "field '{field}' is empty, oversized, or invalid")
             }
             Self::InvalidDigest { field } => {
-                write!(f, "field '{field}' must be a canonical lowercase 64-hex BLAKE3 digest")
+                write!(
+                    f,
+                    "field '{field}' must be a canonical lowercase 64-hex BLAKE3 digest"
+                )
             }
             Self::TooManyConcerns { count, max } => {
                 write!(f, "qual concern count {count} exceeds bound {max}")
             }
             Self::SelfApprovalPolicyWeakened => {
-                write!(f, "prohibit_self_approval must be true on Wave 4 Approval checkpoints")
+                write!(
+                    f,
+                    "prohibit_self_approval must be true on Wave 4 Approval checkpoints"
+                )
             }
             Self::SelfApprovalProhibited { actor } => write!(
                 f,
@@ -309,9 +294,8 @@ pub fn evaluate_qual_annotation_veto(
         AnnotationDriftStatus::DriftVeto
     };
 
-    let requires_approval =
-        annotation_drift == AnnotationDriftStatus::DriftVeto
-            || delta.review_class != ReviewClass::VerifiedDerived;
+    let requires_approval = annotation_drift == AnnotationDriftStatus::DriftVeto
+        || delta.review_class != ReviewClass::VerifiedDerived;
 
     // Even if fast path would apply, validate any supplied approver actor against
     // self-approval so no caller can smuggle a self-approval record.
@@ -482,7 +466,7 @@ fn compute_decision_digest(
         &delta.artifact_digest,
         &approval.gate_id,
         &approval.proposer_actor,
-        drift.as_signal_str(),
+        drift.as_gate_flag(),
     ] {
         kiln_ci_core::preview::update_len_prefixed_le(&mut hasher, field.as_bytes());
     }
@@ -553,7 +537,7 @@ mod tests {
                 assert_eq!(review_class, ReviewClass::VerifiedDerived);
                 assert_eq!(annotation_drift, AnnotationDriftStatus::DriftVeto);
                 assert_eq!(
-                    annotation_drift.as_signal_str(),
+                    annotation_drift.as_gate_flag(),
                     "ANNOTATION_DRIFT=DRIFT_VETO"
                 );
                 assert_eq!(reason, ApprovalSuspendReason::AnnotationDriftVetoOverride);
@@ -665,7 +649,8 @@ mod tests {
             },
         ];
 
-        let fast = evaluate_qual_annotation_veto(&delta, &non_blocking_concerns, &default_approval());
+        let fast =
+            evaluate_qual_annotation_veto(&delta, &non_blocking_concerns, &default_approval());
         assert!(fast.allows_fast_path_bypass());
         assert!(matches!(
             fast,

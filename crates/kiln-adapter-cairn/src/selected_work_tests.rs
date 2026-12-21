@@ -28,9 +28,9 @@ use kiln_provider_api::PortResult;
 use super::*;
 
 const SHIPPED_DEFAULT: &str =
-    include_str!("../../../vendor/cairn-verifier/cairn-policy/generated/cairn-policy.json");
+    include_str!("../../../vendor/cairn/cairn-policy/generated/cairn-policy.json");
 const SHIPPED_OBLIGATIONS: &str =
-    include_str!("../../../vendor/cairn-verifier/cairn-policy/generated/workflow-obligations.json");
+    include_str!("../../../vendor/cairn/cairn-policy/generated/workflow-obligations.json");
 const FIXTURE_DIRECTORY: &str = "../../fixtures/cairn/selected-work";
 const UPDATE_FIXTURES: &str = "KILN_UPDATE_SELECTED_WORK_FIXTURES";
 const SELECTED_ALTERNATIVE: (&str, &str) = ("verify.traceability", "receipt-chain");
@@ -418,10 +418,12 @@ fn native_snapshot_admits_with_exact_identities_and_typed_facts() {
     // r[verify kiln.selected_work.references.scenario.distinct]
     let references = admitted.references();
     assert_eq!(references.len(), 2);
-    assert!(references.iter().any(|reference| reference.kind
-        == kiln_impl_core::selected_work::ReferenceKind::Requirement));
-    assert!(references.iter().any(|reference| reference.kind
-        == kiln_impl_core::selected_work::ReferenceKind::Acceptance));
+    assert!(references.iter().any(
+        |reference| reference.kind == kiln_impl_core::selected_work::ReferenceKind::Requirement
+    ));
+    assert!(references.iter().any(
+        |reference| reference.kind == kiln_impl_core::selected_work::ReferenceKind::Acceptance
+    ));
     let plan = admitted.plan().unwrap_or_else(|| unreachable!());
     assert_eq!(plan.definition_id, "verify");
     assert_eq!(

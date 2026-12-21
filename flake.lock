@@ -90,17 +90,17 @@
         "octet": "octet"
       },
       "locked": {
-        "lastModified": 1795423044,
-        "narHash": "sha256-8NcPYYKMZsOV86rxpQ5Wk61rKbCPBA9ZtbYE3pG1SqA=",
+        "lastModified": 1797879148,
+        "narHash": "sha256-oblfZaXqwHF/q8+MPZuz4P0i23r8W6VoCzDNvKXm0vE=",
         "owner": "OnixResearch",
         "repo": "cairn",
-        "rev": "317d3ff648f01a5ea1572e6126f4dd71bc7afa99",
+        "rev": "ea31209158db4774216f438bc876a8aeefb26009",
         "type": "github"
       },
       "original": {
         "owner": "OnixResearch",
         "repo": "cairn",
-        "rev": "317d3ff648f01a5ea1572e6126f4dd71bc7afa99",
+        "rev": "ea31209158db4774216f438bc876a8aeefb26009",
         "type": "github"
       }
     },
