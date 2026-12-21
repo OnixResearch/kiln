@@ -2,6 +2,7 @@
 
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -453,11 +454,96 @@ pub fn resolve_path_lossy(path: &Path) -> PathBuf {
 /// Last-resort coordinator base URL when no explicit flag, `KILN_URL`,
 /// `KILN_FLEET_SERVER`, `KILN_FLEET_URL`, or fabric `hosts.toml` is configured.
 pub const FALLBACK_KILN_COORDINATOR_URL: &str = "http://127.0.0.1:8095";
+/// Maximum allowed byte size for coordinator discovery files (`hosts.toml`,
+/// `/etc/kiln/coordinator-url`).
+pub const MAX_COORDINATOR_CONFIG_BYTES: usize = 65_536;
 const SYSTEM_COORDINATOR_URL_PATH: &str = "/etc/kiln/coordinator-url";
+
+/// Read a bounded regular config file without following symlinks or reading
+/// unbounded data from special files.
+#[must_use]
+pub fn read_bounded_regular_config(path: &Path, max_bytes: usize) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let cap = u64::try_from(max_bytes).ok()?.saturating_add(1);
+    let mut buf = Vec::new();
+    file.take(cap).read_to_end(&mut buf).ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn is_valid_http_authority(authority: &str) -> bool {
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((host, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return false;
+        }
+        if tail.is_empty() {
+            return true;
+        }
+        let Some(port_str) = tail.strip_prefix(':') else {
+            return false;
+        };
+        return !port_str.is_empty()
+            && port_str.bytes().all(|b| b.is_ascii_digit())
+            && port_str.parse::<u16>().is_ok_and(|p| p > 0);
+    }
+    let (host, port_opt) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return false;
+    }
+    if let Some(port_str) = port_opt {
+        return !port_str.is_empty()
+            && port_str.bytes().all(|b| b.is_ascii_digit())
+            && port_str.parse::<u16>().is_ok_and(|p| p > 0);
+    }
+    true
+}
 
 fn is_http_url(candidate: &str) -> bool {
     let trimmed = candidate.trim();
-    !trimmed.is_empty() && (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    is_valid_http_authority(authority)
 }
 
 /// Normalize a Kiln base URL or endpoint URL to end with `suffix` (e.g. `"/v1/claims"`).
@@ -616,7 +702,7 @@ pub fn resolve_kiln_coordinator_url(cli_override: Option<&str>) -> String {
     resolve_kiln_coordinator_url_with(
         cli_override,
         |key| env::var(key).ok(),
-        |path| fs::read_to_string(path).ok(),
+        |path| read_bounded_regular_config(path, MAX_COORDINATOR_CONFIG_BYTES),
     )
 }
 
@@ -626,7 +712,7 @@ pub fn resolve_kiln_claims_url(cli_override: Option<&str>) -> String {
     resolve_kiln_claims_url_with(
         cli_override,
         |key| env::var(key).ok(),
-        |path| fs::read_to_string(path).ok(),
+        |path| read_bounded_regular_config(path, MAX_COORDINATOR_CONFIG_BYTES),
     )
 }
 
@@ -677,6 +763,81 @@ url = "http://100.110.43.11:8095"
             ),
             "http://100.110.43.99:9000/v1/claims"
         );
+    }
+
+    #[test]
+    fn http_url_validator_rejects_malformed_control_whitespace_and_non_http_schemes() {
+        for valid in [
+            "http://100.110.43.11:8095",
+            "https://kiln.blr.dev",
+            "https://kiln.blr.dev/v1/claims",
+            "http://[::1]:8095",
+            "http://[::1]:8095/v1/claims",
+            "  http://britton-desktop.tail.ts.net:8095/  ",
+        ] {
+            assert!(is_http_url(valid), "expected valid HTTP(S) URL: {valid:?}");
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "http://",
+            "https:///",
+            "http:///",
+            "http://:8095",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:99999",
+            "http://host with space:8095",
+            "http://127.0.0.1:8095\r\nX-Injected: 1",
+            "http://127.0.0.1:8095\nfoo",
+            "http://user@127.0.0.1:8095",
+            "http://[::1",
+            "http://[]:8095",
+            "ftp://100.110.43.11:8095",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                !is_http_url(invalid),
+                "expected invalid URL to be rejected: {invalid:?}"
+            );
+        }
+
+        // Malformed KILN_URL is ignored so fabric discovery / fallback still works safely.
+        let bad_env = std::collections::BTreeMap::from([("KILN_URL", "http:///".to_owned())]);
+        assert_eq!(
+            resolve_kiln_coordinator_url_with(None, |k| bad_env.get(k).cloned(), |_| None),
+            FALLBACK_KILN_COORDINATOR_URL
+        );
+    }
+
+    #[test]
+    fn read_bounded_regular_config_rejects_oversized_directories_and_symlinks() -> Result<(), String>
+    {
+        let dir =
+            crate::ops_tools::common::test_helpers::ScopedTempDir::new("common", "bounded-cfg")?;
+        let good = dir.join("hosts.toml");
+        fs::write(&good, "default_host = \"a\"\n").map_err(|e| format!("write good: {e}"))?;
+        assert_eq!(
+            read_bounded_regular_config(&good, 64).as_deref(),
+            Some("default_host = \"a\"\n")
+        );
+
+        let oversized = dir.join("oversized.toml");
+        fs::write(&oversized, vec![b'a'; 65]).map_err(|e| format!("write oversized: {e}"))?;
+        assert_eq!(read_bounded_regular_config(&oversized, 64), None);
+
+        // Directories must be rejected.
+        assert_eq!(read_bounded_regular_config(&dir, 64), None);
+
+        // Symlinks must be rejected without following them.
+        #[cfg(unix)]
+        {
+            let link = dir.join("hosts-link.toml");
+            std::os::unix::fs::symlink(&good, &link).map_err(|e| format!("create symlink: {e}"))?;
+            assert_eq!(read_bounded_regular_config(&link, 64), None);
+        }
+        Ok(())
     }
 
     #[test]

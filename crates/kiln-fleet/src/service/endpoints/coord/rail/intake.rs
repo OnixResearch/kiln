@@ -143,24 +143,40 @@ fn apply_merge_train_enqueue(
 impl crate::gateway::core::Service {
     /// Fail-closed Cairn change validation before admitting a `change_id`-bound
     /// PR onto the merge train.
+    ///
+    /// Returns `Ok(None)` only when `repository` is not an enrolled project or
+    /// has no local checkout; fails closed on registry errors, invalid changes,
+    /// or unresolved `external_depends_on` blockers.
     fn enforce_merge_train_cairn_gate(
         &self,
         pr_number: u64,
         repository: &str,
         change_id: &str,
-    ) -> Result<(), crate::gateway::core::ReplyErr> {
-        let Ok(project) = self.projects.get(repository) else {
-            return Ok(());
+    ) -> Result<
+        Option<kiln_review_core::merge_train::CairnChangeAdmissionVerdict>,
+        crate::gateway::core::ReplyErr,
+    > {
+        let project = match self.projects.get(repository) {
+            Ok(project) => project,
+            Err(crate::projects::ProjectError::NotFound { .. }) => return Ok(None),
+            Err(err) => {
+                return Err(
+                    crate::gateway::core::diag::mappers::project_error_response(err).into(),
+                );
+            }
         };
         if project.checkout.is_none() {
-            return Ok(());
+            return Ok(None);
         }
-        let enrolled_projects = self.projects.list().unwrap_or_default();
+        let enrolled_projects = self
+            .projects
+            .list()
+            .map_err(crate::gateway::core::diag::mappers::project_error_response)?;
         let validation = crate::cairn_lifecycle::validate_change_with_projects(
             &project,
             &enrolled_projects,
             change_id,
-            None,
+            self.config.cairn_executable.as_deref(),
         )
         .map_err(|err| {
             crate::gateway::core::err_reply(
@@ -187,8 +203,8 @@ impl crate::gateway::core::Service {
             crate::gateway::core::diag::mappers::merge_train_error_response(
                 crate::merge_train::MergeTrainStoreError::Domain(err),
             )
-            .into()
-        })
+        })?;
+        Ok(Some(verdict))
     }
 
     pub(in crate::gateway) fn merge_train_status(
@@ -224,19 +240,37 @@ impl crate::gateway::core::Service {
             .unwrap_or_else(|| kiln_review_core::merge_train::DEFAULT_TARGET_BRANCH.to_owned());
         let enqueued_at_ms = parsed.enqueued_at_ms.unwrap_or(now_ms);
         let repository = parsed.repository;
-        if let Some(ref change_id) = parsed.change_id {
-            self.enforce_merge_train_cairn_gate(parsed.pr_number, &repository, change_id)?;
-        }
-        let enqueue_command = kiln_review_core::merge_train::MergeTrainCommand::Enqueue {
-            pr_number: parsed.pr_number,
-            repository: repository.clone(),
-            target_branch,
-            head_sha: parsed.head_sha,
-            change_id: parsed.change_id,
-            author: parsed.author,
-            reviewed: parsed.is_reviewed,
-            last_green_ms: parsed.last_green_ms,
-            enqueued_at_ms,
+        let cairn_verdict = match parsed.change_id.as_deref() {
+            Some(change_id) => {
+                self.enforce_merge_train_cairn_gate(parsed.pr_number, &repository, change_id)?
+            }
+            None => None,
+        };
+        let enqueue_command = if let Some(verdict) = cairn_verdict {
+            kiln_review_core::merge_train::MergeTrainCommand::EnqueueWithCairnGate {
+                pr_number: parsed.pr_number,
+                repository: repository.clone(),
+                target_branch,
+                head_sha: parsed.head_sha,
+                change_id: parsed.change_id,
+                author: parsed.author,
+                reviewed: parsed.is_reviewed,
+                last_green_ms: parsed.last_green_ms,
+                enqueued_at_ms,
+                cairn_gate_verdict: verdict,
+            }
+        } else {
+            kiln_review_core::merge_train::MergeTrainCommand::Enqueue {
+                pr_number: parsed.pr_number,
+                repository: repository.clone(),
+                target_branch,
+                head_sha: parsed.head_sha,
+                change_id: parsed.change_id,
+                author: parsed.author,
+                reviewed: parsed.is_reviewed,
+                last_green_ms: parsed.last_green_ms,
+                enqueued_at_ms,
+            }
         };
         let derivation = parsed.derivation.map(super::into_derivation_ref);
         let (status, outcome) = apply_merge_train_enqueue(
@@ -584,7 +618,54 @@ mod tests {
             bad_resp.body
         );
 
-        // 2. Valid policy-compliant Cairn change is admitted cleanly (HTTP 200).
+        // 2. Change with unresolved `external_depends_on` MUST fail closed with 409.
+        crate::cairn_lifecycle::create_change(
+            &project,
+            "blocked-mt-change",
+            "Deliver externally blocked feature",
+            Some("train"),
+            None,
+        )
+        .map_err(|err| format!("{err:?}"))?;
+        std::fs::write(
+            checkout.join(".cairn/changes/blocked-mt-change/metadata.json"),
+            r#"{"external_depends_on": ["onixresearch/aspen:pending-raft-wave"]}"#,
+        )
+        .map_err(|err| err.to_string())?;
+
+        let blocked_req = crate::http::Request::new(
+            "POST".into(),
+            "/v1/merge-train/enqueue".into(),
+            None,
+            serde_json::json!({
+                "pr_number": 903,
+                "repository": "onixresearch/kiln",
+                "head_sha": "fedcba9876543210fedcba9876543210fedcba98",
+                "change_id": "blocked-mt-change",
+                "author": "britton",
+                "actor": "britton-desktop",
+                "reviewed": true,
+                "last_green_ms": 1_800_000_000_000u64
+            })
+            .to_string()
+            .into_bytes(),
+        );
+        let blocked_resp = service.route("britton-desktop", &blocked_req, 1_800_000_000_000);
+        assert_eq!(
+            blocked_resp.status, 409,
+            "external_depends_on-blocked Cairn change must fail closed with HTTP 409: {}",
+            blocked_resp.body
+        );
+        assert!(
+            blocked_resp
+                .body
+                .to_string()
+                .contains("onixresearch/aspen:pending-raft-wave"),
+            "rejection body should surface unresolved external dependency: {}",
+            blocked_resp.body
+        );
+
+        // 3. Valid policy-compliant Cairn change is admitted cleanly (HTTP 200).
         let ok_req = crate::http::Request::new(
             "POST".into(),
             "/v1/merge-train/enqueue".into(),

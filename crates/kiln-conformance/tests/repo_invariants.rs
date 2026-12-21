@@ -2280,17 +2280,20 @@ const AMPUTATED_VENDOR_PATHS: &[&str] = &[
     "vendor/detect-coding-agent.source.json",
     "vendor/cairn-kiln-core",
     "vendor/cairn-kiln-core.source.json",
+    "vendor/cairn-verifier",
+    "vendor/cairn-verifier.source.json",
 ];
 
 const FORBIDDEN_ROOT_MANIFEST_VENDOR_TOKENS: &[&str] = &[
     "vendor/cairn-kiln-core",
+    "vendor/cairn-verifier",
     "vendor/detect-coding-agent",
     "[patch.\"https://github.com/OnixResearch/kiln.git\"]",
 ];
 
 fn validate_vendor_amputation_manifests(
     root_cargo_toml: &str,
-    cairn_verifier_cargo_toml: &str,
+    cairn_cargo_toml: &str,
     ucan_cargo_toml: &str,
 ) -> Result<(), String> {
     let mut violations = Vec::new();
@@ -2301,7 +2304,7 @@ fn validate_vendor_amputation_manifests(
             ));
         }
     }
-    for line in cairn_verifier_cargo_toml.lines() {
+    for line in cairn_cargo_toml.lines() {
         let trimmed = line.split('#').next().unwrap_or("").trim();
         if trimmed.starts_with("kiln-core") && trimmed.contains("OnixResearch/kiln") {
             violations.push(String::from(
@@ -2345,12 +2348,12 @@ fn amputated_vendor_trees_and_duplicate_kiln_core_patch_absent() -> Result<(), S
 
     let root_cargo = fs::read_to_string(root.join("Cargo.toml"))
         .map_err(|err| format!("failed to read Cargo.toml: {err}"))?;
-    let cairn_verifier_cargo = fs::read_to_string(root.join("vendor/cairn/Cargo.toml"))
+    let cairn_cargo = fs::read_to_string(root.join("vendor/cairn/Cargo.toml"))
         .map_err(|err| format!("failed to read vendor/cairn/Cargo.toml: {err}"))?;
     let ucan_cargo = fs::read_to_string(root.join("vendor/ucan/Cargo.toml"))
         .map_err(|err| format!("failed to read vendor/ucan/Cargo.toml: {err}"))?;
 
-    validate_vendor_amputation_manifests(&root_cargo, &cairn_verifier_cargo, &ucan_cargo)
+    validate_vendor_amputation_manifests(&root_cargo, &cairn_cargo, &ucan_cargo)
 }
 
 #[test]
@@ -2363,6 +2366,9 @@ fn negative_vendor_amputation_ratchet_rejects_resurrected_vendor_or_patch() {
 
     let bad_patch = "[patch.\"https://github.com/OnixResearch/kiln.git\"]\nkiln-core = { path = \"vendor/cairn-kiln-core/crates/kiln-core\" }\n";
     assert!(validate_vendor_amputation_manifests(bad_patch, clean_cairn, clean_ucan).is_err());
+
+    let bad_verifier = "[workspace]\nexclude = [\"vendor/cairn-verifier\"]\n";
+    assert!(validate_vendor_amputation_manifests(bad_verifier, clean_cairn, clean_ucan).is_err());
 
     let bad_detect =
         "[patch.crates-io]\ndetect-coding-agent = { path = \"vendor/detect-coding-agent\" }\n";

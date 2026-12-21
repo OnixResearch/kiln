@@ -152,10 +152,19 @@ pub fn compute_schedule_claim_digest(
 pub enum ScheduleClaimRefusal {
     /// Local node is not the quorum-confirmed fenced Raft leader.
     LeaderFenceDenied(CommitRefusal),
-    /// Presented fencing token regressed below a previously observed higher fence.
-    StaleFence { presented: u64, highest_seen: u64 },
+    /// Presented `(term, fencing_token)` regressed below a previously observed
+    /// higher fence, or attempted a `term == 0` single-node downgrade after a
+    /// cluster-mode claim was recorded.
+    StaleFence {
+        presented_term: u64,
+        presented_token: u64,
+        highest_term: u64,
+        highest_token: u64,
+    },
     /// Another leader with an equal-or-higher fence holds an unexpired lease.
     ActiveLeaseHeld { holder: String, lease_until_ms: u64 },
+    /// Checked arithmetic on sequence number or lease expiration overflowed.
+    CounterOverflow { field: &'static str },
     /// Internal schedule state lock was poisoned.
     StatePoisoned,
 }
@@ -167,11 +176,13 @@ impl fmt::Display for ScheduleClaimRefusal {
                 write!(f, "scheduled tick refused by leader fence: {refusal}")
             }
             Self::StaleFence {
-                presented,
-                highest_seen,
+                presented_term,
+                presented_token,
+                highest_term,
+                highest_token,
             } => write!(
                 f,
-                "scheduled tick refused: stale fencing token {presented} < highest seen {highest_seen}"
+                "scheduled tick refused: stale fence (term={presented_term}, token={presented_token}) < highest seen (term={highest_term}, token={highest_token})"
             ),
             Self::ActiveLeaseHeld {
                 holder,
@@ -180,6 +191,12 @@ impl fmt::Display for ScheduleClaimRefusal {
                 f,
                 "scheduled tick lease still held by `{holder}` until {lease_until_ms}"
             ),
+            Self::CounterOverflow { field } => {
+                write!(
+                    f,
+                    "scheduled tick refused: arithmetic overflow on `{field}`"
+                )
+            }
             Self::StatePoisoned => f.write_str("aspen durable schedule state lock poisoned"),
         }
     }
@@ -212,10 +229,11 @@ impl<T> ScheduleTickOutcome<T> {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct TickSlotState {
     last_run_ms: Option<u64>,
     tick_seq: u64,
+    highest_term: u64,
     highest_fencing_token: u64,
     active_claim: Option<DurableScheduleClaim>,
 }
@@ -298,21 +316,30 @@ impl AspenDurableScheduleAdapter {
             .unwrap_or_else(|| DurableScheduleTickConfig::for_kind(kind));
         let slot = guard.slots.entry(kind).or_default();
 
-        // Cluster-mode fences carry strictly positive term & token; enforce monotonicity.
-        if fence.term() > 0 && fence.token() < slot.highest_fencing_token {
+        // Once any cluster-mode claim (positive term or fencing token) has been
+        // recorded on this slot, reject any single-node (`term == 0`) downgrade
+        // and enforce strict monotonicity across both `(term, fencing_token)`.
+        let has_cluster_history = slot.highest_term > 0 || slot.highest_fencing_token > 0;
+        if has_cluster_history
+            && (fence.term() == 0
+                || fence.term() < slot.highest_term
+                || fence.token() < slot.highest_fencing_token)
+        {
             return Err(ScheduleClaimRefusal::StaleFence {
-                presented: fence.token(),
-                highest_seen: slot.highest_fencing_token,
+                presented_term: fence.term(),
+                presented_token: fence.token(),
+                highest_term: slot.highest_term,
+                highest_token: slot.highest_fencing_token,
             });
         }
 
-        // If another node holds a live lease at an equal or higher fence, refuse overlap.
-        // A strictly higher fencing token from a newly elected leader preempts cleanly
-        // (automatic Raft failover).
+        // If another node holds a live lease at an equal or higher `(term, token)`,
+        // refuse overlap. A strictly higher `(term, token)` from a newly elected
+        // leader preempts cleanly (automatic Raft failover).
         if let Some(active) = &slot.active_claim
             && active.leader_node != fence.node_id()
             && now_ms < active.lease_until_ms
-            && fence.token() <= active.fencing_token
+            && (fence.term(), fence.token()) <= (active.term, active.fencing_token)
         {
             return Err(ScheduleClaimRefusal::ActiveLeaseHeld {
                 holder: active.leader_node.clone(),
@@ -320,13 +347,13 @@ impl AspenDurableScheduleAdapter {
             });
         }
 
-        // Enforce interval cadence only for the same leader term; a newly elected
-        // leader in a higher term takes over immediately without waiting out the
-        // deposed leader's interval.
+        // Enforce interval cadence only for the same leader term/fence; a newly
+        // elected leader with a strictly higher `(term, token)` takes over
+        // immediately without waiting out the deposed leader's interval.
         let is_failover_takeover = slot
             .active_claim
             .as_ref()
-            .is_some_and(|prev| fence.term() > prev.term || fence.token() > prev.fencing_token);
+            .is_some_and(|prev| (fence.term(), fence.token()) > (prev.term, prev.fencing_token));
         if !is_failover_takeover
             && let Some(last_ms) = slot.last_run_ms
             && now_ms.saturating_sub(last_ms) < config.interval_ms
@@ -334,18 +361,24 @@ impl AspenDurableScheduleAdapter {
             return Ok(None);
         }
 
-        slot.tick_seq = slot.tick_seq.saturating_add(1);
-        if fence.token() > slot.highest_fencing_token {
-            slot.highest_fencing_token = fence.token();
-        }
-        slot.last_run_ms = Some(now_ms);
-        let lease_until_ms = now_ms.saturating_add(config.lease_ttl_ms);
+        // Validate checked arithmetic BEFORE mutating any slot state so refused
+        // claims leave `TickSlotState` strictly unchanged.
+        let next_tick_seq = slot
+            .tick_seq
+            .checked_add(1)
+            .ok_or(ScheduleClaimRefusal::CounterOverflow { field: "tick_seq" })?;
+        let lease_until_ms = now_ms.checked_add(config.lease_ttl_ms).ok_or(
+            ScheduleClaimRefusal::CounterOverflow {
+                field: "lease_until_ms",
+            },
+        )?;
+
         let claim_digest = compute_schedule_claim_digest(
             kind,
             fence.node_id(),
             fence.term(),
             fence.token(),
-            slot.tick_seq,
+            next_tick_seq,
             now_ms,
             lease_until_ms,
         );
@@ -354,11 +387,19 @@ impl AspenDurableScheduleAdapter {
             leader_node: fence.node_id().to_owned(),
             term: fence.term(),
             fencing_token: fence.token(),
-            tick_seq: slot.tick_seq,
+            tick_seq: next_tick_seq,
             claimed_at_ms: now_ms,
             lease_until_ms,
             claim_digest,
         };
+        slot.tick_seq = next_tick_seq;
+        if fence.term() > slot.highest_term {
+            slot.highest_term = fence.term();
+        }
+        if fence.token() > slot.highest_fencing_token {
+            slot.highest_fencing_token = fence.token();
+        }
+        slot.last_run_ms = Some(now_ms);
         slot.active_claim = Some(claim.clone());
         Ok(Some(claim))
     }
@@ -702,6 +743,213 @@ mod tests {
                 let _ = node.shutdown();
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_schedule_adapter_enforces_monotonic_fences_lease_exclusivity_cadence_and_checked_overflow()
+    -> Result<(), String> {
+        let adapter = AspenDurableScheduleAdapter::new();
+        adapter.configure_tick(
+            ScheduledTickKind::CairnIntake,
+            DurableScheduleTickConfig {
+                interval_ms: 5_000,
+                lease_ttl_ms: 10_000,
+            },
+        );
+
+        let snapshot_slot = |kind: ScheduledTickKind| -> Result<TickSlotState, String> {
+            adapter
+                .inner
+                .lock()
+                .map_err(|_| "poisoned".to_owned())?
+                .slots
+                .get(&kind)
+                .cloned()
+                .ok_or_else(|| "missing slot".to_owned())
+        };
+
+        let leader_a_t3 = VerifiedLeaderFence {
+            node_id: "britton-desktop".to_owned(),
+            term: 3,
+            token: 300,
+        };
+        let first = adapter.run_with_verified_fence(
+            &leader_a_t3,
+            ScheduledTickKind::CairnIntake,
+            100_000,
+            |claim| claim.tick_seq,
+        );
+        let ScheduleTickOutcome::Executed {
+            claim: first_claim,
+            value: first_seq,
+        } = first
+        else {
+            return Err(format!("expected initial execution, got {first:?}"));
+        };
+        assert_eq!(first_seq, 1);
+        assert_eq!(first_claim.term, 3);
+        assert_eq!(first_claim.fencing_token, 300);
+        let baseline_state = snapshot_slot(ScheduledTickKind::CairnIntake)?;
+
+        // 1. SkippedNotDue when same leader retries before interval_ms elapses.
+        let invoked = AtomicUsize::new(0);
+        let not_due = adapter.run_with_verified_fence(
+            &leader_a_t3,
+            ScheduledTickKind::CairnIntake,
+            102_000,
+            |_| invoked.fetch_add(1, Ordering::SeqCst),
+        );
+        assert_eq!(invoked.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            not_due,
+            ScheduleTickOutcome::SkippedNotDue {
+                next_due_ms: 105_000
+            }
+        );
+        assert_eq!(
+            snapshot_slot(ScheduledTickKind::CairnIntake)?,
+            baseline_state,
+            "SkippedNotDue must not mutate TickSlotState"
+        );
+
+        // 2. StaleFence on regressed term (term 2 < 3 even with higher token 400).
+        let regressed_term = VerifiedLeaderFence {
+            node_id: "aspen1".to_owned(),
+            term: 2,
+            token: 400,
+        };
+        assert_eq!(
+            adapter.try_claim_with_fence(ScheduledTickKind::CairnIntake, &regressed_term, 120_000),
+            Err(ScheduleClaimRefusal::StaleFence {
+                presented_term: 2,
+                presented_token: 400,
+                highest_term: 3,
+                highest_token: 300,
+            })
+        );
+        assert_eq!(
+            snapshot_slot(ScheduledTickKind::CairnIntake)?,
+            baseline_state,
+            "regressed-term refusal must not mutate TickSlotState"
+        );
+
+        // 3. StaleFence on regressed fencing token (same term 3, token 299 < 300).
+        let regressed_token = VerifiedLeaderFence {
+            node_id: "aspen1".to_owned(),
+            term: 3,
+            token: 299,
+        };
+        assert_eq!(
+            adapter.try_claim_with_fence(ScheduledTickKind::CairnIntake, &regressed_token, 120_000),
+            Err(ScheduleClaimRefusal::StaleFence {
+                presented_term: 3,
+                presented_token: 299,
+                highest_term: 3,
+                highest_token: 300,
+            })
+        );
+        assert_eq!(
+            snapshot_slot(ScheduledTickKind::CairnIntake)?,
+            baseline_state,
+            "regressed-token refusal must not mutate TickSlotState"
+        );
+
+        // 4. StaleFence on single-node `term == 0` downgrade after a cluster claim.
+        let single_node_downgrade = VerifiedLeaderFence::single_node("britton-desktop");
+        assert_eq!(
+            adapter.try_claim_with_fence(
+                ScheduledTickKind::CairnIntake,
+                &single_node_downgrade,
+                120_000,
+            ),
+            Err(ScheduleClaimRefusal::StaleFence {
+                presented_term: 0,
+                presented_token: 0,
+                highest_term: 3,
+                highest_token: 300,
+            })
+        );
+        assert_eq!(
+            snapshot_slot(ScheduledTickKind::CairnIntake)?,
+            baseline_state,
+            "term==0 downgrade refusal must not mutate TickSlotState"
+        );
+
+        // 5. ActiveLeaseHeld when another node presents equal `(term, token)` before lease expiry.
+        let competing_equal_fence = VerifiedLeaderFence {
+            node_id: "aspen1".to_owned(),
+            term: 3,
+            token: 300,
+        };
+        assert_eq!(
+            adapter.try_claim_with_fence(
+                ScheduledTickKind::CairnIntake,
+                &competing_equal_fence,
+                105_000,
+            ),
+            Err(ScheduleClaimRefusal::ActiveLeaseHeld {
+                holder: "britton-desktop".to_owned(),
+                lease_until_ms: 110_000,
+            })
+        );
+        assert_eq!(
+            snapshot_slot(ScheduledTickKind::CairnIntake)?,
+            baseline_state,
+            "ActiveLeaseHeld refusal must not mutate TickSlotState"
+        );
+
+        // 6. Strictly higher `(term, token)` from newly elected leader preempts cleanly.
+        let leader_b_t4 = VerifiedLeaderFence {
+            node_id: "aspen2".to_owned(),
+            term: 4,
+            token: 400,
+        };
+        let takeover = adapter
+            .try_claim_with_fence(ScheduledTickKind::CairnIntake, &leader_b_t4, 102_000)
+            .map_err(|err| err.to_string())?
+            .ok_or("failover leader must preempt immediately")?;
+        assert_eq!(takeover.leader_node, "aspen2");
+        assert_eq!(takeover.term, 4);
+        assert_eq!(takeover.fencing_token, 400);
+        assert_eq!(takeover.tick_seq, 2);
+        let post_takeover_state = snapshot_slot(ScheduledTickKind::CairnIntake)?;
+
+        // 7. Checked overflow on `lease_until_ms` fails closed with zero state mutation.
+        assert_eq!(
+            adapter.try_claim_with_fence(
+                ScheduledTickKind::CairnIntake,
+                &leader_b_t4,
+                u64::MAX - 5,
+            ),
+            Err(ScheduleClaimRefusal::CounterOverflow {
+                field: "lease_until_ms",
+            })
+        );
+        assert_eq!(
+            snapshot_slot(ScheduledTickKind::CairnIntake)?,
+            post_takeover_state,
+            "lease_until_ms overflow refusal must not mutate TickSlotState"
+        );
+
+        // 8. Checked overflow on `tick_seq` fails closed with zero state mutation.
+        {
+            let mut guard = adapter.inner.lock().map_err(|_| "poisoned".to_owned())?;
+            if let Some(slot) = guard.slots.get_mut(&ScheduledTickKind::CairnIntake) {
+                slot.tick_seq = u64::MAX;
+            }
+        }
+        let pre_seq_overflow = snapshot_slot(ScheduledTickKind::CairnIntake)?;
+        assert_eq!(
+            adapter.try_claim_with_fence(ScheduledTickKind::CairnIntake, &leader_b_t4, 200_000),
+            Err(ScheduleClaimRefusal::CounterOverflow { field: "tick_seq" })
+        );
+        assert_eq!(
+            snapshot_slot(ScheduledTickKind::CairnIntake)?,
+            pre_seq_overflow,
+            "tick_seq overflow refusal must not mutate TickSlotState"
+        );
+
         Ok(())
     }
 }

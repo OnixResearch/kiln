@@ -178,7 +178,10 @@ where
         .unwrap_or_else(|| String::from(DEFAULT_REPO));
     let default_claims_url =
         super::common::resolve_kiln_coordinator_url_with(None, &get_env, |path| {
-            std::fs::read_to_string(path).ok()
+            super::common::read_bounded_regular_config(
+                path,
+                super::common::MAX_COORDINATOR_CONFIG_BYTES,
+            )
         });
     let default_clan_bin = get_env("CLAN_BIN")
         .filter(|s| !s.is_empty())

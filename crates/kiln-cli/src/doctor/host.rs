@@ -2460,26 +2460,55 @@ pub(crate) fn render_host_report_json(report: &HostDiagnoseReport) -> Result<Str
 // Imperative shell
 // ---------------------------------------------------------------------------
 
-pub(crate) fn run_host(args: &HostArgs) -> i32 {
-    let env_claims = std::env::var("KILN_CLAIMS_URL").ok();
-    let env_kiln_url = std::env::var("KILN_URL").ok();
-    let env_fleet_server = std::env::var("KILN_FLEET_SERVER").ok();
-    let env_fleet_url = std::env::var("KILN_FLEET_URL").ok();
-    let claims_url = if args.claims_url.is_some()
+fn non_empty_trimmed(raw: Option<String>) -> Option<String> {
+    raw.and_then(|value| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+fn resolve_host_claims_url_with<F, R>(
+    cli_override: Option<&str>,
+    get_env: F,
+    read_file: R,
+) -> String
+where
+    F: Fn(&str) -> Option<String>,
+    R: Fn(&std::path::Path) -> Option<String>,
+{
+    let cli_clean = cli_override.map(str::trim).filter(|v| !v.is_empty());
+    let env_claims = non_empty_trimmed(get_env("KILN_CLAIMS_URL"));
+    let env_kiln_url = non_empty_trimmed(get_env("KILN_URL"));
+    let env_fleet_server = non_empty_trimmed(get_env("KILN_FLEET_SERVER"));
+    let env_fleet_url = non_empty_trimmed(get_env("KILN_FLEET_URL"));
+    if cli_clean.is_some()
         || env_claims.is_some()
         || env_kiln_url.is_some()
         || env_fleet_server.is_some()
         || env_fleet_url.is_some()
     {
         resolve_claims_url(
-            args.claims_url.as_deref(),
+            cli_clean,
             env_claims.as_deref().or(env_kiln_url.as_deref()),
             env_fleet_server.as_deref(),
             env_fleet_url.as_deref(),
         )
     } else {
-        crate::ops_tools::common::resolve_kiln_claims_url(None)
-    };
+        crate::ops_tools::common::resolve_kiln_claims_url_with(None, get_env, read_file)
+    }
+}
+
+pub(crate) fn run_host(args: &HostArgs) -> i32 {
+    let claims_url = resolve_host_claims_url_with(
+        args.claims_url.as_deref(),
+        |key| std::env::var(key).ok(),
+        |path| {
+            crate::ops_tools::common::read_bounded_regular_config(
+                path,
+                crate::ops_tools::common::MAX_COORDINATOR_CONFIG_BYTES,
+            )
+        },
+    );
 
     let script = build_ssh_probe_script(args.user.as_deref());
     let probe_stdout = match execute_probe(&args.host, &script) {
@@ -3175,5 +3204,39 @@ BLOCK	session:1	main	block:1	omp	com.superlogical.terminal	untrusted	omp	no_rule
         assert_eq!(format_bytes(1536), "1.5 KiB");
         assert_eq!(format_bytes(5 * 1024 * 1024), "5.00 MiB");
         assert_eq!(format_bytes(4_831_838_208), "4.50 GiB");
+    }
+
+    #[test]
+    fn empty_kiln_claims_url_does_not_shadow_kiln_url_or_hosts_toml() {
+        let env_with_kiln_url = std::collections::BTreeMap::from([
+            ("KILN_CLAIMS_URL", "   ".to_owned()),
+            ("KILN_URL", "http://100.110.43.11:8095".to_owned()),
+        ]);
+        assert_eq!(
+            resolve_host_claims_url_with(None, |k| env_with_kiln_url.get(k).cloned(), |_| None),
+            "http://100.110.43.11:8095/v1/claims"
+        );
+
+        let env_empty_only = std::collections::BTreeMap::from([
+            ("KILN_CLAIMS_URL", String::new()),
+            ("KILN_URL", "  ".to_owned()),
+            ("HOME", "/home/brittonr".to_owned()),
+        ]);
+        let hosts_toml =
+            "default_host = \"aspen\"\n[hosts.aspen]\nurl = \"http://100.110.43.11:8095\"\n";
+        assert_eq!(
+            resolve_host_claims_url_with(
+                None,
+                |k| env_empty_only.get(k).cloned(),
+                |path| {
+                    if path == std::path::Path::new("/home/brittonr/.config/kiln/hosts.toml") {
+                        Some(hosts_toml.to_owned())
+                    } else {
+                        None
+                    }
+                },
+            ),
+            "http://100.110.43.11:8095/v1/claims"
+        );
     }
 }

@@ -50,6 +50,17 @@ pub fn resolve_fleet_slo_url() -> String {
     super::common::normalize_kiln_endpoint_url(&base, "/v1/health")
 }
 
+/// Injectable variant of [`resolve_fleet_slo_url`] for deterministic tests.
+#[must_use]
+pub fn resolve_fleet_slo_url_with<F, R>(get_env: F, read_file: R) -> String
+where
+    F: Fn(&str) -> Option<String>,
+    R: Fn(&Path) -> Option<String>,
+{
+    let base = super::common::resolve_kiln_coordinator_url_with(None, get_env, read_file);
+    super::common::normalize_kiln_endpoint_url(&base, "/v1/health")
+}
+
 /// Static specification of a hot-shippable component.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComponentSpec {
@@ -57,7 +68,7 @@ pub struct ComponentSpec {
     pub service: &'static str,
     pub active_link: PathBuf,
     pub restart_unit: Option<&'static str>,
-    pub slo_url: &'static str,
+    pub slo_url: String,
 }
 
 /// Per-component structured result inside the hot-ship JSON verdict.
@@ -156,14 +167,14 @@ pub fn component_spec(name: &str) -> Option<ComponentSpec> {
             service: "kiln-web-service",
             active_link: bundles.join("kiln-web-service").join("current"),
             restart_unit: Some("kiln-web-service.service"),
-            slo_url: WEB_SERVICE_SLO_URL,
+            slo_url: WEB_SERVICE_SLO_URL.to_owned(),
         }),
         "fleet" => Some(ComponentSpec {
             name: "fleet",
             service: "kiln-fleet",
             active_link: bundles.join("kiln-fleet").join("current"),
             restart_unit: Some("kiln-fleet.service"),
-            slo_url: FLEET_SLO_URL,
+            slo_url: resolve_fleet_slo_url(),
         }),
         _ => None,
     }
@@ -608,7 +619,7 @@ fn ship_component(
         String::from("--active-link"),
         spec.active_link.to_string_lossy().into_owned(),
         String::from("--slo-url"),
-        spec.slo_url.to_owned(),
+        spec.slo_url.clone(),
         String::from("--json"),
     ];
     if let Some(unit) = spec.restart_unit {
@@ -1185,7 +1196,25 @@ mod tests {
         assert_eq!(web.slo_url, "https://kiln.blr.dev/healthz");
         assert!(!web.slo_url.contains("cockpit"));
         let fleet = component_spec("fleet").ok_or_else(|| String::from("fleet spec"))?;
-        assert_eq!(fleet.slo_url, "http://127.0.0.1:8095/v1/health");
+        assert_eq!(fleet.slo_url, resolve_fleet_slo_url());
+        assert!(fleet.slo_url.ends_with("/v1/health"));
+        assert_eq!(
+            resolve_fleet_slo_url_with(
+                |key| {
+                    if key == "KILN_URL" {
+                        Some("http://100.110.43.11:8095/".to_owned())
+                    } else {
+                        None
+                    }
+                },
+                |_| None,
+            ),
+            "http://100.110.43.11:8095/v1/health"
+        );
+        assert_eq!(
+            resolve_fleet_slo_url_with(|_| None, |_| None),
+            FLEET_SLO_URL
+        );
         Ok(())
     }
 }
