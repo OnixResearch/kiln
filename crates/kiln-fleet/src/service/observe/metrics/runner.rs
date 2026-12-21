@@ -138,6 +138,9 @@ pub fn parse_combined_probe_output(
     if offer_trimmed.is_empty() {
         return Ok(pressure);
     }
+    if offer_trimmed.len() > super::limits::MAX_PRESSURE_PROBE_BYTES {
+        return Err("COMPUTE_OFFER section exceeds byte bound".to_owned());
+    }
     let offer: kiln_adapter_herdr::ComputeOfferV1 = serde_json::from_str(offer_trimmed)
         .map_err(|_| "malformed COMPUTE_OFFER JSON in probe output".to_owned())?;
     offer.validate().map_err(str::to_owned)?;
@@ -178,15 +181,66 @@ fn probe_local_compute_offer() -> Option<kiln_adapter_herdr::ComputeOfferV1> {
         .filter(|value| !value.is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(super::limits::DEFAULT_COMPUTE_OFFER_PATH));
-    let metadata = std::fs::metadata(&path).ok()?;
-    let max_bytes = u64::try_from(super::limits::MAX_PRESSURE_PROBE_BYTES).ok()?;
-    if metadata.len() == 0 || metadata.len() > max_bytes {
+    read_local_compute_offer_file(&path)
+}
+
+pub(super) fn read_local_compute_offer_file(
+    path: &std::path::Path,
+) -> Option<kiln_adapter_herdr::ComputeOfferV1> {
+    if has_symlink_component(path) {
         return None;
     }
-    let bytes = std::fs::read(&path).ok()?;
+    let link_meta = std::fs::symlink_metadata(path).ok()?;
+    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let file_meta = file.metadata().ok()?;
+    if !file_meta.file_type().is_file() || !same_file_identity(&link_meta, &file_meta) {
+        return None;
+    }
+    let max_bytes = u64::try_from(super::limits::MAX_PRESSURE_PROBE_BYTES).ok()?;
+    let mut bytes = Vec::new();
+    let mut limited = std::io::Read::take(file, max_bytes.saturating_add(1));
+    std::io::Read::read_to_end(&mut limited, &mut bytes).ok()?;
+    if bytes.is_empty() || bytes.len() > super::limits::MAX_PRESSURE_PROBE_BYTES {
+        return None;
+    }
     let offer: kiln_adapter_herdr::ComputeOfferV1 = serde_json::from_slice(&bytes).ok()?;
     offer.validate().ok()?;
     Some(offer)
+}
+
+fn has_symlink_component(path: &std::path::Path) -> bool {
+    let mut prefix = std::path::PathBuf::new();
+    for component in path.components() {
+        prefix.push(component);
+        if matches!(
+            component,
+            std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+                | std::path::Component::CurDir
+        ) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&prefix) {
+            Ok(meta) if meta.file_type().is_symlink() => return true,
+            Ok(_) => {}
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn same_file_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file_identity(_a: &std::fs::Metadata, _b: &std::fs::Metadata) -> bool {
+    true
 }
 
 fn probe_local_nvidia_smi(

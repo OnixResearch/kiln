@@ -30,6 +30,8 @@ pub const MIN_SPILLOVER_BANDWIDTH_GBPS: u32 = 20;
 pub const MIN_SPILLOVER_MTU_BYTES: u32 = 1_500;
 /// Maximum spillover peer hops combined with a primary host.
 pub const MAX_SPILLOVER_PEERS: usize = 4;
+/// Maximum exact integer VRAM bound (`2^53 - 1`, matching `kiln-ci-core` `MAX_EXACT_NUMBER`).
+pub const MAX_EXACT_VRAM_MIB: u64 = 9_007_199_254_740_991;
 
 const SCORE_BASELINE: u32 = 10_000;
 const KIND_PRIMARY_BONUS: u32 = 800;
@@ -219,6 +221,9 @@ impl AcceleratorGresDescriptor {
         {
             return Err("invalid accelerator label");
         }
+        if self.vram_total_mib > MAX_EXACT_VRAM_MIB || self.vram_used_mib > MAX_EXACT_VRAM_MIB {
+            return Err("accelerator vram exceeds MAX_EXACT_VRAM_MIB");
+        }
         if self.vram_used_mib > self.vram_total_mib {
             return Err("accelerator vram_used_mib exceeds vram_total_mib");
         }
@@ -247,17 +252,17 @@ impl AcceleratorGresDescriptor {
         }
     }
 
-    /// Memory utilization in permille (`0..=1000`).
+    /// Memory utilization in permille (`0..=1000`), computed in `u128` to avoid
+    /// intermediate multiplication saturation on large VRAM totals.
     #[must_use]
     pub fn vram_pressure_permille(&self) -> u16 {
         if self.vram_total_mib == 0 {
             return 0;
         }
-        let scaled = self
-            .vram_used_mib
-            .saturating_mul(u64::from(MAX_PRESSURE_PERMILLE))
-            / self.vram_total_mib;
-        u16::try_from(scaled.min(u64::from(MAX_PRESSURE_PERMILLE))).unwrap_or(MAX_PRESSURE_PERMILLE)
+        let scaled = (u128::from(self.vram_used_mib) * u128::from(MAX_PRESSURE_PERMILLE))
+            / u128::from(self.vram_total_mib);
+        u16::try_from(scaled.min(u128::from(MAX_PRESSURE_PERMILLE)))
+            .unwrap_or(MAX_PRESSURE_PERMILLE)
     }
 
     /// Effective accelerator pressure (`max(compute_util_permille, vram_pressure_permille)`).
@@ -587,6 +592,7 @@ pub enum HotplugEvictionReason {
     DeviceDetaching,
     DeviceDetached,
     DeviceFaulted,
+    KindChanged,
     EpochChanged,
     DeviceMissingFromOffer,
 }
@@ -727,16 +733,21 @@ pub fn place_with_gres(input: &GresPlacementInput<'_>) -> Option<GresPlacementDe
 
 /// Reconcile previous vs current `molten.compute.offer.v1` offers to auto-admit
 /// newly hot-plugged accelerators and gracefully evict/re-place active leases on
-/// disconnected, detaching, faulted, or epoch-changed devices (e.g. USB4 RTX 5080).
+/// disconnected, detaching, faulted, kind-changed, or epoch-changed devices
+/// (e.g. USB4 RTX 5080).
+///
+/// Enforces strict monotonicity: stale offers with regressed `revision`,
+/// `topology_generation`, or per-device `generation_epoch` cannot re-admit
+/// previously detached devices. Multi-lease evictions account for both slot
+/// occupancy and VRAM headroom after each replacement to prevent double-booking.
 #[must_use]
 pub fn reconcile_hotplug_offers(input: &HotplugReconcileInput<'_>) -> Vec<HotplugTransition> {
     let mut transitions = Vec::new();
+    let effective_offers =
+        build_monotonic_effective_offers(input.previous_offers, input.current_offers);
 
-    // 1. Detect hot-plug admissions and generation epoch advances.
-    for (host_id, current) in input.current_offers {
-        if current.validate().is_err() {
-            continue;
-        }
+    // 1. Detect hot-plug admissions and generation epoch advances on monotonic offers.
+    for (host_id, current) in &effective_offers {
         let previous = input.previous_offers.get(host_id);
         for accel in &current.accelerators {
             if !accel.is_schedulable() {
@@ -776,12 +787,14 @@ pub fn reconcile_hotplug_offers(input: &HotplugReconcileInput<'_>) -> Vec<Hotplu
         }
     }
 
-    // 2. Build an updated occupancy view reflecting `current_offers` for clean re-placement.
-    let updated_occupancy = occupancy_with_current_offers(input.occupancy, input.current_offers);
+    // 2. Build an updated occupancy view reflecting monotonic `effective_offers`.
+    let mut updated_occupancy = occupancy_with_current_offers(input.occupancy, &effective_offers);
 
-    // 3. Evict any active lease whose bound accelerator is no longer attached at its epoch.
+    // 3. Evict any active lease whose bound accelerator is no longer attached at its kind/epoch,
+    //    committing each replacement's slot & VRAM charge into `updated_occupancy` to prevent
+    //    double-booking across concurrent evictions.
     for lease in input.active_leases {
-        let eviction_reason = classify_lease_eviction(lease, input.current_offers);
+        let eviction_reason = classify_lease_eviction(lease, &effective_offers);
         if let Some(reason) = eviction_reason {
             let replacement = place_with_gres(&GresPlacementInput {
                 inventory: input.inventory,
@@ -792,6 +805,13 @@ pub fn reconcile_hotplug_offers(input: &HotplugReconcileInput<'_>) -> Vec<Hotplu
                 policy: input.policy,
                 fleet_pressure: Some(&updated_occupancy.pressure),
             });
+            if let Some(decision) = &replacement {
+                commit_replacement_to_occupancy(
+                    &mut updated_occupancy,
+                    decision,
+                    &lease.requirement,
+                );
+            }
             transitions.push(HotplugTransition::EvictLease {
                 lease_id: lease.lease_id.clone(),
                 from_host: lease.host_id.clone(),
@@ -805,31 +825,126 @@ pub fn reconcile_hotplug_offers(input: &HotplugReconcileInput<'_>) -> Vec<Hotplu
     transitions
 }
 
+fn build_monotonic_effective_offers(
+    previous_offers: &BTreeMap<String, ComputeOfferV1>,
+    current_offers: &BTreeMap<String, ComputeOfferV1>,
+) -> BTreeMap<String, ComputeOfferV1> {
+    let mut effective = BTreeMap::new();
+    for (host_id, curr) in current_offers {
+        if curr.validate().is_err() {
+            continue;
+        }
+        let Some(prev) = previous_offers
+            .get(host_id)
+            .filter(|prev| prev.validate().is_ok())
+        else {
+            effective.insert(host_id.clone(), curr.clone());
+            continue;
+        };
+        if curr.revision < prev.revision || curr.topology_generation < prev.topology_generation {
+            effective.insert(host_id.clone(), prev.clone());
+            continue;
+        }
+        let mut merged = curr.clone();
+        for accel in &mut merged.accelerators {
+            if let Some(prev_accel) = prev.accelerator(&accel.device_id)
+                && accel.generation_epoch < prev_accel.generation_epoch
+            {
+                *accel = prev_accel.clone();
+            }
+        }
+        effective.insert(host_id.clone(), merged);
+    }
+    effective
+}
+
 fn occupancy_with_current_offers(
     base: &Occupancy,
-    current_offers: &BTreeMap<String, ComputeOfferV1>,
+    effective_offers: &BTreeMap<String, ComputeOfferV1>,
 ) -> Occupancy {
     let mut updated = base.clone();
     for (host_id, reading) in &mut updated.pressure {
-        if let Some(offer) = current_offers.get(host_id) {
+        if let Some(offer) = effective_offers.get(host_id) {
             if offer.validate().is_ok() {
                 reading.gpu_permille = offer.derived_gpu_permille();
                 reading.compute_offer = Some(offer.clone());
             } else {
+                reading.gpu_permille = None;
                 reading.compute_offer = None;
             }
         } else {
+            reading.gpu_permille = None;
             reading.compute_offer = None;
         }
     }
     updated
 }
 
+fn commit_replacement_to_occupancy(
+    occupancy: &mut Occupancy,
+    decision: &GresPlacementDecision,
+    requirement: &WorkloadGresRequirement,
+) {
+    if let Some(MachineLoad::Available(counts)) = occupancy.machines.get_mut(&decision.machine) {
+        let used = counts.entry(decision.kind).or_insert(0);
+        *used = used.saturating_add(1);
+    }
+    let mut remaining_vram = requirement.min_vram_mib;
+    if let Some(device_id) = &decision.accelerator_device_id
+        && let Some(reading) = occupancy.pressure.get_mut(&decision.machine)
+        && let Some(offer) = reading.compute_offer.as_mut()
+    {
+        if let Some(accel) = offer
+            .accelerators
+            .iter_mut()
+            .find(|a| a.device_id == *device_id)
+        {
+            let charge = remaining_vram.min(accel.vram_headroom_mib());
+            accel.vram_used_mib = accel
+                .vram_used_mib
+                .saturating_add(charge)
+                .min(accel.vram_total_mib);
+            remaining_vram = remaining_vram.saturating_sub(charge);
+        }
+        reading.gpu_permille = offer.derived_gpu_permille();
+    }
+    if remaining_vram > 0 {
+        let preferred_kinds = requirement.effective_preferred_kinds();
+        for peer_host in &decision.spillover_peers {
+            if remaining_vram == 0 {
+                break;
+            }
+            if let Some(reading) = occupancy.pressure.get_mut(peer_host)
+                && let Some(offer) = reading.compute_offer.as_mut()
+            {
+                if let Some(peer_accel) = offer
+                    .accelerators
+                    .iter_mut()
+                    .filter(|a| {
+                        a.is_schedulable()
+                            && (!requirement.require_preferred_kind
+                                || preferred_kinds.contains(&a.kind))
+                    })
+                    .max_by_key(|a| a.vram_headroom_mib())
+                {
+                    let charge = remaining_vram.min(peer_accel.vram_headroom_mib());
+                    peer_accel.vram_used_mib = peer_accel
+                        .vram_used_mib
+                        .saturating_add(charge)
+                        .min(peer_accel.vram_total_mib);
+                    remaining_vram = remaining_vram.saturating_sub(charge);
+                }
+                reading.gpu_permille = offer.derived_gpu_permille();
+            }
+        }
+    }
+}
+
 fn classify_lease_eviction(
     lease: &ActiveAcceleratorLease,
-    current_offers: &BTreeMap<String, ComputeOfferV1>,
+    effective_offers: &BTreeMap<String, ComputeOfferV1>,
 ) -> Option<HotplugEvictionReason> {
-    let Some(offer) = current_offers.get(&lease.host_id) else {
+    let Some(offer) = effective_offers.get(&lease.host_id) else {
         return Some(HotplugEvictionReason::DeviceMissingFromOffer);
     };
     if offer.validate().is_err() {
@@ -842,6 +957,9 @@ fn classify_lease_eviction(
         HotplugState::Detaching => Some(HotplugEvictionReason::DeviceDetaching),
         HotplugState::Detached => Some(HotplugEvictionReason::DeviceDetached),
         HotplugState::Faulted => Some(HotplugEvictionReason::DeviceFaulted),
+        HotplugState::Attached if accel.kind != lease.kind => {
+            Some(HotplugEvictionReason::KindChanged)
+        }
         HotplugState::Attached if accel.generation_epoch != lease.generation_epoch => {
             Some(HotplugEvictionReason::EpochChanged)
         }
@@ -1103,9 +1221,11 @@ fn evaluate_vram_fit(
         if peer_pressure.validate().is_err() {
             continue;
         }
-        if peer_pressure.is_fresh(now_ms, policy.stale_after_ms)
-            && peer_pressure.exceeds_ceiling(policy)
-        {
+        let peer_fresh = peer_pressure.is_fresh(now_ms, policy.stale_after_ms);
+        if policy.require_fresh_pressure && !peer_fresh {
+            continue;
+        }
+        if peer_fresh && peer_pressure.exceeds_ceiling(policy) {
             continue;
         }
         let Some(peer_offer) = peer_pressure.compute_offer.as_ref() else {

@@ -4,8 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kiln_ci_core::inventory::{
-    ComputeDevice, FactMeta, FactRef, Health, InventoryFragment, InventoryKind,
-    MAX_INVENTORY_ITEMS, ResourcePool, SourceObservation, public_token,
+    ComputeDevice, FactMeta, FactRef, Health, InventoryFragment, InventoryKind, MAX_EXACT_NUMBER,
+    MAX_INVENTORY_ITEMS, MAX_PUBLIC_TEXT, MAX_REQUIREMENTS, ResourcePool, SourceObservation,
+    public_token,
 };
 use serde::{Deserialize, Serialize};
 
@@ -254,6 +255,9 @@ impl AcceleratorGresDescriptor {
         {
             return Err("compute_offer_device_label_invalid");
         }
+        if self.vram_total_mib > MAX_EXACT_NUMBER || self.vram_used_mib > MAX_EXACT_NUMBER {
+            return Err("compute_offer_vram_bounds_invalid");
+        }
         if self.vram_used_mib > self.vram_total_mib {
             return Err("compute_offer_vram_bounds_invalid");
         }
@@ -282,17 +286,16 @@ impl AcceleratorGresDescriptor {
         }
     }
 
-    /// Memory utilization permille (`0..=1000`).
+    /// Memory utilization permille (`0..=1000`), computed in `u128` to avoid
+    /// intermediate multiplication saturation on large VRAM totals.
     #[must_use]
     pub fn vram_pressure_permille(&self) -> u16 {
         if self.vram_total_mib == 0 {
             return 0;
         }
-        let scaled = self
-            .vram_used_mib
-            .saturating_mul(u64::from(MAX_UTIL_PERMILLE))
-            / self.vram_total_mib;
-        u16::try_from(scaled.min(u64::from(MAX_UTIL_PERMILLE))).unwrap_or(MAX_UTIL_PERMILLE)
+        let scaled = (u128::from(self.vram_used_mib) * u128::from(MAX_UTIL_PERMILLE))
+            / u128::from(self.vram_total_mib);
+        u16::try_from(scaled.min(u128::from(MAX_UTIL_PERMILLE))).unwrap_or(MAX_UTIL_PERMILLE)
     }
 
     /// Effective accelerator utilization permille (`0..=1000`).
@@ -460,10 +463,12 @@ pub fn summarize_fleet_accelerators<'a>(
 }
 
 /// Map validated `molten.compute.offer.v1` offers into Inventory v2 `ComputeDevice` and
-/// `ResourcePool` facts with live VRAM capacity, allocatable headroom, and hot-plug health.
+/// `ResourcePool` facts with live VRAM capacity, allocatable headroom, and hot-plug health,
+/// enforcing every [`kiln_ci_core::inventory::admit_snapshot`] structural invariant.
 ///
 /// # Errors
-/// Returns a diagnostic code when the offer batch exceeds inventory limits or any offer is invalid.
+/// Returns a diagnostic code when the offer batch exceeds inventory limits, contains
+/// duplicate hosts, violates public-token/exact-number bounds, or fails validation.
 pub fn map_compute_offers_to_inventory(
     source: &SourceObservation,
     offers: &[ComputeOfferV1],
@@ -472,18 +477,46 @@ pub fn map_compute_offers_to_inventory(
         return Err("compute_document_bound");
     }
     let mut fragment = InventoryFragment::new(InventoryKind::Compute, source.clone());
+    let mut seen_hosts = BTreeSet::new();
 
     for offer in offers {
         offer.validate()?;
         if !public_token(&offer.host_id) {
             return Err("compute_identifier_not_public");
         }
+        if !seen_hosts.insert(offer.host_id.as_str()) {
+            return Err("compute_offer_duplicate_host");
+        }
+        let qualification: Vec<String> = offer
+            .warm_model_digests
+            .iter()
+            .filter(|digest| public_token(digest))
+            .take(MAX_REQUIREMENTS)
+            .cloned()
+            .collect();
+
         for accel in &offer.accelerators {
             if !public_token(&accel.device_id) {
                 return Err("compute_identifier_not_public");
             }
+            if fragment
+                .compute
+                .len()
+                .saturating_add(fragment.pools.len())
+                .saturating_add(2)
+                > MAX_INVENTORY_ITEMS
+            {
+                return Err("compute_document_bound");
+            }
             let fact_id = format!("{}:{}", offer.host_id, accel.device_id);
             let pool_id = format!("{}:{}:vram", offer.host_id, accel.device_id);
+            if fact_id.len() > MAX_PUBLIC_TEXT
+                || !public_token(&fact_id)
+                || pool_id.len() > MAX_PUBLIC_TEXT
+                || !public_token(&pool_id)
+            {
+                return Err("compute_identifier_not_public");
+            }
             let health = match accel.hotplug_state {
                 HotplugState::Attached => Health::Healthy,
                 HotplugState::Detaching | HotplugState::Detached | HotplugState::Faulted => {
@@ -517,7 +550,7 @@ pub fn map_compute_offers_to_inventory(
                     source: source.source.clone(),
                     id: pool_id.clone(),
                 }],
-                qualification: offer.warm_model_digests.iter().cloned().collect(),
+                qualification: qualification.clone(),
                 shared_serving: Vec::new(),
             });
 
@@ -666,5 +699,146 @@ mod tests {
             }]
         });
         assert!(parse_compute_offer_v1_value(&bad_vram).is_err());
+    }
+
+    #[test]
+    fn b2_and_b5_inventory_projection_passes_admit_snapshot_and_enforces_bounds()
+    -> Result<(), String> {
+        use kiln_ci_core::inventory::{
+            INVENTORY_PROFILE, InventoryProfile, SourcePolicy, admit_snapshot, compose_snapshot,
+        };
+
+        // B2: u128 arithmetic avoids u64 multiplication saturation; MAX_EXACT_NUMBER enforced.
+        let huge = AcceleratorGresDescriptor {
+            device_id: "rocm0".to_owned(),
+            kind: AcceleratorKind::AmdRocmGpu,
+            label: None,
+            vram_total_mib: u64::MAX,
+            vram_used_mib: u64::MAX,
+            compute_util_permille: 0,
+            unified_memory_pool: false,
+            hotplug_state: HotplugState::Attached,
+            generation_epoch: 1,
+        };
+        assert_eq!(huge.vram_pressure_permille(), MAX_UTIL_PERMILLE);
+        assert!(huge.validate().is_err());
+
+        // B5: >64 warm digests are capped at MAX_REQUIREMENTS and emitted fragment passes admit_snapshot.
+        let warm_digests: BTreeSet<String> = (0..70_u32)
+            .map(|idx| format!("blake3:{idx:064x}"))
+            .collect();
+        let make_offer = |host: &str| ComputeOfferV1 {
+            schema: OFFER_SCHEMA.to_owned(),
+            host_id: host.to_owned(),
+            revision: 1,
+            topology_generation: 1,
+            observed_at_ms: 1_795_200_620_000,
+            accelerators: vec![
+                AcceleratorGresDescriptor {
+                    device_id: "rocm0".to_owned(),
+                    kind: AcceleratorKind::AmdRocmGpu,
+                    label: Some("Radeon 8060S".to_owned()),
+                    vram_total_mib: 98_304,
+                    vram_used_mib: 8_192,
+                    compute_util_permille: 200,
+                    unified_memory_pool: true,
+                    hotplug_state: HotplugState::Attached,
+                    generation_epoch: 1,
+                },
+                AcceleratorGresDescriptor {
+                    device_id: "egpu0".to_owned(),
+                    kind: AcceleratorKind::NvidiaCudaGpu,
+                    label: Some("RTX 5080".to_owned()),
+                    vram_total_mib: 16_384,
+                    vram_used_mib: 0,
+                    compute_util_permille: 0,
+                    unified_memory_pool: false,
+                    hotplug_state: HotplugState::Detached,
+                    generation_epoch: 2,
+                },
+            ],
+            warm_model_digests: warm_digests.clone(),
+            kv_cache_prefixes: BTreeSet::from(["kiln:v1".to_owned()]),
+            peer_links: Vec::new(),
+        };
+
+        let source = sample_source();
+        let offer_a = make_offer("aspen1");
+        let offer_b = make_offer("aspen3");
+        let fragment = map_compute_offers_to_inventory(&source, &[offer_a.clone(), offer_b])
+            .map_err(str::to_owned)?;
+        assert_eq!(fragment.compute.len(), 4);
+        assert_eq!(fragment.pools.len(), 4);
+        for dev in &fragment.compute {
+            assert_eq!(dev.qualification.len(), MAX_REQUIREMENTS);
+        }
+
+        let snapshot = compose_snapshot("kiln-pilot", false, vec![fragment])
+            .map_err(|e| format!("compose_snapshot failed: {e}"))?;
+        let profile = InventoryProfile {
+            schema: INVENTORY_PROFILE.to_owned(),
+            principal: "kiln-pilot".to_owned(),
+            sources: vec![SourcePolicy {
+                source: source.source.clone(),
+                producer: source.producer.clone(),
+                scope: source.scope.clone(),
+                kind: InventoryKind::Compute,
+                minimum_generation: 1,
+            }],
+            max_items: MAX_INVENTORY_ITEMS,
+            max_candidates: 64,
+            max_age_ms: 60_000,
+            include_evidence: false,
+        };
+        admit_snapshot(&profile, &snapshot).map_err(|e| format!("admit_snapshot failed: {e}"))?;
+
+        // Negative B5: duplicate host_id across offers rejected fail-closed.
+        assert_eq!(
+            map_compute_offers_to_inventory(&source, &[offer_a.clone(), offer_a]),
+            Err("compute_offer_duplicate_host")
+        );
+
+        // Negative B5: combined fact_id/pool_id exceeding MAX_PUBLIC_TEXT (256) rejected fail-closed.
+        let mut long_ids = make_offer(&"h".repeat(MAX_GRES_TOKEN_BYTES));
+        if let Some(first) = long_ids.accelerators.first_mut() {
+            first.device_id = "d".repeat(MAX_GRES_TOKEN_BYTES);
+        }
+        assert_eq!(
+            map_compute_offers_to_inventory(&source, &[long_ids]),
+            Err("compute_identifier_not_public")
+        );
+
+        // Negative B5: total emitted items (compute + pools) exceeding MAX_INVENTORY_ITEMS rejected.
+        // 65 hosts * 32 accelerators * 2 facts = 4160 > 4096.
+        let many_offers: Vec<ComputeOfferV1> = (0..65_u32)
+            .map(|h| ComputeOfferV1 {
+                schema: OFFER_SCHEMA.to_owned(),
+                host_id: format!("node-{h}"),
+                revision: 1,
+                topology_generation: 1,
+                observed_at_ms: 1_795_200_620_000,
+                accelerators: (0..MAX_ACCELERATORS_PER_HOST)
+                    .map(|d| AcceleratorGresDescriptor {
+                        device_id: format!("gpu-{d}"),
+                        kind: AcceleratorKind::AmdRocmGpu,
+                        label: None,
+                        vram_total_mib: 16_384,
+                        vram_used_mib: 0,
+                        compute_util_permille: 0,
+                        unified_memory_pool: false,
+                        hotplug_state: HotplugState::Attached,
+                        generation_epoch: 1,
+                    })
+                    .collect(),
+                warm_model_digests: BTreeSet::new(),
+                kv_cache_prefixes: BTreeSet::new(),
+                peer_links: Vec::new(),
+            })
+            .collect();
+        assert_eq!(
+            map_compute_offers_to_inventory(&source, &many_offers),
+            Err("compute_document_bound")
+        );
+        Ok(())
     }
 }

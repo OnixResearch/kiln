@@ -713,3 +713,361 @@ fn hotplug_rtx5080_admits_on_attach_and_gracefully_evicts_and_replaces_on_discon
     );
     Ok(())
 }
+
+#[test]
+fn b2_vram_pressure_permille_uses_u128_and_enforces_exact_vram_bound() -> Result<(), String> {
+    // Even at u64::MAX, u128 arithmetic computes 1000 permille (never saturating down to 1).
+    let huge = accel(
+        "rocm0",
+        AcceleratorKind::AmdRocmGpu,
+        (u64::MAX, u64::MAX),
+        0,
+        false,
+        (HotplugState::Attached, 1),
+    );
+    assert_eq!(huge.vram_pressure_permille(), MAX_PRESSURE_PERMILLE);
+    assert!(huge.validate().is_err());
+
+    // Exact boundary MAX_EXACT_VRAM_MIB is admitted and accurate.
+    let at_bound = accel(
+        "rocm0",
+        AcceleratorKind::AmdRocmGpu,
+        (MAX_EXACT_VRAM_MIB, MAX_EXACT_VRAM_MIB / 2),
+        0,
+        true,
+        (HotplugState::Attached, 1),
+    );
+    at_bound.validate().map_err(str::to_owned)?;
+    assert_eq!(at_bound.vram_pressure_permille(), 499);
+
+    let over_bound = accel(
+        "rocm0",
+        AcceleratorKind::AmdRocmGpu,
+        (MAX_EXACT_VRAM_MIB + 1, 0),
+        0,
+        true,
+        (HotplugState::Attached, 1),
+    );
+    assert!(over_bound.validate().is_err());
+    Ok(())
+}
+
+#[test]
+fn b3_hotplug_monotonicity_prevents_stale_readmission_double_booking_and_kind_drift()
+-> Result<(), String> {
+    let now = 400_000;
+    let inv = inventory(vec![machine("aspen3", 4), machine("spark-1", 2)]);
+    let policy = PressurePolicy::default();
+
+    // Previous offer: revision 5, topology 3, usb4-rtx5080 detached at epoch 2.
+    let mut prev_aspen3 = offer(
+        "aspen3",
+        now - 1_000,
+        vec![accel(
+            "usb4-rtx5080",
+            AcceleratorKind::NvidiaCudaGpu,
+            (16_384, 0),
+            0,
+            false,
+            (HotplugState::Detached, 2),
+        )],
+        BTreeSet::new(),
+        BTreeSet::new(),
+        vec![],
+    );
+    prev_aspen3.revision = 5;
+    prev_aspen3.topology_generation = 3;
+
+    // 1. Stale replay with lower revision (4 < 5) attempting to re-attach at epoch 1 is ignored.
+    let mut stale_rev = offer(
+        "aspen3",
+        now,
+        vec![accel(
+            "usb4-rtx5080",
+            AcceleratorKind::NvidiaCudaGpu,
+            (16_384, 0),
+            0,
+            false,
+            (HotplugState::Attached, 1),
+        )],
+        BTreeSet::new(),
+        BTreeSet::new(),
+        vec![],
+    );
+    stale_rev.revision = 4;
+    stale_rev.topology_generation = 3;
+
+    let mut occ = Occupancy::default();
+    occ.machines
+        .insert("aspen3".to_owned(), MachineLoad::Available(BTreeMap::new()));
+    occ.machines.insert(
+        "spark-1".to_owned(),
+        MachineLoad::Available(BTreeMap::new()),
+    );
+
+    let replay_transitions = reconcile_hotplug_offers(&HotplugReconcileInput {
+        previous_offers: &BTreeMap::from([("aspen3".to_owned(), prev_aspen3.clone())]),
+        current_offers: &BTreeMap::from([("aspen3".to_owned(), stale_rev)]),
+        active_leases: &[],
+        inventory: &inv,
+        occupancy: &occ,
+        kind_preferences: &[AgentKind::Omp],
+        now_ms: now,
+        policy: &policy,
+    });
+    assert!(
+        replay_transitions.is_empty(),
+        "stale revision replay must not re-admit detached device"
+    );
+
+    // 2. Newer revision (6) with regressed device epoch (1 < 2) must retain detached epoch 2.
+    let mut regressed_epoch = offer(
+        "aspen3",
+        now,
+        vec![accel(
+            "usb4-rtx5080",
+            AcceleratorKind::NvidiaCudaGpu,
+            (16_384, 0),
+            0,
+            false,
+            (HotplugState::Attached, 1),
+        )],
+        BTreeSet::new(),
+        BTreeSet::new(),
+        vec![],
+    );
+    regressed_epoch.revision = 6;
+    regressed_epoch.topology_generation = 3;
+    let regressed_transitions = reconcile_hotplug_offers(&HotplugReconcileInput {
+        previous_offers: &BTreeMap::from([("aspen3".to_owned(), prev_aspen3.clone())]),
+        current_offers: &BTreeMap::from([("aspen3".to_owned(), regressed_epoch)]),
+        active_leases: &[],
+        inventory: &inv,
+        occupancy: &occ,
+        kind_preferences: &[AgentKind::Omp],
+        now_ms: now,
+        policy: &policy,
+    });
+    assert!(
+        regressed_transitions.is_empty(),
+        "regressed per-device epoch must not re-admit detached device"
+    );
+
+    // 3. Kind mismatch on same device_id/epoch evicts active lease with KindChanged.
+    let mut kind_drifted = offer(
+        "aspen3",
+        now,
+        vec![accel(
+            "usb4-rtx5080",
+            AcceleratorKind::AmdRocmGpu,
+            (16_384, 0),
+            0,
+            false,
+            (HotplugState::Attached, 3),
+        )],
+        BTreeSet::new(),
+        BTreeSet::new(),
+        vec![],
+    );
+    kind_drifted.revision = 6;
+    kind_drifted.topology_generation = 3;
+    let kind_lease = ActiveAcceleratorLease {
+        lease_id: "lease-kind-check".to_owned(),
+        host_id: "aspen3".to_owned(),
+        device_id: "usb4-rtx5080".to_owned(),
+        kind: AcceleratorKind::NvidiaCudaGpu,
+        generation_epoch: 3,
+        requirement: WorkloadGresRequirement {
+            profile: WorkloadProfile::LlmInference,
+            preferred_kinds: vec![AcceleratorKind::NvidiaCudaGpu],
+            require_preferred_kind: true,
+            min_vram_mib: 8_192,
+            ..WorkloadGresRequirement::default()
+        },
+    };
+    let kind_transitions = reconcile_hotplug_offers(&HotplugReconcileInput {
+        previous_offers: &BTreeMap::from([("aspen3".to_owned(), prev_aspen3.clone())]),
+        current_offers: &BTreeMap::from([("aspen3".to_owned(), kind_drifted)]),
+        active_leases: &[kind_lease],
+        inventory: &inv,
+        occupancy: &occ,
+        kind_preferences: &[AgentKind::Omp],
+        now_ms: now,
+        policy: &policy,
+    });
+    assert!(kind_transitions.iter().any(|t| matches!(
+        t,
+        HotplugTransition::EvictLease {
+            lease_id,
+            reason: HotplugEvictionReason::KindChanged,
+            ..
+        } if lease_id == "lease-kind-check"
+    )));
+
+    // 4. Multi-lease eviction accounts for VRAM headroom & slots across replacements (no double-booking).
+    let spark_offer = offer(
+        "spark-1",
+        now,
+        vec![accel(
+            "gb10-0",
+            AcceleratorKind::NvidiaGb10,
+            (16_384, 0),
+            100,
+            true,
+            (HotplugState::Attached, 1),
+        )],
+        BTreeSet::new(),
+        BTreeSet::new(),
+        vec![],
+    );
+    occ.pressure.insert(
+        "aspen3".to_owned(),
+        host_pressure(100, 100, now, prev_aspen3.clone()),
+    );
+    occ.pressure.insert(
+        "spark-1".to_owned(),
+        host_pressure(100, 100, now, spark_offer.clone()),
+    );
+    let make_lease = |id: &str| ActiveAcceleratorLease {
+        lease_id: id.to_owned(),
+        host_id: "aspen3".to_owned(),
+        device_id: "usb4-rtx5080".to_owned(),
+        kind: AcceleratorKind::NvidiaCudaGpu,
+        generation_epoch: 2,
+        requirement: WorkloadGresRequirement {
+            profile: WorkloadProfile::LlmInference,
+            preferred_kinds: vec![AcceleratorKind::NvidiaCudaGpu, AcceleratorKind::NvidiaGb10],
+            require_preferred_kind: true,
+            min_vram_mib: 12_288,
+            ..WorkloadGresRequirement::default()
+        },
+    };
+    let multi_evict = reconcile_hotplug_offers(&HotplugReconcileInput {
+        previous_offers: &BTreeMap::from([
+            ("aspen3".to_owned(), prev_aspen3.clone()),
+            ("spark-1".to_owned(), spark_offer.clone()),
+        ]),
+        current_offers: &BTreeMap::from([
+            ("aspen3".to_owned(), prev_aspen3),
+            ("spark-1".to_owned(), spark_offer),
+        ]),
+        active_leases: &[make_lease("lease-1"), make_lease("lease-2")],
+        inventory: &inv,
+        occupancy: &occ,
+        kind_preferences: &[AgentKind::Omp],
+        now_ms: now,
+        policy: &policy,
+    });
+    let replacements: Vec<(&str, Option<&GresPlacementDecision>)> = multi_evict
+        .iter()
+        .filter_map(|t| match t {
+            HotplugTransition::EvictLease {
+                lease_id,
+                replacement,
+                ..
+            } => Some((lease_id.as_str(), replacement.as_ref())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(replacements.len(), 2);
+    // First 12 GiB lease consumes 12 of spark-1's 16 GiB; second 12 GiB lease cannot double-book.
+    assert!(replacements.first().is_some_and(|(_, r)| r.is_some()));
+    assert!(replacements.get(1).is_some_and(|(_, r)| r.is_none()));
+    Ok(())
+}
+
+#[test]
+fn b4_spillover_peers_enforce_require_fresh_pressure() {
+    let now = 500_000;
+    let stale_ts = now - crate::DEFAULT_PRESSURE_TTL_MS - 1_000;
+    let inv = inventory(vec![machine("aspen1", 4), machine("aspen3", 4)]);
+    let offer_aspen1 = offer(
+        "aspen1",
+        now,
+        vec![accel(
+            "rocm0",
+            AcceleratorKind::AmdRocmGpu,
+            (98_304, 8_192),
+            100,
+            true,
+            (HotplugState::Attached, 1),
+        )],
+        BTreeSet::new(),
+        BTreeSet::new(),
+        vec![InterconnectLink {
+            peer_host: "aspen3".to_owned(),
+            transport: InterconnectKind::Thunderbolt,
+            mtu_bytes: 9_000,
+            bandwidth_gbps: 80,
+            healthy: true,
+        }],
+    );
+    let offer_aspen3 = offer(
+        "aspen3",
+        stale_ts,
+        vec![accel(
+            "rocm0",
+            AcceleratorKind::AmdRocmGpu,
+            (102_400, 4_096),
+            100,
+            true,
+            (HotplugState::Attached, 1),
+        )],
+        BTreeSet::new(),
+        BTreeSet::new(),
+        vec![],
+    );
+    let mut occ = Occupancy::default();
+    occ.machines
+        .insert("aspen1".to_owned(), MachineLoad::Available(BTreeMap::new()));
+    occ.machines
+        .insert("aspen3".to_owned(), MachineLoad::Available(BTreeMap::new()));
+    occ.pressure.insert(
+        "aspen1".to_owned(),
+        host_pressure(100, 100, now, offer_aspen1),
+    );
+    occ.pressure.insert(
+        "aspen3".to_owned(),
+        host_pressure(100, 100, stale_ts, offer_aspen3),
+    );
+
+    let req = WorkloadGresRequirement {
+        profile: WorkloadProfile::LlmTraining,
+        preferred_kinds: vec![AcceleratorKind::AmdRocmGpu],
+        require_preferred_kind: true,
+        min_vram_mib: 163_840,
+        allow_multi_node_spillover: true,
+        ..WorkloadGresRequirement::default()
+    };
+
+    // With require_fresh_pressure = true, stale spillover peer aspen3 is rejected fail-closed.
+    let strict_policy = PressurePolicy {
+        require_fresh_pressure: true,
+        ..PressurePolicy::default()
+    };
+    assert_eq!(
+        place_with_gres(&GresPlacementInput {
+            inventory: &inv,
+            occupancy: &occ,
+            kind_preferences: &[AgentKind::Omp],
+            requirement: &req,
+            now_ms: now,
+            policy: &strict_policy,
+            fleet_pressure: None,
+        }),
+        None
+    );
+
+    // With require_fresh_pressure = false, spillover succeeds.
+    let relaxed_policy = PressurePolicy::default();
+    let placed = place_with_gres(&GresPlacementInput {
+        inventory: &inv,
+        occupancy: &occ,
+        kind_preferences: &[AgentKind::Omp],
+        requirement: &req,
+        now_ms: now,
+        policy: &relaxed_policy,
+        fleet_pressure: None,
+    });
+    assert!(placed.is_some());
+}

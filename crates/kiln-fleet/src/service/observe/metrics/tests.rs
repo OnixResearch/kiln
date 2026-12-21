@@ -230,3 +230,71 @@ fn parses_compute_offer_v1_in_combined_probe_and_projects_gres_observation() -> 
     assert!(super::parse_combined_probe_output(bad_offer, 60_000).is_err());
     Ok(())
 }
+
+#[test]
+fn b1_local_compute_offer_read_is_symlink_safe_and_bounded() -> Result<(), String> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let valid_json = serde_json::json!({
+        "schema": "molten.compute.offer.v1",
+        "host_id": "aspen3",
+        "revision": 1,
+        "topology_generation": 1,
+        "observed_at_ms": 60_000,
+        "accelerators": [{
+            "device_id": "rocm0",
+            "kind": "amd_rocm_gpu",
+            "vram_total_mib": 102400,
+            "vram_used_mib": 10240,
+            "compute_util_permille": 100,
+            "unified_memory_pool": true,
+            "hotplug_state": "attached",
+            "generation_epoch": 1
+        }]
+    });
+    let valid_bytes = serde_json::to_vec(&valid_json).map_err(|e| e.to_string())?;
+
+    // 1. Regular valid file is accepted.
+    let regular_path = tmp.path().join("compute-offer.v1.json");
+    std::fs::write(&regular_path, &valid_bytes).map_err(|e| e.to_string())?;
+    let loaded = super::runner::read_local_compute_offer_file(&regular_path);
+    assert!(loaded.is_some());
+
+    // 2. Oversized file (> MAX_PRESSURE_PROBE_BYTES) is rejected fail-closed.
+    let oversized_path = tmp.path().join("oversized.json");
+    let mut padded = valid_bytes;
+    padded.resize(super::MAX_PRESSURE_PROBE_BYTES + 1, b' ');
+    std::fs::write(&oversized_path, &padded).map_err(|e| e.to_string())?;
+    assert_eq!(
+        super::runner::read_local_compute_offer_file(&oversized_path),
+        None
+    );
+
+    // 3. Symlink file and symlinked ancestor directory are rejected fail-closed.
+    #[cfg(unix)]
+    {
+        let link_file = tmp.path().join("link-offer.json");
+        std::os::unix::fs::symlink(&regular_path, &link_file).map_err(|e| e.to_string())?;
+        assert_eq!(
+            super::runner::read_local_compute_offer_file(&link_file),
+            None
+        );
+
+        let real_dir = tmp.path().join("real_dir");
+        std::fs::create_dir_all(&real_dir).map_err(|e| e.to_string())?;
+        let nested_file = real_dir.join("offer.json");
+        std::fs::copy(&regular_path, &nested_file).map_err(|e| e.to_string())?;
+        let link_dir = tmp.path().join("link_dir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).map_err(|e| e.to_string())?;
+        assert_eq!(
+            super::runner::read_local_compute_offer_file(&link_dir.join("offer.json")),
+            None
+        );
+    }
+
+    // 4. Remote probe script guards against symlinks and bounds bytes via head -c 65537.
+    assert!(super::limits::REMOTE_PROBE_SCRIPT.contains(
+        "[ ! -L /run/molten/compute-offer.v1.json ] && [ -f /run/molten/compute-offer.v1.json ]"
+    ));
+    assert!(super::limits::REMOTE_PROBE_SCRIPT.contains("head -c 65537"));
+    Ok(())
+}

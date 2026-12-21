@@ -168,6 +168,8 @@ pub struct HostPulseSummary {
     #[serde(default)]
     pub gtt_total_mib: Option<u64>,
     #[serde(default)]
+    pub has_compute_offer: bool,
+    #[serde(default)]
     pub accelerator_count: u32,
     #[serde(default)]
     pub accelerators: Vec<HostAcceleratorSummary>,
@@ -770,6 +772,7 @@ pub fn merge_host_summaries(
             vram_total_mib: local.vram_total_mib,
             gtt_used_mib: local.gtt_used_mib,
             gtt_total_mib: local.gtt_total_mib,
+            has_compute_offer: false,
             accelerator_count: u32::from(
                 local.vram_total_mib.is_some()
                     || local.gtt_total_mib.is_some()
@@ -896,7 +899,8 @@ fn build_one_host_summary(
         projected
             .gtt_total_mib
             .or(if is_local { local.gtt_total_mib } else { None });
-    let accelerator_count = if parsed_offer.is_some() {
+    let has_compute_offer = parsed_offer.is_some();
+    let accelerator_count = if has_compute_offer {
         projected.accelerator_count
     } else {
         u32::from(vram_total_mib.is_some() || gtt_total_mib.is_some() || gpu_util_pct.is_some())
@@ -970,6 +974,7 @@ fn build_one_host_summary(
         vram_total_mib,
         gtt_used_mib,
         gtt_total_mib,
+        has_compute_offer,
         accelerator_count,
         accelerators,
         warm_model_count,
@@ -2445,13 +2450,15 @@ pub fn build_compute_capacity(
         let (gpu_label, gpu_mem_used_mib, gpu_mem_total_mib) =
             resolve_gpu_memory_tier(host_name, host_pulse, slurm, mem_total_mib, mem_used_pct);
 
+        let has_authoritative_offer =
+            host_pulse.is_some_and(|h| h.has_compute_offer || !h.accelerators.is_empty());
         let attached_accels: Vec<&HostAcceleratorSummary> = host_pulse.map_or_else(Vec::new, |h| {
             h.accelerators
                 .iter()
                 .filter(|a| a.hotplug_state == "attached")
                 .collect()
         });
-        let accelerator_count = if !attached_accels.is_empty() {
+        let accelerator_count = if has_authoritative_offer {
             let compute_count = attached_accels
                 .iter()
                 .filter(|a| a.kind != "avd_media_encoder")
@@ -2476,7 +2483,7 @@ pub fn build_compute_capacity(
             }
             kinds.into_iter().collect()
         };
-        let unified_memory_pool = if !attached_accels.is_empty() {
+        let unified_memory_pool = if has_authoritative_offer {
             attached_accels.iter().any(|a| a.unified_memory_pool)
         } else {
             host_pulse.is_some_and(|h| h.gtt_total_mib.is_some())
@@ -2578,7 +2585,9 @@ fn resolve_gpu_memory_tier(
 ) -> (Option<String>, Option<u64>, Option<u64>) {
     let slurm_gres = slurm.and_then(|s| s.gres.clone());
 
-    if let Some(pulse) = host_pulse {
+    if let Some(pulse) = host_pulse
+        && (pulse.has_compute_offer || !pulse.accelerators.is_empty())
+    {
         let attached: Vec<&HostAcceleratorSummary> = pulse
             .accelerators
             .iter()
@@ -2594,6 +2603,11 @@ fn resolve_gpu_memory_tier(
             let label = format_attached_accelerators_label(&attached, total_mib);
             return (Some(label), Some(used_mib), Some(total_mib));
         }
+        return (
+            Some("No attached accelerators".to_owned()),
+            Some(0),
+            Some(0),
+        );
     }
 
     let vram_total = host_pulse.and_then(|h| h.vram_total_mib);
@@ -2751,10 +2765,8 @@ fn parse_slurm_gres_gpu_count(raw: &str) -> Option<u32> {
         if !lower.starts_with("gpu:") {
             continue;
         }
-        let count_segment = trimmed
-            .rsplit(':')
-            .next()
-            .map(|s| s.split('(').next().unwrap_or(s).trim())?;
+        let without_parens = trimmed.split('(').next().unwrap_or(trimmed).trim();
+        let count_segment = without_parens.rsplit(':').next()?.trim();
         if let Ok(n) = count_segment.parse::<u32>() {
             total = total.saturating_add(n);
         }

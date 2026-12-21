@@ -36,4 +36,4 @@ printf 'MEMINFO\\n'; \
 grep -E '^(MemTotal|MemAvailable):' /proc/meminfo 2>/dev/null; \
 printf 'GPU\\n'; \
 command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null || true; \
-if [ -r /run/molten/compute-offer.v1.json ]; then printf 'COMPUTE_OFFER\\n'; cat /run/molten/compute-offer.v1.json 2>/dev/null; printf '\\n'; fi";
+if [ ! -L /run/molten/compute-offer.v1.json ] && [ -f /run/molten/compute-offer.v1.json ]; then printf 'COMPUTE_OFFER\\n'; head -c 65537 /run/molten/compute-offer.v1.json 2>/dev/null; printf '\\n'; fi";

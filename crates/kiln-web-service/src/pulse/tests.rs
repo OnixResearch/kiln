@@ -1493,6 +1493,7 @@ worker-down|batch*|0/0/16/16|32768|gpu:1|drain
             vram_total_mib: None,
             gtt_used_mib: None,
             gtt_total_mib: None,
+            has_compute_offer: false,
             accelerator_count: 0,
             accelerators: Vec::new(),
             warm_model_count: 0,
@@ -1518,6 +1519,7 @@ worker-down|batch*|0/0/16/16|32768|gpu:1|drain
             vram_total_mib: None,
             gtt_used_mib: None,
             gtt_total_mib: None,
+            has_compute_offer: false,
             accelerator_count: 0,
             accelerators: Vec::new(),
             warm_model_count: 0,
@@ -1543,6 +1545,7 @@ worker-down|batch*|0/0/16/16|32768|gpu:1|drain
             vram_total_mib: Some(2_048),
             gtt_used_mib: Some(325),
             gtt_total_mib: Some(30_956),
+            has_compute_offer: false,
             accelerator_count: 1,
             accelerators: Vec::new(),
             warm_model_count: 0,
@@ -1568,6 +1571,7 @@ worker-down|batch*|0/0/16/16|32768|gpu:1|drain
             vram_total_mib: Some(24_576),
             gtt_used_mib: None,
             gtt_total_mib: None,
+            has_compute_offer: false,
             accelerator_count: 0,
             accelerators: Vec::new(),
             warm_model_count: 0,
@@ -1703,6 +1707,7 @@ fn offload_recommendation_handles_ok_advisory_urgent_and_no_idle_target() {
             vram_total_mib: None,
             gtt_used_mib: None,
             gtt_total_mib: None,
+            has_compute_offer: false,
             accelerator_count: 0,
             accelerators: Vec::new(),
             warm_model_count: 0,
@@ -2188,5 +2193,103 @@ fn pulse_snapshot_projects_molten_compute_offer_v1_and_real_fleet_max_gpus() -> 
     );
     assert_eq!(snap.fleet_vram_total_mib, 57_344 + 102_400 + 65_536);
     assert_eq!(snap.fleet_vram_headroom_mib, 53_248 + 86_016 + 61_440);
+    Ok(())
+}
+
+#[test]
+fn b6_detached_compute_offer_stays_authoritative_and_slurm_gres_strips_parens() -> Result<(), String>
+{
+    let observed_at_ms = 1_796_800_000_000_u64;
+    // aspen3 publishes a live compute_offer where ALL accelerators are detached/faulted;
+    // even though Slurm still lists static gres and 104 GiB RAM (Strix Halo heuristic),
+    // the live compute_offer must remain authoritative (0 attached GPUs, 0 VRAM headroom).
+    let machines = json!({
+        "machines": [
+            {
+                "machine": "aspen3",
+                "health": "available",
+                "state": "reporting",
+                "draining": false,
+                "sessions": 1,
+                "pressure": {
+                    "cpu_permille": 100,
+                    "memory_permille": 200,
+                    "compute_offer": {
+                        "schema": "molten.compute.offer.v1",
+                        "host_id": "aspen3",
+                        "revision": 9,
+                        "topology_generation": 4,
+                        "observed_at_ms": observed_at_ms,
+                        "accelerators": [
+                            {
+                                "device_id": "usb4-rtx5080",
+                                "kind": "nvidia_cuda_gpu",
+                                "label": "RTX 5080 eGPU",
+                                "vram_total_mib": 16384,
+                                "vram_used_mib": 0,
+                                "compute_util_permille": 0,
+                                "unified_memory_pool": false,
+                                "hotplug_state": "detached",
+                                "generation_epoch": 2
+                            }
+                        ],
+                        "warm_model_digests": [],
+                        "kv_cache_prefixes": [],
+                        "peer_links": []
+                    }
+                }
+            }
+        ]
+    });
+    let slurm_nodes = parse_sinfo_output(
+        "\
+aspen3|compute|0/32/0/32|106496|gpu:rtx5080:1(S:0-1)|idle
+gpu-node-a|compute|0/16/0/16|65536|gpu:rtx5080:1(S:0-1)|idle
+gpu-node-b|compute|0/16/0/16|65536|gpu:a100:2(IDX:0-1)|idle
+",
+    );
+
+    let snap = build_pulse_snapshot(PulseInputs {
+        observed_at_ms,
+        claims_json: None,
+        machines_json: Some(&machines),
+        cas_online_by_host: &BTreeMap::new(),
+        local: &LocalHostTelemetry::default(),
+        swarm_news: Vec::new(),
+        deploy_receipts: Vec::new(),
+        lattice_runs: Vec::new(),
+        ai_subscriptions: Vec::new(),
+        slurm_nodes,
+    });
+
+    let aspen3 = snap
+        .compute_capacity
+        .iter()
+        .find(|c| c.host == "aspen3")
+        .ok_or_else(|| "missing aspen3 capacity".to_owned())?;
+    assert_eq!(aspen3.accelerator_count, 0);
+    assert_eq!(aspen3.gpu_mem_total_mib, Some(0));
+    assert_eq!(aspen3.vram_headroom_mib, Some(0));
+    assert!(!aspen3.unified_memory_pool);
+    assert!(!aspen3.inference_ready);
+    assert!(!aspen3.training_ready);
+
+    // Hosts without compute_offer parse parenthesized Slurm GRES suffixes accurately.
+    let node_a = snap
+        .compute_capacity
+        .iter()
+        .find(|c| c.host == "gpu-node-a")
+        .ok_or_else(|| "missing gpu-node-a capacity".to_owned())?;
+    assert_eq!(node_a.accelerator_count, 1);
+
+    let node_b = snap
+        .compute_capacity
+        .iter()
+        .find(|c| c.host == "gpu-node-b")
+        .ok_or_else(|| "missing gpu-node-b capacity".to_owned())?;
+    assert_eq!(node_b.accelerator_count, 2);
+
+    // Fleet total: 0 (aspen3 detached offer) + 1 (gpu-node-a) + 2 (gpu-node-b) = 3.
+    assert_eq!(snap.fleet_max_gpus, 3);
     Ok(())
 }
