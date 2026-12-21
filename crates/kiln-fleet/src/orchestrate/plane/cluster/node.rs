@@ -204,7 +204,10 @@ impl RaftStateMachine for KilnStateMachine {
             .snapshotter
             .begin_cursor(log_index, record.fencing_token)
         {
-            guard.last_apply_error = Some(err.to_string());
+            let reason = format!("begin sqlite applied cursor at index {log_index} failed: {err}");
+            guard.last_apply_error = Some(reason.clone());
+            guard.apply_halted = Some(reason.clone());
+            return Err(reason);
         }
 
         let authority = CommitAuthority::committed(CommittedEntry {
@@ -218,7 +221,10 @@ impl RaftStateMachine for KilnStateMachine {
             .snapshotter
             .write_cursor(log_index, record.fencing_token)
         {
-            guard.last_apply_error = Some(err.to_string());
+            let reason = format!("commit sqlite applied cursor at index {log_index} failed: {err}");
+            guard.last_apply_error = Some(reason.clone());
+            guard.apply_halted = Some(reason.clone());
+            return Err(reason);
         }
 
         guard.sqlite_cursor_index = log_index;
@@ -760,5 +766,134 @@ fn map_propose_error(err: RuntimeError, term: u64) -> CommitRefusal {
         | RuntimeError::Transport(reason)
         | RuntimeError::Codec(reason)
         | RuntimeError::Unauthenticated(reason) => CommitRefusal::ProposalRefused { reason },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn sample_commit_payload(term: u64, fencing_token: u64) -> Vec<u8> {
+        let principal = kiln_fleet_core::multi_user::PrincipalIdentity {
+            machine: "britton-desktop".to_owned(),
+            user_login: None,
+            token_id: None,
+            role: kiln_fleet_core::tokens::TokenRole::Admin,
+            allowed_repos: vec!["*".to_owned()],
+        };
+        let intent = CommitIntent::new("POST", "/v1/claims", &principal, b"{}");
+        let record = CommitRecord {
+            leader_node: "node-a".to_owned(),
+            fencing_token,
+            observed_ms: 1_770_000_000_000 + term,
+            intent,
+        };
+        serde_json::to_vec(&record).unwrap_or_default()
+    }
+
+    #[test]
+    fn apply_propagates_begin_cursor_failure_without_advancing_cursor_or_applying() {
+        let apply_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&apply_calls);
+        let applier = ReplicaApplier::new(move |_auth, _rec| {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            crate::http::Response::new(200, serde_json::json!({ "ok": true }))
+        });
+        let snapshotter = ReplicaSnapshotter::in_memory().with_durability_hooks(
+            || Ok((0, 0)),
+            |_idx, _tok| Err(RaftClusterError::Io("disk full on begin_cursor".to_owned())),
+            |_idx, _tok| Ok(()),
+            || Ok(()),
+            || Ok(false),
+        );
+        let sm = KilnStateMachine::new(applier, snapshotter, 1024 * 1024, 0, 0);
+        let term = 1_u64;
+        let fencing_token = (term << 32) | 1;
+        let payload = sample_commit_payload(term, fencing_token);
+
+        let err = sm.apply(1, term, fencing_token, &payload);
+        assert!(
+            err.is_err(),
+            "begin_cursor failure must return Err instead of swallowing"
+        );
+        assert_eq!(
+            apply_calls.load(Ordering::SeqCst),
+            0,
+            "applier must not execute when begin_cursor fails"
+        );
+
+        let guard = sm.state.lock().expect("state lock");
+        assert_eq!(
+            guard.sqlite_cursor_index, 0,
+            "sqlite_cursor_index must remain unchanged on begin_cursor error"
+        );
+        assert_eq!(guard.applied_total, 0);
+        assert!(
+            guard.apply_halted.is_some(),
+            "replica must be marked apply_halted after begin_cursor failure"
+        );
+        assert!(guard.last_apply_error.is_some());
+        drop(guard);
+
+        let follow_up = sm.apply(2, term, fencing_token, &payload);
+        assert!(
+            matches!(follow_up, Err(ref msg) if msg.contains("replica apply halted")),
+            "subsequent applies must fail closed once halted: {follow_up:?}"
+        );
+    }
+
+    #[test]
+    fn apply_propagates_write_cursor_failure_without_advancing_cursor_and_halts_replica() {
+        let apply_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&apply_calls);
+        let applier = ReplicaApplier::new(move |_auth, _rec| {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            crate::http::Response::new(200, serde_json::json!({ "ok": true }))
+        });
+        let snapshotter = ReplicaSnapshotter::in_memory().with_durability_hooks(
+            || Ok((4, (1_u64 << 32) | 1)),
+            |_idx, _tok| Ok(()),
+            |_idx, _tok| {
+                Err(RaftClusterError::Io(
+                    "sqlite busy on write_cursor".to_owned(),
+                ))
+            },
+            || Ok(()),
+            || Ok(true),
+        );
+        let term = 1_u64;
+        let fencing_token = (term << 32) | 1;
+        let sm = KilnStateMachine::new(applier, snapshotter, 1024 * 1024, 4, fencing_token);
+        let payload = sample_commit_payload(term, fencing_token);
+
+        let err = sm.apply(5, term, fencing_token, &payload);
+        assert!(
+            err.is_err(),
+            "write_cursor failure must return Err instead of swallowing"
+        );
+        assert_eq!(apply_calls.load(Ordering::SeqCst), 1);
+
+        let guard = sm.state.lock().expect("state lock");
+        assert_eq!(
+            guard.sqlite_cursor_index, 4,
+            "sqlite_cursor_index must remain at 4 when write_cursor fails at index 5"
+        );
+        assert_eq!(
+            guard.applied_total, 0,
+            "applied_total must not increment on write_cursor failure"
+        );
+        assert!(
+            guard.apply_halted.is_some(),
+            "replica must be marked apply_halted after write_cursor failure"
+        );
+        assert!(guard.last_apply_error.is_some());
+        drop(guard);
+
+        let follow_up = sm.apply(6, term, fencing_token, &payload);
+        assert!(
+            matches!(follow_up, Err(ref msg) if msg.contains("replica apply halted")),
+            "subsequent applies must fail closed once halted: {follow_up:?}"
+        );
     }
 }

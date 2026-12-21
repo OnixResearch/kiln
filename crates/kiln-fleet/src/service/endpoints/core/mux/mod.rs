@@ -315,6 +315,7 @@ impl crate::gateway::core::Service {
             ("POST", ["hc", "connections", "register"]) => self.d_hc_register(c),
             ("POST", ["hc", "connections", "remove"]) => self.d_hc_remove(c),
             ("GET", ["fleet", "rollout", "status"]) => self.rollout_status(q, t),
+            ("POST", ["fleet", "watchdog-probe"]) => self.d_watchdog_probe(c),
             _ if known::has_v1_route_path(&segments) => Err(crate::gateway::core::err_reply(
                 405,
                 "fleet_method",

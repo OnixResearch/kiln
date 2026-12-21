@@ -175,6 +175,7 @@ pub(super) const ENTRIES: &[crate::guard::authz::EntryPoint] = &[
     super::operator(super::FLEET_API, "POST /v1/hc/connections/register"),
     super::operator(super::FLEET_API, "POST /v1/hc/connections/remove"),
     super::observe(super::FLEET_API, "GET /v1/fleet/rollout/status"),
+    super::operator(super::FLEET_API, "POST /v1/fleet/watchdog-probe"),
     // ── Web campaign controls ──
     super::observe(
         super::CONTROLS,

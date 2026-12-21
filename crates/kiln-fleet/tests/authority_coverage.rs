@@ -155,9 +155,7 @@ fn extract_fn_bodies(src: &str) -> BTreeMap<String, String> {
         let Some(open_rel) = after_name.find('{') else {
             break;
         };
-        let open_pos = name_start
-            .saturating_add(name_end)
-            .saturating_add(open_rel);
+        let open_pos = name_start.saturating_add(name_end).saturating_add(open_rel);
         let Some(close_pos) = find_matching_delim(&clean, open_pos, '{', '}') else {
             break;
         };
@@ -775,8 +773,10 @@ fn extract_apply_replicated_route_map(
                                     }
                                 })
                                 .collect();
-                            let norm =
-                                normalize_route_pattern(&format!("{method} /v1/{}", concrete.join("/")));
+                            let norm = normalize_route_pattern(&format!(
+                                "{method} /v1/{}",
+                                concrete.join("/")
+                            ));
                             if let Some(handler) = extract_all_self_calls(sub_rhs).first() {
                                 route_map.insert(norm, handler.clone());
                             }
@@ -787,8 +787,7 @@ fn extract_apply_replicated_route_map(
         } else if let Some(handler) = extract_all_self_calls(&rhs).first() {
             for method in &methods {
                 for (segs, _) in &paths {
-                    let norm =
-                        normalize_route_pattern(&format!("{method} /v1/{}", segs.join("/")));
+                    let norm = normalize_route_pattern(&format!("{method} /v1/{}", segs.join("/")));
                     route_map.insert(norm, handler.clone());
                 }
             }
@@ -872,6 +871,10 @@ fn classified_non_replicated_routes() -> BTreeMap<&'static str, MutatingRoutePol
         ),
         (
             "POST /v1/cairn/depend",
+            MutatingRoutePolicy::LeaderFencedExternal,
+        ),
+        (
+            "POST /v1/fleet/watchdog-probe",
             MutatingRoutePolicy::LeaderFencedExternal,
         ),
         (
@@ -1093,8 +1096,8 @@ fn collect_all_endpoint_fn_bodies() -> Result<EndpointFnIndex, String> {
     let mut stack = vec![root];
     let mut out: EndpointFnIndex = BTreeMap::new();
     while let Some(dir) = stack.pop() {
-        let entries = std::fs::read_dir(&dir)
-            .map_err(|err| format!("read_dir {}: {err}", dir.display()))?;
+        let entries =
+            std::fs::read_dir(&dir).map_err(|err| format!("read_dir {}: {err}", dir.display()))?;
         for entry in entries {
             let entry = entry.map_err(|err| format!("dir entry: {err}"))?;
             let path = entry.path();
@@ -1155,7 +1158,9 @@ fn audit_no_durable_writes(
     violations: &mut Vec<String>,
 ) {
     let Some(defs) = all_endpoint_fns.get(fn_name) else {
-        violations.push(format!("{context}: function `{fn_name}` not found in endpoints"));
+        violations.push(format!(
+            "{context}: function `{fn_name}` not found in endpoints"
+        ));
         return;
     };
     if defs.len() != 1 {
@@ -1255,7 +1260,10 @@ fn expand_replicated_dispatch_macros(
             let fn_name = lhs.trim();
             let rhs = rhs.trim();
             let body = match kind {
-                "machine_body" | "machine_id_body" | "principal_body" | "principal_id_body"
+                "machine_body"
+                | "machine_id_body"
+                | "principal_body"
+                | "principal_id_body"
                 | "replicated_pane_body" => {
                     format!("self.admit_replicated(c, |_| self.{rhs}(c));")
                 }
@@ -1476,9 +1484,8 @@ fn every_mutating_v1_route_is_replicated_or_explicitly_fenced() -> Result<(), St
     let clean_triggers = strip_comments_and_strings(trigger_dispatch);
     match clean_triggers.find("self.require_leader_fence()") {
         None => {
-            violations.push(
-                "POST /v1/triggers/* must enforce self.require_leader_fence()".to_owned(),
-            );
+            violations
+                .push("POST /v1/triggers/* must enforce self.require_leader_fence()".to_owned());
         }
         Some(fence_pos) => {
             for dispatch_anchor in [

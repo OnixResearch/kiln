@@ -753,6 +753,14 @@ impl crate::gateway::core::Service {
         self.slurm_cairn_dag_launch(c.principal, &c.request.body, c.now_ms)
     }
 
+    pub(super) fn d_watchdog_probe(
+        &self,
+        c: &super::DispatchCtx<'_>,
+    ) -> crate::gateway::core::Handled {
+        self.require_leader_fence()?;
+        self.handle_watchdog_probe_http(c.principal, &c.request.body, c.now_ms)
+    }
+
     /// The state machine every cluster replica registers: it applies each
     /// committed command at the leader's admission instant. The service is
     /// held weakly so the voter never keeps it alive past shutdown.

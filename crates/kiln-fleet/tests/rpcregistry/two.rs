@@ -203,6 +203,7 @@ const NEGATIVE_QUERY_CASES: &[(&str, &str, Option<&str>)] = &[
     ("GET", "/v1/fleet/rollout/status", Some("since_seq=abc")),
     ("GET", "/v1/fleet/rollout/status", Some("since_seq=-1")),
     ("GET", "/v1/fleet/rollout/status", Some("unknown=1")),
+    ("POST", "/v1/fleet/watchdog-probe", Some("unexpected=1")),
 ];
 
 // r[verify kiln.fleet.rpc_registry.query_bounds]

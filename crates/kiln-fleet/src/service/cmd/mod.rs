@@ -61,7 +61,7 @@ pub const USAGE: &str = "usage:
   kiln-fleet install-shift-left-hooks [--repo PATH | --workspace-root DIR | --install-git-template [--template-dir DIR] [--set-global-config]] [--only-clean] [--fleet-index PATH] [--playbook-store PATH] [--vein-bin PATH] [--octet-bin PATH] [--octet-cache-dir PATH] [--kiln-bin PATH] [--dry-run] [--json]
   kiln-fleet speculative-plan (--local --input PATH | --live (--rev REV [--arch ARCHES] [--repo OWNER/REPO] [--change-id ID] | --input PATH) [--server URL])
   kiln-fleet canary-plan (--local | --live [--server URL]) --input PATH
-  kiln-fleet report-watchdog-probe (--input PATH|- | --stdin) [--server URL]
+  kiln-fleet report-watchdog-probe (--input PATH|-|--stdin) [--server URL]
   kiln-fleet watchdog-probes [--server URL]
   kiln-fleet rollout-status [--since-seq N] [--follow [--interval-ms MS] [--max-polls N] [--host HOST]... [--until-settled]] [--server URL]
   kiln-fleet status [--format json|waybar|tmux] [--server URL]

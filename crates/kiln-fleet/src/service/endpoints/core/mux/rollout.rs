@@ -177,12 +177,16 @@ impl crate::gateway::core::Service {
         ))
     }
 
-    /// Dispatch `POST /v1/fleet/{speculative-plan,canary-plan,watchdog-probe}`
-    /// and `GET /v1/fleet/watchdog-probes` ahead of `dispatch_v1` (whose match
+    /// Dispatch `POST /v1/fleet/{speculative-plan,canary-plan}` and
+    /// `GET /v1/fleet/watchdog-probes` ahead of `dispatch_v1` (whose match
     /// arms map 1:1 to `FLEET_RPC_REGISTRY`).
     ///
-    /// Returns `None` for any path that is not a fleet rollout or watchdog
-    /// probe route.
+    /// `POST /v1/fleet/watchdog-probe` is dispatched inside `dispatch_v1`
+    /// through `d_watchdog_probe` so it is statically enforced as
+    /// leader-fenced by `authority_coverage`.
+    ///
+    /// Returns `None` for any path that is not a fleet rollout planner or
+    /// watchdog-probes read route.
     pub(super) fn dispatch_rollout_plan(
         &self,
         method: &str,
@@ -240,23 +244,6 @@ impl crate::gateway::core::Service {
                 };
                 Some(response)
             }
-            ["fleet", "watchdog-probe"] => {
-                if method != "POST" {
-                    return Some(crate::http::Response::error(
-                        405,
-                        "fleet_method",
-                        "method not allowed on this route",
-                    ));
-                }
-                if c.request.query.is_some() {
-                    return Some(crate::http::Response::error(
-                        400,
-                        "fleet_query",
-                        "POST /v1/fleet/watchdog-probe does not accept query parameters",
-                    ));
-                }
-                Some(self.handle_watchdog_probe_http(&c.request.body, c.now_ms))
-            }
             ["fleet", "watchdog-probes"] => {
                 if method != "GET" {
                     return Some(crate::http::Response::error(
@@ -278,12 +265,51 @@ impl crate::gateway::core::Service {
         }
     }
 
-    fn handle_watchdog_probe_http(&self, body: &[u8], now_ms: u64) -> crate::http::Response {
+    pub(super) fn handle_watchdog_probe_http(
+        &self,
+        principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
+        body: &[u8],
+        now_ms: u64,
+    ) -> crate::gateway::core::Handled {
         let input = match crate::service::cmd::decode::rollout_plan::parse_watchdog_probe_body(body)
         {
             Ok(parsed) => parsed,
-            Err(error) => return crate::http::Response::new(error.status, error.body),
+            Err(error) => return Ok(crate::http::Response::new(error.status, error.body)),
         };
+        let is_operator = principal.is_admin()
+            || (principal.token_id.is_none()
+                && self.config.is_operator(principal.machine.as_str()));
+        if !is_operator && input.probe.host != principal.machine {
+            crate::log::warn(
+                "api.watchdog_probe_host_spoof_denied",
+                serde_json::json!({
+                    "principal_machine": principal.machine,
+                    "probe_host": input.probe.host,
+                }),
+            );
+            return Err(crate::gateway::core::err_reply(
+                403,
+                "fleet_watchdog_probe_forbidden",
+                format!(
+                    "peer `{}` may only report watchdog probes for its own host (got `{}`)",
+                    principal.machine, input.probe.host
+                ),
+            ));
+        }
+        if !is_operator && input.policy.is_some() {
+            crate::log::warn(
+                "api.watchdog_probe_policy_override_denied",
+                serde_json::json!({
+                    "principal_machine": principal.machine,
+                    "probe_host": input.probe.host,
+                }),
+            );
+            return Err(crate::gateway::core::err_reply(
+                403,
+                "fleet_watchdog_probe_policy_forbidden",
+                "non-operator peers may not override watchdog gate policy thresholds",
+            ));
+        }
         let host = input.probe.host.clone();
         let evaluation = self.record_watchdog_probe(input.probe, input.policy, now_ms);
         crate::log::info(
@@ -295,7 +321,7 @@ impl crate::gateway::core::Service {
                 "action": evaluation.action,
             }),
         );
-        crate::http::Response::new(
+        Ok(crate::http::Response::new(
             200,
             serde_json::json!({
                 "schema": crate::service::cmd::decode::rollout_plan::HTTP_WATCHDOG_PROBE_SCHEMA,
@@ -304,7 +330,7 @@ impl crate::gateway::core::Service {
                 "ingested_at_ms": now_ms,
                 "evaluation": evaluation,
             }),
-        )
+        ))
     }
 
     fn handle_watchdog_probes_http(&self, now_ms: u64) -> crate::http::Response {

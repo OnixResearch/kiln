@@ -1810,4 +1810,101 @@ mod tests {
             Err(MantleExecError::InvalidFlakeReplay { .. })
         ));
     }
+
+    #[test]
+    fn flake_replay_v1_canonical_schema_fields_are_frozen() {
+        use alloc::collections::BTreeSet;
+        assert_eq!(FLAKE_REPLAY_SCHEMA_V1, "mantle.flake-replay.v1");
+
+        // 1. Minimal required-only payload locks exact required serialized keys.
+        let minimal_json = alloc::format!(
+            r#"{{
+                "schema": "mantle.flake-replay.v1",
+                "target": "//crates/kiln-fleet:test",
+                "bundle_blake3": "{DIGEST_A}",
+                "replay_bundle_path": "/var/lib/mantle/replays/min.tar.zst",
+                "attempts": 1
+            }}"#
+        );
+        let minimal = extract_flake_replay_record(&minimal_json)
+            .expect("canonical minimal mantle.flake-replay.v1 must validate");
+        let minimal_val = serde_json::to_value(&minimal).expect("serialize minimal record");
+        let minimal_keys: BTreeSet<&str> = minimal_val
+            .as_object()
+            .expect("serialized record must be JSON object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let expected_minimal_keys: BTreeSet<&str> = BTreeSet::from([
+            "schema",
+            "target",
+            "bundle_blake3",
+            "replay_bundle_path",
+            "attempts",
+            "flaked_then_passed",
+            "cockpit_index_key",
+        ]);
+        assert_eq!(
+            minimal_keys, expected_minimal_keys,
+            "minimal mantle.flake-replay.v1 serialized keys must remain frozen"
+        );
+
+        // 2. Full payload locks exact complete field set (no drift/collision with Aspen index entries).
+        let full_json = alloc::format!(
+            r#"{{
+                "schema": "mantle.flake-replay.v1",
+                "target": "//crates/kiln-fleet:test",
+                "test_name": "rollout::gate_ok",
+                "bundle_blake3": "{DIGEST_A}",
+                "replay_bundle_path": "/var/lib/mantle/replays/full.tar.zst",
+                "attempts": 2,
+                "flaked_then_passed": true,
+                "exit_code": 0,
+                "seed": 42,
+                "failure_summary": "transient socket timeout on attempt 1"
+            }}"#
+        );
+        let full = extract_flake_replay_record(&full_json)
+            .expect("canonical full mantle.flake-replay.v1 must validate");
+        let full_val = serde_json::to_value(&full).expect("serialize full record");
+        let full_keys: BTreeSet<&str> = full_val
+            .as_object()
+            .expect("serialized record must be JSON object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let expected_full_keys: BTreeSet<&str> = BTreeSet::from([
+            "schema",
+            "target",
+            "test_name",
+            "bundle_blake3",
+            "replay_bundle_path",
+            "attempts",
+            "flaked_then_passed",
+            "exit_code",
+            "seed",
+            "failure_summary",
+            "cockpit_index_key",
+        ]);
+        assert_eq!(
+            full_keys, expected_full_keys,
+            "full mantle.flake-replay.v1 serialized keys must remain frozen"
+        );
+
+        // 3. Unknown fields (e.g., Aspen index fields) MUST fail closed via deny_unknown_fields.
+        let with_foreign_field = alloc::format!(
+            r#"{{
+                "schema": "mantle.flake-replay.v1",
+                "target": "//crates/kiln-fleet:test",
+                "bundle_blake3": "{DIGEST_A}",
+                "replay_bundle_path": "/var/lib/mantle/replays/min.tar.zst",
+                "attempts": 1,
+                "indexed_at_ms": 1770000000000
+            }}"#
+        );
+        assert!(matches!(
+            extract_flake_replay_record(&with_foreign_field),
+            Err(MantleExecError::InvalidFlakeReplay { .. })
+        ));
+    }
 }

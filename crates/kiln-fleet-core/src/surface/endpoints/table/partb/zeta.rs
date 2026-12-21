@@ -311,3 +311,17 @@ pub(super) const ROLLOUT_STATUS: crate::rpc_registry::FleetRpcSpec =
         web_proxy: crate::rpc_registry::WebProxyPolicy::ExactPath,
         authority_route: "GET /v1/fleet/rollout/status",
     };
+
+pub(super) const WATCHDOG_PROBE_TAG: u8 =
+    super::super::super::codes::FleetRpcId::WatchdogProbe as u8;
+pub(super) const WATCHDOG_PROBE: crate::rpc_registry::FleetRpcSpec =
+    crate::rpc_registry::FleetRpcSpec {
+        id: "fleet.watchdog.probe",
+        method: crate::rpc_registry::HttpMethod::Post,
+        path: "/v1/fleet/watchdog-probe",
+        access: crate::rpc_registry::AccessTier::PeerWrite,
+        cli_command: Some("report-watchdog-probe"),
+        mcp_tool: Some("kiln_watchdog_probe"),
+        web_proxy: crate::rpc_registry::WebProxyPolicy::Denied,
+        authority_route: "POST /v1/fleet/watchdog-probe",
+    };

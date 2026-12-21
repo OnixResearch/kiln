@@ -3419,3 +3419,192 @@ fn http_and_mcp_canary_plan_enforce_rising_tide_preflight_gate_fail_closed() -> 
     );
     Ok(())
 }
+
+#[test]
+fn watchdog_probe_enforces_leader_fence_peer_host_identity_and_policy_override_denial() -> TestResult
+{
+    const ASPEN2_GEN_DIGEST: &str =
+        "/nix/store/vnc1qqfyinw4ibp1gdrgl3034chdwvbd-onixos-system-aspen2";
+    let now_ms = 1_770_000_000_000_u64;
+    let fleet = spawn_loopback_fleet()?;
+
+    let probe_for = |host: &str| {
+        serde_json::json!({
+            "host": host,
+            "systemd_units_active": true,
+            "failed_units": [],
+            "creds_agent_healthy": true,
+            "vault_unsealed": true,
+            "tailscale_reachable": true,
+            "generation_digest": ASPEN2_GEN_DIGEST,
+            "expected_generation_digest": ASPEN2_GEN_DIGEST,
+            "probe_age_secs": 0,
+            "max_probe_age_secs": 60
+        })
+    };
+
+    // 1. Cross-host spoofing: non-operator peer `host-a` spoofing `probe.host = "host-b"` gets 403.
+    let spoof_resp = fleet.service.route(
+        "host-a",
+        &crate::http::Request::new(
+            "POST".to_owned(),
+            "/v1/fleet/watchdog-probe".to_owned(),
+            None,
+            serde_json::to_vec(&probe_for("host-b"))?,
+        ),
+        now_ms,
+    );
+    assert_eq!(
+        spoof_resp.status, 403,
+        "peer spoofing another host's watchdog probe must be denied 403: {}",
+        spoof_resp.body
+    );
+    assert_eq!(
+        spoof_resp.body.get("code"),
+        Some(&serde_json::json!("fleet_watchdog_probe_forbidden"))
+    );
+    assert!(
+        fleet.service.latest_watchdog_probes().is_empty(),
+        "spoofed probe must not be stored in the inbox"
+    );
+
+    // 2. Policy override denial: non-operator peer `host-a` reporting its own host
+    //    with `policy: Some(...)` gets 403 and does not store anything.
+    let policy_override_envelope = serde_json::json!({
+        "probe": probe_for("host-a"),
+        "policy": {
+            "max_probe_age_secs": 999_999,
+            "max_degraded_retries": 100
+        }
+    });
+    let policy_resp = fleet.service.route(
+        "host-a",
+        &crate::http::Request::new(
+            "POST".to_owned(),
+            "/v1/fleet/watchdog-probe".to_owned(),
+            None,
+            serde_json::to_vec(&policy_override_envelope)?,
+        ),
+        now_ms + 10,
+    );
+    assert_eq!(
+        policy_resp.status, 403,
+        "non-operator peer supplying policy override must be denied 403: {}",
+        policy_resp.body
+    );
+    assert_eq!(
+        policy_resp.body.get("code"),
+        Some(&serde_json::json!("fleet_watchdog_probe_policy_forbidden"))
+    );
+    assert!(
+        fleet.service.latest_watchdog_probes().is_empty(),
+        "policy-override probe must not be stored in the inbox"
+    );
+
+    // 3. Legitimate self-host probe from non-operator peer `host-a` without policy succeeds (200)
+    //    and records `policy: None` so rollout_loop uses the leader's authoritative policy.
+    let self_resp = fleet.service.route(
+        "host-a",
+        &crate::http::Request::new(
+            "POST".to_owned(),
+            "/v1/fleet/watchdog-probe".to_owned(),
+            None,
+            serde_json::to_vec(&probe_for("host-a"))?,
+        ),
+        now_ms + 20,
+    );
+    assert_eq!(
+        self_resp.status, 200,
+        "peer reporting its own host without policy override must succeed: {}",
+        self_resp.body
+    );
+    let stored = fleet.service.latest_watchdog_probe_entries();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].probe.host, "host-a");
+    assert!(
+        stored[0].policy.is_none(),
+        "peer-submitted probe must never persist a custom policy override"
+    );
+
+    // 4. Operator principal (`britton-desktop`) MAY report for another host and MAY supply policy.
+    let operator_resp = fleet.service.route(
+        "britton-desktop",
+        &crate::http::Request::new(
+            "POST".to_owned(),
+            "/v1/fleet/watchdog-probe".to_owned(),
+            None,
+            serde_json::to_vec(&serde_json::json!({
+                "probe": probe_for("host-b"),
+                "policy": {
+                    "max_probe_age_secs": 120,
+                    "expected_generation_digest": ASPEN2_GEN_DIGEST,
+                    "max_degraded_retries": 1
+                }
+            }))?,
+        ),
+        now_ms + 30,
+    );
+    assert_eq!(
+        operator_resp.status, 200,
+        "operator machine must be permitted to submit probes with explicit policy: {}",
+        operator_resp.body
+    );
+
+    // 5. Follower leader-fencing: when a Raft follower receives POST /v1/fleet/watchdog-probe,
+    //    it MUST NOT silently black-hole with 200; it must return 503 fleet_cluster_not_leader.
+    let follower_fleet = spawn_loopback_fleet()?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let listen_addr = listener.local_addr()?;
+    let peer_b = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let peer_c = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let key = crate::orchestrate::plane::cluster::ClusterKey::derive(
+        b"watchdog-probe-follower-fence-test-secret",
+    )
+    .map_err(|err| format!("derive cluster key: {err}"))?;
+    let mut peers = std::collections::BTreeMap::new();
+    peers.insert("node-b".to_owned(), peer_b);
+    peers.insert("node-c".to_owned(), peer_c);
+    let state_dir = follower_fleet._dir.path().join("raft-state");
+    let settings =
+        crate::orchestrate::plane::cluster::ClusterSettings::new("node-a", listen_addr, peers, key)
+            .with_listener(listener)
+            .with_state_dir(state_dir)
+            .with_bootstrap(false);
+    let cluster = std::sync::Arc::new(
+        crate::orchestrate::plane::cluster::ClusterCoordinator::start_with_snapshotter(
+            settings,
+            follower_fleet.service.replica_applier(),
+            follower_fleet.service.replica_snapshotter(),
+        )
+        .map_err(|err| format!("start follower cluster coordinator: {err}"))?,
+    );
+    follower_fleet
+        .service
+        .attach_cluster(std::sync::Arc::clone(&cluster));
+
+    let follower_resp = follower_fleet.service.route(
+        "host-a",
+        &crate::http::Request::new(
+            "POST".to_owned(),
+            "/v1/fleet/watchdog-probe".to_owned(),
+            None,
+            serde_json::to_vec(&probe_for("host-a"))?,
+        ),
+        now_ms + 40,
+    );
+    assert_eq!(
+        follower_resp.status, 503,
+        "follower MUST reject POST /v1/fleet/watchdog-probe instead of black-holing 200: {}",
+        follower_resp.body
+    );
+    assert_eq!(
+        follower_resp.body.get("code"),
+        Some(&serde_json::json!("fleet_cluster_not_leader"))
+    );
+    assert!(
+        follower_fleet.service.latest_watchdog_probes().is_empty(),
+        "follower must not record a watchdog probe into its local inbox"
+    );
+    let _ = cluster.shutdown();
+    Ok(())
+}
