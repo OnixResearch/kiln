@@ -23,6 +23,9 @@ pub const INSTALL_SHIFT_LEFT_HOOKS_SCHEMA_V1: &str = "kiln.install-shift-left-ho
 /// Schema identifier for `kiln-fleet install-shift-left-hooks --workspace-root ... --json` output.
 pub const INSTALL_SHIFT_LEFT_HOOKS_BATCH_SCHEMA_V1: &str = "kiln.install-shift-left-hooks-batch.v1";
 
+/// Schema identifier for `kiln-fleet install-shift-left-hooks --install-git-template --json` output.
+pub const INSTALL_GIT_TEMPLATE_SCHEMA_V1: &str = "kiln.install-git-template.v1";
+
 /// Opening sentinel marking the managed shift-left hook block.
 pub const SHIFT_LEFT_HOOK_BEGIN_SENTINEL: &str = "# BEGIN KILN-SHIFT-LEFT-HOOK";
 
@@ -38,17 +41,22 @@ const DEFAULT_PLAYBOOK_STORE_REL: &str = ".kiln/mneme-playbook-store.json";
 const DEFAULT_POST_EDIT_GUARD_REL: &str = ".kiln/post-edit-vein-guard.sh";
 
 const INSTALL_HOOKS_USAGE: &str = "usage:
-  kiln-fleet install-shift-left-hooks [--repo PATH | --workspace-root DIR] [--only-clean] [--fleet-index PATH] [--playbook-store PATH] [--vein-bin PATH] [--kiln-bin PATH] [--dry-run] [--json]";
+  kiln-fleet install-shift-left-hooks [--repo PATH | --workspace-root DIR | --install-git-template [--template-dir DIR] [--set-global-config]] [--only-clean] [--fleet-index PATH] [--playbook-store PATH] [--vein-bin PATH] [--octet-bin PATH] [--octet-cache-dir PATH] [--kiln-bin PATH] [--dry-run] [--json]";
 
 /// Parsed CLI options for `kiln-fleet install-shift-left-hooks`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InstallShiftLeftHooksOptions {
     pub repo: PathBuf,
     pub workspace_root: Option<PathBuf>,
+    pub install_git_template: bool,
+    pub template_dir: Option<PathBuf>,
+    pub set_global_config: bool,
     pub only_clean: bool,
     pub fleet_index: Option<PathBuf>,
     pub playbook_store: Option<PathBuf>,
     pub vein_bin: Option<PathBuf>,
+    pub octet_bin: Option<PathBuf>,
+    pub octet_cache_dir: Option<PathBuf>,
     pub kiln_bin: Option<PathBuf>,
     pub dry_run: bool,
     pub json: bool,
@@ -62,6 +70,18 @@ pub struct InstallShiftLeftHooksOutput {
     pub repo: String,
     pub pre_commit_hook: String,
     pub post_edit_hook: String,
+    pub dry_run: bool,
+    pub changed: bool,
+}
+
+/// Deterministic JSON output emitted by `kiln-fleet install-shift-left-hooks --install-git-template --json`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallGitTemplateOutput {
+    pub schema: String,
+    pub template_dir: String,
+    pub pre_commit_hook: String,
+    pub global_config_updated: bool,
     pub dry_run: bool,
     pub changed: bool,
 }
@@ -127,10 +147,15 @@ pub(super) fn handle(arguments: &[String]) -> Result<i32, super::args::Usage> {
 fn parse_options(arguments: &[String]) -> Result<InstallShiftLeftHooksOptions, super::args::Usage> {
     let mut repo: Option<PathBuf> = None;
     let mut workspace_root: Option<PathBuf> = None;
+    let mut install_git_template = false;
+    let mut template_dir: Option<PathBuf> = None;
+    let mut set_global_config = false;
     let mut only_clean = false;
     let mut fleet_index: Option<PathBuf> = None;
     let mut playbook_store: Option<PathBuf> = None;
     let mut vein_bin: Option<PathBuf> = None;
+    let mut octet_bin: Option<PathBuf> = None;
+    let mut octet_cache_dir: Option<PathBuf> = None;
     let mut kiln_bin: Option<PathBuf> = None;
     let mut dry_run = false;
     let mut json = false;
@@ -153,6 +178,18 @@ fn parse_options(arguments: &[String]) -> Result<InstallShiftLeftHooksOptions, s
                     ));
                 }
             }
+            "--install-git-template" => {
+                install_git_template = true;
+            }
+            "--template-dir" => {
+                let value = next_value(arguments, &mut index, "--template-dir")?;
+                if template_dir.replace(PathBuf::from(value)).is_some() {
+                    return Err(super::args::Usage("--template-dir is repeated".to_owned()));
+                }
+            }
+            "--set-global-config" => {
+                set_global_config = true;
+            }
             "--only-clean" => {
                 only_clean = true;
             }
@@ -174,6 +211,20 @@ fn parse_options(arguments: &[String]) -> Result<InstallShiftLeftHooksOptions, s
                 let value = next_value(arguments, &mut index, "--vein-bin")?;
                 if vein_bin.replace(PathBuf::from(value)).is_some() {
                     return Err(super::args::Usage("--vein-bin is repeated".to_owned()));
+                }
+            }
+            "--octet-bin" => {
+                let value = next_value(arguments, &mut index, "--octet-bin")?;
+                if octet_bin.replace(PathBuf::from(value)).is_some() {
+                    return Err(super::args::Usage("--octet-bin is repeated".to_owned()));
+                }
+            }
+            "--octet-cache-dir" => {
+                let value = next_value(arguments, &mut index, "--octet-cache-dir")?;
+                if octet_cache_dir.replace(PathBuf::from(value)).is_some() {
+                    return Err(super::args::Usage(
+                        "--octet-cache-dir is repeated".to_owned(),
+                    ));
                 }
             }
             "--kiln-bin" => {
@@ -199,14 +250,30 @@ fn parse_options(arguments: &[String]) -> Result<InstallShiftLeftHooksOptions, s
             "--repo and --workspace-root are mutually exclusive".to_owned(),
         ));
     }
+    if install_git_template && (repo.is_some() || workspace_root.is_some()) {
+        return Err(super::args::Usage(
+            "--install-git-template is mutually exclusive with --repo and --workspace-root"
+                .to_owned(),
+        ));
+    }
+    if !install_git_template && (template_dir.is_some() || set_global_config) {
+        return Err(super::args::Usage(
+            "--template-dir and --set-global-config require --install-git-template".to_owned(),
+        ));
+    }
 
     Ok(InstallShiftLeftHooksOptions {
         repo: repo.unwrap_or_else(|| PathBuf::from(".")),
         workspace_root,
+        install_git_template,
+        template_dir,
+        set_global_config,
         only_clean,
         fleet_index,
         playbook_store,
         vein_bin,
+        octet_bin,
+        octet_cache_dir,
         kiln_bin,
         dry_run,
         json,
@@ -234,6 +301,9 @@ pub fn execute(
     stdout: &mut dyn std::io::Write,
     stderr: &mut dyn std::io::Write,
 ) -> i32 {
+    if options.install_git_template {
+        return execute_git_template(options, stdout, stderr);
+    }
     if let Some(workspace_root) = options.workspace_root.as_deref() {
         return execute_batch(workspace_root, options, stdout, stderr);
     }
@@ -288,6 +358,134 @@ pub fn execute(
             super::EXIT_REFUSED
         }
     }
+}
+
+fn execute_git_template(
+    options: &InstallShiftLeftHooksOptions,
+    stdout: &mut dyn std::io::Write,
+    stderr: &mut dyn std::io::Write,
+) -> i32 {
+    match install_git_template(options) {
+        Ok(output) => {
+            if options.json {
+                match serde_json::to_string_pretty(&output) {
+                    Ok(rendered) => {
+                        if writeln!(stdout, "{rendered}").is_err() {
+                            return super::EXIT_REFUSED;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = writeln!(
+                            stderr,
+                            "install-shift-left-hooks: failed to render git-template JSON: {err}"
+                        );
+                        return super::EXIT_REFUSED;
+                    }
+                }
+            } else {
+                let status = if output.dry_run {
+                    if output.changed {
+                        "DRY-RUN (would update)"
+                    } else {
+                        "DRY-RUN (up-to-date)"
+                    }
+                } else if output.changed {
+                    "INSTALLED"
+                } else {
+                    "UP-TO-DATE"
+                };
+                let _ = writeln!(
+                    stdout,
+                    "install-shift-left-hooks (git-template): {status}\n  template-dir: {}\n  pre-commit: {}\n  global-config-updated: {}",
+                    output.template_dir, output.pre_commit_hook, output.global_config_updated
+                );
+            }
+            super::EXIT_OK
+        }
+        Err(error) => {
+            if options.json {
+                let payload = serde_json::json!({
+                    "schema": INSTALL_GIT_TEMPLATE_SCHEMA_V1,
+                    "error": error,
+                });
+                let _ = writeln!(stderr, "{payload}");
+            } else {
+                let _ = writeln!(stderr, "install-shift-left-hooks: error: {error}");
+            }
+            super::EXIT_REFUSED
+        }
+    }
+}
+
+fn install_git_template(
+    options: &InstallShiftLeftHooksOptions,
+) -> Result<InstallGitTemplateOutput, String> {
+    let template_dir = resolve_template_dir(options.template_dir.as_deref())?;
+    let pre_commit_path = template_dir.join("hooks").join("pre-commit");
+    let pre_commit_block = render_pre_commit_block(options);
+
+    let hook_changed = sync_hook_file(
+        &pre_commit_path,
+        &pre_commit_block,
+        options.dry_run,
+        ".kiln-template-pre-commit",
+    )?;
+
+    let mut global_config_updated = false;
+    if options.set_global_config && !options.dry_run {
+        set_global_git_template_dir(&template_dir)?;
+        global_config_updated = true;
+    }
+
+    Ok(InstallGitTemplateOutput {
+        schema: INSTALL_GIT_TEMPLATE_SCHEMA_V1.to_owned(),
+        template_dir: template_dir.display().to_string(),
+        pre_commit_hook: pre_commit_path.display().to_string(),
+        global_config_updated,
+        dry_run: options.dry_run,
+        changed: hook_changed || global_config_updated,
+    })
+}
+
+fn resolve_template_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(dir) = explicit {
+        return Ok(dir.to_path_buf());
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return Ok(PathBuf::from(xdg).join("kiln").join("git-template"));
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return Ok(PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("kiln")
+            .join("git-template"));
+    }
+    Err(
+        "cannot determine default git template directory: neither --template-dir, XDG_DATA_HOME, nor HOME is set"
+            .to_owned(),
+    )
+}
+
+fn set_global_git_template_dir(template_dir: &Path) -> Result<(), String> {
+    let output = std::process::Command::new("git")
+        .args(["config", "--global", "init.templateDir"])
+        .arg(template_dir)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|err| format!("failed to run git config --global init.templateDir: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "git config --global init.templateDir failed: {}",
+            stderr.trim()
+        ));
+    }
+    Ok(())
 }
 
 fn execute_batch(
@@ -448,10 +646,15 @@ fn install_hooks_batch(
         let single_options = InstallShiftLeftHooksOptions {
             repo: repo_path.clone(),
             workspace_root: None,
+            install_git_template: false,
+            template_dir: None,
+            set_global_config: false,
             only_clean: false,
             fleet_index: options.fleet_index.clone(),
             playbook_store: options.playbook_store.clone(),
             vein_bin: options.vein_bin.clone(),
+            octet_bin: options.octet_bin.clone(),
+            octet_cache_dir: options.octet_cache_dir.clone(),
             kiln_bin: options.kiln_bin.clone(),
             dry_run: options.dry_run,
             json: options.json,
@@ -676,6 +879,14 @@ fn render_pre_commit_block(options: &InstallShiftLeftHooksOptions) -> String {
         None => format!("\"$REPO_ROOT/{DEFAULT_PLAYBOOK_STORE_REL}\""),
     };
 
+    let fleet_index_flag = match options.fleet_index.as_deref() {
+        Some(path) => format!(
+            " --fleet-index {}",
+            shell_single_quote(&path.display().to_string())
+        ),
+        None => String::new(),
+    };
+
     let vein_flag = match options.vein_bin.as_deref() {
         Some(path) => format!(
             " --vein-bin {}",
@@ -684,10 +895,26 @@ fn render_pre_commit_block(options: &InstallShiftLeftHooksOptions) -> String {
         None => String::new(),
     };
 
+    let octet_flag = match options.octet_bin.as_deref() {
+        Some(path) => format!(
+            " --octet-bin {}",
+            shell_single_quote(&path.display().to_string())
+        ),
+        None => String::new(),
+    };
+
+    let octet_cache_flag = match options.octet_cache_dir.as_deref() {
+        Some(path) => format!(
+            " --octet-cache-dir {}",
+            shell_single_quote(&path.display().to_string())
+        ),
+        None => String::new(),
+    };
+
     format!(
         "{SHIFT_LEFT_HOOK_BEGIN_SENTINEL}\n\
 REPO_ROOT=\"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\"\n\
-{kiln_bin_quoted} pre-commit-vein-gate --repo \"$REPO_ROOT\" --diff-base HEAD --ingest-mneme {store_expr}{vein_flag} || exit $?\n\
+{kiln_bin_quoted} pre-commit-vein-gate --repo \"$REPO_ROOT\" --diff-base HEAD --ingest-mneme {store_expr}{fleet_index_flag}{vein_flag}{octet_flag}{octet_cache_flag} || exit $?\n\
 {SHIFT_LEFT_HOOK_END_SENTINEL}"
     )
 }
@@ -928,6 +1155,54 @@ mod tests {
             .collect();
         let err = parse_options(&args);
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn parse_options_validates_install_git_template_combinations() -> Result<(), String> {
+        let ok_args: Vec<String> = [
+            "--install-git-template",
+            "--template-dir",
+            "/tmp/kiln-tmpl",
+            "--fleet-index",
+            "/tmp/fleet.bin",
+            "--vein-bin",
+            "/usr/bin/vein",
+            "--octet-bin",
+            "/usr/bin/cargo-octet",
+            "--octet-cache-dir",
+            "/tmp/octet-cache",
+            "--dry-run",
+            "--json",
+        ]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+        let parsed = parse_options(&ok_args).map_err(|err| err.0)?;
+        assert!(parsed.install_git_template);
+        assert_eq!(parsed.template_dir, Some(PathBuf::from("/tmp/kiln-tmpl")));
+        assert_eq!(parsed.octet_bin, Some(PathBuf::from("/usr/bin/cargo-octet")));
+        assert_eq!(
+            parsed.octet_cache_dir,
+            Some(PathBuf::from("/tmp/octet-cache"))
+        );
+        let block = render_pre_commit_block(&parsed);
+        assert!(block.contains("--fleet-index '/tmp/fleet.bin'"));
+        assert!(block.contains("--vein-bin '/usr/bin/vein'"));
+        assert!(block.contains("--octet-bin '/usr/bin/cargo-octet'"));
+        assert!(block.contains("--octet-cache-dir '/tmp/octet-cache'"));
+
+        let conflict: Vec<String> = ["--install-git-template", "--repo", "/tmp/a"]
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert!(parse_options(&conflict).is_err());
+
+        let orphan_tmpl: Vec<String> = ["--template-dir", "/tmp/a"]
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert!(parse_options(&orphan_tmpl).is_err());
+        Ok(())
     }
 
     #[test]

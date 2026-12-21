@@ -8,14 +8,15 @@
 //! `kiln.mneme-playbook-entry.v1` failure payloads for `mneme playbook`.
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use kiln_review_core::{
-    MNEME_PLAYBOOK_ENTRY_SCHEMA_V1, MnemePlaybookFailureEntry, OctetSeamDriftReport,
-    ProofCertGateConfig, VeinGateRejectionReason, VeinMergeTrainGate, VeinMergeTrainGateInput,
-    build_mneme_playbook_entries, merge_playbook_entries, parse_kamacite_receipt_json,
-    parse_vein_drift_report_json,
+    DriftConfidence, DriftRelation, MNEME_PLAYBOOK_ENTRY_SCHEMA_V1, MnemePlaybookFailureEntry,
+    OctetSeamDriftReport, ProofCertGateConfig, VeinGateRejectionReason, VeinMergeTrainGate,
+    VeinMergeTrainGateInput, build_mneme_playbook_entries, merge_playbook_entries,
+    parse_kamacite_receipt_json, parse_vein_drift_report_json,
 };
 use serde::{Deserialize, Serialize};
 
@@ -32,11 +33,13 @@ const MAX_SUBPROCESS_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const SUBPROCESS_POLL_MS: u64 = 10;
 const GIT_MAX_POLLS: usize = 300;
 const VEIN_BIN_MAX_POLLS: usize = 3_000;
+const OCTET_BIN_MAX_POLLS: usize = 3_000;
 const MNEME_BIN_MAX_POLLS: usize = 300;
+const MAX_VEIN_GUARD_FILES: usize = 32;
 const PLAYBOOK_FILE_MODE: u32 = 0o644;
 
 const PRE_COMMIT_USAGE: &str = "usage:
-  kiln-fleet pre-commit-vein-gate [--repo PATH] [--diff-base REV] [--changed-files PATH...] [--vein-report PATH] [--octet-report PATH] [--kamacite-receipt PATH]... [--vein-bin PATH] [--emit-playbook PATH] [--ingest-mneme PATH] [--mneme-bin PATH] [--json]";
+  kiln-fleet pre-commit-vein-gate [--repo PATH] [--diff-base REV] [--changed-files PATH...] [--vein-report PATH] [--octet-report PATH] [--kamacite-receipt PATH]... [--vein-bin PATH] [--fleet-index PATH] [--octet-bin PATH] [--octet-cache-dir PATH] [--emit-playbook PATH] [--ingest-mneme PATH] [--mneme-bin PATH] [--json]";
 
 /// Parsed CLI options for `kiln-fleet pre-commit-vein-gate`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -48,6 +51,9 @@ pub struct PreCommitVeinGateOptions {
     pub octet_report: Option<PathBuf>,
     pub kamacite_receipts: Vec<PathBuf>,
     pub vein_bin: Option<PathBuf>,
+    pub fleet_index: Option<PathBuf>,
+    pub octet_bin: Option<PathBuf>,
+    pub octet_cache_dir: Option<PathBuf>,
     pub emit_playbook: Option<PathBuf>,
     pub ingest_mneme: Option<PathBuf>,
     pub mneme_bin: Option<PathBuf>,
@@ -111,6 +117,9 @@ fn parse_options(arguments: &[String]) -> Result<PreCommitVeinGateOptions, super
     let mut octet_report: Option<PathBuf> = None;
     let mut kamacite_receipts: Vec<PathBuf> = Vec::new();
     let mut vein_bin: Option<PathBuf> = None;
+    let mut fleet_index: Option<PathBuf> = None;
+    let mut octet_bin: Option<PathBuf> = None;
+    let mut octet_cache_dir: Option<PathBuf> = None;
     let mut emit_playbook: Option<PathBuf> = None;
     let mut ingest_mneme: Option<PathBuf> = None;
     let mut mneme_bin: Option<PathBuf> = None;
@@ -165,6 +174,26 @@ fn parse_options(arguments: &[String]) -> Result<PreCommitVeinGateOptions, super
                     return Err(super::args::Usage("--vein-bin is repeated".to_owned()));
                 }
             }
+            "--fleet-index" => {
+                let value = next_value(arguments, &mut index, "--fleet-index")?;
+                if fleet_index.replace(PathBuf::from(value)).is_some() {
+                    return Err(super::args::Usage("--fleet-index is repeated".to_owned()));
+                }
+            }
+            "--octet-bin" => {
+                let value = next_value(arguments, &mut index, "--octet-bin")?;
+                if octet_bin.replace(PathBuf::from(value)).is_some() {
+                    return Err(super::args::Usage("--octet-bin is repeated".to_owned()));
+                }
+            }
+            "--octet-cache-dir" => {
+                let value = next_value(arguments, &mut index, "--octet-cache-dir")?;
+                if octet_cache_dir.replace(PathBuf::from(value)).is_some() {
+                    return Err(super::args::Usage(
+                        "--octet-cache-dir is repeated".to_owned(),
+                    ));
+                }
+            }
             "--emit-playbook" => {
                 let value = next_value(arguments, &mut index, "--emit-playbook")?;
                 if emit_playbook.replace(PathBuf::from(value)).is_some() {
@@ -200,6 +229,9 @@ fn parse_options(arguments: &[String]) -> Result<PreCommitVeinGateOptions, super
         octet_report,
         kamacite_receipts,
         vein_bin,
+        fleet_index,
+        octet_bin,
+        octet_cache_dir,
         emit_playbook,
         ingest_mneme,
         mneme_bin,
@@ -288,14 +320,16 @@ fn evaluate_local(
     let mut config = ProofCertGateConfig::default_strict();
     config.diff_base = options.diff_base.clone();
 
-    let drift_report = load_drift_report(options)?;
+    let initial_changed_files = resolve_initial_changed_files(options);
+    let drift_report = load_drift_report(options, initial_changed_files.as_deref())?;
 
     let mut raw_receipts = Vec::new();
     for receipt_path in &options.kamacite_receipts {
         raw_receipts.push((receipt_path.clone(), read_bounded_utf8(receipt_path)?));
     }
 
-    let changed_files = resolve_changed_files(options, drift_report.as_ref(), &raw_receipts);
+    let changed_files =
+        finalize_changed_files(initial_changed_files, drift_report.as_ref(), &raw_receipts);
     let touched_certs: Vec<String> = changed_files
         .iter()
         .filter(|path| config.is_proof_cert_path(path))
@@ -391,6 +425,7 @@ fn evaluate_local(
 
 fn load_drift_report(
     options: &PreCommitVeinGateOptions,
+    initial_changed_files: Option<&[String]>,
 ) -> Result<Option<OctetSeamDriftReport>, String> {
     let mut reports = Vec::new();
     if let Some(ref path) = options.vein_report {
@@ -401,14 +436,83 @@ fn load_drift_report(
         let raw = read_bounded_utf8(path)?;
         reports.push(parse_offline_drift_report(&options.diff_base, &raw, path)?);
     }
-    if reports.is_empty()
+
+    let changed_slice = initial_changed_files.unwrap_or(&[]);
+    let has_rs = changed_slice.iter().any(|path| is_rust_path(path));
+    let has_ncl = changed_slice.iter().any(|path| is_nickel_path(path));
+
+    if options.vein_report.is_none()
         && let Some(ref vein_bin) = options.vein_bin
     {
-        reports.push(run_local_vein_bin(
-            vein_bin,
-            &options.repo,
-            &options.diff_base,
-        )?);
+        if changed_slice.is_empty() {
+            if reports.is_empty() {
+                reports.push(clean_drift_report(&options.diff_base));
+            }
+        } else {
+            // Gate 1: per-file `vein guard` on changed `.rs`/`.ncl` files (bounded, skipping deleted files).
+            for rel_path in changed_slice
+                .iter()
+                .filter(|path| is_rust_path(path) || is_nickel_path(path))
+                .take(MAX_VEIN_GUARD_FILES)
+            {
+                let full_path = options.repo.join(rel_path);
+                if !full_path.is_file() {
+                    continue;
+                }
+                reports.push(run_local_vein_guard(
+                    vein_bin,
+                    &options.repo,
+                    rel_path,
+                    &full_path,
+                    options.fleet_index.as_deref(),
+                    &options.diff_base,
+                )?);
+            }
+
+            // Gate 2: repo-level Nickel-vs-Nickel drift filtered to changed `.ncl` files.
+            if has_ncl {
+                let changed_ncl: BTreeSet<String> = changed_slice
+                    .iter()
+                    .filter(|path| is_nickel_path(path))
+                    .cloned()
+                    .collect();
+                reports.push(run_local_vein_nickel_drift(
+                    vein_bin,
+                    &options.repo,
+                    &options.diff_base,
+                    &changed_ncl,
+                )?);
+            }
+
+            // Gate 3: diff-scoped Rust semantic drift when `.rs` files changed.
+            if has_rs {
+                reports.push(run_local_vein_bin(
+                    vein_bin,
+                    &options.repo,
+                    &options.diff_base,
+                )?);
+            }
+
+            if !has_rs && !has_ncl && reports.is_empty() {
+                reports.push(clean_drift_report(&options.diff_base));
+            }
+        }
+    }
+
+    // Gate 4: offline `cargo-octet seams` on changed `.rs` files.
+    if options.octet_report.is_none()
+        && let Some(ref octet_bin) = options.octet_bin
+    {
+        if has_rs {
+            reports.push(run_local_octet_bin(
+                octet_bin,
+                &options.repo,
+                &options.diff_base,
+                options.octet_cache_dir.as_deref(),
+            )?);
+        } else if reports.is_empty() {
+            reports.push(clean_drift_report(&options.diff_base));
+        }
     }
 
     let mut iter = reports.into_iter();
@@ -423,6 +527,27 @@ fn load_drift_report(
         merged.findings.extend(next.findings);
     }
     Ok(Some(merged))
+}
+
+fn clean_drift_report(diff_base: &str) -> OctetSeamDriftReport {
+    OctetSeamDriftReport {
+        diff_base: diff_base.to_owned(),
+        command_passed: true,
+        strictly_weaker_count: 0,
+        findings: Vec::new(),
+    }
+}
+
+fn is_rust_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+}
+
+fn is_nickel_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ncl"))
 }
 
 fn parse_offline_drift_report(
@@ -454,62 +579,212 @@ fn parse_offline_drift_report(
     Ok(parsed)
 }
 
-fn run_local_vein_bin(
-    vein_bin: &Path,
-    repo: &Path,
-    diff_base: &str,
-) -> Result<OctetSeamDriftReport, String> {
-    let mut child = std::process::Command::new(vein_bin)
-        .args(["--find-semantic-drift", "--diff-base", diff_base, "--json"])
-        .arg(repo)
+fn run_bounded_json_command(
+    bin: &Path,
+    args: &[OsString],
+    max_polls: usize,
+    label: &str,
+) -> Result<(std::process::ExitStatus, String), String> {
+    let mut child = std::process::Command::new(bin)
+        .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|err| {
-            format!(
-                "failed to spawn local vein binary {}: {err}",
-                vein_bin.display()
-            )
-        })?;
+        .map_err(|err| format!("failed to spawn {label} {}: {err}", bin.display()))?;
 
     let stdout_pipe = child
         .stdout
         .take()
-        .ok_or_else(|| "vein subprocess missing stdout pipe".to_owned())?;
+        .ok_or_else(|| format!("{label} subprocess missing stdout pipe"))?;
     let stderr_pipe = child
         .stderr
         .take()
-        .ok_or_else(|| "vein subprocess missing stderr pipe".to_owned())?;
+        .ok_or_else(|| format!("{label} subprocess missing stderr pipe"))?;
 
-    let status = wait_bounded(&mut child, VEIN_BIN_MAX_POLLS)
-        .ok_or_else(|| format!("local vein binary {} timed out", vein_bin.display()))?;
+    let status = wait_bounded(&mut child, max_polls)
+        .ok_or_else(|| format!("{label} {} timed out", bin.display()))?;
 
     let stdout = read_pipe_bounded(stdout_pipe)?;
     let stderr = read_pipe_bounded(stderr_pipe)?;
 
     if stdout.trim().is_empty() {
         return Err(format!(
-            "local vein binary {} exited with status {} and empty stdout (stderr: {})",
-            vein_bin.display(),
+            "{label} {} exited with status {} and empty stdout (stderr: {})",
+            bin.display(),
             status,
             stderr.trim()
         ));
     }
 
-    parse_vein_drift_report_json(diff_base, status.success(), &stdout).map_err(|err| {
-        format!(
-            "failed to parse JSON from local vein binary {}: {err}",
-            vein_bin.display()
-        )
-    })
+    Ok((status, stdout))
 }
 
-fn resolve_changed_files(
-    options: &PreCommitVeinGateOptions,
-    drift_report: Option<&OctetSeamDriftReport>,
-    raw_receipts: &[(PathBuf, String)],
-) -> Vec<String> {
+fn run_local_vein_guard(
+    vein_bin: &Path,
+    repo: &Path,
+    rel_path: &str,
+    full_path: &Path,
+    fleet_index: Option<&Path>,
+    diff_base: &str,
+) -> Result<OctetSeamDriftReport, String> {
+    let mut args = vec![OsString::from("guard"), full_path.as_os_str().to_os_string()];
+    if let Some(index_path) = fleet_index {
+        args.push(OsString::from("--fleet-index"));
+        args.push(index_path.as_os_str().to_os_string());
+    }
+    args.push(OsString::from("--json"));
+
+    let (status, stdout) =
+        run_bounded_json_command(vein_bin, &args, VEIN_BIN_MAX_POLLS, "local vein guard")?;
+    let mut report = parse_vein_drift_report_json(diff_base, status.success(), &stdout).map_err(
+        |err| {
+            format!(
+                "failed to parse JSON from local vein guard {}: {err}",
+                vein_bin.display()
+            )
+        },
+    )?;
+
+    let full_str = full_path.display().to_string();
+    let repo_prefix = format!("{}/", repo.display().to_string().trim_end_matches('/'));
+    for finding in &mut report.findings {
+        if finding.file_path == full_str || finding.file_path == "<unknown>" {
+            finding.file_path = rel_path.to_owned();
+        } else if let Some(stripped) = finding.file_path.strip_prefix(&repo_prefix) {
+            finding.file_path = normalize_path(stripped);
+        }
+    }
+    if report.strictly_weaker_count > 0 {
+        report.command_passed = false;
+    }
+    Ok(report)
+}
+
+fn run_local_vein_nickel_drift(
+    vein_bin: &Path,
+    repo: &Path,
+    diff_base: &str,
+    changed_ncl: &BTreeSet<String>,
+) -> Result<OctetSeamDriftReport, String> {
+    let args = vec![
+        OsString::from("--find-nickel-drift"),
+        OsString::from("--json"),
+        repo.as_os_str().to_os_string(),
+    ];
+    let (status, stdout) = run_bounded_json_command(
+        vein_bin,
+        &args,
+        VEIN_BIN_MAX_POLLS,
+        "local vein nickel-drift",
+    )?;
+    let mut report = parse_vein_drift_report_json(diff_base, status.success(), &stdout).map_err(
+        |err| {
+            format!(
+                "failed to parse JSON from local vein nickel-drift {}: {err}",
+                vein_bin.display()
+            )
+        },
+    )?;
+
+    let repo_prefix = format!("{}/", repo.display().to_string().trim_end_matches('/'));
+    report.findings.retain_mut(|finding| {
+        if let Some(stripped) = finding.file_path.strip_prefix(&repo_prefix) {
+            finding.file_path = normalize_path(stripped);
+        } else {
+            finding.file_path = normalize_path(&finding.file_path);
+        }
+        matches_changed_path(&finding.file_path, changed_ncl)
+    });
+    report.strictly_weaker_count = report
+        .findings
+        .iter()
+        .filter(|finding| {
+            finding.relation == DriftRelation::StrictlyWeaker
+                && (finding.confidence == DriftConfidence::High
+                    || finding.full_input_witness.is_some())
+        })
+        .count();
+    report.command_passed = status.success() && report.strictly_weaker_count == 0;
+    Ok(report)
+}
+
+fn matches_changed_path(finding_path: &str, changed_set: &BTreeSet<String>) -> bool {
+    if changed_set.contains(finding_path) {
+        return true;
+    }
+    changed_set
+        .iter()
+        .any(|changed| finding_path.ends_with(&format!("/{changed}")))
+}
+
+fn run_local_vein_bin(
+    vein_bin: &Path,
+    repo: &Path,
+    diff_base: &str,
+) -> Result<OctetSeamDriftReport, String> {
+    let args = vec![
+        OsString::from("--find-semantic-drift"),
+        OsString::from("--diff-base"),
+        OsString::from(diff_base),
+        OsString::from("--json"),
+        repo.as_os_str().to_os_string(),
+    ];
+    let (status, stdout) =
+        run_bounded_json_command(vein_bin, &args, VEIN_BIN_MAX_POLLS, "local vein binary")?;
+    let mut report = parse_vein_drift_report_json(diff_base, status.success(), &stdout).map_err(
+        |err| {
+            format!(
+                "failed to parse JSON from local vein binary {}: {err}",
+                vein_bin.display()
+            )
+        },
+    )?;
+    if report.strictly_weaker_count > 0 {
+        report.command_passed = false;
+    }
+    Ok(report)
+}
+
+fn run_local_octet_bin(
+    octet_bin: &Path,
+    repo: &Path,
+    diff_base: &str,
+    cache_dir: Option<&Path>,
+) -> Result<OctetSeamDriftReport, String> {
+    let mut args = vec![
+        OsString::from("seams"),
+        OsString::from("--diff-base"),
+        OsString::from(diff_base),
+        OsString::from("--changed-only"),
+        OsString::from("--ban-raw-domain-validators"),
+        OsString::from("--ban-raw-domain-strings"),
+        OsString::from("--output-format"),
+        OsString::from("json"),
+    ];
+    if let Some(dir) = cache_dir {
+        args.push(OsString::from("--cache-dir"));
+        args.push(dir.as_os_str().to_os_string());
+    }
+    args.push(repo.as_os_str().to_os_string());
+
+    let (status, stdout) =
+        run_bounded_json_command(octet_bin, &args, OCTET_BIN_MAX_POLLS, "local octet binary")?;
+    let mut report = parse_vein_drift_report_json(diff_base, status.success(), &stdout).map_err(
+        |err| {
+            format!(
+                "failed to parse JSON from local octet binary {}: {err}",
+                octet_bin.display()
+            )
+        },
+    )?;
+    if report.strictly_weaker_count > 0 {
+        report.command_passed = false;
+    }
+    Ok(report)
+}
+
+fn resolve_initial_changed_files(options: &PreCommitVeinGateOptions) -> Option<Vec<String>> {
     if !options.changed_files.is_empty() {
         let deduped: BTreeSet<String> = options
             .changed_files
@@ -517,11 +792,19 @@ fn resolve_changed_files(
             .map(|path| normalize_path(path))
             .filter(|path| !path.is_empty())
             .collect();
-        return deduped.into_iter().collect();
+        return Some(deduped.into_iter().collect());
     }
 
-    if let Some(git_files) = run_git_diff_name_only(&options.repo, &options.diff_base) {
-        return git_files;
+    run_git_diff_name_only(&options.repo, &options.diff_base)
+}
+
+fn finalize_changed_files(
+    initial: Option<Vec<String>>,
+    drift_report: Option<&OctetSeamDriftReport>,
+    raw_receipts: &[(PathBuf, String)],
+) -> Vec<String> {
+    if let Some(files) = initial {
+        return files;
     }
 
     let mut derived = BTreeSet::new();

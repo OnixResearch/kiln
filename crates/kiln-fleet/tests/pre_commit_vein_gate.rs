@@ -4,9 +4,9 @@ use std::path::Path;
 use std::process::Command;
 
 use kiln_fleet::cli::install_shift_left_hooks::{
-    BatchRepoStatus, INSTALL_SHIFT_LEFT_HOOKS_BATCH_SCHEMA_V1, INSTALL_SHIFT_LEFT_HOOKS_SCHEMA_V1,
-    InstallShiftLeftHooksBatchOutput, InstallShiftLeftHooksOutput, SHIFT_LEFT_HOOK_BEGIN_SENTINEL,
-    SHIFT_LEFT_HOOK_END_SENTINEL,
+    BatchRepoStatus, INSTALL_GIT_TEMPLATE_SCHEMA_V1, INSTALL_SHIFT_LEFT_HOOKS_BATCH_SCHEMA_V1,
+    INSTALL_SHIFT_LEFT_HOOKS_SCHEMA_V1, InstallGitTemplateOutput, InstallShiftLeftHooksBatchOutput,
+    InstallShiftLeftHooksOutput, SHIFT_LEFT_HOOK_BEGIN_SENTINEL, SHIFT_LEFT_HOOK_END_SENTINEL,
 };
 use kiln_fleet::cli::pre_commit_vein_gate::{
     MnemePlaybookPayloadV1, PRE_COMMIT_VEIN_GATE_SCHEMA_V1, PreCommitVeinGateOutput,
@@ -733,6 +733,7 @@ exit 0\n",
     // 4. Live execution of installed `.git/hooks/pre-commit`:
     //    - failing drift blocks commit AND populates rolling playbook store;
     //    - clean drift exits 0 and ran the preserved user hook.
+    write_text(&repo_dir.join("lib.rs"), "pub fn f() -> u8 { 2 }\n")?;
     write_text(&mode_file, "fail")?;
     let hook_fail = Command::new(&pre_commit_path)
         .current_dir(&repo_dir)
@@ -995,5 +996,352 @@ fn install_shift_left_hooks_workspace_root_batch_rollout_respects_only_clean_dry
     assert!(human_stdout.contains("UNCHANGED"));
     assert!(human_stdout.contains("beta-dirty"));
     assert!(human_stdout.contains("SKIPPED-DIRTY"));
+    Ok(())
+}
+
+#[test]
+fn four_gate_pre_commit_catches_nickel_drift_and_octet_raw_domain_string_and_emits_playbook()
+-> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|err| format!("tempdir failed: {err}"))?;
+    let repo_dir = dir.path().join("repo");
+    init_temp_git_repo(&repo_dir)?;
+
+    let config_dir = repo_dir.join("config");
+    let src_dir = repo_dir.join("src");
+    std::fs::create_dir_all(&config_dir).map_err(|err| format!("mkdir config failed: {err}"))?;
+    std::fs::create_dir_all(&src_dir).map_err(|err| format!("mkdir src failed: {err}"))?;
+    write_text(&config_dir.join("contracts.ncl"), "{ Hex = fun x => true }\n")?;
+    write_text(&src_dir.join("model.rs"), "pub struct DeployRequest { pub digest: String }\n")?;
+
+    for args in [
+        &["add", "config/contracts.ncl", "src/model.rs"][..],
+        &["commit", "-q", "-m", "add contracts and model"][..],
+    ] {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .status()
+            .map_err(|err| format!("git {args:?} failed: {err}"))?;
+        if !status.success() {
+            return Err(format!("git {args:?} exited with {status}"));
+        }
+    }
+
+    let vein_log = dir.path().join("vein.log");
+    let octet_log = dir.path().join("octet.log");
+    let fleet_index = dir.path().join("fleet-index.bin");
+    let octet_cache = dir.path().join("octet-cache");
+    let playbook_path = dir.path().join("four-gate-playbook.json");
+    let witness = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    let fake_vein = dir.path().join("fake-vein-4gate.sh");
+    write_text(
+        &fake_vein,
+        &format!(
+            "#!/usr/bin/env sh\n\
+printf '%s\\n' \"$*\" >> '{}'\n\
+if [ \"$1\" = \"guard\" ]; then\n\
+  printf '{{\"mode\":\"guard\",\"file\":\"%s\",\"weaker_drift_count\":0,\"findings\":[]}}\\n' \"$2\"\n\
+  exit 0\n\
+fi\n\
+if [ \"$1\" = \"--find-nickel-drift\" ]; then\n\
+  cat <<'EOF'\n\
+{{\n\
+  \"mode\": \"find-nickel-drift\",\n\
+  \"strictly_weaker_count\": 2,\n\
+  \"findings\": [\n\
+    {{\n\
+      \"drift_path\": \"config/contracts.ncl\",\n\
+      \"drift_symbol\": \"HexIdentity\",\n\
+      \"relation\": \"strictly-weaker\",\n\
+      \"high_confidence\": true,\n\
+      \"witness\": \"{witness}\"\n\
+    }},\n\
+    {{\n\
+      \"drift_path\": \"config/unchanged.ncl\",\n\
+      \"drift_symbol\": \"IgnoredUnchanged\",\n\
+      \"relation\": \"strictly-weaker\",\n\
+      \"high_confidence\": true,\n\
+      \"witness\": \"BBBB\"\n\
+    }}\n\
+  ]\n\
+}}\n\
+EOF\n\
+  exit 0\n\
+fi\n\
+printf '{{\"strictly_weaker_count\":0,\"findings\":[]}}\\n'\n\
+exit 0\n",
+            vein_log.display()
+        ),
+    )?;
+    make_executable(&fake_vein)?;
+
+    let fake_octet = dir.path().join("fake-octet-4gate.sh");
+    write_text(
+        &fake_octet,
+        &format!(
+            "#!/usr/bin/env sh\n\
+printf '%s\\n' \"$*\" >> '{}'\n\
+cat <<'EOF'\n\
+{{\n\
+  \"schema_version\": \"octet-seams/v1\",\n\
+  \"diagnostics\": [\n\
+    {{\n\
+      \"rule_id\": \"octet.seams.raw_domain_string_field\",\n\
+      \"path\": \"src/model.rs\",\n\
+      \"symbol\": \"DeployRequest::digest\",\n\
+      \"message\": \"struct field 'digest: String' should use canonical Blake3Hex newtype\"\n\
+    }}\n\
+  ]\n\
+}}\n\
+EOF\n\
+exit 1\n",
+            octet_log.display()
+        ),
+    )?;
+    make_executable(&fake_octet)?;
+
+    // 1. Clean repo (no changed files) passes fast without invoking heavy scans.
+    let clean_out = Command::new(bin_path())
+        .args([
+            "pre-commit-vein-gate",
+            "--repo",
+            &repo_dir.display().to_string(),
+            "--diff-base",
+            "HEAD",
+            "--vein-bin",
+            &fake_vein.display().to_string(),
+            "--fleet-index",
+            &fleet_index.display().to_string(),
+            "--octet-bin",
+            &fake_octet.display().to_string(),
+            "--octet-cache-dir",
+            &octet_cache.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .map_err(|err| format!("failed to run clean 4-gate check: {err}"))?;
+    assert!(
+        clean_out.status.success(),
+        "empty diff should pass cleanly; stderr={}",
+        String::from_utf8_lossy(&clean_out.stderr)
+    );
+    let clean_parsed: PreCommitVeinGateOutput = serde_json::from_slice(&clean_out.stdout)
+        .map_err(|err| format!("invalid clean JSON: {err}"))?;
+    assert!(clean_parsed.passed);
+    assert!(clean_parsed.changed_files.is_empty());
+    assert!(!vein_log.exists(), "empty diff must not invoke vein");
+    assert!(!octet_log.exists(), "empty diff must not invoke octet");
+
+    // 2. Modify both a `.ncl` file and a `.rs` file -> all 4 gates fire and merge diagnostics.
+    write_text(
+        &config_dir.join("contracts.ncl"),
+        "{ HexIdentity = std.contract.from_predicate (fun v => std.string.is_match \"^[0-9a-fA-F]{64}$\" v) }\n",
+    )?;
+    write_text(
+        &src_dir.join("model.rs"),
+        "pub struct DeployRequest { pub digest: String, pub tag: u8 }\n",
+    )?;
+
+    let fail_out = Command::new(bin_path())
+        .args([
+            "pre-commit-vein-gate",
+            "--repo",
+            &repo_dir.display().to_string(),
+            "--diff-base",
+            "HEAD",
+            "--vein-bin",
+            &fake_vein.display().to_string(),
+            "--fleet-index",
+            &fleet_index.display().to_string(),
+            "--octet-bin",
+            &fake_octet.display().to_string(),
+            "--octet-cache-dir",
+            &octet_cache.display().to_string(),
+            "--emit-playbook",
+            &playbook_path.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .map_err(|err| format!("failed to run 4-gate check: {err}"))?;
+    assert!(
+        !fail_out.status.success(),
+        "4-gate check must fail closed on .ncl drift + raw_domain_string_field"
+    );
+
+    let parsed: PreCommitVeinGateOutput = serde_json::from_slice(&fail_out.stdout)
+        .map_err(|err| format!("invalid 4-gate JSON: {err}"))?;
+    assert!(!parsed.passed);
+    assert!(
+        parsed.elapsed_ms < 1_000,
+        "expected <1s local 4-gate execution, got {}ms",
+        parsed.elapsed_ms
+    );
+
+    let vein_invocations = std::fs::read_to_string(&vein_log)
+        .map_err(|err| format!("failed to read vein log: {err}"))?;
+    assert!(vein_invocations.contains("guard"));
+    assert!(vein_invocations.contains("--fleet-index"));
+    assert!(vein_invocations.contains("--find-nickel-drift --json"));
+    assert!(vein_invocations.contains("--find-semantic-drift --diff-base HEAD --json"));
+
+    let octet_invocations = std::fs::read_to_string(&octet_log)
+        .map_err(|err| format!("failed to read octet log: {err}"))?;
+    assert!(octet_invocations.contains("seams --diff-base HEAD --changed-only"));
+    assert!(octet_invocations.contains("--ban-raw-domain-validators --ban-raw-domain-strings"));
+    assert!(octet_invocations.contains("--output-format json"));
+    assert!(octet_invocations.contains("--cache-dir"));
+
+    let playbook: MnemePlaybookPayloadV1 = serde_json::from_str(
+        &std::fs::read_to_string(&playbook_path)
+            .map_err(|err| format!("failed to read playbook: {err}"))?,
+    )
+    .map_err(|err| format!("invalid playbook JSON: {err}"))?;
+    assert_eq!(playbook.schema, MNEME_PLAYBOOK_ENTRY_SCHEMA_V1);
+    assert!(playbook.entries.iter().any(|entry| {
+        entry.affected_files == vec!["config/contracts.ncl".to_owned()]
+            && entry.failing_input_witness.as_deref() == Some(witness)
+    }));
+    assert!(playbook.entries.iter().any(|entry| {
+        entry.affected_files == vec!["src/model.rs".to_owned()]
+            && entry.summary.contains("DeployRequest::digest")
+    }));
+    assert!(
+        !playbook
+            .entries
+            .iter()
+            .any(|entry| entry.affected_files.iter().any(|f| f.contains("unchanged.ncl"))),
+        "nickel drift findings on unchanged files must be filtered out"
+    );
+    Ok(())
+}
+
+#[test]
+fn install_git_template_creates_executable_hook_is_idempotent_and_respects_dry_run()
+-> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|err| format!("tempdir failed: {err}"))?;
+    let template_dir = dir.path().join("kiln-git-template");
+    let hook_path = template_dir.join("hooks/pre-commit");
+    let fleet_index = dir.path().join("fleet-index.bin");
+    let vein_bin = dir.path().join("vein");
+    let octet_bin = dir.path().join("cargo-octet");
+    let octet_cache = dir.path().join("octet-cache");
+
+    // 1. --dry-run guarantees zero writes and never updates global git config.
+    let dry_run = Command::new(bin_path())
+        .args([
+            "install-shift-left-hooks",
+            "--install-git-template",
+            "--template-dir",
+            &template_dir.display().to_string(),
+            "--fleet-index",
+            &fleet_index.display().to_string(),
+            "--vein-bin",
+            &vein_bin.display().to_string(),
+            "--octet-bin",
+            &octet_bin.display().to_string(),
+            "--octet-cache-dir",
+            &octet_cache.display().to_string(),
+            "--set-global-config",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .map_err(|err| format!("failed to run template dry-run: {err}"))?;
+    assert!(
+        dry_run.status.success(),
+        "template dry-run failed: {}",
+        String::from_utf8_lossy(&dry_run.stderr)
+    );
+    let dry_out: InstallGitTemplateOutput = serde_json::from_slice(&dry_run.stdout)
+        .map_err(|err| format!("invalid template dry-run JSON: {err}"))?;
+    assert_eq!(dry_out.schema, INSTALL_GIT_TEMPLATE_SCHEMA_V1);
+    assert_eq!(dry_out.template_dir, template_dir.display().to_string());
+    assert_eq!(dry_out.pre_commit_hook, hook_path.display().to_string());
+    assert!(dry_out.dry_run);
+    assert!(dry_out.changed);
+    assert!(!dry_out.global_config_updated);
+    assert!(!hook_path.exists(), "--dry-run must not write template hook");
+
+    // 2. Real install (without --set-global-config) creates 0o755 hooks/pre-commit with managed sentinel block.
+    let install_1 = Command::new(bin_path())
+        .args([
+            "install-shift-left-hooks",
+            "--install-git-template",
+            "--template-dir",
+            &template_dir.display().to_string(),
+            "--fleet-index",
+            &fleet_index.display().to_string(),
+            "--vein-bin",
+            &vein_bin.display().to_string(),
+            "--octet-bin",
+            &octet_bin.display().to_string(),
+            "--octet-cache-dir",
+            &octet_cache.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .map_err(|err| format!("failed to run template install: {err}"))?;
+    assert!(
+        install_1.status.success(),
+        "template install failed: {}",
+        String::from_utf8_lossy(&install_1.stderr)
+    );
+    let out_1: InstallGitTemplateOutput = serde_json::from_slice(&install_1.stdout)
+        .map_err(|err| format!("invalid template install JSON: {err}"))?;
+    assert_eq!(out_1.schema, INSTALL_GIT_TEMPLATE_SCHEMA_V1);
+    assert!(!out_1.dry_run);
+    assert!(out_1.changed);
+    assert!(!out_1.global_config_updated);
+    assert!(hook_path.exists());
+
+    let content_1 = std::fs::read_to_string(&hook_path)
+        .map_err(|err| format!("failed to read template hook: {err}"))?;
+    assert_eq!(content_1.matches(SHIFT_LEFT_HOOK_BEGIN_SENTINEL).count(), 1);
+    assert_eq!(content_1.matches(SHIFT_LEFT_HOOK_END_SENTINEL).count(), 1);
+    assert!(content_1.contains("--fleet-index"));
+    assert!(content_1.contains("--vein-bin"));
+    assert!(content_1.contains("--octet-bin"));
+    assert!(content_1.contains("--octet-cache-dir"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&hook_path)
+            .map_err(|err| format!("metadata failed: {err}"))?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755);
+    }
+
+    // 3. Re-running is 100% idempotent (changed=false, byte-identical).
+    let install_2 = Command::new(bin_path())
+        .args([
+            "install-shift-left-hooks",
+            "--install-git-template",
+            "--template-dir",
+            &template_dir.display().to_string(),
+            "--fleet-index",
+            &fleet_index.display().to_string(),
+            "--vein-bin",
+            &vein_bin.display().to_string(),
+            "--octet-bin",
+            &octet_bin.display().to_string(),
+            "--octet-cache-dir",
+            &octet_cache.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .map_err(|err| format!("failed to re-run template install: {err}"))?;
+    assert!(install_2.status.success());
+    let out_2: InstallGitTemplateOutput = serde_json::from_slice(&install_2.stdout)
+        .map_err(|err| format!("invalid template re-run JSON: {err}"))?;
+    assert!(!out_2.changed);
+    assert!(!out_2.global_config_updated);
+    assert_eq!(
+        std::fs::read_to_string(&hook_path).map_err(|err| format!("read failed: {err}"))?,
+        content_1
+    );
     Ok(())
 }

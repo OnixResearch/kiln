@@ -752,8 +752,8 @@ fn verify_receipt_for_cert(
     rejections.len() == before
 }
 
-/// Pure parser turning `vein --find-semantic-drift --json` / `cargo-octet seams --json`
-/// JSON output into an [`OctetSeamDriftReport`].
+/// Pure parser turning `vein --find-semantic-drift --json`, `vein --find-nickel-drift --json`,
+/// `vein guard --json`, or `cargo-octet seams --json` output into an [`OctetSeamDriftReport`].
 ///
 /// # Errors
 /// Returns a diagnostic if `raw_json` is malformed JSON or missing expected structure.
@@ -823,6 +823,10 @@ pub fn parse_vein_drift_report_json(
                     item.get("function_name")
                         .and_then(serde_json::Value::as_str)
                 })
+                .or_else(|| {
+                    item.get("drift_symbol")
+                        .and_then(serde_json::Value::as_str)
+                })
                 .or_else(|| item.get("symbol").and_then(serde_json::Value::as_str))
                 .unwrap_or("<anonymous>")
                 .to_string();
@@ -834,6 +838,7 @@ pub fn parse_vein_drift_report_json(
                 .and_then(|site| site.get("path"))
                 .and_then(serde_json::Value::as_str)
                 .or_else(|| item.get("file_path").and_then(serde_json::Value::as_str))
+                .or_else(|| item.get("drift_path").and_then(serde_json::Value::as_str))
                 .or_else(|| item.get("path").and_then(serde_json::Value::as_str))
                 .unwrap_or(root_file_path)
                 .to_string();
@@ -841,6 +846,8 @@ pub fn parse_vein_drift_report_json(
             let full_input_witness = item
                 .get("full_input_witness")
                 .and_then(serde_json::Value::as_str)
+                .or_else(|| item.get("witness").and_then(serde_json::Value::as_str))
+                .filter(|witness| !witness.is_empty())
                 .map(ToString::to_string);
             let counterexample = item
                 .get("counterexample")
@@ -1411,6 +1418,79 @@ mod tests {
                 .as_deref()
                 .is_some_and(|msg| msg.contains("Blake3Hex"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_vein_find_nickel_drift_json_and_blocks_gate_with_witness() -> Result<(), String> {
+        let witness = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let nickel_drift_json = format!(
+            r#"{{
+                "mode": "find-nickel-drift",
+                "contracts_extracted": 14,
+                "pairs_compared": 2,
+                "equivalent_count": 1,
+                "strictly_weaker_count": 1,
+                "incomparable_count": 0,
+                "findings": [
+                    {{
+                        "canonical_repo": "kiln",
+                        "canonical_path": "config/canonical.ncl",
+                        "canonical_symbol": "Blake3Hex",
+                        "canonical_line": 12,
+                        "canonical_regex": "^[0-9a-f]{{64}}$",
+                        "drift_repo": "kiln",
+                        "drift_path": "config/field-contracts.ncl",
+                        "drift_symbol": "HexIdentity",
+                        "drift_line": 116,
+                        "drift_regex": "^[0-9a-fA-F]{{64}}$",
+                        "relation": "strictly-weaker",
+                        "shared_stems": ["hex"],
+                        "witness": "{witness}",
+                        "high_confidence": true
+                    }}
+                ]
+            }}"#
+        );
+
+        let report = parse_vein_drift_report_json("HEAD", false, &nickel_drift_json)?;
+        assert_eq!(report.strictly_weaker_count, 1);
+        assert_eq!(report.findings.len(), 1);
+        let finding = report
+            .findings
+            .first()
+            .ok_or_else(|| "expected nickel drift finding".to_string())?;
+        assert_eq!(finding.function_name, "HexIdentity");
+        assert_eq!(finding.file_path, "config/field-contracts.ncl");
+        assert_eq!(finding.relation, DriftRelation::StrictlyWeaker);
+        assert_eq!(finding.confidence, DriftConfidence::High);
+        assert_eq!(finding.full_input_witness.as_deref(), Some(witness));
+
+        let verdict = VeinMergeTrainGate::strict_default().evaluate(&VeinMergeTrainGateInput {
+            pr_number: 47,
+            head_sha: hex64('3'),
+            changed_files: vec!["config/field-contracts.ncl".to_string()],
+            drift_report: Some(report),
+            proof_receipts: vec![],
+        });
+        assert!(!verdict.admitted);
+        assert!(verdict.rejections.iter().any(|r| matches!(
+            r,
+            VeinGateRejectionReason::WeakerSemanticDrift {
+                function_name,
+                file_path,
+                full_input_witness: Some(w),
+                ..
+            } if function_name == "HexIdentity"
+                && file_path == "config/field-contracts.ncl"
+                && w == witness
+        )));
+        let playbook = super::super::playbook::build_mneme_playbook_entries(&verdict);
+        assert!(playbook.iter().any(|entry| {
+            entry.rule == "vein.weaker_semantic_drift"
+                && entry.failing_input_witness.as_deref() == Some(witness)
+                && entry.affected_files == vec!["config/field-contracts.ncl".to_string()]
+        }));
         Ok(())
     }
 }
