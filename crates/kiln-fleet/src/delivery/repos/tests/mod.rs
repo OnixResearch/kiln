@@ -149,3 +149,271 @@ fn assemble_census_keeps_offline_hosts_explicit_and_enforces_bounds() -> Result<
     assert_eq!(aspen.copy_count, 1);
     Ok(())
 }
+
+#[test]
+fn aspen_cow_workspace_dirty_overlay_flush_and_byte_identical_rematerialization()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let cas_root = tmp.path().join("aspen-cas");
+    let backend = super::AspenVcsWorkspaceBackend::open(&cas_root)?;
+
+    let mut initial_files = std::collections::BTreeMap::new();
+    initial_files.insert(
+        "Cargo.toml".to_owned(),
+        b"[package]\nname = \"demo\"\n".to_vec(),
+    );
+    initial_files.insert(
+        "src/lib.rs".to_owned(),
+        b"pub fn answer() -> u32 { 41 }\n".to_vec(),
+    );
+    initial_files.insert("docs/obsolete.md".to_owned(), b"remove me\n".to_vec());
+
+    let (seed_tree, seed_op) = backend.import_tree_from_files(
+        "onix-kiln",
+        "coordinator",
+        &initial_files,
+        1_700_000_001,
+    )?;
+    assert_eq!(seed_tree.entries.len(), 3);
+    assert_eq!(
+        backend.list_active_op_heads("onix-kiln")?,
+        vec![seed_op.op_id.clone()]
+    );
+
+    // 1. Spawn clean CoW workspace 1 from Aspen CAS (zero SSH / git-upload-pack).
+    let ws1 = tmp.path().join("ws-agent-1");
+    let handle_1 = backend.spawn_cow_workspace("onix-kiln", "ws-1", "agent-alpha", None, &ws1)?;
+    assert_eq!(handle_1.materialized_file_count, 3);
+    assert_eq!(handle_1.base_tree_root, seed_tree.tree_root);
+    assert_eq!(handle_1.base_op_head, seed_op.op_id);
+    assert!(super::is_aspen_backed_workspace(&ws1));
+    assert_eq!(
+        super::detect_vcs(&ws1),
+        Some(kiln_ci_core::repository_catalog::LocalVcs::Jj)
+    );
+    assert_eq!(
+        std::fs::read(ws1.join("src/lib.rs"))?,
+        *initial_files.get("src/lib.rs").ok_or("missing seed lib")?
+    );
+
+    // 2. Apply dirty file overlay in workspace 1: modify, add nested file, delete obsolete file.
+    let updated_lib = b"pub fn answer() -> u32 { 42 }\n";
+    let added_mod = b"pub const ZERO_SSH: bool = true;\n";
+    std::fs::write(ws1.join("src/lib.rs"), updated_lib)?;
+    std::fs::create_dir_all(ws1.join("src/cow"))?;
+    std::fs::write(ws1.join("src/cow/overlay.rs"), added_mod)?;
+    std::fs::remove_file(ws1.join("docs/obsolete.md"))?;
+
+    // Original seed CAS blob must remain completely untouched (CoW isolation).
+    let original_lib_digest = seed_tree
+        .entries
+        .get("src/lib.rs")
+        .ok_or("missing seed src/lib.rs")?
+        .blake3_digest
+        .clone();
+    assert_eq!(
+        backend.read_blob(&original_lib_digest)?,
+        *initial_files.get("src/lib.rs").ok_or("missing seed lib")?
+    );
+
+    // 3. Flush dirty overlay directly into Aspen CAS as a verifiable BLAKE3 tree root.
+    let flush = backend.flush_overlay(&ws1, 1_700_000_010)?;
+    assert_ne!(flush.new_tree_root, seed_tree.tree_root);
+    assert_eq!(flush.base_op_head, seed_op.op_id);
+    assert_ne!(flush.new_op_head, seed_op.op_id);
+    assert_eq!(flush.active_op_heads, vec![flush.new_op_head.clone()]);
+    assert_eq!(
+        flush.overlay.added_paths,
+        vec!["src/cow/overlay.rs".to_owned()]
+    );
+    assert_eq!(flush.overlay.modified_paths, vec!["src/lib.rs".to_owned()]);
+    assert_eq!(
+        flush.overlay.deleted_paths,
+        vec!["docs/obsolete.md".to_owned()]
+    );
+    assert_eq!(flush.overlay.blobs_written_to_cas, 2);
+
+    // 4. Re-materialize into a second completely clean workspace and verify byte-for-byte equality.
+    let ws2 = tmp.path().join("ws-agent-2");
+    let handle_2 = backend.spawn_cow_workspace_from_tree(
+        "onix-kiln",
+        "ws-2",
+        "agent-beta",
+        &flush.new_tree_root,
+        &flush.new_op_head,
+        &ws2,
+    )?;
+    assert_eq!(handle_2.materialized_file_count, 3);
+    assert_eq!(
+        std::fs::read(ws2.join("Cargo.toml"))?,
+        *initial_files
+            .get("Cargo.toml")
+            .ok_or("missing seed cargo")?
+    );
+    assert_eq!(std::fs::read(ws2.join("src/lib.rs"))?, updated_lib);
+    assert_eq!(std::fs::read(ws2.join("src/cow/overlay.rs"))?, added_mod);
+    assert!(!ws2.join("docs/obsolete.md").exists());
+
+    // Read-only probe inspection sees the active shared jj op_head without SSH or git.
+    let summary = super::inspect_aspen_workspace(&ws2).ok_or("missing aspen workspace summary")?;
+    assert_eq!(summary.repo_id, "onix-kiln");
+    assert_eq!(summary.base_tree_root, flush.new_tree_root);
+    assert_eq!(summary.active_op_heads, vec![flush.new_op_head]);
+    Ok(())
+}
+
+#[test]
+fn aspen_shared_jj_op_heads_merge_disjoint_agents_and_fail_closed_on_conflict()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let backend = super::AspenVcsWorkspaceBackend::open(tmp.path().join("cas"))?;
+
+    let initial = std::collections::BTreeMap::from([
+        ("shared.txt".to_owned(), b"base\n".to_vec()),
+        ("agent_a.txt".to_owned(), b"a0\n".to_vec()),
+        ("agent_b.txt".to_owned(), b"b0\n".to_vec()),
+    ]);
+    let (_seed_tree, seed_op) =
+        backend.import_tree_from_files("liquid-repo", "coord", &initial, 100)?;
+
+    // Two concurrent agents spawn from the exact same seed op_head.
+    let ws_a = tmp.path().join("ws-a");
+    let ws_b = tmp.path().join("ws-b");
+    backend.spawn_cow_workspace(
+        "liquid-repo",
+        "ws-a",
+        "agent-a",
+        Some(&seed_op.op_id),
+        &ws_a,
+    )?;
+    backend.spawn_cow_workspace(
+        "liquid-repo",
+        "ws-b",
+        "agent-b",
+        Some(&seed_op.op_id),
+        &ws_b,
+    )?;
+
+    // Disjoint edits flush cleanly into two concurrent jj op_heads.
+    std::fs::write(ws_a.join("agent_a.txt"), b"a1-from-agent-a\n")?;
+    std::fs::write(ws_b.join("agent_b.txt"), b"b1-from-agent-b\n")?;
+
+    let flush_a = backend.flush_overlay(&ws_a, 200)?;
+    let flush_b = backend.flush_overlay(&ws_b, 201)?;
+    let active_after_both = backend.list_active_op_heads("liquid-repo")?;
+    assert_eq!(active_after_both.len(), 2);
+    assert!(active_after_both.contains(&flush_a.new_op_head));
+    assert!(active_after_both.contains(&flush_b.new_op_head));
+
+    // Spawning without explicit op_head fails closed while concurrent heads are unmerged.
+    assert!(matches!(
+        backend.spawn_cow_workspace(
+            "liquid-repo",
+            "ws-ambiguous",
+            "agent-c",
+            None,
+            &tmp.path().join("ws-ambiguous"),
+        ),
+        Err(super::AspenVcsError::AmbiguousOpHeads { .. })
+    ));
+
+    // Conflict-free 3-way merge collapses both op_heads into one unified op_head + BLAKE3 tree.
+    let merged = backend.merge_concurrent_op_heads("liquid-repo", "merger", "ws-merge", 300)?;
+    assert_eq!(merged.common_ancestor_op_head, seed_op.op_id);
+    assert_eq!(merged.merged_parent_op_heads.len(), 2);
+    assert_eq!(
+        backend.list_active_op_heads("liquid-repo")?,
+        vec![merged.merged_op_head.clone()]
+    );
+
+    let ws_merged = tmp.path().join("ws-merged");
+    backend.spawn_cow_workspace("liquid-repo", "ws-merged", "verifier", None, &ws_merged)?;
+    assert_eq!(std::fs::read(ws_merged.join("shared.txt"))?, b"base\n");
+    assert_eq!(
+        std::fs::read(ws_merged.join("agent_a.txt"))?,
+        b"a1-from-agent-a\n"
+    );
+    assert_eq!(
+        std::fs::read(ws_merged.join("agent_b.txt"))?,
+        b"b1-from-agent-b\n"
+    );
+
+    // Divergent edits to the same file MUST fail closed with MergeConflict.
+    let ws_c1 = tmp.path().join("ws-c1");
+    let ws_c2 = tmp.path().join("ws-c2");
+    backend.spawn_cow_workspace(
+        "liquid-repo",
+        "ws-c1",
+        "c1",
+        Some(&merged.merged_op_head),
+        &ws_c1,
+    )?;
+    backend.spawn_cow_workspace(
+        "liquid-repo",
+        "ws-c2",
+        "c2",
+        Some(&merged.merged_op_head),
+        &ws_c2,
+    )?;
+    std::fs::write(ws_c1.join("shared.txt"), b"branch-1\n")?;
+    std::fs::write(ws_c2.join("shared.txt"), b"branch-2\n")?;
+    backend.flush_overlay(&ws_c1, 400)?;
+    backend.flush_overlay(&ws_c2, 401)?;
+
+    assert_eq!(
+        backend.merge_concurrent_op_heads("liquid-repo", "merger", "ws-conflict", 500),
+        Err(super::AspenVcsError::MergeConflict {
+            conflicting_paths: vec!["shared.txt".to_owned()],
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn aspen_vcs_fail_closed_path_and_digest_tamper_guards() -> Result<(), Box<dyn std::error::Error>> {
+    assert!(matches!(
+        super::validate_relative_path("../escape.rs"),
+        Err(super::AspenVcsError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        super::validate_relative_path("/etc/passwd"),
+        Err(super::AspenVcsError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        super::validate_relative_path(".git/config"),
+        Err(super::AspenVcsError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        super::validate_blake3_hex("tree_root", "NOT_HEX"),
+        Err(super::AspenVcsError::InvalidDigest { .. })
+    ));
+
+    let tmp = tempfile::tempdir()?;
+    let cas_root = tmp.path().join("cas-tamper");
+    let backend = super::AspenVcsWorkspaceBackend::open(&cas_root)?;
+    let files = std::collections::BTreeMap::from([("hello.txt".to_owned(), b"original".to_vec())]);
+    let (tree, op) = backend.import_tree_from_files("tamper-repo", "coord", &files, 1)?;
+
+    // Corrupt CAS blob on disk -> spawn MUST fail closed with BlobDigestMismatch.
+    let digest = tree
+        .entries
+        .get("hello.txt")
+        .ok_or("missing hello.txt")?
+        .blake3_digest
+        .clone();
+    let prefix = digest.get(..2).ok_or("missing prefix")?;
+    let blob_path = cas_root.join("blobs").join(prefix).join(&digest);
+    std::fs::write(&blob_path, b"corrupted-payload")?;
+
+    assert!(matches!(
+        backend.spawn_cow_workspace(
+            "tamper-repo",
+            "ws-tamper",
+            "agent",
+            Some(&op.op_id),
+            &tmp.path().join("ws-tamper"),
+        ),
+        Err(super::AspenVcsError::BlobDigestMismatch { .. })
+    ));
+    Ok(())
+}
