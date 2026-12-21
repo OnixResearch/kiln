@@ -20,14 +20,18 @@ pub mod review;
 pub mod semantic_merge;
 
 pub use merge_train::{
-    CompilerLabAuditBinding, DriftConfidence, DriftRelation,
+    CompiledGuardRule, CompiledMnemeGuardPack, CompilerLabAuditBinding, DEFAULT_GUARD_SEVERITY,
+    DriftConfidence, DriftRelation, ExecutableGuardRule, GuardRuleKind, IncidentOrigin,
     KAMACITE_VEIN_PROOF_CERT_RECEIPT_SCHEMA_V1, KamaciteVeinProofCertReceiptV1,
-    MAX_ROLLING_PLAYBOOK_ENTRIES, MNEME_PLAYBOOK_ENTRY_DOMAIN_V1, MNEME_PLAYBOOK_ENTRY_SCHEMA_V1,
-    MnemePlaybookFailureEntry, OctetSeamDriftReport, PlaybookSeverity, ProofCertGateConfig,
-    SemanticDriftObservation, VeinGateRejectionReason, VeinMergeTrainGate, VeinMergeTrainGateInput,
-    VeinMergeTrainGateVerdict, build_mneme_playbook_entries, build_mneme_playbook_entry,
-    evaluate_vein_merge_train_gate, merge_playbook_entries, parse_kamacite_receipt_json,
-    parse_vein_drift_report_json,
+    MAX_ROLLING_PLAYBOOK_ENTRIES, MNEME_COMPILED_GUARDS_SCHEMA_V1, MNEME_COMPILED_PACK_DOMAIN_V1,
+    MNEME_GUARD_RULE_DOMAIN_V1, MNEME_PLAYBOOK_ENTRY_DOMAIN_V1, MNEME_PLAYBOOK_ENTRY_SCHEMA_V1,
+    ManualIncidentSpec, MnemeGuardViolation, MnemePlaybookFailureEntry, OctetSeamDriftReport,
+    PlaybookSeverity, ProofCertGateConfig, SemanticDriftObservation, VeinGateRejectionReason,
+    VeinMergeTrainGate, VeinMergeTrainGateInput, VeinMergeTrainGateVerdict,
+    build_manual_incident_entry, build_mneme_playbook_entries, build_mneme_playbook_entry,
+    compile_mneme_guards, compute_guard_rule_blake3, evaluate_compiled_guards,
+    evaluate_vein_merge_train_gate, incident_from_chaoscontrol_report, matches_scope_glob,
+    merge_playbook_entries, parse_kamacite_receipt_json, parse_vein_drift_report_json,
 };
 pub use recipe_verification::{
     FodProvenanceBinding, OctetCheckBundleBinding, RECIPE_VERIFICATION_ATTESTATION_DOMAIN_V1,

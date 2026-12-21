@@ -18,6 +18,7 @@ mod commutativity;
 mod conflict;
 mod error;
 mod events;
+pub mod mneme_guards;
 pub mod playbook;
 mod policy;
 mod state;
@@ -39,6 +40,13 @@ pub use conflict::{
 };
 pub use error::MergeTrainError;
 pub use events::{MergeTrainEvent, MergeTrainEventKind, MergeTrainMetrics};
+pub use mneme_guards::{
+    CompiledGuardRule, CompiledMnemeGuardPack, DEFAULT_GUARD_SEVERITY, ExecutableGuardRule,
+    GuardRuleKind, IncidentOrigin, MNEME_COMPILED_GUARDS_SCHEMA_V1, MNEME_COMPILED_PACK_DOMAIN_V1,
+    MNEME_GUARD_RULE_DOMAIN_V1, ManualIncidentSpec, MnemeGuardViolation,
+    build_manual_incident_entry, compile_mneme_guards, compute_guard_rule_blake3,
+    evaluate_compiled_guards, incident_from_chaoscontrol_report, matches_scope_glob,
+};
 pub use playbook::{
     MAX_ROLLING_PLAYBOOK_ENTRIES, MNEME_PLAYBOOK_ENTRY_DOMAIN_V1, MNEME_PLAYBOOK_ENTRY_SCHEMA_V1,
     MnemePlaybookFailureEntry, PlaybookSeverity, build_mneme_playbook_entries,

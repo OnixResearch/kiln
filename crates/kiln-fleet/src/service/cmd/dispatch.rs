@@ -64,6 +64,8 @@ fn route_command(command: &str, rest: &[String]) -> Result<i32, super::args::Usa
             super::decode::mantle_plan::evaluate_mantle_plan_local,
         ),
         "pre-commit-vein-gate" => super::pre_commit_vein_gate::handle(rest),
+        "mneme-compile-guards" => super::mneme_guards::handle_compile_guards(rest),
+        "mneme-record-incident" => super::mneme_guards::handle_record_incident(rest),
         "install-shift-left-hooks" => super::install_shift_left_hooks::handle(rest),
         "speculative-plan" => super::decode::rollout_plan::run_rollout_plan(false, rest),
         "canary-plan" => super::decode::rollout_plan::run_rollout_plan(true, rest),

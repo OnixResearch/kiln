@@ -15,6 +15,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
+use super::mneme_guards::{
+    ExecutableGuardRule, IncidentOrigin, hash_executable_guard, hash_incident_origin,
+};
 use super::vein_gate::{
     KAMACITE_VEIN_PROOF_CERT_RECEIPT_SCHEMA_V1, STRICT_LEAN_AXIOMS, VeinGateRejectionReason,
     VeinMergeTrainGateVerdict,
@@ -90,6 +93,12 @@ pub struct MnemePlaybookFailureEntry {
     pub receipt_digest: Option<String>,
     /// Sorted, deduplicated classification tags for Mneme playbook indexing.
     pub tags: Vec<String>,
+    /// Optional compiled-ready executable guard rule synthesized from this incident.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_guard: Option<ExecutableGuardRule>,
+    /// Optional provenance describing which verification surface produced this incident.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incident_origin: Option<IncidentOrigin>,
 }
 
 struct EntryDraft {
@@ -440,7 +449,16 @@ pub fn merge_playbook_entries(
         by_digest.insert(entry.entry_digest.clone(), entry.clone());
     }
     for entry in incoming {
-        by_digest.insert(entry.entry_digest.clone(), entry.clone());
+        let mut merged_entry = entry.clone();
+        if let Some(previous) = by_digest.get(&merged_entry.entry_digest) {
+            if merged_entry.executable_guard.is_none() {
+                merged_entry.executable_guard = previous.executable_guard.clone();
+            }
+            if merged_entry.incident_origin.is_none() {
+                merged_entry.incident_origin = previous.incident_origin.clone();
+            }
+        }
+        by_digest.insert(merged_entry.entry_digest.clone(), merged_entry);
     }
 
     let mut merged: Vec<MnemePlaybookFailureEntry> = by_digest.into_values().collect();
@@ -453,6 +471,7 @@ fn sort_playbook_entries(entries: &mut [MnemePlaybookFailureEntry]) {
     entries.sort_by(|left, right| {
         (
             left.severity,
+            left.executable_guard.is_none(),
             left.rule.as_str(),
             &left.affected_files,
             left.failing_input_witness.as_deref(),
@@ -460,6 +479,7 @@ fn sort_playbook_entries(entries: &mut [MnemePlaybookFailureEntry]) {
         )
             .cmp(&(
                 right.severity,
+                right.executable_guard.is_none(),
                 right.rule.as_str(),
                 &right.affected_files,
                 right.failing_input_witness.as_deref(),
@@ -508,6 +528,8 @@ fn finalize_entry(draft: EntryDraft) -> MnemePlaybookFailureEntry {
         failing_input_witness: draft.failing_input_witness.as_deref(),
         receipt_digest: draft.receipt_digest.as_deref(),
         tags: &tags,
+        executable_guard: None,
+        incident_origin: None,
     });
 
     MnemePlaybookFailureEntry {
@@ -523,20 +545,24 @@ fn finalize_entry(draft: EntryDraft) -> MnemePlaybookFailureEntry {
         failing_input_witness: draft.failing_input_witness,
         receipt_digest: draft.receipt_digest,
         tags,
+        executable_guard: None,
+        incident_origin: None,
     }
 }
 
-struct EntryDigestInput<'a> {
-    rule: &'a str,
-    category: &'a str,
-    severity: PlaybookSeverity,
-    title: &'a str,
-    summary: &'a str,
-    remediation: &'a str,
-    affected_files: &'a [String],
-    failing_input_witness: Option<&'a str>,
-    receipt_digest: Option<&'a str>,
-    tags: &'a [String],
+pub(crate) struct EntryDigestInput<'a> {
+    pub(crate) rule: &'a str,
+    pub(crate) category: &'a str,
+    pub(crate) severity: PlaybookSeverity,
+    pub(crate) title: &'a str,
+    pub(crate) summary: &'a str,
+    pub(crate) remediation: &'a str,
+    pub(crate) affected_files: &'a [String],
+    pub(crate) failing_input_witness: Option<&'a str>,
+    pub(crate) receipt_digest: Option<&'a str>,
+    pub(crate) tags: &'a [String],
+    pub(crate) executable_guard: Option<&'a ExecutableGuardRule>,
+    pub(crate) incident_origin: Option<&'a IncidentOrigin>,
 }
 
 fn hash_str(hasher: &mut blake3::Hasher, value: &str) {
@@ -557,7 +583,7 @@ fn hash_opt_str(hasher: &mut blake3::Hasher, value: Option<&str>) {
     }
 }
 
-fn compute_entry_digest(input: &EntryDigestInput<'_>) -> String {
+pub(crate) fn compute_entry_digest(input: &EntryDigestInput<'_>) -> String {
     let mut hasher = blake3::Hasher::new();
     hash_str(&mut hasher, MNEME_PLAYBOOK_ENTRY_DOMAIN_V1);
     hash_str(&mut hasher, MNEME_PLAYBOOK_ENTRY_SCHEMA_V1);
@@ -578,6 +604,16 @@ fn compute_entry_digest(input: &EntryDigestInput<'_>) -> String {
     hasher.update(&tags_len.to_le_bytes());
     for tag in input.tags {
         hash_str(&mut hasher, tag);
+    }
+    // Preserve exact legacy digest bytes when both new fields are absent;
+    // incorporate domain-tagged executable guard and origin when present.
+    if let Some(guard) = input.executable_guard {
+        hasher.update(&[1u8]);
+        hash_executable_guard(&mut hasher, guard);
+    }
+    if let Some(origin) = input.incident_origin {
+        hasher.update(&[2u8]);
+        hash_incident_origin(&mut hasher, origin);
     }
     hasher.finalize().to_hex().to_string()
 }

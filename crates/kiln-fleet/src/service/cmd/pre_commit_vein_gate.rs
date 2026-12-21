@@ -13,9 +13,10 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use kiln_review_core::{
-    DriftConfidence, DriftRelation, MNEME_PLAYBOOK_ENTRY_SCHEMA_V1, MnemePlaybookFailureEntry,
-    OctetSeamDriftReport, ProofCertGateConfig, VeinGateRejectionReason, VeinMergeTrainGate,
-    VeinMergeTrainGateInput, build_mneme_playbook_entries, merge_playbook_entries,
+    CompiledMnemeGuardPack, DriftConfidence, DriftRelation, MNEME_PLAYBOOK_ENTRY_SCHEMA_V1,
+    MnemeGuardViolation, MnemePlaybookFailureEntry, OctetSeamDriftReport, ProofCertGateConfig,
+    VeinGateRejectionReason, VeinMergeTrainGate, VeinMergeTrainGateInput,
+    build_mneme_playbook_entries, evaluate_compiled_guards, merge_playbook_entries,
     parse_kamacite_receipt_json, parse_vein_drift_report_json,
 };
 use serde::{Deserialize, Serialize};
@@ -36,10 +37,11 @@ const VEIN_BIN_MAX_POLLS: usize = 3_000;
 const OCTET_BIN_MAX_POLLS: usize = 3_000;
 const MNEME_BIN_MAX_POLLS: usize = 300;
 const MAX_VEIN_GUARD_FILES: usize = 32;
+const MAX_MNEME_GUARD_FILES: usize = 256;
 const PLAYBOOK_FILE_MODE: u32 = 0o644;
 
 const PRE_COMMIT_USAGE: &str = "usage:
-  kiln-fleet pre-commit-vein-gate [--repo PATH] [--diff-base REV] [--changed-files PATH...] [--vein-report PATH] [--octet-report PATH] [--kamacite-receipt PATH]... [--vein-bin PATH] [--fleet-index PATH] [--octet-bin PATH] [--octet-cache-dir PATH] [--emit-playbook PATH] [--ingest-mneme PATH] [--mneme-bin PATH] [--json]";
+  kiln-fleet pre-commit-vein-gate [--repo PATH] [--diff-base REV] [--changed-files PATH...] [--vein-report PATH] [--octet-report PATH] [--kamacite-receipt PATH]... [--vein-bin PATH] [--fleet-index PATH] [--octet-bin PATH] [--octet-cache-dir PATH] [--mneme-guards PATH] [--emit-playbook PATH] [--ingest-mneme PATH] [--mneme-bin PATH] [--json]";
 
 /// Parsed CLI options for `kiln-fleet pre-commit-vein-gate`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -54,6 +56,7 @@ pub struct PreCommitVeinGateOptions {
     pub fleet_index: Option<PathBuf>,
     pub octet_bin: Option<PathBuf>,
     pub octet_cache_dir: Option<PathBuf>,
+    pub mneme_guards: Option<PathBuf>,
     pub emit_playbook: Option<PathBuf>,
     pub ingest_mneme: Option<PathBuf>,
     pub mneme_bin: Option<PathBuf>,
@@ -83,6 +86,10 @@ pub struct PreCommitVeinGateOutput {
     pub touched_cert_files: Vec<String>,
     pub verified_cert_paths: Vec<String>,
     pub violations: Vec<VeinGateRejectionReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mneme_guards_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mneme_guard_violations: Vec<MnemeGuardViolation>,
     pub playbook_entries: Vec<MnemePlaybookFailureEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playbook_written_to: Option<String>,
@@ -120,6 +127,7 @@ fn parse_options(arguments: &[String]) -> Result<PreCommitVeinGateOptions, super
     let mut fleet_index: Option<PathBuf> = None;
     let mut octet_bin: Option<PathBuf> = None;
     let mut octet_cache_dir: Option<PathBuf> = None;
+    let mut mneme_guards: Option<PathBuf> = None;
     let mut emit_playbook: Option<PathBuf> = None;
     let mut ingest_mneme: Option<PathBuf> = None;
     let mut mneme_bin: Option<PathBuf> = None;
@@ -194,6 +202,12 @@ fn parse_options(arguments: &[String]) -> Result<PreCommitVeinGateOptions, super
                     ));
                 }
             }
+            "--mneme-guards" => {
+                let value = next_value(arguments, &mut index, "--mneme-guards")?;
+                if mneme_guards.replace(PathBuf::from(value)).is_some() {
+                    return Err(super::args::Usage("--mneme-guards is repeated".to_owned()));
+                }
+            }
             "--emit-playbook" => {
                 let value = next_value(arguments, &mut index, "--emit-playbook")?;
                 if emit_playbook.replace(PathBuf::from(value)).is_some() {
@@ -232,6 +246,7 @@ fn parse_options(arguments: &[String]) -> Result<PreCommitVeinGateOptions, super
         fleet_index,
         octet_bin,
         octet_cache_dir,
+        mneme_guards,
         emit_playbook,
         ingest_mneme,
         mneme_bin,
@@ -361,6 +376,15 @@ fn evaluate_local(
     let verdict = VeinMergeTrainGate::new(config).evaluate(&input);
     let playbook_entries = build_mneme_playbook_entries(&verdict);
 
+    // Gate #5 (`mneme_compiled_guards`): `<5ms` deterministic source evaluation
+    // against compiled bug-immunity guard packs (`--mneme-guards` or default cache).
+    let (mneme_guards_path, mneme_guard_violations) =
+        evaluate_mneme_compiled_guards_gate(options, &changed_files)?;
+    let has_blocking_mneme_violation = mneme_guard_violations
+        .iter()
+        .any(MnemeGuardViolation::is_error);
+    let passed = verdict.admitted && !has_blocking_mneme_violation;
+
     let mut playbook_written_to = None;
     let mut playbook_store_path = None;
     let mut mneme_ingested = false;
@@ -408,19 +432,63 @@ fn evaluate_local(
 
     Ok(PreCommitVeinGateOutput {
         schema: PRE_COMMIT_VEIN_GATE_SCHEMA_V1.to_owned(),
-        passed: verdict.admitted,
+        passed,
         gate_digest: verdict.gate_digest,
         diff_base: options.diff_base.clone(),
         changed_files,
         touched_cert_files: verdict.touched_cert_files,
         verified_cert_paths: verdict.verified_cert_paths,
         violations: verdict.rejections,
+        mneme_guards_path,
+        mneme_guard_violations,
         playbook_entries,
         playbook_written_to,
         playbook_store_path,
         mneme_ingested,
         elapsed_ms,
     })
+}
+
+fn evaluate_mneme_compiled_guards_gate(
+    options: &PreCommitVeinGateOptions,
+    changed_files: &[String],
+) -> Result<(Option<String>, Vec<MnemeGuardViolation>), String> {
+    let loaded: Option<(PathBuf, CompiledMnemeGuardPack)> =
+        if let Some(ref explicit_path) = options.mneme_guards {
+            let pack = super::mneme_guards::load_compiled_guard_pack(explicit_path)?;
+            Some((explicit_path.clone(), pack))
+        } else if let Some(default_path) = super::mneme_guards::default_mneme_guards_path()
+            && default_path.is_file()
+        {
+            let pack = super::mneme_guards::load_compiled_guard_pack(&default_path)?;
+            Some((default_path, pack))
+        } else {
+            None
+        };
+
+    let Some((pack_path, pack)) = loaded else {
+        return Ok((None, Vec::new()));
+    };
+
+    let mut files_with_contents: Vec<(String, String)> = Vec::new();
+    for rel_path in changed_files.iter().take(MAX_MNEME_GUARD_FILES) {
+        let full_path = options.repo.join(rel_path);
+        if !full_path.is_file() {
+            continue;
+        }
+        // Skip binary/non-UTF-8 files cleanly while reading bounded UTF-8 text.
+        if let Ok(contents) = read_bounded_utf8(&full_path) {
+            files_with_contents.push((rel_path.clone(), contents));
+        }
+    }
+
+    let violations = evaluate_compiled_guards(&pack, &files_with_contents);
+    let path_label = if options.mneme_guards.is_some() || !violations.is_empty() {
+        Some(pack_path.display().to_string())
+    } else {
+        None
+    };
+    Ok((path_label, violations))
 }
 
 fn load_drift_report(
@@ -628,7 +696,10 @@ fn run_local_vein_guard(
     fleet_index: Option<&Path>,
     diff_base: &str,
 ) -> Result<OctetSeamDriftReport, String> {
-    let mut args = vec![OsString::from("guard"), full_path.as_os_str().to_os_string()];
+    let mut args = vec![
+        OsString::from("guard"),
+        full_path.as_os_str().to_os_string(),
+    ];
     if let Some(index_path) = fleet_index {
         args.push(OsString::from("--fleet-index"));
         args.push(index_path.as_os_str().to_os_string());
@@ -637,14 +708,13 @@ fn run_local_vein_guard(
 
     let (status, stdout) =
         run_bounded_json_command(vein_bin, &args, VEIN_BIN_MAX_POLLS, "local vein guard")?;
-    let mut report = parse_vein_drift_report_json(diff_base, status.success(), &stdout).map_err(
-        |err| {
+    let mut report =
+        parse_vein_drift_report_json(diff_base, status.success(), &stdout).map_err(|err| {
             format!(
                 "failed to parse JSON from local vein guard {}: {err}",
                 vein_bin.display()
             )
-        },
-    )?;
+        })?;
 
     let full_str = full_path.display().to_string();
     let repo_prefix = format!("{}/", repo.display().to_string().trim_end_matches('/'));
@@ -678,14 +748,13 @@ fn run_local_vein_nickel_drift(
         VEIN_BIN_MAX_POLLS,
         "local vein nickel-drift",
     )?;
-    let mut report = parse_vein_drift_report_json(diff_base, status.success(), &stdout).map_err(
-        |err| {
+    let mut report =
+        parse_vein_drift_report_json(diff_base, status.success(), &stdout).map_err(|err| {
             format!(
                 "failed to parse JSON from local vein nickel-drift {}: {err}",
                 vein_bin.display()
             )
-        },
-    )?;
+        })?;
 
     let repo_prefix = format!("{}/", repo.display().to_string().trim_end_matches('/'));
     report.findings.retain_mut(|finding| {
@@ -732,14 +801,13 @@ fn run_local_vein_bin(
     ];
     let (status, stdout) =
         run_bounded_json_command(vein_bin, &args, VEIN_BIN_MAX_POLLS, "local vein binary")?;
-    let mut report = parse_vein_drift_report_json(diff_base, status.success(), &stdout).map_err(
-        |err| {
+    let mut report =
+        parse_vein_drift_report_json(diff_base, status.success(), &stdout).map_err(|err| {
             format!(
                 "failed to parse JSON from local vein binary {}: {err}",
                 vein_bin.display()
             )
-        },
-    )?;
+        })?;
     if report.strictly_weaker_count > 0 {
         report.command_passed = false;
     }
@@ -770,14 +838,13 @@ fn run_local_octet_bin(
 
     let (status, stdout) =
         run_bounded_json_command(octet_bin, &args, OCTET_BIN_MAX_POLLS, "local octet binary")?;
-    let mut report = parse_vein_drift_report_json(diff_base, status.success(), &stdout).map_err(
-        |err| {
+    let mut report =
+        parse_vein_drift_report_json(diff_base, status.success(), &stdout).map_err(|err| {
             format!(
                 "failed to parse JSON from local octet binary {}: {err}",
                 octet_bin.display()
             )
-        },
-    )?;
+        })?;
     if report.strictly_weaker_count > 0 {
         report.command_passed = false;
     }
@@ -945,7 +1012,10 @@ fn read_bounded_utf8(path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("{} is not valid UTF-8", path.display()))
 }
 
-fn write_playbook_payload(path: &Path, payload: &MnemePlaybookPayloadV1) -> Result<(), String> {
+pub(super) fn write_playbook_payload(
+    path: &Path,
+    payload: &MnemePlaybookPayloadV1,
+) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1065,13 +1135,21 @@ fn write_human_report(
             output.changed_files.len(),
             output.verified_cert_paths.len()
         )?;
+        for violation in &output.mneme_guard_violations {
+            write_mneme_guard_violation_human(violation, writer)?;
+        }
         return Ok(());
     }
 
+    let mneme_error_count = output
+        .mneme_guard_violations
+        .iter()
+        .filter(|v| v.is_error())
+        .count();
+    let total_violations = output.violations.len().saturating_add(mneme_error_count);
     writeln!(
         writer,
-        "pre-commit-vein-gate: FAIL ({} violation(s), {}ms, digest={short_digest})",
-        output.violations.len(),
+        "pre-commit-vein-gate: FAIL ({total_violations} violation(s), {}ms, digest={short_digest})",
         output.elapsed_ms
     )?;
     for entry in &output.playbook_entries {
@@ -1091,6 +1169,9 @@ fn write_human_report(
         writeln!(writer, "    detail: {}", entry.summary)?;
         writeln!(writer, "    fix: {}", entry.remediation)?;
     }
+    for violation in &output.mneme_guard_violations {
+        write_mneme_guard_violation_human(violation, writer)?;
+    }
     if let Some(ref path) = output.playbook_written_to {
         writeln!(
             writer,
@@ -1106,6 +1187,27 @@ fn write_human_report(
             "  playbook-store: updated {} (mneme_ingested={}, schema={})",
             path, output.mneme_ingested, MNEME_PLAYBOOK_ENTRY_SCHEMA_V1
         )?;
+    }
+    Ok(())
+}
+
+fn write_mneme_guard_violation_human(
+    violation: &MnemeGuardViolation,
+    writer: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
+    writeln!(
+        writer,
+        "  [{}] mneme_compiled_guards::{}: {}",
+        violation.severity, violation.rule_id, violation.rationale
+    )?;
+    writeln!(
+        writer,
+        "    file: {}:{}",
+        violation.file_path, violation.line
+    )?;
+    writeln!(writer, "    pattern: {}", violation.matched_pattern)?;
+    if let Some(ref hint) = violation.replacement_hint {
+        writeln!(writer, "    fix: {hint}")?;
     }
     Ok(())
 }
