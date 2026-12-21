@@ -7,8 +7,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use super::deploy_scripts::{
-    DEFAULT_CLAIMS_URL, DEFAULT_LEASE_MINUTES, DEFAULT_RECEIPT_DIR, DEFAULT_REPO,
-    DEFAULT_ROLLBACK_TIMER_SECS, DeployError,
+    DEFAULT_LEASE_MINUTES, DEFAULT_RECEIPT_DIR, DEFAULT_REPO, DEFAULT_ROLLBACK_TIMER_SECS,
+    DeployError,
 };
 
 /// Result of running a subprocess command.
@@ -176,9 +176,10 @@ where
     let default_repo = get_env("ONIX_CORE_REPO")
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| String::from(DEFAULT_REPO));
-    let default_claims_url = get_env("KILN_FLEET_SERVER")
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| String::from(DEFAULT_CLAIMS_URL));
+    let default_claims_url =
+        super::common::resolve_kiln_coordinator_url_with(None, &get_env, |path| {
+            std::fs::read_to_string(path).ok()
+        });
     let default_clan_bin = get_env("CLAN_BIN")
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| String::from("clan"));

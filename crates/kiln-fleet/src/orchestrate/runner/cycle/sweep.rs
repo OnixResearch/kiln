@@ -257,8 +257,16 @@ pub(super) fn run_cairn_auto_import_step(
     }
     *last_cairn_import_ms = Some(now_ms);
     if service.cluster().is_some() {
-        match service.replicate_cairn_auto_import(now_ms) {
-            Ok(Some(resp)) if resp.total_imported > 0 => {
+        let outcome = service.run_fenced_schedule_tick(
+            crate::orchestrate::plane::cluster::schedule::ScheduledTickKind::CairnIntake,
+            now_ms,
+            |_claim| service.replicate_cairn_auto_import(now_ms),
+        );
+        match outcome {
+            crate::orchestrate::plane::cluster::schedule::ScheduleTickOutcome::Executed {
+                value: Ok(Some(resp)),
+                ..
+            } if resp.total_imported > 0 => {
                 crate::log::info(
                     "dispatch.cairn_auto_import",
                     serde_json::json!({
@@ -269,13 +277,22 @@ pub(super) fn run_cairn_auto_import_step(
                     }),
                 );
             }
-            Ok(_) => {}
-            Err(error) => {
+            crate::orchestrate::plane::cluster::schedule::ScheduleTickOutcome::Executed {
+                value: Err(error),
+                ..
+            } => {
                 crate::log::warn(
                     "dispatch.cairn_auto_import_failed",
                     serde_json::json!({ "error": error }),
                 );
             }
+            crate::orchestrate::plane::cluster::schedule::ScheduleTickOutcome::Executed {
+                ..
+            }
+            | crate::orchestrate::plane::cluster::schedule::ScheduleTickOutcome::SkippedNotDue {
+                ..
+            }
+            | crate::orchestrate::plane::cluster::schedule::ScheduleTickOutcome::Refused(_) => {}
         }
         return;
     }

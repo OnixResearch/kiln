@@ -39,6 +39,7 @@
 pub(crate) mod fence;
 pub(crate) mod forward;
 mod node;
+pub mod schedule;
 mod storage;
 mod wire;
 

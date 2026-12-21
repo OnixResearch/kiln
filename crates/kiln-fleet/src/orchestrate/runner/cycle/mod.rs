@@ -358,6 +358,31 @@ impl Dispatcher {
         serde_json::to_value(plan).map_err(|err| err.to_string())
     }
 
+    // r[impl kiln.aspen_molten.consensus_coordination]
+    /// Claim an Aspen Wave 3 durable scheduled tick (`cairn-intake`,
+    /// `github-poll`, `spec-sync`, `status-reporter`) strictly behind the
+    /// active Molten Raft + coordination fencing lease.
+    ///
+    /// # Errors
+    /// Fails closed if `kind_name` is unrecognized, Molten coordination is
+    /// disabled, or this coordinator is not the fenced Raft leader.
+    pub fn claim_fenced_schedule_tick(
+        &self,
+        kind_name: &str,
+        tick_seq: u64,
+        now_ms: u64,
+    ) -> Result<serde_json::Value, String> {
+        let kind =
+            crate::orchestrate::plane::cluster::schedule::ScheduledTickKind::parse(kind_name)
+                .ok_or_else(|| format!("unknown Aspen scheduled tick kind: `{kind_name}`"))?;
+        let driver = self
+            .molten_driver
+            .as_ref()
+            .ok_or_else(|| "molten coordination driver is not enabled".to_owned())?;
+        let claim = driver.claim_fenced_schedule_tick(kind, tick_seq, now_ms)?;
+        serde_json::to_value(claim).map_err(|err| err.to_string())
+    }
+
     /// Override the fast-control lane cadence in milliseconds (clamped to `>= 1` ms)
     /// independently of `policy.tick_ms` so high-responsiveness control loops or
     /// deterministic concurrency tests can sweep claims and dispatch work at sub-second cadence.

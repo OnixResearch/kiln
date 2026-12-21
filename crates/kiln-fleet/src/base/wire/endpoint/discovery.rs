@@ -232,7 +232,9 @@ fn run_git_query(args: &[&str]) -> Option<String> {
 /// environment, cwd git metadata, and `hosts.toml`.
 #[must_use]
 pub fn discover_server_from_cwd(cli_server: Option<&str>) -> Option<ResolvedServer> {
-    let env_server = crate::runtime::env_var(super::SERVER_ENVIRONMENT);
+    let env_server = crate::runtime::env_var(super::SERVER_ENVIRONMENT)
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| crate::runtime::env_var("KILN_URL").filter(|v| !v.trim().is_empty()));
     let env_token = crate::runtime::env_var(super::TOKEN_ENVIRONMENT);
     let hosts_config = hosts_config_path().and_then(|path| load_hosts_config_from_path(&path));
     let (git_config_url, origin_remotes) = if super::matchers::non_empty(cli_server).is_none()

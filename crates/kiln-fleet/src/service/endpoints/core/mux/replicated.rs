@@ -166,6 +166,25 @@ impl crate::gateway::core::Service {
             .map_err(|refusal| refusal_reply(&refusal))
     }
 
+    /// Execute one Aspen Wave 3 durable scheduled tick (`cairn-intake`,
+    /// `github-poll`, `spec-sync`, `status-reporter`) strictly behind
+    /// `require_leader_fence()`. Standby voters refuse execution with zero
+    /// side effects; leadership failover transfers ticks cleanly.
+    pub(crate) fn run_fenced_schedule_tick<T>(
+        &self,
+        kind: crate::orchestrate::plane::cluster::schedule::ScheduledTickKind,
+        now_ms: u64,
+        tick_fn: impl FnOnce(&crate::orchestrate::plane::cluster::schedule::DurableScheduleClaim) -> T,
+    ) -> crate::orchestrate::plane::cluster::schedule::ScheduleTickOutcome<T> {
+        self.schedule_adapter.run_fenced_tick(
+            self.cluster(),
+            &self.config.machine,
+            kind,
+            now_ms,
+            tick_fn,
+        )
+    }
+
     fn stamped_intent(
         &self,
         method: &str,

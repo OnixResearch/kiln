@@ -2462,14 +2462,24 @@ pub(crate) fn render_host_report_json(report: &HostDiagnoseReport) -> Result<Str
 
 pub(crate) fn run_host(args: &HostArgs) -> i32 {
     let env_claims = std::env::var("KILN_CLAIMS_URL").ok();
+    let env_kiln_url = std::env::var("KILN_URL").ok();
     let env_fleet_server = std::env::var("KILN_FLEET_SERVER").ok();
     let env_fleet_url = std::env::var("KILN_FLEET_URL").ok();
-    let claims_url = resolve_claims_url(
-        args.claims_url.as_deref(),
-        env_claims.as_deref(),
-        env_fleet_server.as_deref(),
-        env_fleet_url.as_deref(),
-    );
+    let claims_url = if args.claims_url.is_some()
+        || env_claims.is_some()
+        || env_kiln_url.is_some()
+        || env_fleet_server.is_some()
+        || env_fleet_url.is_some()
+    {
+        resolve_claims_url(
+            args.claims_url.as_deref(),
+            env_claims.as_deref().or(env_kiln_url.as_deref()),
+            env_fleet_server.as_deref(),
+            env_fleet_url.as_deref(),
+        )
+    } else {
+        crate::ops_tools::common::resolve_kiln_claims_url(None)
+    };
 
     let script = build_ssh_probe_script(args.user.as_deref());
     let probe_stdout = match execute_probe(&args.host, &script) {

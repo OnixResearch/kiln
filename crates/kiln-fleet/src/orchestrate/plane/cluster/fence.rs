@@ -273,6 +273,11 @@ impl VerifiedLeaderFence {
     }
 
     #[must_use]
+    pub fn node_id(&self) -> &str {
+        self.node_id.as_str()
+    }
+
+    #[must_use]
     pub const fn term(&self) -> u64 {
         self.term
     }

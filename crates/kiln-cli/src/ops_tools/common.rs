@@ -450,9 +450,234 @@ pub fn resolve_path_lossy(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Last-resort coordinator base URL when no explicit flag, `KILN_URL`,
+/// `KILN_FLEET_SERVER`, `KILN_FLEET_URL`, or fabric `hosts.toml` is configured.
+pub const FALLBACK_KILN_COORDINATOR_URL: &str = "http://127.0.0.1:8095";
+const SYSTEM_COORDINATOR_URL_PATH: &str = "/etc/kiln/coordinator-url";
+
+fn is_http_url(candidate: &str) -> bool {
+    let trimmed = candidate.trim();
+    !trimmed.is_empty() && (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+}
+
+/// Normalize a Kiln base URL or endpoint URL to end with `suffix` (e.g. `"/v1/claims"`).
+#[must_use]
+pub fn normalize_kiln_endpoint_url(raw: &str, suffix: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.ends_with(suffix) {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}{suffix}")
+    }
+}
+
+/// Extract the default Kiln coordinator URL from `~/.config/kiln/hosts.toml`.
+///
+/// Selects `[hosts.<default_host>].url` when `default_host` is declared, or the
+/// first valid HTTP(S) `[hosts.*].url` entry otherwise.
+#[must_use]
+pub fn parse_hosts_toml_default_url(contents: &str) -> Option<String> {
+    let mut default_host: Option<String> = None;
+    let mut current_host: Option<String> = None;
+    let mut first_url: Option<String> = None;
+    let mut host_urls: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+
+    for raw_line in contents.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let section = section.trim();
+            current_host = section
+                .strip_prefix("hosts.")
+                .map(|name| name.trim().trim_matches('"').trim_matches('\'').to_owned());
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim().trim_matches('"').trim_matches('\'').trim();
+        if current_host.is_none() && key == "default_host" && !val.is_empty() {
+            default_host = Some(val.to_owned());
+        } else if let Some(ref host_name) = current_host
+            && key == "url"
+            && is_http_url(val)
+        {
+            let clean = val.trim_end_matches('/').to_owned();
+            if first_url.is_none() {
+                first_url = Some(clean.clone());
+            }
+            host_urls.insert(host_name.clone(), clean);
+        }
+    }
+
+    if let Some(ref preferred) = default_host
+        && let Some(url) = host_urls.get(preferred)
+    {
+        return Some(url.clone());
+    }
+    first_url
+}
+
+/// Resolve the Kiln coordinator base URL with injectable environment and file
+/// readers (for deterministic testing).
+///
+/// Precedence:
+/// 1. Explicit CLI flag
+/// 2. `KILN_URL`
+/// 3. `KILN_FLEET_SERVER`
+/// 4. `KILN_FLEET_URL`
+/// 5. Fabric discovery (`$XDG_CONFIG_HOME/kiln/hosts.toml`, `$HOME/.config/kiln/hosts.toml`,
+///    or `/etc/kiln/coordinator-url`)
+/// 6. Last-resort fallback `http://127.0.0.1:8095`
+#[must_use]
+pub fn resolve_kiln_coordinator_url_with<F, R>(
+    cli_override: Option<&str>,
+    get_env: F,
+    read_file: R,
+) -> String
+where
+    F: Fn(&str) -> Option<String>,
+    R: Fn(&Path) -> Option<String>,
+{
+    if let Some(raw) = cli_override.filter(|v| is_http_url(v)) {
+        return raw.trim().trim_end_matches('/').to_owned();
+    }
+    for var_name in ["KILN_URL", "KILN_FLEET_SERVER", "KILN_FLEET_URL"] {
+        if let Some(val) = get_env(var_name)
+            && is_http_url(&val)
+        {
+            return val.trim().trim_end_matches('/').to_owned();
+        }
+    }
+    if let Some(xdg) = get_env("XDG_CONFIG_HOME").filter(|v| !v.trim().is_empty()) {
+        let path = Path::new(xdg.trim()).join("kiln").join("hosts.toml");
+        if let Some(text) = read_file(&path)
+            && let Some(url) = parse_hosts_toml_default_url(&text)
+        {
+            return url;
+        }
+    }
+    if let Some(home) = get_env("HOME").filter(|v| !v.trim().is_empty()) {
+        let path = Path::new(home.trim())
+            .join(".config")
+            .join("kiln")
+            .join("hosts.toml");
+        if let Some(text) = read_file(&path)
+            && let Some(url) = parse_hosts_toml_default_url(&text)
+        {
+            return url;
+        }
+    }
+    if let Some(text) = read_file(Path::new(SYSTEM_COORDINATOR_URL_PATH)) {
+        let trimmed = text.trim();
+        if is_http_url(trimmed) {
+            return trimmed.trim_end_matches('/').to_owned();
+        }
+    }
+    FALLBACK_KILN_COORDINATOR_URL.to_owned()
+}
+
+/// Resolve the Kiln `/v1/claims` endpoint URL with injectable env and file readers.
+///
+/// Precedence:
+/// 1. Explicit CLI flag (`--claims-url`)
+/// 2. `KILN_CLAIMS_URL`
+/// 3. `KILN_URL` / `KILN_FLEET_SERVER` / `KILN_FLEET_URL` / fabric discovery + `/v1/claims`
+/// 4. Last-resort fallback `http://127.0.0.1:8095/v1/claims`
+#[must_use]
+pub fn resolve_kiln_claims_url_with<F, R>(
+    cli_override: Option<&str>,
+    get_env: F,
+    read_file: R,
+) -> String
+where
+    F: Fn(&str) -> Option<String>,
+    R: Fn(&Path) -> Option<String>,
+{
+    if let Some(raw) = cli_override.filter(|v| is_http_url(v)) {
+        return normalize_kiln_endpoint_url(raw, "/v1/claims");
+    }
+    if let Some(raw) = get_env("KILN_CLAIMS_URL")
+        && is_http_url(&raw)
+    {
+        return normalize_kiln_endpoint_url(&raw, "/v1/claims");
+    }
+    let base = resolve_kiln_coordinator_url_with(None, get_env, read_file);
+    normalize_kiln_endpoint_url(&base, "/v1/claims")
+}
+
+/// Resolve the Kiln coordinator base URL from live environment and fabric files.
+#[must_use]
+pub fn resolve_kiln_coordinator_url(cli_override: Option<&str>) -> String {
+    resolve_kiln_coordinator_url_with(
+        cli_override,
+        |key| env::var(key).ok(),
+        |path| fs::read_to_string(path).ok(),
+    )
+}
+
+/// Resolve the Kiln `/v1/claims` URL from live environment and fabric files.
+#[must_use]
+pub fn resolve_kiln_claims_url(cli_override: Option<&str>) -> String {
+    resolve_kiln_claims_url_with(
+        cli_override,
+        |key| env::var(key).ok(),
+        |path| fs::read_to_string(path).ok(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coordinator_url_discovery_respects_kiln_url_and_hosts_toml_avoiding_localhost_8095() {
+        let env_map = std::collections::BTreeMap::from([(
+            "KILN_URL",
+            "http://100.110.43.11:8095/".to_owned(),
+        )]);
+        assert_eq!(
+            resolve_kiln_claims_url_with(None, |k| env_map.get(k).cloned(), |_| None,),
+            "http://100.110.43.11:8095/v1/claims"
+        );
+
+        // Fabric discovery via ~/.config/kiln/hosts.toml when env vars are unset.
+        let hosts_toml = r#"
+default_host = "aspen-leader"
+
+[hosts.aspen-leader]
+url = "http://100.110.43.11:8095"
+"#;
+        let home_env = std::collections::BTreeMap::from([("HOME", "/home/brittonr".to_owned())]);
+        assert_eq!(
+            resolve_kiln_claims_url_with(
+                None,
+                |k| home_env.get(k).cloned(),
+                |p| {
+                    if p == Path::new("/home/brittonr/.config/kiln/hosts.toml") {
+                        Some(hosts_toml.to_owned())
+                    } else {
+                        None
+                    }
+                },
+            ),
+            "http://100.110.43.11:8095/v1/claims"
+        );
+
+        // Explicit CLI flag still wins over KILN_URL and hosts.toml.
+        assert_eq!(
+            resolve_kiln_claims_url_with(
+                Some("http://100.110.43.99:9000"),
+                |k| env_map.get(k).cloned(),
+                |_| Some(hosts_toml.to_owned()),
+            ),
+            "http://100.110.43.99:9000/v1/claims"
+        );
+    }
 
     #[test]
     fn sha256_matches_nist_vectors() {

@@ -489,4 +489,6 @@ pub struct Service {
     pub(in crate::gateway) raft_noop_sweeps_total: std::sync::atomic::AtomicU64,
     pub(in crate::gateway) watchdog_probes: std::sync::Mutex<WatchdogProbeInbox>,
     pub(in crate::gateway) rollout_loop_snapshot: std::sync::RwLock<RolloutLoopSnapshot>,
+    pub(crate) schedule_adapter:
+        crate::orchestrate::plane::cluster::schedule::AspenDurableScheduleAdapter,
 }

@@ -1770,10 +1770,19 @@ fn parse_cli(raw_argv: &[String]) -> Result<ParsedCli, String> {
 }
 
 fn parse_scan_args(args: &[&str]) -> Result<ParsedCli, String> {
+    parse_scan_args_with_resolver(args, |explicit| {
+        super::common::resolve_kiln_claims_url(explicit)
+    })
+}
+
+fn parse_scan_args_with_resolver<R>(args: &[&str], resolve_claims: R) -> Result<ParsedCli, String>
+where
+    R: Fn(Option<&str>) -> String,
+{
     let mut apply = false;
     let mut json = false;
     let mut roots: Vec<PathBuf> = Vec::with_capacity(args.len());
-    let mut claims_url = String::from(DEFAULT_CLAIMS_URL);
+    let mut explicit_claims_url: Option<String> = None;
     let mut ignore_claims = false;
     let mut idx = 0usize;
 
@@ -1796,7 +1805,7 @@ fn parse_scan_args(args: &[&str]) -> Result<ParsedCli, String> {
                 let Some(&val) = args.get(idx.saturating_add(1)) else {
                     return Err(String::from("--claims-url requires a value"));
                 };
-                claims_url = val.to_owned();
+                explicit_claims_url = Some(val.to_owned());
                 idx = idx.saturating_add(2);
             }
             "--root" => {
@@ -1823,7 +1832,7 @@ fn parse_scan_args(args: &[&str]) -> Result<ParsedCli, String> {
             }
             other => {
                 if let Some(val) = other.strip_prefix("--claims-url=") {
-                    claims_url = val.to_owned();
+                    explicit_claims_url = Some(val.to_owned());
                     idx = idx.saturating_add(1);
                 } else if let Some(val) = other.strip_prefix("--root=") {
                     roots.push(PathBuf::from(val));
@@ -1838,6 +1847,7 @@ fn parse_scan_args(args: &[&str]) -> Result<ParsedCli, String> {
     if roots.is_empty() {
         roots = default_roots_vec();
     }
+    let claims_url = resolve_claims(explicit_claims_url.as_deref());
     Ok(ParsedCli::Scan {
         apply,
         json,
@@ -2173,6 +2183,30 @@ mod portable_path_tests {
                 Ok(())
             }
             other => Err(format!("expected ParsedCli::New, got {other:?}")),
+        }
+    }
+
+    #[test]
+    fn parse_scan_args_respects_kiln_url_env_instead_of_localhost_8095() -> Result<(), String> {
+        let parsed = parse_scan_args_with_resolver(&["--json"], |explicit| {
+            crate::ops_tools::common::resolve_kiln_claims_url_with(
+                explicit,
+                |key| {
+                    if key == "KILN_URL" {
+                        Some("http://100.110.43.11:8095".to_owned())
+                    } else {
+                        None
+                    }
+                },
+                |_| None,
+            )
+        })?;
+        match parsed {
+            ParsedCli::Scan { claims_url, .. } => {
+                assert_eq!(claims_url, "http://100.110.43.11:8095/v1/claims");
+                Ok(())
+            }
+            other => Err(format!("expected ParsedCli::Scan, got {other:?}")),
         }
     }
 }

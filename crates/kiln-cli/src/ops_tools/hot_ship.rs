@@ -38,8 +38,17 @@ pub fn resolve_default_kiln_dir() -> PathBuf {
 /// before API admission and returns `{"status":"ok"}`; `/api/mantle/status`
 /// requires an authenticated principal and would 401 from the probe.
 pub const WEB_SERVICE_SLO_URL: &str = "https://kiln.blr.dev/healthz";
-/// Local Fleet coordinator health endpoint used as the Fleet SLO probe.
+/// Local Fleet coordinator health endpoint used as the fallback Fleet SLO probe.
 pub const FLEET_SLO_URL: &str = "http://127.0.0.1:8095/v1/health";
+
+/// Resolve the Fleet coordinator SLO health URL respecting `KILN_URL`,
+/// `KILN_FLEET_SERVER`, `KILN_FLEET_URL`, and fabric `hosts.toml` discovery
+/// before falling back to [`FLEET_SLO_URL`].
+#[must_use]
+pub fn resolve_fleet_slo_url() -> String {
+    let base = super::common::resolve_kiln_coordinator_url(None);
+    super::common::normalize_kiln_endpoint_url(&base, "/v1/health")
+}
 
 /// Static specification of a hot-shippable component.
 #[derive(Debug, Clone, PartialEq, Eq)]

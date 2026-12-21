@@ -81,6 +81,19 @@ impl crate::gateway::core::Service {
         let slurm_provisioner = std::sync::Arc::new(
             crate::autoscaler::SlurmComputeProvisioner::new(std::sync::Arc::clone(&slurm)),
         );
+        let schedule_adapter =
+            crate::orchestrate::plane::cluster::schedule::AspenDurableScheduleAdapter::new();
+        schedule_adapter.configure_tick(
+            crate::orchestrate::plane::cluster::schedule::ScheduledTickKind::CairnIntake,
+            crate::orchestrate::plane::cluster::schedule::DurableScheduleTickConfig {
+                interval_ms: config
+                    .dispatch
+                    .cairn_auto_import_interval_ms
+                    .max(crate::config::MIN_CAIRN_AUTO_IMPORT_INTERVAL_MS),
+                lease_ttl_ms:
+                    crate::orchestrate::plane::cluster::schedule::DEFAULT_SCHEDULE_LEASE_TTL_MS,
+            },
+        );
         Ok(Self {
             identity: crate::identity::PeerIdentity::new(&config),
             config: std::sync::Arc::new(config),
@@ -129,6 +142,7 @@ impl crate::gateway::core::Service {
             rollout_loop_snapshot: std::sync::RwLock::new(
                 crate::gateway::core::RolloutLoopSnapshot::default(),
             ),
+            schedule_adapter,
         })
     }
 

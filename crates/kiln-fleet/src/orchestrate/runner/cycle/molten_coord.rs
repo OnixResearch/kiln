@@ -687,6 +687,54 @@ impl MoltenCoordinationDriver {
             active_workers,
         })
     }
+
+    /// Claim an Aspen Wave 3 durable scheduled tick (`cairn-intake`,
+    /// `github-poll`, `spec-sync`, `status-reporter`) strictly behind this
+    /// driver's `molten-raft-core` + `molten-coordination-core` leader fence.
+    /// Fails closed on standbys, partitioned nodes, or deposed leaders.
+    pub(crate) fn claim_fenced_schedule_tick(
+        &self,
+        kind: crate::orchestrate::plane::cluster::schedule::ScheduledTickKind,
+        tick_seq: u64,
+        now_ms: u64,
+    ) -> Result<crate::orchestrate::plane::cluster::schedule::DurableScheduleClaim, String> {
+        let lease = self
+            .acquire_lease(DispatcherLane::AutonomousReconcile, now_ms)
+            .ok_or_else(|| {
+                format!(
+                    "schedule_claim_denied: node {} is not the fenced Molten leader for `{kind}`",
+                    self.local_node
+                )
+            })?;
+        let fence =
+            self.validate_mutation_fence(&lease, DispatcherLane::AutonomousReconcile, now_ms)?;
+        let term = self.current_raft_term();
+        let lease_until_ms = lease
+            .expires_at_ms
+            .unwrap_or_else(|| now_ms.saturating_add(self.lease_ttl_ms));
+        let claim_digest =
+            crate::orchestrate::plane::cluster::schedule::compute_schedule_claim_digest(
+                kind,
+                &lease.leader,
+                term,
+                fence,
+                tick_seq,
+                now_ms,
+                lease_until_ms,
+            );
+        Ok(
+            crate::orchestrate::plane::cluster::schedule::DurableScheduleClaim {
+                kind,
+                leader_node: lease.leader,
+                term,
+                fencing_token: fence,
+                tick_seq,
+                claimed_at_ms: now_ms,
+                lease_until_ms,
+                claim_digest,
+            },
+        )
+    }
 }
 
 impl CoordinatorLeaseGate for MoltenCoordinationDriver {
@@ -1079,6 +1127,50 @@ mod tests {
                 .validate_mutation_fence(&lease_95s, DispatcherLane::FastControl, 106_000)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn molten_driver_fences_all_four_aspen_scheduled_ticks_and_refuses_standby_or_deposed()
+    -> Result<(), String> {
+        use crate::orchestrate::plane::cluster::schedule::ScheduledTickKind;
+
+        let driver = MoltenCoordinationDriver::new_three_voter(
+            "britton-desktop",
+            [
+                "britton-desktop".to_owned(),
+                "aspen1".to_owned(),
+                "aspen2".to_owned(),
+            ],
+        )?;
+
+        // Before election, standby node refuses every scheduled tick.
+        for kind in ScheduledTickKind::ALL {
+            assert!(
+                driver.claim_fenced_schedule_tick(kind, 1, 10_000).is_err(),
+                "standby must refuse {kind}"
+            );
+        }
+
+        // Elect britton-desktop -> all 4 scheduled ticks succeed with positive term & token.
+        let tok1 = driver.elect_leader("britton-desktop", 10_000)?;
+        for (idx, kind) in ScheduledTickKind::ALL.iter().enumerate() {
+            let claim = driver.claim_fenced_schedule_tick(*kind, (idx as u64) + 1, 11_000)?;
+            assert_eq!(claim.kind, *kind);
+            assert_eq!(claim.leader_node, "britton-desktop");
+            assert_eq!(claim.fencing_token, tok1.token);
+            assert_eq!(claim.claim_digest.len(), 64);
+        }
+
+        // Fail over to aspen1 -> deposed britton-desktop immediately refuses every tick!
+        let tok2 = driver.elect_leader("aspen1", 15_000)?;
+        assert!(tok2.token > tok1.token);
+        for kind in ScheduledTickKind::ALL {
+            assert!(
+                driver.claim_fenced_schedule_tick(kind, 9, 16_000).is_err(),
+                "deposed leader must refuse {kind} after failover to aspen1"
+            );
+        }
         Ok(())
     }
 }
