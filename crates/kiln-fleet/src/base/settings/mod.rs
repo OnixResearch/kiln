@@ -260,7 +260,8 @@ pub struct FleetConfig {
         skip_serializing_if = "is_true"
     )]
     pub active_move: bool,
-    /// Optional Lattice guest-reconnect endpoint (`http://<ip>:<port>` or `unix:///abs/path.sock`).
+    /// Optional Aspen-native Lattice guest-reconnect endpoint
+    /// (`http://<aspen-ip>:<port>` on loopback/RFC 1918 LAN/Aspen ULA IPv6, or `unix:///abs/path.sock`).
     #[serde(
         default = "crate::runtime::default_none",
         skip_serializing_if = "Option::is_none"

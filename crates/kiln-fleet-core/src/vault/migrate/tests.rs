@@ -364,7 +364,7 @@ fn overlay_endpoint_preserves_host_agnostic_identity_and_enforces_monotonic_rebi
     assert!(
         ep.overlay_ipv4
             .as_deref()
-            .is_some_and(|v4| v4.starts_with("100.96."))
+            .is_some_and(|v4| v4.starts_with("10.240."))
     );
 
     // Same-host rebind or stale epoch/fence must fail closed.
@@ -381,12 +381,20 @@ fn overlay_endpoint_preserves_host_agnostic_identity_and_enforces_monotonic_rebi
     assert_eq!(rebound.route_attachment.epoch, 2);
     assert_ne!(rebound.binding_digest, ep.binding_digest);
 
-    // Reject static per-host /24 bridge subnet tampering and non-canonical IPv4/IPv6 forms.
-    let mut static_bridge = rebound.clone();
-    static_bridge.overlay_ipv4 = Some("192.168.100.42".into());
-    assert!(static_bridge.validate().is_err());
-
-    for bad_ipv4 in ["100.064.1.1", "100.96.01.2", "+100.96.1.2", "100.96.-1.2"] {
+    // Reject Tailscale CGNAT, static per-host /24 bridge subnets, and non-canonical IPv4/IPv6 forms.
+    for bad_ipv4 in [
+        "192.168.100.42",
+        "172.16.1.2",
+        "100.96.1.2",
+        "100.110.43.11",
+        "10.240.1.0",
+        "10.240.1.255",
+        "010.240.1.1",
+        "10.240.01.2",
+        "+10.240.1.2",
+        "10.240.-1.2",
+        "8.8.8.8",
+    ] {
         let mut bad = rebound.clone();
         bad.overlay_ipv4 = Some(bad_ipv4.into());
         assert!(bad.validate().is_err(), "expected IPv4 refusal: {bad_ipv4}");
@@ -396,12 +404,52 @@ fn overlay_endpoint_preserves_host_agnostic_identity_and_enforces_monotonic_rebi
         "fd1:0:0:0:0:0:0:1",
         "fe80:0:0:0:0:0:0:1",
         "fd00:0:0:0:0:0:0:zzzz",
+        "fd7a:115c:a1e0:0000:0000:0000:0000:0001",
     ] {
         let mut bad = rebound.clone();
         bad.overlay_ipv6 = bad_ipv6.into();
         assert!(bad.validate().is_err(), "expected IPv6 refusal: {bad_ipv6}");
     }
     Ok(())
+}
+
+#[test]
+fn aspen_native_reconnect_fabric_admits_private_and_rejects_tailscale_and_wan() {
+    for allowed in [
+        "192.168.1.252:9436",
+        "10.10.10.2:18080",
+        "10.240.1.5:18080",
+        "172.16.4.10:18080",
+        "[fd6b:696c:6e00::1]:18080",
+        "127.0.0.1:18080",
+        "[::1]:18080",
+    ] {
+        let raw = alloc::format!("http://{allowed}");
+        let parsed = super::parse_aspen_native_http_reconnect_addr(&raw, allowed);
+        assert!(parsed.is_ok(), "expected Aspen-native admission: {allowed}");
+    }
+
+    for rejected in [
+        "100.110.43.11:18080",
+        "100.64.0.1:18080",
+        "[fd7a:115c:a1e0::1]:18080",
+        "[::ffff:100.110.43.11]:18080",
+        "aspen3.bison-tailor.ts.net:18080",
+        "node.ts.net:18080",
+        "8.8.8.8:18080",
+        "[2001:4860:4860::8888]:18080",
+        "0.0.0.0:18080",
+        "169.254.1.1:18080",
+        "[fe80::1]:18080",
+        "127.0.0.1:0",
+    ] {
+        let raw = alloc::format!("http://{rejected}");
+        let parsed = super::parse_aspen_native_http_reconnect_addr(&raw, rejected);
+        assert!(
+            parsed.is_err(),
+            "expected fail-closed refusal for {rejected}"
+        );
+    }
 }
 
 #[test]

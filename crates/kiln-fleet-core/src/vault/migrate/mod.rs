@@ -18,6 +18,8 @@ pub use coding_agent::{
 pub use overlay::{
     DEFAULT_OVERLAY_MTU, GUEST_OVERLAY_SCHEMA, GuestOverlayEndpoint, MAX_OVERLAY_ADDR_BYTES,
     MAX_OVERLAY_ATTACHMENT_BYTES, MAX_OVERLAY_MTU, MIN_OVERLAY_MTU, OverlayRouteAttachment,
+    is_aspen_native_fabric_ip, is_tailscale_ip, parse_aspen_native_http_reconnect_addr,
+    validate_aspen_native_reconnect_socket_addr,
 };
 pub use types::{
     DestinationAdmission, DestinationPlacementGrant, GuestCompatibilityProfile, GuestMovePlan,

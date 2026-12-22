@@ -1,13 +1,18 @@
-//! Host-agnostic overlay guest identity and route-attachment allocation.
+//! Aspen-native host-agnostic overlay guest identity, route-attachment
+//! allocation, and private-fabric reconnect transport validation.
 //!
 //! Decouples guest networking from static per-host `/24` bridges by binding a
-//! stable RFC 4193 ULA IPv6 address (and optional RFC 6598 CGNAT overlay IPv4)
-//! directly to the guest identity, while keeping the host route attachment
-//! fenced by monotonic `(epoch, placement_fence)` tuples across moves.
+//! stable Aspen-native RFC 4193 ULA IPv6 address (`fd6b:696c:6e00::/48`) and
+//! optional Aspen-native overlay IPv4 (`10.240.0.0/16`) directly to the guest
+//! identity, while keeping the host route attachment fenced by monotonic
+//! `(epoch, placement_fence)` tuples across moves. Tailscale CGNAT
+//! (`100.64.0.0/10`), Tailscale ULA (`fd7a:115c:a1e0::/48`), `*.ts.net`
+//! hostnames, and public WAN addresses are rejected fail-closed.
 
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 pub const GUEST_OVERLAY_SCHEMA: &str = "kiln.guest-overlay-endpoint.v1";
 pub const MAX_OVERLAY_ADDR_BYTES: usize = 64;
@@ -37,9 +42,9 @@ pub struct OverlayRouteAttachment {
 pub struct GuestOverlayEndpoint {
     pub schema: String,
     pub guest_id: crate::types::ContentId,
-    /// Stable RFC 4193 ULA overlay IPv6 (`fd6b:696c:6e00:...`), host-agnostic.
+    /// Stable Aspen-native RFC 4193 ULA overlay IPv6 (`fd6b:696c:6e00:...`), host-agnostic.
     pub overlay_ipv6: String,
-    /// Optional stable RFC 6598 overlay IPv4 (`100.64.0.0/10`), host-agnostic.
+    /// Optional stable Aspen-native overlay IPv4 (`10.240.0.0/16`), host-agnostic.
     #[serde(
         default = "crate::support::none",
         skip_serializing_if = "Option::is_none"
@@ -47,6 +52,103 @@ pub struct GuestOverlayEndpoint {
     pub overlay_ipv4: Option<String>,
     pub route_attachment: OverlayRouteAttachment,
     pub binding_digest: crate::types::ContentId,
+}
+
+fn is_tailscale_cgnat_v4(v4: Ipv4Addr) -> bool {
+    let [first, second, ..] = v4.octets();
+    first == 100 && (64..=127).contains(&second)
+}
+
+fn is_tailscale_ula_v6(v6: Ipv6Addr) -> bool {
+    let [first, second, third, ..] = v6.segments();
+    first == 0xfd7a && second == 0x115c && third == 0xa1e0
+}
+
+fn is_aspen_native_fabric_v4(v4: Ipv4Addr) -> bool {
+    v4.is_loopback() || v4.is_private()
+}
+
+/// Returns `true` when `ip` lies in Tailscale's CGNAT (`100.64.0.0/10`) or
+/// Tailscale's IPv6 ULA (`fd7a:115c:a1e0::/48`) address space (including
+/// IPv4-mapped IPv6 forms).
+#[must_use]
+pub fn is_tailscale_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_tailscale_cgnat_v4(v4),
+        IpAddr::V6(v6) => {
+            v6.to_ipv4_mapped().is_some_and(is_tailscale_cgnat_v4) || is_tailscale_ula_v6(v6)
+        }
+    }
+}
+
+/// Returns `true` when `ip` is on the Aspen-native private fabric:
+/// - Loopback (`127.0.0.0/8`, `::1`)
+/// - Direct-LAN / Thunderbolt RFC 1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`)
+/// - Aspen RFC 4193 ULA IPv6 (`fd00::/8`, excluding Tailscale `fd7a:115c:a1e0::/48`)
+///
+/// Explicitly rejects Tailscale CGNAT (`100.64.0.0/10`), Tailscale ULA IPv6,
+/// public WAN, link-local, unspecified, multicast, and broadcast addresses.
+#[must_use]
+pub fn is_aspen_native_fabric_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_aspen_native_fabric_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_aspen_native_fabric_v4(v4);
+            }
+            if v6.is_loopback() {
+                return true;
+            }
+            if is_tailscale_ula_v6(v6) {
+                return false;
+            }
+            let [first, ..] = v6.segments();
+            (first & 0xff00) == 0xfd00
+        }
+    }
+}
+
+/// Validate that a TCP guest-reconnect socket address has a non-zero port and
+/// targets the Aspen-native private fabric (never Tailscale or public WAN).
+pub fn validate_aspen_native_reconnect_socket_addr(addr: SocketAddr) -> Result<(), String> {
+    if addr.port() == 0 {
+        return Err("lattice_reconnect_endpoint port must be non-zero".to_string());
+    }
+    let ip = addr.ip();
+    if is_tailscale_ip(ip) {
+        return Err(format!(
+            "lattice_reconnect_endpoint '{addr}' uses disallowed Tailscale address; guest reconnect requires Aspen-native private fabric (loopback, RFC 1918 LAN/Thunderbolt, Aspen ULA IPv6 fd00::/8, or Unix socket)"
+        ));
+    }
+    if !is_aspen_native_fabric_ip(ip) {
+        return Err(format!(
+            "lattice_reconnect_endpoint '{addr}' must target Aspen-native private fabric (loopback, RFC 1918 LAN/Thunderbolt, Aspen ULA IPv6 fd00::/8, or Unix socket)"
+        ));
+    }
+    Ok(())
+}
+
+/// Parse an `http://<ip>:<port>` guest-reconnect host:port slice and enforce
+/// Aspen-native private fabric admission (rejecting `*.ts.net`, Tailscale IPs,
+/// DNS hostnames, zero ports, and public WAN IPs fail-closed).
+pub fn parse_aspen_native_http_reconnect_addr(
+    raw_endpoint: &str,
+    host_port: &str,
+) -> Result<SocketAddr, String> {
+    let lower = host_port.to_ascii_lowercase();
+    if lower.contains(".ts.net") || lower.starts_with("ts.net:") || lower == "ts.net" {
+        return Err(format!(
+            "guest_move_config: lattice_reconnect_endpoint '{raw_endpoint}' uses disallowed Tailscale DNS hostname; guest reconnect requires Aspen-native private fabric literal IP or Unix socket"
+        ));
+    }
+    let addr: SocketAddr = host_port.parse().map_err(|_| {
+        format!(
+            "guest_move_config: lattice_reconnect_endpoint '{raw_endpoint}' must be http://<ip>:<port> on Aspen-native private fabric"
+        )
+    })?;
+    validate_aspen_native_reconnect_socket_addr(addr)
+        .map_err(|cause| format!("guest_move_config: {cause}"))?;
+    Ok(addr)
 }
 
 fn hex_byte(hex: &str, byte_index: usize) -> Option<u8> {
@@ -84,8 +186,9 @@ fn derive_overlay_ipv4(guest_id: &crate::types::ContentId) -> crate::types::Core
         255 => 254,
         other => other,
     };
-    // 100.96.0.0/16 lies inside RFC 6598 CGNAT (100.64.0.0/10), decoupled from per-host /24 bridges.
-    Ok(format!("100.96.{b0}.{b1}"))
+    // Aspen-native overlay IPv4 subnet 10.240.0.0/16, decoupled from static per-host /24 bridges
+    // and strictly disjoint from Tailscale CGNAT (100.64.0.0/10).
+    Ok(format!("10.240.{b0}.{b1}"))
 }
 
 fn is_valid_overlay_ipv6(addr: &str) -> bool {
@@ -112,10 +215,26 @@ fn is_valid_overlay_ipv6(addr: &str) -> bool {
     if !(0xfd00..=0xfdff).contains(&prefix) {
         return false;
     }
-    groups
+    if !groups
         .iter()
         .skip(1)
         .all(|g| !g.is_empty() && g.len() <= 4 && g.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return false;
+    }
+    // Reject Tailscale's ULA prefix fd7a:115c:a1e0::/48 fail-closed.
+    if let (Some(second), Some(third)) = (groups.get(1).copied(), groups.get(2).copied())
+        && let (Ok(s1), Ok(s2)) = (
+            u16::from_str_radix(second, 16),
+            u16::from_str_radix(third, 16),
+        )
+        && prefix == 0xfd7a
+        && s1 == 0x115c
+        && s2 == 0xa1e0
+    {
+        return false;
+    }
+    true
 }
 
 fn is_valid_overlay_ipv4(addr: &str) -> bool {
@@ -144,8 +263,9 @@ fn is_valid_overlay_ipv4(addr: &str) -> bool {
     if count != 4 {
         return false;
     }
-    // Require RFC 6598 overlay range 100.64.0.0/10 (reject static host /24 bridge subnets like 192.168.x.x or 172.16.x.x).
-    octets[0] == 100 && (64..=127).contains(&octets[1]) && (1..=254).contains(&octets[3])
+    // Require Aspen-native overlay range 10.240.0.0/16 (reject Tailscale CGNAT 100.64.0.0/10
+    // and static host /24 bridge subnets like 192.168.x.x or 172.16.x.x).
+    octets[0] == 10 && octets[1] == 240 && (1..=254).contains(&octets[3])
 }
 
 fn compute_binding_digest(
@@ -250,8 +370,8 @@ impl GuestOverlayEndpoint {
         })
     }
 
-    /// Validate schema, RFC 4193 ULA IPv6, optional RFC 6598 overlay IPv4,
-    /// attachment bounds, and cryptographic binding digest.
+    /// Validate schema, Aspen-native RFC 4193 ULA IPv6, optional Aspen-native
+    /// overlay IPv4 (`10.240.0.0/16`), attachment bounds, and cryptographic binding digest.
     pub fn validate(&self) -> crate::types::CoreResult<()> {
         if self.schema != GUEST_OVERLAY_SCHEMA {
             return Err(crate::support::refusal(
@@ -266,7 +386,7 @@ impl GuestOverlayEndpoint {
             return Err(crate::support::refusal(
                 "guest_overlay_ipv6",
                 "guest_overlay.overlay_ipv6",
-                "overlay_ipv6 must be a valid RFC 4193 ULA address",
+                "overlay_ipv6 must be a valid Aspen-native RFC 4193 ULA address",
             ));
         }
         if let Some(ipv4) = &self.overlay_ipv4
@@ -275,7 +395,7 @@ impl GuestOverlayEndpoint {
             return Err(crate::support::refusal(
                 "guest_overlay_ipv4",
                 "guest_overlay.overlay_ipv4",
-                "overlay_ipv4 must lie within RFC 6598 100.64.0.0/10 overlay space, never a static host /24 bridge",
+                "overlay_ipv4 must lie within Aspen-native 10.240.0.0/16 overlay space, never Tailscale 100.64.0.0/10 or a static host /24 bridge",
             ));
         }
         validate_attachment(&self.route_attachment)?;

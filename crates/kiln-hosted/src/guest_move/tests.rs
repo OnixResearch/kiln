@@ -1096,3 +1096,67 @@ fn hosted_lattice_adapter_enforces_crlf_symlink_chunked_and_reconcile_binding() 
     ));
     Ok(())
 }
+
+#[test]
+fn hosted_lattice_reconnect_enforces_aspen_native_private_fabric() -> Result<(), String> {
+    // Admit Aspen-native direct-LAN, Thunderbolt, Aspen ULA IPv6, and loopback.
+    for allowed in [
+        "http://192.168.1.252:9436",
+        "http://10.10.10.2:18080",
+        "http://172.16.4.10:18080",
+        "http://[fd6b:696c:6e00::1]:18080",
+        "http://127.0.0.1:18080",
+        "http://[::1]:18080",
+    ] {
+        let ep = LatticeReconnectEndpoint::parse(allowed)?;
+        ep.validate()?;
+        let adapter = LiveLatticeGuestReconnectAdapter::from_endpoint_str(allowed)?;
+        adapter.check_available()?;
+    }
+
+    #[cfg(unix)]
+    {
+        let ep = LatticeReconnectEndpoint::parse("unix:///run/lattice/reconnect.sock")?;
+        ep.validate()?;
+        assert!(matches!(ep, LatticeReconnectEndpoint::Unix(_)));
+    }
+
+    // Reject Tailscale CGNAT, Tailscale IPv6 ULA, *.ts.net, and public WAN fail-closed.
+    for rejected in [
+        "http://100.110.43.11:18080",
+        "http://100.64.0.1:18080",
+        "http://[fd7a:115c:a1e0::1]:18080",
+        "http://[::ffff:100.110.43.11]:18080",
+        "http://aspen3.bison-tailor.ts.net:18080",
+        "http://node.ts.net:18080",
+        "https://aspen3.ts.net:18080",
+        "http://8.8.8.8:18080",
+        "http://[2001:4860:4860::8888]:18080",
+        "http://0.0.0.0:18080",
+        "http://169.254.1.1:18080",
+        "http://[fe80::1]:18080",
+        "http://127.0.0.1:0",
+    ] {
+        assert!(
+            LatticeReconnectEndpoint::parse(rejected).is_err(),
+            "expected fail-closed refusal for {rejected}"
+        );
+    }
+
+    // Direct tcp() construction must also fail closed in check_available().
+    for raw_addr in [
+        "100.110.43.11:18080",
+        "[fd7a:115c:a1e0::1]:18080",
+        "8.8.8.8:18080",
+    ] {
+        let addr: std::net::SocketAddr = raw_addr
+            .parse()
+            .map_err(|e: std::net::AddrParseError| e.to_string())?;
+        let adapter = LiveLatticeGuestReconnectAdapter::tcp(addr);
+        assert!(
+            adapter.check_available().is_err(),
+            "expected check_available refusal for {raw_addr}"
+        );
+    }
+    Ok(())
+}

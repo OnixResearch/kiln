@@ -358,11 +358,48 @@ fn verify_invalid_sdlc_controls() {
             }
         ])
     )));
-    assert!(super::is_refused(|value| super::set(
-        value,
-        "/lattice_reconnect_endpoint",
-        serde_json::json!("http://8.8.8.8:8099")
-    )));
+    for allowed_lattice in [
+        "http://192.168.1.252:9436",
+        "http://10.10.10.2:18080",
+        "http://[fd6b:696c:6e00::1]:18080",
+        "http://127.0.0.1:18080",
+    ] {
+        let mut doc = super::document();
+        super::set(
+            &mut doc,
+            "/lattice_reconnect_endpoint",
+            serde_json::json!(allowed_lattice),
+        );
+        assert!(
+            super::parse(&doc).is_ok(),
+            "expected Aspen-native lattice_reconnect_endpoint admission: {allowed_lattice}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        let mut doc = super::document();
+        super::set(
+            &mut doc,
+            "/lattice_reconnect_endpoint",
+            serde_json::json!("unix:///run/lattice/guest-reconnect.sock"),
+        );
+        assert!(super::parse(&doc).is_ok());
+    }
+    for bad_lattice in [
+        "http://100.110.43.11:18080",
+        "http://[fd7a:115c:a1e0::1]:18080",
+        "http://aspen3.bison-tailor.ts.net:18080",
+        "http://8.8.8.8:8099",
+    ] {
+        assert!(
+            super::is_refused(|value| super::set(
+                value,
+                "/lattice_reconnect_endpoint",
+                serde_json::json!(bad_lattice)
+            )),
+            "expected fail-closed lattice_reconnect_endpoint refusal for {bad_lattice}"
+        );
+    }
     assert!(super::is_refused(|value| super::set(
         value,
         "/aspen_placement_voters",

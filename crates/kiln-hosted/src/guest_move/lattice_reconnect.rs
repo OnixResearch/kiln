@@ -23,12 +23,58 @@ pub const LATTICE_RECONNECT_STATUS_PATH: &str = "/v1/guest-reconnect/status";
 pub const DEFAULT_LATTICE_RECONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_LATTICE_RECONNECT_RESPONSE_BYTES: usize = 64 * 1_024;
 
-/// Transport target for a live Lattice guest-reconnect server.
+/// Aspen-native private-fabric transport target for a live Lattice guest-reconnect server.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LatticeReconnectEndpoint {
     Tcp(SocketAddr),
     #[cfg(unix)]
     Unix(PathBuf),
+}
+
+impl LatticeReconnectEndpoint {
+    /// Parse a configured Aspen-native private-fabric endpoint string
+    /// (`http://<aspen-ip>:<port>` or `unix:///abs/path.sock`).
+    ///
+    /// Admits loopback, direct-LAN/Thunderbolt RFC 1918 (`10.0.0.0/8`,
+    /// `172.16.0.0/12`, `192.168.0.0/16`), Aspen RFC 4193 ULA IPv6 (`fd00::/8`,
+    /// excluding Tailscale's `fd7a:115c:a1e0::/48`), and local Unix domain sockets.
+    /// Rejects Tailscale CGNAT (`100.64.0.0/10`), `*.ts.net`, and public WAN IPs fail-closed.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            return Err(
+                "guest_move_config: lattice_reconnect_endpoint must be non-empty".to_owned(),
+            );
+        }
+        if let Some(rest) = trimmed.strip_prefix("http://") {
+            let host_port = rest.trim_end_matches('/');
+            let addr = kiln_fleet_core::guest_move::parse_aspen_native_http_reconnect_addr(
+                trimmed, host_port,
+            )?;
+            return Ok(Self::Tcp(addr));
+        }
+        #[cfg(unix)]
+        if let Some(path_str) = trimmed.strip_prefix("unix://") {
+            let path = PathBuf::from(path_str);
+            validate_socket_path(&path)?;
+            return Ok(Self::Unix(path));
+        }
+        Err(format!(
+            "guest_move_config: unsupported lattice_reconnect_endpoint '{trimmed}' (expected http://<aspen-ip>:<port> or unix:///abs/path)"
+        ))
+    }
+
+    /// Validate that this endpoint targets the Aspen-native private fabric
+    /// (never Tailscale or public WAN).
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Tcp(addr) => {
+                kiln_fleet_core::guest_move::validate_aspen_native_reconnect_socket_addr(*addr)
+            }
+            #[cfg(unix)]
+            Self::Unix(path) => validate_socket_path(path),
+        }
+    }
 }
 
 /// Wire request submitted to `POST /v1/guest-reconnect/handoff`.
@@ -154,9 +200,11 @@ pub(super) fn send_unix_socket_http(
     ))
 }
 
-/// Live HTTP/1.1 adapter for [`LatticeGuestReconnectPort`] over loopback/tailnet
-/// TCP or local Unix domain socket. Fails closed on stale `(epoch, placement_fence)`,
-/// non-2xx HTTP status, malformed JSON, or unconfigured transport.
+/// Live HTTP/1.1 adapter for [`LatticeGuestReconnectPort`] over Aspen-native
+/// private-fabric TCP (loopback, RFC 1918 LAN/Thunderbolt, Aspen RFC 4193 ULA
+/// IPv6 `fd00::/8`) or local Unix domain socket. Fails closed on Tailscale or
+/// public WAN addresses, stale `(epoch, placement_fence)`, non-2xx HTTP status,
+/// malformed JSON, or unconfigured transport.
 #[derive(Clone, Debug)]
 pub struct LiveLatticeGuestReconnectAdapter {
     endpoint: LatticeReconnectEndpoint,
@@ -171,11 +219,11 @@ pub struct LiveLatticeGuestReconnectAdapter {
 }
 
 impl LiveLatticeGuestReconnectAdapter {
-    /// Construct a live adapter targeting a TCP `ip:port` Lattice server.
+    /// Construct a live adapter from a parsed [`LatticeReconnectEndpoint`].
     #[must_use]
-    pub fn tcp(addr: SocketAddr) -> Self {
+    pub fn new(endpoint: LatticeReconnectEndpoint) -> Self {
         Self {
-            endpoint: LatticeReconnectEndpoint::Tcp(addr),
+            endpoint,
             io_timeout: DEFAULT_LATTICE_RECONNECT_TIMEOUT,
             max_response_bytes: MAX_LATTICE_RECONNECT_RESPONSE_BYTES,
             committed_watermarks: BTreeMap::new(),
@@ -184,18 +232,23 @@ impl LiveLatticeGuestReconnectAdapter {
         }
     }
 
+    /// Parse an Aspen-native private-fabric endpoint string and construct a live adapter.
+    pub fn from_endpoint_str(raw: &str) -> Result<Self, String> {
+        Ok(Self::new(LatticeReconnectEndpoint::parse(raw)?))
+    }
+
+    /// Construct a live adapter targeting a TCP `ip:port` Lattice server on the
+    /// Aspen-native private fabric.
+    #[must_use]
+    pub fn tcp(addr: SocketAddr) -> Self {
+        Self::new(LatticeReconnectEndpoint::Tcp(addr))
+    }
+
     /// Construct a live adapter targeting a local Unix domain socket Lattice server.
     #[cfg(unix)]
     pub fn unix(socket_path: PathBuf) -> Result<Self, String> {
         validate_socket_path(&socket_path)?;
-        Ok(Self {
-            endpoint: LatticeReconnectEndpoint::Unix(socket_path),
-            io_timeout: DEFAULT_LATTICE_RECONNECT_TIMEOUT,
-            max_response_bytes: MAX_LATTICE_RECONNECT_RESPONSE_BYTES,
-            committed_watermarks: BTreeMap::new(),
-            overlay_endpoints: BTreeMap::new(),
-            handoff_digests: BTreeMap::new(),
-        })
+        Ok(Self::new(LatticeReconnectEndpoint::Unix(socket_path)))
     }
 
     #[must_use]
@@ -253,6 +306,8 @@ impl LiveLatticeGuestReconnectAdapter {
         let payload = encode_http_request(method, target_path, json_body)?;
         match &self.endpoint {
             LatticeReconnectEndpoint::Tcp(addr) => {
+                kiln_fleet_core::guest_move::validate_aspen_native_reconnect_socket_addr(*addr)
+                    .map_err(TransportError::BeforeSend)?;
                 let mut stream =
                     TcpStream::connect_timeout(addr, self.io_timeout).map_err(|e| {
                         TransportError::BeforeSend(format!(
@@ -294,13 +349,8 @@ impl LatticeGuestReconnectPort for LiveLatticeGuestReconnectAdapter {
     fn check_available(&self) -> Result<(), String> {
         match &self.endpoint {
             LatticeReconnectEndpoint::Tcp(addr) => {
-                if addr.port() == 0 {
-                    return Err(
-                        "guest_move_unsupported: lattice reconnect tcp port must be non-zero"
-                            .to_owned(),
-                    );
-                }
-                Ok(())
+                kiln_fleet_core::guest_move::validate_aspen_native_reconnect_socket_addr(*addr)
+                    .map_err(|cause| format!("guest_move_unsupported: {cause}"))
             }
             #[cfg(unix)]
             LatticeReconnectEndpoint::Unix(socket_path) => verify_unix_socket_path(socket_path)

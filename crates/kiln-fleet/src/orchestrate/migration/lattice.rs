@@ -12,7 +12,7 @@ pub const LATTICE_RECONNECT_STATUS_PATH: &str = "/v1/guest-reconnect/status";
 pub const DEFAULT_LATTICE_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 pub const MAX_LATTICE_RESPONSE_BYTES: usize = 64 * 1_024;
 
-/// Transport endpoint for a live Lattice guest-reconnect server.
+/// Aspen-native private-fabric transport endpoint for a live Lattice guest-reconnect server.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LatticeReconnectTarget {
     Tcp(std::net::SocketAddr),
@@ -21,7 +21,13 @@ pub enum LatticeReconnectTarget {
 }
 
 impl LatticeReconnectTarget {
-    /// Parse a configured endpoint string (`http://<ip>:<port>` or `unix:///abs/path.sock`).
+    /// Parse a configured Aspen-native private-fabric endpoint string
+    /// (`http://<aspen-ip>:<port>` or `unix:///abs/path.sock`).
+    ///
+    /// Admits loopback, direct-LAN/Thunderbolt RFC 1918 (`10.0.0.0/8`,
+    /// `172.16.0.0/12`, `192.168.0.0/16`), Aspen RFC 4193 ULA IPv6 (`fd00::/8`,
+    /// excluding Tailscale's `fd7a:115c:a1e0::/48`), and local Unix domain sockets.
+    /// Rejects Tailscale CGNAT (`100.64.0.0/10`), `*.ts.net`, and public WAN IPs fail-closed.
     pub fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
@@ -29,21 +35,9 @@ impl LatticeReconnectTarget {
         }
         if let Some(rest) = trimmed.strip_prefix("http://") {
             let host_port = rest.trim_end_matches('/');
-            let addr: std::net::SocketAddr = host_port.parse().map_err(|_| {
-                format!(
-                    "guest_move_config: lattice_reconnect_endpoint '{trimmed}' must be http://<ip>:<port>"
-                )
-            })?;
-            if addr.port() == 0 {
-                return Err(
-                    "guest_move_config: lattice_reconnect_endpoint port must be non-zero".into(),
-                );
-            }
-            if !(addr.ip().is_loopback() || crate::config::tailnet(addr.ip())) {
-                return Err(format!(
-                    "guest_move_config: lattice_reconnect_endpoint '{trimmed}' must target loopback or tailnet"
-                ));
-            }
+            let addr = kiln_fleet_core::guest_move::parse_aspen_native_http_reconnect_addr(
+                trimmed, host_port,
+            )?;
             return Ok(Self::Tcp(addr));
         }
         #[cfg(unix)]
@@ -53,7 +47,7 @@ impl LatticeReconnectTarget {
             return Ok(Self::Unix(path));
         }
         Err(format!(
-            "guest_move_config: unsupported lattice_reconnect_endpoint '{trimmed}' (expected http://<ip>:<port> or unix:///abs/path)"
+            "guest_move_config: unsupported lattice_reconnect_endpoint '{trimmed}' (expected http://<aspen-ip>:<port> or unix:///abs/path)"
         ))
     }
 }
@@ -155,13 +149,8 @@ impl LiveLatticeGuestReconnectAdapter {
     pub fn check_available(&self) -> Result<(), String> {
         match &self.target {
             LatticeReconnectTarget::Tcp(addr) => {
-                if addr.port() == 0 {
-                    return Err(
-                        "fleet_placement_unavailable: lattice reconnect port must be non-zero"
-                            .into(),
-                    );
-                }
-                Ok(())
+                kiln_fleet_core::guest_move::validate_aspen_native_reconnect_socket_addr(*addr)
+                    .map_err(|cause| format!("fleet_placement_unavailable: {cause}"))
             }
             #[cfg(unix)]
             LatticeReconnectTarget::Unix(path) => verify_unix_socket_path(path)
@@ -412,6 +401,8 @@ impl LiveLatticeGuestReconnectAdapter {
         let payload = encode_http_request(method, target_path, json_body)?;
         match &self.target {
             LatticeReconnectTarget::Tcp(addr) => {
+                kiln_fleet_core::guest_move::validate_aspen_native_reconnect_socket_addr(*addr)
+                    .map_err(WireTransportError::BeforeSend)?;
                 let mut stream = std::net::TcpStream::connect_timeout(addr, self.io_timeout)
                     .map_err(|e| {
                         WireTransportError::BeforeSend(format!(
@@ -817,5 +808,73 @@ mod tests {
         assert!(
             super::decode_chunked_body(b"5\r\nhello\r\n0\r\nX-Trailer: 1\r\n\r\n", 64).is_err()
         );
+    }
+
+    #[test]
+    fn lattice_reconnect_target_enforces_aspen_native_private_fabric() -> Result<(), String> {
+        // Admit Aspen-native direct-LAN, Thunderbolt, Aspen ULA IPv6, and loopback.
+        for allowed in [
+            "http://192.168.1.252:9436",
+            "http://10.10.10.2:18080",
+            "http://172.16.8.4:18080",
+            "http://[fd6b:696c:6e00::1]:18080",
+            "http://127.0.0.1:18080",
+            "http://[::1]:18080",
+        ] {
+            let target = super::LatticeReconnectTarget::parse(allowed)?;
+            assert!(
+                matches!(target, super::LatticeReconnectTarget::Tcp(_)),
+                "expected Tcp target for {allowed}"
+            );
+            super::LiveLatticeGuestReconnectAdapter::new(target).check_available()?;
+        }
+
+        #[cfg(unix)]
+        {
+            let target =
+                super::LatticeReconnectTarget::parse("unix:///run/lattice/reconnect.sock")?;
+            assert!(matches!(target, super::LatticeReconnectTarget::Unix(_)));
+        }
+
+        // Reject Tailscale CGNAT, Tailscale IPv6 ULA, *.ts.net, and public WAN fail-closed.
+        for rejected in [
+            "http://100.110.43.11:18080",
+            "http://100.64.0.1:18080",
+            "http://[fd7a:115c:a1e0::1]:18080",
+            "http://[::ffff:100.110.43.11]:18080",
+            "http://aspen3.bison-tailor.ts.net:18080",
+            "http://node.ts.net:18080",
+            "https://aspen3.ts.net:18080",
+            "http://8.8.8.8:18080",
+            "http://[2001:4860:4860::8888]:18080",
+            "http://0.0.0.0:18080",
+            "http://169.254.1.1:18080",
+            "http://[fe80::1]:18080",
+            "http://127.0.0.1:0",
+        ] {
+            assert!(
+                super::LatticeReconnectTarget::parse(rejected).is_err(),
+                "expected fail-closed refusal for {rejected}"
+            );
+        }
+
+        // Direct Tcp construction bypassing parse() must also fail closed in check_available().
+        for raw_addr in [
+            "100.110.43.11:18080",
+            "[fd7a:115c:a1e0::1]:18080",
+            "8.8.8.8:18080",
+        ] {
+            let addr: std::net::SocketAddr = raw_addr
+                .parse()
+                .map_err(|e: std::net::AddrParseError| e.to_string())?;
+            let adapter = super::LiveLatticeGuestReconnectAdapter::new(
+                super::LatticeReconnectTarget::Tcp(addr),
+            );
+            assert!(
+                adapter.check_available().is_err(),
+                "expected check_available refusal for {raw_addr}"
+            );
+        }
+        Ok(())
     }
 }
