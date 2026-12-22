@@ -9,12 +9,14 @@ use std::time::Duration;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
 use kiln_adapter_iroh::{
-    DEVICE_LINK_CODE_TTL_SECS, DeterministicMemoryBuildExecutor, IROH_SECRET_KEY_FILENAME,
-    LINK_CODE_PREFIX, LinkCodeError, P2P_BUILDER_POOL_ALPN, P2pPoolAdmissionMode, P2pPoolClient,
-    P2pPoolDaemonConfig, P2pPoolError, P2pPoolExecutorKind, P2pPoolLendConfig,
-    P2pPoolProtocolHandler, P2pPoolState, PeerCliSpec, PeerDialTarget, PoolClock, PoolPeer,
-    QuorumBuildCoordinator, RegisteredPeerRecord, blake3_hash_hex, load_or_create_iroh_secret_key,
-    spawn_p2p_pool_router, start_p2p_pool_daemon, start_p2p_pool_daemon_with_executor,
+    BAO_BUILD_MANIFEST_SCHEMA, BAO_BUILD_RECEIPT_SCHEMA, BaoBuildDispatchManifest,
+    BaoBuildUnitKind, DEVICE_LINK_CODE_TTL_SECS, DeterministicBaoManifestExecutor,
+    DeterministicMemoryBuildExecutor, IROH_SECRET_KEY_FILENAME, LINK_CODE_PREFIX, LinkCodeError,
+    P2P_BUILDER_POOL_ALPN, P2pPoolAdmissionMode, P2pPoolClient, P2pPoolDaemonConfig, P2pPoolError,
+    P2pPoolErrorCode, P2pPoolExecutorKind, P2pPoolLendConfig, P2pPoolProtocolHandler, P2pPoolState,
+    PeerCliSpec, PeerDialTarget, PoolClock, PoolPeer, QuorumBuildCoordinator, RegisteredPeerRecord,
+    blake3_hash_hex, compute_bao_cas_entry, load_or_create_iroh_secret_key, spawn_p2p_pool_router,
+    start_p2p_pool_daemon, start_p2p_pool_daemon_with_executor,
 };
 use kiln_fleet_core::p2p_builder_pool::LendingCapSpec;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1291,5 +1293,155 @@ async fn iroh_unauthenticated_peer_rejected_from_build_dispatch_and_enroll_rate_
     router.shutdown().await?;
     rogue_ep.close().await;
     enrolling_ep.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn iroh_loopback_bao_manifest_roundtrip_digest_integrity_and_ranked_fallback()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. Honest x86_64-linux builder over live Iroh P2P QUIC (zero SSH nix copy).
+    let good_ep = bind_loopback_endpoint(71, vec![P2P_BUILDER_POOL_ALPN.to_vec()]).await?;
+    // 2. Wrong-target aarch64-linux builder (must reject x86_64-linux dispatch fail-closed).
+    let arm_ep = bind_loopback_endpoint(72, vec![P2P_BUILDER_POOL_ALPN.to_vec()]).await?;
+    // 3. Tampered builder returning corrupted Bao output blob (must fail closed with DigestMismatch).
+    let tampered_ep = bind_loopback_endpoint(73, vec![P2P_BUILDER_POOL_ALPN.to_vec()]).await?;
+    // 4. Coordinator client endpoint.
+    let client_ep = bind_loopback_endpoint(74, Vec::new()).await?;
+
+    let good_target = PeerDialTarget::DirectAddr(loopback_addr(&good_ep));
+    let arm_target = PeerDialTarget::DirectAddr(loopback_addr(&arm_ep));
+    let tampered_target = PeerDialTarget::DirectAddr(loopback_addr(&tampered_ep));
+
+    let good_bao_exec = Arc::new(DeterministicBaoManifestExecutor::honest());
+    let mut good_state = P2pPoolState::new("aspen2-x86", "britton", default_cap())?;
+    good_state.authorize_endpoint(client_ep.id());
+    let good_handler = P2pPoolProtocolHandler::new(
+        Arc::new(Mutex::new(good_state)),
+        Arc::new(DeterministicMemoryBuildExecutor::honest()),
+    )
+    .with_bao_executor(
+        Arc::clone(&good_bao_exec) as Arc<dyn kiln_adapter_iroh::BaoManifestBuildExecutor>
+    )
+    .with_supported_targets(["x86_64-linux"]);
+
+    let mut arm_state = P2pPoolState::new("aspen-arm", "britton", default_cap())?;
+    arm_state.authorize_endpoint(client_ep.id());
+    let arm_handler = P2pPoolProtocolHandler::new(
+        Arc::new(Mutex::new(arm_state)),
+        Arc::new(DeterministicMemoryBuildExecutor::honest()),
+    )
+    .with_bao_executor(Arc::new(DeterministicBaoManifestExecutor::honest()))
+    .with_supported_targets(["aarch64-linux"]);
+
+    let mut tampered_state = P2pPoolState::new("rogue-x86", "mallory", default_cap())?;
+    tampered_state.authorize_endpoint(client_ep.id());
+    let tampered_handler = P2pPoolProtocolHandler::new(
+        Arc::new(Mutex::new(tampered_state)),
+        Arc::new(DeterministicMemoryBuildExecutor::honest()),
+    )
+    .with_bao_executor(Arc::new(
+        DeterministicBaoManifestExecutor::with_tampered_output_digest(),
+    ))
+    .with_supported_targets(["x86_64-linux"]);
+
+    let good_router = spawn_p2p_pool_router(good_ep.clone(), good_handler);
+    let arm_router = spawn_p2p_pool_router(arm_ep.clone(), arm_handler);
+    let tampered_router = spawn_p2p_pool_router(tampered_ep.clone(), tampered_handler);
+
+    let client = P2pPoolClient::new(client_ep.clone()).with_rpc_timeout(Duration::from_secs(10));
+
+    let src_bytes = b"pub fn liquid_kernel() -> u64 { 0xCAFE_BABE }\n".to_vec();
+    let warm_entry = compute_bao_cas_entry("crates/liquid/src/lib.rs", &src_bytes)?;
+    let cargo_entry = compute_bao_cas_entry("Cargo.toml", b"[package]\nname = \"liquid\"\n")?;
+    let unit_id = blake3_hash_hex(b"liquid-cargo-unit-1");
+    let manifest = BaoBuildDispatchManifest::new(
+        unit_id.clone(),
+        BaoBuildUnitKind::Cargo,
+        "x86_64-linux",
+        "cargo:liquid",
+        vec![warm_entry.clone(), cargo_entry],
+    )?;
+    assert_eq!(manifest.schema, BAO_BUILD_MANIFEST_SCHEMA);
+
+    // Only send the cold-miss blob inline; warm inputs are referenced by digest only!
+    let inline_inputs = std::collections::BTreeMap::from([(warm_entry.blake3_digest, src_bytes)]);
+
+    // A. Direct round-trip to honest x86_64-linux builder succeeds and verifies output digests.
+    let direct = client
+        .dispatch_bao_manifest_build(&good_target, &manifest, &inline_inputs)
+        .await?;
+    assert_eq!(direct.receipt.schema, BAO_BUILD_RECEIPT_SCHEMA);
+    assert_eq!(direct.receipt.builder_id, "aspen2-x86");
+    assert_eq!(direct.receipt.unit_id, unit_id);
+    assert_eq!(
+        direct.receipt.input_manifest_digest,
+        manifest.manifest_digest
+    );
+    assert_eq!(direct.receipt.output_entries.len(), 1);
+    let out_entry = direct
+        .receipt
+        .output_entries
+        .first()
+        .ok_or("missing output entry")?;
+    let out_blob = direct
+        .inline_output_blobs
+        .get(&out_entry.blake3_digest)
+        .ok_or("missing inline output blob")?;
+    assert_eq!(blake3_hash_hex(out_blob), out_entry.blake3_digest);
+
+    // B. Wrong-target aarch64-linux builder rejects x86_64-linux build fail-closed.
+    let wrong_target_err = client
+        .dispatch_bao_manifest_build(&arm_target, &manifest, &inline_inputs)
+        .await;
+    assert!(matches!(
+        wrong_target_err,
+        Err(P2pPoolError::RemoteError {
+            code: P2pPoolErrorCode::InvalidRequest,
+            ..
+        })
+    ));
+
+    // C. Tampered builder returning corrupted output blob fails closed with DigestMismatch.
+    let tamper_err = client
+        .dispatch_bao_manifest_build(&tampered_target, &manifest, &inline_inputs)
+        .await;
+    assert!(matches!(
+        tamper_err,
+        Err(P2pPoolError::DigestMismatch { .. })
+    ));
+
+    // D. Ranked fallback walks [tampered, wrong-arch, impersonating-host-id, honest] over Iroh
+    // QUIC, rejecting identity spoofing fail-closed and landing on the verified honest peer!
+    let ranked = vec![
+        ("rogue-x86".to_owned(), tampered_target),
+        ("aspen-arm".to_owned(), arm_target),
+        ("expected-other-host".to_owned(), good_target.clone()),
+        ("aspen2-x86".to_owned(), good_target.clone()),
+    ];
+    let (selected_host, fallback_res) = client
+        .dispatch_bao_manifest_with_fallback(&ranked, &manifest, &inline_inputs)
+        .await?;
+    assert_eq!(selected_host, "aspen2-x86");
+    assert_eq!(fallback_res.receipt, direct.receipt);
+    assert_eq!(good_bao_exec.invocation_count(), 3);
+
+    // E. When only an impersonating peer is in ranked_targets, fallback returns IdentityMismatch.
+    let spoof_only = vec![("wrong-expected-host".to_owned(), good_target)];
+    let spoof_err = client
+        .dispatch_bao_manifest_with_fallback(&spoof_only, &manifest, &inline_inputs)
+        .await;
+    assert!(matches!(
+        spoof_err,
+        Err(P2pPoolError::IdentityMismatch {
+            expected_builder,
+            actual_builder,
+            ..
+        }) if expected_builder == "wrong-expected-host" && actual_builder == "aspen2-x86"
+    ));
+
+    good_router.shutdown().await?;
+    arm_router.shutdown().await?;
+    tampered_router.shutdown().await?;
+    client_ep.close().await;
     Ok(())
 }

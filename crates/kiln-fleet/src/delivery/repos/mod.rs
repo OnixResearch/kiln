@@ -6,6 +6,7 @@
 //! mutations. Remote fleet hosts that cannot be observed locally are reported
 //! explicitly with `health: "unavailable"` and a clear diagnostic.
 
+pub mod aspen_vcs;
 mod extract;
 mod locate;
 mod probe;
@@ -15,6 +16,16 @@ mod types;
 #[cfg(test)]
 mod tests;
 
+pub use self::aspen_vcs::{
+    ASPEN_VCS_METADATA_DIR, ASPEN_VCS_OP_HEAD_SCHEMA, ASPEN_VCS_STORE_TYPE, ASPEN_VCS_TREE_SCHEMA,
+    ASPEN_VCS_WORKSPACE_SCHEMA, AspenFlushReceipt, AspenMergeReceipt, AspenTreeEntry,
+    AspenTreeSnapshot, AspenVcsError, AspenVcsWorkspaceBackend, AspenWorkspaceHandle,
+    AspenWorkspaceManifest, AspenWorkspaceSummary, DirtyOverlaySummary, MAX_ASPEN_BLOB_BYTES,
+    MAX_ASPEN_IDENTIFIER_BYTES, MAX_ASPEN_JSON_BYTES, MAX_ASPEN_OP_HEADS, MAX_ASPEN_PATH_BYTES,
+    MAX_ASPEN_TREE_ENTRIES, SharedJjOpHead, compute_jj_op_head_id, inspect_aspen_workspace,
+    is_aspen_backed_workspace, validate_blake3_hex, validate_identifier, validate_op_head_id,
+    validate_relative_path,
+};
 pub use self::extract::{
     is_commit_hex, parse_git_ahead_behind, parse_git_config_remotes, parse_git_head_file,
     parse_git_remote_v, parse_git_status_dirty, parse_jj_log_line, parse_pijul_channel,

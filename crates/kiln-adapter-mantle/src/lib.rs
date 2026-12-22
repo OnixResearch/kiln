@@ -50,10 +50,15 @@ pub use commit_derivation::{
     plan_derivation_rebase, verify_replayed_tree_id,
 };
 pub use fleet_scheduler::{
-    BuilderHealth, DEFAULT_CACHE_AFFINITY_WEIGHT, DEFAULT_DRF_HEADROOM_WEIGHT,
+    BuildTargetTriple, BuilderHealth, CompileUnitKind, DEFAULT_CACHE_AFFINITY_WEIGHT,
+    DEFAULT_DRF_HEADROOM_WEIGHT, DEFAULT_LIQUID_BAO_WARMTH_WEIGHT, DEFAULT_LIQUID_FALLBACK_COUNT,
+    DEFAULT_LIQUID_HEADROOM_WEIGHT, DEFAULT_LIQUID_LINK_BANDWIDTH_WEIGHT,
     DerivationPlacementRequest, FleetBuilderCandidate, FleetMantleScheduler, FleetSchedulerPolicy,
-    MAX_FLEET_CANDIDATES, MAX_PLACEMENT_INPUTS, MAX_SUPPORTED_SYSTEMS_PER_BUILDER,
-    MAX_WARM_INPUTS_PER_BUILDER, PlacementDecision, PlacementError,
+    LINK_BANDWIDTH_CEILING_MBPS, LinkFabricTier, LiquidBuildDispatchPlan, LiquidBuildDispatcher,
+    LiquidBuildPolicy, LiquidBuildUnitRequest, MAX_CROSS_TARGETS_PER_BUILDER,
+    MAX_FALLBACK_CANDIDATES, MAX_FLEET_CANDIDATES, MAX_PLACEMENT_INPUTS,
+    MAX_SUPPORTED_SYSTEMS_PER_BUILDER, MAX_WARM_INPUTS_PER_BUILDER, MOLTEN_COMPUTE_OFFER_SCHEMA,
+    MoltenComputeOfferSnapshot, PlacementDecision, PlacementError, RankedBuilderAssignment,
 };
 pub use hyperstore_gate::{
     EvalDaemonBindingEvidence, HYPERSTORE_DELTA_ALPN, HYPERSTORE_GATE_DIGEST_DOMAIN,

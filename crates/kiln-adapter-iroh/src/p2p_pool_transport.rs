@@ -89,6 +89,508 @@ const MAX_ENROLL_RATE_ENTRIES: usize = 1024;
 /// Minimum distinct-owner builders required for fail-closed quorum admission.
 pub const MIN_QUORUM_DISTINCT_OWNERS: usize = 2;
 
+/// Canonical schema identifier for remote Bao CAS build dispatch manifests over Iroh QUIC.
+pub const BAO_BUILD_MANIFEST_SCHEMA: &str = "kiln.liquid.bao-build-manifest.v1";
+
+/// Canonical schema identifier for remote Bao CAS build output receipts over Iroh QUIC.
+pub const BAO_BUILD_RECEIPT_SCHEMA: &str = "kiln.liquid.bao-build-receipt.v1";
+
+/// Maximum input entries carried in one [`BaoBuildDispatchManifest`].
+pub const MAX_BAO_MANIFEST_INPUTS: usize = 1_024;
+
+/// Maximum output entries carried in one [`BaoBuildOutputManifest`].
+pub const MAX_BAO_MANIFEST_OUTPUTS: usize = 256;
+
+/// Maximum aggregate inline blob payload carried alongside a Bao CAS build manifest (8 MiB).
+pub const MAX_BAO_INLINE_PAYLOAD_BYTES: usize = 8 * 1_024 * 1_024;
+
+/// Canonical Bao chunk group granularity (1 KiB) for BLAKE3 outboard Merkle commitment.
+pub const BAO_CHUNK_BYTES: usize = 1_024;
+
+const BAO_INPUT_MANIFEST_DOMAIN: &str = "kiln.liquid.bao-build-manifest-digest.v1";
+const BAO_OUTPUT_MANIFEST_DOMAIN: &str = "kiln.liquid.bao-build-receipt-digest.v1";
+const BAO_OUTBOARD_CHUNK_DOMAIN: &str = "kiln.liquid.bao-outboard-1k.v1";
+const MAX_BAO_PATH_BYTES: usize = 1_024;
+const MAX_BAO_RECIPE_REF_BYTES: usize = 512;
+const MAX_BAO_ACTOR_ID_BYTES: usize = 256;
+
+fn update_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    hasher.update(&len.to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn validate_bao_actor_id(field: &str, value: &str) -> Result<(), P2pPoolError> {
+    if value.trim().is_empty()
+        || value.len() > MAX_BAO_ACTOR_ID_BYTES
+        || value.chars().any(char::is_control)
+    {
+        return Err(P2pPoolError::InvalidResponse(format!(
+            "receipt {field} must be non-empty, <= {MAX_BAO_ACTOR_ID_BYTES} bytes, and free of control characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Compile unit ecosystem carried over [`P2P_BUILDER_POOL_ALPN`] without SSH `nix copy`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BaoBuildUnitKind {
+    Cargo,
+    Mantle,
+    Nix,
+}
+
+impl BaoBuildUnitKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cargo => "cargo",
+            Self::Mantle => "mantle",
+            Self::Nix => "nix",
+        }
+    }
+}
+
+/// Content-addressed Bao CAS entry describing one input or output artifact digest.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaoCasEntry {
+    pub logical_path: String,
+    pub blake3_digest: String,
+    pub bao_outboard_blake3: String,
+    pub byte_len: u64,
+}
+
+/// Canonical remote build dispatch manifest carrying Bao CAS input digests over Iroh P2P QUIC.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaoBuildDispatchManifest {
+    pub schema: String,
+    pub unit_id: String,
+    pub unit_kind: BaoBuildUnitKind,
+    pub target_triple: String,
+    pub recipe_ref: String,
+    pub input_entries: Vec<BaoCasEntry>,
+    pub manifest_digest: String,
+}
+
+impl BaoBuildDispatchManifest {
+    /// Construct and sign-by-digest a canonical [`BaoBuildDispatchManifest`].
+    pub fn new(
+        unit_id: impl Into<String>,
+        unit_kind: BaoBuildUnitKind,
+        target_triple: impl Into<String>,
+        recipe_ref: impl Into<String>,
+        mut input_entries: Vec<BaoCasEntry>,
+    ) -> Result<Self, P2pPoolError> {
+        let unit_id = unit_id.into();
+        let target_triple = target_triple.into();
+        let recipe_ref = recipe_ref.into();
+        input_entries.sort_by(|a, b| a.logical_path.cmp(&b.logical_path));
+        let mut manifest = Self {
+            schema: BAO_BUILD_MANIFEST_SCHEMA.to_owned(),
+            unit_id,
+            unit_kind,
+            target_triple,
+            recipe_ref,
+            input_entries,
+            manifest_digest: String::new(),
+        };
+        manifest.manifest_digest = manifest.compute_digest();
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    /// Deterministically compute the domain-separated BLAKE3 digest of this manifest.
+    #[must_use]
+    pub fn compute_digest(&self) -> String {
+        let mut hasher = blake3::Hasher::new();
+        update_len_prefixed(&mut hasher, BAO_INPUT_MANIFEST_DOMAIN.as_bytes());
+        update_len_prefixed(&mut hasher, self.schema.as_bytes());
+        update_len_prefixed(&mut hasher, self.unit_id.as_bytes());
+        update_len_prefixed(&mut hasher, self.unit_kind.as_str().as_bytes());
+        update_len_prefixed(&mut hasher, self.target_triple.as_bytes());
+        update_len_prefixed(&mut hasher, self.recipe_ref.as_bytes());
+        let count = u64::try_from(self.input_entries.len()).unwrap_or(u64::MAX);
+        hasher.update(&count.to_le_bytes());
+        for entry in &self.input_entries {
+            hash_bao_cas_entry(&mut hasher, entry);
+        }
+        hasher.finalize().to_hex().to_string()
+    }
+
+    /// Fail-closed validation of schema, target triple, bounds, entry paths/digests, and
+    /// `manifest_digest` integrity.
+    pub fn validate(&self) -> Result<(), P2pPoolError> {
+        if self.schema != BAO_BUILD_MANIFEST_SCHEMA {
+            return Err(P2pPoolError::InvalidRequest(format!(
+                "expected Bao manifest schema `{BAO_BUILD_MANIFEST_SCHEMA}`, got `{}`",
+                self.schema
+            )));
+        }
+        parse_blake3_hex(&self.unit_id).ok_or_else(|| {
+            P2pPoolError::InvalidRequest("unit_id must be 64-char lowercase BLAKE3 hex".to_owned())
+        })?;
+        validate_build_target_triple(&self.target_triple)?;
+        if self.recipe_ref.trim().is_empty()
+            || self.recipe_ref.len() > MAX_BAO_RECIPE_REF_BYTES
+            || self.recipe_ref.chars().any(char::is_control)
+        {
+            return Err(P2pPoolError::InvalidRequest(
+                "recipe_ref must be non-empty, bounded, and free of control characters".to_owned(),
+            ));
+        }
+        if self.input_entries.len() > MAX_BAO_MANIFEST_INPUTS {
+            return Err(P2pPoolError::InvalidRequest(format!(
+                "input_entries count {} exceeds bound {MAX_BAO_MANIFEST_INPUTS}",
+                self.input_entries.len()
+            )));
+        }
+        validate_bao_cas_entries(&self.input_entries)?;
+        parse_blake3_hex(&self.manifest_digest).ok_or_else(|| {
+            P2pPoolError::InvalidRequest(
+                "manifest_digest must be 64-char lowercase BLAKE3 hex".to_owned(),
+            )
+        })?;
+        let computed = self.compute_digest();
+        if self.manifest_digest != computed {
+            return Err(P2pPoolError::DigestMismatch {
+                builder_id: "manifest".to_owned(),
+                claimed: self.manifest_digest.clone(),
+                computed,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Verified Bao CAS build output manifest returned by a remote builder over Iroh P2P QUIC.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaoBuildOutputManifest {
+    pub schema: String,
+    pub builder_id: String,
+    pub owner_id: String,
+    pub unit_id: String,
+    pub target_triple: String,
+    pub input_manifest_digest: String,
+    pub output_entries: Vec<BaoCasEntry>,
+    pub output_manifest_digest: String,
+}
+
+impl BaoBuildOutputManifest {
+    /// Construct a canonical [`BaoBuildOutputManifest`] bound to `input_manifest_digest`.
+    pub fn new(
+        builder_id: impl Into<String>,
+        owner_id: impl Into<String>,
+        unit_id: impl Into<String>,
+        target_triple: impl Into<String>,
+        input_manifest_digest: impl Into<String>,
+        mut output_entries: Vec<BaoCasEntry>,
+    ) -> Result<Self, P2pPoolError> {
+        let builder_id = builder_id.into();
+        let owner_id = owner_id.into();
+        let unit_id = unit_id.into();
+        let target_triple = target_triple.into();
+        let input_manifest_digest = input_manifest_digest.into();
+        validate_bao_actor_id("builder_id", &builder_id)?;
+        validate_bao_actor_id("owner_id", &owner_id)?;
+        output_entries.sort_by(|a, b| a.logical_path.cmp(&b.logical_path));
+        let mut receipt = Self {
+            schema: BAO_BUILD_RECEIPT_SCHEMA.to_owned(),
+            builder_id,
+            owner_id,
+            unit_id,
+            target_triple,
+            input_manifest_digest,
+            output_entries,
+            output_manifest_digest: String::new(),
+        };
+        receipt.output_manifest_digest = receipt.compute_digest();
+        receipt.validate_self()?;
+        Ok(receipt)
+    }
+
+    /// Deterministically compute the domain-separated BLAKE3 digest of this output receipt.
+    #[must_use]
+    pub fn compute_digest(&self) -> String {
+        let mut hasher = blake3::Hasher::new();
+        update_len_prefixed(&mut hasher, BAO_OUTPUT_MANIFEST_DOMAIN.as_bytes());
+        update_len_prefixed(&mut hasher, self.schema.as_bytes());
+        update_len_prefixed(&mut hasher, self.builder_id.as_bytes());
+        update_len_prefixed(&mut hasher, self.owner_id.as_bytes());
+        update_len_prefixed(&mut hasher, self.unit_id.as_bytes());
+        update_len_prefixed(&mut hasher, self.target_triple.as_bytes());
+        update_len_prefixed(&mut hasher, self.input_manifest_digest.as_bytes());
+        let count = u64::try_from(self.output_entries.len()).unwrap_or(u64::MAX);
+        hasher.update(&count.to_le_bytes());
+        for entry in &self.output_entries {
+            hash_bao_cas_entry(&mut hasher, entry);
+        }
+        hasher.finalize().to_hex().to_string()
+    }
+
+    fn validate_self(&self) -> Result<(), P2pPoolError> {
+        if self.schema != BAO_BUILD_RECEIPT_SCHEMA {
+            return Err(P2pPoolError::InvalidResponse(format!(
+                "expected Bao receipt schema `{BAO_BUILD_RECEIPT_SCHEMA}`, got `{}`",
+                self.schema
+            )));
+        }
+        validate_bao_actor_id("builder_id", &self.builder_id)?;
+        validate_bao_actor_id("owner_id", &self.owner_id)?;
+        parse_blake3_hex(&self.unit_id).ok_or_else(|| {
+            P2pPoolError::InvalidResponse("receipt unit_id is not canonical BLAKE3 hex".to_owned())
+        })?;
+        validate_build_target_triple(&self.target_triple)
+            .map_err(|err| P2pPoolError::InvalidResponse(err.to_string()))?;
+        parse_blake3_hex(&self.input_manifest_digest).ok_or_else(|| {
+            P2pPoolError::InvalidResponse(
+                "receipt input_manifest_digest is not canonical BLAKE3 hex".to_owned(),
+            )
+        })?;
+        if self.output_entries.len() > MAX_BAO_MANIFEST_OUTPUTS {
+            return Err(P2pPoolError::InvalidResponse(format!(
+                "output_entries count {} exceeds bound {MAX_BAO_MANIFEST_OUTPUTS}",
+                self.output_entries.len()
+            )));
+        }
+        validate_bao_cas_entries(&self.output_entries)
+            .map_err(|err| P2pPoolError::InvalidResponse(err.to_string()))?;
+        parse_blake3_hex(&self.output_manifest_digest).ok_or_else(|| {
+            P2pPoolError::InvalidResponse(
+                "receipt output_manifest_digest is not canonical BLAKE3 hex".to_owned(),
+            )
+        })?;
+        let computed = self.compute_digest();
+        if self.output_manifest_digest != computed {
+            return Err(P2pPoolError::DigestMismatch {
+                builder_id: self.builder_id.clone(),
+                claimed: self.output_manifest_digest.clone(),
+                computed,
+            });
+        }
+        Ok(())
+    }
+
+    /// Fail-closed verification that this output manifest matches `request` and has not been
+    /// tampered with in transit.
+    pub fn validate_for_request(
+        &self,
+        request: &BaoBuildDispatchManifest,
+    ) -> Result<(), P2pPoolError> {
+        self.validate_self()?;
+        if self.unit_id != request.unit_id {
+            return Err(P2pPoolError::InvalidResponse(format!(
+                "receipt unit_id `{}` does not match dispatched `{}`",
+                self.unit_id, request.unit_id
+            )));
+        }
+        if self.target_triple != request.target_triple {
+            return Err(P2pPoolError::InvalidResponse(format!(
+                "receipt target_triple `{}` does not match dispatched `{}`",
+                self.target_triple, request.target_triple
+            )));
+        }
+        if self.input_manifest_digest != request.manifest_digest {
+            return Err(P2pPoolError::DigestMismatch {
+                builder_id: self.builder_id.clone(),
+                claimed: self.input_manifest_digest.clone(),
+                computed: request.manifest_digest.clone(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Complete remote Bao CAS build response returned over Iroh P2P QUIC.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaoManifestBuildResult {
+    pub receipt: BaoBuildOutputManifest,
+    #[serde(default)]
+    pub inline_output_blobs: BTreeMap<String, Vec<u8>>,
+}
+
+/// Compute a canonical 1 KiB-chunked BLAKE3 Bao-tree outboard hash over `bytes`.
+#[must_use]
+pub fn compute_bao_outboard_blake3(bytes: &[u8]) -> String {
+    let mut tree = blake3::Hasher::new();
+    tree.update(BAO_OUTBOARD_CHUNK_DOMAIN.as_bytes());
+    tree.update(&[0]);
+    let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    tree.update(&byte_len.to_le_bytes());
+    if bytes.is_empty() {
+        let empty_chunk = blake3::hash(b"");
+        tree.update(empty_chunk.as_bytes());
+    } else {
+        for (chunk_idx, chunk) in bytes.chunks(BAO_CHUNK_BYTES).enumerate() {
+            let idx_u64 = u64::try_from(chunk_idx).unwrap_or(u64::MAX);
+            tree.update(&idx_u64.to_le_bytes());
+            let chunk_hash = blake3::hash(chunk);
+            tree.update(chunk_hash.as_bytes());
+        }
+    }
+    tree.finalize().to_hex().to_string()
+}
+
+/// Construct a verified [`BaoCasEntry`] directly from `(logical_path, bytes)`.
+pub fn compute_bao_cas_entry(
+    logical_path: impl Into<String>,
+    bytes: &[u8],
+) -> Result<BaoCasEntry, P2pPoolError> {
+    let logical_path = logical_path.into();
+    validate_bao_logical_path(&logical_path)?;
+    let byte_len = u64::try_from(bytes.len())
+        .map_err(|_| P2pPoolError::InvalidRequest("artifact size overflow".to_owned()))?;
+    Ok(BaoCasEntry {
+        logical_path,
+        blake3_digest: blake3_hash_hex(bytes),
+        bao_outboard_blake3: compute_bao_outboard_blake3(bytes),
+        byte_len,
+    })
+}
+
+fn hash_bao_cas_entry(hasher: &mut blake3::Hasher, entry: &BaoCasEntry) {
+    let path_len = u64::try_from(entry.logical_path.len()).unwrap_or(u64::MAX);
+    hasher.update(&path_len.to_le_bytes());
+    hasher.update(entry.logical_path.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(entry.blake3_digest.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(entry.bao_outboard_blake3.as_bytes());
+    hasher.update(&entry.byte_len.to_le_bytes());
+}
+
+fn validate_build_target_triple(target: &str) -> Result<(), P2pPoolError> {
+    match target {
+        "x86_64-linux" | "aarch64-linux" | "aarch64-darwin" => Ok(()),
+        other => Err(P2pPoolError::InvalidRequest(format!(
+            "unsupported build target triple `{other}`"
+        ))),
+    }
+}
+
+fn validate_bao_logical_path(path: &str) -> Result<(), P2pPoolError> {
+    if path.is_empty()
+        || path.len() > MAX_BAO_PATH_BYTES
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains('\\')
+        || path.chars().any(char::is_control)
+    {
+        return Err(P2pPoolError::InvalidRequest(format!(
+            "invalid Bao CAS logical_path `{path}`"
+        )));
+    }
+    for segment in path.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." || segment.contains(':') {
+            return Err(P2pPoolError::InvalidRequest(format!(
+                "traversal, empty, or colon-bearing segment rejected in Bao CAS logical_path `{path}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_bao_cas_entries(entries: &[BaoCasEntry]) -> Result<(), P2pPoolError> {
+    let mut seen_paths = BTreeSet::new();
+    let mut seen_digests: BTreeMap<&str, (&str, u64)> = BTreeMap::new();
+    for entry in entries {
+        validate_bao_logical_path(&entry.logical_path)?;
+        if !seen_paths.insert(entry.logical_path.as_str()) {
+            return Err(P2pPoolError::InvalidRequest(format!(
+                "duplicate Bao CAS logical_path `{}`",
+                entry.logical_path
+            )));
+        }
+        parse_blake3_hex(&entry.blake3_digest).ok_or_else(|| {
+            P2pPoolError::InvalidRequest(format!(
+                "non-canonical blake3_digest on `{}`",
+                entry.logical_path
+            ))
+        })?;
+        parse_blake3_hex(&entry.bao_outboard_blake3).ok_or_else(|| {
+            P2pPoolError::InvalidRequest(format!(
+                "non-canonical bao_outboard_blake3 on `{}`",
+                entry.logical_path
+            ))
+        })?;
+        if let Some(&(prev_outboard, prev_len)) = seen_digests.get(entry.blake3_digest.as_str()) {
+            if prev_outboard != entry.bao_outboard_blake3.as_str() || prev_len != entry.byte_len {
+                return Err(P2pPoolError::InvalidRequest(format!(
+                    "contradictory Bao CAS metadata for shared blake3_digest `{}` on `{}`",
+                    entry.blake3_digest, entry.logical_path
+                )));
+            }
+        } else {
+            seen_digests.insert(
+                entry.blake3_digest.as_str(),
+                (entry.bao_outboard_blake3.as_str(), entry.byte_len),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn verify_inline_bao_blobs(
+    entries: &[BaoCasEntry],
+    inline_blobs: &BTreeMap<String, Vec<u8>>,
+    owner_label: &str,
+) -> Result<(), P2pPoolError> {
+    let mut expected_by_digest: BTreeMap<&str, Vec<&BaoCasEntry>> = BTreeMap::new();
+    for entry in entries {
+        expected_by_digest
+            .entry(entry.blake3_digest.as_str())
+            .or_default()
+            .push(entry);
+    }
+
+    let mut total_bytes: usize = 0;
+    for (claimed_digest, bytes) in inline_blobs {
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        if total_bytes > MAX_BAO_INLINE_PAYLOAD_BYTES {
+            return Err(P2pPoolError::FrameTooLarge {
+                len: total_bytes,
+                max: MAX_BAO_INLINE_PAYLOAD_BYTES,
+            });
+        }
+        let Some(matching_entries) = expected_by_digest.get(claimed_digest.as_str()) else {
+            return Err(P2pPoolError::InvalidRequest(format!(
+                "inline blob `{claimed_digest}` is not referenced by manifest entries"
+            )));
+        };
+        let actual_digest = blake3_hash_hex(bytes);
+        if actual_digest != *claimed_digest {
+            return Err(P2pPoolError::DigestMismatch {
+                builder_id: owner_label.to_owned(),
+                claimed: claimed_digest.clone(),
+                computed: actual_digest,
+            });
+        }
+        let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let actual_outboard = compute_bao_outboard_blake3(bytes);
+        for entry in matching_entries {
+            if actual_len != entry.byte_len {
+                return Err(P2pPoolError::DigestMismatch {
+                    builder_id: owner_label.to_owned(),
+                    claimed: format!("{} ({} bytes)", entry.blake3_digest, entry.byte_len),
+                    computed: format!("{actual_digest} ({actual_len} bytes)"),
+                });
+            }
+            if actual_outboard != entry.bao_outboard_blake3 {
+                return Err(P2pPoolError::DigestMismatch {
+                    builder_id: owner_label.to_owned(),
+                    claimed: entry.bao_outboard_blake3.clone(),
+                    computed: actual_outboard,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Structured wire error codes returned by the P2P builder-pool RPC server.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -115,6 +617,11 @@ pub enum P2pPoolRequest {
         drv_hash: String,
         drv_path: String,
         nar_input_bytes: Vec<u8>,
+    },
+    BaoManifestBuildDispatch {
+        manifest: BaoBuildDispatchManifest,
+        #[serde(default)]
+        inline_input_blobs: BTreeMap<String, Vec<u8>>,
     },
     PoolStatus,
 }
@@ -178,6 +685,7 @@ pub enum P2pPoolResponse {
         device_id: String,
     },
     BuildArtifact(BuildArtifact),
+    BaoManifestBuildResult(BaoManifestBuildResult),
     PoolStatus(PoolStatusSnapshot),
     Error {
         code: P2pPoolErrorCode,
@@ -1387,6 +1895,104 @@ impl NarBuildExecutor for DeterministicMemoryBuildExecutor {
     }
 }
 
+/// Realized Bao CAS output artifacts produced by a [`BaoManifestBuildExecutor`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExecutedBaoManifestBuild {
+    pub output_entries: Vec<BaoCasEntry>,
+    pub inline_output_blobs: BTreeMap<String, Vec<u8>>,
+}
+
+/// Pluggable executor for remote Bao CAS manifest builds over Iroh P2P QUIC (zero SSH `nix copy`).
+pub trait BaoManifestBuildExecutor: Send + Sync + fmt::Debug {
+    fn execute_bao_manifest<'a>(
+        &'a self,
+        manifest: &'a BaoBuildDispatchManifest,
+        inline_input_blobs: &'a BTreeMap<String, Vec<u8>>,
+    ) -> Pin<Box<dyn Future<Output = Result<ExecutedBaoManifestBuild, P2pPoolError>> + Send + 'a>>;
+}
+
+/// Deterministic in-memory Bao CAS manifest executor for reproducible unit and loopback Iroh tests.
+#[derive(Debug, Default)]
+pub struct DeterministicBaoManifestExecutor {
+    tamper_output_digest: bool,
+    invocations: AtomicU64,
+}
+
+impl DeterministicBaoManifestExecutor {
+    #[must_use]
+    pub fn honest() -> Self {
+        Self {
+            tamper_output_digest: false,
+            invocations: AtomicU64::new(0),
+        }
+    }
+
+    /// Construct a deliberately faulty executor that emits a corrupted output blob digest to prove
+    /// fail-closed client verification over live Iroh QUIC.
+    #[must_use]
+    pub fn with_tampered_output_digest() -> Self {
+        Self {
+            tamper_output_digest: true,
+            invocations: AtomicU64::new(0),
+        }
+    }
+
+    pub fn invocation_count(&self) -> u64 {
+        self.invocations.load(Ordering::SeqCst)
+    }
+}
+
+impl BaoManifestBuildExecutor for DeterministicBaoManifestExecutor {
+    fn execute_bao_manifest<'a>(
+        &'a self,
+        manifest: &'a BaoBuildDispatchManifest,
+        inline_input_blobs: &'a BTreeMap<String, Vec<u8>>,
+    ) -> Pin<Box<dyn Future<Output = Result<ExecutedBaoManifestBuild, P2pPoolError>> + Send + 'a>>
+    {
+        self.invocations.fetch_add(1, Ordering::SeqCst);
+        let mut artifact_bytes = Vec::new();
+        artifact_bytes.extend_from_slice(b"bao-liquid-out-v1:");
+        artifact_bytes.extend_from_slice(manifest.unit_kind.as_str().as_bytes());
+        artifact_bytes.push(b':');
+        artifact_bytes.extend_from_slice(manifest.target_triple.as_bytes());
+        artifact_bytes.push(b':');
+        artifact_bytes.extend_from_slice(manifest.manifest_digest.as_bytes());
+        for entry in &manifest.input_entries {
+            artifact_bytes.push(b'|');
+            artifact_bytes.extend_from_slice(entry.logical_path.as_bytes());
+            artifact_bytes.push(b'=');
+            artifact_bytes.extend_from_slice(entry.blake3_digest.as_bytes());
+            if let Some(inline) = inline_input_blobs.get(&entry.blake3_digest) {
+                artifact_bytes.push(b':');
+                artifact_bytes.extend_from_slice(inline);
+            }
+        }
+        let logical_path = format!(
+            "out/{}/{}/artifact.bin",
+            manifest.unit_kind.as_str(),
+            manifest.target_triple
+        );
+        let tamper = self.tamper_output_digest;
+        Box::pin(async move {
+            let mut entry = compute_bao_cas_entry(logical_path, &artifact_bytes)?;
+            let mut blobs = BTreeMap::new();
+            if tamper {
+                let mut corrupted = artifact_bytes;
+                corrupted.push(0xFF);
+                blobs.insert(entry.blake3_digest.clone(), corrupted);
+                // Keep entry digest pointing at the untampered digest so client catches mismatch.
+                entry.byte_len = entry.byte_len.saturating_add(0);
+            } else {
+                blobs.insert(entry.blake3_digest.clone(), artifact_bytes);
+            }
+            Ok(ExecutedBaoManifestBuild {
+                output_entries: vec![entry],
+                inline_output_blobs: blobs,
+            })
+        })
+    }
+}
+
 /// Injectable Unix-seconds clock so link-code TTL tests are 100% deterministic.
 #[derive(Clone)]
 pub struct PoolClock(Arc<dyn Fn() -> u64 + Send + Sync>);
@@ -1878,6 +2484,8 @@ pub struct P2pPoolProtocolHandler {
     state: Arc<Mutex<P2pPoolState>>,
     auth_gate: PeerAuthGate,
     executor: Arc<dyn NarBuildExecutor>,
+    bao_executor: Option<Arc<dyn BaoManifestBuildExecutor>>,
+    supported_targets: Option<BTreeSet<String>>,
     clock: PoolClock,
     concurrency: Arc<Semaphore>,
     rpc_timeout: Duration,
@@ -1897,11 +2505,27 @@ impl P2pPoolProtocolHandler {
             state,
             auth_gate,
             executor,
+            bao_executor: None,
+            supported_targets: None,
             clock: PoolClock::system(),
             concurrency: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_POOL_STREAMS)),
             rpc_timeout: DEFAULT_P2P_POOL_RPC_TIMEOUT,
             max_frame_bytes: DEFAULT_MAX_P2P_POOL_FRAME_BYTES,
         }
+    }
+
+    pub fn with_bao_executor(mut self, bao_executor: Arc<dyn BaoManifestBuildExecutor>) -> Self {
+        self.bao_executor = Some(bao_executor);
+        self
+    }
+
+    pub fn with_supported_targets<I, S>(mut self, targets: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.supported_targets = Some(targets.into_iter().map(Into::into).collect());
+        self
     }
 
     pub fn with_clock(mut self, clock: PoolClock) -> Self {
@@ -1987,6 +2611,119 @@ impl P2pPoolProtocolHandler {
                             blake3_digest,
                         })
                     }
+                    Err(err) => P2pPoolResponse::Error {
+                        code: P2pPoolErrorCode::BuildFailed,
+                        message: err.to_string(),
+                    },
+                }
+            }
+            P2pPoolRequest::BaoManifestBuildDispatch {
+                manifest,
+                inline_input_blobs,
+            } => {
+                let (authorized, builder_id, owner_id) = {
+                    let guard = self.state.lock().await;
+                    (
+                        guard.is_peer_authorized(remote_id),
+                        guard.builder_id().to_owned(),
+                        guard.owner_id().to_owned(),
+                    )
+                };
+                if !authorized {
+                    return P2pPoolResponse::Error {
+                        code: P2pPoolErrorCode::Unauthorized,
+                        message: format!(
+                            "peer {remote_id} is not authorized to dispatch Bao manifest builds on {builder_id}"
+                        ),
+                    };
+                }
+                if let Err(err) = manifest.validate() {
+                    return P2pPoolResponse::Error {
+                        code: P2pPoolErrorCode::InvalidRequest,
+                        message: err.to_string(),
+                    };
+                }
+                if let Some(allowed) = &self.supported_targets
+                    && !allowed.contains(&manifest.target_triple)
+                {
+                    return P2pPoolResponse::Error {
+                        code: P2pPoolErrorCode::InvalidRequest,
+                        message: format!(
+                            "builder does not support target triple `{}`",
+                            manifest.target_triple
+                        ),
+                    };
+                }
+                if let Err(err) = verify_inline_bao_blobs(
+                    &manifest.input_entries,
+                    &inline_input_blobs,
+                    "client-input",
+                ) {
+                    return P2pPoolResponse::Error {
+                        code: P2pPoolErrorCode::InvalidRequest,
+                        message: err.to_string(),
+                    };
+                }
+                let executed = match &self.bao_executor {
+                    Some(bao_exec) => {
+                        bao_exec
+                            .execute_bao_manifest(&manifest, &inline_input_blobs)
+                            .await
+                    }
+                    None => {
+                        let serialized_manifest = serde_json::to_vec(&manifest).unwrap_or_default();
+                        match self
+                            .executor
+                            .execute_build(
+                                &manifest.unit_id,
+                                &manifest.recipe_ref,
+                                &serialized_manifest,
+                            )
+                            .await
+                        {
+                            Ok(nar_out) => {
+                                let logical = format!(
+                                    "out/{}/{}/artifact.nar",
+                                    manifest.unit_kind.as_str(),
+                                    manifest.target_triple
+                                );
+                                match compute_bao_cas_entry(logical, &nar_out.nar_bytes) {
+                                    Ok(entry) => {
+                                        let mut blobs = BTreeMap::new();
+                                        blobs
+                                            .insert(entry.blake3_digest.clone(), nar_out.nar_bytes);
+                                        Ok(ExecutedBaoManifestBuild {
+                                            output_entries: vec![entry],
+                                            inline_output_blobs: blobs,
+                                        })
+                                    }
+                                    Err(err) => Err(err),
+                                }
+                            }
+                            Err(err) => Err(err),
+                        }
+                    }
+                };
+                match executed {
+                    Ok(built) => match BaoBuildOutputManifest::new(
+                        builder_id,
+                        owner_id,
+                        manifest.unit_id,
+                        manifest.target_triple,
+                        manifest.manifest_digest,
+                        built.output_entries,
+                    ) {
+                        Ok(receipt) => {
+                            P2pPoolResponse::BaoManifestBuildResult(BaoManifestBuildResult {
+                                receipt,
+                                inline_output_blobs: built.inline_output_blobs,
+                            })
+                        }
+                        Err(err) => P2pPoolResponse::Error {
+                            code: P2pPoolErrorCode::Internal,
+                            message: err.to_string(),
+                        },
+                    },
                     Err(err) => P2pPoolResponse::Error {
                         code: P2pPoolErrorCode::BuildFailed,
                         message: err.to_string(),
@@ -2270,6 +3007,88 @@ impl P2pPoolClient {
                 "expected PoolStatus, got {other:?}"
             ))),
         }
+    }
+
+    /// Dispatch a remote Bao CAS build manifest over Iroh P2P QUIC without SSH `nix copy`
+    /// and fail-closed verify the returned output manifest digest and inline Bao blob integrity.
+    pub async fn dispatch_bao_manifest_build(
+        &self,
+        target: &PeerDialTarget,
+        manifest: &BaoBuildDispatchManifest,
+        inline_input_blobs: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<BaoManifestBuildResult, P2pPoolError> {
+        manifest.validate()?;
+        verify_inline_bao_blobs(&manifest.input_entries, inline_input_blobs, "client-input")?;
+        let response = self
+            .exchange(
+                target,
+                &P2pPoolRequest::BaoManifestBuildDispatch {
+                    manifest: manifest.clone(),
+                    inline_input_blobs: inline_input_blobs.clone(),
+                },
+            )
+            .await?;
+        match response {
+            P2pPoolResponse::BaoManifestBuildResult(result) => {
+                result.receipt.validate_for_request(manifest)?;
+                verify_inline_bao_blobs(
+                    &result.receipt.output_entries,
+                    &result.inline_output_blobs,
+                    &result.receipt.builder_id,
+                )?;
+                Ok(result)
+            }
+            P2pPoolResponse::Error { code, message } => {
+                Err(P2pPoolError::RemoteError { code, message })
+            }
+            other => Err(P2pPoolError::InvalidResponse(format!(
+                "expected BaoManifestBuildResult, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Walk a deterministic ranked sequence of `(host_id, PeerDialTarget)` assignments (for
+    /// example primary + fallbacks produced by the Liquid Build Dispatcher) over live Iroh P2P
+    /// QUIC, failing over automatically when an earlier peer rejects, times out, or fails
+    /// integrity verification.
+    pub async fn dispatch_bao_manifest_with_fallback(
+        &self,
+        ranked_targets: &[(String, PeerDialTarget)],
+        manifest: &BaoBuildDispatchManifest,
+        inline_input_blobs: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<(String, BaoManifestBuildResult), P2pPoolError> {
+        if ranked_targets.is_empty() {
+            return Err(P2pPoolError::InvalidRequest(
+                "ranked_targets must be non-empty".to_owned(),
+            ));
+        }
+        manifest.validate()?;
+        let mut last_error: Option<P2pPoolError> = None;
+        for (host_id, target) in ranked_targets {
+            match self
+                .dispatch_bao_manifest_build(target, manifest, inline_input_blobs)
+                .await
+            {
+                Ok(result) => {
+                    if !host_id.is_empty() && result.receipt.builder_id != *host_id {
+                        last_error = Some(P2pPoolError::IdentityMismatch {
+                            expected_builder: host_id.clone(),
+                            actual_builder: result.receipt.builder_id,
+                            expected_owner: String::new(),
+                            actual_owner: result.receipt.owner_id,
+                        });
+                        continue;
+                    }
+                    return Ok((host_id.clone(), result));
+                }
+                Err(err) => {
+                    last_error = Some(err);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            P2pPoolError::Transport("all ranked Liquid Build peers failed".to_owned())
+        }))
     }
 }
 
@@ -5713,6 +6532,189 @@ mod tests {
             "quarantined enrolled peer must be removed from AccessLimit auth_gate"
         );
         assert!(!state.is_peer_authorized(alice_ep));
+        Ok(())
+    }
+
+    #[test]
+    fn bao_build_manifest_and_receipt_detect_tampering_and_invalid_targets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let input_a =
+            compute_bao_cas_entry("crates/demo/src/lib.rs", b"pub fn x() -> u32 { 7 }\n")?;
+        let input_b = compute_bao_cas_entry("Cargo.toml", b"[package]\nname = \"demo\"\n")?;
+        let unit_id = blake3_hash_hex(b"liquid-unit-cargo-demo");
+
+        // Order independence: reversed input order produces the exact same manifest_digest.
+        let m1 = BaoBuildDispatchManifest::new(
+            unit_id.clone(),
+            BaoBuildUnitKind::Cargo,
+            "x86_64-linux",
+            "cargo:demo",
+            vec![input_a.clone(), input_b.clone()],
+        )?;
+        let m2 = BaoBuildDispatchManifest::new(
+            unit_id.clone(),
+            BaoBuildUnitKind::Cargo,
+            "x86_64-linux",
+            "cargo:demo",
+            vec![input_b, input_a.clone()],
+        )?;
+        assert_eq!(m1.manifest_digest, m2.manifest_digest);
+        m1.validate()?;
+
+        // Tampering with recipe_ref invalidates manifest_digest fail-closed.
+        let mut tampered_manifest = m1.clone();
+        tampered_manifest.recipe_ref = "cargo:evil".to_owned();
+        assert!(matches!(
+            tampered_manifest.validate(),
+            Err(P2pPoolError::DigestMismatch { .. })
+        ));
+
+        // Invalid target triple fails closed.
+        assert!(matches!(
+            BaoBuildDispatchManifest::new(
+                unit_id.clone(),
+                BaoBuildUnitKind::Mantle,
+                "riscv64-unknown",
+                "mantle:demo.ncl",
+                vec![input_a.clone()],
+            ),
+            Err(P2pPoolError::InvalidRequest(_))
+        ));
+
+        // Path traversal fails closed.
+        assert!(matches!(
+            compute_bao_cas_entry("../etc/passwd", b"nope"),
+            Err(P2pPoolError::InvalidRequest(_))
+        ));
+
+        // Valid receipt passes verification; tampered output digest or mismatched input digest fails.
+        let out_entry =
+            compute_bao_cas_entry("out/cargo/x86_64-linux/demo.rlib", b"compiled-bytes")?;
+        let receipt = BaoBuildOutputManifest::new(
+            "aspen2",
+            "britton",
+            unit_id,
+            "x86_64-linux",
+            m1.manifest_digest.clone(),
+            vec![out_entry],
+        )?;
+        receipt.validate_for_request(&m1)?;
+
+        let mut tampered_receipt = receipt.clone();
+        tampered_receipt.builder_id = "rogue-host".to_owned();
+        assert!(matches!(
+            tampered_receipt.validate_for_request(&m1),
+            Err(P2pPoolError::DigestMismatch { .. })
+        ));
+
+        // Corrupting an inline blob is rejected by verify_inline_bao_blobs.
+        let bad_inline = BTreeMap::from([(input_a.blake3_digest.clone(), b"corrupted".to_vec())]);
+        assert!(matches!(
+            verify_inline_bao_blobs(&m1.input_entries, &bad_inline, "client"),
+            Err(P2pPoolError::DigestMismatch { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn bao_manifest_rejects_contradictory_duplicate_digests_and_actor_id_collisions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let payload = b"shared-content-bytes";
+        let entry_1 = compute_bao_cas_entry("crates/a/src.rs", payload)?;
+        let mut entry_2_conflict_len = entry_1.clone();
+        entry_2_conflict_len.logical_path = "crates/b/src.rs".to_owned();
+        entry_2_conflict_len.byte_len = entry_1.byte_len.saturating_add(1);
+
+        let unit_id = blake3_hash_hex(b"dup-digest-unit");
+
+        // B3: Same blake3_digest with conflicting byte_len MUST fail closed.
+        assert!(matches!(
+            BaoBuildDispatchManifest::new(
+                unit_id.clone(),
+                BaoBuildUnitKind::Cargo,
+                "x86_64-linux",
+                "cargo:dup",
+                vec![entry_1.clone(), entry_2_conflict_len],
+            ),
+            Err(P2pPoolError::InvalidRequest(_))
+        ));
+
+        // B3: Same blake3_digest with conflicting bao_outboard_blake3 MUST fail closed.
+        let mut entry_2_conflict_outboard = entry_1.clone();
+        entry_2_conflict_outboard.logical_path = "crates/c/src.rs".to_owned();
+        entry_2_conflict_outboard.bao_outboard_blake3 = blake3_hash_hex(b"bogus-outboard");
+        assert!(matches!(
+            BaoBuildDispatchManifest::new(
+                unit_id.clone(),
+                BaoBuildUnitKind::Cargo,
+                "x86_64-linux",
+                "cargo:dup",
+                vec![entry_1.clone(), entry_2_conflict_outboard],
+            ),
+            Err(P2pPoolError::InvalidRequest(_))
+        ));
+
+        // B3: Identical content at two paths with consistent metadata is valid and verified.
+        let mut entry_2_consistent = entry_1.clone();
+        entry_2_consistent.logical_path = "crates/d/src.rs".to_owned();
+        let valid_dup = BaoBuildDispatchManifest::new(
+            unit_id.clone(),
+            BaoBuildUnitKind::Cargo,
+            "x86_64-linux",
+            "cargo:dup",
+            vec![entry_1.clone(), entry_2_consistent],
+        )?;
+        let inline = BTreeMap::from([(entry_1.blake3_digest.clone(), payload.to_vec())]);
+        verify_inline_bao_blobs(&valid_dup.input_entries, &inline, "client")?;
+
+        // B4: Control characters (including NUL) and oversized builder_id/owner_id fail closed,
+        // and length-prefixed compute_digest never collides on shifted NUL boundaries.
+        let out_entry = compute_bao_cas_entry("out/artifact.bin", b"ok")?;
+        assert!(matches!(
+            BaoBuildOutputManifest::new(
+                "aspen\0evil",
+                "britton",
+                unit_id.clone(),
+                "x86_64-linux",
+                valid_dup.manifest_digest.clone(),
+                vec![out_entry.clone()],
+            ),
+            Err(P2pPoolError::InvalidResponse(_))
+        ));
+        assert!(matches!(
+            BaoBuildOutputManifest::new(
+                "a".repeat(MAX_BAO_ACTOR_ID_BYTES + 1),
+                "britton",
+                unit_id.clone(),
+                "x86_64-linux",
+                valid_dup.manifest_digest.clone(),
+                vec![out_entry.clone()],
+            ),
+            Err(P2pPoolError::InvalidResponse(_))
+        ));
+
+        let raw_a = BaoBuildOutputManifest {
+            schema: BAO_BUILD_RECEIPT_SCHEMA.to_owned(),
+            builder_id: "a\0b".to_owned(),
+            owner_id: "c".to_owned(),
+            unit_id: unit_id.clone(),
+            target_triple: "x86_64-linux".to_owned(),
+            input_manifest_digest: valid_dup.manifest_digest.clone(),
+            output_entries: vec![out_entry.clone()],
+            output_manifest_digest: String::new(),
+        };
+        let raw_b = BaoBuildOutputManifest {
+            builder_id: "a".to_owned(),
+            owner_id: "b\0c".to_owned(),
+            ..raw_a.clone()
+        };
+        assert_ne!(raw_a.compute_digest(), raw_b.compute_digest());
+
+        // B1 defense-in-depth on Bao logical paths too (colon/drive prefix rejected).
+        assert!(matches!(
+            compute_bao_cas_entry("C:/Windows/System32/evil", b"nope"),
+            Err(P2pPoolError::InvalidRequest(_))
+        ));
         Ok(())
     }
 }
