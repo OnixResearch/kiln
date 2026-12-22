@@ -37,8 +37,8 @@ pub use self::bundle::{
 pub use self::engine::drive::submit_with_provider;
 pub use self::engine::{
     FleetSourceContext, active_move_prerequisites_satisfied, classify_fleet_source,
-    guest_move_overview, guest_move_status, preview_guest_move, preview_with_provider,
-    submit_guest_move,
+    guest_move_overview, guest_move_status, live_guest_move_provider, preview_guest_move,
+    preview_with_provider, submit_guest_move,
 };
 pub use self::fence::MoltenRaftPlacementFence;
 pub use self::lattice::{
@@ -52,7 +52,7 @@ pub use self::port::{
 };
 pub use self::vmm::{
     CloudHypervisorEndpoint, CloudHypervisorGuestMoveProvider, DEFAULT_CH_IO_TIMEOUT,
-    MAX_CH_ENDPOINTS, MAX_CH_RESPONSE_BYTES,
+    MAX_CH_ENDPOINTS, MAX_CH_RESPONSE_BYTES, MAX_CHECKPOINT_LEDGER_ENTRIES,
 };
 pub use self::wire::{
     GuestMoveOverview, GuestMovePrerequisite, GuestMoveStatus, ProviderStepReply,

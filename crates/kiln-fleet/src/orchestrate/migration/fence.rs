@@ -424,6 +424,17 @@ impl MoltenRaftPlacementFence {
             .map_or(0, |r| r.commit_index)
     }
 
+    /// Latest committed `(epoch, placement_fence)` watermark for `(attempt, session)`.
+    #[must_use]
+    pub fn committed_watermark(
+        &self,
+        attempt: &kiln_types::ContentId,
+        session: &kiln_types::ContentId,
+    ) -> Option<(u64, u64)> {
+        let key = lock_key(attempt, session);
+        self.committed_tuples.get(&key).copied()
+    }
+
     /// Commit destination placement ownership through Raft with strict monotonic
     /// `(epoch, placement_fence)` validation.
     pub fn grant_destination_placement(

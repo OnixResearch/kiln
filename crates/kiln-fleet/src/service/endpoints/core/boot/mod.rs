@@ -143,7 +143,22 @@ impl crate::gateway::core::Service {
                 crate::gateway::core::RolloutLoopSnapshot::default(),
             ),
             schedule_adapter,
+            live_guest_move_provider: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Lazily initialize and return the service-scoped persistent live
+    /// Cloud Hypervisor guest-move provider when active-move prerequisites
+    /// are configured.
+    pub fn live_guest_move_provider(
+        &self,
+    ) -> Result<
+        Option<
+            std::sync::Arc<std::sync::Mutex<crate::guest_move::CloudHypervisorGuestMoveProvider>>,
+        >,
+        String,
+    > {
+        crate::guest_move::live_guest_move_provider(self)
     }
 
     /// Increment the counter of idle dispatcher sweep passes skipped without

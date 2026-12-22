@@ -63,7 +63,6 @@ impl super::super::port::GuestMoveCutover for super::CloudHypervisorGuestMovePro
                 src_dir.display()
             ));
         }
-        self.checkpoints.remove(plan.identity.as_str());
 
         let status = shutdown_status.to_string();
         let evidence = super::blake3_content_id(

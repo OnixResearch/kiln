@@ -65,40 +65,62 @@ pub fn active_move_prerequisites_satisfied(service: &crate::api::Service) -> boo
         && has_lattice_reconnect(service)
 }
 
-fn build_configured_live_provider(
+fn construct_configured_live_provider(
     service: &crate::api::Service,
-) -> Option<Result<super::vmm::CloudHypervisorGuestMoveProvider, String>> {
-    if !active_move_prerequisites_satisfied(service) {
-        return None;
-    }
-    let lattice_raw = service.config.lattice_reconnect_endpoint.as_deref()?;
-    let lattice =
-        match super::lattice::LiveLatticeGuestReconnectAdapter::from_endpoint_str(lattice_raw) {
-            Ok(adapter) => adapter,
-            Err(err) => return Some(Err(err)),
-        };
-    let provider = match super::vmm::CloudHypervisorGuestMoveProvider::new(
+) -> Result<super::vmm::CloudHypervisorGuestMoveProvider, String> {
+    let lattice_raw = service
+        .config
+        .lattice_reconnect_endpoint
+        .as_deref()
+        .ok_or_else(|| {
+            "guest_move_config: lattice_reconnect_endpoint required for active_move".to_owned()
+        })?;
+    let lattice = super::lattice::LiveLatticeGuestReconnectAdapter::from_endpoint_str(lattice_raw)?;
+    let provider = super::vmm::CloudHypervisorGuestMoveProvider::new(
         service.config.cloud_hypervisor_endpoints.clone(),
-    ) {
-        Ok(p) => p,
-        Err(err) => return Some(Err(err)),
-    };
-    let Some(initial_leader) = service.config.aspen_placement_voters.first() else {
-        return Some(Err(
+    )?;
+    let initial_leader = service
+        .config
+        .aspen_placement_voters
+        .first()
+        .ok_or_else(|| {
             "guest_move_config: explicit aspen_placement_voters (3 or 5 voters) required for active_move"
-                .into(),
-        ));
-    };
-    let fence = match super::fence::MoltenRaftPlacementFence::new(
+                .to_owned()
+        })?;
+    let fence = super::fence::MoltenRaftPlacementFence::new(
         service.config.aspen_placement_voters.clone(),
         initial_leader,
-    ) {
-        Ok(fence) => fence,
-        Err(err) => return Some(Err(err)),
-    };
-    Some(Ok(provider
+    )?;
+    Ok(provider
         .with_raft_fence(fence)
-        .with_lattice_reconnect(lattice)))
+        .with_lattice_reconnect(lattice))
+}
+
+/// Lazily initialize and return the persistent, service-scoped live Cloud Hypervisor
+/// guest-move provider when all active-move prerequisites are configured on `service`.
+///
+/// Reuses one durable [`super::vmm::CloudHypervisorGuestMoveProvider`] instance across
+/// sequential HTTP/API calls so Raft placement fence watermarks, Lattice reconnect
+/// monotonic watermarks, and verified checkpoint receipts persist across requests.
+pub fn live_guest_move_provider(
+    service: &crate::api::Service,
+) -> Result<
+    Option<std::sync::Arc<std::sync::Mutex<super::vmm::CloudHypervisorGuestMoveProvider>>>,
+    String,
+> {
+    let mut slot = service.live_guest_move_provider.lock().map_err(|_| {
+        "fleet_placement_unavailable: live guest-move provider cache lock poisoned".to_owned()
+    })?;
+    if let Some(existing) = slot.as_ref() {
+        return Ok(Some(std::sync::Arc::clone(existing)));
+    }
+    if !active_move_prerequisites_satisfied(service) {
+        return Ok(None);
+    }
+    let provider = construct_configured_live_provider(service)?;
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(provider));
+    *slot = Some(std::sync::Arc::clone(&shared));
+    Ok(Some(shared))
 }
 
 pub fn guest_move_overview(
@@ -111,8 +133,32 @@ pub fn guest_move_overview(
         .map(|entry| super::wire::GuestMoveStatus::from_state(&entry.state, entry.updated_ms))
         .collect();
     let kvm_ready = has_two_host_kvm_endpoints(service);
-    let raft_ready = has_valid_raft_voters(service);
+    let mut raft_ready = has_valid_raft_voters(service);
     let lattice_ready = has_lattice_reconnect(service);
+    let mut raft_detail = if raft_ready {
+        "Molten Raft monotonic (epoch, placement_fence) ownership fencing active".to_owned()
+    } else {
+        "Exclusive guest placement CAS and source resource fencing port unavailable".to_owned()
+    };
+    if let Some(shared_provider) = live_guest_move_provider(service)? {
+        let guard = shared_provider.lock().map_err(|_| {
+            "fleet_placement_unavailable: live guest-move provider lock poisoned".to_owned()
+        })?;
+        let fence = guard.raft_fence();
+        match fence.check_quorum() {
+            Ok(()) => {
+                raft_detail = format!(
+                    "Molten Raft monotonic (epoch, placement_fence) ownership fencing active (term={}, commit_index={})",
+                    fence.current_raft_term(),
+                    fence.current_commit_index(),
+                );
+            }
+            Err(cause) => {
+                raft_ready = false;
+                raft_detail = cause;
+            }
+        }
+    }
     let available = service.config.active_move && kvm_ready && raft_ready && lattice_ready;
     let reason = if available {
         "Active running guest move is enabled with Molten Raft (epoch, placement_fence) ownership fencing, Cloud Hypervisor Unix API sockets, Bao Merkle transfer, and live Lattice reconnect.".into()
@@ -130,12 +176,7 @@ pub fn guest_move_overview(
                 id: "fence-guest-placement-ownership".into(),
                 owner: "Aspen (#15)".into(),
                 satisfied: raft_ready,
-                detail: if raft_ready {
-                    "Molten Raft monotonic (epoch, placement_fence) ownership fencing active".into()
-                } else {
-                    "Exclusive guest placement CAS and source resource fencing port unavailable"
-                        .into()
-                },
+                detail: raft_detail,
             },
             super::wire::GuestMovePrerequisite {
                 id: "reconnect-restored-guest-sessions".into(),
@@ -172,9 +213,11 @@ pub fn preview_guest_move(
     request: kiln_fleet_core::guest_move::GuestMoveRequest,
     now_ms: u64,
 ) -> Result<kiln_fleet_core::guest_move::GuestMovePlan, String> {
-    if let Some(provider_result) = build_configured_live_provider(service) {
-        let provider = provider_result?;
-        return preview_with_provider(service, store, request, now_ms, &provider);
+    if let Some(shared_provider) = live_guest_move_provider(service)? {
+        let guard = shared_provider.lock().map_err(|_| {
+            "fleet_placement_unavailable: live guest-move provider lock poisoned".to_owned()
+        })?;
+        return preview_with_provider(service, store, request, now_ms, &*guard);
     }
     preview_with_provider(
         service,
@@ -218,9 +261,11 @@ pub fn submit_guest_move(
     submission: kiln_fleet_core::guest_move::GuestMoveSubmit,
     now_ms: u64,
 ) -> Result<super::wire::GuestMoveStatus, String> {
-    if let Some(provider_result) = build_configured_live_provider(service) {
-        let mut provider = provider_result?;
-        return drive::submit_with_provider(service, store, submission, now_ms, &mut provider);
+    if let Some(shared_provider) = live_guest_move_provider(service)? {
+        let mut guard = shared_provider.lock().map_err(|_| {
+            "fleet_placement_unavailable: live guest-move provider lock poisoned".to_owned()
+        })?;
+        return drive::submit_with_provider(service, store, submission, now_ms, &mut *guard);
     }
     drive::submit_with_provider(
         service,

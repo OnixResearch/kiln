@@ -169,6 +169,17 @@ impl LiveLatticeGuestReconnectAdapter {
         }
     }
 
+    /// Latest committed `(epoch, placement_fence)` watermark for `(attempt, session)`.
+    #[must_use]
+    pub fn committed_watermark(
+        &self,
+        attempt: &kiln_types::ContentId,
+        session: &kiln_types::ContentId,
+    ) -> Option<(u64, u64)> {
+        let key = watermark_key(attempt, session);
+        self.committed_watermarks.get(&key).copied()
+    }
+
     /// Seed a committed `(epoch, placement_fence)` watermark so stale or regressive
     /// handoffs fail closed immediately.
     pub fn record_committed_watermark(

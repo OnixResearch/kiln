@@ -554,3 +554,224 @@ fn aspen_vcs_rejects_intermediate_directory_and_metadata_symlinks()
     ));
     Ok(())
 }
+
+#[test]
+fn dispatch_provisions_aspen_cow_workspace_flushes_dirty_overlay_and_rematerializes_byte_identically()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let cas_root = tmp.path().join("aspen-store");
+    let seed_repo = tmp.path().join("seed-repo");
+    std::fs::create_dir_all(seed_repo.join("src"))?;
+    std::fs::create_dir_all(seed_repo.join("docs"))?;
+
+    let cargo_toml = b"[package]\nname = \"liquid-dispatch\"\nversion = \"0.1.0\"\n";
+    let initial_lib = b"pub const VERSION: u32 = 1;\n";
+    let obsolete_doc = b"old notes\n";
+    std::fs::write(seed_repo.join("Cargo.toml"), cargo_toml)?;
+    std::fs::write(seed_repo.join("src/lib.rs"), initial_lib)?;
+    std::fs::write(seed_repo.join("docs/obsolete.md"), obsolete_doc)?;
+
+    // 1. Provision agent workspace #1 via `KILN_ASPEN_VCS_STORE_DIR` environment dispatch.
+    let ws1 = tmp.path().join("agent-ws-1");
+    let env_store = cas_root.clone();
+    let provisioned_1 = super::provision_agent_workspace_with_env(
+        &super::ProvisionAgentWorkspaceRequest {
+            repo_id: "onix-kiln".to_owned(),
+            workspace_id: "dispatch-ws-1".to_owned(),
+            agent_id: "worker-l6c-1".to_owned(),
+            workspace_dir: ws1.clone(),
+            source: super::AgentWorkspaceSource::SeedFromDirectory(seed_repo.clone()),
+            source_repo_dir: None,
+            aspen_config: None,
+            now_ms: 1_770_000_100,
+        },
+        |key| {
+            (key == super::ENV_KILN_ASPEN_VCS_STORE_DIR)
+                .then(|| env_store.as_os_str().to_os_string())
+        },
+    )?;
+    assert_eq!(
+        provisioned_1.backend,
+        super::WorkspaceBackendKind::AspenCowCas
+    );
+    assert!(provisioned_1.zero_ssh_git_upload_pack);
+    assert_eq!(provisioned_1.aspen_store_dir, cas_root);
+    assert_eq!(provisioned_1.handle.materialized_file_count, 3);
+    assert_eq!(
+        provisioned_1.active_op_heads,
+        vec![provisioned_1.handle.base_op_head.clone()]
+    );
+    assert!(super::is_aspen_backed_workspace(&ws1));
+    assert_eq!(
+        super::detect_vcs(&ws1),
+        Some(kiln_ci_core::repository_catalog::LocalVcs::Jj)
+    );
+    assert_eq!(std::fs::read(ws1.join("src/lib.rs"))?, initial_lib);
+
+    // 2. Agent writes dirty files in workspace #1: modify, add nested file, delete obsolete file.
+    let modified_lib = b"pub const VERSION: u32 = 2;\npub const DISPATCHED: bool = true;\n";
+    let added_file = b"pub fn cow_fast() -> bool { true }\n";
+    std::fs::write(ws1.join("src/lib.rs"), modified_lib)?;
+    std::fs::create_dir_all(ws1.join("src/aspen"))?;
+    std::fs::write(ws1.join("src/aspen/dispatch.rs"), added_file)?;
+    std::fs::remove_file(ws1.join("docs/obsolete.md"))?;
+
+    // 3. Flush dirty agent workspace via dispatch entrypoint (auto-discovering store via
+    //    `.aspen-vcs/store_dir` marker with empty env and no explicit config!).
+    let flushed = super::flush_agent_workspace_with_env(
+        &super::FlushAgentWorkspaceRequest {
+            workspace_dir: ws1.clone(),
+            aspen_config: None,
+            now_ms: 1_770_000_200,
+        },
+        |_| None,
+    )?;
+    assert_eq!(flushed.backend, super::WorkspaceBackendKind::AspenCowCas);
+    assert!(flushed.zero_ssh_git_upload_pack);
+    assert_eq!(flushed.aspen_store_dir, cas_root);
+    assert_ne!(
+        flushed.receipt.new_tree_root,
+        provisioned_1.handle.base_tree_root
+    );
+    assert_ne!(
+        flushed.receipt.new_op_head,
+        provisioned_1.handle.base_op_head
+    );
+    super::validate_blake3_hex("new_tree_root", &flushed.receipt.new_tree_root)?;
+    super::validate_op_head_id(&flushed.receipt.new_op_head)?;
+    assert_eq!(
+        flushed.receipt.overlay.added_paths,
+        vec!["src/aspen/dispatch.rs".to_owned()]
+    );
+    assert_eq!(
+        flushed.receipt.overlay.modified_paths,
+        vec!["src/lib.rs".to_owned()]
+    );
+    assert_eq!(
+        flushed.receipt.overlay.deleted_paths,
+        vec!["docs/obsolete.md".to_owned()]
+    );
+    assert_eq!(flushed.receipt.overlay.blobs_written_to_cas, 2);
+
+    // 4. Provision agent workspace #2 directly from the flushed verifiable BLAKE3 tree root
+    //    using explicit `AspenVcsConfig` and assert byte-identical materialization!
+    let ws2 = tmp.path().join("agent-ws-2");
+    let provisioned_2 = super::provision_agent_workspace(&super::ProvisionAgentWorkspaceRequest {
+        repo_id: "onix-kiln".to_owned(),
+        workspace_id: "dispatch-ws-2".to_owned(),
+        agent_id: "worker-l6c-2".to_owned(),
+        workspace_dir: ws2.clone(),
+        source: super::AgentWorkspaceSource::TreeRoot {
+            tree_root: flushed.receipt.new_tree_root.clone(),
+            base_op_head: flushed.receipt.new_op_head.clone(),
+        },
+        source_repo_dir: None,
+        aspen_config: Some(super::AspenVcsConfig::new(&cas_root)?),
+        now_ms: 1_770_000_300,
+    })?;
+    assert_eq!(
+        provisioned_2.handle.base_tree_root,
+        flushed.receipt.new_tree_root
+    );
+    assert_eq!(
+        provisioned_2.handle.base_op_head,
+        flushed.receipt.new_op_head
+    );
+    assert_eq!(provisioned_2.handle.materialized_file_count, 3);
+    assert_eq!(std::fs::read(ws2.join("Cargo.toml"))?, cargo_toml);
+    assert_eq!(std::fs::read(ws2.join("src/lib.rs"))?, modified_lib);
+    assert_eq!(
+        std::fs::read(ws2.join("src/aspen/dispatch.rs"))?,
+        added_file
+    );
+    assert!(!ws2.join("docs/obsolete.md").exists());
+
+    // 5. Provision agent workspace #3 via `.aspen-vcs` marker discovery (`source_repo_dir = ws1`)
+    //    using `ActiveOpHead` with neither explicit config nor env var.
+    let ws3 = tmp.path().join("agent-ws-3");
+    let provisioned_3 = super::provision_agent_workspace_with_env(
+        &super::ProvisionAgentWorkspaceRequest {
+            repo_id: "onix-kiln".to_owned(),
+            workspace_id: "dispatch-ws-3".to_owned(),
+            agent_id: "worker-l6c-3".to_owned(),
+            workspace_dir: ws3.clone(),
+            source: super::AgentWorkspaceSource::ActiveOpHead,
+            source_repo_dir: Some(ws1),
+            aspen_config: None,
+            now_ms: 1_770_000_400,
+        },
+        |_| None,
+    )?;
+    assert_eq!(
+        provisioned_3.handle.base_tree_root,
+        flushed.receipt.new_tree_root
+    );
+    assert_eq!(std::fs::read(ws3.join("src/lib.rs"))?, modified_lib);
+    assert_eq!(
+        std::fs::read(ws3.join("src/aspen/dispatch.rs"))?,
+        added_file
+    );
+    assert!(!ws3.join("docs/obsolete.md").exists());
+    Ok(())
+}
+
+#[test]
+fn dispatch_fails_closed_when_aspen_backend_not_configured_or_path_invalid()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let ws = tmp.path().join("unconfigured-ws");
+
+    // 1. Neither explicit config, env var, nor marker -> BackendNotConfigured.
+    assert!(matches!(
+        super::provision_agent_workspace_with_env(
+            &super::ProvisionAgentWorkspaceRequest {
+                repo_id: "onix-kiln".to_owned(),
+                workspace_id: "ws-none".to_owned(),
+                agent_id: "agent".to_owned(),
+                workspace_dir: ws.clone(),
+                source: super::AgentWorkspaceSource::ActiveOpHead,
+                source_repo_dir: None,
+                aspen_config: None,
+                now_ms: 1,
+            },
+            |_| None,
+        ),
+        Err(super::WorkspaceDispatchError::BackendNotConfigured { .. })
+    ));
+
+    // 2. Parent-dir traversal in KILN_ASPEN_VCS_STORE_DIR -> InvalidPath.
+    assert!(matches!(
+        super::provision_agent_workspace_with_env(
+            &super::ProvisionAgentWorkspaceRequest {
+                repo_id: "onix-kiln".to_owned(),
+                workspace_id: "ws-bad".to_owned(),
+                agent_id: "agent".to_owned(),
+                workspace_dir: ws.clone(),
+                source: super::AgentWorkspaceSource::ActiveOpHead,
+                source_repo_dir: None,
+                aspen_config: None,
+                now_ms: 2,
+            },
+            |key| (key == super::ENV_KILN_ASPEN_VCS_STORE_DIR)
+                .then(|| std::ffi::OsString::from("/tmp/aspen/../escape")),
+        ),
+        Err(super::WorkspaceDispatchError::Aspen(
+            super::AspenVcsError::InvalidPath { .. }
+        ))
+    ));
+
+    // 3. Flushing a plain non-Aspen directory -> BackendNotConfigured.
+    std::fs::create_dir_all(&ws)?;
+    assert!(matches!(
+        super::flush_agent_workspace_with_env(
+            &super::FlushAgentWorkspaceRequest {
+                workspace_dir: ws,
+                aspen_config: None,
+                now_ms: 3,
+            },
+            |_| None,
+        ),
+        Err(super::WorkspaceDispatchError::BackendNotConfigured { .. })
+    ));
+    Ok(())
+}

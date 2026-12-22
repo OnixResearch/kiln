@@ -15,6 +15,8 @@ pub const DEFAULT_CH_IO_TIMEOUT: std::time::Duration = std::time::Duration::from
 pub const MAX_CH_RESPONSE_BYTES: usize = 64 * 1_024;
 /// Maximum configured Cloud Hypervisor machine endpoints per provider.
 pub const MAX_CH_ENDPOINTS: usize = 64;
+/// Maximum verified checkpoint receipts retained in the persistent provider ledger.
+pub const MAX_CHECKPOINT_LEDGER_ENTRIES: usize = 256;
 
 /// Configured Cloud Hypervisor runtime endpoint for one fleet machine.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -239,6 +241,11 @@ impl CloudHypervisorGuestMoveProvider {
         &mut self.raft_fence
     }
 
+    #[must_use]
+    pub fn lattice_reconnect(&self) -> Option<&super::lattice::LiveLatticeGuestReconnectAdapter> {
+        self.lattice_reconnect.as_ref()
+    }
+
     pub fn lattice_reconnect_mut(
         &mut self,
     ) -> Option<&mut super::lattice::LiveLatticeGuestReconnectAdapter> {
@@ -398,6 +405,12 @@ impl CloudHypervisorGuestMoveProvider {
             file_count,
             source_dir: snap_dir,
         };
+        if !self.checkpoints.contains_key(move_id)
+            && self.checkpoints.len() >= MAX_CHECKPOINT_LEDGER_ENTRIES
+            && let Some(evicted_key) = self.checkpoints.keys().next().cloned()
+        {
+            self.checkpoints.remove(&evicted_key);
+        }
         self.checkpoints
             .insert(plan.identity.as_str().to_owned(), receipt.clone());
         Ok(super::wire::ProviderStepReply::Confirmed(receipt))

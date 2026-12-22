@@ -491,4 +491,14 @@ pub struct Service {
     pub(in crate::gateway) rollout_loop_snapshot: std::sync::RwLock<RolloutLoopSnapshot>,
     pub(crate) schedule_adapter:
         crate::orchestrate::plane::cluster::schedule::AspenDurableScheduleAdapter,
+    /// Lazily initialized, service-scoped persistent live Cloud Hypervisor
+    /// guest-move provider holding durable Raft placement fence watermarks,
+    /// Lattice reconnect monotonic watermarks, and the verified checkpoint ledger.
+    pub(crate) live_guest_move_provider: std::sync::Mutex<
+        Option<
+            std::sync::Arc<
+                std::sync::Mutex<crate::orchestrate::migration::CloudHypervisorGuestMoveProvider>,
+            >,
+        >,
+    >,
 }

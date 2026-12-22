@@ -560,3 +560,301 @@ fn tampered_coding_agent_handoff_aborts_before_restore_and_rolls_back_source() -
     );
     Ok(())
 }
+
+fn seed_running_guest_session(
+    service: &kiln_fleet::api::Service,
+    source_host: &str,
+    now_ms: u64,
+) -> Result<(kiln_fleet_core::FleetSession, kiln_implementer::Implementer), String> {
+    let mut store = service.store.open_coordinator()?;
+    let work = kiln_impl_core::ImplementationWork {
+        schema: kiln_impl_core::IMPLEMENTATION_WORK_SCHEMA.to_owned(),
+        revision: 1,
+        actor: "operator".to_owned(),
+        repository: "onixresearch/kiln".to_owned(),
+        project: "kiln".to_owned(),
+        base: Some(
+            kiln_types::ExternalRef::new("git", "commit", &"1".repeat(40))
+                .map_err(|error| format!("{error:?}"))?,
+        ),
+        title: "Persistent live guest move test".to_owned(),
+        requested_outcome: "implement".to_owned(),
+        acceptance: vec![kiln_impl_core::AcceptanceObligation {
+            id: "accepted".to_owned(),
+            statement: "verified".to_owned(),
+        }],
+        dependencies: Vec::new(),
+        permitted_paths: vec!["crates".to_owned()],
+        permitted_effects: std::collections::BTreeSet::from([
+            "write_source".to_owned(),
+            kiln_impl_core::INTERACTIVE_AGENT_EFFECT.to_owned(),
+        ]),
+        verification_profile: crate::fixture::id('9')?,
+        budget: kiln_impl_core::WorkBudget {
+            attempts: 2,
+            minutes_per_attempt: 60,
+        },
+        terminal_policy: kiln_impl_core::TerminalPolicy::VerifiedPullRequest,
+        priority: 1,
+        aliases: vec![kiln_impl_core::SourceRef {
+            kind: kiln_impl_core::WorkSourceKind::GitHubIssue,
+            source: kiln_types::ExternalRef::new("github", "issue", "onixresearch/kiln#777")
+                .map_err(|error| format!("{error:?}"))?,
+            native_id: "onixresearch/kiln#777".to_owned(),
+            version: crate::fixture::id('2')?,
+        }],
+    };
+    store.admit(&work, None)?;
+    let attempt = store
+        .claim_next(now_ms, kiln_impl_core::DEFAULT_LEASE_MS)?
+        .ok_or_else(|| "work not claimed".to_owned())?;
+    let session = store.fleet_bind_session(
+        kiln_fleet_core::Placement {
+            attempt: attempt.identity.clone(),
+            fence: attempt.fence,
+            work: attempt.work_identity.clone(),
+            work_revision: attempt.work_revision,
+            machine: source_host.to_owned(),
+            kind: "omp".to_owned(),
+        },
+        now_ms,
+    )?;
+    store.fleet_observe(
+        &session.identity,
+        kiln_fleet_core::Observation::Started {
+            agent_name: "kiln-omp-live".to_owned(),
+            workspace: kiln_fleet_core::SessionWorkspace::new(
+                "kiln-live-1",
+                "pane-live-1",
+                "/srv/worktrees/live-guest",
+                "kiln/live-guest",
+                &"a".repeat(40),
+            )
+            .map_err(|error| format!("{error:?}"))?,
+        },
+        now_ms,
+    )?;
+    store.fleet_observe(
+        &session.identity,
+        kiln_fleet_core::Observation::Prompted,
+        now_ms,
+    )?;
+    store.fleet_observe(
+        &session.identity,
+        kiln_fleet_core::Observation::Status {
+            status: kiln_fleet_core::AgentStatus::Working,
+        },
+        now_ms,
+    )?;
+    Ok((session, store))
+}
+
+#[test]
+fn service_persists_live_provider_raft_fence_lattice_watermark_and_checkpoint_ledger_across_calls()
+-> Result<(), String> {
+    let pair = crate::fixture::setup_live_pair("persist", crate::mockch::RestoreMode::Succeed)?;
+    let configured_service = make_configured_active_move_service(
+        pair._dir.path(),
+        &pair.src_server.socket_path,
+        &pair.dst_server.socket_path,
+        &pair.src_snap,
+        &pair.dst_snap,
+        &pair.lattice_server.endpoint_url(),
+    )?;
+
+    let (session, mut store) = seed_running_guest_session(&configured_service, "src-host", 90_000)?;
+    let provider_before = configured_service
+        .live_guest_move_provider()?
+        .ok_or_else(|| "expected configured service to initialize live provider".to_owned())?;
+
+    // Call 1: preview -> submit against `configured_service` (no custom provider injection).
+    let req_first = kiln_fleet_core::guest_move::GuestMoveRequest {
+        attempt: session.attempt.clone(),
+        session: session.identity.clone(),
+        fence: session.fence,
+        placement_version: 4,
+        destination: "dst-host".into(),
+    };
+    let plan_first = kiln_fleet::guest_move::preview_guest_move(
+        &configured_service,
+        &mut store,
+        req_first.clone(),
+        90_001,
+    )?;
+    let status_first = kiln_fleet::guest_move::submit_guest_move(
+        &configured_service,
+        &mut store,
+        crate::fixture::make_submit(&plan_first, &req_first),
+        90_002,
+    )?;
+    assert_eq!(
+        status_first.outcome,
+        kiln_fleet_core::guest_move::GuestMoveOutcome::Completed,
+        "first live move should complete: {status_first:#?}"
+    );
+    assert!(status_first.source_retired);
+
+    // `guest_move_overview` must observe the persisted move and advanced Raft commit index.
+    let overview = kiln_fleet::guest_move::guest_move_overview(&configured_service)?;
+    assert!(overview.available);
+    assert_eq!(overview.moves.len(), 1);
+    let raft_prereq = overview
+        .prerequisites
+        .iter()
+        .find(|p| p.id == "fence-guest-placement-ownership")
+        .ok_or_else(|| "missing Raft prerequisite".to_owned())?;
+    assert!(raft_prereq.satisfied);
+    assert!(
+        raft_prereq.detail.contains("commit_index="),
+        "expected live Raft commit_index in overview detail, got: {}",
+        raft_prereq.detail
+    );
+
+    // Inspect the exact same `Arc` persistent provider on `Service`:
+    // Raft fence watermark, Lattice reconnect watermark, and checkpoint receipt MUST persist!
+    let provider_after = configured_service
+        .live_guest_move_provider()?
+        .ok_or_else(|| "expected persistent live provider".to_owned())?;
+    assert!(
+        std::sync::Arc::ptr_eq(&provider_before, &provider_after),
+        "Service must reuse the exact same Arc persistent live guest-move provider"
+    );
+    {
+        let guard = provider_after
+            .lock()
+            .map_err(|_| "live provider lock poisoned".to_owned())?;
+        assert!(guard.raft_fence().current_commit_index() >= 2);
+        assert_eq!(
+            guard
+                .raft_fence()
+                .committed_watermark(&session.attempt, &session.identity),
+            Some((5, session.fence))
+        );
+        let lattice = guard
+            .lattice_reconnect()
+            .ok_or_else(|| "missing persistent Lattice reconnect adapter".to_owned())?;
+        assert_eq!(
+            lattice.committed_watermark(&session.attempt, &session.identity),
+            Some((5, session.fence))
+        );
+        let receipt = guard
+            .last_checkpoint_receipt(&plan_first.identity)
+            .ok_or_else(|| "missing persisted checkpoint receipt after first move".to_owned())?;
+        assert_eq!(receipt.move_id, plan_first.identity);
+        assert!(receipt.file_count >= 3);
+    }
+
+    let dst_paths_after_first = pair.dst_server.paths()?;
+    let lattice_count_after_first = pair.lattice_server.recorded_handoffs()?.len();
+    assert_eq!(lattice_count_after_first, 1);
+
+    // Call 2: sequential API call against the SAME `Service` with a stale epoch
+    // (`placement_version = 3` -> `target_placement_version = 4 <= committed 5`).
+    // MUST be rejected fail-closed by the persistent Raft fence BEFORE destination restore!
+    let req_stale = kiln_fleet_core::guest_move::GuestMoveRequest {
+        attempt: session.attempt.clone(),
+        session: session.identity.clone(),
+        fence: session.fence,
+        placement_version: 3,
+        destination: "dst-host".into(),
+    };
+    let plan_stale = kiln_fleet::guest_move::preview_guest_move(
+        &configured_service,
+        &mut store,
+        req_stale.clone(),
+        90_010,
+    )?;
+    assert_ne!(plan_stale.identity, plan_first.identity);
+    let status_stale = kiln_fleet::guest_move::submit_guest_move(
+        &configured_service,
+        &mut store,
+        crate::fixture::make_submit(&plan_stale, &req_stale),
+        90_011,
+    )?;
+    assert_eq!(
+        status_stale.outcome,
+        kiln_fleet_core::guest_move::GuestMoveOutcome::Aborted,
+        "stale second move must abort fail-closed: {status_stale:#?}"
+    );
+    assert!(!status_stale.source_retired);
+
+    let restore_idx =
+        usize::try_from(kiln_fleet_core::guest_move::GuestMoveStepKind::Restore.index())
+            .map_err(|_| "restore step index overflow".to_owned())?;
+    let restore_step = status_stale
+        .steps
+        .get(restore_idx)
+        .ok_or_else(|| "missing restore step in stale move".to_owned())?;
+    assert_eq!(
+        restore_step.status,
+        kiln_fleet_core::guest_move::GuestMoveStepStatus::Failed
+    );
+    let restore_diag = restore_step
+        .diagnostic
+        .as_deref()
+        .ok_or_else(|| "missing stale fence diagnostic".to_owned())?;
+    assert!(
+        restore_diag.contains("guest_move_stale_fence"),
+        "expected guest_move_stale_fence diagnostic, got: {restore_diag}"
+    );
+
+    // Destination VMM and Lattice server must NOT receive any calls for the stale move.
+    assert_eq!(
+        pair.dst_server.paths()?,
+        dst_paths_after_first,
+        "persistent Raft fence must block destination vm.restore on stale second call"
+    );
+    assert_eq!(
+        pair.lattice_server.recorded_handoffs()?.len(),
+        lattice_count_after_first,
+        "persistent Raft fence must block Lattice handoff on stale second call"
+    );
+    assert_eq!(
+        pair.src_server.paths()?.last(),
+        Some(&("PUT".to_owned(), "/api/v1/vm.resume".to_owned())),
+        "stale move aborted before restore must cleanly roll back source with vm.resume"
+    );
+
+    // Also verify the persistent Lattice adapter itself fails closed locally on stale watermark
+    // without issuing any network traffic to `pair.lattice_server`.
+    {
+        let mut guard = provider_after
+            .lock()
+            .map_err(|_| "live provider lock poisoned".to_owned())?;
+        let lattice = guard
+            .lattice_reconnect_mut()
+            .ok_or_else(|| "missing persistent Lattice reconnect adapter".to_owned())?;
+        let stale_grant = kiln_fleet_core::guest_move::DestinationPlacementGrant {
+            plan: plan_stale.identity.clone(),
+            attempt: session.attempt.clone(),
+            session: session.identity.clone(),
+            fence: session.fence,
+            source_host: "src-host".into(),
+            source_placement_version: 3,
+            destination_host: "dst-host".into(),
+            destination_placement_version: 4,
+            grant_id: crate::fixture::id('7')?,
+            source_resources_fenced: crate::fixture::id('8')?,
+        };
+        let reply = lattice.handoff(&plan_stale, &stale_grant, None, None)?;
+        match reply {
+            kiln_fleet::guest_move::ProviderStepReply::Failed { cause } => {
+                assert!(
+                    cause.contains("guest_move_stale_fence"),
+                    "expected local Lattice watermark rejection, got: {cause}"
+                );
+            }
+            other => {
+                return Err(format!(
+                    "expected persistent Lattice watermark to reject stale handoff fail-closed, got: {other:?}"
+                ));
+            }
+        }
+    }
+    assert_eq!(
+        pair.lattice_server.recorded_handoffs()?.len(),
+        lattice_count_after_first,
+        "local persistent Lattice watermark must fail closed before any HTTP request"
+    );
+    Ok(())
+}

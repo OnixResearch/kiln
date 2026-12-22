@@ -7,6 +7,7 @@
 //! explicitly with `health: "unavailable"` and a clear diagnostic.
 
 pub mod aspen_vcs;
+pub mod dispatch;
 mod extract;
 mod locate;
 mod probe;
@@ -25,6 +26,13 @@ pub use self::aspen_vcs::{
     MAX_ASPEN_TREE_ENTRIES, SharedJjOpHead, compute_jj_op_head_id, inspect_aspen_workspace,
     is_aspen_backed_workspace, validate_blake3_hex, validate_identifier, validate_op_head_id,
     validate_relative_path,
+};
+pub use self::dispatch::{
+    ASPEN_VCS_STORE_DIR_MARKER, AgentWorkspaceSource, AspenVcsConfig, ENV_KILN_ASPEN_VCS_STORE_DIR,
+    FlushAgentWorkspaceRequest, FlushedAgentWorkspace, ProvisionAgentWorkspaceRequest,
+    ProvisionedAgentWorkspace, WorkspaceBackendKind, WorkspaceDispatchError, flush_agent_workspace,
+    flush_agent_workspace_with_env, provision_agent_workspace, provision_agent_workspace_with_env,
+    resolve_aspen_vcs_config, resolve_aspen_vcs_config_with_env,
 };
 pub use self::extract::{
     is_commit_hex, parse_git_ahead_behind, parse_git_config_remotes, parse_git_head_file,
