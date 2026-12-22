@@ -1,0 +1,312 @@
+{
+  "schema": "kiln.mantlepkgs-catalog-lock.v1",
+  "nixpkgs_reference": "github:NixOS/nixpkgs/b7c2ada94fe99c15b0dbcf4d11fd7850b957a436",
+  "nixpkgs_revision": "b7c2ada94fe99c15b0dbcf4d11fd7850b957a436",
+  "nixpkgs_lock_digest_blake3": "be0c8281f768d0f07c2670484475dd3ea2f4f2f8c69eabde386685fe6bc5f382",
+  "target_store_prefix": "/mantle/store",
+  "conversion_mode": "recompute-blake3-v1",
+  "source_policy_mode": "source-bundle-required-v1",
+  "translation_policy_path": "mantlepkgs/policy/translation.json",
+  "translation_policy_blake3": "18eaa36031cfa19529089febc9439dc4c540f27f279be21b5d8f10fef618e415",
+  "execution_profile_path": "mantlepkgs/policy/execution-profile.json",
+  "execution_profile_blake3": "054ec6754f08d60088cf3388f43295ad37621e5115e979f702a2a5c5d0eefcb8",
+  "cohorts": [
+    {
+      "cohort": "kiln-core",
+      "manifest_path": "mantlepkgs/kiln-core.manifest.ncl",
+      "manifest_digest_blake3": "dc08d1442a3cd3d69fab8fbdbee5e0bb3e2f73ec84efec84e990bd1b5e4546bd",
+      "catalog_identity_blake3": "649d3aef92d9a9415f738aff494476d1a93a63ca0f2b21c761af4eb6b7fc4403",
+      "plan_identity_blake3": "eb11d7748fe319620842e598405c30e0760b18d39801cc66b1cc5c240c0f5f11",
+      "producer_receipt_digest_blake3": "6a786d767b24b04c93aef8d594b0a74a72d4777b9789806002d15ddd5f3f1c4c",
+      "generation_directory": "mantlepkgs/generations/kiln-core",
+      "shared_node_count": 644,
+      "source_requirement_count": 308,
+      "packages": [
+        {
+          "name": "coreutils",
+          "attribute": "coreutils",
+          "system": "x86_64-linux",
+          "aliases": [
+            "kiln-coreutils"
+          ],
+          "status": "buildable",
+          "root_node_id": "nix:wpdcwb9xd1gy3lhr514q4xzpy7s188v8-coreutils-9.11.drv",
+          "graph_digest_blake3": "0d525eca66cc1e1f12885e7ab6110788e6fcb0e4b8e92de5f785d7d72f68baa2",
+          "index_digest_blake3": "01d3db041a9cf0e859d101b3edd0b6e4cb447a9a0e4c176332d822fa8e81134d",
+          "blocker_codes": []
+        },
+        {
+          "name": "jq",
+          "attribute": "jq",
+          "system": "x86_64-linux",
+          "aliases": [
+            "kiln-jq"
+          ],
+          "status": "buildable",
+          "root_node_id": "nix:cqww7dqvv2ch7dvx8n36qsiq5djc5rbr-jq-1.8.2.drv",
+          "graph_digest_blake3": "99b1318a7d5c1a56c15c095b8852c38efc6ba36e13af8775a34a470e6aec27ec",
+          "index_digest_blake3": "dfc090446462776b9677b71671e78d81d297ba846a91c3445ca36768ab6c68c4",
+          "blocker_codes": []
+        },
+        {
+          "name": "openssl",
+          "attribute": "openssl",
+          "system": "x86_64-linux",
+          "aliases": [
+            "kiln-openssl"
+          ],
+          "status": "buildable",
+          "root_node_id": "nix:6mxvqwm1c8ccqy0vv1vwbhy5d14p34w5-openssl-3.6.3.drv",
+          "graph_digest_blake3": "ce78108dbc90718a4599c44e6ea26c67d2616040b1d6d657656cb4161c6d1c06",
+          "index_digest_blake3": "2af52de88ace32f14ba062ebedcfd3f8ebc6aaab39fc687b1c2e71974bf6d763",
+          "blocker_codes": []
+        },
+        {
+          "name": "pkg-config",
+          "attribute": "pkg-config",
+          "system": "x86_64-linux",
+          "aliases": [
+            "kiln-pkg-config"
+          ],
+          "status": "buildable",
+          "root_node_id": "nix:j2smdi6j3kavp66f90zkgq7qdhzhdmyq-pkg-config-wrapper-0.29.2.drv",
+          "graph_digest_blake3": "3e4f09276b4bf289fea3c0bffee08d4ac5a21ec99a706bc425e0659e9127bd33",
+          "index_digest_blake3": "4c02bf0cd55cf1b6e1e5ad2b8679d1ad6680bb9906e210b29ed156402c94b7c5",
+          "blocker_codes": []
+        },
+        {
+          "name": "zlib",
+          "attribute": "zlib",
+          "system": "x86_64-linux",
+          "aliases": [
+            "kiln-zlib"
+          ],
+          "status": "buildable",
+          "root_node_id": "nix:gwxr8k7z6lvjwj5ckqq70gsnijw8ima2-zlib-1.3.2.drv",
+          "graph_digest_blake3": "723fe76a286fda652c5309c7442cd82d35ffd1554d751914ec8a1b08cd827560",
+          "index_digest_blake3": "3adbb2f60c6d5209d8bbe93ad74863287ffa6a122776cc35e75123803e89db11",
+          "blocker_codes": []
+        }
+      ]
+    },
+    {
+      "cohort": "kiln-dev",
+      "manifest_path": "mantlepkgs/kiln-dev.manifest.ncl",
+      "manifest_digest_blake3": "f603e6d0e6141a383f3a34706b9b4bc81f387a10c58785c33d0d98e4accde7ad",
+      "catalog_identity_blake3": null,
+      "plan_identity_blake3": null,
+      "producer_receipt_digest_blake3": null,
+      "generation_directory": "mantlepkgs/generations/kiln-dev",
+      "shared_node_count": 0,
+      "source_requirement_count": 0,
+      "packages": [
+        {
+          "name": "b3sum",
+          "attribute": "b3sum",
+          "system": "x86_64-linux",
+          "aliases": [
+            "kiln-b3sum"
+          ],
+          "status": "pending-producer",
+          "root_node_id": null,
+          "graph_digest_blake3": null,
+          "index_digest_blake3": null,
+          "blocker_codes": []
+        },
+        {
+          "name": "bubblewrap",
+          "attribute": "bubblewrap",
+          "system": "x86_64-linux",
+          "aliases": [
+            "kiln-bwrap"
+          ],
+          "status": "blocked",
+          "root_node_id": null,
+          "graph_digest_blake3": null,
+          "index_digest_blake3": null,
+          "blocker_codes": [
+            "fixed-output-seed-binding-failed"
+          ]
+        },
+        {
+          "name": "cmake",
+          "attribute": "cmake",
+          "system": "x86_64-linux",
+          "aliases": [
+            "kiln-cmake"
+          ],
+          "status": "pending-producer",
+          "root_node_id": null,
+          "graph_digest_blake3": null,
+          "index_digest_blake3": null,
+          "blocker_codes": []
+        },
+        {
+          "name": "coreutils",
+          "attribute": "coreutils",
+          "system": "x86_64-linux",
+          "aliases": [
+            "kiln-coreutils"
+          ],
+          "status": "buildable",
+          "root_node_id": "nix:wpdcwb9xd1gy3lhr514q4xzpy7s188v8-coreutils-9.11.drv",
+          "graph_digest_blake3": "0d525eca66cc1e1f12885e7ab6110788e6fcb0e4b8e92de5f785d7d72f68baa2",
+          "index_digest_blake3": "01d3db041a9cf0e859d101b3edd0b6e4cb447a9a0e4c176332d822fa8e81134d",
+          "blocker_codes": []
+        },
+        {
+          "name": "fuse3",
+          "attribute": "fuse3",
+          "system": "x86_64-linux",
+          "aliases": [
+            "kiln-fuse3"
+          ],
+          "status": "pending-producer",
+          "root_node_id": null,
+          "graph_digest_blake3": null,
+          "index_digest_blake3": null,
+          "blocker_codes": []
+        },
+        {
+          "name": "git",
+          "attribute": "git",
+          "system": "x86_64-linux",
+          "aliases": [
+            "kiln-git"
+          ],
+          "status": "pending-producer",
+          "root_node_id": null,
+          "graph_digest_blake3": null,
+          "index_digest_blake3": null,
+          "blocker_codes": []
+        },
+        {
+          "name": "jq",
+          "attribute": "jq",
+          "system": "x86_64-linux",
+          "aliases": [
+            "kiln-jq"
+          ],
+          "status": "buildable",
+          "root_node_id": "nix:cqww7dqvv2ch7dvx8n36qsiq5djc5rbr-jq-1.8.2.drv",
+          "graph_digest_blake3": "99b1318a7d5c1a56c15c095b8852c38efc6ba36e13af8775a34a470e6aec27ec",
+          "index_digest_blake3": "dfc090446462776b9677b71671e78d81d297ba846a91c3445ca36768ab6c68c4",
+          "blocker_codes": []
+        },
+        {
+          "name": "nickel",
+          "attribute": "nickel",
+          "system": "x86_64-linux",
+          "aliases": [
+            "kiln-nickel"
+          ],
+          "status": "pending-producer",
+          "root_node_id": null,
+          "graph_digest_blake3": null,
+          "index_digest_blake3": null,
+          "blocker_codes": []
+        },
+        {
+          "name": "nixfmt",
+          "attribute": "nixfmt",
+          "system": "x86_64-linux",
+          "aliases": [
+            "kiln-nixfmt"
+          ],
+          "status": "pending-producer",
+          "root_node_id": null,
+          "graph_digest_blake3": null,
+          "index_digest_blake3": null,
+          "blocker_codes": []
+        },
+        {
+          "name": "nushell",
+          "attribute": "nushell",
+          "system": "x86_64-linux",
+          "aliases": [
+            "kiln-nushell"
+          ],
+          "status": "pending-producer",
+          "root_node_id": null,
+          "graph_digest_blake3": null,
+          "index_digest_blake3": null,
+          "blocker_codes": []
+        },
+        {
+          "name": "openssh",
+          "attribute": "openssh",
+          "system": "x86_64-linux",
+          "aliases": [
+            "kiln-openssh"
+          ],
+          "status": "pending-producer",
+          "root_node_id": null,
+          "graph_digest_blake3": null,
+          "index_digest_blake3": null,
+          "blocker_codes": []
+        },
+        {
+          "name": "openssl",
+          "attribute": "openssl",
+          "system": "x86_64-linux",
+          "aliases": [
+            "kiln-openssl"
+          ],
+          "status": "buildable",
+          "root_node_id": "nix:6mxvqwm1c8ccqy0vv1vwbhy5d14p34w5-openssl-3.6.3.drv",
+          "graph_digest_blake3": "ce78108dbc90718a4599c44e6ea26c67d2616040b1d6d657656cb4161c6d1c06",
+          "index_digest_blake3": "2af52de88ace32f14ba062ebedcfd3f8ebc6aaab39fc687b1c2e71974bf6d763",
+          "blocker_codes": []
+        },
+        {
+          "name": "pkg-config",
+          "attribute": "pkg-config",
+          "system": "x86_64-linux",
+          "aliases": [
+            "kiln-pkg-config"
+          ],
+          "status": "buildable",
+          "root_node_id": "nix:j2smdi6j3kavp66f90zkgq7qdhzhdmyq-pkg-config-wrapper-0.29.2.drv",
+          "graph_digest_blake3": "3e4f09276b4bf289fea3c0bffee08d4ac5a21ec99a706bc425e0659e9127bd33",
+          "index_digest_blake3": "4c02bf0cd55cf1b6e1e5ad2b8679d1ad6680bb9906e210b29ed156402c94b7c5",
+          "blocker_codes": []
+        },
+        {
+          "name": "watchexec",
+          "attribute": "watchexec",
+          "system": "x86_64-linux",
+          "aliases": [
+            "kiln-watchexec"
+          ],
+          "status": "pending-producer",
+          "root_node_id": null,
+          "graph_digest_blake3": null,
+          "index_digest_blake3": null,
+          "blocker_codes": []
+        },
+        {
+          "name": "zlib",
+          "attribute": "zlib",
+          "system": "x86_64-linux",
+          "aliases": [
+            "kiln-zlib"
+          ],
+          "status": "buildable",
+          "root_node_id": "nix:gwxr8k7z6lvjwj5ckqq70gsnijw8ima2-zlib-1.3.2.drv",
+          "graph_digest_blake3": "723fe76a286fda652c5309c7442cd82d35ffd1554d751914ec8a1b08cd827560",
+          "index_digest_blake3": "3adbb2f60c6d5209d8bbe93ad74863287ffa6a122776cc35e75123803e89db11",
+          "blocker_codes": []
+        }
+      ]
+    }
+  ],
+  "non_claims": [
+    "not-nix-source-translation",
+    "not-nix-evaluator-parity",
+    "not-full-nixpkgs-coverage",
+    "not-package-correctness",
+    "not-reproducibility",
+    "not-bootstrap-parity",
+    "not-release-eligibility"
+  ]
+}

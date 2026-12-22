@@ -1,6 +1,7 @@
 use std::fmt;
 use std::path::{Component, Path};
 
+use kiln_types::is_valid_lowercase_blake3_hex;
 use serde::{Deserialize, Serialize};
 
 /// Canonical schema identifier for Nix-free OnixOS Mantle worker specs.
@@ -24,6 +25,15 @@ const NIX_STORE_PREFIX: &str = "/nix/store";
 /// Maximum permitted byte length for a Kiln claim identifier.
 const MAX_CLAIM_ID_BYTES: usize = 128;
 
+/// Bound Mantlepkgs catalog generation reference carried by a Nix-free OnixOS worker.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerMantlepkgsCatalogRef {
+    pub catalog_identity_blake3: String,
+    pub generation_dir: String,
+    pub target_store_prefix: String,
+}
+
 /// Pure FCIS worker specification binding an active `kiln-fleet` claim fence
 /// to the Nix-free OnixOS Mantle execution bridge.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -37,6 +47,8 @@ pub struct OnixosMantleWorkerSpec {
     pub mantle_rust_cache_socket: String,
     pub cas_peers_file: String,
     pub nix_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mantlepkgs_catalog: Option<WorkerMantlepkgsCatalogRef>,
 }
 
 impl OnixosMantleWorkerSpec {
@@ -52,7 +64,23 @@ impl OnixosMantleWorkerSpec {
             mantle_rust_cache_socket: DEFAULT_MANTLE_RUST_CACHE_SOCKET.to_string(),
             cas_peers_file: DEFAULT_CAS_PEERS_FILE.to_string(),
             nix_required: false,
+            mantlepkgs_catalog: None,
         }
+    }
+
+    /// Attach a verified Mantlepkgs catalog generation to this Nix-free worker spec.
+    #[must_use]
+    pub fn with_mantlepkgs_catalog(
+        mut self,
+        catalog_identity_blake3: impl Into<String>,
+        generation_dir: impl Into<String>,
+    ) -> Self {
+        self.mantlepkgs_catalog = Some(WorkerMantlepkgsCatalogRef {
+            catalog_identity_blake3: catalog_identity_blake3.into(),
+            generation_dir: generation_dir.into(),
+            target_store_prefix: DEFAULT_MANTLE_STORE_ROOT.to_string(),
+        });
+        self
     }
 
     /// Validate this worker spec against an explicit clock timestamp (`now_ms`).
@@ -93,13 +121,22 @@ pub enum MantleWorkerSpecError {
     InvalidCasPeersFile {
         path: String,
     },
+    InvalidMantlepkgsCatalogDigest {
+        digest: String,
+    },
+    InvalidMantlepkgsGenerationDir {
+        path: String,
+    },
 }
 
 impl fmt::Display for MantleWorkerSpecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidSchema { expected, actual } => {
-                write!(f, "invalid mantle worker spec schema: expected {expected}, got {actual}")
+                write!(
+                    f,
+                    "invalid mantle worker spec schema: expected {expected}, got {actual}"
+                )
             }
             Self::InvalidClaimId { claim_id } => {
                 write!(f, "invalid claim_id: {claim_id:?}")
@@ -134,6 +171,15 @@ impl fmt::Display for MantleWorkerSpecError {
             Self::InvalidCasPeersFile { path } => {
                 write!(f, "invalid cas_peers_file path: {path}")
             }
+            Self::InvalidMantlepkgsCatalogDigest { digest } => {
+                write!(
+                    f,
+                    "invalid 64-hex lowercase BLAKE3 mantlepkgs catalog digest: {digest}"
+                )
+            }
+            Self::InvalidMantlepkgsGenerationDir { path } => {
+                write!(f, "invalid mantlepkgs generation_dir path: {path}")
+            }
         }
     }
 }
@@ -167,13 +213,52 @@ pub fn validate_worker_spec(
     validate_mantle_store_root(&spec.mantle_store_root)?;
     validate_cache_socket_path(&spec.mantle_rust_cache_socket)?;
     validate_cas_peers_file(&spec.cas_peers_file)?;
+    if let Some(catalog) = &spec.mantlepkgs_catalog {
+        validate_mantlepkgs_catalog_ref(catalog)?;
+    }
+    Ok(())
+}
+
+fn validate_mantlepkgs_catalog_ref(
+    catalog: &WorkerMantlepkgsCatalogRef,
+) -> Result<(), MantleWorkerSpecError> {
+    if !is_valid_lowercase_blake3_hex(&catalog.catalog_identity_blake3) {
+        return Err(MantleWorkerSpecError::InvalidMantlepkgsCatalogDigest {
+            digest: catalog.catalog_identity_blake3.clone(),
+        });
+    }
+    if catalog.target_store_prefix.starts_with(NIX_STORE_PREFIX) {
+        return Err(MantleWorkerSpecError::NixStoreRootRejected {
+            path: catalog.target_store_prefix.clone(),
+        });
+    }
+    if catalog.target_store_prefix != DEFAULT_MANTLE_STORE_ROOT {
+        return Err(MantleWorkerSpecError::InvalidMantleStoreRoot {
+            path: catalog.target_store_prefix.clone(),
+        });
+    }
+    if has_traversal_or_nul(&catalog.generation_dir) {
+        return Err(MantleWorkerSpecError::PathTraversalRejected {
+            field: "mantlepkgs_catalog.generation_dir",
+            path: catalog.generation_dir.clone(),
+        });
+    }
+    if catalog.generation_dir.starts_with(NIX_STORE_PREFIX)
+        || !Path::new(&catalog.generation_dir).is_absolute()
+    {
+        return Err(MantleWorkerSpecError::InvalidMantlepkgsGenerationDir {
+            path: catalog.generation_dir.clone(),
+        });
+    }
     Ok(())
 }
 
 fn validate_claim_id(claim_id: &str) -> Result<(), MantleWorkerSpecError> {
     if claim_id.is_empty()
         || claim_id.len() > MAX_CLAIM_ID_BYTES
-        || claim_id.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        || claim_id
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
     {
         return Err(MantleWorkerSpecError::InvalidClaimId {
             claim_id: claim_id.to_string(),
@@ -366,9 +451,9 @@ pub fn parse_boot_audit_args(args: &[String]) -> Result<BootAuditArgs, String> {
                 }
             }
             "--now-ms" => {
-                let raw = iter
-                    .next()
-                    .ok_or_else(|| "boot-audit: --now-ms requires an integer timestamp".to_string())?;
+                let raw = iter.next().ok_or_else(|| {
+                    "boot-audit: --now-ms requires an integer timestamp".to_string()
+                })?;
                 let parsed = raw
                     .parse::<u64>()
                     .map_err(|_| format!("boot-audit: invalid --now-ms value: {raw}"))?;
@@ -469,7 +554,10 @@ mod tests {
         let spec = OnixosMantleWorkerSpec::nix_free("claim-4125", 4125, SAMPLE_EXPIRES_MS);
         assert!(!spec.nix_required);
         assert_eq!(spec.mantle_store_root, DEFAULT_MANTLE_STORE_ROOT);
-        assert_eq!(spec.mantle_rust_cache_socket, DEFAULT_MANTLE_RUST_CACHE_SOCKET);
+        assert_eq!(
+            spec.mantle_rust_cache_socket,
+            DEFAULT_MANTLE_RUST_CACHE_SOCKET
+        );
         assert_eq!(spec.cas_peers_file, DEFAULT_CAS_PEERS_FILE);
         assert_eq!(spec.validate(SAMPLE_NOW_MS), Ok(()));
     }
@@ -559,8 +647,7 @@ mod tests {
             })
         );
 
-        let mut non_sock =
-            OnixosMantleWorkerSpec::nix_free("claim-4125", 4125, SAMPLE_EXPIRES_MS);
+        let mut non_sock = OnixosMantleWorkerSpec::nix_free("claim-4125", 4125, SAMPLE_EXPIRES_MS);
         non_sock.mantle_rust_cache_socket = "/run/mantle-rust-cache/daemon.pid".to_string();
         assert_eq!(
             validate_worker_spec(&non_sock, SAMPLE_NOW_MS),
@@ -569,8 +656,7 @@ mod tests {
             })
         );
 
-        let mut bad_peers =
-            OnixosMantleWorkerSpec::nix_free("claim-4125", 4125, SAMPLE_EXPIRES_MS);
+        let mut bad_peers = OnixosMantleWorkerSpec::nix_free("claim-4125", 4125, SAMPLE_EXPIRES_MS);
         bad_peers.cas_peers_file = "/etc/kiln/../shadow.json".to_string();
         assert_eq!(
             validate_worker_spec(&bad_peers, SAMPLE_NOW_MS),
@@ -684,5 +770,43 @@ mod tests {
             "--bogus".to_string(),
         ];
         assert!(parse_boot_audit_args(&unknown).is_err());
+    }
+
+    #[test]
+    fn worker_spec_validates_mantlepkgs_catalog_binding_and_rejects_nix_paths() {
+        let valid_digest = "6278071b597671dff9568a63588774eb6c588a16832eb0fef78c43b8c6f6d5f7";
+        let spec = OnixosMantleWorkerSpec::nix_free("claim-mp-1", 4, SAMPLE_EXPIRES_MS)
+            .with_mantlepkgs_catalog(
+                valid_digest,
+                "/var/lib/kiln-mantle/mantlepkgs/generations/kiln-core/6278071b597671dff9568a63588774eb6c588a16832eb0fef78c43b8c6f6d5f7",
+            );
+        assert_eq!(spec.validate(SAMPLE_NOW_MS), Ok(()));
+
+        let mut bad_prefix = spec.clone();
+        if let Some(cat) = &mut bad_prefix.mantlepkgs_catalog {
+            cat.target_store_prefix = "/nix/store".to_string();
+        }
+        assert!(matches!(
+            bad_prefix.validate(SAMPLE_NOW_MS),
+            Err(MantleWorkerSpecError::NixStoreRootRejected { .. })
+        ));
+
+        let mut bad_digest = spec.clone();
+        if let Some(cat) = &mut bad_digest.mantlepkgs_catalog {
+            cat.catalog_identity_blake3 = "not-blake3".to_string();
+        }
+        assert!(matches!(
+            bad_digest.validate(SAMPLE_NOW_MS),
+            Err(MantleWorkerSpecError::InvalidMantlepkgsCatalogDigest { .. })
+        ));
+
+        let mut bad_gen = spec;
+        if let Some(cat) = &mut bad_gen.mantlepkgs_catalog {
+            cat.generation_dir = "/var/lib/kiln/../escape".to_string();
+        }
+        assert!(matches!(
+            bad_gen.validate(SAMPLE_NOW_MS),
+            Err(MantleWorkerSpecError::PathTraversalRejected { .. })
+        ));
     }
 }

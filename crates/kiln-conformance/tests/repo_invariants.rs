@@ -2484,6 +2484,7 @@ fn modular_flake_uses_nix_modules_and_shared_cargo_artifacts() -> Result<(), Str
         "nix/packages.nix",
         "nix/checks.nix",
         "nix/lattice-workflows.nix",
+        "nix/mantlepkgs.nix",
     ] {
         if !root.join(required_module).is_file() {
             return Err(format!(
@@ -2542,4 +2543,111 @@ fn modular_flake_uses_nix_modules_and_shared_cargo_artifacts() -> Result<(), Str
         }
     }
     Ok(())
+}
+
+fn validate_mantlepkgs_lock_alignment(
+    lock_json: &str,
+    flake_lock_json: &str,
+    core_manifest: &str,
+    dev_manifest: &str,
+) -> Result<(), String> {
+    if !lock_json.contains("\"schema\": \"kiln.mantlepkgs-catalog-lock.v1\"") {
+        return Err(String::from(
+            "mantlepkgs/kiln-catalog.lock.json missing expected schema",
+        ));
+    }
+    if !lock_json.contains("\"target_store_prefix\": \"/mantle/store\"") {
+        return Err(String::from(
+            "mantlepkgs/kiln-catalog.lock.json must target /mantle/store",
+        ));
+    }
+    if lock_json.contains("\"target_store_prefix\": \"/nix/store\"") {
+        return Err(String::from(
+            "mantlepkgs/kiln-catalog.lock.json must not target /nix/store",
+        ));
+    }
+    // Extract locked nixpkgs rev from lock JSON and verify alignment across flake.lock and manifests.
+    let marker = "\"nixpkgs_revision\": \"";
+    let start = lock_json
+        .find(marker)
+        .ok_or_else(|| String::from("mantlepkgs lock missing nixpkgs_revision"))?;
+    let rest = lock_json
+        .get(start.saturating_add(marker.len())..)
+        .ok_or_else(|| String::from("mantlepkgs lock nixpkgs_revision truncated"))?;
+    let end = rest
+        .find('"')
+        .ok_or_else(|| String::from("mantlepkgs lock nixpkgs_revision unterminated"))?;
+    let rev = rest
+        .get(..end)
+        .ok_or_else(|| String::from("mantlepkgs lock nixpkgs_revision slice failed"))?;
+    if !kiln_types::is_lowercase_commit_hex(rev) {
+        return Err(format!(
+            "invalid nixpkgs_revision in mantlepkgs lock: {rev}"
+        ));
+    }
+    let expected_flake_rev = format!("\"rev\": \"{rev}\"");
+    if !flake_lock_json.contains(&expected_flake_rev) {
+        return Err(format!(
+            "mantlepkgs lock nixpkgs_revision {rev} does not match flake.lock"
+        ));
+    }
+    let expected_manifest_rev = format!("locked_revision = \"{rev}\"");
+    if !core_manifest.contains(&expected_manifest_rev)
+        || !dev_manifest.contains(&expected_manifest_rev)
+    {
+        return Err(format!(
+            "mantlepkgs manifests drifted from nixpkgs_revision {rev}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn mantlepkgs_catalog_lock_tracks_flake_lock_and_targets_mantle_store() -> Result<(), String> {
+    let root = workspace_root()?;
+    let lock_json = fs::read_to_string(root.join("mantlepkgs/kiln-catalog.lock.json"))
+        .map_err(|err| format!("failed to read mantlepkgs/kiln-catalog.lock.json: {err}"))?;
+    let flake_lock_json = fs::read_to_string(root.join("flake.lock"))
+        .map_err(|err| format!("failed to read flake.lock: {err}"))?;
+    let core_manifest = fs::read_to_string(root.join("mantlepkgs/kiln-core.manifest.ncl"))
+        .map_err(|err| format!("failed to read mantlepkgs/kiln-core.manifest.ncl: {err}"))?;
+    let dev_manifest = fs::read_to_string(root.join("mantlepkgs/kiln-dev.manifest.ncl"))
+        .map_err(|err| format!("failed to read mantlepkgs/kiln-dev.manifest.ncl: {err}"))?;
+    validate_mantlepkgs_lock_alignment(&lock_json, &flake_lock_json, &core_manifest, &dev_manifest)
+}
+
+#[test]
+fn negative_mantlepkgs_lock_ratchet_rejects_drift_and_nix_store() {
+    let rev = "2fbfb1d73d239d2402a8fe03963e37aab15abe8b";
+    let good_lock = format!(
+        "{{\"schema\": \"kiln.mantlepkgs-catalog-lock.v1\", \"target_store_prefix\": \"/mantle/store\", \"nixpkgs_revision\": \"{rev}\"}}"
+    );
+    let good_flake = format!("{{\"rev\": \"{rev}\"}}");
+    let good_manifest = format!("let locked_revision = \"{rev}\" in {{}}");
+    assert!(
+        validate_mantlepkgs_lock_alignment(&good_lock, &good_flake, &good_manifest, &good_manifest)
+            .is_ok()
+    );
+
+    let bad_prefix = good_lock.replace("/mantle/store", "/nix/store");
+    assert!(
+        validate_mantlepkgs_lock_alignment(
+            &bad_prefix,
+            &good_flake,
+            &good_manifest,
+            &good_manifest
+        )
+        .is_err()
+    );
+
+    let drifted_flake = "{\"rev\": \"0000000000000000000000000000000000000000\"}";
+    assert!(
+        validate_mantlepkgs_lock_alignment(
+            &good_lock,
+            drifted_flake,
+            &good_manifest,
+            &good_manifest
+        )
+        .is_err()
+    );
 }

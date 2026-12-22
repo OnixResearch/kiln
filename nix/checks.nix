@@ -13,6 +13,7 @@
   runtimes,
   packageDefs,
   latticeWorkflows,
+  mantlepkgsBridge,
 }:
 let
   inherit (cohorts)
@@ -44,6 +45,7 @@ let
     onixDeployPackageFor
     ;
   inherit (latticeWorkflows) waveWorkflowsCheckFor;
+  inherit (mantlepkgsBridge) mantlepkgsCheckFor;
 in
 eachSystem (
   system:
@@ -1598,5 +1600,7 @@ eachSystem (
         failures == [ ]
       ) "nixos-module-unified-control-plane-cluster failed cases: ${lib.concatStringsSep ", " failures}";
       pkgs.writeText "kiln-nixos-module-unified-control-plane-cluster-check.json" report;
+
+    mantlepkgs = mantlepkgsCheckFor system;
   }
 )

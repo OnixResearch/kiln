@@ -3,6 +3,7 @@
 mod auth;
 mod coordinator;
 pub mod intent_recipe;
+pub mod mantlepkgs_catalog;
 pub mod multi_kernel_fleet;
 pub mod observation;
 pub mod probe;
@@ -12,8 +13,8 @@ mod storage;
 use kiln_adapter_aspen::AspenRuntimeProfile;
 use kiln_ci_core::build::{BuildEffectPlan, BuildEvaluationObservation};
 use kiln_ci_core::discovery::{DiscoveryEffectPlan, DiscoveryObservation};
-use kiln_types::{Alias, AttemptId, ContentId, RunId};
 use kiln_provider_api::TriggerRequest;
+use kiln_types::{Alias, AttemptId, ContentId, RunId};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -24,6 +25,12 @@ pub use intent_recipe::{
     HostInventorySnapshot, HostRebaseOutcome, HostRecord, HostSelector, HostTransformSpec,
     IntentRecipeError, ONIXOS_INTENT_RECIPE_SCHEMA, OnixosIntentRecipeV1, STANDARD_HOST_CLASSES,
     compute_transform_digest, evaluate_fleet_intent_rebase,
+};
+pub use mantlepkgs_catalog::{
+    MAX_ONIXOS_IDENTIFIER_BYTES, MAX_ONIXOS_MANTLEPKGS_BINDINGS, MantlepkgsPackageBinding,
+    MantlepkgsPolicyError, ONIXOS_MANTLEPKGS_POLICY_SCHEMA, ONIXOS_MANTLEPKGS_STORE_PREFIX,
+    OnixosMantlepkgsPolicy, build_service_bundle_from_mantlepkgs, resolve_logical_package,
+    validate_mantlepkgs_policy, validate_package_binding,
 };
 pub use multi_kernel_fleet::{
     CohortBeforeMetalProof, CohortBootNodeReceipt, FirewallBackend, FleetBoundApproval,

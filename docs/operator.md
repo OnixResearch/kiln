@@ -11,6 +11,17 @@ kiln check --config /tmp/my-kiln/kiln.json
 kiln serve --config /tmp/my-kiln/kiln.json
 kiln fleet status
 kiln ci --help
+kiln mantle pkgs status --json
+```
+
+## Mantlepkgs Catalogs (`/mantle/store`)
+
+Kiln tracks its pinned Nixpkgs build/dev cohorts under `mantlepkgs/` (`mantlepkgs/kiln-core.manifest.ncl`, `mantlepkgs/kiln-dev.manifest.ncl`, `mantlepkgs/kiln-catalog.lock.json`) and `config/mantlepkgs-profile.ncl`. `flake.nix` remains the explicit Nix producer and compatibility shim; catalog validation, verification, planning, and builds run Nix-free:
+
+```console
+nu scripts/mantlepkgs-sync.nu check
+kiln mantle pkgs status
+kiln mantle pkgs validate --manifest mantlepkgs/kiln-core.manifest.ncl
 ```
 
 ## Boundaries & Non-Claims

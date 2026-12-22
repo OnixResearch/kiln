@@ -14,6 +14,7 @@ pub mod causal_diff;
 pub mod commit_derivation;
 pub mod fleet_scheduler;
 pub mod hyperstore_gate;
+pub mod mantlepkgs;
 mod mapping;
 mod profile;
 mod realize;
@@ -71,6 +72,24 @@ pub use hyperstore_gate::{
     MAX_TRUST_KERNEL_RECEIPTS, PERTURB_VERDICT_REPRODUCIBLE, PerturbGateEvidence,
     QuicDeltaSyncEvidence, REQUIRED_CROSS_ARCH_SYSTEMS, REQUIRED_PERTURBATION_AXES,
     RmetaAbiAndCanonEvidence, evaluate_hyperstore_promotion_gate,
+};
+pub use mantlepkgs::{
+    MANTLEPKGS_CATALOG_LOCK_SCHEMA, MANTLEPKGS_CATALOG_SCHEMA, MANTLEPKGS_CONVERSION_MODE,
+    MANTLEPKGS_MANIFEST_SCHEMA, MANTLEPKGS_SOURCE_POLICY_MODE, MANTLEPKGS_SYSTEM_X86_64_LINUX,
+    MANTLEPKGS_TARGET_STORE_PREFIX, MAX_MANTLEPKGS_IDENTIFIER_BYTES, MAX_MANTLEPKGS_JSON_BYTES,
+    MAX_MANTLEPKGS_PACKAGES, MAX_MANTLEPKGS_PATH_BYTES, MantlepkgsArtifactBinding,
+    MantlepkgsBuildRequest, MantlepkgsCatalog, MantlepkgsCatalogBlocker, MantlepkgsCatalogLock,
+    MantlepkgsCatalogLockCohort, MantlepkgsCliOptions, MantlepkgsCommandObservation,
+    MantlepkgsError, MantlepkgsGenerateRequest, MantlepkgsLockPackageEntry,
+    MantlepkgsPackageDisposition, MantlepkgsPlanRequest, MantlepkgsPlannedPackage,
+    MantlepkgsPrepareSourcesRequest, MantlepkgsSourceLock, MantlepkgsValidateRequest,
+    MantlepkgsVerifyRequest, ResolvedMantlepkgsPackage, build_build_invocation,
+    build_generate_invocation, build_plan_invocation, build_prepare_sources_invocation,
+    build_validate_invocation, build_verify_invocation, mantlepkgs_build, mantlepkgs_generate,
+    mantlepkgs_plan, mantlepkgs_prepare_sources, mantlepkgs_validate, mantlepkgs_verify_catalog,
+    parse_and_validate_catalog_json, parse_and_validate_catalog_lock_json,
+    resolve_buildable_package, validate_catalog, validate_catalog_lock,
+    validate_target_store_prefix,
 };
 pub use profile::*;
 pub use realize::*;

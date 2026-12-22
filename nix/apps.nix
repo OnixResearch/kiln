@@ -5,6 +5,7 @@
   cohorts,
   packageDefs,
   latticeWorkflows,
+  mantlepkgsBridge,
 }:
 let
   inherit (cohorts) bombadilPackageFor;
@@ -21,6 +22,9 @@ let
   inherit (latticeWorkflows)
     waveGatePackageFor
     factoryLoopPackageFor
+    ;
+  inherit (mantlepkgsBridge)
+    mantlepkgsSyncPackageFor
     ;
 in
 eachSystem (system: {
@@ -133,6 +137,11 @@ eachSystem (system: {
     type = "app";
     program = "${onixDeployPackageFor system}/bin/onix-deploy";
     meta.description = "Deploy Onix and Kiln NixOS hosts from clean main with claim and smoke-rollback gates";
+  };
+  mantlepkgs-sync = {
+    type = "app";
+    program = "${mantlepkgsSyncPackageFor system}/bin/kiln-mantlepkgs-sync";
+    meta.description = "Validate Kiln Mantlepkgs manifests, check lock alignment, or run the explicit Nix producer";
   };
   default = self.apps.${system}.kiln;
 })

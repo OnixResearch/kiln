@@ -1,4 +1,6 @@
 # Modular Kiln flake entrypoint delegating to focused modules under `nix/`.
+# Acts as the explicit Nix producer and compatibility layer alongside Kiln's
+# Mantlepkgs catalogs (`mantlepkgs/`), keeping Nix out of catalog consumption.
 # r[impl kiln.build.modular_flake_cache]
 {
   description = "Kiln provider-neutral CI control plane";
@@ -115,6 +117,11 @@
         inherit root nixpkgs;
       };
 
+      # Mantlepkgs manifest bundle, producer sync runner, and lock verification gate.
+      mantlepkgsBridge = import ./nix/mantlepkgs.nix {
+        inherit self root nixpkgs;
+      };
+
       # NixOS, OnixOS, Clan, monitoring, and library outputs.
       # r[impl kiln.web.deploy.install]
       modules = import ./nix/modules.nix {
@@ -134,6 +141,7 @@
           guests
           runtimes
           latticeWorkflows
+          mantlepkgsBridge
           ;
       };
 
@@ -144,6 +152,7 @@
           cohorts
           packageDefs
           latticeWorkflows
+          mantlepkgsBridge
           ;
       };
 
@@ -177,6 +186,7 @@
           runtimes
           packageDefs
           latticeWorkflows
+          mantlepkgsBridge
           ;
       };
 

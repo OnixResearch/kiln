@@ -2494,7 +2494,7 @@ where
             env_fleet_url.as_deref(),
         )
     } else {
-        crate::ops_tools::common::resolve_kiln_claims_url_with(None, get_env, read_file)
+        onix_kiln_cli::ops_tools::common::resolve_kiln_claims_url_with(None, get_env, read_file)
     }
 }
 
@@ -2503,9 +2503,9 @@ pub(crate) fn run_host(args: &HostArgs) -> i32 {
         args.claims_url.as_deref(),
         |key| std::env::var(key).ok(),
         |path| {
-            crate::ops_tools::common::read_bounded_regular_config(
+            onix_kiln_cli::ops_tools::common::read_bounded_regular_config(
                 path,
-                crate::ops_tools::common::MAX_COORDINATOR_CONFIG_BYTES,
+                onix_kiln_cli::ops_tools::common::MAX_COORDINATOR_CONFIG_BYTES,
             )
         },
     );

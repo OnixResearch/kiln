@@ -9,6 +9,7 @@
   guests,
   runtimes,
   latticeWorkflows,
+  mantlepkgsBridge,
 }:
 let
   inherit (cohorts)
@@ -41,6 +42,10 @@ let
   inherit (latticeWorkflows)
     waveGatePackageFor
     factoryLoopPackageFor
+    ;
+  inherit (mantlepkgsBridge)
+    mantlepkgsManifestsFor
+    mantlepkgsSyncPackageFor
     ;
 
   packageFor =
@@ -286,6 +291,8 @@ let
       onix-worktree-gc = onixWorktreeGcPackageFor system;
       onix-deploy = onixDeployPackageFor system;
       kiln-alerts = kilnAlertsPackageFor system;
+      mantlepkgs-manifests = mantlepkgsManifestsFor system;
+      mantlepkgs-sync = mantlepkgsSyncPackageFor system;
       default = packageFor system;
     }
     # The Firecracker guest's CPU template and module set are x86_64-only.

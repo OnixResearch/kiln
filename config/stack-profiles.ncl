@@ -71,6 +71,14 @@ in
       authority_boundary = "Mantle owns build and cache observations; Kiln owns CI state only",
     },
     {
+      id = "mantlepkgs-v1",
+      role = "package_catalog",
+      source_revision = "b7c2ada94fe99c15b0dbcf4d11fd7850b957a436",
+      capabilities = ["validate", "generate", "verify", "plan", "prepare_sources", "build", "domain_compose"],
+      unsupported_capabilities = ["nix_evaluator_parity", "full_nixpkgs_coverage", "reproducibility", "release_eligibility"],
+      authority_boundary = "Mantlepkgs keeps Nix strictly at the explicit producer boundary; Kiln consumes verified /mantle/store catalogs and owns CI/deployment admission",
+    },
+    {
       id = "lattice-workflow-v1",
       role = "workflow",
       source_revision = "5c9902f777412296c13e2347e45b3bede335b828",

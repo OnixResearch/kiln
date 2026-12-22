@@ -53,7 +53,7 @@ const EXIT_FAILURE: i32 = 1;
 const EXIT_USAGE: i32 = 2;
 
 pub(crate) const USAGE: &str = "\
-usage: kiln mantle <doctor|build|cas-push-store|cas-pull-store|add-path> [options]
+usage: kiln mantle <doctor|build|cas-push-store|cas-pull-store|add-path|pkgs> [options]
 
 subcommands:
   doctor [--mantle PATH] [--bwrap PATH] [--store DIR] [--state-dir DIR] [--json]
@@ -73,7 +73,9 @@ subcommands:
       pull and import a BLAKE3-verified store closure over direct-LAN Iroh (/onix/mantle-cas/1)
   add-path --name NAME [--export] [--mantle PATH] [--store DIR] [--state-dir DIR]
            [--store-prefix DIR] [--nix-compat] [--json] <PATH>
-      ingest a local path into the Mantle store natively (zero nix store add-path)";
+      ingest a local path into the Mantle store natively (zero nix store add-path)
+  pkgs <status|validate|generate|verify|plan|prepare-sources|build> [options]
+      validate, generate, verify, plan, and build Mantlepkgs catalogs targeting /mantle/store";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Action {
@@ -83,6 +85,7 @@ pub(crate) enum Action {
     CasPushStore(CasPushStoreOptions),
     CasPullStore(CasPullStoreOptions),
     AddPath(AddPathOptions),
+    Pkgs(crate::mantlepkgs_cmd::PkgsAction),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -201,6 +204,9 @@ pub(crate) fn parse_args(arguments: impl Iterator<Item = String>) -> Result<Acti
         "cas-push-store" => parse_cas_push_store_args(iter),
         "cas-pull-store" => parse_cas_pull_store_args(iter),
         "add-path" => parse_add_path_args(iter),
+        "pkgs" => crate::mantlepkgs_cmd::parse_pkgs_args(iter)
+            .map(Action::Pkgs)
+            .map_err(ParseError::Usage),
         _ => Err(ParseError::Usage(USAGE.to_owned())),
     }
 }
@@ -694,6 +700,18 @@ pub(crate) fn run(
                 EXIT_FAILURE
             }
         },
+        Action::Pkgs(pkgs_action) => {
+            match crate::mantlepkgs_cmd::run_pkgs_action(&pkgs_action, context) {
+                Ok((output, is_ok)) => {
+                    println!("{output}");
+                    if is_ok { EXIT_OK } else { EXIT_FAILURE }
+                }
+                Err(message) => {
+                    eprintln!("kiln mantle pkgs: {message}");
+                    EXIT_FAILURE
+                }
+            }
+        }
     }
 }
 

@@ -42,6 +42,8 @@ eachSystem (
           pkgs.openssl
         ];
         shellHook = ''
+          export KILN_MANTLEPKGS_LOCK="$PWD/mantlepkgs/kiln-catalog.lock.json"
+          export KILN_MANTLEPKGS_CORE_MANIFEST="$PWD/mantlepkgs/kiln-core.manifest.ncl"
           resolved_cairn=$(command -v cairn || true)
           if [ "$resolved_cairn" != "${kilnCairn}/bin/cairn" ]; then
             printf 'warning: cairn resolves to %s instead of Kiln pinned %s\n' \
