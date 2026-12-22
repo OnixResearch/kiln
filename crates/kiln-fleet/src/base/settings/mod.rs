@@ -110,6 +110,10 @@ const fn default_transport_policy() -> kiln_fleet_core::iroh_peer::TransportPoli
     kiln_fleet_core::iroh_peer::TransportPolicy::DualStack
 }
 
+const fn is_true(value: &bool) -> bool {
+    *value
+}
+
 fn is_default_transport_policy(policy: &kiln_fleet_core::iroh_peer::TransportPolicy) -> bool {
     *policy == kiln_fleet_core::iroh_peer::TransportPolicy::DualStack
 }
@@ -249,6 +253,25 @@ pub struct FleetConfig {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub cloud_hypervisor_endpoints: Vec<crate::guest_move::CloudHypervisorEndpoint>,
+    /// Enable active running guest moves when Cloud Hypervisor + Raft + Lattice reconnect
+    /// prerequisites are configured (defaults to `true`).
+    #[serde(
+        default = "crate::runtime::default_true",
+        skip_serializing_if = "is_true"
+    )]
+    pub active_move: bool,
+    /// Optional Lattice guest-reconnect endpoint (`http://<ip>:<port>` or `unix:///abs/path.sock`).
+    #[serde(
+        default = "crate::runtime::default_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub lattice_reconnect_endpoint: Option<String>,
+    /// Optional explicit 3- or 5-voter Molten Raft voter labels for placement fencing.
+    #[serde(
+        default = "crate::runtime::default_empty_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub aspen_placement_voters: Vec<String>,
     /// Optional explicit Cairn repository checkouts keyed by lowercase `owner/repo`.
     #[serde(
         default = "crate::runtime::default_empty_map",

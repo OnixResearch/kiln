@@ -642,3 +642,457 @@ fn molten_raft_and_coordination_fencing_admits_move_and_rejects_stale_and_split_
     }
     Ok(())
 }
+
+#[cfg(unix)]
+fn start_loopback_ch_mock(
+    dir: &std::path::Path,
+    name: &str,
+) -> Result<
+    (
+        std::path::PathBuf,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ),
+    String,
+> {
+    use std::io::{Read as _, Write as _};
+    let sock = dir.join(format!("{name}.sock"));
+    let listener = std::os::unix::net::UnixListener::bind(&sock).map_err(|e| e.to_string())?;
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = std::sync::Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4_096];
+                    let mut header_end: Option<usize> = None;
+                    let mut cl: usize = 0;
+                    loop {
+                        if let Some(end) = header_end
+                            && raw.len() >= end.saturating_add(cl)
+                        {
+                            break;
+                        }
+                        let Ok(n) = stream.read(&mut buf) else { break };
+                        if n == 0 {
+                            break;
+                        }
+                        if let Some(s) = buf.get(..n) {
+                            raw.extend_from_slice(s);
+                        }
+                        if header_end.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let end = pos + 4;
+                            let hdr = String::from_utf8_lossy(raw.get(..end).unwrap_or(&[]));
+                            for line in hdr.split("\r\n") {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("content-length")
+                                    && let Ok(parsed) = v.trim().parse::<usize>()
+                                {
+                                    cl = parsed;
+                                }
+                            }
+                            header_end = Some(end);
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        let head = String::from_utf8_lossy(raw.get(..end).unwrap_or(&[]));
+                        let req_line = head.split("\r\n").next().unwrap_or("");
+                        let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                        let body = raw
+                            .get(end..end.saturating_add(cl).min(raw.len()))
+                            .unwrap_or(&[]);
+                        if path == "/api/v1/vm.snapshot"
+                            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(body)
+                            && let Some(url) = val.get("destination_url").and_then(|v| v.as_str())
+                            && let Some(dest) = url.strip_prefix("file://")
+                        {
+                            let p = std::path::Path::new(dest);
+                            let _ = std::fs::create_dir_all(p);
+                            let _ = std::fs::write(p.join("config.json"), b"{\"vcpus\":2}");
+                            let _ = std::fs::write(p.join("state.json"), b"{\"paused\":true}");
+                            let _ = std::fs::write(p.join("memory-ranges"), vec![0x5au8; 8_192]);
+                        }
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        let _ = stream.flush();
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    Ok((sock, stop, handle))
+}
+
+#[cfg(unix)]
+fn start_loopback_lattice_mock(
+    reject_stale_below: (u64, u64),
+) -> Result<
+    (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ),
+    String,
+> {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = std::sync::Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4_096];
+                    let mut header_end: Option<usize> = None;
+                    let mut cl: usize = 0;
+                    loop {
+                        if let Some(end) = header_end
+                            && raw.len() >= end.saturating_add(cl)
+                        {
+                            break;
+                        }
+                        let Ok(n) = stream.read(&mut buf) else { break };
+                        if n == 0 {
+                            break;
+                        }
+                        if let Some(s) = buf.get(..n) {
+                            raw.extend_from_slice(s);
+                        }
+                        if header_end.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let end = pos + 4;
+                            let hdr = String::from_utf8_lossy(raw.get(..end).unwrap_or(&[]));
+                            for line in hdr.split("\r\n") {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("content-length")
+                                    && let Ok(parsed) = v.trim().parse::<usize>()
+                                {
+                                    cl = parsed;
+                                }
+                            }
+                            header_end = Some(end);
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        let body = raw
+                            .get(end..end.saturating_add(cl).min(raw.len()))
+                            .unwrap_or(&[]);
+                        let (status, reason, reply) = if let Ok(req) =
+                            serde_json::from_slice::<LatticeReconnectHandoffRequest>(body)
+                        {
+                            if (req.target_epoch, req.placement_fence) <= reject_stale_below {
+                                (
+                                    409u16,
+                                    "Conflict",
+                                    b"{\"error\":\"guest_move_stale_fence\"}".to_vec(),
+                                )
+                            } else {
+                                let resp = LatticeReconnectHandoffResponse {
+                                    plan: req.plan,
+                                    attempt: req.attempt,
+                                    session: req.session,
+                                    epoch: req.target_epoch,
+                                    placement_fence: req.placement_fence,
+                                    reconnect_id: id('e'),
+                                };
+                                (200u16, "OK", serde_json::to_vec(&resp).unwrap_or_default())
+                            }
+                        } else {
+                            (400u16, "Bad Request", b"{}".to_vec())
+                        };
+                        let head = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            reply.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&reply);
+                        let _ = stream.flush();
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    Ok((addr, stop, handle))
+}
+
+#[cfg(unix)]
+#[test]
+fn live_hosted_ch_molten_aspen_and_lattice_e2e_preserves_session_and_rejects_stale_fence()
+-> Result<(), String> {
+    let (dir, mut db) = durable_db()?;
+    let (src_sock, src_stop, src_h) = start_loopback_ch_mock(dir.path(), "hosted-src")?;
+    let (dst_sock, dst_stop, dst_h) = start_loopback_ch_mock(dir.path(), "hosted-dst")?;
+    let (lat_addr, lat_stop, lat_h) = start_loopback_lattice_mock((0, 0))?;
+
+    let voters = vec![
+        "britton-desktop".to_owned(),
+        "aspen3".to_owned(),
+        "aspen1".to_owned(),
+    ];
+    let mut aspen =
+        MoltenAspenPlacementFence::new(voters, "britton-desktop", vec!["aspen3".to_owned()])?;
+    let mut src = source();
+    src.source_host = "britton-desktop".to_owned();
+    let mut req = request(&src);
+    req.destination = "aspen3".to_owned();
+
+    let src_overlay = kiln_fleet_core::guest_move::GuestOverlayEndpoint::allocate(
+        src.session.clone(),
+        "britton-desktop",
+        src.placement_version,
+        src.fence,
+        "overlay-src0",
+        true,
+    )
+    .map_err(|d| d.message)?;
+    let dst_overlay = src_overlay
+        .rebind_for_destination(
+            "aspen3",
+            src.placement_version + 1,
+            src.fence,
+            "overlay-dst0",
+        )
+        .map_err(|d| d.message)?;
+    let handoff = kiln_fleet_core::guest_move::CodingAgentSessionHandoff::seal(
+        kiln_fleet_core::guest_move::CodingAgentHandoffInput {
+            attempt: src.attempt.clone(),
+            session: src.session.clone(),
+            source_host: "britton-desktop".into(),
+            destination_host: "aspen3".into(),
+            epoch: src.placement_version + 1,
+            placement_fence: src.fence,
+            pty_scrollback_bytes: b"hosted pty scrollback state".to_vec(),
+            jj_op_id: "0123456789abcdef0123456789abcdef".into(),
+            aspen_cas_tree_digest: id('c'),
+            active_claims: vec![kiln_fleet_core::guest_move::ClaimLeaseToken {
+                claim_id: id('d'),
+                scope: "OnixResearch/kiln crates/kiln-hosted".into(),
+                fence_token: 9,
+                lease_expires_ms: 888_000,
+            }],
+            overlay_endpoint: Some(dst_overlay.clone()),
+        },
+    )
+    .map_err(|d| d.message)?;
+
+    let mut lattice = LiveLatticeGuestReconnectAdapter::tcp(lat_addr)
+        .with_overlay_endpoint(&src.session, dst_overlay.clone())
+        .with_coding_agent_handoff_digest(&src.session, handoff.bundle_digest.clone());
+    let mut runtime = CloudHypervisorHostedRuntime::new([
+        HostedCloudHypervisorEndpoint {
+            machine: "britton-desktop".into(),
+            api_socket: src_sock,
+            snapshot_dir: dir.path().join("snap-src"),
+            overlay_interface: Some("overlay-src0".into()),
+        },
+        HostedCloudHypervisorEndpoint {
+            machine: "aspen3".into(),
+            api_socket: dst_sock,
+            snapshot_dir: dir.path().join("snap-dst"),
+            overlay_interface: Some("overlay-dst0".into()),
+        },
+    ])?
+    .with_overlay_endpoint(&src.session, src_overlay.clone())
+    .with_coding_agent_handoff(handoff.clone());
+
+    let state = execute_move(
+        &mut db,
+        &mut aspen,
+        &mut lattice,
+        &mut runtime,
+        &src,
+        &req,
+        9_000,
+    )?;
+    assert_eq!(state.outcome, GuestMoveOutcome::Completed);
+    assert!(state.source_retired());
+    let freeze_ms = runtime
+        .last_freeze_duration_ms(&state.plan.identity)
+        .ok_or("missing hosted freeze_ms")?;
+    assert!(freeze_ms < 2_000, "hosted freeze_ms={freeze_ms} >= 2000ms");
+    assert_eq!(
+        runtime.verified_destination_handoff(&state.plan.identity),
+        Some(&handoff)
+    );
+    assert_eq!(
+        runtime.rebound_overlay_endpoint(&state.plan.identity),
+        Some(&dst_overlay)
+    );
+
+    // Replaying at a stale (epoch, fence) against the same LiveLatticeGuestReconnectAdapter must fail closed!
+    let mut stale_src = src.clone();
+    stale_src.attempt = src.attempt.clone();
+    stale_src.session = src.session.clone();
+    let stale_effect = GuestMoveEffect {
+        plan: state.plan.identity.clone(),
+        step_identity: id('a'),
+        kind: GuestMoveStepKind::Reconnect,
+        attempt: src.attempt.clone(),
+        session: src.session.clone(),
+        fence: src.fence,
+        source_host: "britton-desktop".into(),
+        destination_host: "aspen3".into(),
+        target_placement_version: state.plan.target_placement_version,
+    };
+    let grant = state
+        .aspen_grant
+        .clone()
+        .ok_or("missing aspen grant from completed move")?;
+    let stale_reply = lattice.reconnect_restored_guest(&stale_effect, &state.plan, &grant)?;
+    assert!(
+        matches!(stale_reply, StepReply::Failed { ref cause } if cause.contains("guest_move_stale_fence")),
+        "expected stale fence rejection, got {stale_reply:?}"
+    );
+
+    src_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    dst_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    lat_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = src_h.join();
+    let _ = dst_h.join();
+    let _ = lat_h.join();
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn hosted_lattice_adapter_enforces_crlf_symlink_chunked_and_reconcile_binding() -> Result<(), String>
+{
+    use std::io::{Read as _, Write as _};
+
+    // B1: CRLF / whitespace injection in HTTP encoder must fail closed.
+    assert!(lattice_reconnect::encode_http_request("GET\r\n", "/ok", None).is_err());
+    assert!(lattice_reconnect::encode_http_request("GET", "/ok HTTP/1.1\r\n", None).is_err());
+
+    // B2: Symlink unix socket must fail closed in check_available.
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let real_sock = dir.path().join("real.sock");
+    let _listener =
+        std::os::unix::net::UnixListener::bind(&real_sock).map_err(|e| e.to_string())?;
+    let sym_sock = dir.path().join("sym.sock");
+    std::os::unix::fs::symlink(&real_sock, &sym_sock).map_err(|e| e.to_string())?;
+    let sym_adapter = LiveLatticeGuestReconnectAdapter::unix(sym_sock)?;
+    let sym_err = sym_adapter
+        .check_available()
+        .err()
+        .ok_or("symlink unix socket must fail closed")?;
+    assert!(sym_err.contains("symlink"), "unexpected error: {sym_err}");
+
+    // B3 + B4: Test chunked Transfer-Encoding + reconcile mismatch rejection + conflicting headers.
+    let src = source();
+    let req = request(&src);
+    let dest_admission = DestinationAdmission {
+        host: req.destination.clone(),
+        profile: src.profile.clone(),
+        disk_ready: true,
+        has_free_capacity: true,
+        draining: false,
+    };
+    let plan = plan_guest_move(&src, &req, &dest_admission, &[]).map_err(|d| d.message)?;
+
+    let run_single_response = |raw_http: Vec<u8>| -> Result<NativeReconnectObservation, String> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let h = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(&raw_http);
+                let _ = s.flush();
+            }
+        });
+        let adapter = LiveLatticeGuestReconnectAdapter::tcp(addr);
+        let obs = adapter.read_native_reconnect(&plan)?;
+        let _ = h.join();
+        Ok(obs)
+    };
+
+    // Valid chunked reply matching all fields -> Reconnected.
+    let good_json = serde_json::to_vec(&LatticeReconnectHandoffResponse {
+        plan: plan.identity.clone(),
+        attempt: plan.request.attempt.clone(),
+        session: plan.request.session.clone(),
+        epoch: plan.target_placement_version,
+        placement_fence: plan.request.fence,
+        reconnect_id: id('e'),
+    })
+    .map_err(|e| e.to_string())?;
+    let mut chunked_http = format!(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+        good_json.len()
+    )
+    .into_bytes();
+    chunked_http.extend_from_slice(&good_json);
+    chunked_http.extend_from_slice(b"\r\n0\r\n\r\n");
+    assert!(matches!(
+        run_single_response(chunked_http)?,
+        NativeReconnectObservation::Reconnected(_)
+    ));
+
+    // Mismatched placement_fence in reconcile reply -> StillUnknown (fail closed!).
+    let wrong_fence_json = serde_json::to_vec(&LatticeReconnectHandoffResponse {
+        plan: plan.identity.clone(),
+        attempt: plan.request.attempt.clone(),
+        session: plan.request.session.clone(),
+        epoch: plan.target_placement_version,
+        placement_fence: plan.request.fence + 99,
+        reconnect_id: id('e'),
+    })
+    .map_err(|e| e.to_string())?;
+    let mut wrong_fence_http = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        wrong_fence_json.len()
+    )
+    .into_bytes();
+    wrong_fence_http.extend_from_slice(&wrong_fence_json);
+    assert!(matches!(
+        run_single_response(wrong_fence_http)?,
+        NativeReconnectObservation::StillUnknown { .. }
+    ));
+
+    // Conflicting Content-Length + Transfer-Encoding -> StillUnknown (fail closed!).
+    let conflict_http =
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+            .to_vec();
+    assert!(matches!(
+        run_single_response(conflict_http)?,
+        NativeReconnectObservation::StillUnknown { .. }
+    ));
+
+    // Signed Content-Length "+5" -> StillUnknown (fail closed!).
+    let signed_cl_http = b"HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\nhello".to_vec();
+    assert!(matches!(
+        run_single_response(signed_cl_http)?,
+        NativeReconnectObservation::StillUnknown { .. }
+    ));
+
+    // Framing-aware chunked completion must NOT stop early when payload contains `0\r\n\r\n`
+    // or `10\r\n` + `\r\n` before the final terminator arrives.
+    assert!(!lattice_reconnect::is_chunked_complete(
+        b"10\r\n01234567890\r\n\r\n"
+    ));
+    assert!(lattice_reconnect::is_chunked_complete(
+        b"10\r\n01234567890\r\n\r\nX\r\n0\r\n\r\n"
+    ));
+    Ok(())
+}

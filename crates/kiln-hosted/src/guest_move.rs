@@ -1652,6 +1652,21 @@ where
     Ok(state)
 }
 
+mod ch_runtime;
+mod lattice_reconnect;
+
+pub use ch_runtime::{
+    CODING_AGENT_HANDOFF_FILENAME, CloudHypervisorHostedRuntime, DEFAULT_HOSTED_CH_TIMEOUT,
+    HostedCloudHypervisorEndpoint, MAX_HOSTED_CH_RESPONSE_BYTES, MAX_HOSTED_SNAPSHOT_BYTES,
+    MAX_HOSTED_SNAPSHOT_FILES,
+};
+pub use lattice_reconnect::{
+    DEFAULT_LATTICE_RECONNECT_TIMEOUT, LATTICE_RECONNECT_HANDOFF_PATH,
+    LATTICE_RECONNECT_HANDOFF_SCHEMA, LATTICE_RECONNECT_STATUS_PATH, LatticeReconnectEndpoint,
+    LatticeReconnectHandoffRequest, LatticeReconnectHandoffResponse,
+    LiveLatticeGuestReconnectAdapter, MAX_LATTICE_RECONNECT_RESPONSE_BYTES,
+};
+
 #[cfg(test)]
 mod hardening_tests;
 #[cfg(test)]

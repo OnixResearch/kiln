@@ -15,7 +15,10 @@ impl super::GuestMoveState {
         Ok(())
     }
 
-    fn check_prior_steps_observed(&self, kind: super::GuestMoveStepKind) -> crate::types::CoreResult<()> {
+    fn check_prior_steps_observed(
+        &self,
+        kind: super::GuestMoveStepKind,
+    ) -> crate::types::CoreResult<()> {
         for prior in super::GuestMoveStepKind::ORDERED
             .into_iter()
             .take(kind.slot())

@@ -1,4 +1,7 @@
-//! Cloud Hypervisor guest-move provider over bounded local Unix-socket HTTP/1.1.
+//! Cloud Hypervisor guest-move provider over bounded local Unix-socket HTTP/1.1,
+//! real `molten-raft-core` monotonic `(epoch, placement_fence)` ownership fencing,
+//! Iroh/Bao Merkle-chunk transfer, host-agnostic overlay endpoints, live Lattice
+//! `/v1/guest-reconnect/handoff`, and zero-loss coding-agent session handoff.
 
 mod image;
 mod intake;
@@ -21,6 +24,9 @@ pub struct CloudHypervisorEndpoint {
     pub api_socket: std::path::PathBuf,
     pub snapshot_dir: std::path::PathBuf,
     pub max_slots: u32,
+    /// Optional host-local overlay attachment interface/vsock ref (decoupled from static `/24` bridges).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_interface: Option<String>,
 }
 
 pub(super) fn blake3_content_id(
@@ -53,7 +59,9 @@ fn default_ch_profile() -> Result<kiln_fleet_core::guest_move::GuestCompatibilit
 }
 
 /// Real Cloud Hypervisor `GuestMoveProvider` communicating over local Unix
-/// domain sockets using bounded HTTP/1.1 requests and BLAKE3 checkpoint digests.
+/// domain sockets using bounded HTTP/1.1 requests, Raft-fenced monotonic
+/// `(epoch, placement_fence)` ownership transfer, Iroh/Bao verified chunk
+/// streaming, overlay guest identity rebinding, and live Lattice reconnect.
 #[derive(Clone, Debug)]
 pub struct CloudHypervisorGuestMoveProvider {
     pub(super) endpoints: std::collections::BTreeMap<String, CloudHypervisorEndpoint>,
@@ -66,6 +74,20 @@ pub struct CloudHypervisorGuestMoveProvider {
         std::collections::BTreeMap<String, kiln_fleet_core::guest_move::GuestMoveSource>,
     pub(super) checkpoints:
         std::collections::BTreeMap<String, super::bundle::GuestCheckpointReceipt>,
+    pub(super) raft_fence: super::fence::MoltenRaftPlacementFence,
+    pub(super) lattice_reconnect: Option<super::lattice::LiveLatticeGuestReconnectAdapter>,
+    pub(super) iroh_sources: std::collections::BTreeMap<String, iroh::EndpointAddr>,
+    pub(super) iroh_client_secret_key: Option<iroh::SecretKey>,
+    pub(super) overlay_endpoints:
+        std::collections::BTreeMap<String, kiln_fleet_core::guest_move::GuestOverlayEndpoint>,
+    pub(super) rebound_overlays:
+        std::collections::BTreeMap<String, kiln_fleet_core::guest_move::GuestOverlayEndpoint>,
+    pub(super) agent_handoffs:
+        std::collections::BTreeMap<String, kiln_fleet_core::guest_move::CodingAgentSessionHandoff>,
+    pub(super) verified_destination_handoffs:
+        std::collections::BTreeMap<String, kiln_fleet_core::guest_move::CodingAgentSessionHandoff>,
+    pub(super) pause_started: std::collections::BTreeMap<String, std::time::Instant>,
+    pub(super) freeze_durations_ms: std::collections::BTreeMap<String, u64>,
 }
 
 impl CloudHypervisorGuestMoveProvider {
@@ -94,6 +116,8 @@ impl CloudHypervisorGuestMoveProvider {
             super::bundle::guard::validate_clean_root_path(&ep.snapshot_dir, "snapshot_dir")?;
             map.insert(ep.machine.clone(), ep);
         }
+        let machines: Vec<String> = map.keys().cloned().collect();
+        let raft_fence = super::fence::MoltenRaftPlacementFence::for_machines(&machines)?;
         Ok(Self {
             endpoints: map,
             io_timeout: DEFAULT_CH_IO_TIMEOUT,
@@ -103,6 +127,16 @@ impl CloudHypervisorGuestMoveProvider {
             default_profile: default_ch_profile()?,
             source_overrides: std::collections::BTreeMap::new(),
             checkpoints: std::collections::BTreeMap::new(),
+            raft_fence,
+            lattice_reconnect: None,
+            iroh_sources: std::collections::BTreeMap::new(),
+            iroh_client_secret_key: None,
+            overlay_endpoints: std::collections::BTreeMap::new(),
+            rebound_overlays: std::collections::BTreeMap::new(),
+            agent_handoffs: std::collections::BTreeMap::new(),
+            verified_destination_handoffs: std::collections::BTreeMap::new(),
+            pause_started: std::collections::BTreeMap::new(),
+            freeze_durations_ms: std::collections::BTreeMap::new(),
         })
     }
 
@@ -126,6 +160,62 @@ impl CloudHypervisorGuestMoveProvider {
         self
     }
 
+    /// Override the Raft placement fence (e.g. with an explicit 3- or 5-voter quorum).
+    #[must_use]
+    pub fn with_raft_fence(mut self, fence: super::fence::MoltenRaftPlacementFence) -> Self {
+        self.raft_fence = fence;
+        self
+    }
+
+    /// Wire the live Lattice `/v1/guest-reconnect/handoff` adapter.
+    #[must_use]
+    pub fn with_lattice_reconnect(
+        mut self,
+        adapter: super::lattice::LiveLatticeGuestReconnectAdapter,
+    ) -> Self {
+        self.lattice_reconnect = Some(adapter);
+        self
+    }
+
+    /// Register a direct Iroh Bao checkpoint server endpoint for `machine`.
+    #[must_use]
+    pub fn with_iroh_source(mut self, machine: &str, endpoint_addr: iroh::EndpointAddr) -> Self {
+        self.iroh_sources.insert(machine.to_owned(), endpoint_addr);
+        self
+    }
+
+    /// Configure the authenticated client `iroh::SecretKey` used when pulling
+    /// verified Bao chunks from an authorized remote `IrohBaoCheckpointServer`.
+    #[must_use]
+    pub fn with_iroh_client_key(mut self, secret_key: iroh::SecretKey) -> Self {
+        self.iroh_client_secret_key = Some(secret_key);
+        self
+    }
+
+    /// Register a guest's host-agnostic [`GuestOverlayEndpoint`] to be re-bound on destination restore.
+    #[must_use]
+    pub fn with_overlay_endpoint(
+        mut self,
+        session: &kiln_types::ContentId,
+        overlay: kiln_fleet_core::guest_move::GuestOverlayEndpoint,
+    ) -> Self {
+        self.overlay_endpoints
+            .insert(session.as_str().to_owned(), overlay);
+        self
+    }
+
+    /// Attach a sealed [`CodingAgentSessionHandoff`] transported atomically inside
+    /// the Bao-verified snapshot bundle and verified before destination resume.
+    #[must_use]
+    pub fn with_coding_agent_handoff(
+        mut self,
+        handoff: kiln_fleet_core::guest_move::CodingAgentSessionHandoff,
+    ) -> Self {
+        self.agent_handoffs
+            .insert(handoff.session.as_str().to_owned(), handoff);
+        self
+    }
+
     /// Register explicit source guest metadata for a session (useful when the
     /// fleet store does not yet hold full VMM compatibility metadata).
     #[must_use]
@@ -141,11 +231,48 @@ impl CloudHypervisorGuestMoveProvider {
     }
 
     #[must_use]
+    pub fn raft_fence(&self) -> &super::fence::MoltenRaftPlacementFence {
+        &self.raft_fence
+    }
+
+    pub fn raft_fence_mut(&mut self) -> &mut super::fence::MoltenRaftPlacementFence {
+        &mut self.raft_fence
+    }
+
+    pub fn lattice_reconnect_mut(
+        &mut self,
+    ) -> Option<&mut super::lattice::LiveLatticeGuestReconnectAdapter> {
+        self.lattice_reconnect.as_mut()
+    }
+
+    #[must_use]
     pub fn last_checkpoint_receipt(
         &self,
         move_id: &kiln_types::ContentId,
     ) -> Option<&super::bundle::GuestCheckpointReceipt> {
         self.checkpoints.get(move_id.as_str())
+    }
+
+    #[must_use]
+    pub fn verified_destination_handoff(
+        &self,
+        move_id: &kiln_types::ContentId,
+    ) -> Option<&kiln_fleet_core::guest_move::CodingAgentSessionHandoff> {
+        self.verified_destination_handoffs.get(move_id.as_str())
+    }
+
+    #[must_use]
+    pub fn rebound_overlay_endpoint(
+        &self,
+        move_id: &kiln_types::ContentId,
+    ) -> Option<&kiln_fleet_core::guest_move::GuestOverlayEndpoint> {
+        self.rebound_overlays.get(move_id.as_str())
+    }
+
+    /// Exact measured guest freeze duration in milliseconds (`vm.pause` -> destination `vm.resume`).
+    #[must_use]
+    pub fn last_freeze_duration_ms(&self, move_id: &kiln_types::ContentId) -> Option<u64> {
+        self.freeze_durations_ms.get(move_id.as_str()).copied()
     }
 
     fn endpoint(&self, machine: &str) -> Result<&CloudHypervisorEndpoint, String> {
@@ -202,9 +329,9 @@ impl CloudHypervisorGuestMoveProvider {
         }
     }
 
-    /// Execute `PUT /api/v1/vm.snapshot` on the source host and return a
-    /// BLAKE3-verified [`GuestCheckpointReceipt`](super::bundle::GuestCheckpointReceipt)
-    /// with exact digest and byte size.
+    /// Execute `PUT /api/v1/vm.snapshot` on the source host, seal any attached
+    /// coding-agent session handoff inside the snapshot directory, and return a
+    /// BLAKE3-verified [`GuestCheckpointReceipt`](super::bundle::GuestCheckpointReceipt).
     pub fn capture_checkpoint_receipt(
         &mut self,
         plan: &kiln_fleet_core::guest_move::GuestMovePlan,
@@ -235,6 +362,25 @@ impl CloudHypervisorGuestMoveProvider {
             Err(super::wire::ProviderStepReply::Confirmed(_)) => {
                 return Err("unexpected confirmed error branch".into());
             }
+        }
+
+        // Embed sealed coding-agent handoff atomically before hashing so the
+        // Bao Merkle manifest covers PTY scrollback, jj `@` op ID, Aspen CAS tree,
+        // and Kiln claim leases byte-for-byte.
+        if let Some(handoff) = self.agent_handoffs.get(plan.request.session.as_str()) {
+            if let Err(diag) = handoff.verify_against_plan(plan) {
+                return Ok(super::wire::ProviderStepReply::Failed {
+                    cause: format!("{}: {}", diag.code, diag.message),
+                });
+            }
+            let encoded = serde_json::to_vec_pretty(handoff).map_err(|e| e.to_string())?;
+            let handoff_path = snap_dir.join(super::bundle::CODING_AGENT_HANDOFF_FILENAME);
+            std::fs::write(&handoff_path, encoded).map_err(|e| {
+                format!(
+                    "guest_move_checkpoint: cannot write coding-agent handoff {}: {e}",
+                    handoff_path.display()
+                )
+            })?;
         }
 
         let (digest, total_bytes, file_count) = match super::bundle::scan::hash_snapshot_dir(

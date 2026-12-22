@@ -206,6 +206,9 @@ fn live_sdlc_control_fields_are_optional_and_validated() -> Result<(), String> {
     assert_eq!(base.wal_mode, None);
     assert_eq!(base.autoscale_state_dir, None);
     assert!(base.cloud_hypervisor_endpoints.is_empty());
+    assert!(base.active_move);
+    assert_eq!(base.lattice_reconnect_endpoint, None);
+    assert!(base.aspen_placement_voters.is_empty());
     assert_eq!(base.source_path, None);
 
     let mut positive = super::document();
@@ -354,5 +357,15 @@ fn verify_invalid_sdlc_controls() {
                 "max_slots": 4
             }
         ])
+    )));
+    assert!(super::is_refused(|value| super::set(
+        value,
+        "/lattice_reconnect_endpoint",
+        serde_json::json!("http://8.8.8.8:8099")
+    )));
+    assert!(super::is_refused(|value| super::set(
+        value,
+        "/aspen_placement_voters",
+        serde_json::json!(["coord", "aspen3"])
     )));
 }

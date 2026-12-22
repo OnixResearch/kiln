@@ -241,6 +241,92 @@ pub fn plan_derivation_worker(
     })
 }
 
+/// Context for starting a live host-drain migration of a derivation microVM.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DrainMigrationContext<'a> {
+    pub target: Placement,
+    pub operation: ContentId,
+    pub plan: DerivationMicroVmPlan,
+    pub intermediate_artifacts: Vec<IntermediateCasArtifact>,
+    pub now_unix_ms: u64,
+    pub drain_reason: &'a str,
+}
+
+/// Sealed coding-agent state witness preserved alongside a derivation microVM
+/// cutover (PTY scrollback digest, `jj` `@` op ID, Aspen CAS tree digest,
+/// active Kiln claim lease count, and host-agnostic overlay ULA IPv6).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodingAgentStateWitness {
+    pub pty_scrollback_digest: ContentId,
+    pub jj_op_id: String,
+    pub aspen_cas_tree_digest: ContentId,
+    pub active_claim_count: u32,
+    pub overlay_ipv6: String,
+    pub bundle_digest: ContentId,
+}
+
+impl CodingAgentStateWitness {
+    /// Validate witness fields fail-closed.
+    ///
+    /// # Errors
+    /// Returns [`Diagnostic`] if any digest, `jj_op_id`, or RFC 4193 ULA overlay
+    /// IPv6 address is malformed.
+    pub fn validate(&self) -> Result<(), Diagnostic> {
+        self.pty_scrollback_digest.validate()?;
+        self.aspen_cas_tree_digest.validate()?;
+        self.bundle_digest.validate()?;
+        if self.jj_op_id.is_empty()
+            || self.jj_op_id.len() > 128
+            || !self.jj_op_id.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(refused(
+                "derivation_coding_agent_jj_op",
+                "coding_agent_witness.jj_op_id",
+                "jj_op_id must be non-empty bounded hex",
+            ));
+        }
+        if !is_valid_rfc4193_ula_ipv6(&self.overlay_ipv6) {
+            return Err(refused(
+                "derivation_coding_agent_overlay",
+                "coding_agent_witness.overlay_ipv6",
+                "overlay_ipv6 must be a host-agnostic RFC 4193 ULA address",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn is_valid_rfc4193_ula_ipv6(addr: &str) -> bool {
+    if addr.is_empty()
+        || addr.len() > 64
+        || addr.contains('/')
+        || addr.bytes().any(|b| !(b.is_ascii_hexdigit() || b == b':'))
+    {
+        return false;
+    }
+    let groups: Vec<&str> = addr.split(':').collect();
+    if groups.len() != 8 {
+        return false;
+    }
+    let Some(first) = groups.first().copied() else {
+        return false;
+    };
+    if first.len() != 4 || !first.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Ok(prefix) = u16::from_str_radix(first, 16) else {
+        return false;
+    };
+    if !(0xfd00..=0xfdff).contains(&prefix) {
+        return false;
+    }
+    groups
+        .iter()
+        .skip(1)
+        .all(|g| !g.is_empty() && g.len() <= 4 && g.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// Zero-downtime live `placement-guest-move` state machine wrapper binding a
 /// running derivation worker's [`PausedHandoff`] to its verified intermediate
 /// CAS artifacts across a host drain.
@@ -253,6 +339,8 @@ pub struct DerivationGuestMove {
     pub cas_preservation_digest: ContentId,
     pub drain_reason: String,
     pub moved_at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coding_agent_witness: Option<CodingAgentStateWitness>,
 }
 
 impl DerivationGuestMove {
@@ -265,17 +353,19 @@ impl DerivationGuestMove {
     /// fence or attempt deadline has expired, any intermediate artifact is
     /// unverified/duplicate/malformed, or [`PausedHandoff::begin`] rejects the
     /// session/target placement.
-    #[allow(clippy::too_many_arguments)]
     pub fn begin_drain_migration(
         session: &RetainedSession,
         owner: &OwnerToken,
-        target: Placement,
-        operation: ContentId,
-        plan: DerivationMicroVmPlan,
-        intermediate_artifacts: Vec<IntermediateCasArtifact>,
-        now_unix_ms: u64,
-        drain_reason: &str,
+        context: DrainMigrationContext<'_>,
     ) -> Result<Self, Diagnostic> {
+        let DrainMigrationContext {
+            target,
+            operation,
+            plan,
+            intermediate_artifacts,
+            now_unix_ms,
+            drain_reason,
+        } = context;
         if drain_reason.trim().is_empty()
             || drain_reason.len() > MAX_LABEL_BYTES
             || drain_reason.chars().any(char::is_control)
@@ -306,7 +396,48 @@ impl DerivationGuestMove {
             cas_preservation_digest,
             drain_reason: drain_reason.to_string(),
             moved_at_unix_ms: now_unix_ms,
+            coding_agent_witness: None,
         })
+    }
+
+    /// Attach a sealed coding-agent session witness prior to destination restore.
+    ///
+    /// # Errors
+    /// Returns [`Diagnostic`] if the witness fails validation.
+    pub fn attach_coding_agent_witness(
+        &mut self,
+        witness: CodingAgentStateWitness,
+    ) -> Result<(), Diagnostic> {
+        witness.validate()?;
+        self.coding_agent_witness = Some(witness);
+        Ok(())
+    }
+
+    /// Verify that the destination coding-agent session witness matches the
+    /// sealed source witness byte-for-byte across cutover.
+    ///
+    /// # Errors
+    /// Returns [`Diagnostic`] if the witness is missing, invalid, or diverged.
+    pub fn verify_coding_agent_witness(
+        &self,
+        observed: &CodingAgentStateWitness,
+    ) -> Result<(), Diagnostic> {
+        observed.validate()?;
+        let expected = self.coding_agent_witness.as_ref().ok_or_else(|| {
+            refused(
+                "derivation_coding_agent_witness_missing",
+                "coding_agent_witness",
+                "no coding-agent session witness was attached before migration",
+            )
+        })?;
+        if expected != observed {
+            return Err(refused(
+                "derivation_coding_agent_witness_mismatch",
+                "coding_agent_witness",
+                "destination coding-agent session state diverged from sealed handoff witness",
+            ));
+        }
+        Ok(())
     }
 
     /// Current underlying [`HandoffPhase`].
@@ -393,8 +524,7 @@ impl DerivationGuestMove {
                 "original attempt deadline elapsed before destination resume",
             ));
         }
-        self.handoff
-            .record_resumed(session, owner, target_owner)
+        self.handoff.record_resumed(session, owner, target_owner)
     }
 
     /// Record observed source host retirement after destination ownership.
@@ -780,12 +910,14 @@ mod tests {
         let err = DerivationGuestMove::begin_drain_migration(
             &session,
             &owner,
-            target.clone(),
-            operation.clone(),
-            plan.clone(),
-            unverified,
-            2_000,
-            "host-drain-kernel-upgrade",
+            DrainMigrationContext {
+                target: target.clone(),
+                operation: operation.clone(),
+                plan: plan.clone(),
+                intermediate_artifacts: unverified,
+                now_unix_ms: 2_000,
+                drain_reason: "host-drain-kernel-upgrade",
+            },
         )
         .err()
         .unwrap_or_else(|| unreachable!());
@@ -795,15 +927,55 @@ mod tests {
         let mut guest_move = DerivationGuestMove::begin_drain_migration(
             &session,
             &owner,
-            target.clone(),
-            operation.clone(),
-            plan,
-            artifacts.clone(),
-            2_000,
-            "host-drain-kernel-upgrade",
+            DrainMigrationContext {
+                target: target.clone(),
+                operation: operation.clone(),
+                plan,
+                intermediate_artifacts: artifacts.clone(),
+                now_unix_ms: 2_000,
+                drain_reason: "host-drain-kernel-upgrade",
+            },
         )
         .unwrap_or_else(|e| unreachable!("{e:?}"));
         assert_eq!(guest_move.phase(), HandoffPhase::Intent);
+
+        let witness = CodingAgentStateWitness {
+            pty_scrollback_digest: cid('1'),
+            jj_op_id: "abcdef0123456789abcdef0123456789".to_string(),
+            aspen_cas_tree_digest: cid('2'),
+            active_claim_count: 2,
+            overlay_ipv6: "fd6b:696c:6e00:0001:0002:0003:0004:0005".to_string(),
+            bundle_digest: cid('3'),
+        };
+        guest_move
+            .attach_coding_agent_witness(witness.clone())
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        guest_move
+            .verify_coding_agent_witness(&witness)
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        let mut diverged = witness.clone();
+        diverged.active_claim_count = 1;
+        assert_eq!(
+            guest_move
+                .verify_coding_agent_witness(&diverged)
+                .err()
+                .map(|d| d.code),
+            Some("derivation_coding_agent_witness_mismatch".to_string())
+        );
+        for bad_ula in [
+            "fd:0:0:0:0:0:0:1",
+            "fd1:0:0:0:0:0:0:1",
+            "fe80:0:0:0:0:0:0:1",
+            "fd00:0:0:0:0:0:0:zzzz",
+        ] {
+            let mut bad_witness = witness.clone();
+            bad_witness.overlay_ipv6 = bad_ula.to_string();
+            assert_eq!(
+                bad_witness.validate().err().map(|d| d.code),
+                Some("derivation_coding_agent_overlay".to_string()),
+                "expected bad ULA refusal for {bad_ula}"
+            );
+        }
 
         guest_move
             .quiesce(&session, &owner)
@@ -876,13 +1048,7 @@ mod tests {
         let mut reversed_artifacts = artifacts;
         reversed_artifacts.reverse();
         let checkpoint_id = guest_move
-            .verify_checkpoint_and_cas(
-                &session,
-                &owner,
-                manifest,
-                expected,
-                &reversed_artifacts,
-            )
+            .verify_checkpoint_and_cas(&session, &owner, manifest, expected, &reversed_artifacts)
             .unwrap_or_else(|e| unreachable!("{e:?}"));
 
         let target_owner = OwnerToken {

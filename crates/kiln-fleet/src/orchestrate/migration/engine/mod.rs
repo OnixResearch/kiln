@@ -25,6 +25,82 @@ pub(super) fn map_core_error(code: &str, message: &str) -> String {
     format!("{prefix}: {code}: {message}")
 }
 
+fn has_two_host_kvm_endpoints(service: &crate::api::Service) -> bool {
+    let eligible = service
+        .config
+        .cloud_hypervisor_endpoints
+        .iter()
+        .filter(|ep| ep.max_slots > 0)
+        .count();
+    eligible >= 2
+}
+
+fn has_valid_raft_voters(service: &crate::api::Service) -> bool {
+    let voters = &service.config.aspen_placement_voters;
+    if voters.len() != 3 && voters.len() != 5 {
+        return false;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    voters
+        .iter()
+        .all(|v| !v.trim().is_empty() && seen.insert(v.as_str()))
+}
+
+fn has_lattice_reconnect(service: &crate::api::Service) -> bool {
+    service
+        .config
+        .lattice_reconnect_endpoint
+        .as_deref()
+        .is_some_and(|raw| super::lattice::LatticeReconnectTarget::parse(raw).is_ok())
+}
+
+/// Whether the service has all active-move runtime prerequisites configured
+/// (active_move enabled, >=2 Cloud Hypervisor hosts, Raft voter quorum, and
+/// live Lattice `/v1/guest-reconnect/handoff` endpoint).
+#[must_use]
+pub fn active_move_prerequisites_satisfied(service: &crate::api::Service) -> bool {
+    service.config.active_move
+        && has_two_host_kvm_endpoints(service)
+        && has_valid_raft_voters(service)
+        && has_lattice_reconnect(service)
+}
+
+fn build_configured_live_provider(
+    service: &crate::api::Service,
+) -> Option<Result<super::vmm::CloudHypervisorGuestMoveProvider, String>> {
+    if !active_move_prerequisites_satisfied(service) {
+        return None;
+    }
+    let lattice_raw = service.config.lattice_reconnect_endpoint.as_deref()?;
+    let lattice =
+        match super::lattice::LiveLatticeGuestReconnectAdapter::from_endpoint_str(lattice_raw) {
+            Ok(adapter) => adapter,
+            Err(err) => return Some(Err(err)),
+        };
+    let provider = match super::vmm::CloudHypervisorGuestMoveProvider::new(
+        service.config.cloud_hypervisor_endpoints.clone(),
+    ) {
+        Ok(p) => p,
+        Err(err) => return Some(Err(err)),
+    };
+    let Some(initial_leader) = service.config.aspen_placement_voters.first() else {
+        return Some(Err(
+            "guest_move_config: explicit aspen_placement_voters (3 or 5 voters) required for active_move"
+                .into(),
+        ));
+    };
+    let fence = match super::fence::MoltenRaftPlacementFence::new(
+        service.config.aspen_placement_voters.clone(),
+        initial_leader,
+    ) {
+        Ok(fence) => fence,
+        Err(err) => return Some(Err(err)),
+    };
+    Some(Ok(provider
+        .with_raft_fence(fence)
+        .with_lattice_reconnect(lattice)))
+}
+
 pub fn guest_move_overview(
     service: &crate::api::Service,
 ) -> Result<super::wire::GuestMoveOverview, String> {
@@ -34,28 +110,55 @@ pub fn guest_move_overview(
         .values()
         .map(|entry| super::wire::GuestMoveStatus::from_state(&entry.state, entry.updated_ms))
         .collect();
+    let kvm_ready = has_two_host_kvm_endpoints(service);
+    let raft_ready = has_valid_raft_voters(service);
+    let lattice_ready = has_lattice_reconnect(service);
+    let available = service.config.active_move && kvm_ready && raft_ready && lattice_ready;
+    let reason = if available {
+        "Active running guest move is enabled with Molten Raft (epoch, placement_fence) ownership fencing, Cloud Hypervisor Unix API sockets, Bao Merkle transfer, and live Lattice reconnect.".into()
+    } else if !service.config.active_move {
+        "Running guest move is disabled by configuration (active_move = false).".into()
+    } else {
+        "Running guest move fails closed before any effect until Aspen fence-guest-placement-ownership (Aspen #15), Lattice reconnect-restored-guest-sessions, and two-host KVM qualification are satisfied.".into()
+    };
     Ok(super::wire::GuestMoveOverview {
         schema: "kiln.fleet-guest-move-overview.v1".into(),
-        available: false,
-        reason: "Running guest move fails closed before any effect until Aspen fence-guest-placement-ownership (Aspen #15), Lattice reconnect-restored-guest-sessions, and two-host KVM qualification are satisfied.".into(),
+        available,
+        reason,
         prerequisites: vec![
             super::wire::GuestMovePrerequisite {
                 id: "fence-guest-placement-ownership".into(),
                 owner: "Aspen (#15)".into(),
-                satisfied: false,
-                detail: "Exclusive guest placement CAS and source resource fencing port unavailable".into(),
+                satisfied: raft_ready,
+                detail: if raft_ready {
+                    "Molten Raft monotonic (epoch, placement_fence) ownership fencing active".into()
+                } else {
+                    "Exclusive guest placement CAS and source resource fencing port unavailable"
+                        .into()
+                },
             },
             super::wire::GuestMovePrerequisite {
                 id: "reconnect-restored-guest-sessions".into(),
                 owner: "Lattice".into(),
-                satisfied: false,
-                detail: "Epoch-scoped restored guest session reconnect port unavailable".into(),
+                satisfied: lattice_ready,
+                detail: if lattice_ready {
+                    "Live Lattice /v1/guest-reconnect/handoff adapter configured".into()
+                } else {
+                    "Epoch-scoped restored guest session reconnect port unavailable".into()
+                },
             },
             super::wire::GuestMovePrerequisite {
                 id: "two-host-kvm-qualification".into(),
                 owner: "Operations".into(),
-                satisfied: false,
-                detail: "Two-host compatible KVM qualification not yet retained".into(),
+                satisfied: kvm_ready,
+                detail: if kvm_ready {
+                    format!(
+                        "{} Cloud Hypervisor KVM host endpoints configured",
+                        service.config.cloud_hypervisor_endpoints.len()
+                    )
+                } else {
+                    "Two-host compatible KVM qualification not yet retained".into()
+                },
             },
         ],
         ordered_steps: kiln_fleet_core::guest_move::GuestMoveStepKind::ORDERED.to_vec(),
@@ -69,6 +172,10 @@ pub fn preview_guest_move(
     request: kiln_fleet_core::guest_move::GuestMoveRequest,
     now_ms: u64,
 ) -> Result<kiln_fleet_core::guest_move::GuestMovePlan, String> {
+    if let Some(provider_result) = build_configured_live_provider(service) {
+        let provider = provider_result?;
+        return preview_with_provider(service, store, request, now_ms, &provider);
+    }
     preview_with_provider(
         service,
         store,
@@ -111,6 +218,10 @@ pub fn submit_guest_move(
     submission: kiln_fleet_core::guest_move::GuestMoveSubmit,
     now_ms: u64,
 ) -> Result<super::wire::GuestMoveStatus, String> {
+    if let Some(provider_result) = build_configured_live_provider(service) {
+        let mut provider = provider_result?;
+        return drive::submit_with_provider(service, store, submission, now_ms, &mut provider);
+    }
     drive::submit_with_provider(
         service,
         store,
