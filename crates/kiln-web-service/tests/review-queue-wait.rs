@@ -6,12 +6,12 @@
 mod harness;
 
 const LOAD: &[u8] = include_bytes!(concat!(
-    env!("KILN_WORKSPACE_ROOT"),
-    "/fixtures/review-queue-wait/load.json"
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/review-queue-wait/load.json"
 ));
 const EXPECTED: &[u8] = include_bytes!(concat!(
-    env!("KILN_WORKSPACE_ROOT"),
-    "/fixtures/review-queue-wait/expected.json"
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/review-queue-wait/expected.json"
 ));
 
 /// Outcomes, times and status transitions per mode, without run-specific identities.

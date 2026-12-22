@@ -31,13 +31,13 @@ impl ConcurrentMockServer {
         }
         let certificates =
             rustls_pemfile::certs(&mut std::io::Cursor::new(include_bytes!(concat!(
-                env!("KILN_WORKSPACE_ROOT"),
-                "/fixtures/http-observation/tls/cert.pem"
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../fixtures/http-observation/tls/cert.pem"
             ))))
             .collect::<Result<Vec<_>, _>>()?;
         let key = rustls_pemfile::private_key(&mut std::io::Cursor::new(include_bytes!(concat!(
-            env!("KILN_WORKSPACE_ROOT"),
-            "/fixtures/http-observation/tls/key.pem"
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/http-observation/tls/key.pem"
         ))))?
         .ok_or("TLS key missing")?;
         let config = Arc::new(
@@ -285,8 +285,8 @@ fn setup_fixture(
 
     let mut profile: crate::jobrunner::exec::cfg::WorkerProfile =
         serde_json::from_slice(include_bytes!(concat!(
-            env!("KILN_WORKSPACE_ROOT"),
-            "/fixtures/web-worker/profile.json"
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/web-worker/profile.json"
         )))?;
     profile.repository_path = repo_path.clone();
     profile.work_root = work_root;
@@ -304,8 +304,8 @@ fn setup_fixture(
     std::fs::write(
         &profile.tls_ca_path,
         include_bytes!(concat!(
-            env!("KILN_WORKSPACE_ROOT"),
-            "/fixtures/http-observation/tls/ca-cert.pem"
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/http-observation/tls/ca-cert.pem"
         )),
     )?;
 

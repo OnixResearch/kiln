@@ -4,8 +4,8 @@ use std::os::unix::fs::PermissionsExt as _;
 
 // Local Git fixture only: no worker, dispatch or authority is involved.
 const DEFINITION: &str = include_str!(concat!(
-    env!("KILN_WORKSPACE_ROOT"),
-    "/fixtures/source-projection/definition.json"
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/source-projection/definition.json"
 ));
 pub(super) const CARGO: &[u8] = b"[package]\nname = \"kiln-core\"\n";
 pub(super) const LIB: &[u8] = b"pub fn core() {}\n";

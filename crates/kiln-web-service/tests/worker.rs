@@ -1,6 +1,6 @@
 const PROFILE: &[u8] = include_bytes!(concat!(
-    env!("KILN_WORKSPACE_ROOT"),
-    "/fixtures/web-worker/profile.json"
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/web-worker/profile.json"
 ));
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;

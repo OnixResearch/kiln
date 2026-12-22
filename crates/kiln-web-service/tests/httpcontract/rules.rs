@@ -8,11 +8,13 @@ pub struct ClassifyInput<'a> {
     pub components: &'a serde_json::Value,
 }
 
-pub fn openapi_path() -> &'static str {
-    concat!(
-        env!("KILN_WORKSPACE_ROOT"),
-        "/contracts/http-api/openapi.json"
-    )
+pub fn openapi_path() -> std::path::PathBuf {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir
+        .parent()
+        .and_then(std::path::Path::parent)
+        .unwrap_or(manifest_dir)
+        .join("contracts/http-api/openapi.json")
 }
 
 pub fn load_openapi() -> crate::harness::TestResult<serde_json::Value> {

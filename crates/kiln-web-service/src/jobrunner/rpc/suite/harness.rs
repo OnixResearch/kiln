@@ -41,8 +41,8 @@ pub(super) fn fixture() -> TestResult<FixtureData> {
     let root_path = root.path().to_path_buf();
     let mut profile: crate::jobrunner::exec::cfg::WorkerProfile =
         serde_json::from_slice(include_bytes!(concat!(
-            env!("KILN_WORKSPACE_ROOT"),
-            "/fixtures/web-worker/profile.json"
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/web-worker/profile.json"
         )))?;
     profile.repository_path = root_path.join("repository");
     profile.work_root = root_path.join("work");
@@ -53,8 +53,8 @@ pub(super) fn fixture() -> TestResult<FixtureData> {
     std::fs::write(
         &profile.tls_ca_path,
         include_bytes!(concat!(
-            env!("KILN_WORKSPACE_ROOT"),
-            "/fixtures/http-observation/tls/ca-cert.pem"
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/http-observation/tls/ca-cert.pem"
         )),
     )?;
     let source = init_fixture_repo(&profile.repository_path, &profile.snapshot_limits)?;

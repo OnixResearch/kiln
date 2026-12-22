@@ -87,8 +87,12 @@ fn run_corpora(
         ),
         (types::NIX_CORPUS, nix_writable as fn(&str) -> Vec<String>),
     ] {
-        let corpus =
-            repo::read_corpus(std::path::Path::new(env!("KILN_WORKSPACE_ROOT")).join(corpus_path))?;
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace_root = manifest_dir
+            .parent()
+            .and_then(std::path::Path::parent)
+            .unwrap_or(manifest_dir);
+        let corpus = repo::read_corpus(workspace_root.join(corpus_path))?;
         for case in corpus.cases.iter().filter(|case| {
             matches!(
                 case.id.as_str(),

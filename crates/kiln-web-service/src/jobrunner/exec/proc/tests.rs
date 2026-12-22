@@ -1,8 +1,8 @@
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const PROFILE_FIXTURE: &[u8] = include_bytes!(concat!(
-    env!("KILN_WORKSPACE_ROOT"),
-    "/fixtures/web-worker/profile.json"
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/web-worker/profile.json"
 ));
 
 fn fixture_profile() -> TestResult<crate::jobrunner::exec::cfg::WorkerProfile> {

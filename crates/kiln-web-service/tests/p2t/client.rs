@@ -1,8 +1,8 @@
 use std::io::{Read, Write};
 
 const CA: &[u8] = include_bytes!(concat!(
-    env!("KILN_WORKSPACE_ROOT"),
-    "/fixtures/http-observation/tls/ca-cert.pem"
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/http-observation/tls/ca-cert.pem"
 ));
 const MAX_READY_ATTEMPTS: usize = 400;
 const MAX_RESPONSE_HEADERS: usize = 128;

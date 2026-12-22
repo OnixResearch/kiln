@@ -30,13 +30,13 @@ fn build_server_config() -> super::harness::TestResult<std::sync::Arc<rustls::Se
         Ok(()) | Err(_) => {}
     }
     let certificates = rustls_pemfile::certs(&mut std::io::Cursor::new(include_bytes!(concat!(
-        env!("KILN_WORKSPACE_ROOT"),
-        "/fixtures/http-observation/tls/cert.pem"
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/http-observation/tls/cert.pem"
     ))))
     .collect::<Result<Vec<_>, _>>()?;
     let key = rustls_pemfile::private_key(&mut std::io::Cursor::new(include_bytes!(concat!(
-        env!("KILN_WORKSPACE_ROOT"),
-        "/fixtures/http-observation/tls/key.pem"
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/http-observation/tls/key.pem"
     ))))?
     .ok_or("TLS key missing")?;
     let config = rustls::ServerConfig::builder()

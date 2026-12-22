@@ -6,8 +6,8 @@ fn compatible_peers_share_keys_but_changed_input_bytes_do_not() -> super::helper
     std::fs::write(second.path().join("input"), b"same input")?;
     let mut producer: crate::jobrunner::exec::cfg::WorkerProfile =
         serde_json::from_slice(include_bytes!(concat!(
-            env!("KILN_WORKSPACE_ROOT"),
-            "/fixtures/web-worker/profile.json"
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/web-worker/profile.json"
         )))?;
     producer.work_root = first.path().join("jobs");
     let mut consumer = producer.clone();

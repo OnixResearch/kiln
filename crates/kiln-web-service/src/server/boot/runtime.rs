@@ -223,19 +223,21 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     const TLS_CERT: &[u8] = include_bytes!(concat!(
-        env!("KILN_WORKSPACE_ROOT"),
-        "/fixtures/http-observation/tls/cert.pem"
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/http-observation/tls/cert.pem"
     ));
     const TLS_KEY: &[u8] = include_bytes!(concat!(
-        env!("KILN_WORKSPACE_ROOT"),
-        "/fixtures/http-observation/tls/key.pem"
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/http-observation/tls/key.pem"
     ));
     const TLS_CA: &[u8] = include_bytes!(concat!(
-        env!("KILN_WORKSPACE_ROOT"),
-        "/fixtures/http-observation/tls/ca-cert.pem"
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/http-observation/tls/ca-cert.pem"
     ));
 
-    fn test_client_tls_config(alpn: &[&[u8]]) -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
+    fn test_client_tls_config(
+        alpn: &[&[u8]],
+    ) -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut roots = rustls::RootCertStore::empty();
         for cert in rustls_pemfile::certs(&mut std::io::Cursor::new(TLS_CA)) {
@@ -244,9 +246,10 @@ mod tests {
                 .add(der)
                 .map_err(|err| format!("ca cert add: {err}"))?;
         }
-        let mut cfg = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let mut cfg =
+            rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+                .with_root_certificates(roots)
+                .with_no_client_auth();
         cfg.alpn_protocols = alpn.iter().map(|proto| (*proto).to_vec()).collect();
         Ok(std::sync::Arc::new(cfg))
     }

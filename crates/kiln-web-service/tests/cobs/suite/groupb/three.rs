@@ -155,8 +155,8 @@ fn kiln_published_job_history_is_visible() -> crate::helpers::TestResult {
     let repository = git2::Repository::init_bare(root.path().join("kiln-jobs.git"))?;
     let kind = "xyz.radworks.job";
     let fixture: Vec<serde_json::Value> = serde_json::from_str(include_str!(concat!(
-        env!("KILN_WORKSPACE_ROOT"),
-        "/fixtures/radicle/job-actions.json"
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/radicle/job-actions.json"
     )))?;
     let object = crate::helpers::record_operation(
         &repository,

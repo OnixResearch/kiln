@@ -4,12 +4,12 @@ pub(crate) type CapturedRequest = (String, String, Option<serde_json::Value>);
 type CapturedRequests = std::sync::Arc<std::sync::Mutex<Vec<CapturedRequest>>>;
 
 const CERT: &[u8] = include_bytes!(concat!(
-    env!("KILN_WORKSPACE_ROOT"),
-    "/fixtures/http-observation/tls/cert.pem"
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/http-observation/tls/cert.pem"
 ));
 const KEY: &[u8] = include_bytes!(concat!(
-    env!("KILN_WORKSPACE_ROOT"),
-    "/fixtures/http-observation/tls/key.pem"
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/http-observation/tls/key.pem"
 ));
 
 const MAX_ACCEPT_POLLS: usize = 2_000;

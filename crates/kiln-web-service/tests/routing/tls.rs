@@ -2,16 +2,16 @@ use std::io::Read as _;
 use std::io::Write as _;
 
 pub const CA: &[u8] = include_bytes!(concat!(
-    env!("KILN_WORKSPACE_ROOT"),
-    "/fixtures/http-observation/tls/ca-cert.pem"
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/http-observation/tls/ca-cert.pem"
 ));
 pub const CERT: &[u8] = include_bytes!(concat!(
-    env!("KILN_WORKSPACE_ROOT"),
-    "/fixtures/http-observation/tls/cert.pem"
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/http-observation/tls/cert.pem"
 ));
 pub const KEY: &[u8] = include_bytes!(concat!(
-    env!("KILN_WORKSPACE_ROOT"),
-    "/fixtures/http-observation/tls/key.pem"
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/http-observation/tls/key.pem"
 ));
 
 const MAX_HTTP_RESPONSE_BYTES: usize = 1_048_576;

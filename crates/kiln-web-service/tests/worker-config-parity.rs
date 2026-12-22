@@ -22,9 +22,8 @@ use std::process::Command;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-/// Resolved from this crate's own manifest directory: `KILN_WORKSPACE_ROOT` is
-/// baked by a build script whose cached output can name another worktree when
-/// `CARGO_TARGET_DIR` is shared.
+/// Resolved from this crate's own manifest directory (test-only; never baked
+/// into production binaries via a build script).
 fn config_directory() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config")
 }
@@ -38,7 +37,11 @@ fn nickel_available() -> bool {
 
 /// Export Nickel `source` and return the exact stdout bytes (the bytes an
 /// operator would pin) together with their parsed JSON.
-fn export(directory: &Path, name: &str, source: &str) -> Result<(Vec<u8>, serde_json::Value), String> {
+fn export(
+    directory: &Path,
+    name: &str,
+    source: &str,
+) -> Result<(Vec<u8>, serde_json::Value), String> {
     let path = directory.join(format!("{name}.ncl"));
     std::fs::write(&path, source).map_err(|error| error.to_string())?;
     let output = Command::new("nickel")
@@ -54,7 +57,11 @@ fn export(directory: &Path, name: &str, source: &str) -> Result<(Vec<u8>, serde_
 }
 
 /// `make (inputs & { extra })` over the reviewed fixture inputs.
-fn export_with(directory: &Path, name: &str, extra: &str) -> Result<(Vec<u8>, serde_json::Value), String> {
+fn export_with(
+    directory: &Path,
+    name: &str,
+    extra: &str,
+) -> Result<(Vec<u8>, serde_json::Value), String> {
     let config = config_directory();
     let source = format!(
         "let make = import \"{}\" in\nlet input = import \"{}\" in\nmake (input & {{ {extra} }})\n",
@@ -84,7 +91,9 @@ fn nickel_export_of_the_reviewed_inputs_loads_through_the_production_loader() ->
     assert_eq!(profile.project_id, "fixture");
     assert_eq!(
         Some(profile.source_repository.as_str()),
-        exported.get("source_repository").and_then(serde_json::Value::as_str)
+        exported
+            .get("source_repository")
+            .and_then(serde_json::Value::as_str)
     );
     assert_eq!(profile.source_repository, "a".repeat(64));
     Ok(())
@@ -134,19 +143,37 @@ fn every_optional_rust_declaration_is_expressible_in_nickel_and_round_trips() ->
     let (bytes, _) = export_with(directory.path(), "full", extra)?;
     let profile = load(directory.path(), &bytes)?;
     assert_eq!(profile.max_step_concurrency, Some(8));
-    assert_eq!(profile.base_revision.as_deref(), Some("0123456789abcdef0123456789abcdef01234567"));
+    assert_eq!(
+        profile.base_revision.as_deref(),
+        Some("0123456789abcdef0123456789abcdef01234567")
+    );
     assert_eq!(profile.changed_paths, ["crates/a/src/lib.rs"]);
-    assert_eq!(profile.fleet_origin.as_deref(), Some("https://fleet.example.invalid:7443"));
-    assert_eq!(profile.state_dir.as_deref(), Some(Path::new("/srv/kiln/state")));
+    assert_eq!(
+        profile.fleet_origin.as_deref(),
+        Some("https://fleet.example.invalid:7443")
+    );
+    assert_eq!(
+        profile.state_dir.as_deref(),
+        Some(Path::new("/srv/kiln/state"))
+    );
     assert!(profile.build_graph.is_some());
     let steps: Vec<(&str, u8, &[String])> = profile
         .steps
         .iter()
-        .map(|step| (step.node_id.as_str(), step.retry_limit, step.depends_on.as_slice()))
+        .map(|step| {
+            (
+                step.node_id.as_str(),
+                step.retry_limit,
+                step.depends_on.as_slice(),
+            )
+        })
         .collect();
     assert_eq!(
         steps,
-        [("build", 2, &[][..]), ("test", 0, &["build".to_owned()][..])]
+        [
+            ("build", 2, &[][..]),
+            ("test", 0, &["build".to_owned()][..])
+        ]
     );
     Ok(())
 }
@@ -159,13 +186,25 @@ fn nickel_contracts_reject_what_rust_would_refuse() -> TestResult {
     }
     let directory = tempfile::tempdir()?;
     for (name, extra) in [
-        ("short-source-repository", r#"source_repository | force = "abc""#),
-        ("upper-source-repository", r#"source_repository | force = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA""#),
-        ("zero-base-revision", r#"base_revision = "0000000000000000000000000000000000000000""#),
+        (
+            "short-source-repository",
+            r#"source_repository | force = "abc""#,
+        ),
+        (
+            "upper-source-repository",
+            r#"source_repository | force = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA""#,
+        ),
+        (
+            "zero-base-revision",
+            r#"base_revision = "0000000000000000000000000000000000000000""#,
+        ),
         ("zero-concurrency", "max_step_concurrency = 0"),
         ("excess-concurrency", "max_step_concurrency = 33"),
         ("relative-state-dir", r#"state_dir = "state""#),
-        ("plain-http-fleet", r#"fleet_origin = "http://fleet.example.invalid""#),
+        (
+            "plain-http-fleet",
+            r#"fleet_origin = "http://fleet.example.invalid""#,
+        ),
         ("unknown-field", r#"command_from_request = true"#),
     ] {
         assert!(
@@ -206,7 +245,10 @@ fn a_profile_missing_a_required_field_names_exactly_that_field() -> TestResult {
     let error = load(directory.path(), &serde_json::to_vec_pretty(&value)?)
         .err()
         .ok_or("an unknown field must be refused")?;
-    assert!(error.contains("unknown field `command_from_request`"), "{error}");
+    assert!(
+        error.contains("unknown field `command_from_request`"),
+        "{error}"
+    );
     let mut value = original;
     *value
         .pointer_mut("/command_timeout_ms")

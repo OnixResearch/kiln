@@ -1,12 +1,12 @@
 use std::os::unix::fs::PermissionsExt;
 
 const CERT: &[u8] = include_bytes!(concat!(
-    env!("KILN_WORKSPACE_ROOT"),
-    "/fixtures/http-observation/tls/cert.pem"
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/http-observation/tls/cert.pem"
 ));
 const KEY: &[u8] = include_bytes!(concat!(
-    env!("KILN_WORKSPACE_ROOT"),
-    "/fixtures/http-observation/tls/key.pem"
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/http-observation/tls/key.pem"
 ));
 const TOKEN_LENGTH: usize = 64;
 

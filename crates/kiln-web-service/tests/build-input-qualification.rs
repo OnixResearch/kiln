@@ -8,12 +8,12 @@
 mod harness;
 
 const CORPUS: &[u8] = include_bytes!(concat!(
-    env!("KILN_WORKSPACE_ROOT"),
-    "/fixtures/build-inputs/corpus.json"
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/build-inputs/corpus.json"
 ));
 const EXPECTED: &[u8] = include_bytes!(concat!(
-    env!("KILN_WORKSPACE_ROOT"),
-    "/fixtures/build-inputs/expected.json"
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/build-inputs/expected.json"
 ));
 
 /// A receipt without what this host measured, and without executions when

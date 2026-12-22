@@ -7,16 +7,16 @@ pub mod setup;
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 pub const CA_PEM: &[u8] = include_bytes!(concat!(
-    env!("KILN_WORKSPACE_ROOT"),
-    "/fixtures/http-observation/tls/ca-cert.pem"
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/http-observation/tls/ca-cert.pem"
 ));
 pub const CERT_PEM: &[u8] = include_bytes!(concat!(
-    env!("KILN_WORKSPACE_ROOT"),
-    "/fixtures/http-observation/tls/cert.pem"
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/http-observation/tls/cert.pem"
 ));
 pub const KEY_PEM: &[u8] = include_bytes!(concat!(
-    env!("KILN_WORKSPACE_ROOT"),
-    "/fixtures/http-observation/tls/key.pem"
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/http-observation/tls/key.pem"
 ));
 
 pub fn repo_root() -> TestResult<std::path::PathBuf> {

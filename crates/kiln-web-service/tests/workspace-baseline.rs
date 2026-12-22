@@ -6,12 +6,12 @@
 mod harness;
 
 const CORPUS: &[u8] = include_bytes!(concat!(
-    env!("KILN_WORKSPACE_ROOT"),
-    "/fixtures/workspace-corpus/corpus.json"
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/workspace-corpus/corpus.json"
 ));
 const EXPECTED: &[u8] = include_bytes!(concat!(
-    env!("KILN_WORKSPACE_ROOT"),
-    "/fixtures/workspace-corpus/expected.json"
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/workspace-corpus/expected.json"
 ));
 
 // r[verify kiln.source.projection.materialization.scenario.baseline]

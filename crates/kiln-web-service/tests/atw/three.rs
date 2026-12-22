@@ -2,16 +2,16 @@ use http_body_util::BodyExt as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const TLS_CERT: &[u8] = include_bytes!(concat!(
-    env!("KILN_WORKSPACE_ROOT"),
-    "/fixtures/http-observation/tls/cert.pem"
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/http-observation/tls/cert.pem"
 ));
 const TLS_KEY: &[u8] = include_bytes!(concat!(
-    env!("KILN_WORKSPACE_ROOT"),
-    "/fixtures/http-observation/tls/key.pem"
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/http-observation/tls/key.pem"
 ));
 const TLS_CA: &[u8] = include_bytes!(concat!(
-    env!("KILN_WORKSPACE_ROOT"),
-    "/fixtures/http-observation/tls/ca-cert.pem"
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/http-observation/tls/ca-cert.pem"
 ));
 
 fn server_tls_config() -> super::support::TestResult<std::sync::Arc<rustls::ServerConfig>> {
@@ -85,7 +85,8 @@ fn async_tls13_serves_http2_binary_headers_concurrent_sse_and_slowloris_timeout(
                         .with_header("x-frame-options", "DENY")
                         .into()
                     } else if req.path == "/sse" {
-                        let (tx, stream) = kiln_http_shell::async_server::SseStreamHandle::channel(8);
+                        let (tx, stream) =
+                            kiln_http_shell::async_server::SseStreamHandle::channel(8);
                         let stream = stream.with_headers(vec![
                             ("x-frame-options".to_owned(), "DENY".to_owned()),
                             (
@@ -216,7 +217,10 @@ fn async_tls13_serves_http2_binary_headers_concurrent_sse_and_slowloris_timeout(
         .map_err(|_| String::from("sse read timeout"))?
         .map_err(super::support::err)?;
         let sse_text = String::from_utf8_lossy(&sse_raw);
-        assert!(sse_text.contains("event: ready"), "missing ready: {sse_text}");
+        assert!(
+            sse_text.contains("event: ready"),
+            "missing ready: {sse_text}"
+        );
         assert!(
             sse_text.contains("strict-transport-security: max-age=31536000"),
             "missing HSTS on SSE: {sse_text}"
@@ -224,12 +228,10 @@ fn async_tls13_serves_http2_binary_headers_concurrent_sse_and_slowloris_timeout(
 
         // Confirm slowloris TLS socket was dropped by server's header_read_timeout.
         let mut probe = [0_u8; 8];
-        let slow_closed = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            slow_tcp.read(&mut probe),
-        )
-        .await
-        .map_err(|_| String::from("slowloris TLS socket was not closed on timeout"))?;
+        let slow_closed =
+            tokio::time::timeout(std::time::Duration::from_secs(2), slow_tcp.read(&mut probe))
+                .await
+                .map_err(|_| String::from("slowloris TLS socket was not closed on timeout"))?;
         assert!(
             matches!(slow_closed, Ok(0) | Err(_)),
             "expected slowloris TLS handshake to close, got {slow_closed:?}"
