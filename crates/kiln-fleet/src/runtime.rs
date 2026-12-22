@@ -90,13 +90,19 @@ pub fn env_var(key: &str) -> Option<String> {
     env_var_os(key).and_then(|value| value.into_string().ok())
 }
 
+/// Hermetic fallback `PATH` used only when `HOST_CONTEXT` has not been installed.
+/// Never captures the build host's compile-time `PATH` (`option_env!("PATH")`),
+/// which would leak `/nix/store/*` toolchain paths and user home directories into
+/// release binary `.rodata` and poison runtime closure scans.
+const HERMETIC_FALLBACK_PATH: &str = "/run/current-system/sw/bin:/usr/bin:/bin";
+
 /// Reads an environment variable as `OsString` from the captured process environment.
 pub fn env_var_os(key: &str) -> Option<std::ffi::OsString> {
     if let Some(context) = HOST_CONTEXT.get() {
         return context.env.get(std::ffi::OsStr::new(key)).cloned();
     }
     if key == "PATH" {
-        return option_env!("PATH").map(std::ffi::OsString::from);
+        return Some(std::ffi::OsString::from(HERMETIC_FALLBACK_PATH));
     }
     None
 }
@@ -149,4 +155,20 @@ pub const fn default_empty_map<K, V>() -> std::collections::BTreeMap<K, V> {
 /// Explicit serde default returning an empty `BTreeSet`.
 pub const fn default_empty_set<T>() -> std::collections::BTreeSet<T> {
     std::collections::BTreeSet::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_var_os_path_fallback_is_hermetic() {
+        assert!(!HERMETIC_FALLBACK_PATH.contains("/nix/store/"));
+        assert!(!HERMETIC_FALLBACK_PATH.contains("/mantle/store/"));
+        assert!(!HERMETIC_FALLBACK_PATH.contains("/home/"));
+        if HOST_CONTEXT.get().is_none() {
+            let value = env_var_os("PATH").and_then(|os| os.into_string().ok());
+            assert_eq!(value.as_deref(), Some(HERMETIC_FALLBACK_PATH));
+        }
+    }
 }
