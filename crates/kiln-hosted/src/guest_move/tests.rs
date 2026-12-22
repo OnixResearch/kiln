@@ -1078,5 +1078,21 @@ fn hosted_lattice_adapter_enforces_crlf_symlink_chunked_and_reconcile_binding() 
         run_single_response(conflict_http)?,
         NativeReconnectObservation::StillUnknown { .. }
     ));
+
+    // Signed Content-Length "+5" -> StillUnknown (fail closed!).
+    let signed_cl_http = b"HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\nhello".to_vec();
+    assert!(matches!(
+        run_single_response(signed_cl_http)?,
+        NativeReconnectObservation::StillUnknown { .. }
+    ));
+
+    // Framing-aware chunked completion must NOT stop early when payload contains `0\r\n\r\n`
+    // or `10\r\n` + `\r\n` before the final terminator arrives.
+    assert!(!lattice_reconnect::is_chunked_complete(
+        b"10\r\n01234567890\r\n\r\n"
+    ));
+    assert!(lattice_reconnect::is_chunked_complete(
+        b"10\r\n01234567890\r\n\r\nX\r\n0\r\n\r\n"
+    ));
     Ok(())
 }

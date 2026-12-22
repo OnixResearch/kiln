@@ -689,11 +689,45 @@ fn is_complete(raw: &[u8], headers: ParsedHeaders) -> bool {
     }
     if headers.is_chunked {
         let body = raw.get(headers.header_end..).unwrap_or(&[]);
-        return body.ends_with(b"0\r\n\r\n");
+        return is_chunked_complete(body);
     }
     headers
         .content_length
         .is_some_and(|cl| raw.len() >= headers.header_end.saturating_add(cl))
+}
+
+pub(super) fn is_chunked_complete(raw_body: &[u8]) -> bool {
+    let mut cursor: usize = 0;
+    loop {
+        let Some(rest) = raw_body.get(cursor..) else {
+            return false;
+        };
+        let Some(crlf_pos) = rest.windows(2).position(|w| w == b"\r\n") else {
+            return false;
+        };
+        let Ok(size_line) = std::str::from_utf8(rest.get(..crlf_pos).unwrap_or(&[])) else {
+            // Malformed header: stop reading so decode_chunked_body fails closed immediately.
+            return true;
+        };
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return true;
+        }
+        let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
+            return true;
+        };
+        cursor = cursor.saturating_add(crlf_pos).saturating_add(2);
+        if chunk_len == 0 {
+            return raw_body.len() >= cursor.saturating_add(2);
+        }
+        let Some(next_cursor) = cursor.checked_add(chunk_len).and_then(|c| c.checked_add(2)) else {
+            return true;
+        };
+        if raw_body.len() < next_cursor {
+            return false;
+        }
+        cursor = next_cursor;
+    }
 }
 
 fn decode_chunked_body(raw_body: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
@@ -775,9 +809,13 @@ fn parse_headers(header_bytes: &[u8], header_end: usize) -> Result<ParsedHeaders
         if let Some((name, value)) = line.split_once(':') {
             let trimmed_name = name.trim();
             if trimmed_name.eq_ignore_ascii_case("content-length") {
-                let parsed = value.trim().parse::<usize>().map_err(|_| {
-                    format!("lattice HTTP invalid Content-Length '{}'", value.trim())
-                })?;
+                let val = value.trim();
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(format!("lattice HTTP invalid Content-Length '{val}'"));
+                }
+                let parsed = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("lattice HTTP invalid Content-Length '{val}'"))?;
                 if let Some(prev) = content_length
                     && prev != parsed
                 {

@@ -23,7 +23,6 @@ pub const DEFAULT_IROH_BAO_IO_TIMEOUT: std::time::Duration = std::time::Duration
 const WIRE_STATUS_OK: u8 = 0x00;
 const WIRE_STATUS_ERR: u8 = 0x01;
 const UNAUTHORIZED_PEER_CLOSE_CODE: u32 = 1;
-const CAPACITY_EXCEEDED_CLOSE_CODE: u32 = 2;
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -328,30 +327,25 @@ impl IrohBaoCheckpointServer {
                         break;
                     };
                     let Ok(permit) = Arc::clone(&conn_slots).try_acquire_owned() else {
-                        if let Ok(connecting) = incoming.accept()
-                            && let Ok(conn) = connecting.await
-                        {
-                            conn.close(CAPACITY_EXCEEDED_CLOSE_CODE.into(), b"concurrency_limit");
-                        }
+                        incoming.refuse();
                         continue;
                     };
-                    let Ok(connecting) = incoming.accept() else {
-                        drop(permit);
-                        continue;
-                    };
-                    let Ok(Ok(conn)) = tokio::time::timeout(io_timeout, connecting).await else {
-                        drop(permit);
-                        continue;
-                    };
-                    let remote_id = conn.remote_id();
-                    if !allowed_peers.contains(&remote_id) {
-                        conn.close(UNAUTHORIZED_PEER_CLOSE_CODE.into(), b"unauthorized_peer");
-                        drop(permit);
-                        continue;
-                    }
                     let root = snapshot_root.clone();
+                    let allowed = Arc::clone(&allowed_peers);
                     tokio::spawn(async move {
                         let _permit = permit;
+                        let Ok(connecting) = incoming.accept() else {
+                            return;
+                        };
+                        let Ok(Ok(conn)) = tokio::time::timeout(io_timeout, connecting).await
+                        else {
+                            return;
+                        };
+                        let remote_id = conn.remote_id();
+                        if !allowed.contains(&remote_id) {
+                            conn.close(UNAUTHORIZED_PEER_CLOSE_CODE.into(), b"unauthorized_peer");
+                            return;
+                        }
                         if let Ok(Ok((send, recv))) =
                             tokio::time::timeout(io_timeout, conn.accept_bi()).await
                         {

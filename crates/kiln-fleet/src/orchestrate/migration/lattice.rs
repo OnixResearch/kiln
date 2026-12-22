@@ -602,11 +602,45 @@ fn is_complete(raw: &[u8], headers: ParsedHeaders) -> bool {
     }
     if headers.is_chunked {
         let body = raw.get(headers.header_end..).unwrap_or(&[]);
-        return body.ends_with(b"0\r\n\r\n");
+        return is_chunked_complete(body);
     }
     headers
         .content_length
         .is_some_and(|cl| raw.len() >= headers.header_end.saturating_add(cl))
+}
+
+fn is_chunked_complete(raw_body: &[u8]) -> bool {
+    let mut cursor: usize = 0;
+    loop {
+        let Some(rest) = raw_body.get(cursor..) else {
+            return false;
+        };
+        let Some(crlf_pos) = rest.windows(2).position(|w| w == b"\r\n") else {
+            return false;
+        };
+        let Ok(size_line) = std::str::from_utf8(rest.get(..crlf_pos).unwrap_or(&[])) else {
+            // Malformed header: stop reading so decode_chunked_body fails closed immediately.
+            return true;
+        };
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return true;
+        }
+        let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
+            return true;
+        };
+        cursor = cursor.saturating_add(crlf_pos).saturating_add(2);
+        if chunk_len == 0 {
+            return raw_body.len() >= cursor.saturating_add(2);
+        }
+        let Some(next_cursor) = cursor.checked_add(chunk_len).and_then(|c| c.checked_add(2)) else {
+            return true;
+        };
+        if raw_body.len() < next_cursor {
+            return false;
+        }
+        cursor = next_cursor;
+    }
 }
 
 fn decode_chunked_body(raw_body: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
@@ -688,9 +722,13 @@ fn parse_headers(header_bytes: &[u8], header_end: usize) -> Result<ParsedHeaders
         if let Some((name, value)) = line.split_once(':') {
             let trimmed_name = name.trim();
             if trimmed_name.eq_ignore_ascii_case("content-length") {
-                let parsed = value.trim().parse::<usize>().map_err(|_| {
-                    format!("lattice HTTP invalid Content-Length '{}'", value.trim())
-                })?;
+                let val = value.trim();
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(format!("lattice HTTP invalid Content-Length '{val}'"));
+                }
+                let parsed = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("lattice HTTP invalid Content-Length '{val}'"))?;
                 if let Some(prev) = content_length
                     && prev != parsed
                 {
@@ -739,9 +777,26 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n";
         assert!(super::parse_headers(conflict, conflict.len()).is_err());
 
+        // Reject signed Content-Length like "+5".
+        let signed_cl = b"HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\n";
+        assert!(super::parse_headers(signed_cl, signed_cl.len()).is_err());
+
         // Reject unsupported transfer encoding.
         let unsupported = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n";
         assert!(super::parse_headers(unsupported, unsupported.len()).is_err());
+
+        // Framing-aware chunked completion must NOT stop early when payload contains `0\r\n\r\n`
+        // or when a chunk header like `10\r\n` is followed by `\r\n` payload bytes.
+        let partial_split = b"10\r\n01234567890\r\n\r\n";
+        assert!(!super::is_chunked_complete(partial_split));
+        let partial_payload_ends_0crlf = b"a\r\nabcde0\r\n\r\n";
+        assert!(!super::is_chunked_complete(partial_payload_ends_0crlf));
+        let full_with_embedded_marker = b"10\r\n01234567890\r\n\r\nX\r\n0\r\n\r\n";
+        assert!(super::is_chunked_complete(full_with_embedded_marker));
+        assert_eq!(
+            super::decode_chunked_body(full_with_embedded_marker, 64).as_deref(),
+            Ok(b"01234567890\r\n\r\nX".as_slice())
+        );
 
         // Decode valid bounded chunked body and reject oversized chunked body.
         let chunked = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
