@@ -67,7 +67,15 @@ impl super::super::port::GuestMoveAdmission for super::CloudHypervisorGuestMoveP
                 vm,
                 is_guest: true,
             };
-            super::super::engine::classify_fleet_source(store, request, context)?
+            let mut classified =
+                super::super::engine::classify_fleet_source(store, request, context)?;
+            if let Some(authoritative_host) = self
+                .raft_fence
+                .lock_owner(&request.attempt, &request.session)
+            {
+                classified.source_host = authoritative_host.to_owned();
+            }
+            classified
         };
         let _ = self.endpoint(&source.source_host)?;
         Ok(source)

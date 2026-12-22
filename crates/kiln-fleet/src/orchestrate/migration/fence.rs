@@ -435,6 +435,20 @@ impl MoltenRaftPlacementFence {
         self.committed_tuples.get(&key).copied()
     }
 
+    /// Current committed Raft placement lock owner host for `(attempt, session)`, if any.
+    #[must_use]
+    pub fn lock_owner(
+        &self,
+        attempt: &kiln_types::ContentId,
+        session: &kiln_types::ContentId,
+    ) -> Option<&str> {
+        let key = lock_key(attempt, session);
+        self.coordination
+            .locks
+            .get(&key)
+            .map(|lock| lock.owner.as_str())
+    }
+
     /// Commit destination placement ownership through Raft with strict monotonic
     /// `(epoch, placement_fence)` validation.
     pub fn grant_destination_placement(
@@ -588,7 +602,12 @@ impl MoltenRaftPlacementFence {
             return Ok(super::wire::ProviderStepReply::Failed { cause });
         }
         let key = lock_key(&plan.request.attempt, &plan.request.session);
-        let Some(grant) = self.grants.get(&key).cloned() else {
+        let Some(grant) = self
+            .grants
+            .get(&key)
+            .filter(|grant| grant.plan == plan.identity)
+            .cloned()
+        else {
             return Ok(super::wire::ProviderStepReply::Confirmed(
                 super::vmm::blake3_content_id(
                     "kiln.fleet.raft-no-grant.v1",

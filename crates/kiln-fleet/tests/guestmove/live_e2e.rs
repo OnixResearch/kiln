@@ -719,11 +719,18 @@ fn service_persists_live_provider_raft_fence_lattice_watermark_and_checkpoint_le
         std::sync::Arc::ptr_eq(&provider_before, &provider_after),
         "Service must reuse the exact same Arc persistent live guest-move provider"
     );
-    {
+    let commit_index_after_first = {
         let guard = provider_after
             .lock()
             .map_err(|_| "live provider lock poisoned".to_owned())?;
-        assert!(guard.raft_fence().current_commit_index() >= 2);
+        let commit_idx = guard.raft_fence().current_commit_index();
+        assert!(commit_idx >= 2);
+        assert_eq!(
+            guard
+                .raft_fence()
+                .lock_owner(&session.attempt, &session.identity),
+            Some("dst-host")
+        );
         assert_eq!(
             guard
                 .raft_fence()
@@ -742,21 +749,44 @@ fn service_persists_live_provider_raft_fence_lattice_watermark_and_checkpoint_le
             .ok_or_else(|| "missing persisted checkpoint receipt after first move".to_owned())?;
         assert_eq!(receipt.move_id, plan_first.identity);
         assert!(receipt.file_count >= 3);
-    }
+        commit_idx
+    };
 
-    let dst_paths_after_first = pair.dst_server.paths()?;
+    let src_paths_after_first = pair.src_server.paths()?;
     let lattice_count_after_first = pair.lattice_server.recorded_handoffs()?.len();
     assert_eq!(lattice_count_after_first, 1);
 
+    // Since authoritative Raft ownership is now on `dst-host`, previewing a move targeting
+    // `dst-host` again fails closed with `guest_move_same_host`.
+    let same_host_err = kiln_fleet::guest_move::preview_guest_move(
+        &configured_service,
+        &mut store,
+        kiln_fleet_core::guest_move::GuestMoveRequest {
+            attempt: session.attempt.clone(),
+            session: session.identity.clone(),
+            fence: session.fence,
+            placement_version: 5,
+            destination: "dst-host".into(),
+        },
+        90_005,
+    )
+    .err()
+    .ok_or_else(|| "expected preview to same authoritative host to fail closed".to_owned())?;
+    assert!(
+        same_host_err.contains("guest_move_same_host"),
+        "expected guest_move_same_host, got: {same_host_err}"
+    );
+
     // Call 2: sequential API call against the SAME `Service` with a stale epoch
-    // (`placement_version = 3` -> `target_placement_version = 4 <= committed 5`).
-    // MUST be rejected fail-closed by the persistent Raft fence BEFORE destination restore!
+    // (`dst-host` -> `src-host`, `placement_version = 3` -> `target_placement_version = 4 <= committed 5`).
+    // MUST be rejected fail-closed by the persistent Raft fence BEFORE destination restore,
+    // AND its rollback MUST NOT revoke Call 1's live committed Raft lock on `dst-host`!
     let req_stale = kiln_fleet_core::guest_move::GuestMoveRequest {
         attempt: session.attempt.clone(),
         session: session.identity.clone(),
         fence: session.fence,
         placement_version: 3,
-        destination: "dst-host".into(),
+        destination: "src-host".into(),
     };
     let plan_stale = kiln_fleet::guest_move::preview_guest_move(
         &configured_service,
@@ -764,6 +794,7 @@ fn service_persists_live_provider_raft_fence_lattice_watermark_and_checkpoint_le
         req_stale.clone(),
         90_010,
     )?;
+    assert_eq!(plan_stale.source_host, "dst-host");
     assert_ne!(plan_stale.identity, plan_first.identity);
     let status_stale = kiln_fleet::guest_move::submit_guest_move(
         &configured_service,
@@ -798,10 +829,10 @@ fn service_persists_live_provider_raft_fence_lattice_watermark_and_checkpoint_le
         "expected guest_move_stale_fence diagnostic, got: {restore_diag}"
     );
 
-    // Destination VMM and Lattice server must NOT receive any calls for the stale move.
+    // Destination VMM (`src-host`) and Lattice server must NOT receive any calls for the stale move.
     assert_eq!(
-        pair.dst_server.paths()?,
-        dst_paths_after_first,
+        pair.src_server.paths()?,
+        src_paths_after_first,
         "persistent Raft fence must block destination vm.restore on stale second call"
     );
     assert_eq!(
@@ -810,10 +841,104 @@ fn service_persists_live_provider_raft_fence_lattice_watermark_and_checkpoint_le
         "persistent Raft fence must block Lattice handoff on stale second call"
     );
     assert_eq!(
-        pair.src_server.paths()?.last(),
+        pair.dst_server.paths()?.last(),
         Some(&("PUT".to_owned(), "/api/v1/vm.resume".to_owned())),
-        "stale move aborted before restore must cleanly roll back source with vm.resume"
+        "stale move aborted before restore must cleanly roll back active source (dst-host) with vm.resume"
     );
+
+    // CRITICAL B1 CHECK: Call 2's rollback MUST NOT revoke Call 1's live committed Raft lock
+    // or advance `commit_index` with a spurious revocation!
+    {
+        let guard = provider_after
+            .lock()
+            .map_err(|_| "live provider lock poisoned".to_owned())?;
+        assert_eq!(
+            guard
+                .raft_fence()
+                .lock_owner(&session.attempt, &session.identity),
+            Some("dst-host"),
+            "rejected stale Call 2 must NEVER revoke Call 1's committed Raft lock"
+        );
+        assert_eq!(
+            guard.raft_fence().current_commit_index(),
+            commit_index_after_first,
+            "rejected stale Call 2 must NOT commit a spurious Raft revocation"
+        );
+        assert_eq!(
+            guard
+                .raft_fence()
+                .committed_watermark(&session.attempt, &session.identity),
+            Some((5, session.fence))
+        );
+    }
+
+    // Call 3: subsequent legitimate move (`dst-host` -> `src-host`) at a strictly newer epoch
+    // (`placement_version = 5` -> `target_placement_version = 6 > 5`) MUST succeed cleanly
+    // because Call 1's committed Raft ownership was preserved intact!
+    let req_third = kiln_fleet_core::guest_move::GuestMoveRequest {
+        attempt: session.attempt.clone(),
+        session: session.identity.clone(),
+        fence: session.fence,
+        placement_version: 5,
+        destination: "src-host".into(),
+    };
+    let plan_third = kiln_fleet::guest_move::preview_guest_move(
+        &configured_service,
+        &mut store,
+        req_third.clone(),
+        90_020,
+    )?;
+    assert_eq!(plan_third.source_host, "dst-host");
+    let status_third = kiln_fleet::guest_move::submit_guest_move(
+        &configured_service,
+        &mut store,
+        crate::fixture::make_submit(&plan_third, &req_third),
+        90_021,
+    )?;
+    assert_eq!(
+        status_third.outcome,
+        kiln_fleet_core::guest_move::GuestMoveOutcome::Completed,
+        "subsequent legitimate Call 3 at newer epoch must complete: {status_third:#?}"
+    );
+    assert!(status_third.source_retired);
+
+    let lattice_count_after_third = pair.lattice_server.recorded_handoffs()?.len();
+    assert_eq!(lattice_count_after_third, 2);
+    {
+        let guard = provider_after
+            .lock()
+            .map_err(|_| "live provider lock poisoned".to_owned())?;
+        assert_eq!(
+            guard
+                .raft_fence()
+                .lock_owner(&session.attempt, &session.identity),
+            Some("src-host")
+        );
+        assert!(guard.raft_fence().current_commit_index() >= commit_index_after_first + 2);
+        assert_eq!(
+            guard
+                .raft_fence()
+                .committed_watermark(&session.attempt, &session.identity),
+            Some((6, session.fence))
+        );
+        let lattice = guard
+            .lattice_reconnect()
+            .ok_or_else(|| "missing persistent Lattice reconnect adapter".to_owned())?;
+        assert_eq!(
+            lattice.committed_watermark(&session.attempt, &session.identity),
+            Some((6, session.fence))
+        );
+        assert!(
+            guard
+                .last_checkpoint_receipt(&plan_first.identity)
+                .is_some()
+        );
+        assert!(
+            guard
+                .last_checkpoint_receipt(&plan_third.identity)
+                .is_some()
+        );
+    }
 
     // Also verify the persistent Lattice adapter itself fails closed locally on stale watermark
     // without issuing any network traffic to `pair.lattice_server`.
@@ -829,9 +954,9 @@ fn service_persists_live_provider_raft_fence_lattice_watermark_and_checkpoint_le
             attempt: session.attempt.clone(),
             session: session.identity.clone(),
             fence: session.fence,
-            source_host: "src-host".into(),
+            source_host: "dst-host".into(),
             source_placement_version: 3,
-            destination_host: "dst-host".into(),
+            destination_host: "src-host".into(),
             destination_placement_version: 4,
             grant_id: crate::fixture::id('7')?,
             source_resources_fenced: crate::fixture::id('8')?,
@@ -853,7 +978,7 @@ fn service_persists_live_provider_raft_fence_lattice_watermark_and_checkpoint_le
     }
     assert_eq!(
         pair.lattice_server.recorded_handoffs()?.len(),
-        lattice_count_after_first,
+        lattice_count_after_third,
         "local persistent Lattice watermark must fail closed before any HTTP request"
     );
     Ok(())

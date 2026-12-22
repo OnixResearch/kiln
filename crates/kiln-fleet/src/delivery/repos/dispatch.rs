@@ -10,14 +10,14 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use super::aspen_vcs::{
     ASPEN_VCS_METADATA_DIR, AspenFlushReceipt, AspenVcsError, AspenVcsWorkspaceBackend,
-    AspenWorkspaceHandle, MAX_ASPEN_PATH_BYTES, is_aspen_backed_workspace,
+    AspenWorkspaceHandle, MAX_ASPEN_PATH_BYTES, is_aspen_backed_workspace, validate_identifier,
 };
 
 /// Environment variable configuring the backing Aspen CAS store directory for
@@ -26,6 +26,9 @@ pub const ENV_KILN_ASPEN_VCS_STORE_DIR: &str = "KILN_ASPEN_VCS_STORE_DIR";
 
 /// Marker filename inside `<dir>/.aspen-vcs/` pointing to the backing Aspen CAS store root.
 pub const ASPEN_VCS_STORE_DIR_MARKER: &str = "store_dir";
+
+/// Maximum raw marker/pointer file length including a single trailing `\r\n`.
+const MAX_ASPEN_MARKER_FILE_BYTES: usize = MAX_ASPEN_PATH_BYTES + 2;
 
 /// Active workspace provisioning backend selected by the dispatch entrypoint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -44,10 +47,10 @@ pub struct AspenVcsConfig {
 
 impl AspenVcsConfig {
     /// Validate and construct an explicit [`AspenVcsConfig`] (fail-closed against
-    /// empty paths, control characters, `..` traversal, and symlinks).
+    /// empty/overlong paths, control characters, `..` traversal, and ancestor/leaf symlinks).
     pub fn new(store_dir: impl Into<PathBuf>) -> Result<Self, AspenVcsError> {
         let store_dir = store_dir.into();
-        validate_store_dir_path(&store_dir)?;
+        validate_host_path(&store_dir, "store_dir")?;
         Ok(Self { store_dir })
     }
 
@@ -58,6 +61,9 @@ impl AspenVcsConfig {
     }
 
     /// Pure/testable environment lookup for `KILN_ASPEN_VCS_STORE_DIR`.
+    ///
+    /// Never strips leading/trailing newlines or control characters — any control
+    /// character fails closed with [`AspenVcsError::InvalidPath`].
     pub fn from_env_lookup(
         env_lookup: impl Fn(&str) -> Option<OsString>,
     ) -> Result<Option<Self>, AspenVcsError> {
@@ -70,17 +76,27 @@ impl AspenVcsConfig {
                 reason: format!("{ENV_KILN_ASPEN_VCS_STORE_DIR} must be valid UTF-8"),
             });
         };
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
+        if text.is_empty() {
             return Ok(None);
         }
-        Self::new(PathBuf::from(trimmed)).map(Some)
+        if text.chars().any(|ch| ch.is_control() || ch == '\0') {
+            return Err(AspenVcsError::InvalidPath {
+                path: text.to_owned(),
+                reason: format!(
+                    "{ENV_KILN_ASPEN_VCS_STORE_DIR} must not contain control characters or newlines"
+                ),
+            });
+        }
+        Self::new(PathBuf::from(text)).map(Some)
     }
 
-    /// Discover an [`AspenVcsConfig`] from a `.aspen-vcs` marker or shared `.jj/repo`
-    /// pointer inside `dir`.
+    /// Discover an [`AspenVcsConfig`] from a `.aspen-vcs/store_dir` marker or
+    /// Aspen-backed `.jj/repo` pointer inside `dir`.
+    ///
+    /// Fails closed if `.aspen-vcs` exists as a symlink or non-directory, or if
+    /// `.aspen-vcs/store_dir` exists as a symlink or non-regular file.
     pub fn from_marker_dir(dir: &Path) -> Result<Option<Self>, AspenVcsError> {
-        reject_symlink(dir)?;
+        validate_host_path(dir, "marker_dir")?;
         let meta_dir = dir.join(ASPEN_VCS_METADATA_DIR);
         if let Some(meta) = stat_optional(&meta_dir)? {
             if meta.file_type().is_symlink() {
@@ -88,34 +104,36 @@ impl AspenVcsConfig {
                     path: meta_dir.display().to_string(),
                 });
             }
-            if meta.is_dir() {
-                let marker_file = meta_dir.join(ASPEN_VCS_STORE_DIR_MARKER);
-                if let Some(marker_meta) = stat_optional(&marker_file)? {
-                    if marker_meta.file_type().is_symlink() {
-                        return Err(AspenVcsError::SymlinkRejected {
-                            path: marker_file.display().to_string(),
-                        });
-                    }
-                    if marker_meta.is_file() {
-                        let text = read_bounded_utf8(&marker_file, MAX_ASPEN_PATH_BYTES)?;
-                        let trimmed = text.trim();
-                        if trimmed.is_empty() {
-                            return Err(AspenVcsError::WorkspaceManifestInvalid {
-                                reason: format!(
-                                    "marker `{}` must contain a non-empty store path",
-                                    marker_file.display()
-                                ),
-                            });
-                        }
-                        let raw_path = PathBuf::from(trimmed);
-                        let resolved = if raw_path.is_absolute() {
-                            raw_path
-                        } else {
-                            dir.join(raw_path)
-                        };
-                        return Self::new(resolved).map(Some);
-                    }
+            if !meta.is_dir() {
+                return Err(AspenVcsError::WorkspaceManifestInvalid {
+                    reason: format!("`{}` exists and is not a directory", meta_dir.display()),
+                });
+            }
+            let marker_file = meta_dir.join(ASPEN_VCS_STORE_DIR_MARKER);
+            if let Some(marker_meta) = stat_optional(&marker_file)? {
+                if marker_meta.file_type().is_symlink() {
+                    return Err(AspenVcsError::SymlinkRejected {
+                        path: marker_file.display().to_string(),
+                    });
                 }
+                if !marker_meta.is_file() {
+                    return Err(AspenVcsError::WorkspaceManifestInvalid {
+                        reason: format!(
+                            "marker `{}` exists and is not a regular file",
+                            marker_file.display()
+                        ),
+                    });
+                }
+                let raw_text = read_bounded_utf8(&marker_file, MAX_ASPEN_MARKER_FILE_BYTES)?;
+                let parsed = parse_single_line_path(&raw_text, "store_dir_marker")?;
+                let raw_path = PathBuf::from(parsed);
+                validate_path_syntax(&raw_path, "store_dir_marker")?;
+                let resolved = if raw_path.is_absolute() {
+                    raw_path
+                } else {
+                    dir.join(raw_path)
+                };
+                return Self::new(resolved).map(Some);
             }
         }
 
@@ -265,6 +283,18 @@ pub fn provision_agent_workspace_with_env(
     request: &ProvisionAgentWorkspaceRequest,
     env_lookup: impl Fn(&str) -> Option<OsString>,
 ) -> Result<ProvisionedAgentWorkspace, WorkspaceDispatchError> {
+    // Validate all identifiers and host paths UP FRONT before opening or mutating CAS.
+    validate_identifier("repo_id", &request.repo_id)?;
+    validate_identifier("workspace_id", &request.workspace_id)?;
+    validate_identifier("agent_id", &request.agent_id)?;
+    validate_host_path(&request.workspace_dir, "workspace_dir")?;
+    if let Some(source_repo_dir) = request.source_repo_dir.as_deref() {
+        validate_host_path(source_repo_dir, "source_repo_dir")?;
+    }
+    if let AgentWorkspaceSource::SeedFromDirectory(seed_dir) = &request.source {
+        validate_host_path(seed_dir, "seed_dir")?;
+    }
+
     let seed_hint = match &request.source {
         AgentWorkspaceSource::SeedFromDirectory(dir) => Some(dir.as_path()),
         AgentWorkspaceSource::ActiveOpHead
@@ -281,6 +311,7 @@ pub fn provision_agent_workspace_with_env(
             })?;
 
     let backend = AspenVcsWorkspaceBackend::open(&config.store_dir)?;
+    let normalized_store_dir = normalize_store_dir(backend.cas_root())?;
     let handle = match &request.source {
         AgentWorkspaceSource::ActiveOpHead => backend.spawn_cow_workspace(
             &request.repo_id,
@@ -325,12 +356,12 @@ pub fn provision_agent_workspace_with_env(
         }
     };
 
-    write_store_dir_marker(&request.workspace_dir, backend.cas_root())?;
+    write_store_dir_marker(&request.workspace_dir, &normalized_store_dir)?;
     let active_op_heads = backend.list_active_op_heads(&request.repo_id)?;
 
     Ok(ProvisionedAgentWorkspace {
         backend: WorkspaceBackendKind::AspenCowCas,
-        aspen_store_dir: config.store_dir,
+        aspen_store_dir: normalized_store_dir,
         handle,
         active_op_heads,
         zero_ssh_git_upload_pack: true,
@@ -351,9 +382,9 @@ pub fn flush_agent_workspace_with_env(
     request: &FlushAgentWorkspaceRequest,
     env_lookup: impl Fn(&str) -> Option<OsString>,
 ) -> Result<FlushedAgentWorkspace, WorkspaceDispatchError> {
-    reject_symlink(&request.workspace_dir)?;
-    reject_symlink(&request.workspace_dir.join(ASPEN_VCS_METADATA_DIR))?;
-    reject_symlink(&request.workspace_dir.join(".jj"))?;
+    validate_host_path(&request.workspace_dir, "workspace_dir")?;
+    reject_symlink_ancestors(&request.workspace_dir.join(ASPEN_VCS_METADATA_DIR))?;
+    reject_symlink_ancestors(&request.workspace_dir.join(".jj"))?;
     if !is_aspen_backed_workspace(&request.workspace_dir) {
         return Err(WorkspaceDispatchError::BackendNotConfigured {
             reason: format!(
@@ -376,54 +407,76 @@ pub fn flush_agent_workspace_with_env(
     })?;
 
     let backend = AspenVcsWorkspaceBackend::open(&config.store_dir)?;
+    let normalized_store_dir = normalize_store_dir(backend.cas_root())?;
     let receipt = backend.flush_overlay(&request.workspace_dir, request.now_ms)?;
 
     Ok(FlushedAgentWorkspace {
         backend: WorkspaceBackendKind::AspenCowCas,
-        aspen_store_dir: config.store_dir,
+        aspen_store_dir: normalized_store_dir,
         receipt,
         zero_ssh_git_upload_pack: true,
     })
 }
 
-fn validate_store_dir_path(path: &Path) -> Result<(), AspenVcsError> {
-    let raw = path.to_string_lossy();
+fn validate_path_syntax(path: &Path, label: &'static str) -> Result<(), AspenVcsError> {
+    let Some(raw) = path.to_str() else {
+        return Err(AspenVcsError::InvalidPath {
+            path: path.to_string_lossy().into_owned(),
+            reason: format!("{label} must be valid UTF-8"),
+        });
+    };
     if raw.is_empty() || raw.len() > MAX_ASPEN_PATH_BYTES {
         return Err(AspenVcsError::InvalidPath {
-            path: raw.into_owned(),
-            reason: format!("store_dir length must be in 1..={MAX_ASPEN_PATH_BYTES}"),
+            path: raw.to_owned(),
+            reason: format!("{label} length must be in 1..={MAX_ASPEN_PATH_BYTES}"),
         });
     }
     if raw.chars().any(|ch| ch.is_control() || ch == '\0') {
         return Err(AspenVcsError::InvalidPath {
-            path: raw.into_owned(),
-            reason: "store_dir must not contain control characters or NUL bytes".to_owned(),
+            path: raw.to_owned(),
+            reason: format!("{label} must not contain control characters or NUL bytes"),
         });
     }
     for component in path.components() {
         if matches!(component, Component::ParentDir) {
             return Err(AspenVcsError::InvalidPath {
-                path: raw.into_owned(),
-                reason: "store_dir must not contain '..' traversal segments".to_owned(),
+                path: raw.to_owned(),
+                reason: format!("{label} must not contain '..' traversal segments"),
             });
         }
     }
-    reject_symlink(path)?;
     Ok(())
 }
 
-fn reject_symlink(path: &Path) -> Result<(), AspenVcsError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(AspenVcsError::SymlinkRejected {
-            path: path.display().to_string(),
-        }),
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(AspenVcsError::Io {
-            operation: "symlink_metadata",
-            detail: err.to_string(),
-        }),
+fn validate_host_path(path: &Path, label: &'static str) -> Result<(), AspenVcsError> {
+    validate_path_syntax(path, label)?;
+    reject_symlink_ancestors(path)?;
+    Ok(())
+}
+
+/// Walk every existing ancestor component of `path` with `symlink_metadata`,
+/// rejecting any intermediate or leaf symlink fail-closed.
+fn reject_symlink_ancestors(path: &Path) -> Result<(), AspenVcsError> {
+    let mut cursor = PathBuf::new();
+    for component in path.components() {
+        cursor.push(component.as_os_str());
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(AspenVcsError::SymlinkRejected {
+                    path: cursor.display().to_string(),
+                });
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(AspenVcsError::Io {
+                    operation: "symlink_metadata",
+                    detail: err.to_string(),
+                });
+            }
+        }
     }
+    Ok(())
 }
 
 fn stat_optional(path: &Path) -> Result<Option<fs::Metadata>, AspenVcsError> {
@@ -437,24 +490,77 @@ fn stat_optional(path: &Path) -> Result<Option<fs::Metadata>, AspenVcsError> {
     }
 }
 
+fn verify_plain_dir_no_symlink(path: &Path) -> Result<bool, AspenVcsError> {
+    match stat_optional(path)? {
+        Some(meta) if meta.file_type().is_symlink() => Err(AspenVcsError::SymlinkRejected {
+            path: path.display().to_string(),
+        }),
+        Some(meta) => Ok(meta.is_dir()),
+        None => Ok(false),
+    }
+}
+
+fn strip_single_trailing_newline(raw: &str) -> &str {
+    raw.strip_suffix("\r\n")
+        .or_else(|| raw.strip_suffix('\n'))
+        .unwrap_or(raw)
+}
+
+fn parse_single_line_path<'a>(raw: &'a str, label: &'static str) -> Result<&'a str, AspenVcsError> {
+    let stripped = strip_single_trailing_newline(raw);
+    if stripped.is_empty() {
+        return Err(AspenVcsError::WorkspaceManifestInvalid {
+            reason: format!("{label} must contain a non-empty path"),
+        });
+    }
+    if stripped.len() > MAX_ASPEN_PATH_BYTES {
+        return Err(AspenVcsError::BoundExceeded {
+            kind: "marker_path_bytes",
+            count: stripped.len(),
+            max: MAX_ASPEN_PATH_BYTES,
+        });
+    }
+    if stripped.chars().any(|ch| ch.is_control() || ch == '\0') {
+        return Err(AspenVcsError::InvalidPath {
+            path: stripped.to_owned(),
+            reason: format!("{label} must not contain control characters or embedded newlines"),
+        });
+    }
+    Ok(stripped)
+}
+
 fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Result<String, AspenVcsError> {
-    reject_symlink(path)?;
-    let meta = fs::symlink_metadata(path).map_err(|err| AspenVcsError::Io {
+    reject_symlink_ancestors(path)?;
+    let file = fs::File::open(path).map_err(|err| AspenVcsError::Io {
+        operation: "open_marker_file",
+        detail: err.to_string(),
+    })?;
+    let meta = file.metadata().map_err(|err| AspenVcsError::Io {
         operation: "stat_marker_file",
         detail: err.to_string(),
     })?;
-    let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    if meta.len() > max_u64 {
+    if !meta.file_type().is_file() {
+        return Err(AspenVcsError::WorkspaceManifestInvalid {
+            reason: format!("marker `{}` is not a regular file", path.display()),
+        });
+    }
+    let limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|err| AspenVcsError::Io {
+            operation: "read_marker_file",
+            detail: err.to_string(),
+        })?;
+    if bytes.len() > max_bytes {
         return Err(AspenVcsError::BoundExceeded {
             kind: "marker_bytes",
-            count: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+            count: bytes.len(),
             max: max_bytes,
         });
     }
-    let bytes = fs::read(path).map_err(|err| AspenVcsError::Io {
-        operation: "read_marker_file",
-        detail: err.to_string(),
-    })?;
     String::from_utf8(bytes).map_err(|err| AspenVcsError::Codec {
         detail: err.to_string(),
     })
@@ -464,6 +570,7 @@ fn resolve_cas_root_from_jj_pointer(
     workspace_dir: &Path,
 ) -> Result<Option<PathBuf>, AspenVcsError> {
     let dot_jj = workspace_dir.join(".jj");
+    reject_symlink_ancestors(&dot_jj)?;
     let repo_ptr = dot_jj.join("repo");
     let Some(meta) = stat_optional(&repo_ptr)? else {
         return Ok(None);
@@ -476,12 +583,10 @@ fn resolve_cas_root_from_jj_pointer(
     if !meta.is_file() {
         return Ok(None);
     }
-    let target_text = read_bounded_utf8(&repo_ptr, MAX_ASPEN_PATH_BYTES)?;
-    let trimmed = target_text.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    let raw_target = PathBuf::from(trimmed);
+    let raw_text = read_bounded_utf8(&repo_ptr, MAX_ASPEN_MARKER_FILE_BYTES)?;
+    let parsed = parse_single_line_path(&raw_text, "jj_repo_pointer")?;
+    let raw_target = PathBuf::from(parsed);
+    validate_path_syntax(&raw_target, "jj_repo_pointer")?;
     let repo_dir = if raw_target.is_absolute() {
         raw_target
     } else {
@@ -496,21 +601,39 @@ fn resolve_cas_root_from_jj_pointer(
     let Some(cas_root) = repos_dir.parent() else {
         return Ok(None);
     };
-    if cas_root.join("blobs").is_dir()
-        && cas_root.join("trees").is_dir()
-        && cas_root.join("repos").is_dir()
+    validate_host_path(cas_root, "cas_root")?;
+    if verify_plain_dir_no_symlink(&cas_root.join("blobs"))?
+        && verify_plain_dir_no_symlink(&cas_root.join("trees"))?
+        && verify_plain_dir_no_symlink(&cas_root.join("repos"))?
     {
         return Ok(Some(cas_root.to_path_buf()));
     }
     Ok(None)
 }
 
+fn normalize_store_dir(cas_root: &Path) -> Result<PathBuf, AspenVcsError> {
+    validate_host_path(cas_root, "store_dir")?;
+    let canonical = fs::canonicalize(cas_root).map_err(|err| AspenVcsError::Io {
+        operation: "canonicalize_store_dir",
+        detail: err.to_string(),
+    })?;
+    validate_host_path(&canonical, "store_dir")?;
+    Ok(canonical)
+}
+
 fn write_store_dir_marker(workspace_dir: &Path, cas_root: &Path) -> Result<(), AspenVcsError> {
+    let normalized = normalize_store_dir(cas_root)?;
+    let Some(normalized_str) = normalized.to_str() else {
+        return Err(AspenVcsError::InvalidPath {
+            path: normalized.to_string_lossy().into_owned(),
+            reason: "normalized store_dir must be valid UTF-8".to_owned(),
+        });
+    };
     let meta_dir = workspace_dir.join(ASPEN_VCS_METADATA_DIR);
-    reject_symlink(&meta_dir)?;
+    reject_symlink_ancestors(&meta_dir)?;
     let marker_path = meta_dir.join(ASPEN_VCS_STORE_DIR_MARKER);
-    reject_symlink(&marker_path)?;
-    let encoded = format!("{}\n", cas_root.display());
+    reject_symlink_ancestors(&marker_path)?;
+    let encoded = format!("{normalized_str}\n");
     let tag: String = blake3::hash(encoded.as_bytes())
         .to_hex()
         .chars()
@@ -520,7 +643,7 @@ fn write_store_dir_marker(workspace_dir: &Path, cas_root: &Path) -> Result<(), A
         ".{ASPEN_VCS_STORE_DIR_MARKER}.{}.{tag}.tmp",
         std::process::id()
     ));
-    reject_symlink(&tmp_path)?;
+    reject_symlink_ancestors(&tmp_path)?;
     let mut file = fs::File::create(&tmp_path).map_err(|err| AspenVcsError::Io {
         operation: "create_store_marker_tmp",
         detail: err.to_string(),

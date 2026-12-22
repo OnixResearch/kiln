@@ -775,3 +775,245 @@ fn dispatch_fails_closed_when_aspen_backend_not_configured_or_path_invalid()
     ));
     Ok(())
 }
+
+#[test]
+fn dispatch_config_precedence_and_strict_marker_env_parsing()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let cas_explicit = tmp.path().join("cas-explicit");
+    let cas_env = tmp.path().join("cas-env");
+    let cas_marker = tmp.path().join("cas-marker");
+    let cas_jj = tmp.path().join("cas-jj");
+
+    // Seed a real Aspen workspace backed by `cas_jj` (has `.jj/repo` -> `<cas_jj>/repos/repo`,
+    // and NO `.aspen-vcs/store_dir` marker yet).
+    let jj_backend = super::AspenVcsWorkspaceBackend::open(&cas_jj)?;
+    let files = std::collections::BTreeMap::from([("a.txt".to_owned(), b"hello\n".to_vec())]);
+    jj_backend.import_tree_from_files("prec-repo", "coord", &files, 1)?;
+    let hint_ws = tmp.path().join("hint-ws");
+    jj_backend.spawn_cow_workspace("prec-repo", "ws-jj", "agent", None, &hint_ws)?;
+
+    // Level 4: `.jj/repo` fallback when neither explicit, env, nor `.aspen-vcs/store_dir` exists.
+    let resolved_jj = super::resolve_aspen_vcs_config_with_env(None, Some(&hint_ws), |_| None)?;
+    assert_eq!(
+        resolved_jj,
+        Some(super::AspenVcsConfig::new(&cas_jj)?),
+        "expected .jj/repo pointer fallback"
+    );
+
+    // Level 3: `.aspen-vcs/store_dir` marker overrides `.jj/repo`.
+    let marker_path = hint_ws
+        .join(super::ASPEN_VCS_METADATA_DIR)
+        .join(super::ASPEN_VCS_STORE_DIR_MARKER);
+    std::fs::write(&marker_path, format!("{}\n", cas_marker.display()))?;
+    let resolved_marker = super::resolve_aspen_vcs_config_with_env(None, Some(&hint_ws), |_| None)?;
+    assert_eq!(
+        resolved_marker,
+        Some(super::AspenVcsConfig::new(&cas_marker)?),
+        "expected .aspen-vcs/store_dir to override .jj/repo"
+    );
+
+    // Level 2: `KILN_ASPEN_VCS_STORE_DIR` overrides `.aspen-vcs/store_dir` and `.jj/repo`.
+    let resolved_env = super::resolve_aspen_vcs_config_with_env(None, Some(&hint_ws), |key| {
+        (key == super::ENV_KILN_ASPEN_VCS_STORE_DIR).then(|| cas_env.as_os_str().to_os_string())
+    })?;
+    assert_eq!(
+        resolved_env,
+        Some(super::AspenVcsConfig::new(&cas_env)?),
+        "expected KILN_ASPEN_VCS_STORE_DIR to override markers"
+    );
+
+    // Level 1: Explicit `AspenVcsConfig` overrides env, `.aspen-vcs/store_dir`, and `.jj/repo`.
+    let explicit_cfg = super::AspenVcsConfig::new(&cas_explicit)?;
+    let resolved_explicit =
+        super::resolve_aspen_vcs_config_with_env(Some(&explicit_cfg), Some(&hint_ws), |key| {
+            (key == super::ENV_KILN_ASPEN_VCS_STORE_DIR).then(|| cas_env.as_os_str().to_os_string())
+        })?;
+    assert_eq!(resolved_explicit, Some(explicit_cfg));
+
+    // Env var with leading/trailing newlines or control chars MUST fail closed (never trimmed away).
+    for bad_env in [
+        format!("{}\n", cas_env.display()),
+        format!("\n{}", cas_env.display()),
+        format!("{}\r", cas_env.display()),
+        format!("{}\t", cas_env.display()),
+    ] {
+        assert!(
+            matches!(
+                super::AspenVcsConfig::from_env_lookup(|key| {
+                    (key == super::ENV_KILN_ASPEN_VCS_STORE_DIR)
+                        .then(|| std::ffi::OsString::from(&bad_env))
+                }),
+                Err(super::AspenVcsError::InvalidPath { .. })
+            ),
+            "expected control/newline env value {bad_env:?} to fail closed"
+        );
+    }
+
+    // Crafted `.aspen-vcs/store_dir` payloads MUST fail closed.
+    let crafted_dir = tmp.path().join("crafted");
+    let crafted_meta = crafted_dir.join(super::ASPEN_VCS_METADATA_DIR);
+    std::fs::create_dir_all(&crafted_meta)?;
+    let crafted_marker = crafted_meta.join(super::ASPEN_VCS_STORE_DIR_MARKER);
+
+    // 1. Traversal `../../etc`
+    std::fs::write(&crafted_marker, "../../etc\n")?;
+    assert!(matches!(
+        super::AspenVcsConfig::from_marker_dir(&crafted_dir),
+        Err(super::AspenVcsError::InvalidPath { .. })
+    ));
+
+    // 2. Leading newline, double trailing newline, embedded newline, control char.
+    for bad_marker in [
+        format!("\n{}", cas_marker.display()),
+        format!("{}\n\n", cas_marker.display()),
+        format!("{}\n/extra\n", cas_marker.display()),
+        format!("{}\x07\n", cas_marker.display()),
+    ] {
+        std::fs::write(&crafted_marker, &bad_marker)?;
+        assert!(
+            matches!(
+                super::AspenVcsConfig::from_marker_dir(&crafted_dir),
+                Err(super::AspenVcsError::InvalidPath { .. })
+            ),
+            "expected crafted marker {bad_marker:?} to fail closed"
+        );
+    }
+
+    // 3. Oversized marker (> MAX_ASPEN_PATH_BYTES + 2) fails closed with BoundExceeded.
+    let oversized = format!("/{}\n", "a".repeat(super::MAX_ASPEN_PATH_BYTES + 8));
+    std::fs::write(&crafted_marker, oversized)?;
+    assert!(matches!(
+        super::AspenVcsConfig::from_marker_dir(&crafted_dir),
+        Err(super::AspenVcsError::BoundExceeded { .. })
+    ));
+
+    // 4. Exact MAX_ASPEN_PATH_BYTES path (using <=64-byte path segments) + single `\n`
+    //    (1025 bytes on disk) round-trips cleanly!
+    let mut exact_max_path = format!("{}", tmp.path().display());
+    while exact_max_path.len() < super::MAX_ASPEN_PATH_BYTES {
+        let remaining = super::MAX_ASPEN_PATH_BYTES.saturating_sub(exact_max_path.len());
+        if remaining == 1 {
+            exact_max_path.push('z');
+        } else {
+            exact_max_path.push('/');
+            let seg_len = remaining.saturating_sub(1).min(63);
+            exact_max_path.push_str(&"z".repeat(seg_len));
+        }
+    }
+    assert_eq!(exact_max_path.len(), super::MAX_ASPEN_PATH_BYTES);
+    std::fs::write(&crafted_marker, format!("{exact_max_path}\n"))?;
+    let parsed_max = super::AspenVcsConfig::from_marker_dir(&crafted_dir)?;
+    assert_eq!(
+        parsed_max,
+        Some(super::AspenVcsConfig {
+            store_dir: std::path::PathBuf::from(&exact_max_path),
+        })
+    );
+
+    // 5. `.aspen-vcs/store_dir` existing as a directory (non-regular file) MUST fail closed.
+    std::fs::remove_file(&crafted_marker)?;
+    std::fs::create_dir_all(&crafted_marker)?;
+    assert!(matches!(
+        super::AspenVcsConfig::from_marker_dir(&crafted_dir),
+        Err(super::AspenVcsError::WorkspaceManifestInvalid { .. })
+    ));
+
+    // 6. `.aspen-vcs` existing as a regular file (non-directory) MUST fail closed.
+    let bad_meta_dir = tmp.path().join("non-dir-meta");
+    std::fs::create_dir_all(&bad_meta_dir)?;
+    std::fs::write(
+        bad_meta_dir.join(super::ASPEN_VCS_METADATA_DIR),
+        b"not-a-dir",
+    )?;
+    assert!(matches!(
+        super::AspenVcsConfig::from_marker_dir(&bad_meta_dir),
+        Err(super::AspenVcsError::WorkspaceManifestInvalid { .. })
+    ));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn dispatch_rejects_ancestor_and_leaf_symlinks_before_cas_mutation()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir()?;
+    let real_parent = tmp.path().join("real-parent");
+    std::fs::create_dir_all(&real_parent)?;
+    let link_parent = tmp.path().join("link-parent");
+    symlink(&real_parent, &link_parent)?;
+
+    let seed_repo = tmp.path().join("seed");
+    std::fs::create_dir_all(&seed_repo)?;
+    std::fs::write(seed_repo.join("hello.txt"), b"hi\n")?;
+
+    // 1. Intermediate ancestor symlink in `store_dir` MUST fail closed.
+    assert!(matches!(
+        super::AspenVcsConfig::new(link_parent.join("nested-cas")),
+        Err(super::AspenVcsError::SymlinkRejected { .. })
+    ));
+
+    // 2. Intermediate ancestor symlink in `workspace_dir` MUST fail closed BEFORE CAS creation/seeding!
+    let uncreated_cas = tmp.path().join("must-not-be-created-cas");
+    assert!(matches!(
+        super::provision_agent_workspace_with_env(
+            &super::ProvisionAgentWorkspaceRequest {
+                repo_id: "onix-kiln".to_owned(),
+                workspace_id: "ws-anc-sym".to_owned(),
+                agent_id: "agent".to_owned(),
+                workspace_dir: link_parent.join("ws-child"),
+                source: super::AgentWorkspaceSource::SeedFromDirectory(seed_repo.clone()),
+                source_repo_dir: None,
+                aspen_config: Some(super::AspenVcsConfig::new(&uncreated_cas)?),
+                now_ms: 100,
+            },
+            |_| None,
+        ),
+        Err(super::WorkspaceDispatchError::Aspen(
+            super::AspenVcsError::SymlinkRejected { .. }
+        ))
+    ));
+    assert!(
+        !uncreated_cas.exists(),
+        "upfront workspace_dir symlink validation must reject before creating or mutating CAS"
+    );
+
+    // 3. Intermediate ancestor symlink in `seed_dir` MUST fail closed before CAS mutation!
+    assert!(matches!(
+        super::provision_agent_workspace_with_env(
+            &super::ProvisionAgentWorkspaceRequest {
+                repo_id: "onix-kiln".to_owned(),
+                workspace_id: "ws-seed-sym".to_owned(),
+                agent_id: "agent".to_owned(),
+                workspace_dir: tmp.path().join("ws-clean"),
+                source: super::AgentWorkspaceSource::SeedFromDirectory(link_parent.join("seed")),
+                source_repo_dir: None,
+                aspen_config: Some(super::AspenVcsConfig::new(&uncreated_cas)?),
+                now_ms: 101,
+            },
+            |_| None,
+        ),
+        Err(super::WorkspaceDispatchError::Aspen(
+            super::AspenVcsError::SymlinkRejected { .. }
+        ))
+    ));
+    assert!(!uncreated_cas.exists());
+
+    // 4. Symlinked `blobs` dir inside CAS referenced via `.jj/repo` MUST fail closed with SymlinkRejected!
+    let cas_sym_blobs = tmp.path().join("cas-sym-blobs");
+    let backend = super::AspenVcsWorkspaceBackend::open(&cas_sym_blobs)?;
+    let files = std::collections::BTreeMap::from([("f.txt".to_owned(), b"x\n".to_vec())]);
+    backend.import_tree_from_files("sym-blobs", "coord", &files, 102)?;
+    let ws = tmp.path().join("ws-sym-blobs");
+    backend.spawn_cow_workspace("sym-blobs", "ws-1", "agent", None, &ws)?;
+    let real_blobs = tmp.path().join("moved-blobs");
+    std::fs::rename(cas_sym_blobs.join("blobs"), &real_blobs)?;
+    symlink(&real_blobs, cas_sym_blobs.join("blobs"))?;
+    assert!(matches!(
+        super::AspenVcsConfig::from_marker_dir(&ws),
+        Err(super::AspenVcsError::SymlinkRejected { .. })
+    ));
+    Ok(())
+}

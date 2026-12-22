@@ -15,8 +15,64 @@ pub const DEFAULT_CH_IO_TIMEOUT: std::time::Duration = std::time::Duration::from
 pub const MAX_CH_RESPONSE_BYTES: usize = 64 * 1_024;
 /// Maximum configured Cloud Hypervisor machine endpoints per provider.
 pub const MAX_CH_ENDPOINTS: usize = 64;
-/// Maximum verified checkpoint receipts retained in the persistent provider ledger.
+/// Maximum verified checkpoint receipts and per-move ledger entries retained in
+/// the persistent provider before true FIFO eviction.
 pub const MAX_CHECKPOINT_LEDGER_ENTRIES: usize = 256;
+
+/// Bounded per-move state map with true FIFO insertion-order eviction so a
+/// long-lived [`CloudHypervisorGuestMoveProvider`] cannot grow unboundedly and
+/// never evicts newer moves based on lexicographic BLAKE3 key ordering.
+#[derive(Clone, Debug)]
+pub(super) struct BoundedFifoMap<V> {
+    entries: std::collections::BTreeMap<String, V>,
+    order: std::collections::VecDeque<String>,
+    max_entries: usize,
+}
+
+impl<V> BoundedFifoMap<V> {
+    pub(super) const fn new(max_entries: usize) -> Self {
+        Self {
+            entries: std::collections::BTreeMap::new(),
+            order: std::collections::VecDeque::new(),
+            max_entries,
+        }
+    }
+
+    pub(super) fn get(&self, key: &str) -> Option<&V> {
+        self.entries.get(key)
+    }
+
+    pub(super) fn insert(&mut self, key: String, value: V) {
+        if self.max_entries == 0 {
+            return;
+        }
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = value;
+            return;
+        }
+        while self.entries.len() >= self.max_entries {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+
+    pub(super) fn remove(&mut self, key: &str) -> Option<V> {
+        let removed = self.entries.remove(key);
+        if removed.is_some() {
+            self.order.retain(|existing| existing != key);
+        }
+        removed
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
 
 /// Configured Cloud Hypervisor runtime endpoint for one fleet machine.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -74,22 +130,20 @@ pub struct CloudHypervisorGuestMoveProvider {
     pub(super) default_profile: kiln_fleet_core::guest_move::GuestCompatibilityProfile,
     pub(super) source_overrides:
         std::collections::BTreeMap<String, kiln_fleet_core::guest_move::GuestMoveSource>,
-    pub(super) checkpoints:
-        std::collections::BTreeMap<String, super::bundle::GuestCheckpointReceipt>,
+    pub(super) checkpoints: BoundedFifoMap<super::bundle::GuestCheckpointReceipt>,
     pub(super) raft_fence: super::fence::MoltenRaftPlacementFence,
     pub(super) lattice_reconnect: Option<super::lattice::LiveLatticeGuestReconnectAdapter>,
     pub(super) iroh_sources: std::collections::BTreeMap<String, iroh::EndpointAddr>,
     pub(super) iroh_client_secret_key: Option<iroh::SecretKey>,
     pub(super) overlay_endpoints:
         std::collections::BTreeMap<String, kiln_fleet_core::guest_move::GuestOverlayEndpoint>,
-    pub(super) rebound_overlays:
-        std::collections::BTreeMap<String, kiln_fleet_core::guest_move::GuestOverlayEndpoint>,
+    pub(super) rebound_overlays: BoundedFifoMap<kiln_fleet_core::guest_move::GuestOverlayEndpoint>,
     pub(super) agent_handoffs:
         std::collections::BTreeMap<String, kiln_fleet_core::guest_move::CodingAgentSessionHandoff>,
     pub(super) verified_destination_handoffs:
-        std::collections::BTreeMap<String, kiln_fleet_core::guest_move::CodingAgentSessionHandoff>,
-    pub(super) pause_started: std::collections::BTreeMap<String, std::time::Instant>,
-    pub(super) freeze_durations_ms: std::collections::BTreeMap<String, u64>,
+        BoundedFifoMap<kiln_fleet_core::guest_move::CodingAgentSessionHandoff>,
+    pub(super) pause_started: BoundedFifoMap<std::time::Instant>,
+    pub(super) freeze_durations_ms: BoundedFifoMap<u64>,
 }
 
 impl CloudHypervisorGuestMoveProvider {
@@ -128,17 +182,17 @@ impl CloudHypervisorGuestMoveProvider {
             max_snapshot_files: super::bundle::MAX_CH_SNAPSHOT_FILES,
             default_profile: default_ch_profile()?,
             source_overrides: std::collections::BTreeMap::new(),
-            checkpoints: std::collections::BTreeMap::new(),
+            checkpoints: BoundedFifoMap::new(MAX_CHECKPOINT_LEDGER_ENTRIES),
             raft_fence,
             lattice_reconnect: None,
             iroh_sources: std::collections::BTreeMap::new(),
             iroh_client_secret_key: None,
             overlay_endpoints: std::collections::BTreeMap::new(),
-            rebound_overlays: std::collections::BTreeMap::new(),
+            rebound_overlays: BoundedFifoMap::new(MAX_CHECKPOINT_LEDGER_ENTRIES),
             agent_handoffs: std::collections::BTreeMap::new(),
-            verified_destination_handoffs: std::collections::BTreeMap::new(),
-            pause_started: std::collections::BTreeMap::new(),
-            freeze_durations_ms: std::collections::BTreeMap::new(),
+            verified_destination_handoffs: BoundedFifoMap::new(MAX_CHECKPOINT_LEDGER_ENTRIES),
+            pause_started: BoundedFifoMap::new(MAX_CHECKPOINT_LEDGER_ENTRIES),
+            freeze_durations_ms: BoundedFifoMap::new(MAX_CHECKPOINT_LEDGER_ENTRIES),
         })
     }
 
@@ -405,14 +459,40 @@ impl CloudHypervisorGuestMoveProvider {
             file_count,
             source_dir: snap_dir,
         };
-        if !self.checkpoints.contains_key(move_id)
-            && self.checkpoints.len() >= MAX_CHECKPOINT_LEDGER_ENTRIES
-            && let Some(evicted_key) = self.checkpoints.keys().next().cloned()
-        {
-            self.checkpoints.remove(&evicted_key);
-        }
         self.checkpoints
             .insert(plan.identity.as_str().to_owned(), receipt.clone());
         Ok(super::wire::ProviderStepReply::Confirmed(receipt))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bounded_fifo_map_evicts_oldest_inserted_key_not_lexicographically_smallest() {
+        let mut map = super::BoundedFifoMap::new(2);
+        // Insert a lexicographically LARGE key first, then a lexicographically SMALL key second.
+        map.insert("ffff_first".to_owned(), 1u64);
+        map.insert("0000_second".to_owned(), 2u64);
+        assert_eq!(map.len(), 2);
+
+        // Inserting a third key must evict `ffff_first` (oldest), NOT `0000_second` (smallest)!
+        map.insert("8888_third".to_owned(), 3u64);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get("ffff_first"), None);
+        assert_eq!(map.get("0000_second"), Some(&2));
+        assert_eq!(map.get("8888_third"), Some(&3));
+
+        // Updating an existing key does not grow or corrupt FIFO order.
+        map.insert("0000_second".to_owned(), 20u64);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get("0000_second"), Some(&20));
+
+        // Removing an entry keeps order queue synchronized.
+        assert_eq!(map.remove("0000_second"), Some(20));
+        assert_eq!(map.len(), 1);
+        map.insert("aaaa_fourth".to_owned(), 4u64);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get("8888_third"), Some(&3));
+        assert_eq!(map.get("aaaa_fourth"), Some(&4));
     }
 }
