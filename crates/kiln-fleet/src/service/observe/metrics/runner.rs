@@ -14,6 +14,7 @@ enum ProbeSection {
     None,
     Meminfo,
     Gpu,
+    ComputeOffer,
 }
 
 pub(super) fn probe_remotes_parallel(batch: &RemoteProbeBatch<'_>) {
@@ -59,6 +60,7 @@ fn resolve_in_path(binary: &str, path_env: &str) -> std::path::PathBuf {
 struct ProbeBuffers {
     meminfo: String,
     gpu: String,
+    compute_offer: String,
 }
 
 fn append_section_line(section: ProbeSection, line: &str, buffers: &mut ProbeBuffers) {
@@ -72,11 +74,16 @@ fn append_section_line(section: ProbeSection, line: &str, buffers: &mut ProbeBuf
             buffers.gpu.push_str(line);
             buffers.gpu.push('\n');
         }
+        ProbeSection::ComputeOffer => {
+            buffers.compute_offer.push_str(line);
+            buffers.compute_offer.push('\n');
+        }
     }
 }
 
 /// Parse the structured stdout produced by the remote probe script into a
-/// validated [`kiln_adapter_herdr::HostPressure`].
+/// validated [`kiln_adapter_herdr::HostPressure`], including optional
+/// `molten.compute.offer.v1` GRES telemetry.
 ///
 /// # Errors
 /// Returns a diagnostic when required sections are missing or invalid.
@@ -89,6 +96,7 @@ pub fn parse_combined_probe_output(
     let mut buffers = ProbeBuffers {
         meminfo: String::with_capacity(raw.len()),
         gpu: String::with_capacity(raw.len()),
+        compute_offer: String::new(),
     };
     let mut section = ProbeSection::None;
 
@@ -110,6 +118,7 @@ pub fn parse_combined_probe_output(
         match line.trim() {
             "MEMINFO" => section = ProbeSection::Meminfo,
             "GPU" => section = ProbeSection::Gpu,
+            "COMPUTE_OFFER" => section = ProbeSection::ComputeOffer,
             _ => append_section_line(section, line, &mut buffers),
         }
     }
@@ -117,13 +126,27 @@ pub fn parse_combined_probe_output(
     let cpus = logical_cpus.ok_or_else(|| "missing CPUS header in probe output".to_owned())?;
     let load = loadavg.ok_or_else(|| "missing LOADAVG header in probe output".to_owned())?;
     let gpu_opt = (!buffers.gpu.trim().is_empty()).then_some(buffers.gpu.as_str());
-    kiln_adapter_herdr::parse_linux_proc_pressure(
+    let pressure = kiln_adapter_herdr::parse_linux_proc_pressure(
         load,
         &buffers.meminfo,
         cpus,
         gpu_opt,
         observed_at_ms,
-    )
+    )?;
+
+    let offer_trimmed = buffers.compute_offer.trim();
+    if offer_trimmed.is_empty() {
+        return Ok(pressure);
+    }
+    if offer_trimmed.len() > super::limits::MAX_PRESSURE_PROBE_BYTES {
+        return Err("COMPUTE_OFFER section exceeds byte bound".to_owned());
+    }
+    let offer: kiln_adapter_herdr::ComputeOfferV1 = serde_json::from_str(offer_trimmed)
+        .map_err(|_| "malformed COMPUTE_OFFER JSON in probe output".to_owned())?;
+    offer.validate().map_err(str::to_owned)?;
+    let enriched = pressure.with_compute_offer(offer);
+    enriched.validate().map_err(str::to_owned)?;
+    Ok(enriched)
 }
 
 pub(super) fn probe_local(
@@ -140,13 +163,84 @@ pub(super) fn probe_local(
     let cpus = u32::try_from(parallelism.get())
         .map_err(|_| "available parallelism exceeds u32 range".to_owned())?;
     let gpu_csv = probe_local_nvidia_smi(path_env, environment);
-    kiln_adapter_herdr::parse_linux_proc_pressure(
+    let pressure = kiln_adapter_herdr::parse_linux_proc_pressure(
         &loadavg,
         &meminfo,
         cpus,
         gpu_csv.as_deref(),
         now_ms,
-    )
+    )?;
+    if let Some(offer) = probe_local_compute_offer() {
+        return Ok(pressure.with_compute_offer(offer));
+    }
+    Ok(pressure)
+}
+
+fn probe_local_compute_offer() -> Option<kiln_adapter_herdr::ComputeOfferV1> {
+    let path = crate::runtime::env_var_os(super::limits::LOCAL_COMPUTE_OFFER_PATH_ENV)
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(super::limits::DEFAULT_COMPUTE_OFFER_PATH));
+    read_local_compute_offer_file(&path)
+}
+
+pub(super) fn read_local_compute_offer_file(
+    path: &std::path::Path,
+) -> Option<kiln_adapter_herdr::ComputeOfferV1> {
+    if has_symlink_component(path) {
+        return None;
+    }
+    let link_meta = std::fs::symlink_metadata(path).ok()?;
+    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let file_meta = file.metadata().ok()?;
+    if !file_meta.file_type().is_file() || !same_file_identity(&link_meta, &file_meta) {
+        return None;
+    }
+    let max_bytes = u64::try_from(super::limits::MAX_PRESSURE_PROBE_BYTES).ok()?;
+    let mut bytes = Vec::new();
+    let mut limited = std::io::Read::take(file, max_bytes.saturating_add(1));
+    std::io::Read::read_to_end(&mut limited, &mut bytes).ok()?;
+    if bytes.is_empty() || bytes.len() > super::limits::MAX_PRESSURE_PROBE_BYTES {
+        return None;
+    }
+    let offer: kiln_adapter_herdr::ComputeOfferV1 = serde_json::from_slice(&bytes).ok()?;
+    offer.validate().ok()?;
+    Some(offer)
+}
+
+fn has_symlink_component(path: &std::path::Path) -> bool {
+    let mut prefix = std::path::PathBuf::new();
+    for component in path.components() {
+        prefix.push(component);
+        if matches!(
+            component,
+            std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+                | std::path::Component::CurDir
+        ) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&prefix) {
+            Ok(meta) if meta.file_type().is_symlink() => return true,
+            Ok(_) => {}
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn same_file_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file_identity(_a: &std::fs::Metadata, _b: &std::fs::Metadata) -> bool {
+    true
 }
 
 fn probe_local_nvidia_smi(

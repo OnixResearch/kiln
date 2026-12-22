@@ -10,6 +10,7 @@ use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
 
 use crate::client::{HerdrAgent, HerdrFailure};
+use crate::gres::ComputeOfferV1;
 use crate::inventory::{AgentKind, HerdrInventory, HerdrMachine};
 
 /// Prefix of every agent name and worktree label this adapter creates.
@@ -45,7 +46,8 @@ pub enum MachineLoad {
     Unavailable(HerdrFailure),
 }
 
-/// Bounded host CPU, memory, and optional GPU pressure snapshot in permille (`0..=1000`).
+/// Bounded host CPU, memory, optional scalar GPU pressure, and optional
+/// `molten.compute.offer.v1` accelerator GRES offer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostPressure {
     /// Normalized 1-minute load average per logical CPU core (`0..=1000`).
@@ -53,16 +55,41 @@ pub struct HostPressure {
     /// Used memory fraction `(MemTotal - MemAvailable) / MemTotal` (`0..=1000`).
     pub memory_permille: u16,
     /// Optional worst GPU compute/VRAM utilization across host GPUs (`0..=1000`).
+    /// When `compute_offer` is present, derived cleanly from its attached accelerators.
     pub gpu_permille: Option<u16>,
     /// Observation timestamp in Unix epoch milliseconds.
     pub observed_at_ms: u64,
+    /// Optional structured `molten.compute.offer.v1` accelerator GRES offer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_offer: Option<ComputeOfferV1>,
 }
 
 impl HostPressure {
-    /// Validate that every permille reading is within `0..=1000`.
+    /// Attach a `molten.compute.offer.v1` offer and synchronize backward-compatible
+    /// scalar `gpu_permille` from the offer's attached compute accelerators.
+    #[must_use]
+    pub fn with_compute_offer(mut self, offer: ComputeOfferV1) -> Self {
+        self.gpu_permille = offer.derived_gpu_permille().or(self.gpu_permille);
+        self.compute_offer = Some(offer);
+        self
+    }
+
+    /// Effective GPU utilization permille (`0..=1000`), derived from `compute_offer`
+    /// when attached compute accelerators are advertised, falling back to `gpu_permille`.
+    #[must_use]
+    pub fn effective_gpu_permille(&self) -> Option<u16> {
+        self.compute_offer
+            .as_ref()
+            .and_then(ComputeOfferV1::derived_gpu_permille)
+            .or(self.gpu_permille)
+    }
+
+    /// Validate that every permille reading is within `0..=1000` and that any
+    /// attached `molten.compute.offer.v1` offer passes structural validation.
     ///
     /// # Errors
-    /// Returns a diagnostic when any metric exceeds [`MAX_PRESSURE_PERMILLE`].
+    /// Returns a diagnostic when any metric exceeds [`MAX_PRESSURE_PERMILLE`] or
+    /// the embedded compute offer is invalid.
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.cpu_permille > MAX_PRESSURE_PERMILLE {
             return Err("cpu_permille exceeds 1000");
@@ -75,6 +102,9 @@ impl HostPressure {
             .is_some_and(|gpu| gpu > MAX_PRESSURE_PERMILLE)
         {
             return Err("gpu_permille exceeds 1000");
+        }
+        if let Some(offer) = &self.compute_offer {
+            offer.validate()?;
         }
         Ok(())
     }
@@ -97,7 +127,7 @@ impl HostPressure {
         self.cpu_permille > policy.max_cpu_permille
             || self.memory_permille > policy.max_memory_permille
             || self
-                .gpu_permille
+                .effective_gpu_permille()
                 .is_some_and(|gpu| gpu > policy.max_gpu_permille)
     }
 
@@ -106,7 +136,7 @@ impl HostPressure {
     pub fn composite_score_permille(&self) -> u32 {
         let cpu = u32::from(self.cpu_permille);
         let mem = u32::from(self.memory_permille);
-        match self.gpu_permille {
+        match self.effective_gpu_permille() {
             Some(gpu) => (cpu + mem + u32::from(gpu)) / 3,
             None => (cpu + mem) / 2,
         }
@@ -554,6 +584,7 @@ pub fn parse_linux_proc_pressure(
         memory_permille,
         gpu_permille,
         observed_at_ms,
+        compute_offer: None,
     };
     pressure.validate().map_err(|reason| reason.to_owned())?;
     Ok(pressure)
@@ -878,6 +909,7 @@ mod tests {
             memory_permille: mem,
             gpu_permille: gpu,
             observed_at_ms,
+            compute_offer: None,
         }
     }
 

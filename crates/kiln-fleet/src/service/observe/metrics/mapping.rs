@@ -14,7 +14,7 @@ fn is_pressure_contended(pressure: &kiln_adapter_herdr::HostPressure) -> bool {
     pressure.cpu_permille >= super::limits::PRESSURE_CONTENDED_PERMILLE
         || pressure.memory_permille >= super::limits::PRESSURE_CONTENDED_PERMILLE
         || pressure
-            .gpu_permille
+            .effective_gpu_permille()
             .is_some_and(|gpu| gpu >= super::limits::PRESSURE_CONTENDED_PERMILLE)
 }
 
@@ -22,12 +22,23 @@ fn build_output_view(
     pressure: &kiln_adapter_herdr::HostPressure,
 ) -> Result<host_control_core::HostOutputView, host_control_core::HostControlError> {
     let gpu_text = pressure
-        .gpu_permille
+        .effective_gpu_permille()
         .map_or_else(|| "none".to_owned(), |gpu| gpu.to_string());
-    let summary = format!(
-        "cpu_permille={} memory_permille={} gpu_permille={} observed_at_ms={}",
-        pressure.cpu_permille, pressure.memory_permille, gpu_text, pressure.observed_at_ms
-    );
+    let summary = match &pressure.compute_offer {
+        Some(offer) => format!(
+            "cpu_permille={} memory_permille={} gpu_permille={} observed_at_ms={} gres_gpus={} gres_vram_headroom_mib={}",
+            pressure.cpu_permille,
+            pressure.memory_permille,
+            gpu_text,
+            pressure.observed_at_ms,
+            offer.attached_compute_gpu_count(),
+            offer.attached_vram_headroom_mib(),
+        ),
+        None => format!(
+            "cpu_permille={} memory_permille={} gpu_permille={} observed_at_ms={}",
+            pressure.cpu_permille, pressure.memory_permille, gpu_text, pressure.observed_at_ms
+        ),
+    };
     host_control_core::HostOutputView::new(host_control_core::HostOutputReadDraft {
         source: "detector_safe",
         body: &summary,
