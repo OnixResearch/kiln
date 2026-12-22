@@ -75,6 +75,39 @@ pub(super) struct RawHttpReply {
     pub(super) body: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ParsedHeaders {
+    header_end: usize,
+    status: u16,
+    content_length: Option<usize>,
+    is_chunked: bool,
+}
+
+#[cfg(unix)]
+pub(super) fn verify_unix_socket_path(socket_path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::FileTypeExt as _;
+    validate_socket_path(socket_path)?;
+    let meta = std::fs::symlink_metadata(socket_path).map_err(|e| {
+        format!(
+            "unix API socket missing or unreadable {}: {e}",
+            socket_path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing symlink at unix API socket {}",
+            socket_path.display()
+        ));
+    }
+    if !meta.file_type().is_socket() {
+        return Err(format!(
+            "path {} is not a unix domain socket",
+            socket_path.display()
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 pub(super) fn send_unix_socket_http(
     socket_path: &Path,
@@ -84,12 +117,8 @@ pub(super) fn send_unix_socket_http(
     timeout: Duration,
     max_response_bytes: usize,
 ) -> Result<RawHttpReply, TransportError> {
-    if !socket_path.exists() {
-        return Err(TransportError::BeforeSend(format!(
-            "unix API socket missing: {}",
-            socket_path.display()
-        )));
-    }
+    let payload = encode_http_request(method, target_path, json_body)?;
+    verify_unix_socket_path(socket_path).map_err(TransportError::BeforeSend)?;
     let mut stream = std::os::unix::net::UnixStream::connect(socket_path).map_err(|e| {
         TransportError::BeforeSend(format!(
             "cannot connect to unix socket {}: {e}",
@@ -102,7 +131,6 @@ pub(super) fn send_unix_socket_http(
     stream.set_write_timeout(Some(timeout)).map_err(|e| {
         TransportError::BeforeSend(format!("cannot configure unix write timeout: {e}"))
     })?;
-    let payload = encode_http_request(method, target_path, json_body);
     exchange_http(
         &mut stream,
         &payload,
@@ -222,7 +250,7 @@ impl LiveLatticeGuestReconnectAdapter {
         target_path: &str,
         json_body: Option<&[u8]>,
     ) -> Result<RawHttpReply, TransportError> {
-        let payload = encode_http_request(method, target_path, json_body);
+        let payload = encode_http_request(method, target_path, json_body)?;
         match &self.endpoint {
             LatticeReconnectEndpoint::Tcp(addr) => {
                 let mut stream =
@@ -275,16 +303,8 @@ impl LatticeGuestReconnectPort for LiveLatticeGuestReconnectAdapter {
                 Ok(())
             }
             #[cfg(unix)]
-            LatticeReconnectEndpoint::Unix(socket_path) => {
-                validate_socket_path(socket_path)?;
-                if !socket_path.exists() {
-                    return Err(format!(
-                        "guest_move_unsupported: lattice reconnect unix socket does not exist: {}",
-                        socket_path.display()
-                    ));
-                }
-                Ok(())
-            }
+            LatticeReconnectEndpoint::Unix(socket_path) => verify_unix_socket_path(socket_path)
+                .map_err(|cause| format!("guest_move_unsupported: {cause}")),
         }
     }
 
@@ -431,6 +451,13 @@ impl LatticeGuestReconnectPort for LiveLatticeGuestReconnectAdapter {
         &self,
         plan: &GuestMovePlan,
     ) -> Result<NativeReconnectObservation, String> {
+        plan.identity
+            .validate()
+            .map_err(|diag| format!("{}: {}", diag.code, diag.message))?;
+        plan.request
+            .session
+            .validate()
+            .map_err(|diag| format!("{}: {}", diag.code, diag.message))?;
         let query = format!(
             "{LATTICE_RECONNECT_STATUS_PATH}?plan={}&session={}",
             plan.identity.as_str(),
@@ -460,6 +487,27 @@ impl LatticeGuestReconnectPort for LiveLatticeGuestReconnectAdapter {
                 });
             }
         };
+        if let Err(diag) = parsed.reconnect_id.validate() {
+            return Ok(NativeReconnectObservation::StillUnknown {
+                cause: format!("lattice status invalid reconnect_id: {}", diag.message),
+            });
+        }
+        if parsed.plan != plan.identity
+            || parsed.attempt != plan.request.attempt
+            || parsed.session != plan.request.session
+            || parsed.epoch != plan.target_placement_version
+            || parsed.placement_fence != plan.request.fence
+        {
+            return Ok(NativeReconnectObservation::StillUnknown {
+                cause: format!(
+                    "guest_move_stale_fence: lattice status reply mismatched plan/attempt/session/epoch/fence (got epoch={}, fence={}, expected epoch={}, fence={})",
+                    parsed.epoch,
+                    parsed.placement_fence,
+                    plan.target_placement_version,
+                    plan.request.fence
+                ),
+            });
+        }
         Ok(NativeReconnectObservation::Reconnected(
             ReconnectConfirmation {
                 plan: parsed.plan,
@@ -496,7 +544,26 @@ fn validate_socket_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn encode_http_request(method: &str, target_path: &str, json_body: Option<&[u8]>) -> Vec<u8> {
+fn validate_http_token(value: &str, label: &str) -> Result<(), TransportError> {
+    if value.is_empty()
+        || value
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(TransportError::BeforeSend(format!(
+            "http request {label} contains invalid control or whitespace characters"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn encode_http_request(
+    method: &str,
+    target_path: &str,
+    json_body: Option<&[u8]>,
+) -> Result<Vec<u8>, TransportError> {
+    validate_http_token(method, "method")?;
+    validate_http_token(target_path, "target_path")?;
     let mut payload = Vec::new();
     match json_body {
         Some(body) => {
@@ -514,7 +581,7 @@ fn encode_http_request(method: &str, target_path: &str, json_body: Option<&[u8]>
             payload.extend_from_slice(head.as_bytes());
         }
     }
-    payload
+    Ok(payload)
 }
 
 fn exchange_http<S: Read + Write>(
@@ -533,11 +600,11 @@ fn exchange_http<S: Read + Write>(
 
     let mut raw = Vec::with_capacity(max_response_bytes.min(4_096));
     let mut chunk = [0u8; 4_096];
-    let mut header_info: Option<(usize, u16, Option<usize>)> = None;
+    let mut parsed_headers: Option<ParsedHeaders> = None;
 
     loop {
-        if let Some((header_end, status, content_length)) = header_info
-            && is_complete(raw.len(), header_end, status, content_length)
+        if let Some(headers) = parsed_headers
+            && is_complete(&raw, headers)
         {
             break;
         }
@@ -570,58 +637,114 @@ fn exchange_http<S: Read + Write>(
                 "lattice response for {method} {target_path} exceeded {max_response_bytes} bytes"
             )));
         }
-        if header_info.is_none()
+        if parsed_headers.is_none()
             && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
         {
             let header_end = pos.saturating_add(4);
             let header_bytes = raw
                 .get(..header_end)
                 .ok_or_else(|| TransportError::AfterSend("header bounds error".to_owned()))?;
-            let (status, content_length) =
-                parse_headers(header_bytes).map_err(TransportError::AfterSend)?;
-            if let Some(cl) = content_length
+            let headers =
+                parse_headers(header_bytes, header_end).map_err(TransportError::AfterSend)?;
+            if let Some(cl) = headers.content_length
                 && header_end.saturating_add(cl) > max_response_bytes
             {
                 return Err(TransportError::AfterSend(format!(
                     "lattice Content-Length {cl} exceeds max {max_response_bytes} bytes"
                 )));
             }
-            header_info = Some((header_end, status, content_length));
+            parsed_headers = Some(headers);
         }
     }
 
-    let (header_end, status, content_length) = header_info.ok_or_else(|| {
+    let headers = parsed_headers.ok_or_else(|| {
         TransportError::AfterSend(format!(
             "lattice closed connection before complete HTTP headers for {method} {target_path}"
         ))
     })?;
-    let body_slice = raw.get(header_end..).unwrap_or(&[]);
-    let body = match content_length {
-        Some(cl) if body_slice.len() >= cl => body_slice.get(..cl).unwrap_or(&[]).to_vec(),
-        Some(cl) => {
-            return Err(TransportError::AfterSend(format!(
-                "lattice truncated response body ({} < {cl} bytes)",
-                body_slice.len()
-            )));
+    let body_slice = raw.get(headers.header_end..).unwrap_or(&[]);
+    let body = if headers.is_chunked {
+        decode_chunked_body(body_slice, max_response_bytes).map_err(TransportError::AfterSend)?
+    } else {
+        match headers.content_length {
+            Some(cl) if body_slice.len() >= cl => body_slice.get(..cl).unwrap_or(&[]).to_vec(),
+            Some(cl) => {
+                return Err(TransportError::AfterSend(format!(
+                    "lattice truncated response body ({} < {cl} bytes)",
+                    body_slice.len()
+                )));
+            }
+            None => body_slice.to_vec(),
         }
-        None => body_slice.to_vec(),
     };
-    Ok(RawHttpReply { status, body })
+    Ok(RawHttpReply {
+        status: headers.status,
+        body,
+    })
 }
 
-fn is_complete(
-    raw_len: usize,
-    header_end: usize,
-    status: u16,
-    content_length: Option<usize>,
-) -> bool {
-    if status == 204 || status == 304 || (100..200).contains(&status) {
+fn is_complete(raw: &[u8], headers: ParsedHeaders) -> bool {
+    if headers.status == 204 || headers.status == 304 || (100..200).contains(&headers.status) {
         return true;
     }
-    content_length.is_some_and(|cl| raw_len >= header_end.saturating_add(cl))
+    if headers.is_chunked {
+        let body = raw.get(headers.header_end..).unwrap_or(&[]);
+        return body.ends_with(b"0\r\n\r\n");
+    }
+    headers
+        .content_length
+        .is_some_and(|cl| raw.len() >= headers.header_end.saturating_add(cl))
 }
 
-fn parse_headers(header_bytes: &[u8]) -> Result<(u16, Option<usize>), String> {
+fn decode_chunked_body(raw_body: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut cursor: usize = 0;
+    loop {
+        let rest = raw_body
+            .get(cursor..)
+            .ok_or_else(|| "chunked body cursor out of bounds".to_owned())?;
+        let Some(crlf_pos) = rest.windows(2).position(|w| w == b"\r\n") else {
+            return Err("truncated chunked transfer-encoding header line".to_owned());
+        };
+        let size_line = std::str::from_utf8(rest.get(..crlf_pos).unwrap_or(&[]))
+            .map_err(|_| "chunked size line is not valid UTF-8".to_owned())?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid chunked size '{size_hex}'"));
+        }
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| format!("chunked size overflow '{size_hex}'"))?;
+        cursor = cursor.saturating_add(crlf_pos).saturating_add(2);
+        if chunk_len == 0 {
+            let tail = raw_body.get(cursor..).unwrap_or(&[]);
+            if tail != b"\r\n" {
+                return Err("malformed chunked terminator or unsupported trailers".to_owned());
+            }
+            break;
+        }
+        let next_len = out.len().saturating_add(chunk_len);
+        if next_len > max_bytes {
+            return Err(format!(
+                "chunked response decoded size {next_len} exceeds max {max_bytes} bytes"
+            ));
+        }
+        let data_end = cursor.saturating_add(chunk_len);
+        let data = raw_body
+            .get(cursor..data_end)
+            .ok_or_else(|| "truncated chunked payload data".to_owned())?;
+        out.extend_from_slice(data);
+        let delim = raw_body
+            .get(data_end..data_end.saturating_add(2))
+            .ok_or_else(|| "missing CRLF after chunk payload".to_owned())?;
+        if delim != b"\r\n" {
+            return Err("invalid delimiter after chunk payload".to_owned());
+        }
+        cursor = data_end.saturating_add(2);
+    }
+    Ok(out)
+}
+
+fn parse_headers(header_bytes: &[u8], header_end: usize) -> Result<ParsedHeaders, String> {
     let header_text = std::str::from_utf8(header_bytes)
         .map_err(|_| "lattice HTTP headers are not valid UTF-8".to_owned())?;
     let mut lines = header_text.split("\r\n");
@@ -643,24 +766,49 @@ fn parse_headers(header_bytes: &[u8]) -> Result<(u16, Option<usize>), String> {
         .map_err(|_| format!("lattice HTTP invalid status '{status_str}'"))?;
 
     let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut saw_transfer_encoding = false;
     for line in lines {
         if line.is_empty() {
             break;
         }
-        if let Some((name, value)) = line.split_once(':')
-            && name.trim().eq_ignore_ascii_case("content-length")
-        {
-            let parsed = value
-                .trim()
-                .parse::<usize>()
-                .map_err(|_| format!("lattice HTTP invalid Content-Length '{}'", value.trim()))?;
-            if let Some(prev) = content_length
-                && prev != parsed
-            {
-                return Err("lattice HTTP conflicting Content-Length headers".to_owned());
+        if let Some((name, value)) = line.split_once(':') {
+            let trimmed_name = name.trim();
+            if trimmed_name.eq_ignore_ascii_case("content-length") {
+                let parsed = value.trim().parse::<usize>().map_err(|_| {
+                    format!("lattice HTTP invalid Content-Length '{}'", value.trim())
+                })?;
+                if let Some(prev) = content_length
+                    && prev != parsed
+                {
+                    return Err("lattice HTTP conflicting Content-Length headers".to_owned());
+                }
+                content_length = Some(parsed);
+            } else if trimmed_name.eq_ignore_ascii_case("transfer-encoding") {
+                if saw_transfer_encoding {
+                    return Err("lattice HTTP duplicate Transfer-Encoding headers".to_owned());
+                }
+                saw_transfer_encoding = true;
+                if value.trim().eq_ignore_ascii_case("chunked") {
+                    is_chunked = true;
+                } else {
+                    return Err(format!(
+                        "lattice HTTP unsupported Transfer-Encoding '{}'",
+                        value.trim()
+                    ));
+                }
             }
-            content_length = Some(parsed);
         }
     }
-    Ok((status, content_length))
+    if saw_transfer_encoding && content_length.is_some() {
+        return Err(
+            "lattice HTTP conflicting Transfer-Encoding and Content-Length headers".to_owned(),
+        );
+    }
+    Ok(ParsedHeaders {
+        header_end,
+        status,
+        content_length,
+        is_chunked,
+    })
 }

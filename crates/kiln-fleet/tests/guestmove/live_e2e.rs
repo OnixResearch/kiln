@@ -103,11 +103,16 @@ fn live_iroh_bao_ch_and_lattice_e2e_preserves_overlay_and_coding_agent_under_2s(
         overview.prerequisites
     );
 
-    // Start real direct loopback Iroh QUIC Bao checkpoint server rooted at `pair.src_snap`.
+    // Start real direct loopback Iroh QUIC Bao checkpoint server rooted at `pair.src_snap`,
+    // authorized strictly for the destination client's EndpointId allowlist.
+    let client_secret_key = iroh::SecretKey::from_bytes(&[0x42u8; 32]);
+    let mut allowed_peers = std::collections::BTreeSet::new();
+    allowed_peers.insert(client_secret_key.public());
     let iroh_server = kiln_fleet::guest_move::IrohBaoCheckpointServer::start_loopback(
         pair.src_snap.clone(),
         kiln_fleet::guest_move::MAX_CH_SNAPSHOT_FILES as u64,
         kiln_fleet::guest_move::MAX_CH_SNAPSHOT_BYTES,
+        allowed_peers,
     )?;
 
     let mut store = configured_service
@@ -175,6 +180,7 @@ fn live_iroh_bao_ch_and_lattice_e2e_preserves_overlay_and_coding_agent_under_2s(
 
     let mut provider = crate::fixture::build_provider(&pair, &req)?
         .with_iroh_source("src-host", iroh_server.endpoint_addr().clone())
+        .with_iroh_client_key(client_secret_key)
         .with_overlay_endpoint(&req.session, src_overlay.clone())
         .with_coding_agent_handoff(handoff.clone());
 
@@ -251,8 +257,122 @@ fn live_iroh_bao_ch_and_lattice_e2e_preserves_overlay_and_coding_agent_under_2s(
         Some(&handoff.bundle_digest)
     );
 
+    // Verify Cloud Hypervisor `PUT /api/v1/vm.restore` payload contains ONLY `source_url`
+    // (strictly compatible with real Cloud Hypervisor `RestoreConfig` deny_unknown_fields).
+    let dst_reqs = pair.dst_server.requests()?;
+    let restore_req = dst_reqs
+        .iter()
+        .find(|r| r.path == "/api/v1/vm.restore")
+        .ok_or_else(|| "missing vm.restore request".to_owned())?;
+    let restore_json: serde_json::Value =
+        serde_json::from_slice(&restore_req.body).map_err(|e| e.to_string())?;
+    let restore_obj = restore_json
+        .as_object()
+        .ok_or_else(|| "vm.restore body must be JSON object".to_owned())?;
+    assert_eq!(
+        restore_obj.len(),
+        1,
+        "vm.restore must contain only source_url, got: {restore_obj:?}"
+    );
+    assert!(restore_obj.contains_key("source_url"));
+
     // Verify Raft commit index advanced (real consensus commits for grant + source fence!).
     assert!(provider.raft_fence().current_commit_index() >= 2);
+    Ok(())
+}
+
+#[test]
+fn explicit_raft_voters_required_and_symlink_socket_rejected_fail_closed() -> Result<(), String> {
+    use kiln_fleet::guest_move::GuestMoveAdmission as _;
+
+    let pair = crate::fixture::setup_live_pair("votersym", crate::mockch::RestoreMode::Succeed)?;
+
+    // 1. Config with 2 CH endpoints + Lattice reconnect but EMPTY `aspen_placement_voters`
+    //    must fail closed (`active_move = false`, `overview.available = false`).
+    let enrollment = kiln_impl_core::Enrollment {
+        repositories: std::collections::BTreeSet::from(["onixresearch/kiln".to_owned()]),
+        actors: std::collections::BTreeSet::from(["operator".to_owned()]),
+    };
+    let enrollment_path = pair._dir.path().join("enrollment-novoter.json");
+    std::fs::write(
+        &enrollment_path,
+        serde_json::to_vec(&enrollment).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    let inventory_path = pair._dir.path().join("inventory-novoter.json");
+    std::fs::write(&inventory_path, br#"{"machines":[]}"#).map_err(|e| e.to_string())?;
+    let cfg_val = serde_json::json!({
+        "schema": "kiln.fleet.v1",
+        "machine": "src-host",
+        "listen": ["127.0.0.1:8097"],
+        "peers": { "dst-host.local.": "dst-host" },
+        "operators": ["src-host"],
+        "tailscale": pair._dir.path().join("tailscale"),
+        "implementer": {
+            "database": pair._dir.path().join("novoter.sqlite"),
+            "enrollment": enrollment_path,
+        },
+        "inventory": inventory_path,
+        "swarm": null,
+        "capture": null,
+        "policy": {},
+        "dispatch": { "enabled": false, "kinds": [] },
+        "authority_operator": "src-host",
+        "cloud_hypervisor_endpoints": [
+            {
+                "machine": "src-host",
+                "api_socket": pair.src_server.socket_path,
+                "snapshot_dir": pair.src_snap,
+                "max_slots": 4
+            },
+            {
+                "machine": "dst-host",
+                "api_socket": pair.dst_server.socket_path,
+                "snapshot_dir": pair.dst_snap,
+                "max_slots": 4
+            }
+        ],
+        "lattice_reconnect_endpoint": pair.lattice_server.endpoint_url()
+    });
+    let cfg: kiln_fleet::config::FleetConfig =
+        serde_json::from_value(cfg_val).map_err(|e| e.to_string())?;
+    let svc = kiln_fleet::api::Service::new(cfg)?;
+    assert!(!kiln_fleet::dispatch::placement::capabilities(&svc).active_move);
+    assert!(!kiln_fleet::guest_move::guest_move_overview(&svc)?.available);
+
+    // 2. Symlink pointing at a real Unix socket must be refused fail-closed!
+    let symlink_sock = pair._dir.path().join("symlink-ch.sock");
+    std::os::unix::fs::symlink(&pair.src_server.socket_path, &symlink_sock)
+        .map_err(|e| e.to_string())?;
+    let symlink_provider = kiln_fleet::guest_move::CloudHypervisorGuestMoveProvider::new([
+        kiln_fleet::guest_move::CloudHypervisorEndpoint {
+            machine: "src-host".into(),
+            api_socket: symlink_sock,
+            snapshot_dir: pair.src_snap.clone(),
+            max_slots: 4,
+            overlay_interface: None,
+        },
+        kiln_fleet::guest_move::CloudHypervisorEndpoint {
+            machine: "dst-host".into(),
+            api_socket: pair.dst_server.socket_path.clone(),
+            snapshot_dir: pair.dst_snap.clone(),
+            max_slots: 4,
+            overlay_interface: None,
+        },
+    ])?
+    .with_lattice_reconnect(
+        kiln_fleet::guest_move::LiveLatticeGuestReconnectAdapter::new(
+            kiln_fleet::guest_move::LatticeReconnectTarget::Tcp(pair.lattice_server.addr),
+        ),
+    );
+    let sym_err = symlink_provider
+        .check_available()
+        .err()
+        .ok_or_else(|| "expected symlink api_socket to fail closed".to_owned())?;
+    assert!(
+        sym_err.contains("symlink"),
+        "expected symlink refusal diagnostic, got: {sym_err}"
+    );
     Ok(())
 }
 

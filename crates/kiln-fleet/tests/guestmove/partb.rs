@@ -130,11 +130,37 @@ fn assert_empty_provider_fails_closed(
 }
 
 fn assert_invalid_endpoint_and_default_providers(dir: &std::path::Path) -> Result<(), String> {
+    let single_endpoint_provider =
+        kiln_fleet::guest_move::CloudHypervisorGuestMoveProvider::new([
+            kiln_fleet::guest_move::CloudHypervisorEndpoint {
+                machine: "src-host".into(),
+                api_socket: dir.join("does-not-exist.sock"),
+                snapshot_dir: dir.join("snap-src"),
+                max_slots: 2,
+                overlay_interface: None,
+            },
+        ])?;
+    let single_err = single_endpoint_provider
+        .check_available()
+        .err()
+        .ok_or_else(|| "expected single-endpoint provider to fail closed".to_owned())?;
+    assert!(
+        single_err.contains("at least 2 Cloud Hypervisor endpoints"),
+        "unexpected single-endpoint error: {single_err}"
+    );
+
     let missing_socket_provider = kiln_fleet::guest_move::CloudHypervisorGuestMoveProvider::new([
         kiln_fleet::guest_move::CloudHypervisorEndpoint {
             machine: "src-host".into(),
-            api_socket: dir.join("does-not-exist.sock"),
+            api_socket: dir.join("does-not-exist-src.sock"),
             snapshot_dir: dir.join("snap-src"),
+            max_slots: 2,
+            overlay_interface: None,
+        },
+        kiln_fleet::guest_move::CloudHypervisorEndpoint {
+            machine: "dst-host".into(),
+            api_socket: dir.join("does-not-exist-dst.sock"),
+            snapshot_dir: dir.join("snap-dst"),
             max_slots: 2,
             overlay_interface: None,
         },
@@ -143,7 +169,10 @@ fn assert_invalid_endpoint_and_default_providers(dir: &std::path::Path) -> Resul
         .check_available()
         .err()
         .ok_or_else(|| "expected missing socket to fail closed".to_owned())?;
-    assert!(missing_err.contains("API socket missing"));
+    assert!(
+        missing_err.contains("API socket missing"),
+        "unexpected missing socket error: {missing_err}"
+    );
 
     let traversal_err = kiln_fleet::guest_move::CloudHypervisorGuestMoveProvider::new([
         kiln_fleet::guest_move::CloudHypervisorEndpoint {

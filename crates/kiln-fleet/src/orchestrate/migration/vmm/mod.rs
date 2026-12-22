@@ -77,6 +77,7 @@ pub struct CloudHypervisorGuestMoveProvider {
     pub(super) raft_fence: super::fence::MoltenRaftPlacementFence,
     pub(super) lattice_reconnect: Option<super::lattice::LiveLatticeGuestReconnectAdapter>,
     pub(super) iroh_sources: std::collections::BTreeMap<String, iroh::EndpointAddr>,
+    pub(super) iroh_client_secret_key: Option<iroh::SecretKey>,
     pub(super) overlay_endpoints:
         std::collections::BTreeMap<String, kiln_fleet_core::guest_move::GuestOverlayEndpoint>,
     pub(super) rebound_overlays:
@@ -129,6 +130,7 @@ impl CloudHypervisorGuestMoveProvider {
             raft_fence,
             lattice_reconnect: None,
             iroh_sources: std::collections::BTreeMap::new(),
+            iroh_client_secret_key: None,
             overlay_endpoints: std::collections::BTreeMap::new(),
             rebound_overlays: std::collections::BTreeMap::new(),
             agent_handoffs: std::collections::BTreeMap::new(),
@@ -179,6 +181,14 @@ impl CloudHypervisorGuestMoveProvider {
     #[must_use]
     pub fn with_iroh_source(mut self, machine: &str, endpoint_addr: iroh::EndpointAddr) -> Self {
         self.iroh_sources.insert(machine.to_owned(), endpoint_addr);
+        self
+    }
+
+    /// Configure the authenticated client `iroh::SecretKey` used when pulling
+    /// verified Bao chunks from an authorized remote `IrohBaoCheckpointServer`.
+    #[must_use]
+    pub fn with_iroh_client_key(mut self, secret_key: iroh::SecretKey) -> Self {
+        self.iroh_client_secret_key = Some(secret_key);
         self
     }
 

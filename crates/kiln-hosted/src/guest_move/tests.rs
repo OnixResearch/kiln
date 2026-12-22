@@ -973,3 +973,110 @@ fn live_hosted_ch_molten_aspen_and_lattice_e2e_preserves_session_and_rejects_sta
     let _ = lat_h.join();
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn hosted_lattice_adapter_enforces_crlf_symlink_chunked_and_reconcile_binding() -> Result<(), String>
+{
+    use std::io::{Read as _, Write as _};
+
+    // B1: CRLF / whitespace injection in HTTP encoder must fail closed.
+    assert!(lattice_reconnect::encode_http_request("GET\r\n", "/ok", None).is_err());
+    assert!(lattice_reconnect::encode_http_request("GET", "/ok HTTP/1.1\r\n", None).is_err());
+
+    // B2: Symlink unix socket must fail closed in check_available.
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let real_sock = dir.path().join("real.sock");
+    let _listener =
+        std::os::unix::net::UnixListener::bind(&real_sock).map_err(|e| e.to_string())?;
+    let sym_sock = dir.path().join("sym.sock");
+    std::os::unix::fs::symlink(&real_sock, &sym_sock).map_err(|e| e.to_string())?;
+    let sym_adapter = LiveLatticeGuestReconnectAdapter::unix(sym_sock)?;
+    let sym_err = sym_adapter
+        .check_available()
+        .err()
+        .ok_or("symlink unix socket must fail closed")?;
+    assert!(sym_err.contains("symlink"), "unexpected error: {sym_err}");
+
+    // B3 + B4: Test chunked Transfer-Encoding + reconcile mismatch rejection + conflicting headers.
+    let src = source();
+    let req = request(&src);
+    let dest_admission = DestinationAdmission {
+        host: req.destination.clone(),
+        profile: src.profile.clone(),
+        disk_ready: true,
+        has_free_capacity: true,
+        draining: false,
+    };
+    let plan = plan_guest_move(&src, &req, &dest_admission, &[]).map_err(|d| d.message)?;
+
+    let run_single_response = |raw_http: Vec<u8>| -> Result<NativeReconnectObservation, String> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let h = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(&raw_http);
+                let _ = s.flush();
+            }
+        });
+        let adapter = LiveLatticeGuestReconnectAdapter::tcp(addr);
+        let obs = adapter.read_native_reconnect(&plan)?;
+        let _ = h.join();
+        Ok(obs)
+    };
+
+    // Valid chunked reply matching all fields -> Reconnected.
+    let good_json = serde_json::to_vec(&LatticeReconnectHandoffResponse {
+        plan: plan.identity.clone(),
+        attempt: plan.request.attempt.clone(),
+        session: plan.request.session.clone(),
+        epoch: plan.target_placement_version,
+        placement_fence: plan.request.fence,
+        reconnect_id: id('e'),
+    })
+    .map_err(|e| e.to_string())?;
+    let mut chunked_http = format!(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+        good_json.len()
+    )
+    .into_bytes();
+    chunked_http.extend_from_slice(&good_json);
+    chunked_http.extend_from_slice(b"\r\n0\r\n\r\n");
+    assert!(matches!(
+        run_single_response(chunked_http)?,
+        NativeReconnectObservation::Reconnected(_)
+    ));
+
+    // Mismatched placement_fence in reconcile reply -> StillUnknown (fail closed!).
+    let wrong_fence_json = serde_json::to_vec(&LatticeReconnectHandoffResponse {
+        plan: plan.identity.clone(),
+        attempt: plan.request.attempt.clone(),
+        session: plan.request.session.clone(),
+        epoch: plan.target_placement_version,
+        placement_fence: plan.request.fence + 99,
+        reconnect_id: id('e'),
+    })
+    .map_err(|e| e.to_string())?;
+    let mut wrong_fence_http = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        wrong_fence_json.len()
+    )
+    .into_bytes();
+    wrong_fence_http.extend_from_slice(&wrong_fence_json);
+    assert!(matches!(
+        run_single_response(wrong_fence_http)?,
+        NativeReconnectObservation::StillUnknown { .. }
+    ));
+
+    // Conflicting Content-Length + Transfer-Encoding -> StillUnknown (fail closed!).
+    let conflict_http =
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+            .to_vec();
+    assert!(matches!(
+        run_single_response(conflict_http)?,
+        NativeReconnectObservation::StillUnknown { .. }
+    ));
+    Ok(())
+}

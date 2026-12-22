@@ -12,14 +12,17 @@ impl super::super::port::GuestMoveCutover for super::CloudHypervisorGuestMovePro
         String,
     > {
         let dst_ep = self.endpoint(&plan.request.destination)?;
-        if !dst_ep.api_socket.exists() {
+        #[cfg(unix)]
+        if let Err(cause) = super::super::lattice::verify_unix_socket_path(&dst_ep.api_socket) {
             return Ok(super::super::wire::ProviderStepReply::Failed {
                 cause: format!(
-                    "destination Cloud Hypervisor socket missing during reconnect on '{}'",
+                    "destination Cloud Hypervisor socket missing or invalid during reconnect on '{}': {cause}",
                     plan.request.destination
                 ),
             });
         }
+        #[cfg(not(unix))]
+        let _ = dst_ep;
         let rebound_overlay = self.rebound_overlays.get(plan.identity.as_str()).cloned();
         let handoff_digest = self
             .verified_destination_handoffs

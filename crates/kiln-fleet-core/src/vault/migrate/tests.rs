@@ -381,10 +381,26 @@ fn overlay_endpoint_preserves_host_agnostic_identity_and_enforces_monotonic_rebi
     assert_eq!(rebound.route_attachment.epoch, 2);
     assert_ne!(rebound.binding_digest, ep.binding_digest);
 
-    // Reject static per-host /24 bridge subnet tampering.
-    let mut static_bridge = rebound;
+    // Reject static per-host /24 bridge subnet tampering and non-canonical IPv4/IPv6 forms.
+    let mut static_bridge = rebound.clone();
     static_bridge.overlay_ipv4 = Some("192.168.100.42".into());
     assert!(static_bridge.validate().is_err());
+
+    for bad_ipv4 in ["100.064.1.1", "100.96.01.2", "+100.96.1.2", "100.96.-1.2"] {
+        let mut bad = rebound.clone();
+        bad.overlay_ipv4 = Some(bad_ipv4.into());
+        assert!(bad.validate().is_err(), "expected IPv4 refusal: {bad_ipv4}");
+    }
+    for bad_ipv6 in [
+        "fd:0:0:0:0:0:0:1",
+        "fd1:0:0:0:0:0:0:1",
+        "fe80:0:0:0:0:0:0:1",
+        "fd00:0:0:0:0:0:0:zzzz",
+    ] {
+        let mut bad = rebound.clone();
+        bad.overlay_ipv6 = bad_ipv6.into();
+        assert!(bad.validate().is_err(), "expected IPv6 refusal: {bad_ipv6}");
+    }
     Ok(())
 }
 

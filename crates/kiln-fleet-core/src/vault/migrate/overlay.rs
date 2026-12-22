@@ -91,17 +91,31 @@ fn derive_overlay_ipv4(guest_id: &crate::types::ContentId) -> crate::types::Core
 fn is_valid_overlay_ipv6(addr: &str) -> bool {
     if addr.is_empty()
         || addr.len() > MAX_OVERLAY_ADDR_BYTES
-        || !addr.starts_with("fd")
         || addr.contains('/')
         || addr.bytes().any(|b| !(b.is_ascii_hexdigit() || b == b':'))
     {
         return false;
     }
     let groups: Vec<&str> = addr.split(':').collect();
-    groups.len() == 8
-        && groups
-            .iter()
-            .all(|g| !g.is_empty() && g.len() <= 4 && g.bytes().all(|b| b.is_ascii_hexdigit()))
+    if groups.len() != 8 {
+        return false;
+    }
+    let Some(first) = groups.first().copied() else {
+        return false;
+    };
+    if first.len() != 4 || !first.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Ok(prefix) = u16::from_str_radix(first, 16) else {
+        return false;
+    };
+    if !(0xfd00..=0xfdff).contains(&prefix) {
+        return false;
+    }
+    groups
+        .iter()
+        .skip(1)
+        .all(|g| !g.is_empty() && g.len() <= 4 && g.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn is_valid_overlay_ipv4(addr: &str) -> bool {
@@ -111,7 +125,12 @@ fn is_valid_overlay_ipv4(addr: &str) -> bool {
     let mut octets = [0u8; 4];
     let mut count: usize = 0;
     for part in addr.split('.') {
-        if count >= 4 {
+        if count >= 4
+            || part.is_empty()
+            || part.len() > 3
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || (part.len() > 1 && part.starts_with('0'))
+        {
             return false;
         }
         let Ok(parsed) = part.parse::<u8>() else {

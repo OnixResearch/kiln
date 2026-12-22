@@ -4,6 +4,7 @@
 //! bundles across pause -> snapshot -> transfer -> restore -> resume -> retire.
 
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -21,8 +22,10 @@ pub const DEFAULT_HOSTED_CH_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_HOSTED_CH_RESPONSE_BYTES: usize = 64 * 1_024;
 pub const MAX_HOSTED_SNAPSHOT_BYTES: u64 = 512 * 1_024 * 1_024;
 pub const MAX_HOSTED_SNAPSHOT_FILES: usize = 256;
+pub const MAX_HOSTED_HANDOFF_BYTES: u64 = 1_048_576;
 pub const CODING_AGENT_HANDOFF_FILENAME: &str = "coding-agent-handoff.json";
 
+const SNAPSHOT_IO_CHUNK_BYTES: usize = 64 * 1_024;
 const SNAPSHOT_DIGEST_DOMAIN: &[u8] = b"kiln.hosted-guest-checkpoint.v1\0";
 
 /// Configured Cloud Hypervisor runtime endpoint for one hosted machine.
@@ -235,6 +238,7 @@ impl GuestRuntimePort for CloudHypervisorHostedRuntime {
             }
             let encoded = serde_json::to_vec_pretty(handoff).map_err(|e| e.to_string())?;
             let handoff_path = snap_dir.join(CODING_AGENT_HANDOFF_FILENAME);
+            refuse_symlink_if_present(&handoff_path)?;
             std::fs::write(&handoff_path, encoded).map_err(|e| {
                 format!(
                     "guest_move_checkpoint: cannot write coding-agent handoff {}: {e}",
@@ -277,15 +281,14 @@ impl GuestRuntimePort for CloudHypervisorHostedRuntime {
             });
         }
 
+        refuse_symlink_if_present(&dst_ep.snapshot_dir)?;
         std::fs::create_dir_all(&dst_ep.snapshot_dir).map_err(|e| e.to_string())?;
         let stage_dir = dst_ep.snapshot_dir.join(format!(
             ".{}.stage.{}",
             plan.identity.as_str(),
             std::process::id()
         ));
-        if stage_dir.exists() {
-            std::fs::remove_dir_all(&stage_dir).map_err(|e| e.to_string())?;
-        }
+        remove_dir_no_symlink(&stage_dir)?;
         std::fs::create_dir_all(&stage_dir).map_err(|e| e.to_string())?;
 
         let copy_res = copy_snapshot_files(&src_dir, &stage_dir).and_then(|()| {
@@ -297,16 +300,14 @@ impl GuestRuntimePort for CloudHypervisorHostedRuntime {
                     staged_digest.as_str()
                 ));
             }
-            if dst_dir.exists() {
-                std::fs::remove_dir_all(&dst_dir).map_err(|e| e.to_string())?;
-            }
+            remove_dir_no_symlink(&dst_dir)?;
             std::fs::rename(&stage_dir, &dst_dir).map_err(|e| e.to_string())?;
             Ok(staged_digest)
         });
         match copy_res {
             Ok(digest) => Ok(StepReply::Confirmed(digest)),
             Err(cause) => {
-                let _ = std::fs::remove_dir_all(&stage_dir);
+                let _ = remove_dir_no_symlink(&stage_dir);
                 Ok(StepReply::Failed { cause })
             }
         }
@@ -321,35 +322,35 @@ impl GuestRuntimePort for CloudHypervisorHostedRuntime {
         let dst_ep = self.endpoint(&plan.request.destination)?.clone();
         let dst_dir = safe_move_dir(&dst_ep.snapshot_dir, plan.identity.as_str())?;
 
-        // Re-verify BLAKE3 checkpoint digest before restore.
-        if let Some(expected_digest) = self.checkpoints.get(plan.identity.as_str()) {
-            let observed = match hash_snapshot_directory(&dst_dir) {
-                Ok(d) => d,
-                Err(cause) => return Ok(StepReply::Failed { cause }),
-            };
-            if &observed != expected_digest {
-                return Ok(StepReply::Failed {
-                    cause: format!(
-                        "guest_move_checkpoint_tampered: destination altered before restore (expected {}, observed {})",
-                        expected_digest.as_str(),
-                        observed.as_str()
-                    ),
-                });
-            }
+        // Fail closed if checkpoint receipt is absent or destination digest altered before restore.
+        let Some(expected_digest) = self.checkpoints.get(plan.identity.as_str()) else {
+            return Ok(StepReply::Failed {
+                cause: format!(
+                    "guest_move_checkpoint_missing: no recorded checkpoint digest for move {}",
+                    plan.identity.as_str()
+                ),
+            });
+        };
+        let observed = match hash_snapshot_directory(&dst_dir) {
+            Ok(d) => d,
+            Err(cause) => return Ok(StepReply::Failed { cause }),
+        };
+        if &observed != expected_digest {
+            return Ok(StepReply::Failed {
+                cause: format!(
+                    "guest_move_checkpoint_tampered: destination altered before restore (expected {}, observed {})",
+                    expected_digest.as_str(),
+                    observed.as_str()
+                ),
+            });
         }
 
         // Verify coding-agent session handoff before resuming destination guest.
         let handoff_path = dst_dir.join(CODING_AGENT_HANDOFF_FILENAME);
-        if handoff_path.exists() {
-            let raw = std::fs::read(&handoff_path).map_err(|e| e.to_string())?;
-            let decoded: CodingAgentSessionHandoff = match serde_json::from_slice(&raw) {
-                Ok(bundle) => bundle,
-                Err(err) => {
-                    return Ok(StepReply::Failed {
-                        cause: format!("coding_agent_handoff_malformed: {err}"),
-                    });
-                }
-            };
+        if let Some(decoded) = match read_bounded_handoff_if_present(&handoff_path) {
+            Ok(opt) => opt,
+            Err(cause) => return Ok(StepReply::Failed { cause }),
+        } {
             if let Err(diag) = decoded.verify_against_plan(plan) {
                 return Ok(StepReply::Failed {
                     cause: format!("{}: {}", diag.code, diag.message),
@@ -440,14 +441,12 @@ impl GuestRuntimePort for CloudHypervisorHostedRuntime {
                 Err(reply) => return Ok(reply),
             };
         let src_dir = safe_move_dir(&src_ep.snapshot_dir, plan.identity.as_str())?;
-        if src_dir.exists() {
-            std::fs::remove_dir_all(&src_dir).map_err(|e| {
-                format!(
-                    "guest_move_retire: cannot clean source snapshot {}: {e}",
-                    src_dir.display()
-                )
-            })?;
-        }
+        remove_dir_no_symlink(&src_dir).map_err(|e| {
+            format!(
+                "guest_move_retire: cannot clean source snapshot {}: {e}",
+                src_dir.display()
+            )
+        })?;
         self.checkpoints.remove(plan.identity.as_str());
         Ok(StepReply::Confirmed(derive_evidence(
             "kiln.hosted.ch.retire.v1",
@@ -509,8 +508,46 @@ fn validate_clean_path(path: &Path, label: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn refuse_symlink_if_present(path: &Path) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "guest_move_path: refusing symlink at {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn remove_dir_no_symlink(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "guest_move_path: refusing to remove symlink at {}",
+                    path.display()
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(format!(
+                    "guest_move_path: refusing to remove non-directory at {}",
+                    path.display()
+                ));
+            }
+            std::fs::remove_dir_all(path).map_err(|e| e.to_string())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!(
+            "guest_move_path: cannot inspect {}: {err}",
+            path.display()
+        )),
+    }
+}
+
 fn safe_move_dir(root: &Path, move_id: &str) -> Result<PathBuf, String> {
     validate_clean_path(root, "snapshot_dir")?;
+    refuse_symlink_if_present(root)?;
     if !kiln_types::is_hex64(move_id) {
         return Err(format!("guest_move_invalid_id: {move_id}"));
     }
@@ -518,7 +555,48 @@ fn safe_move_dir(root: &Path, move_id: &str) -> Result<PathBuf, String> {
     if dir.parent() != Some(root) {
         return Err("guest_move_path: move dir escaped snapshot root".to_owned());
     }
+    refuse_symlink_if_present(&dir)?;
     Ok(dir)
+}
+
+fn read_bounded_handoff_if_present(
+    handoff_path: &Path,
+) -> Result<Option<CodingAgentSessionHandoff>, String> {
+    let meta = match std::fs::symlink_metadata(handoff_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!(
+                "coding_agent_handoff_read: cannot inspect {}: {err}",
+                handoff_path.display()
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "coding_agent_handoff_read: refusing non-regular or symlink handoff {}",
+            handoff_path.display()
+        ));
+    }
+    if meta.len() > MAX_HOSTED_HANDOFF_BYTES {
+        return Err(format!(
+            "coding_agent_handoff_read: handoff size {} exceeds max {MAX_HOSTED_HANDOFF_BYTES}",
+            meta.len()
+        ));
+    }
+    let file = std::fs::File::open(handoff_path).map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    file.take(MAX_HOSTED_HANDOFF_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| e.to_string())?;
+    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_HOSTED_HANDOFF_BYTES {
+        return Err(format!(
+            "coding_agent_handoff_read: handoff exceeded max {MAX_HOSTED_HANDOFF_BYTES} bytes"
+        ));
+    }
+    let decoded: CodingAgentSessionHandoff = serde_json::from_slice(&raw)
+        .map_err(|err| format!("coding_agent_handoff_malformed: {err}"))?;
+    Ok(Some(decoded))
 }
 
 fn derive_evidence(domain: &str, parts: &[&str]) -> Result<ContentId, String> {
@@ -532,7 +610,19 @@ fn derive_evidence(domain: &str, parts: &[&str]) -> Result<ContentId, String> {
     ContentId::from_blake3_hex(hasher.finalize().to_hex().to_string()).map_err(|e| format!("{e:?}"))
 }
 
-fn hash_snapshot_directory(dir: &Path) -> Result<ContentId, String> {
+fn collect_regular_snapshot_entries(dir: &Path) -> Result<Vec<(String, PathBuf, u64)>, String> {
+    let dir_meta = std::fs::symlink_metadata(dir).map_err(|e| {
+        format!(
+            "guest_move_checkpoint: cannot inspect snapshot dir {}: {e}",
+            dir.display()
+        )
+    })?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err(format!(
+            "guest_move_checkpoint: snapshot dir {} must be a regular directory",
+            dir.display()
+        ));
+    }
     let mut entries = Vec::new();
     let rd = std::fs::read_dir(dir).map_err(|e| {
         format!(
@@ -542,64 +632,123 @@ fn hash_snapshot_directory(dir: &Path) -> Result<ContentId, String> {
     })?;
     for item in rd {
         let entry = item.map_err(|e| e.to_string())?;
-        let file_type = entry.file_type().map_err(|e| e.to_string())?;
-        if file_type.is_symlink() || !file_type.is_file() {
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             return Err(format!(
-                "guest_move_checkpoint: refusing non-regular file {}",
-                entry.path().display()
+                "guest_move_checkpoint: refusing non-regular or symlink file {}",
+                path.display()
+            ));
+        }
+        if entries.len() >= MAX_HOSTED_SNAPSHOT_FILES {
+            return Err(format!(
+                "guest_move_checkpoint: snapshot file count exceeds {MAX_HOSTED_SNAPSHOT_FILES}"
             ));
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        entries.push((name, entry.path()));
+        entries.push((name, path, meta.len()));
     }
-    if entries.is_empty() || entries.len() > MAX_HOSTED_SNAPSHOT_FILES {
-        return Err(format!(
-            "guest_move_checkpoint: snapshot file count {} out of bounds",
-            entries.len()
-        ));
+    if entries.is_empty() {
+        return Err("guest_move_checkpoint: snapshot directory is empty".to_owned());
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(entries)
+}
 
+fn hash_snapshot_directory(dir: &Path) -> Result<ContentId, String> {
+    let entries = collect_regular_snapshot_entries(dir)?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(SNAPSHOT_DIGEST_DOMAIN);
     let mut total_bytes: u64 = 0;
-    for (name, path) in entries {
-        let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-        let len =
-            u64::try_from(bytes.len()).map_err(|_| "snapshot file len overflow".to_owned())?;
-        total_bytes = total_bytes.saturating_add(len);
-        if total_bytes > MAX_HOSTED_SNAPSHOT_BYTES {
+    let mut buf = [0u8; SNAPSHOT_IO_CHUNK_BYTES];
+    for (name, path, declared_len) in entries {
+        if total_bytes.saturating_add(declared_len) > MAX_HOSTED_SNAPSHOT_BYTES {
             return Err(
                 "guest_move_checkpoint: snapshot exceeds MAX_HOSTED_SNAPSHOT_BYTES".to_owned(),
             );
         }
+        let mut file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
         hasher.update(&(name.len() as u64).to_be_bytes());
         hasher.update(name.as_bytes());
-        hasher.update(&len.to_be_bytes());
-        hasher.update(&bytes);
+        hasher.update(&declared_len.to_be_bytes());
+        let mut observed_file_bytes: u64 = 0;
+        loop {
+            let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            let n_u64 = u64::try_from(n).map_err(|_| "chunk len overflow".to_owned())?;
+            observed_file_bytes = observed_file_bytes.saturating_add(n_u64);
+            total_bytes = total_bytes.saturating_add(n_u64);
+            if total_bytes > MAX_HOSTED_SNAPSHOT_BYTES {
+                return Err(
+                    "guest_move_checkpoint: snapshot exceeds MAX_HOSTED_SNAPSHOT_BYTES".to_owned(),
+                );
+            }
+            let slice = buf
+                .get(..n)
+                .ok_or_else(|| "snapshot chunk slice bounds error".to_owned())?;
+            hasher.update(slice);
+        }
+        if observed_file_bytes != declared_len {
+            return Err(format!(
+                "guest_move_checkpoint: file '{}' length changed during streaming hash ({observed_file_bytes} != {declared_len})",
+                name
+            ));
+        }
     }
     ContentId::from_blake3_hex(hasher.finalize().to_hex().to_string()).map_err(|e| format!("{e:?}"))
 }
 
 fn copy_snapshot_files(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
-    let rd = std::fs::read_dir(src_dir).map_err(|e| e.to_string())?;
-    for item in rd {
-        let entry = item.map_err(|e| e.to_string())?;
-        let ft = entry.file_type().map_err(|e| e.to_string())?;
-        if ft.is_symlink() || !ft.is_file() {
+    let entries = collect_regular_snapshot_entries(src_dir)?;
+    let mut total_bytes: u64 = 0;
+    let mut buf = [0u8; SNAPSHOT_IO_CHUNK_BYTES];
+    for (name, src_path, declared_len) in entries {
+        if total_bytes.saturating_add(declared_len) > MAX_HOSTED_SNAPSHOT_BYTES {
+            return Err(
+                "guest_move_transfer: snapshot exceeds MAX_HOSTED_SNAPSHOT_BYTES".to_owned(),
+            );
+        }
+        let target = dst_dir.join(&name);
+        refuse_symlink_if_present(&target)?;
+        let mut src_file = std::fs::File::open(&src_path).map_err(|e| e.to_string())?;
+        let mut dst_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .map_err(|e| {
+                format!(
+                    "guest_move_transfer: cannot create destination file {}: {e}",
+                    target.display()
+                )
+            })?;
+        let mut copied: u64 = 0;
+        loop {
+            let n = src_file.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            let n_u64 = u64::try_from(n).map_err(|_| "copy chunk len overflow".to_owned())?;
+            copied = copied.saturating_add(n_u64);
+            total_bytes = total_bytes.saturating_add(n_u64);
+            if total_bytes > MAX_HOSTED_SNAPSHOT_BYTES {
+                return Err(
+                    "guest_move_transfer: snapshot exceeds MAX_HOSTED_SNAPSHOT_BYTES".to_owned(),
+                );
+            }
+            let slice = buf
+                .get(..n)
+                .ok_or_else(|| "copy slice bounds error".to_owned())?;
+            dst_file.write_all(slice).map_err(|e| e.to_string())?;
+        }
+        if copied != declared_len {
             return Err(format!(
-                "guest_move_transfer: refusing non-regular file {}",
-                entry.path().display()
+                "guest_move_transfer: file '{}' length changed during copy ({copied} != {declared_len})",
+                name
             ));
         }
-        let target = dst_dir.join(entry.file_name());
-        std::fs::copy(entry.path(), &target).map_err(|e| {
-            format!(
-                "guest_move_transfer: copy {} -> {} failed: {e}",
-                entry.path().display(),
-                target.display()
-            )
-        })?;
+        dst_file.sync_all().map_err(|e| e.to_string())?;
     }
     Ok(())
 }

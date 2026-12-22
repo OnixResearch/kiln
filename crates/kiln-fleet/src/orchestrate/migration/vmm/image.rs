@@ -40,7 +40,13 @@ fn verify_restore_checkpoint(
     move_id: &str,
     dst_dir: &std::path::Path,
 ) -> Option<super::super::wire::ProviderStepReply<kiln_types::ContentId>> {
-    let receipt = provider.checkpoints.get(move_id)?;
+    let Some(receipt) = provider.checkpoints.get(move_id) else {
+        return Some(super::super::wire::ProviderStepReply::Failed {
+            cause: format!(
+                "guest_move_checkpoint_missing: no verified checkpoint receipt recorded for move '{move_id}'"
+            ),
+        });
+    };
     let (observed_digest, _, _) = match super::super::bundle::scan::hash_snapshot_dir(
         dst_dir,
         provider.max_snapshot_files,
@@ -141,8 +147,14 @@ impl super::super::port::GuestMoveSnapshot for super::CloudHypervisorGuestMovePr
         // When an Iroh Bao endpoint is configured for the source host, stream
         // verified Bao Merkle chunks over authenticated Iroh QUIC!
         if let Some(remote_addr) = self.iroh_sources.get(&plan.source_host).cloned() {
+            let Some(client_key) = self.iroh_client_secret_key.clone() else {
+                return Ok(super::super::wire::ProviderStepReply::Failed {
+                    cause: "guest_move_iroh_bao: authenticated client secret key not configured for Iroh transfer".into(),
+                });
+            };
             let receipt = match super::super::bundle::iroh_bao::transfer_checkpoint_over_iroh_bao(
                 remote_addr,
+                client_key,
                 &dst_ep.snapshot_dir,
                 &plan.identity,
                 checkpoint,
@@ -248,9 +260,9 @@ impl super::super::port::GuestMoveSnapshot for super::CloudHypervisorGuestMovePr
         }
 
         // Re-bind host-agnostic overlay identity cleanly onto destination host.
-        let mut restore_payload = serde_json::json!({
-            "source_url": format!("file://{}", dst_dir.display()),
-        });
+        // Note: Cloud Hypervisor's `RestoreConfig` uses `deny_unknown_fields`, so
+        // `PUT /api/v1/vm.restore` receives strictly `{"source_url": ...}` while
+        // the rebound overlay endpoint is tracked for host attachment & Lattice handoff.
         if let Some(src_overlay) = self.overlay_endpoints.get(plan.request.session.as_str()) {
             let dest_iface = dst_ep
                 .overlay_interface
@@ -269,15 +281,12 @@ impl super::super::port::GuestMoveSnapshot for super::CloudHypervisorGuestMovePr
                     });
                 }
             };
-            if let Some(obj) = restore_payload.as_object_mut() {
-                obj.insert(
-                    "overlay_endpoint".to_owned(),
-                    serde_json::to_value(&rebound).map_err(|e| e.to_string())?,
-                );
-            }
             self.rebound_overlays.insert(move_id.to_owned(), rebound);
         }
 
+        let restore_payload = serde_json::json!({
+            "source_url": format!("file://{}", dst_dir.display()),
+        });
         let body = serde_json::to_vec(&restore_payload).map_err(|e| e.to_string())?;
 
         let restore_status = match self.call_endpoint(

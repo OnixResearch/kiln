@@ -23,7 +23,8 @@ pub use self::bundle::chunks::{
 };
 pub use self::bundle::iroh_bao::{
     DEFAULT_IROH_BAO_IO_TIMEOUT, IROH_BAO_CHECKPOINT_ALPN, IrohBaoCheckpointServer,
-    MAX_IROH_BAO_FRAME_BYTES, MAX_IROH_BAO_MANIFEST_BYTES, transfer_checkpoint_over_iroh_bao,
+    MAX_CONCURRENT_IROH_BAO_CONNS, MAX_IROH_BAO_FRAME_BYTES, MAX_IROH_BAO_MANIFEST_BYTES,
+    select_client_bind_addr, transfer_checkpoint_over_iroh_bao,
 };
 pub use self::bundle::merkle::{build_bao_checkpoint_manifest, verify_bao_checkpoint_manifest};
 pub use self::bundle::relay::transfer_checkpoint_resumable_bao;

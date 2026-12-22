@@ -31,12 +31,9 @@ fn open_unix_socket(
     socket_path: &std::path::Path,
     timeout: std::time::Duration,
 ) -> Result<std::os::unix::net::UnixStream, UnixHttpError> {
-    if !socket_path.exists() {
-        return Err(UnixHttpError::BeforeSend(format!(
-            "Cloud Hypervisor API socket does not exist: {}",
-            socket_path.display()
-        )));
-    }
+    super::super::lattice::verify_unix_socket_path(socket_path).map_err(|cause| {
+        UnixHttpError::BeforeSend(format!("Cloud Hypervisor API socket invalid: {cause}"))
+    })?;
     let stream = std::os::unix::net::UnixStream::connect(socket_path).map_err(|e| {
         UnixHttpError::BeforeSend(format!(
             "cannot connect to Cloud Hypervisor socket {}: {e}",

@@ -37,10 +37,13 @@ fn has_two_host_kvm_endpoints(service: &crate::api::Service) -> bool {
 
 fn has_valid_raft_voters(service: &crate::api::Service) -> bool {
     let voters = &service.config.aspen_placement_voters;
-    if !voters.is_empty() {
-        return voters.len() == 3 || voters.len() == 5;
+    if voters.len() != 3 && voters.len() != 5 {
+        return false;
     }
-    has_two_host_kvm_endpoints(service)
+    let mut seen = std::collections::BTreeSet::new();
+    voters
+        .iter()
+        .all(|v| !v.trim().is_empty() && seen.insert(v.as_str()))
 }
 
 fn has_lattice_reconnect(service: &crate::api::Service) -> bool {
@@ -74,28 +77,28 @@ fn build_configured_live_provider(
             Ok(adapter) => adapter,
             Err(err) => return Some(Err(err)),
         };
-    let mut provider = match super::vmm::CloudHypervisorGuestMoveProvider::new(
+    let provider = match super::vmm::CloudHypervisorGuestMoveProvider::new(
         service.config.cloud_hypervisor_endpoints.clone(),
     ) {
         Ok(p) => p,
         Err(err) => return Some(Err(err)),
     };
-    if !service.config.aspen_placement_voters.is_empty() {
-        let Some(initial_leader) = service.config.aspen_placement_voters.first() else {
-            return Some(Err(
-                "guest_move_config: aspen_placement_voters must not be empty".into(),
-            ));
-        };
-        let fence = match super::fence::MoltenRaftPlacementFence::new(
-            service.config.aspen_placement_voters.clone(),
-            initial_leader,
-        ) {
-            Ok(fence) => fence,
-            Err(err) => return Some(Err(err)),
-        };
-        provider = provider.with_raft_fence(fence);
-    }
-    Some(Ok(provider.with_lattice_reconnect(lattice)))
+    let Some(initial_leader) = service.config.aspen_placement_voters.first() else {
+        return Some(Err(
+            "guest_move_config: explicit aspen_placement_voters (3 or 5 voters) required for active_move"
+                .into(),
+        ));
+    };
+    let fence = match super::fence::MoltenRaftPlacementFence::new(
+        service.config.aspen_placement_voters.clone(),
+        initial_leader,
+    ) {
+        Ok(fence) => fence,
+        Err(err) => return Some(Err(err)),
+    };
+    Some(Ok(provider
+        .with_raft_fence(fence)
+        .with_lattice_reconnect(lattice)))
 }
 
 pub fn guest_move_overview(

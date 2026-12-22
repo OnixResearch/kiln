@@ -1,10 +1,22 @@
 //! Admission, Raft-fenced placement grant, and source resource fencing for Cloud Hypervisor.
 
+fn is_api_socket_ready(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        super::super::lattice::verify_unix_socket_path(path)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err("Cloud Hypervisor Unix domain sockets are unsupported on this platform".into())
+    }
+}
+
 impl super::super::port::GuestMoveAdmission for super::CloudHypervisorGuestMoveProvider {
     fn check_available(&self) -> Result<(), String> {
-        if self.endpoints.is_empty() {
+        if self.endpoints.len() < 2 {
             return Err(
-                "fleet_placement_unavailable: guest_move_unsupported: no Cloud Hypervisor endpoints configured; failing closed before any socket I/O"
+                "fleet_placement_unavailable: guest_move_unsupported: at least 2 Cloud Hypervisor endpoints are required for cross-host guest moves; failing closed before any socket I/O"
                     .into(),
             );
         }
@@ -15,11 +27,10 @@ impl super::super::port::GuestMoveAdmission for super::CloudHypervisorGuestMoveP
                     ep.machine
                 ));
             }
-            if !ep.api_socket.exists() {
+            if let Err(cause) = is_api_socket_ready(&ep.api_socket) {
                 return Err(format!(
-                    "fleet_placement_unavailable: Cloud Hypervisor API socket missing for '{}': {}",
-                    ep.machine,
-                    ep.api_socket.display()
+                    "fleet_placement_unavailable: Cloud Hypervisor API socket missing or invalid for '{}': {cause}",
+                    ep.machine
                 ));
             }
         }
@@ -69,7 +80,7 @@ impl super::super::port::GuestMoveAdmission for super::CloudHypervisorGuestMoveP
         profile: &kiln_fleet_core::guest_move::GuestCompatibilityProfile,
     ) -> Result<kiln_fleet_core::guest_move::DestinationAdmission, String> {
         let ep = self.endpoint(destination)?;
-        let is_socket_ready = ep.api_socket.exists();
+        let is_socket_ready = is_api_socket_ready(&ep.api_socket).is_ok();
         let is_disk_ready = ep.snapshot_dir.exists()
             || ep
                 .snapshot_dir
@@ -96,7 +107,9 @@ impl super::super::port::GuestMoveAdmission for super::CloudHypervisorGuestMoveP
     > {
         let src = self.endpoint(&plan.source_host)?;
         let dst = self.endpoint(&plan.request.destination)?;
-        if !src.api_socket.exists() || !dst.api_socket.exists() {
+        if is_api_socket_ready(&src.api_socket).is_err()
+            || is_api_socket_ready(&dst.api_socket).is_err()
+        {
             return Ok(super::super::wire::ProviderStepReply::Failed {
                 cause: "Cloud Hypervisor source or destination socket unavailable during placement grant".into(),
             });

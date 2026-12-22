@@ -286,10 +286,7 @@ impl CodingAgentStateWitness {
                 "jj_op_id must be non-empty bounded hex",
             ));
         }
-        if !self.overlay_ipv6.starts_with("fd")
-            || self.overlay_ipv6.len() > 64
-            || self.overlay_ipv6.split(':').count() != 8
-        {
+        if !is_valid_rfc4193_ula_ipv6(&self.overlay_ipv6) {
             return Err(refused(
                 "derivation_coding_agent_overlay",
                 "coding_agent_witness.overlay_ipv6",
@@ -298,6 +295,36 @@ impl CodingAgentStateWitness {
         }
         Ok(())
     }
+}
+
+fn is_valid_rfc4193_ula_ipv6(addr: &str) -> bool {
+    if addr.is_empty()
+        || addr.len() > 64
+        || addr.contains('/')
+        || addr.bytes().any(|b| !(b.is_ascii_hexdigit() || b == b':'))
+    {
+        return false;
+    }
+    let groups: Vec<&str> = addr.split(':').collect();
+    if groups.len() != 8 {
+        return false;
+    }
+    let Some(first) = groups.first().copied() else {
+        return false;
+    };
+    if first.len() != 4 || !first.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Ok(prefix) = u16::from_str_radix(first, 16) else {
+        return false;
+    };
+    if !(0xfd00..=0xfdff).contains(&prefix) {
+        return false;
+    }
+    groups
+        .iter()
+        .skip(1)
+        .all(|g| !g.is_empty() && g.len() <= 4 && g.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Zero-downtime live `placement-guest-move` state machine wrapper binding a
@@ -926,7 +953,7 @@ mod tests {
         guest_move
             .verify_coding_agent_witness(&witness)
             .unwrap_or_else(|e| unreachable!("{e:?}"));
-        let mut diverged = witness;
+        let mut diverged = witness.clone();
         diverged.active_claim_count = 1;
         assert_eq!(
             guest_move
@@ -935,6 +962,20 @@ mod tests {
                 .map(|d| d.code),
             Some("derivation_coding_agent_witness_mismatch".to_string())
         );
+        for bad_ula in [
+            "fd:0:0:0:0:0:0:1",
+            "fd1:0:0:0:0:0:0:1",
+            "fe80:0:0:0:0:0:0:1",
+            "fd00:0:0:0:0:0:0:zzzz",
+        ] {
+            let mut bad_witness = witness.clone();
+            bad_witness.overlay_ipv6 = bad_ula.to_string();
+            assert_eq!(
+                bad_witness.validate().err().map(|d| d.code),
+                Some("derivation_coding_agent_overlay".to_string()),
+                "expected bad ULA refusal for {bad_ula}"
+            );
+        }
 
         guest_move
             .quiesce(&session, &owner)

@@ -2,19 +2,28 @@
 //!
 //! Streams a [`BaoCheckpointManifest`](super::BaoCheckpointManifest) and per-range
 //! `bao-tree` verified chunk frames over an authenticated direct `iroh::Endpoint`
-//! QUIC stream (`ALPN = b"kiln/guest-move-bao/1"`), cryptographically verifying
-//! every chunk range and final BLAKE3 root before atomic staging publication.
+//! QUIC stream (`ALPN = b"kiln/guest-move-bao/1"`), enforcing peer `EndpointId`
+//! allowlisting, bounded concurrency, strict I/O timeouts, pre-receive manifest
+//! verification, cumulative byte ceilings, and final BLAKE3 root verification
+//! before atomic staging publication.
 
+use std::collections::BTreeSet;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Semaphore;
 
 pub const IROH_BAO_CHECKPOINT_ALPN: &[u8] = b"kiln/guest-move-bao/1";
 pub const MAX_IROH_BAO_REQUEST_BYTES: usize = 4 * 1_024;
 pub const MAX_IROH_BAO_MANIFEST_BYTES: usize = 16 * 1_024 * 1_024;
 pub const MAX_IROH_BAO_FRAME_BYTES: usize = 8 * 1_024 * 1_024;
+pub const MAX_CONCURRENT_IROH_BAO_CONNS: usize = 16;
 pub const DEFAULT_IROH_BAO_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 const WIRE_STATUS_OK: u8 = 0x00;
 const WIRE_STATUS_ERR: u8 = 0x01;
+const UNAUTHORIZED_PEER_CLOSE_CODE: u32 = 1;
+const CAPACITY_EXCEEDED_CLOSE_CODE: u32 = 2;
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,58 +32,102 @@ struct IrohBaoPullRequest {
     chunk_window_bytes: u64,
 }
 
-async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
-    writer: &mut W,
-    bytes: &[u8],
-) -> Result<(), String> {
-    let len = u32::try_from(bytes.len())
-        .map_err(|_| "guest_move_iroh_bao: frame exceeds u32 length".to_owned())?;
-    writer
-        .write_all(&len.to_be_bytes())
-        .await
-        .map_err(|e| format!("guest_move_iroh_bao: frame len write failed: {e}"))?;
-    writer
-        .write_all(bytes)
-        .await
-        .map_err(|e| format!("guest_move_iroh_bao: frame body write failed: {e}"))?;
-    Ok(())
+/// Select a client UDP bind address compatible with `remote`:
+/// loopback targets bind loopback (`127.0.0.1:0` / `[::1]:0`), whereas
+/// non-loopback cross-host targets bind wildcard (`0.0.0.0:0` / `[::]:0`).
+#[must_use]
+pub fn select_client_bind_addr(remote: &iroh::EndpointAddr) -> SocketAddr {
+    let addrs: Vec<SocketAddr> = remote.ip_addrs().copied().collect();
+    if !addrs.is_empty() && addrs.iter().all(|a| a.ip().is_loopback()) {
+        if addrs.iter().all(|a| a.is_ipv6()) {
+            return SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0));
+        }
+        return SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+    }
+    if !addrs.is_empty() && addrs.iter().all(|a| a.is_ipv6()) {
+        SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0))
+    } else {
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+    }
 }
 
-async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
-    reader: &mut R,
+async fn write_frame_bounded<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
     max_bytes: usize,
-) -> Result<Vec<u8>, String> {
-    let mut len_buf = [0u8; 4];
-    reader
-        .read_exact(&mut len_buf)
-        .await
-        .map_err(|e| format!("guest_move_iroh_bao: frame len read failed: {e}"))?;
-    let len = usize::try_from(u32::from_be_bytes(len_buf))
-        .map_err(|_| "guest_move_iroh_bao: frame len overflows usize".to_owned())?;
-    if len > max_bytes {
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    if bytes.len() > max_bytes {
         return Err(format!(
-            "guest_move_iroh_bao: frame length {len} exceeds bound {max_bytes}"
+            "guest_move_iroh_bao: outbound frame length {} exceeds cap {max_bytes}",
+            bytes.len()
         ));
     }
-    let mut buf = vec![0u8; len];
-    if len > 0 {
-        reader
-            .read_exact(&mut buf)
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| "guest_move_iroh_bao: frame exceeds u32 length".to_owned())?;
+    tokio::time::timeout(timeout, async {
+        writer
+            .write_all(&len.to_be_bytes())
             .await
-            .map_err(|e| format!("guest_move_iroh_bao: frame body read failed: {e}"))?;
-    }
-    Ok(buf)
+            .map_err(|e| format!("guest_move_iroh_bao: frame len write failed: {e}"))?;
+        writer
+            .write_all(bytes)
+            .await
+            .map_err(|e| format!("guest_move_iroh_bao: frame body write failed: {e}"))?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| "guest_move_iroh_bao: frame write timed out".to_owned())?
+}
+
+async fn read_frame_bounded<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, String> {
+    tokio::time::timeout(timeout, async {
+        let mut len_buf = [0u8; 4];
+        reader
+            .read_exact(&mut len_buf)
+            .await
+            .map_err(|e| format!("guest_move_iroh_bao: frame len read failed: {e}"))?;
+        let len = usize::try_from(u32::from_be_bytes(len_buf))
+            .map_err(|_| "guest_move_iroh_bao: frame len overflows usize".to_owned())?;
+        if len > max_bytes {
+            return Err(format!(
+                "guest_move_iroh_bao: frame length {len} exceeds bound {max_bytes}"
+            ));
+        }
+        let mut buf = vec![0u8; len];
+        if len > 0 {
+            reader
+                .read_exact(&mut buf)
+                .await
+                .map_err(|e| format!("guest_move_iroh_bao: frame body read failed: {e}"))?;
+        }
+        Ok(buf)
+    })
+    .await
+    .map_err(|_| "guest_move_iroh_bao: frame read timed out".to_owned())?
 }
 
 async fn write_error_reply<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
     message: &str,
+    timeout: std::time::Duration,
 ) -> Result<(), String> {
-    writer
-        .write_all(&[WIRE_STATUS_ERR])
+    tokio::time::timeout(timeout, writer.write_all(&[WIRE_STATUS_ERR]))
         .await
+        .map_err(|_| "guest_move_iroh_bao: error status write timed out".to_owned())?
         .map_err(|e| format!("guest_move_iroh_bao: error status write failed: {e}"))?;
-    write_frame(writer, message.as_bytes()).await
+    let bounded_msg: String = message.chars().take(1_024).collect();
+    write_frame_bounded(
+        writer,
+        bounded_msg.as_bytes(),
+        MAX_IROH_BAO_REQUEST_BYTES,
+        timeout,
+    )
+    .await
 }
 
 async fn serve_one_stream(
@@ -83,25 +136,34 @@ async fn serve_one_stream(
     snapshot_root: std::path::PathBuf,
     max_files: u64,
     max_bytes: u64,
+    io_timeout: std::time::Duration,
 ) -> Result<(), String> {
-    let req_bytes = read_frame(&mut recv, MAX_IROH_BAO_REQUEST_BYTES).await?;
+    let req_bytes = read_frame_bounded(&mut recv, MAX_IROH_BAO_REQUEST_BYTES, io_timeout).await?;
     let req: IrohBaoPullRequest = match serde_json::from_slice(&req_bytes) {
         Ok(req) => req,
         Err(err) => {
-            let _ = write_error_reply(&mut send, &format!("malformed request: {err}")).await;
+            let _ = write_error_reply(&mut send, &format!("malformed request: {err}"), io_timeout)
+                .await;
             let _ = send.finish();
             return Ok(());
         }
     };
-    if req.chunk_window_bytes == 0 || req.chunk_window_bytes > super::MAX_CHECKPOINT_BYTES {
-        let _ = write_error_reply(&mut send, "invalid chunk_window_bytes").await;
+    let max_window = u64::try_from(MAX_IROH_BAO_FRAME_BYTES)
+        .map_err(|_| "guest_move_iroh_bao: frame bound overflow".to_owned())?;
+    if req.chunk_window_bytes == 0 || req.chunk_window_bytes > max_window {
+        let _ = write_error_reply(
+            &mut send,
+            &format!("chunk_window_bytes must lie in 1..={max_window}"),
+            io_timeout,
+        )
+        .await;
         let _ = send.finish();
         return Ok(());
     }
     let src_dir = match super::guard::safe_move_subdir(&snapshot_root, &req.move_id) {
         Ok(dir) => dir,
         Err(err) => {
-            let _ = write_error_reply(&mut send, &err).await;
+            let _ = write_error_reply(&mut send, &err, io_timeout).await;
             let _ = send.finish();
             return Ok(());
         }
@@ -109,7 +171,7 @@ async fn serve_one_stream(
     let move_id = match kiln_types::ContentId::from_blake3_hex(req.move_id.clone()) {
         Ok(id) => id,
         Err(diag) => {
-            let _ = write_error_reply(&mut send, &diag.message).await;
+            let _ = write_error_reply(&mut send, &diag.message, io_timeout).await;
             let _ = send.finish();
             return Ok(());
         }
@@ -119,16 +181,33 @@ async fn serve_one_stream(
     ) {
         Ok(manifest) => manifest,
         Err(err) => {
-            let _ = write_error_reply(&mut send, &err).await;
+            let _ = write_error_reply(&mut send, &err, io_timeout).await;
             let _ = send.finish();
             return Ok(());
         }
     };
     let manifest_bytes = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
-    send.write_all(&[WIRE_STATUS_OK])
+    if manifest_bytes.len() > MAX_IROH_BAO_MANIFEST_BYTES {
+        let _ = write_error_reply(
+            &mut send,
+            "manifest exceeds MAX_IROH_BAO_MANIFEST_BYTES",
+            io_timeout,
+        )
+        .await;
+        let _ = send.finish();
+        return Ok(());
+    }
+    tokio::time::timeout(io_timeout, send.write_all(&[WIRE_STATUS_OK]))
         .await
+        .map_err(|_| "guest_move_iroh_bao: ok status write timed out".to_owned())?
         .map_err(|e| format!("guest_move_iroh_bao: ok status write failed: {e}"))?;
-    write_frame(&mut send, &manifest_bytes).await?;
+    write_frame_bounded(
+        &mut send,
+        &manifest_bytes,
+        MAX_IROH_BAO_MANIFEST_BYTES,
+        io_timeout,
+    )
+    .await?;
 
     for entry in &manifest.files {
         if entry.byte_len == 0 {
@@ -141,7 +220,7 @@ async fn serve_one_stream(
                 .min(entry.byte_len);
             let encoded =
                 super::chunks::encode_checkpoint_file_range(&src_dir, entry, offset, end)?;
-            write_frame(&mut send, &encoded).await?;
+            write_frame_bounded(&mut send, &encoded, MAX_IROH_BAO_FRAME_BYTES, io_timeout).await?;
             offset = end;
         }
     }
@@ -152,10 +231,10 @@ async fn serve_one_stream(
 }
 
 /// Live direct `iroh::Endpoint` server serving `bao-tree` verified checkpoint
-/// snapshots over QUIC for cross-host guest moves.
+/// snapshots over QUIC to an explicit `EndpointId` allowlist with bounded concurrency.
 pub struct IrohBaoCheckpointServer {
     endpoint_addr: iroh::EndpointAddr,
-    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -168,17 +247,26 @@ impl std::fmt::Debug for IrohBaoCheckpointServer {
 }
 
 impl IrohBaoCheckpointServer {
-    /// Start a direct `iroh::Endpoint` server bound to `bind_addr` (e.g. `127.0.0.1:0`)
-    /// serving verified `bao-tree` snapshots rooted under `snapshot_root`.
+    /// Start a direct `iroh::Endpoint` server bound to `bind_addr` serving verified
+    /// `bao-tree` snapshots rooted under `snapshot_root` exclusively to `allowed_peers`.
     pub fn start(
-        bind_addr: std::net::SocketAddr,
+        bind_addr: SocketAddr,
         snapshot_root: std::path::PathBuf,
         max_files: u64,
         max_bytes: u64,
+        allowed_peers: BTreeSet<iroh::EndpointId>,
     ) -> Result<Self, String> {
         super::guard::validate_clean_root_path(&snapshot_root, "snapshot_root")?;
-        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let shutdown_bg = std::sync::Arc::clone(&shutdown);
+        if allowed_peers.is_empty() {
+            return Err(
+                "guest_move_iroh_bao: allowed_peers allowlist must be non-empty (fail-closed peer auth)"
+                    .to_owned(),
+            );
+        }
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let allowed_peers = Arc::new(allowed_peers);
+        let io_timeout = DEFAULT_IROH_BAO_IO_TIMEOUT;
         let (addr_tx, addr_rx) = std::sync::mpsc::channel::<Result<iroh::EndpointAddr, String>>();
 
         let handle = std::thread::spawn(move || {
@@ -218,8 +306,7 @@ impl IrohBaoCheckpointServer {
                 };
                 let mut bound_addr = endpoint.addr();
                 if bound_addr.ip_addrs().next().is_none() {
-                    let sockets = endpoint.bound_sockets();
-                    for sock in sockets {
+                    for sock in endpoint.bound_sockets() {
                         bound_addr = bound_addr.with_ip_addr(sock);
                     }
                 }
@@ -228,6 +315,7 @@ impl IrohBaoCheckpointServer {
                     return;
                 }
 
+                let conn_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_IROH_BAO_CONNS));
                 loop {
                     if shutdown_bg.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
@@ -239,16 +327,38 @@ impl IrohBaoCheckpointServer {
                     let Some(incoming) = incoming else {
                         break;
                     };
+                    let Ok(permit) = Arc::clone(&conn_slots).try_acquire_owned() else {
+                        if let Ok(connecting) = incoming.accept()
+                            && let Ok(conn) = connecting.await
+                        {
+                            conn.close(CAPACITY_EXCEEDED_CLOSE_CODE.into(), b"concurrency_limit");
+                        }
+                        continue;
+                    };
                     let Ok(connecting) = incoming.accept() else {
+                        drop(permit);
                         continue;
                     };
-                    let Ok(conn) = connecting.await else {
+                    let Ok(Ok(conn)) = tokio::time::timeout(io_timeout, connecting).await else {
+                        drop(permit);
                         continue;
                     };
+                    let remote_id = conn.remote_id();
+                    if !allowed_peers.contains(&remote_id) {
+                        conn.close(UNAUTHORIZED_PEER_CLOSE_CODE.into(), b"unauthorized_peer");
+                        drop(permit);
+                        continue;
+                    }
                     let root = snapshot_root.clone();
                     tokio::spawn(async move {
-                        if let Ok((send, recv)) = conn.accept_bi().await {
-                            let _ = serve_one_stream(send, recv, root, max_files, max_bytes).await;
+                        let _permit = permit;
+                        if let Ok(Ok((send, recv))) =
+                            tokio::time::timeout(io_timeout, conn.accept_bi()).await
+                        {
+                            let _ = serve_one_stream(
+                                send, recv, root, max_files, max_bytes, io_timeout,
+                            )
+                            .await;
                         }
                     });
                 }
@@ -271,12 +381,10 @@ impl IrohBaoCheckpointServer {
         snapshot_root: std::path::PathBuf,
         max_files: u64,
         max_bytes: u64,
+        allowed_peers: BTreeSet<iroh::EndpointId>,
     ) -> Result<Self, String> {
-        let addr = std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
-            std::net::Ipv4Addr::LOCALHOST,
-            0,
-        ));
-        Self::start(addr, snapshot_root, max_files, max_bytes)
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+        Self::start(addr, snapshot_root, max_files, max_bytes, allowed_peers)
     }
 
     #[must_use]
@@ -295,16 +403,86 @@ impl Drop for IrohBaoCheckpointServer {
     }
 }
 
+fn prevalidate_remote_manifest(
+    manifest: &super::BaoCheckpointManifest,
+    move_id: &kiln_types::ContentId,
+    expected_digest: &kiln_types::ContentId,
+    bounds: super::BaoTransferBounds,
+    effective_max_bytes: u64,
+) -> Result<(), String> {
+    if manifest.schema != super::BAO_CHECKPOINT_MANIFEST_SCHEMA {
+        return Err(format!(
+            "guest_move_checkpoint: invalid remote manifest schema '{}'",
+            manifest.schema
+        ));
+    }
+    if &manifest.move_id != move_id {
+        return Err("guest_move_checkpoint_tampered: manifest move_id mismatch".into());
+    }
+    if &manifest.checkpoint_digest != expected_digest {
+        return Err(format!(
+            "guest_move_checkpoint_tampered: remote manifest digest mismatch (expected {}, observed {})",
+            expected_digest.as_str(),
+            manifest.checkpoint_digest.as_str()
+        ));
+    }
+    let max_files_usize = super::max_files_to_usize(bounds.max_files)?;
+    if manifest.files.is_empty() || manifest.files.len() > max_files_usize {
+        return Err(format!(
+            "guest_move_transfer: remote manifest file count {} out of bounds (1..={})",
+            manifest.files.len(),
+            bounds.max_files
+        ));
+    }
+    if manifest.total_bytes > effective_max_bytes {
+        return Err(format!(
+            "guest_move_transfer: remote manifest total_bytes {} exceeds max {effective_max_bytes}",
+            manifest.total_bytes
+        ));
+    }
+    let mut seen_paths = BTreeSet::new();
+    let mut declared_sum: u64 = 0;
+    for entry in &manifest.files {
+        if !seen_paths.insert(entry.rel_path.as_str()) {
+            return Err(format!(
+                "guest_move_checkpoint_tampered: duplicate file '{}' in remote manifest",
+                entry.rel_path
+            ));
+        }
+        let _ = super::merkle::validate_bao_file_entry(entry, effective_max_bytes)?;
+        declared_sum = declared_sum
+            .checked_add(entry.byte_len)
+            .ok_or_else(|| "guest_move_checkpoint: manifest byte sum overflow".to_owned())?;
+        if declared_sum > effective_max_bytes {
+            return Err(format!(
+                "guest_move_transfer: manifest cumulative byte sum {declared_sum} exceeds max {effective_max_bytes}"
+            ));
+        }
+    }
+    if declared_sum != manifest.total_bytes {
+        return Err(format!(
+            "guest_move_checkpoint_tampered: manifest total_bytes ({}) != sum of file lengths ({declared_sum})",
+            manifest.total_bytes
+        ));
+    }
+    Ok(())
+}
+
 async fn pull_checkpoint_async(
     remote_addr: iroh::EndpointAddr,
+    client_secret_key: iroh::SecretKey,
     dest_root: std::path::PathBuf,
     move_id: kiln_types::ContentId,
     expected_digest: kiln_types::ContentId,
     bounds: super::BaoTransferBounds,
     timeout: std::time::Duration,
 ) -> Result<super::GuestCheckpointReceipt, String> {
-    if bounds.chunk_window_bytes == 0 {
-        return Err("guest_move_transfer: chunk_window_bytes must be >= 1".into());
+    let max_window = u64::try_from(MAX_IROH_BAO_FRAME_BYTES)
+        .map_err(|_| "guest_move_iroh_bao: frame bound overflow".to_owned())?;
+    if bounds.chunk_window_bytes == 0 || bounds.chunk_window_bytes > max_window {
+        return Err(format!(
+            "guest_move_transfer: chunk_window_bytes must lie in 1..={max_window}"
+        ));
     }
     let effective_max_bytes = bounds.max_bytes.min(super::MAX_CHECKPOINT_BYTES);
     let dst_dir = super::guard::safe_move_subdir(&dest_root, move_id.as_str())?;
@@ -315,11 +493,9 @@ async fn pull_checkpoint_async(
         )
     })?;
 
-    let client_bind = std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
-        std::net::Ipv4Addr::LOCALHOST,
-        0,
-    ));
+    let client_bind = select_client_bind_addr(&remote_addr);
     let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(client_secret_key)
         .relay_mode(iroh::RelayMode::Disabled)
         .clear_ip_transports()
         .bind_addr(client_bind)
@@ -343,40 +519,33 @@ async fn pull_checkpoint_async(
             chunk_window_bytes: bounds.chunk_window_bytes,
         };
         let req_bytes = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
-        write_frame(&mut send, &req_bytes).await?;
+        write_frame_bounded(&mut send, &req_bytes, MAX_IROH_BAO_REQUEST_BYTES, timeout).await?;
         send.finish()
             .map_err(|e| format!("guest_move_iroh_bao: request finish failed: {e}"))?;
 
         let mut status = [0u8; 1];
-        recv.read_exact(&mut status)
+        tokio::time::timeout(timeout, recv.read_exact(&mut status))
             .await
+            .map_err(|_| "guest_move_iroh_bao: status read timed out".to_owned())?
             .map_err(|e| format!("guest_move_iroh_bao: status read failed: {e}"))?;
         if status[0] != WIRE_STATUS_OK {
-            let err_frame = read_frame(&mut recv, MAX_IROH_BAO_REQUEST_BYTES).await?;
+            let err_frame =
+                read_frame_bounded(&mut recv, MAX_IROH_BAO_REQUEST_BYTES, timeout).await?;
             let msg = String::from_utf8_lossy(&err_frame);
             return Err(format!("guest_move_iroh_bao: remote refused transfer: {msg}"));
         }
 
-        let manifest_bytes = read_frame(&mut recv, MAX_IROH_BAO_MANIFEST_BYTES).await?;
+        let manifest_bytes =
+            read_frame_bounded(&mut recv, MAX_IROH_BAO_MANIFEST_BYTES, timeout).await?;
         let manifest: super::BaoCheckpointManifest = serde_json::from_slice(&manifest_bytes)
             .map_err(|e| format!("guest_move_iroh_bao: malformed manifest JSON: {e}"))?;
-        if manifest.move_id != move_id {
-            return Err("guest_move_checkpoint_tampered: manifest move_id mismatch".into());
-        }
-        if manifest.checkpoint_digest != expected_digest {
-            return Err(format!(
-                "guest_move_checkpoint_tampered: remote manifest digest mismatch (expected {}, observed {})",
-                expected_digest.as_str(),
-                manifest.checkpoint_digest.as_str()
-            ));
-        }
-        let max_files_usize = super::max_files_to_usize(bounds.max_files)?;
-        if manifest.files.is_empty()
-            || manifest.files.len() > max_files_usize
-            || manifest.total_bytes > effective_max_bytes
-        {
-            return Err("guest_move_transfer: remote manifest exceeds configured bounds".into());
-        }
+        prevalidate_remote_manifest(
+            &manifest,
+            &move_id,
+            &expected_digest,
+            bounds,
+            effective_max_bytes,
+        )?;
 
         let seq = super::STAGE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let stage_dir = dest_root.join(format!(
@@ -391,20 +560,9 @@ async fn pull_checkpoint_async(
             )
         })?;
 
-        let mut stage_result: Result<super::GuestCheckpointReceipt, String> = Ok(
-            super::GuestCheckpointReceipt {
-                move_id: move_id.clone(),
-                digest: expected_digest.clone(),
-                total_bytes: 0,
-                file_count: 0,
-                source_dir: stage_dir.clone(),
-            },
-        );
+        let mut cumulative_written: u64 = 0;
+        let mut stage_result: Result<(), String> = Ok(());
         for entry in &manifest.files {
-            if let Err(err) = super::merkle::validate_bao_file_entry(entry, effective_max_bytes) {
-                stage_result = Err(err);
-                break;
-            }
             if entry.byte_len == 0 {
                 if let Err(err) = super::chunks::decode_and_verify_checkpoint_file_range(
                     &stage_dir, entry, 0, 0, &[],
@@ -419,13 +577,22 @@ async fn pull_checkpoint_async(
                 let end = offset
                     .saturating_add(bounds.chunk_window_bytes)
                     .min(entry.byte_len);
-                let frame = match read_frame(&mut recv, MAX_IROH_BAO_FRAME_BYTES).await {
-                    Ok(frame) => frame,
-                    Err(err) => {
-                        stage_result = Err(err);
-                        break;
-                    }
-                };
+                let chunk_span = end.saturating_sub(offset);
+                cumulative_written = cumulative_written.saturating_add(chunk_span);
+                if cumulative_written > effective_max_bytes {
+                    stage_result = Err(format!(
+                        "guest_move_transfer: cumulative written bytes {cumulative_written} exceeds max {effective_max_bytes}"
+                    ));
+                    break;
+                }
+                let frame =
+                    match read_frame_bounded(&mut recv, MAX_IROH_BAO_FRAME_BYTES, timeout).await {
+                        Ok(frame) => frame,
+                        Err(err) => {
+                            stage_result = Err(err);
+                            break;
+                        }
+                    };
                 if let Err(err) = super::chunks::decode_and_verify_checkpoint_file_range(
                     &stage_dir, entry, offset, end, &frame,
                 ) {
@@ -440,7 +607,7 @@ async fn pull_checkpoint_async(
         }
 
         let published = stage_result
-            .and_then(|_| {
+            .and_then(|()| {
                 super::merkle::verify_bao_checkpoint_manifest(
                     &stage_dir,
                     &manifest,
@@ -488,10 +655,11 @@ async fn pull_checkpoint_async(
     result
 }
 
-/// Synchronously transfer a checkpoint snapshot over direct Iroh QUIC using
-/// `bao-tree` verified Merkle chunk streaming and atomic staging publication.
+/// Synchronously transfer a checkpoint snapshot over direct authenticated Iroh QUIC
+/// using `bao-tree` verified Merkle chunk streaming and atomic staging publication.
 pub fn transfer_checkpoint_over_iroh_bao(
     remote_addr: iroh::EndpointAddr,
+    client_secret_key: iroh::SecretKey,
     dest_root: &std::path::Path,
     move_id: &kiln_types::ContentId,
     expected_digest: &kiln_types::ContentId,
@@ -508,6 +676,7 @@ pub fn transfer_checkpoint_over_iroh_bao(
             .map_err(|e| format!("guest_move_iroh_bao: cannot build client runtime: {e}"))?;
         rt.block_on(pull_checkpoint_async(
             remote_addr,
+            client_secret_key,
             dest_root_owned,
             move_id_owned,
             expected_owned,
@@ -517,4 +686,84 @@ pub fn transfer_checkpoint_over_iroh_bao(
     })
     .join()
     .map_err(|_| "guest_move_iroh_bao: client transfer thread panicked".to_owned())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_client_bind_addr_handles_loopback_and_cross_host() {
+        let key = iroh::SecretKey::from_bytes(&[7u8; 32]);
+        let id = key.public();
+
+        let loopback_v4 = iroh::EndpointAddr::new(id)
+            .with_ip_addr(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9421)));
+        assert_eq!(
+            select_client_bind_addr(&loopback_v4),
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+        );
+
+        let remote_v4 = iroh::EndpointAddr::new(id).with_ip_addr(SocketAddr::V4(
+            SocketAddrV4::new(Ipv4Addr::new(100, 110, 43, 12), 9421),
+        ));
+        assert_eq!(
+            select_client_bind_addr(&remote_v4),
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+        );
+
+        let remote_v6 = iroh::EndpointAddr::new(id).with_ip_addr(SocketAddr::V6(
+            SocketAddrV6::new(Ipv6Addr::new(0xfd6b, 0x696c, 0, 0, 0, 0, 0, 2), 9421, 0, 0),
+        ));
+        assert_eq!(
+            select_client_bind_addr(&remote_v6),
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0))
+        );
+    }
+
+    #[test]
+    fn iroh_bao_server_rejects_empty_allowlist_and_unauthorized_peer() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        assert!(
+            IrohBaoCheckpointServer::start_loopback(
+                dir.path().to_path_buf(),
+                16,
+                1_024 * 1_024,
+                BTreeSet::new(),
+            )
+            .is_err(),
+            "empty allowlist must fail closed"
+        );
+
+        let allowed_key = iroh::SecretKey::from_bytes(&[1u8; 32]);
+        let unauthorized_key = iroh::SecretKey::from_bytes(&[2u8; 32]);
+        let mut allowed = BTreeSet::new();
+        allowed.insert(allowed_key.public());
+        let server = IrohBaoCheckpointServer::start_loopback(
+            dir.path().to_path_buf(),
+            16,
+            1_024 * 1_024,
+            allowed,
+        )?;
+        let move_id =
+            kiln_types::ContentId::from_blake3_hex("a".repeat(64)).map_err(|d| d.message)?;
+        let res = transfer_checkpoint_over_iroh_bao(
+            server.endpoint_addr().clone(),
+            unauthorized_key,
+            &dir.path().join("dst"),
+            &move_id,
+            &move_id,
+            super::super::BaoTransferBounds {
+                chunk_window_bytes: 64 * 1_024,
+                max_files: 16,
+                max_bytes: 1_024 * 1_024,
+            },
+            std::time::Duration::from_secs(2),
+        );
+        assert!(
+            res.is_err(),
+            "unauthorized Iroh peer must be rejected fail-closed"
+        );
+        Ok(())
+    }
 }
