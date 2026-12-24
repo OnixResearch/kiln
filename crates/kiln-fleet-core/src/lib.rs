@@ -83,6 +83,7 @@ pub mod placement {
 pub mod prompt {
     pub use crate::vault::brief::*;
 }
+pub mod raft_liveness;
 pub mod reconciler {
     pub use crate::ops::converge::*;
 }
