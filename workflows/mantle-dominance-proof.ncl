@@ -13,12 +13,12 @@
 #   lattice import workflows/mantle-dominance-proof.ncl
 let S = import "./shared_contracts.ncl" in
 let Workflow = S.Workflow in
-let mantle_dir = "/home/brittonr/git/OnixResearch/mantle" in
+let work_dir = "/tmp" in
 let make_shell = S.make_shell_in_dir_no_pipe in
 let make_merge = S.make_merge in
 let make_verdict_condition = S.make_verdict_condition in
 let nu_paths =
-  "let git_root = ($env.ONIX_GIT_ROOT? | default \"/home/brittonr/git\"); let mantle_dir = ($env.MANTLE_REPO_DIR? | default ($git_root | path join \"OnixResearch\" \"mantle\")); let out_root = (($env.MANTLE_RATCHET_OUT_ROOT? | default \"/tmp/mantle-ratchet\") | path join \"dominance\"); let peers_file = ($env.MANTLE_CAS_PEERS_FILE? | default \"/etc/kiln/mantle-cas-peers.json\"); let quorum_host = ($env.MANTLE_QUORUM_HOST? | default \"britton-desktop\");"
+  "let git_root = ($env.ONIX_GIT_ROOT? | default \"/home/brittonr/git\"); let mantle_dir = ($env.MANTLE_REPO_DIR? | default ($git_root | path join \"OnixResearch\" \"mantle\")); let out_root = (($env.MANTLE_RATCHET_OUT_ROOT? | default \"/tmp/mantle-ratchet\") | path join \"dominance\"); let peers_file = ($env.MANTLE_CAS_PEERS_FILE? | default ($env.MANTLE_CAS_PEERS? | default \"/etc/kiln/mantle-cas-peers.json\")); let quorum_host = ($env.MANTLE_QUORUM_HOST? | default \"britton-desktop\");"
 in
 let preflight_cmd =
   "nu -c '%{nu_paths} if not ($mantle_dir | path exists) { error make { msg: $\"missing mantle repo root: ($mantle_dir)\" } }; mkdir $out_root; cd $mantle_dir; let res = (^nu benchmarks/mantle_shell.nu --check --json | complete); if $res.exit_code != 0 { print -e $res.stderr; error make { msg: \"mantle_shell.nu --check failed\" } }; let doc = ($res.stdout | from json); if (not ($doc.ok? | default false)) or (($doc.nix_invocations? | default (-1)) != 0) { error make { msg: \"dominance preflight zero-Nix invariant failed\" } }; $res.stdout | save -f ($out_root | path join \"preflight.json\"); print \"DOMINANCE_PREFLIGHT=PASS\"'"
@@ -50,7 +50,7 @@ in
       name = "mantle-dominance-proof",
       description = "Reusable 5-Axis Mantle Dominance Proof & Monotonic Baseline Ratchet DAG: runs zero-Nix preflight and 4 parallel proof arms (proofs-tcb, adversarial-repro, fleet-quorum-delta, zero-nix-store), collects receipts, and seals DOMINANCE_VERDICT=PASS.",
       created = "2026-12-23T23:00:00+00:00",
-      modified = "2026-12-23T23:00:00+00:00",
+      modified = "2026-12-24T05:10:00+00:00",
     },
     nodes = [
       { id = 0, label = "Preflight Zero-Nix Mantle Shell", x = 0, y = 0, input_ports = [{ id = 0, label = "stdin", type_tag = "string" }], output_ports = [{ id = 1, label = "stdout", type_tag = "string" }, { id = 2, label = "stderr", type_tag = "string" }, { id = 3, label = "exit", type_tag = "exitcode" }] },
@@ -79,16 +79,16 @@ in
       { source = 31, target = 36 },
     ],
     configs = [
-      make_shell 0 mantle_dir preflight_cmd 60,
-      make_shell 1 mantle_dir arm_proofs_tcb_cmd 300,
-      make_shell 2 mantle_dir arm_adversarial_repro_cmd 300,
-      make_shell 3 mantle_dir arm_fleet_quorum_cmd 180,
-      make_shell 4 mantle_dir arm_zero_nix_store_cmd 180,
+      make_shell 0 work_dir preflight_cmd 60,
+      make_shell 1 work_dir arm_proofs_tcb_cmd 300,
+      make_shell 2 work_dir arm_adversarial_repro_cmd 300,
+      make_shell 3 work_dir arm_fleet_quorum_cmd 180,
+      make_shell 4 work_dir arm_zero_nix_store_cmd 180,
       make_merge 5 ["proofs_tcb", "adversarial_repro", "fleet_quorum_delta", "zero_nix_store"],
-      make_shell 6 mantle_dir seal_cmd 60,
+      make_shell 6 work_dir seal_cmd 60,
       make_verdict_condition 7 "DOMINANCE_VERDICT",
-      make_shell 8 mantle_dir pass_sink_cmd 30,
-      make_shell 9 mantle_dir fail_sink_cmd 30,
+      make_shell 8 work_dir pass_sink_cmd 30,
+      make_shell 9 work_dir fail_sink_cmd 30,
     ],
     triggers = [],
   }

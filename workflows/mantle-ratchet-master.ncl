@@ -9,6 +9,9 @@
 # deadlock-free via `Merge(first)`, seals `MANTLE_MASTER_VERDICT=PASS`, and
 # gates via `Condition`.
 #
+# Includes an enabled 6-hour recurring schedule trigger (`mantle-ratchet-master-6h`)
+# with non-overlapping execution for continuous end-to-end master ratcheting.
+#
 # Validate with:
 #   nickel typecheck workflows/mantle-ratchet-master.ncl
 #   nickel export workflows/mantle-ratchet-master.ncl >/dev/null
@@ -17,7 +20,7 @@
 #   lattice import workflows/mantle-ratchet-master.ncl
 let S = import "./shared_contracts.ncl" in
 let Workflow = S.Workflow in
-let kiln_dir = "/home/brittonr/git/OnixResearch/kiln" in
+let work_dir = "/tmp" in
 let make_shell = S.make_shell_in_dir_no_pipe in
 let make_merge = S.make_merge in
 let make_condition = S.make_condition in
@@ -27,7 +30,7 @@ let nu_paths =
   "let git_root = ($env.ONIX_GIT_ROOT? | default \"/home/brittonr/git\"); let mantle_dir = ($env.MANTLE_REPO_DIR? | default ($git_root | path join \"OnixResearch\" \"mantle\")); let kiln_dir = ($env.KILN_REPO_DIR? | default ($git_root | path join \"OnixResearch\" \"kiln\")); let onix_core_dir = ($env.ONIX_CORE_REPO_DIR? | default ($git_root | path join \"onix-core\")); let out_base = ($env.MANTLE_RATCHET_OUT_ROOT? | default \"/tmp/mantle-ratchet\"); let out_master = ($out_base | path join \"master\");"
 in
 let preflight_cmd =
-  "nu -c '%{nu_paths} for d in [$mantle_dir $kiln_dir $onix_core_dir] { if not ($d | path exists) { error make { msg: $\"missing repo root: ($d)\" } } }; mkdir $out_master; print \"MANTLE_MASTER_PREFLIGHT=PASS\"'"
+  "nu -c '%{nu_paths} for d in [$mantle_dir $kiln_dir $onix_core_dir] { if not ($d | path exists) { error make { msg: $\"missing repo root: ($d)\" } } }; mkdir $out_master; cd $kiln_dir; print \"MANTLE_MASTER_PREFLIGHT=PASS\"'"
 in
 let classify_delta_cmd =
   "nu -c '%{nu_paths} mkdir $out_master; let nix_v = ($out_base | path join \"nix-elimination\" \"NIX_RATCHET_VERDICT.txt\"); let dom_v = ($out_base | path join \"dominance\" \"DOMINANCE_VERDICT.txt\"); let kova_v = ($out_base | path join \"kova\" \"KOVA_VERDICT.txt\"); if (not ($nix_v | path exists)) or (not ($dom_v | path exists)) or (not ($kova_v | path exists)) { error make { msg: \"missing child subworkflow verdict receipts\" } }; let nix_txt = (open --raw $nix_v); let dom_txt = (open --raw $dom_v); let kova_txt = (open --raw $kova_v); if (not ($nix_txt | str contains \"NIX_RATCHET_VERDICT=PASS\")) or (not ($dom_txt | str contains \"DOMINANCE_VERDICT=PASS\")) or (not ($kova_txt | str contains \"KOVA_VERDICT=PASS\")) { error make { msg: \"one or more child subworkflows did not emit PASS\" } }; let exc = ($env.MANTLE_RATCHET_CEILING_EXCEPTION? | default \"0\"); let cls = (if $exc == \"1\" { \"ceiling_exception_requested\" } else { \"monotonic_tightened_or_unchanged\" }); let out_line = $\"RATCHET_DELTA_CLASS=($cls)\\n\"; $out_line | save -f ($out_master | path join \"RATCHET_DELTA_CLASS.txt\"); print -n $out_line'"
@@ -111,7 +114,7 @@ in
       name = "mantle-ratchet-master",
       description = "Reusable Composable Master DAG combining mantle-nix-elimination-ratchet, mantle-dominance-proof, and mantle-octet-vein-aspen-ratchet via 3 parallel subworkflows, Merge(collect), ratchet-delta classification, conditional durable non-self Basalt/UCAN Approval bypass joined via Merge(first), and MANTLE_MASTER_VERDICT gating.",
       created = "2026-12-23T23:00:00+00:00",
-      modified = "2026-12-23T23:45:00+00:00",
+      modified = "2026-12-24T05:10:00+00:00",
     },
     nodes = [
       { id = 0, label = "Preflight Mantle Ratchet Master Context", x = 0, y = 0, input_ports = [{ id = 0, label = "stdin", type_tag = "string" }], output_ports = [{ id = 1, label = "stdout", type_tag = "string" }, { id = 2, label = "stderr", type_tag = "string" }, { id = 3, label = "exit", type_tag = "exitcode" }] },
@@ -146,23 +149,45 @@ in
       { source = 32, target = 37 },
     ],
     configs = [
-      make_shell 0 kiln_dir preflight_cmd 60,
+      make_shell 0 work_dir preflight_cmd 60,
       make_subworkflow 1 "mantle-nix-elimination-ratchet" "stdout",
       make_subworkflow 2 "mantle-dominance-proof" "stdout",
       make_subworkflow 3 "mantle-octet-vein-aspen-ratchet" "stdout",
       make_merge 4 ["nix_elimination_ratchet", "dominance_proof", "octet_vein_aspen_ratchet"],
-      make_shell 5 kiln_dir classify_delta_cmd 60,
+      make_shell 5 work_dir classify_delta_cmd 60,
       make_condition 6 [
         { label = "monotonic_tightened_or_unchanged", predicate = "contains:RATCHET_DELTA_CLASS=monotonic_tightened_or_unchanged" },
         { label = "ceiling_exception_requested", predicate = "contains:RATCHET_DELTA_CLASS=ceiling_exception_requested" },
       ],
       approval_cfg,
       bypass_merge_cfg,
-      make_shell 9 kiln_dir seal_cmd 60,
+      make_shell 9 work_dir seal_cmd 60,
       make_verdict_condition 10 "MANTLE_MASTER_VERDICT",
-      make_shell 11 kiln_dir pass_sink_cmd 30,
-      make_shell 12 kiln_dir fail_sink_cmd 30,
+      make_shell 11 work_dir pass_sink_cmd 30,
+      make_shell 12 work_dir fail_sink_cmd 30,
     ],
-    triggers = [],
+    triggers = [
+      {
+        id = "mantle-ratchet-master-6h",
+        workflow_name = "mantle-ratchet-master",
+        enabled = true,
+        kind = "schedule",
+        webhook_method = "",
+        webhook_path = "",
+        webhook_content_types = [],
+        auth_kind = "none",
+        auth_provider = "",
+        auth_key = "",
+        auth_field = [],
+        auth_header = "",
+        schedule_interval_secs = 21600,
+        schedule_next_run_epoch_ms = 0,
+        schedule_missed_run_policy = "skip",
+        input_bindings = [],
+        overlap_policy = "forbid",
+        idempotency_policy = "none",
+        idempotency_json_pointer = "",
+      },
+    ],
   }
 ) | Workflow

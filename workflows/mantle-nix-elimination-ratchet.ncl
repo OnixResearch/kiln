@@ -5,8 +5,8 @@
 # toolchain invocations (`nix_invocations == 0`) on every arm before sealing
 # `NIX_RATCHET_VERDICT=PASS`.
 #
-# Includes a disabled-by-default 6-hour recurring schedule trigger
-# (`mantle-nix-ratchet-6h`) that operators can enable for continuous ratcheting.
+# Includes an enabled 6-hour recurring schedule trigger
+# (`mantle-nix-ratchet-6h`) with non-overlapping execution for continuous ratcheting.
 #
 # Validate with:
 #   nickel typecheck workflows/mantle-nix-elimination-ratchet.ncl
@@ -16,9 +16,7 @@
 #   lattice import workflows/mantle-nix-elimination-ratchet.ncl
 let S = import "./shared_contracts.ncl" in
 let Workflow = S.Workflow in
-let mantle_dir = "/home/brittonr/git/OnixResearch/mantle" in
-let kiln_dir = "/home/brittonr/git/OnixResearch/kiln" in
-let onix_core_dir = "/home/brittonr/git/onix-core" in
+let work_dir = "/tmp" in
 let make_shell = S.make_shell_in_dir_no_pipe in
 let make_merge = S.make_merge in
 let make_verdict_condition = S.make_verdict_condition in
@@ -52,7 +50,7 @@ in
       name = "mantle-nix-elimination-ratchet",
       description = "Reusable cross-repo 6-Ratchet Monotonic Gate DAG verifying zero-Nix toolchain preflight and parallel pure-Nushell ratchets across OnixResearch/mantle, OnixResearch/kiln, and onixcomputer/onix-core with nix_invocations == 0.",
       created = "2026-12-23T23:00:00+00:00",
-      modified = "2026-12-23T23:00:00+00:00",
+      modified = "2026-12-24T05:10:00+00:00",
     },
     nodes = [
       { id = 0, label = "Preflight Zero-Nix Toolchain & 3-Repo Roots", x = 0, y = 0, input_ports = [{ id = 0, label = "stdin", type_tag = "string" }], output_ports = [{ id = 1, label = "stdout", type_tag = "string" }, { id = 2, label = "stderr", type_tag = "string" }, { id = 3, label = "exit", type_tag = "exitcode" }] },
@@ -78,21 +76,21 @@ in
       { source = 26, target = 31 },
     ],
     configs = [
-      make_shell 0 mantle_dir preflight_cmd 60,
-      make_shell 1 mantle_dir mantle_arm_cmd 120,
-      make_shell 2 kiln_dir kiln_arm_cmd 120,
-      make_shell 3 onix_core_dir onix_core_arm_cmd 180,
+      make_shell 0 work_dir preflight_cmd 60,
+      make_shell 1 work_dir mantle_arm_cmd 120,
+      make_shell 2 work_dir kiln_arm_cmd 120,
+      make_shell 3 work_dir onix_core_arm_cmd 180,
       make_merge 4 ["mantle_ratchet", "kiln_ratchet", "onixos_ratchet"],
-      make_shell 5 kiln_dir aggregate_cmd 60,
+      make_shell 5 work_dir aggregate_cmd 60,
       make_verdict_condition 6 "NIX_RATCHET_VERDICT",
-      make_shell 7 kiln_dir pass_sink_cmd 30,
-      make_shell 8 kiln_dir fail_sink_cmd 30,
+      make_shell 7 work_dir pass_sink_cmd 30,
+      make_shell 8 work_dir fail_sink_cmd 30,
     ],
     triggers = [
       {
         id = "mantle-nix-ratchet-6h",
         workflow_name = "mantle-nix-elimination-ratchet",
-        enabled = false,
+        enabled = true,
         kind = "schedule",
         webhook_method = "",
         webhook_path = "",
