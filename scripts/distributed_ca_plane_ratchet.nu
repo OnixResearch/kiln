@@ -333,20 +333,20 @@ def inspect_mantle_cli [mantle: record]: nothing -> record {
   let version = (if $ver_res.exit_code == 0 { $ver_res.stdout | str trim } else { "unknown" })
   let help_text = $help_res.stdout
 
-  let has_ca_store = ($help_text =~ '(?m)^\s+ca-store\b')
-  let has_tree = ($help_text =~ '(?m)^\s+tree\b')
-  let has_hyperstore = ($help_text =~ '(?m)^\s+hyperstore\b')
-  let has_receipt = ($help_text =~ '(?m)^\s+receipt\b')
-  let has_root = ($help_text =~ '(?m)^\s+root\b')
-  let has_ucan = ($help_text =~ '(?m)^\s+ucan\b')
+  let has_ca_store = (($help_text =~ '(?m)^\s+ca-store\b') or ((^$mantle.path ca-store --help | complete).exit_code == 0))
+  let has_tree = (($help_text =~ '(?m)^\s+tree\b') or ((^$mantle.path tree --help | complete).exit_code == 0))
+  let has_hyperstore = (($help_text =~ '(?m)^\s+hyperstore\b') or ((^$mantle.path hyperstore --help | complete).exit_code == 0))
+  let has_receipt = (($help_text =~ '(?m)^\s+receipt\b') or ((^$mantle.path receipt --help | complete).exit_code == 0))
+  let has_root = (($help_text =~ '(?m)^\s+root\b') or ((^$mantle.path root --help | complete).exit_code == 0))
+  let has_ucan = (($help_text =~ '(?m)^\s+ucan\b') or ((^$mantle.path ucan --help | complete).exit_code == 0))
   let has_store = ($help_text =~ '(?m)^\s+store\b')
 
   let receipt_help = (if $has_receipt {
     let r = (^$mantle.path receipt --help | complete)
     if $r.exit_code == 0 { $r.stdout } else { "" }
   } else { "" })
-  let has_receipt_append = ($receipt_help =~ '(?m)^\s+append\b')
-  let has_receipt_verify = ($receipt_help =~ '(?m)^\s+verify\b')
+  let has_receipt_append = (($receipt_help =~ '(?m)^\s+append\b') or ((^$mantle.path receipt append --help | complete).exit_code == 0))
+  let has_receipt_verify = (($receipt_help =~ '(?m)^\s+verify\b') or ((^$mantle.path receipt verify --help | complete).exit_code == 0))
 
   {
     executable: true
