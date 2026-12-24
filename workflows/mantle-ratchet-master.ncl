@@ -1,11 +1,13 @@
-# Reusable Composable Master Ratchet DAG for Mantle Zero-Nix & Dominance Proofs.
+# Reusable Composable Master Ratchet DAG for Mantle Zero-Nix, Dominance & KOVA Proofs.
 #
-# Composes `mantle-nix-elimination-ratchet` and `mantle-dominance-proof` in parallel
-# via native Lattice `subworkflow` nodes (`make_subworkflow_with_output`), joins them
-# with `Merge(collect)`, classifies the ratchet delta (`monotonic_tightened_or_unchanged`
-# vs `ceiling_exception_requested`), routes through a conditional durable non-self
-# Basalt/UCAN `Approval` bypass (`prohibit_self_approval = true`), rejoins deadlock-free
-# via `Merge(first)`, seals `MANTLE_MASTER_VERDICT=PASS`, and gates via `Condition`.
+# Composes `mantle-nix-elimination-ratchet`, `mantle-dominance-proof`, and
+# `mantle-octet-vein-aspen-ratchet` in parallel via native Lattice `subworkflow`
+# nodes (`make_subworkflow_with_output`), joins them with `Merge(collect)`,
+# classifies the ratchet delta (`monotonic_tightened_or_unchanged` vs
+# `ceiling_exception_requested`), routes through a conditional durable non-self
+# Basalt/UCAN `Approval` bypass (`prohibit_self_approval = true`), rejoins
+# deadlock-free via `Merge(first)`, seals `MANTLE_MASTER_VERDICT=PASS`, and
+# gates via `Condition`.
 #
 # Validate with:
 #   nickel typecheck workflows/mantle-ratchet-master.ncl
@@ -28,10 +30,10 @@ let preflight_cmd =
   "nu -c '%{nu_paths} for d in [$mantle_dir $kiln_dir $onix_core_dir] { if not ($d | path exists) { error make { msg: $\"missing repo root: ($d)\" } } }; mkdir $out_master; print \"MANTLE_MASTER_PREFLIGHT=PASS\"'"
 in
 let classify_delta_cmd =
-  "nu -c '%{nu_paths} mkdir $out_master; let nix_v = ($out_base | path join \"nix-elimination\" \"NIX_RATCHET_VERDICT.txt\"); let dom_v = ($out_base | path join \"dominance\" \"DOMINANCE_VERDICT.txt\"); if (not ($nix_v | path exists)) or (not ($dom_v | path exists)) { error make { msg: \"missing child subworkflow verdict receipts\" } }; let nix_txt = (open --raw $nix_v); let dom_txt = (open --raw $dom_v); if (not ($nix_txt | str contains \"NIX_RATCHET_VERDICT=PASS\")) or (not ($dom_txt | str contains \"DOMINANCE_VERDICT=PASS\")) { error make { msg: \"one or more child subworkflows did not emit PASS\" } }; let exc = ($env.MANTLE_RATCHET_CEILING_EXCEPTION? | default \"0\"); let cls = (if $exc == \"1\" { \"ceiling_exception_requested\" } else { \"monotonic_tightened_or_unchanged\" }); let out_line = $\"RATCHET_DELTA_CLASS=($cls)\\n\"; $out_line | save -f ($out_master | path join \"RATCHET_DELTA_CLASS.txt\"); print -n $out_line'"
+  "nu -c '%{nu_paths} mkdir $out_master; let nix_v = ($out_base | path join \"nix-elimination\" \"NIX_RATCHET_VERDICT.txt\"); let dom_v = ($out_base | path join \"dominance\" \"DOMINANCE_VERDICT.txt\"); let kova_v = ($out_base | path join \"kova\" \"KOVA_VERDICT.txt\"); if (not ($nix_v | path exists)) or (not ($dom_v | path exists)) or (not ($kova_v | path exists)) { error make { msg: \"missing child subworkflow verdict receipts\" } }; let nix_txt = (open --raw $nix_v); let dom_txt = (open --raw $dom_v); let kova_txt = (open --raw $kova_v); if (not ($nix_txt | str contains \"NIX_RATCHET_VERDICT=PASS\")) or (not ($dom_txt | str contains \"DOMINANCE_VERDICT=PASS\")) or (not ($kova_txt | str contains \"KOVA_VERDICT=PASS\")) { error make { msg: \"one or more child subworkflows did not emit PASS\" } }; let exc = ($env.MANTLE_RATCHET_CEILING_EXCEPTION? | default \"0\"); let cls = (if $exc == \"1\" { \"ceiling_exception_requested\" } else { \"monotonic_tightened_or_unchanged\" }); let out_line = $\"RATCHET_DELTA_CLASS=($cls)\\n\"; $out_line | save -f ($out_master | path join \"RATCHET_DELTA_CLASS.txt\"); print -n $out_line'"
 in
 let seal_cmd =
-  "nu -c '%{nu_paths} let cls_file = ($out_master | path join \"RATCHET_DELTA_CLASS.txt\"); let nix_v = ($out_base | path join \"nix-elimination\" \"NIX_RATCHET_VERDICT.txt\"); let dom_v = ($out_base | path join \"dominance\" \"DOMINANCE_VERDICT.txt\"); let ok = (($cls_file | path exists) and ($nix_v | path exists) and ($dom_v | path exists) and ((open --raw $nix_v) | str contains \"NIX_RATCHET_VERDICT=PASS\") and ((open --raw $dom_v) | str contains \"DOMINANCE_VERDICT=PASS\")); let verdict = (if $ok { \"PASS\" } else { \"FAIL\" }); let text = $\"MANTLE_MASTER_VERDICT=($verdict)\\nsubworkflows=2/2\\napproval_bypass_ready=true\\n\"; $text | save -f ($out_master | path join \"MANTLE_MASTER_VERDICT.txt\"); print -n $text'"
+  "nu -c '%{nu_paths} let cls_file = ($out_master | path join \"RATCHET_DELTA_CLASS.txt\"); let nix_v = ($out_base | path join \"nix-elimination\" \"NIX_RATCHET_VERDICT.txt\"); let dom_v = ($out_base | path join \"dominance\" \"DOMINANCE_VERDICT.txt\"); let kova_v = ($out_base | path join \"kova\" \"KOVA_VERDICT.txt\"); let ok = (($cls_file | path exists) and ($nix_v | path exists) and ($dom_v | path exists) and ($kova_v | path exists) and ((open --raw $nix_v) | str contains \"NIX_RATCHET_VERDICT=PASS\") and ((open --raw $dom_v) | str contains \"DOMINANCE_VERDICT=PASS\") and ((open --raw $kova_v) | str contains \"KOVA_VERDICT=PASS\")); let verdict = (if $ok { \"PASS\" } else { \"FAIL\" }); let text = $\"MANTLE_MASTER_VERDICT=($verdict)\\nsubworkflows=3/3\\napproval_bypass_ready=true\\n\"; $text | save -f ($out_master | path join \"MANTLE_MASTER_VERDICT.txt\"); print -n $text'"
 in
 let pass_sink_cmd =
   "nu -c '%{nu_paths} let p = ($out_master | path join \"MANTLE_MASTER_VERDICT.txt\"); if not ($p | path exists) { error make { msg: \"missing MANTLE_MASTER_VERDICT.txt\" } }; print -n (open --raw $p)'"
@@ -42,7 +44,7 @@ in
 let approval_cfg =
   S.base_node_config
   & {
-    node_id = 6,
+    node_id = 7,
     kind = "approval",
     runtime_kind = "approval",
     runtime_key = "default",
@@ -95,7 +97,7 @@ in
 let bypass_merge_cfg =
   S.base_node_config
   & {
-    node_id = 7,
+    node_id = 8,
     kind = "merge",
     runtime_kind = "merge",
     runtime_key = "default",
@@ -107,55 +109,59 @@ in
   {
     meta = {
       name = "mantle-ratchet-master",
-      description = "Reusable Composable Master DAG combining mantle-nix-elimination-ratchet and mantle-dominance-proof via parallel subworkflows, Merge(collect), ratchet-delta classification, conditional durable non-self Basalt/UCAN Approval bypass joined via Merge(first), and MANTLE_MASTER_VERDICT gating.",
+      description = "Reusable Composable Master DAG combining mantle-nix-elimination-ratchet, mantle-dominance-proof, and mantle-octet-vein-aspen-ratchet via 3 parallel subworkflows, Merge(collect), ratchet-delta classification, conditional durable non-self Basalt/UCAN Approval bypass joined via Merge(first), and MANTLE_MASTER_VERDICT gating.",
       created = "2026-12-23T23:00:00+00:00",
-      modified = "2026-12-23T23:00:00+00:00",
+      modified = "2026-12-23T23:45:00+00:00",
     },
     nodes = [
       { id = 0, label = "Preflight Mantle Ratchet Master Context", x = 0, y = 0, input_ports = [{ id = 0, label = "stdin", type_tag = "string" }], output_ports = [{ id = 1, label = "stdout", type_tag = "string" }, { id = 2, label = "stderr", type_tag = "string" }, { id = 3, label = "exit", type_tag = "exitcode" }] },
-      { id = 1, label = "Subworkflow: Cross-Repo Nix Elimination Ratchet", x = 340, y = -120, input_ports = [{ id = 4, label = "input", type_tag = "string" }], output_ports = [{ id = 5, label = "result", type_tag = "string" }] },
-      { id = 2, label = "Subworkflow: 5-Axis Mantle Dominance Proof", x = 340, y = 120, input_ports = [{ id = 6, label = "input", type_tag = "string" }], output_ports = [{ id = 7, label = "result", type_tag = "string" }] },
-      { id = 3, label = "Collect Nix-Ratchet & Dominance Proof Subworkflows", x = 700, y = 0, input_ports = [{ id = 8, label = "nix_elimination_ratchet", type_tag = "any" }, { id = 9, label = "dominance_proof", type_tag = "any" }], output_ports = [{ id = 10, label = "merged", type_tag = "any" }] },
-      { id = 4, label = "Classify Ratchet Delta (monotonic vs ceiling exception)", x = 1040, y = 0, input_ports = [{ id = 11, label = "stdin", type_tag = "string" }], output_ports = [{ id = 12, label = "stdout", type_tag = "string" }, { id = 13, label = "stderr", type_tag = "string" }, { id = 14, label = "exit", type_tag = "exitcode" }] },
-      { id = 5, label = "Route Conditional Ceiling-Exception Approval Bypass", x = 1380, y = 0, input_ports = [{ id = 15, label = "value", type_tag = "any" }], output_ports = [{ id = 16, label = "monotonic_tightened_or_unchanged", type_tag = "any" }, { id = 17, label = "ceiling_exception_requested", type_tag = "any" }] },
-      { id = 6, label = "Durable Ceiling-Exception Approval (Non-Self Basalt/UCAN)", x = 1720, y = 120, input_ports = [{ id = 18, label = "ratchet_delta_context", type_tag = "any" }], output_ports = [{ id = 19, label = "approved", type_tag = "any" }] },
-      { id = 7, label = "Join Monotonic Fast-Path or Signed Exception (Merge First)", x = 2060, y = 0, input_ports = [{ id = 20, label = "monotonic_fast_path", type_tag = "any" }, { id = 21, label = "signed_ceiling_exception", type_tag = "any" }], output_ports = [{ id = 22, label = "merged", type_tag = "any" }] },
-      { id = 8, label = "Seal Mantle Ratchet Master Verdict", x = 2380, y = 0, input_ports = [{ id = 23, label = "stdin", type_tag = "string" }], output_ports = [{ id = 24, label = "stdout", type_tag = "string" }, { id = 25, label = "stderr", type_tag = "string" }, { id = 26, label = "exit", type_tag = "exitcode" }] },
-      { id = 9, label = "Gate MANTLE_MASTER_VERDICT (PASS vs FAIL)", x = 2700, y = 0, input_ports = [{ id = 27, label = "value", type_tag = "any" }], output_ports = [{ id = 28, label = "pass", type_tag = "any" }, { id = 29, label = "fail", type_tag = "any" }] },
-      { id = 10, label = "Emit Sealed Mantle Master PASS Receipt", x = 3020, y = -80, input_ports = [{ id = 30, label = "stdin", type_tag = "string" }], output_ports = [{ id = 31, label = "stdout", type_tag = "string" }, { id = 32, label = "stderr", type_tag = "string" }, { id = 33, label = "exit", type_tag = "exitcode" }] },
-      { id = 11, label = "Abort On Mantle Master Ratchet Failure", x = 3020, y = 80, input_ports = [{ id = 34, label = "stdin", type_tag = "string" }], output_ports = [{ id = 35, label = "stdout", type_tag = "string" }, { id = 36, label = "stderr", type_tag = "string" }, { id = 37, label = "exit", type_tag = "exitcode" }] },
+      { id = 1, label = "Subworkflow: Cross-Repo Nix Elimination Ratchet", x = 340, y = -160, input_ports = [{ id = 4, label = "input", type_tag = "string" }], output_ports = [{ id = 5, label = "result", type_tag = "string" }] },
+      { id = 2, label = "Subworkflow: 5-Axis Mantle Dominance Proof", x = 340, y = 0, input_ports = [{ id = 6, label = "input", type_tag = "string" }], output_ports = [{ id = 7, label = "result", type_tag = "string" }] },
+      { id = 3, label = "Subworkflow: Kiln Octet Vein Aspen Ratchet", x = 340, y = 160, input_ports = [{ id = 8, label = "input", type_tag = "string" }], output_ports = [{ id = 9, label = "result", type_tag = "string" }] },
+      { id = 4, label = "Collect Nix-Ratchet, Dominance & KOVA Subworkflows", x = 720, y = 0, input_ports = [{ id = 10, label = "nix_elimination_ratchet", type_tag = "any" }, { id = 11, label = "dominance_proof", type_tag = "any" }, { id = 12, label = "octet_vein_aspen_ratchet", type_tag = "any" }], output_ports = [{ id = 13, label = "merged", type_tag = "any" }] },
+      { id = 5, label = "Classify Ratchet Delta (monotonic vs ceiling exception)", x = 1060, y = 0, input_ports = [{ id = 14, label = "stdin", type_tag = "string" }], output_ports = [{ id = 15, label = "stdout", type_tag = "string" }, { id = 16, label = "stderr", type_tag = "string" }, { id = 17, label = "exit", type_tag = "exitcode" }] },
+      { id = 6, label = "Route Conditional Ceiling-Exception Approval Bypass", x = 1400, y = 0, input_ports = [{ id = 18, label = "value", type_tag = "any" }], output_ports = [{ id = 19, label = "monotonic_tightened_or_unchanged", type_tag = "any" }, { id = 20, label = "ceiling_exception_requested", type_tag = "any" }] },
+      { id = 7, label = "Durable Ceiling-Exception Approval (Non-Self Basalt/UCAN)", x = 1740, y = 120, input_ports = [{ id = 21, label = "ratchet_delta_context", type_tag = "any" }], output_ports = [{ id = 22, label = "approved", type_tag = "any" }] },
+      { id = 8, label = "Join Monotonic Fast-Path or Signed Exception (Merge First)", x = 2080, y = 0, input_ports = [{ id = 23, label = "monotonic_fast_path", type_tag = "any" }, { id = 24, label = "signed_ceiling_exception", type_tag = "any" }], output_ports = [{ id = 25, label = "merged", type_tag = "any" }] },
+      { id = 9, label = "Seal Mantle Ratchet Master Verdict", x = 2400, y = 0, input_ports = [{ id = 26, label = "stdin", type_tag = "string" }], output_ports = [{ id = 27, label = "stdout", type_tag = "string" }, { id = 28, label = "stderr", type_tag = "string" }, { id = 29, label = "exit", type_tag = "exitcode" }] },
+      { id = 10, label = "Gate MANTLE_MASTER_VERDICT (PASS vs FAIL)", x = 2720, y = 0, input_ports = [{ id = 30, label = "value", type_tag = "any" }], output_ports = [{ id = 31, label = "pass", type_tag = "any" }, { id = 32, label = "fail", type_tag = "any" }] },
+      { id = 11, label = "Emit Sealed Mantle Master PASS Receipt", x = 3040, y = -80, input_ports = [{ id = 33, label = "stdin", type_tag = "string" }], output_ports = [{ id = 34, label = "stdout", type_tag = "string" }, { id = 35, label = "stderr", type_tag = "string" }, { id = 36, label = "exit", type_tag = "exitcode" }] },
+      { id = 12, label = "Abort On Mantle Master Ratchet Failure", x = 3040, y = 80, input_ports = [{ id = 37, label = "stdin", type_tag = "string" }], output_ports = [{ id = 38, label = "stdout", type_tag = "string" }, { id = 39, label = "stderr", type_tag = "string" }, { id = 40, label = "exit", type_tag = "exitcode" }] },
     ],
     edges = [
       { source = 1, target = 4 },
       { source = 1, target = 6 },
-      { source = 5, target = 8 },
-      { source = 7, target = 9 },
-      { source = 10, target = 11 },
-      { source = 12, target = 15 },
-      { source = 16, target = 20 },
-      { source = 17, target = 18 },
-      { source = 19, target = 21 },
-      { source = 22, target = 23 },
-      { source = 24, target = 27 },
-      { source = 28, target = 30 },
-      { source = 29, target = 34 },
+      { source = 1, target = 8 },
+      { source = 5, target = 10 },
+      { source = 7, target = 11 },
+      { source = 9, target = 12 },
+      { source = 13, target = 14 },
+      { source = 15, target = 18 },
+      { source = 19, target = 23 },
+      { source = 20, target = 21 },
+      { source = 22, target = 24 },
+      { source = 25, target = 26 },
+      { source = 27, target = 30 },
+      { source = 31, target = 33 },
+      { source = 32, target = 37 },
     ],
     configs = [
       make_shell 0 kiln_dir preflight_cmd 60,
       make_subworkflow 1 "mantle-nix-elimination-ratchet" "stdout",
       make_subworkflow 2 "mantle-dominance-proof" "stdout",
-      make_merge 3 ["nix_elimination_ratchet", "dominance_proof"],
-      make_shell 4 kiln_dir classify_delta_cmd 60,
-      make_condition 5 [
+      make_subworkflow 3 "mantle-octet-vein-aspen-ratchet" "stdout",
+      make_merge 4 ["nix_elimination_ratchet", "dominance_proof", "octet_vein_aspen_ratchet"],
+      make_shell 5 kiln_dir classify_delta_cmd 60,
+      make_condition 6 [
         { label = "monotonic_tightened_or_unchanged", predicate = "contains:RATCHET_DELTA_CLASS=monotonic_tightened_or_unchanged" },
         { label = "ceiling_exception_requested", predicate = "contains:RATCHET_DELTA_CLASS=ceiling_exception_requested" },
       ],
       approval_cfg,
       bypass_merge_cfg,
-      make_shell 8 kiln_dir seal_cmd 60,
-      make_verdict_condition 9 "MANTLE_MASTER_VERDICT",
-      make_shell 10 kiln_dir pass_sink_cmd 30,
-      make_shell 11 kiln_dir fail_sink_cmd 30,
+      make_shell 9 kiln_dir seal_cmd 60,
+      make_verdict_condition 10 "MANTLE_MASTER_VERDICT",
+      make_shell 11 kiln_dir pass_sink_cmd 30,
+      make_shell 12 kiln_dir fail_sink_cmd 30,
     ],
     triggers = [],
   }
