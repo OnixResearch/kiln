@@ -1717,7 +1717,10 @@ fn onix_backend_live_execution_preserves_claim_lint_smoke_and_receipt_lifecycle(
                 .as_deref()
                 .is_some_and(|s| s.contains("switch-to-configuration"))
     });
-    assert!(!ran_nix_cmd, "onix backend must not run nix or switch-to-configuration");
+    assert!(
+        !ran_nix_cmd,
+        "onix backend must not run nix or switch-to-configuration"
+    );
 
     // Verify receipt was written with OnixOS prev_gen
     let receipt_entries: Vec<PathBuf> = fs::read_dir(&receipt_dir)
@@ -1861,7 +1864,9 @@ fn raw_backend_nix_copy_missing_nix_store_emits_onixos_hint() -> Result<(), Stri
 
     let mut runner = FakeRunner::new();
     runner.copy_rc = 1;
-    runner.copy_stderr = String::from("sh: line 1: nix-store: command not found\nerror: cannot connect to 'root@spark-1'\n");
+    runner.copy_stderr = String::from(
+        "sh: line 1: nix-store: command not found\nerror: cannot connect to 'root@spark-1'\n",
+    );
 
     let mut out = Vec::new();
     let mut err = Vec::new();
@@ -1981,10 +1986,8 @@ fn parse_systemd_exec_start_path_handles_structured_plain_quotes_and_path_flags(
         Some("/nix/store/abc/bin/my daemon")
     );
     assert_eq!(
-        deploy_scripts::parse_systemd_exec_start_path(
-            "-'/nix/store/abc/bin/single-quoted' --flag"
-        )
-        .as_deref(),
+        deploy_scripts::parse_systemd_exec_start_path("-'/nix/store/abc/bin/single-quoted' --flag")
+            .as_deref(),
         Some("/nix/store/abc/bin/single-quoted")
     );
     assert_eq!(
@@ -1994,7 +1997,10 @@ fn parse_systemd_exec_start_path_handles_structured_plain_quotes_and_path_flags(
         .as_deref(),
         Some("/nix/store/abc/bin/quoted-struct")
     );
-    assert_eq!(deploy_scripts::parse_systemd_exec_start_path("   \n  "), None);
+    assert_eq!(
+        deploy_scripts::parse_systemd_exec_start_path("   \n  "),
+        None
+    );
 
     // Verify shell `parse_exec_start_path` matches the exact same regressions under POSIX sh.
     let helper_script = deploy_scripts::build_live_binary_identity_script(&[], 1, false, true);
@@ -2224,9 +2230,7 @@ fn smoke_script_verifies_live_binary_identity_restarts_once_and_fails_closed() -
         "1",
         "must restart exactly once"
     );
-    assert!(
-        String::from_utf8_lossy(&out2.stderr).contains("restarting kiln-fleet.service once")
-    );
+    assert!(String::from_utf8_lossy(&out2.stderr).contains("restarting kiln-fleet.service once"));
     assert!(
         String::from_utf8_lossy(&out2.stdout)
             .contains("OK   live binary identity verified for kiln-fleet.service after restart")
@@ -2268,7 +2272,10 @@ fn smoke_script_verifies_live_binary_identity_restarts_once_and_fails_closed() -
         .env("ONIX_DEPLOY_PROC_ROOT", &proc_root)
         .output()
         .map_err(|e| format!("run readonly case: {e}"))?;
-    assert!(!out4.status.success(), "read-only smoke must fail on mismatch");
+    assert!(
+        !out4.status.success(),
+        "read-only smoke must fail on mismatch"
+    );
     assert!(
         !state_file.exists(),
         "read-only --smoke-only MUST NOT call systemctl restart"
@@ -2288,7 +2295,10 @@ fn smoke_script_verifies_live_binary_identity_restarts_once_and_fails_closed() -
         .output()
         .map_err(|e| format!("run unreadable case: {e}"))?;
     assert!(!out5.status.success());
-    assert!(!state_file.exists(), "must not restart when /proc/pid/exe is unreadable");
+    assert!(
+        !state_file.exists(),
+        "must not restart when /proc/pid/exe is unreadable"
+    );
     assert!(String::from_utf8_lossy(&out5.stderr).contains("cannot read"));
 
     // Case 6 (Regression #6): `failed` unit fails closed; `activating` waits and passes; `#!` wrapper skips cleanly.
@@ -2405,9 +2415,8 @@ fn raft_rolling_planner_orders_followers_first_leader_last_and_fails_closed() ->
     assert_eq!(default_plan.steps, plan.steps);
 
     // Single-host leader check: allowed when quorum holds & all voters healthy.
-    let single_leader =
-        plan_raft_rolling_deploy(&[String::from("britton-desktop")], &snap)
-            .map_err(|e| e.message)?;
+    let single_leader = plan_raft_rolling_deploy(&[String::from("britton-desktop")], &snap)
+        .map_err(|e| e.message)?;
     assert_eq!(
         single_leader.steps,
         vec![deploy_scripts::RaftRollStep {
@@ -2561,7 +2570,11 @@ fn raft_rolling_dry_run_live_order_and_inter_step_quorum_gate_abort() -> Result<
         let scopes: Vec<String> = guard
             .acquire_requests
             .iter()
-            .filter_map(|v| v.get("scope").and_then(Value::as_str).map(ToOwned::to_owned))
+            .filter_map(|v| {
+                v.get("scope")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
             .collect();
         assert_eq!(
             scopes,
@@ -2631,7 +2644,11 @@ fn raft_rolling_dry_run_live_order_and_inter_step_quorum_gate_abort() -> Result<
         let scopes: Vec<String> = guard
             .acquire_requests
             .iter()
-            .filter_map(|v| v.get("scope").and_then(Value::as_str).map(ToOwned::to_owned))
+            .filter_map(|v| {
+                v.get("scope")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
             .collect();
         assert_eq!(
             scopes,
@@ -2679,7 +2696,8 @@ fn raft_rolling_dry_run_live_order_and_inter_step_quorum_gate_abort() -> Result<
             &denv,
         );
         assert_eq!(
-            rc_empty, 2,
+            rc_empty,
+            2,
             "expected exit 2 for --raft-hosts {bad_hosts:?}, stderr: {}",
             String::from_utf8_lossy(&err_empty)
         );
@@ -2764,7 +2782,11 @@ fn raft_rolling_dry_run_live_order_and_inter_step_quorum_gate_abort() -> Result<
         let scopes: Vec<String> = guard
             .acquire_requests
             .iter()
-            .filter_map(|v| v.get("scope").and_then(Value::as_str).map(ToOwned::to_owned))
+            .filter_map(|v| {
+                v.get("scope")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
             .collect();
         assert_eq!(
             scopes,
@@ -2877,5 +2899,175 @@ fn raft_snapshot_fails_closed_on_unhealthy_cp_isolated_and_merges_health_with_an
         .ok_or_else(|| String::from("expected unhealthy aspen1 to remain unhealthy after merge"))?;
     assert!(err_mixed.message.contains("aspen1"));
     assert!(err_mixed.message.contains("raft_lag"));
+    Ok(())
+}
+
+#[test]
+fn test_validate_mantle_substituter_url_accepts_loopback_and_rejects_remote() -> Result<(), String>
+{
+    let v4 = deploy_scripts::validate_mantle_substituter_url("http://127.0.0.1:8787")
+        .map_err(|e| e.message)?;
+    assert_eq!(v4.as_str(), "http://127.0.0.1:8787");
+
+    let local = deploy_scripts::validate_mantle_substituter_url("http://localhost:9001/")
+        .map_err(|e| e.message)?;
+    assert_eq!(local.as_str(), "http://localhost:9001");
+
+    let v6 = deploy_scripts::validate_mantle_substituter_url("http://[::1]:8787")
+        .map_err(|e| e.message)?;
+    assert_eq!(v6.as_str(), "http://[::1]:8787");
+
+    for bad in [
+        "",
+        "http://10.0.0.1:8787",
+        "http://aspen2:8787",
+        "http://127.0.0.2:8787",
+        "http://127.0.0.1.evil.example:8787",
+        "http://127.0.0.1:8787@evil.example:8787",
+        "https://127.0.0.1:8787",
+        "file:///tmp/cache",
+        "http://127.0.0.1",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:70000",
+        "http://127.0.0.1:8787/extra",
+        "http://127.0.0.1:8787?foo=bar",
+        "http://127.0.0.1:8787#frag",
+        "http://127.0.0.1:8787 --option",
+    ] {
+        let err = deploy_scripts::validate_mantle_substituter_url(bad)
+            .err()
+            .ok_or_else(|| format!("expected invalid substituter URL to fail closed: {bad:?}"))?;
+        assert_eq!(err.exit_code, 2, "bad URL {bad:?} should exit 2");
+    }
+    Ok(())
+}
+
+#[test]
+fn test_parse_and_build_cmds_with_mantle_substituter() -> Result<(), String> {
+    let from_env = deploy_cli::parse_args_with_env(&[String::from("aspen2")], |k| {
+        (k == "MANTLE_SUBSTITUTER_URL").then(|| String::from("http://127.0.0.1:8787"))
+    })
+    .map_err(|e| e.message)?;
+    let ParseOutcome::Args(env_args) = from_env else {
+        return Err(String::from("expected parsed DeployArgs"));
+    };
+    assert_eq!(
+        env_args.mantle_substituter.as_deref(),
+        Some("http://127.0.0.1:8787")
+    );
+
+    let disabled = deploy_cli::parse_args_with_env(
+        &[
+            String::from("aspen2"),
+            String::from("--no-mantle-substituter"),
+        ],
+        |k| (k == "MANTLE_SUBSTITUTER_URL").then(|| String::from("http://127.0.0.1:8787")),
+    )
+    .map_err(|e| e.message)?;
+    let ParseOutcome::Args(disabled_args) = disabled else {
+        return Err(String::from("expected parsed DeployArgs"));
+    };
+    assert_eq!(disabled_args.mantle_substituter, None);
+
+    let sub = deploy_scripts::validate_mantle_substituter_url("http://127.0.0.1:8787/")
+        .map_err(|e| e.message)?;
+    let nix_cmd = deploy_scripts::build_nix_build_cmd("/repo", "aspen2", false, Some(&sub));
+    assert_eq!(
+        nix_cmd,
+        vec![
+            "nix",
+            "build",
+            "--no-link",
+            "--print-out-paths",
+            "--option",
+            "builders",
+            "",
+            "--option",
+            "extra-substituters",
+            "http://127.0.0.1:8787",
+            "--option",
+            "fallback",
+            "true",
+            "/repo#nixosConfigurations.aspen2.config.system.build.toplevel",
+        ]
+    );
+
+    let clan_cmd = deploy_scripts::build_clan_update_cmd(
+        "/repo",
+        "aspen2",
+        "clan",
+        false,
+        None,
+        false,
+        Some(&sub),
+    );
+    assert!(
+        clan_cmd
+            .windows(3)
+            .any(|w| w == ["--option", "extra-substituters", "http://127.0.0.1:8787"])
+    );
+    assert!(
+        clan_cmd
+            .windows(3)
+            .any(|w| w == ["--option", "fallback", "true"])
+    );
+    Ok(())
+}
+
+#[test]
+fn test_dry_run_wires_mantle_substituter_and_rejects_non_loopback() -> Result<(), String> {
+    let tmp = TempDir::new("mantle-sub-dry-run")?;
+    let repo = make_temp_git_repo(&tmp, "main", false)?;
+    let mut runner = DefaultRunner;
+    let denv = make_env(&no_which);
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let rc = run_with_env(
+        &[
+            String::from("aspen2"),
+            String::from("--repo"),
+            repo.clone(),
+            String::from("--backend"),
+            String::from("raw"),
+            String::from("--mantle-substituter"),
+            String::from("http://127.0.0.1:8787"),
+            String::from("--dry-run"),
+            String::from("--no-claim"),
+        ],
+        &mut runner,
+        &mut out,
+        &mut err,
+        &denv,
+    );
+    assert_eq!(rc, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    let stdout = String::from_utf8_lossy(&out);
+    assert!(
+        stdout.contains("extra-substituters") && stdout.contains("http://127.0.0.1:8787"),
+        "expected dry-run plan to show loopback mantle substituter, got:\n{stdout}"
+    );
+
+    let mut bad_out = Vec::new();
+    let mut bad_err = Vec::new();
+    let bad_rc = run_with_env(
+        &[
+            String::from("aspen2"),
+            String::from("--repo"),
+            repo,
+            String::from("--mantle-substituter=http://evil.example:8787"),
+            String::from("--dry-run"),
+            String::from("--no-claim"),
+        ],
+        &mut runner,
+        &mut bad_out,
+        &mut bad_err,
+        &denv,
+    );
+    assert_eq!(bad_rc, 2);
+    assert!(
+        String::from_utf8_lossy(&bad_err).contains("must be a loopback HTTP URL"),
+        "expected loopback rejection error, got: {}",
+        String::from_utf8_lossy(&bad_err)
+    );
     Ok(())
 }

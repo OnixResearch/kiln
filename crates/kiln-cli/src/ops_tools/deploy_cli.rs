@@ -111,6 +111,7 @@ pub struct DeployArgs {
     pub raft_rolling: bool,
     pub raft_hosts: Option<String>,
     pub slo_url: Option<String>,
+    pub mantle_substituter: Option<String>,
     pub allow_session_restart: bool,
     pub rollback_timer_secs: u64,
 }
@@ -153,6 +154,9 @@ Options:
   --raft-rolling              Raft-aware rolling deploy: followers-first, leader-last with quorum gates
   --raft-hosts CSV            Comma-separated target hosts for --raft-rolling (defaults to all voters)
   --slo-url URL               Optional HTTP(S) URL checked for HTTP 200 during SLO gate
+  --mantle-substituter URL    Loopback Mantle/Aspen binary-cache URL (http://127.0.0.1:<port>)
+                              passed to nix build via --option extra-substituters (env: MANTLE_SUBSTITUTER_URL)
+  --no-mantle-substituter     Disable MANTLE_SUBSTITUTER_URL for this deploy
   --allow-session-restart     Override pre-switch suicide lint for session/transport units
   --rollback-timer-secs N     Dead-man rollback timer seconds on target (0 disables, 10..=3600, default 180)
 ";
@@ -192,6 +196,9 @@ where
     let default_receipt_dir = get_env("KILN_DEPLOY_RECEIPT_DIR")
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| String::from(DEFAULT_RECEIPT_DIR));
+    let default_mantle_substituter = get_env("MANTLE_SUBSTITUTER_URL")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
     let default_rollback_timer_secs = match get_env("ONIX_DEPLOY_ROLLBACK_SECS") {
         Some(raw) if !raw.trim().is_empty() => raw.trim().parse::<u64>().map_err(|_| {
             DeployError::new(format!("invalid ONIX_DEPLOY_ROLLBACK_SECS: {raw:?}"), 2)
@@ -231,6 +238,7 @@ where
         raft_rolling: false,
         raft_hosts: None,
         slo_url: None,
+        mantle_substituter: default_mantle_substituter,
         allow_session_restart: false,
         rollback_timer_secs: default_rollback_timer_secs,
     };
@@ -314,6 +322,10 @@ where
                 args.allow_session_restart = true;
                 idx = idx.saturating_add(1);
             }
+            "--no-mantle-substituter" => {
+                args.mantle_substituter = None;
+                idx = idx.saturating_add(1);
+            }
             "--repo" => {
                 args.repo = next_val(arg, idx)?;
                 idx = idx.saturating_add(2);
@@ -376,6 +388,10 @@ where
                 args.slo_url = Some(next_val(arg, idx)?);
                 idx = idx.saturating_add(2);
             }
+            "--mantle-substituter" => {
+                args.mantle_substituter = Some(next_val(arg, idx)?);
+                idx = idx.saturating_add(2);
+            }
             "--rollback-timer-secs" => {
                 let raw_val = next_val(arg, idx)?;
                 args.rollback_timer_secs = raw_val.parse::<u64>().map_err(|_| {
@@ -415,6 +431,7 @@ where
                         "--fleet-hosts" => args.fleet_hosts = Some(val.to_owned()),
                         "--raft-hosts" => args.raft_hosts = Some(val.to_owned()),
                         "--slo-url" => args.slo_url = Some(val.to_owned()),
+                        "--mantle-substituter" => args.mantle_substituter = Some(val.to_owned()),
                         "--rollback-timer-secs" => {
                             args.rollback_timer_secs = val.parse::<u64>().map_err(|_| {
                                 DeployError::new(

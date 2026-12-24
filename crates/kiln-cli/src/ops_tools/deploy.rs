@@ -36,7 +36,8 @@ use super::deploy_scripts::{
     parse_gen_and_failed_units, parse_raft_cluster_snapshot, parse_switch_warning_failed_units,
     plan_raft_rolling_deploy, resolve_fleet_canary_targets, resolve_raft_target_hosts,
     rollback_unit_name, ssh_destination, validate_host, validate_lease_minutes,
-    validate_rollback_timer_secs, validate_session, validate_slo_url, write_deploy_receipt,
+    validate_mantle_substituter_url, validate_rollback_timer_secs, validate_session,
+    validate_slo_url, write_deploy_receipt,
 };
 
 fn emit_osc(err: &mut dyn Write, enabled: bool, state: &str, msg: &str) {
@@ -307,6 +308,12 @@ fn build_single_host_forwarded_argv(
         step_argv.push(String::from("--slo-url"));
         step_argv.push(url.clone());
     }
+    if let Some(ref url) = args.mantle_substituter {
+        step_argv.push(String::from("--mantle-substituter"));
+        step_argv.push(url.clone());
+    } else {
+        step_argv.push(String::from("--no-mantle-substituter"));
+    }
     if args.allow_session_restart {
         step_argv.push(String::from("--allow-session-restart"));
     }
@@ -361,6 +368,9 @@ fn execute_raft_rolling(
         }
         if let Some(u) = args.slo_url.as_deref() {
             let _ = validate_slo_url(u)?;
+        }
+        if let Some(u) = args.mantle_substituter.as_deref() {
+            let _ = validate_mantle_substituter_url(u)?;
         }
         let targets = resolve_raft_target_hosts(&args.host, args.raft_hosts.as_deref())?;
         Ok((s, l, rts, targets))
@@ -600,46 +610,57 @@ pub fn run_with_env(
         return execute_raft_rolling(&args, osc_enabled, runner, out, err, denv);
     }
 
-    let (host, session, lease_minutes, rollback_timer_secs, slo_url, fleet_canary_targets) =
-        match (|| {
-            let h = validate_host(&args.host)?;
-            let s = validate_session(&args.session)?;
-            let l = validate_lease_minutes(args.lease_minutes)?;
-            let rts = validate_rollback_timer_secs(args.rollback_timer_secs)?;
-            if args.require_fence && args.no_claim {
-                return Err(DeployError::new(
-                    "--require-fence cannot be combined with --no-claim",
-                    2,
-                ));
-            }
-            if args.microvm_gate && args.microvm_gate_cmd.is_some() {
-                return Err(DeployError::new(
-                    "--microvm-gate cannot be combined with --microvm-gate-cmd",
-                    2,
-                ));
-            }
-            let slo = match args.slo_url.as_deref() {
-                Some(u) => Some(validate_slo_url(u)?),
-                None => None,
-            };
-            if let Some(ref tmpl) = args.microvm_gate_cmd {
-                build_microvm_gate_cmd(tmpl, &h, None)?;
-            }
-            let targets = if args.fleet_canary {
-                resolve_fleet_canary_targets(&h, args.fleet_hosts.as_deref())?
-            } else {
-                Vec::new()
-            };
-            Ok((h, s, l, rts, slo, targets))
-        })() {
-            Ok(v) => v,
-            Err(exc) => {
-                let _ = writeln!(err, "ERROR: {exc}");
-                let _ = err.flush();
-                emit_osc(err, osc_enabled, "error", &exc.message);
-                return exc.exit_code;
-            }
+    let (
+        host,
+        session,
+        lease_minutes,
+        rollback_timer_secs,
+        slo_url,
+        mantle_substituter,
+        fleet_canary_targets,
+    ) = match (|| {
+        let h = validate_host(&args.host)?;
+        let s = validate_session(&args.session)?;
+        let l = validate_lease_minutes(args.lease_minutes)?;
+        let rts = validate_rollback_timer_secs(args.rollback_timer_secs)?;
+        if args.require_fence && args.no_claim {
+            return Err(DeployError::new(
+                "--require-fence cannot be combined with --no-claim",
+                2,
+            ));
+        }
+        if args.microvm_gate && args.microvm_gate_cmd.is_some() {
+            return Err(DeployError::new(
+                "--microvm-gate cannot be combined with --microvm-gate-cmd",
+                2,
+            ));
+        }
+        let slo = match args.slo_url.as_deref() {
+            Some(u) => Some(validate_slo_url(u)?),
+            None => None,
         };
+        let mantle_sub = match args.mantle_substituter.as_deref() {
+            Some(u) => Some(validate_mantle_substituter_url(u)?),
+            None => None,
+        };
+        if let Some(ref tmpl) = args.microvm_gate_cmd {
+            build_microvm_gate_cmd(tmpl, &h, None)?;
+        }
+        let targets = if args.fleet_canary {
+            resolve_fleet_canary_targets(&h, args.fleet_hosts.as_deref())?
+        } else {
+            Vec::new()
+        };
+        Ok((h, s, l, rts, slo, mantle_sub, targets))
+    })() {
+        Ok(v) => v,
+        Err(exc) => {
+            let _ = writeln!(err, "ERROR: {exc}");
+            let _ = err.flush();
+            emit_osc(err, osc_enabled, "error", &exc.message);
+            return exc.exit_code;
+        }
+    };
 
     let (mut ssh_dest, mut is_local) =
         ssh_destination(&host, &denv.local_hostname, Some(&args.repo));
@@ -772,7 +793,12 @@ pub fn run_with_env(
         kiln_resolved = Some(kpath);
     }
 
-    let build_cmd = build_nix_build_cmd(&args.repo, &host, args.remote_builders);
+    let build_cmd = build_nix_build_cmd(
+        &args.repo,
+        &host,
+        args.remote_builders,
+        mantle_substituter.as_ref(),
+    );
     let clan_target_host = explicit_ssh_target.as_deref().or(if is_local {
         Some("root@localhost")
     } else {
@@ -786,6 +812,7 @@ pub fn run_with_env(
             args.remote_builders,
             clan_target_host,
             is_local,
+            mantle_substituter.as_ref(),
         ))
     } else {
         None
@@ -1018,6 +1045,12 @@ pub fn run_with_env(
             if let Some(ref gate_cmd) = args.microvm_gate_cmd {
                 sec_argv.push(String::from("--microvm-gate-cmd"));
                 sec_argv.push(gate_cmd.clone());
+            }
+            if let Some(ref url) = args.mantle_substituter {
+                sec_argv.push(String::from("--mantle-substituter"));
+                sec_argv.push(url.clone());
+            } else {
+                sec_argv.push(String::from("--no-mantle-substituter"));
             }
             if args.allow_session_restart {
                 sec_argv.push(String::from("--allow-session-restart"));

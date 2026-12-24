@@ -288,6 +288,73 @@ pub fn validate_slo_url(url: &str) -> Result<String, DeployError> {
     Ok(clean.to_owned())
 }
 
+/// Sealed capability witness proving a Mantle/Aspen binary-cache substituter URL
+/// strictly targets a local loopback `http://(127.0.0.1|localhost|[::1]):<port>` daemon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopbackSubstituterUrl {
+    url: String,
+}
+
+impl LoopbackSubstituterUrl {
+    /// Return the canonicalized loopback substituter URL (`http://<host>:<port>`).
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.url
+    }
+}
+
+/// Validate and canonicalize `--mantle-substituter` / `MANTLE_SUBSTITUTER_URL`.
+///
+/// Fail-closed: only plain HTTP loopback endpoints (`127.0.0.1`, `localhost`, or `[::1]`)
+/// with an explicit non-zero port (`1..=65535`) and no userinfo, path, query, or fragment
+/// are accepted.
+pub fn validate_mantle_substituter_url(raw: &str) -> Result<LoopbackSubstituterUrl, DeployError> {
+    let err = || {
+        DeployError::new(
+            format!(
+                "invalid --mantle-substituter {raw:?}: must be a loopback HTTP URL (http://127.0.0.1:<port>, http://localhost:<port>, or http://[::1]:<port>)"
+            ),
+            2,
+        )
+    };
+    let clean = raw.trim();
+    if clean.is_empty()
+        || clean
+            .chars()
+            .any(|c| c.is_whitespace() || is_control_char(c))
+    {
+        return Err(err());
+    }
+    let rest = clean.strip_prefix("http://").ok_or_else(err)?;
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+    {
+        return Err(err());
+    }
+    let (host, port_str) = if let Some(after_bracket) = authority.strip_prefix("[::1]:") {
+        ("[::1]", after_bracket)
+    } else if let Some(after_v4) = authority.strip_prefix("127.0.0.1:") {
+        ("127.0.0.1", after_v4)
+    } else if let Some(after_local) = authority.strip_prefix("localhost:") {
+        ("localhost", after_local)
+    } else {
+        return Err(err());
+    };
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(err());
+    }
+    let port = port_str.parse::<u16>().map_err(|_| err())?;
+    if port == 0 {
+        return Err(err());
+    }
+    Ok(LoopbackSubstituterUrl {
+        url: format!("http://{host}:{port}"),
+    })
+}
+
 #[must_use]
 pub fn is_local_host(host: &str, local_hostname: &str) -> bool {
     let current = local_hostname.trim();
@@ -389,6 +456,7 @@ pub fn build_clan_update_cmd(
     remote_builders: bool,
     target_host: Option<&str>,
     local_build_host: bool,
+    mantle_substituter: Option<&LoopbackSubstituterUrl>,
 ) -> Vec<String> {
     let mut cmd = vec![
         clan_bin.to_owned(),
@@ -404,6 +472,14 @@ pub fn build_clan_update_cmd(
         cmd.push(String::from("--option"));
         cmd.push(String::from("builders"));
         cmd.push(String::new());
+    }
+    if let Some(sub) = mantle_substituter {
+        cmd.push(String::from("--option"));
+        cmd.push(String::from("extra-substituters"));
+        cmd.push(sub.as_str().to_owned());
+        cmd.push(String::from("--option"));
+        cmd.push(String::from("fallback"));
+        cmd.push(String::from("true"));
     }
     if let Some(target) = target_host {
         cmd.push(String::from("--target-host"));
@@ -460,7 +536,12 @@ pub fn build_ssh_command(ssh_dest: &str) -> Vec<String> {
 }
 
 #[must_use]
-pub fn build_nix_build_cmd(repo: &str, host: &str, remote_builders: bool) -> Vec<String> {
+pub fn build_nix_build_cmd(
+    repo: &str,
+    host: &str,
+    remote_builders: bool,
+    mantle_substituter: Option<&LoopbackSubstituterUrl>,
+) -> Vec<String> {
     let mut cmd = vec![
         String::from("nix"),
         String::from("build"),
@@ -471,6 +552,14 @@ pub fn build_nix_build_cmd(repo: &str, host: &str, remote_builders: bool) -> Vec
         cmd.push(String::from("--option"));
         cmd.push(String::from("builders"));
         cmd.push(String::new());
+    }
+    if let Some(sub) = mantle_substituter {
+        cmd.push(String::from("--option"));
+        cmd.push(String::from("extra-substituters"));
+        cmd.push(sub.as_str().to_owned());
+        cmd.push(String::from("--option"));
+        cmd.push(String::from("fallback"));
+        cmd.push(String::from("true"));
     }
     cmd.push(format!(
         "{repo}#nixosConfigurations.{host}.config.system.build.toplevel"
@@ -1225,9 +1314,7 @@ pub fn parse_systemd_exec_start_path(raw: &str) -> Option<String> {
         if let Some(after_brace) = trimmed.strip_prefix('{') {
             let after_ws = after_brace.trim_start();
             if let Some(after_path) = after_ws.strip_prefix("path=") {
-                let end = after_path
-                    .find([';', '}'])
-                    .unwrap_or(after_path.len());
+                let end = after_path.find([';', '}']).unwrap_or(after_path.len());
                 let raw_val = after_path.get(..end).unwrap_or("").trim();
                 let val = strip_matching_quotes(raw_val).trim();
                 if !val.is_empty() {
@@ -1245,8 +1332,7 @@ pub fn parse_systemd_exec_start_path(raw: &str) -> Option<String> {
             } else {
                 after_prefix.split_whitespace().next().unwrap_or("")
             };
-            let cleaned = strip_matching_quotes(tok)
-                .trim_start_matches(['@', ':', '+', '!', '-']);
+            let cleaned = strip_matching_quotes(tok).trim_start_matches(['@', ':', '+', '!', '-']);
             if !cleaned.is_empty() {
                 found = Some(cleaned.to_owned());
             }
@@ -1799,9 +1885,7 @@ pub fn resolve_raft_target_hosts(
     let mut seen = BTreeSet::new();
     let mut targets = Vec::new();
     let trimmed_primary = primary_host.trim();
-    if !trimmed_primary.is_empty()
-        && !matches!(trimmed_primary, "all" | "cluster" | "raft")
-    {
+    if !trimmed_primary.is_empty() && !matches!(trimmed_primary, "all" | "cluster" | "raft") {
         let validated = validate_host(trimmed_primary)?;
         if seen.insert(validated.clone()) {
             targets.push(validated);
@@ -2022,7 +2106,10 @@ pub fn parse_raft_cluster_snapshot(
             merge_host_health(
                 &mut per_host_health,
                 name.to_owned(),
-                RaftHostHealth { healthy: ok, detail },
+                RaftHostHealth {
+                    healthy: ok,
+                    detail,
+                },
             );
         }
     }
@@ -2304,7 +2391,10 @@ pub fn format_raft_rolling_dry_run_plan(
             "quorum-gate: GET {}/v1/health + /v1/machines (has_quorum=true, all voters healthy)",
             claims_url.trim_end_matches('/')
         ),
-        format!("order (followers-first, leader-last): {}", order_csv.join(" -> ")),
+        format!(
+            "order (followers-first, leader-last): {}",
+            order_csv.join(" -> ")
+        ),
     ];
     for (idx, step) in plan.steps.iter().enumerate() {
         let num = idx.saturating_add(1);
@@ -2682,7 +2772,10 @@ pub fn format_dry_run_plan(input: &DryRunPlanInput<'_>) -> String {
         lines.push(format!("{step_num}. smoke: skipped (--skip-smoke)"));
     } else {
         lines.push(format!("{step_num}. smoke via {ssh_cmd_str}:"));
-        for sline in build_smoke_script(input.host, &[], false, true).trim().lines() {
+        for sline in build_smoke_script(input.host, &[], false, true)
+            .trim()
+            .lines()
+        {
             lines.push(format!("   {sline}"));
         }
         step_num = step_num.saturating_add(1);
