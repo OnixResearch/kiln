@@ -3071,3 +3071,358 @@ fn test_dry_run_wires_mantle_substituter_and_rejects_non_loopback() -> Result<()
     );
     Ok(())
 }
+
+fn commit_repo_file(repo: &str, rel_path: &str, contents: &str) -> Result<PathBuf, String> {
+    let full = Path::new(repo).join(rel_path);
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    fs::write(&full, contents).map_err(|e| format!("write {rel_path}: {e}"))?;
+    let add = Command::new("git")
+        .args(["-C", repo, "add", rel_path])
+        .output()
+        .map_err(|e| format!("git add {rel_path}: {e}"))?;
+    if !add.status.success() {
+        return Err(format!(
+            "git add {rel_path} failed: {}",
+            String::from_utf8_lossy(&add.stderr)
+        ));
+    }
+    let commit = Command::new("git")
+        .args(["-C", repo, "commit", "-m", &format!("add {rel_path}")])
+        .output()
+        .map_err(|e| format!("git commit {rel_path}: {e}"))?;
+    if !commit.status.success() {
+        return Err(format!(
+            "git commit {rel_path} failed: {}",
+            String::from_utf8_lossy(&commit.stderr)
+        ));
+    }
+    Ok(full)
+}
+
+#[test]
+fn auto_backend_selects_onix_first_when_converged_catalog_and_onix_present_even_with_clan()
+-> Result<(), String> {
+    let td = TempDir::new("auto-onix-first")?;
+    let repo = make_temp_git_repo(&td.0, "main", false)?;
+    let inv = add_onixos_inventory(&repo)?;
+    let inv_str = inv.to_string_lossy().into_owned();
+    let _catalog = commit_repo_file(
+        &repo,
+        "onixos/host/aspen2-catalog.lock.ncl",
+        "{ schema_version = 1, system = 'X86_64Linux, packages = {} }\n",
+    )?;
+
+    assert!(deploy_scripts::has_onixos_host_catalog(&repo, "aspen2"));
+    assert!(deploy_scripts::has_converged_onixos_host(&repo, "aspen2"));
+    assert!(!deploy_scripts::has_onixos_host_catalog(&repo, "../escape"));
+
+    // Both `onix` AND `clan` are on PATH: Mantle OnixOS-first must pick `onix`.
+    let which_both = |bin: &str| match bin {
+        "onix" => Some(PathBuf::from("/opt/mantle/bin/onix")),
+        "clan" => Some(PathBuf::from("/usr/bin/clan")),
+        _ => None,
+    };
+    let denv = make_env(&which_both);
+    let mut runner = FakeRunner::new();
+
+    // 1. Dry-run with implicit `--backend auto` selects `onix` over `clan`.
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let rc = run_with_env(
+        &[
+            String::from("aspen2"),
+            String::from("--repo"),
+            repo.clone(),
+            String::from("--dry-run"),
+        ],
+        &mut runner,
+        &mut out,
+        &mut err,
+        &denv,
+    );
+    assert_eq!(rc, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    let plan = String::from_utf8_lossy(&out);
+    assert!(
+        plan.contains("DRY-RUN DEPLOY PLAN for host=aspen2 (backend=onix)"),
+        "expected backend=onix in dry-run plan, got:\n{plan}"
+    );
+    assert!(
+        plan.contains(&format!(
+            "onix deploy (build + transfer + activate): /opt/mantle/bin/onix deploy --inventory {inv_str} -y aspen2"
+        )),
+        "expected onix deploy command in plan, got:\n{plan}"
+    );
+    assert!(!plan.contains("clan deploy"));
+
+    // 2. Live execution with `--backend auto` runs `onix deploy` and zero `nix`/`clan` commands.
+    let receipt_dir = td.0.join("receipts");
+    let srv = MockKilnServer::start(MockKilnState::new())?;
+    let mut live_runner = FakeRunner::new();
+    live_runner.prev_gen = String::from("/var/lib/onixos/generations/99");
+    let mut live_out = Vec::new();
+    let mut live_err = Vec::new();
+    let live_rc = run_with_env(
+        &[
+            String::from("aspen2"),
+            String::from("--repo"),
+            repo,
+            String::from("--backend"),
+            String::from("auto"),
+            String::from("--claims-url"),
+            srv.url.clone(),
+            String::from("--receipt-dir"),
+            receipt_dir.to_string_lossy().into_owned(),
+        ],
+        &mut live_runner,
+        &mut live_out,
+        &mut live_err,
+        &denv,
+    );
+    assert_eq!(live_rc, 0, "stderr: {}", String::from_utf8_lossy(&live_err));
+    assert!(
+        live_runner.calls.iter().any(|(cmd, _)| {
+            cmd == &[
+                String::from("/opt/mantle/bin/onix"),
+                String::from("deploy"),
+                String::from("--inventory"),
+                inv_str.clone(),
+                String::from("-y"),
+                String::from("aspen2"),
+            ]
+        }),
+        "expected live --backend auto to invoke onix deploy: {:?}",
+        live_runner.calls
+    );
+    assert!(
+        !live_runner.calls.iter().any(|(cmd, _)| {
+            matches!(
+                cmd.first().map(String::as_str),
+                Some("nix" | "clan" | "/usr/bin/clan")
+            )
+        }),
+        "converged OnixOS auto-deploy must not run nix or clan"
+    );
+    Ok(())
+}
+
+#[test]
+fn auto_backend_falls_back_to_clan_or_raw_without_catalog_or_when_nixos_pinned()
+-> Result<(), String> {
+    let td = TempDir::new("auto-fallback")?;
+    let repo = make_temp_git_repo(&td.0, "main", false)?;
+    let _inv = add_onixos_inventory(&repo)?;
+    let mut runner = FakeRunner::new();
+
+    let which_both = |bin: &str| match bin {
+        "onix" => Some(PathBuf::from("/opt/mantle/bin/onix")),
+        "clan" => Some(PathBuf::from("/usr/bin/clan")),
+        _ => None,
+    };
+    let which_onix_only =
+        |bin: &str| (bin == "onix").then(|| PathBuf::from("/opt/mantle/bin/onix"));
+
+    // 1. No catalog lock for aspen3 -> falls back to `clan` when `clan` is on PATH.
+    assert!(!deploy_scripts::has_converged_onixos_host(&repo, "aspen3"));
+    let denv_both = make_env(&which_both);
+    let mut out1 = Vec::new();
+    let mut err1 = Vec::new();
+    let rc1 = run_with_env(
+        &[
+            String::from("aspen3"),
+            String::from("--repo"),
+            repo.clone(),
+            String::from("--dry-run"),
+        ],
+        &mut runner,
+        &mut out1,
+        &mut err1,
+        &denv_both,
+    );
+    assert_eq!(rc1, 0, "stderr: {}", String::from_utf8_lossy(&err1));
+    assert!(
+        String::from_utf8_lossy(&out1)
+            .contains("DRY-RUN DEPLOY PLAN for host=aspen3 (backend=clan)")
+    );
+
+    // 2. No catalog lock AND no `clan` -> falls back to `raw`.
+    let denv_onix_only = make_env(&which_onix_only);
+    let mut out2 = Vec::new();
+    let mut err2 = Vec::new();
+    let rc2 = run_with_env(
+        &[
+            String::from("aspen3"),
+            String::from("--repo"),
+            repo.clone(),
+            String::from("--dry-run"),
+        ],
+        &mut runner,
+        &mut out2,
+        &mut err2,
+        &denv_onix_only,
+    );
+    assert_eq!(rc2, 0, "stderr: {}", String::from_utf8_lossy(&err2));
+    assert!(
+        String::from_utf8_lossy(&out2)
+            .contains("DRY-RUN DEPLOY PLAN for host=aspen3 (backend=raw)")
+    );
+
+    // 3. `britton-desktop` with a catalog lock stays NixOS under `--backend auto` until converged marker exists.
+    let _bd_cat = commit_repo_file(
+        &repo,
+        "onixos/host/britton-desktop-catalog.lock.ncl",
+        "{ schema_version = 1, system = 'X86_64Linux, packages = {} }\n",
+    )?;
+    assert!(deploy_scripts::has_onixos_host_catalog(
+        &repo,
+        "britton-desktop"
+    ));
+    assert!(!deploy_scripts::has_converged_onixos_host(
+        &repo,
+        "britton-desktop"
+    ));
+    let mut out3 = Vec::new();
+    let mut err3 = Vec::new();
+    let rc3 = run_with_env(
+        &[
+            String::from("britton-desktop"),
+            String::from("--repo"),
+            repo.clone(),
+            String::from("--dry-run"),
+        ],
+        &mut runner,
+        &mut out3,
+        &mut err3,
+        &denv_both,
+    );
+    assert_eq!(rc3, 0, "stderr: {}", String::from_utf8_lossy(&err3));
+    assert!(
+        String::from_utf8_lossy(&out3)
+            .contains("DRY-RUN DEPLOY PLAN for host=britton-desktop (backend=clan)")
+    );
+
+    // 4. Adding `britton-desktop.onixos-converged` promotes `britton-desktop` to `onix` under `--backend auto`.
+    let _bd_conv = commit_repo_file(&repo, "onixos/host/britton-desktop.onixos-converged", "1\n")?;
+    assert!(deploy_scripts::has_converged_onixos_host(
+        &repo,
+        "britton-desktop"
+    ));
+    let mut out4 = Vec::new();
+    let mut err4 = Vec::new();
+    let rc4 = run_with_env(
+        &[
+            String::from("britton-desktop"),
+            String::from("--repo"),
+            repo.clone(),
+            String::from("--dry-run"),
+        ],
+        &mut runner,
+        &mut out4,
+        &mut err4,
+        &denv_both,
+    );
+    assert_eq!(rc4, 0, "stderr: {}", String::from_utf8_lossy(&err4));
+    assert!(
+        String::from_utf8_lossy(&out4)
+            .contains("DRY-RUN DEPLOY PLAN for host=britton-desktop (backend=onix)")
+    );
+
+    // 5. Explicit `<host>.nixos-pin` guard overrides catalog lock and forces NixOS fallback.
+    let _a2_cat = commit_repo_file(
+        &repo,
+        "onixos/host/aspen2-catalog.lock.ncl",
+        "{ schema_version = 1, system = 'X86_64Linux, packages = {} }\n",
+    )?;
+    let _a2_pin = commit_repo_file(&repo, "onixos/host/aspen2.nixos-pin", "pinned\n")?;
+    assert!(!deploy_scripts::has_converged_onixos_host(&repo, "aspen2"));
+    let mut out5 = Vec::new();
+    let mut err5 = Vec::new();
+    let rc5 = run_with_env(
+        &[
+            String::from("aspen2"),
+            String::from("--repo"),
+            repo,
+            String::from("--dry-run"),
+        ],
+        &mut runner,
+        &mut out5,
+        &mut err5,
+        &denv_both,
+    );
+    assert_eq!(rc5, 0, "stderr: {}", String::from_utf8_lossy(&err5));
+    assert!(
+        String::from_utf8_lossy(&out5)
+            .contains("DRY-RUN DEPLOY PLAN for host=aspen2 (backend=clan)")
+    );
+    Ok(())
+}
+
+#[test]
+fn explicit_raw_and_clan_backend_overrides_still_work_for_converged_onixos_host()
+-> Result<(), String> {
+    let td = TempDir::new("explicit-overrides")?;
+    let repo = make_temp_git_repo(&td.0, "main", false)?;
+    let _inv = add_onixos_inventory(&repo)?;
+    let _cat = commit_repo_file(
+        &repo,
+        "onixos/host/aspen2-catalog.lock.ncl",
+        "{ schema_version = 1, system = 'X86_64Linux, packages = {} }\n",
+    )?;
+    assert!(deploy_scripts::has_converged_onixos_host(&repo, "aspen2"));
+
+    let which_both = |bin: &str| match bin {
+        "onix" => Some(PathBuf::from("/opt/mantle/bin/onix")),
+        "clan" => Some(PathBuf::from("/usr/bin/clan")),
+        _ => None,
+    };
+    let denv = make_env(&which_both);
+    let mut runner = FakeRunner::new();
+
+    // Explicit `--backend raw` overrides OnixOS-first auto-selection.
+    let mut out_raw = Vec::new();
+    let mut err_raw = Vec::new();
+    let rc_raw = run_with_env(
+        &[
+            String::from("aspen2"),
+            String::from("--repo"),
+            repo.clone(),
+            String::from("--backend"),
+            String::from("raw"),
+            String::from("--dry-run"),
+        ],
+        &mut runner,
+        &mut out_raw,
+        &mut err_raw,
+        &denv,
+    );
+    assert_eq!(rc_raw, 0, "stderr: {}", String::from_utf8_lossy(&err_raw));
+    assert!(
+        String::from_utf8_lossy(&out_raw)
+            .contains("DRY-RUN DEPLOY PLAN for host=aspen2 (backend=raw)")
+    );
+
+    // Explicit `--backend clan` overrides OnixOS-first auto-selection.
+    let mut out_clan = Vec::new();
+    let mut err_clan = Vec::new();
+    let rc_clan = run_with_env(
+        &[
+            String::from("aspen2"),
+            String::from("--repo"),
+            repo,
+            String::from("--backend"),
+            String::from("clan"),
+            String::from("--dry-run"),
+        ],
+        &mut runner,
+        &mut out_clan,
+        &mut err_clan,
+        &denv,
+    );
+    assert_eq!(rc_clan, 0, "stderr: {}", String::from_utf8_lossy(&err_clan));
+    assert!(
+        String::from_utf8_lossy(&out_clan)
+            .contains("DRY-RUN DEPLOY PLAN for host=aspen2 (backend=clan)")
+    );
+    Ok(())
+}

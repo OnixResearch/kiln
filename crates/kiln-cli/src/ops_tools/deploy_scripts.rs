@@ -492,10 +492,74 @@ pub fn build_clan_update_cmd(
     cmd
 }
 
+/// Hosts pinned to NixOS by default under `--backend auto` unless an explicit
+/// `<repo>/onixos/host/<host>.onixos-converged` marker exists.
+/// Explicit `--backend onix` always overrides this default.
+pub const DEFAULT_NIXOS_PINNED_HOSTS: &[&str] = &["britton-desktop"];
+
 /// Resolve the expected OnixOS inventory path (`<repo>/onixos/inventory.ncl`).
 #[must_use]
 pub fn onix_inventory_path(repo: &str) -> PathBuf {
     expand_tilde(repo).join("onixos").join("inventory.ncl")
+}
+
+/// Resolve the expected OnixOS host catalog lock path (`<repo>/onixos/host/<host>-catalog.lock.ncl`).
+#[must_use]
+pub fn onix_host_catalog_path(repo: &str, host: &str) -> PathBuf {
+    expand_tilde(repo)
+        .join("onixos")
+        .join("host")
+        .join(format!("{host}-catalog.lock.ncl"))
+}
+
+/// Resolve an explicit NixOS-pin guard path (`<repo>/onixos/host/<host>.nixos-pin`).
+#[must_use]
+pub fn onix_host_nixos_pin_path(repo: &str, host: &str) -> PathBuf {
+    expand_tilde(repo)
+        .join("onixos")
+        .join("host")
+        .join(format!("{host}.nixos-pin"))
+}
+
+/// Resolve an explicit OnixOS convergence marker path (`<repo>/onixos/host/<host>.onixos-converged`).
+#[must_use]
+pub fn onix_host_converged_marker_path(repo: &str, host: &str) -> PathBuf {
+    expand_tilde(repo)
+        .join("onixos")
+        .join("host")
+        .join(format!("{host}.onixos-converged"))
+}
+
+/// Return `true` when `<repo>/onixos/inventory.ncl` and
+/// `<repo>/onixos/host/<host>-catalog.lock.ncl` both exist for a valid host token.
+#[must_use]
+pub fn has_onixos_host_catalog(repo: &str, host: &str) -> bool {
+    validate_host(host).is_ok()
+        && onix_inventory_path(repo).is_file()
+        && onix_host_catalog_path(repo, host).is_file()
+}
+
+/// Return `true` when `host` is eligible for Mantle OnixOS-first auto-selection under
+/// `--backend auto`.
+///
+/// Requires `has_onixos_host_catalog(repo, host)` and no explicit
+/// `<repo>/onixos/host/<host>.nixos-pin` guard. Hosts in `DEFAULT_NIXOS_PINNED_HOSTS`
+/// remain NixOS under `--backend auto` unless `<repo>/onixos/host/<host>.onixos-converged`
+/// is present.
+#[must_use]
+pub fn has_converged_onixos_host(repo: &str, host: &str) -> bool {
+    if !has_onixos_host_catalog(repo, host) {
+        return false;
+    }
+    if onix_host_nixos_pin_path(repo, host).is_file() {
+        return false;
+    }
+    if DEFAULT_NIXOS_PINNED_HOSTS.contains(&host)
+        && !onix_host_converged_marker_path(repo, host).is_file()
+    {
+        return false;
+    }
+    true
 }
 
 /// Build the native Nix-free OnixOS deploy command:

@@ -142,7 +142,7 @@ Options:
   --session ID                Agent session identifier recorded on the Kiln claim
   --ssh-target DEST           Override SSH destination while keeping <host> identity
   --backend auto|clan|raw|onix
-                              Deploy backend (default: auto)
+                              Deploy backend (default: auto; OnixOS-first when converged, else clan/raw)
   --clan-bin PATH             Path or name of clan CLI binary
   --onix-bin PATH             Path or name of onix CLI binary (default: onix)
   --require-fence             Assert active Kiln claim with positive fence before switching

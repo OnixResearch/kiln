@@ -32,12 +32,12 @@ use super::deploy_scripts::{
     build_rollback_timer_arm_script, build_rollback_timer_disarm_script,
     build_session_restart_lint_script, build_smoke_script, build_ssh_command, build_switch_script,
     check_raft_rolling_step_gate, encode_osc7501, evaluate_switch_exit_4, format_dry_run_plan,
-    format_raft_rolling_dry_run_plan, make_deploy_id, onix_inventory_path,
-    parse_gen_and_failed_units, parse_raft_cluster_snapshot, parse_switch_warning_failed_units,
-    plan_raft_rolling_deploy, resolve_fleet_canary_targets, resolve_raft_target_hosts,
-    rollback_unit_name, ssh_destination, validate_host, validate_lease_minutes,
-    validate_mantle_substituter_url, validate_rollback_timer_secs, validate_session,
-    validate_slo_url, write_deploy_receipt,
+    format_raft_rolling_dry_run_plan, has_converged_onixos_host, make_deploy_id,
+    onix_inventory_path, parse_gen_and_failed_units, parse_raft_cluster_snapshot,
+    parse_switch_warning_failed_units, plan_raft_rolling_deploy, resolve_fleet_canary_targets,
+    resolve_raft_target_hosts, rollback_unit_name, ssh_destination, validate_host,
+    validate_lease_minutes, validate_mantle_substituter_url, validate_rollback_timer_secs,
+    validate_session, validate_slo_url, write_deploy_receipt,
 };
 
 fn emit_osc(err: &mut dyn Write, enabled: bool, state: &str, msg: &str) {
@@ -406,15 +406,6 @@ fn execute_raft_rolling(
         }
     };
 
-    let clan_resolved = (denv.which_fn)(&args.clan_bin);
-    let effective_backend = if args.backend == "onix" {
-        "onix"
-    } else if args.backend == "clan" || (args.backend == "auto" && clan_resolved.is_some()) {
-        "clan"
-    } else {
-        "raw"
-    };
-
     let initial_snapshot = match fetch_raft_cluster_snapshot(&args.claims_url) {
         Ok(s) => s,
         Err(exc) => {
@@ -433,6 +424,30 @@ fn execute_raft_rolling(
             emit_osc(err, osc_enabled, "error", &exc.message);
             return exc.exit_code;
         }
+    };
+
+    let clan_resolved = (denv.which_fn)(&args.clan_bin);
+    let onix_resolved = (denv.which_fn)(&args.onix_bin);
+    let effective_backend = if args.backend == "onix" {
+        "onix"
+    } else if args.backend == "clan" {
+        "clan"
+    } else if args.backend == "auto" {
+        if !plan.steps.is_empty()
+            && onix_resolved.is_some()
+            && plan
+                .steps
+                .iter()
+                .all(|s| has_converged_onixos_host(&args.repo, &s.host))
+        {
+            "onix"
+        } else if clan_resolved.is_some() {
+            "clan"
+        } else {
+            "raw"
+        }
+    } else {
+        "raw"
     };
 
     if plan.steps.len() > 1 && args.ssh_target.is_some() {
@@ -771,8 +786,18 @@ pub fn run_with_env(
             return 2;
         }
         "clan"
-    } else if args.backend == "auto" && clan_resolved.is_some() {
-        "clan"
+    } else if args.backend == "auto" {
+        if has_converged_onixos_host(&args.repo, &host)
+            && let Some(resolved) =
+                (denv.which_fn)(&args.onix_bin).map(|p| p.to_string_lossy().into_owned())
+        {
+            onix_resolved = Some(resolved);
+            "onix"
+        } else if clan_resolved.is_some() {
+            "clan"
+        } else {
+            "raw"
+        }
     } else {
         "raw"
     };
