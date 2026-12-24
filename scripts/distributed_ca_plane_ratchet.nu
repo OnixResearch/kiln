@@ -1,18 +1,19 @@
 #!/usr/bin/env nu
-# Pure-Nushell 11-Layer Distributed CA Store Plane Verification Ratchet for `OnixResearch/kiln`.
+# Pure-Nushell 12-Layer Distributed CA Store Plane Verification Ratchet for `OnixResearch/kiln`.
 #
-# Verifies all 11 items/layers of the Mantle / Aspen / OnixOS Distributed CA Store Plane:
-#   L1_store_overlay               - Distributed lazy store & unified host state overlay (`mantle ca-store` / `/mantle/store` / `ca-store-contracts.ncl`)
-#   L2_tree_snapshots              - Immutable CA `tree://<blake3>` source snapshots (`mantle tree`)
-#   L3_hyperstore                  - Unified fleet CA Hyperstore & 2-of-2 Ed25519 quorum promotion (`mantle hyperstore`)
-#   L4_merkle_receipts             - Parent-chained BLAKE3 Merkle receipt logs (`mantle receipt append/verify`)
-#   L5_ca_roots                    - Replicated 32-byte monotonic CA control-plane roots (`mantle root` + 7 canonical roots)
-#   L6_ucan_vault                  - Ed25519 UCAN capability tokens (`mantle ucan`), optional 401 unauth PUT gate (`--require-ucan`), + Aspen Vault / zero Clan `vars/`
-#   L7_app_silo_budget             - Compile-time `LegacySiloBudget` contract in `ca-store-contracts.ncl` + zero legacy stateful silos on `britton-mac-pro`
-#   L8_fleet_5host_convergence     - All 5 fleet host inventories (`aspen1`, `aspen2`, `aspen3`, `britton-mac-pro`, `britton-desktop`) zero Clan `vars/` + `mantle-ca-plane` wiring
-#   L9_unified_cas_blobs           - Zero split Mantle state dirs (`NoSplitMantleStateDirs`), `BoundedPeerTimeoutMs` (<= 2500ms), + live `mantle ca-store unify-blobs`
-#   L10_chunked_model_assets       - `CaModelAssets` contract, `scripts/vein_cas_sync.nu` validity, + live 5 MiB multi-chunk `put-large`/`verify-large`/`get-large` round-trip
-#   L11_lazy_store_and_mantle_exec - `SeededLazyStoreRoots` contract, `/etc/mantle-ca/lazy-store-roots.json`, `DEFAULT_DEST_STORE_DIR == "/mantle/store"`, + live `/mantle/store` & `/mantle/lazy-store` checks
+# Verifies all 12 items/layers of the Mantle / Aspen / OnixOS Distributed CA Store Plane:
+#   L1_store_overlay                     - Distributed lazy store & unified host state overlay (`mantle ca-store` / `/mantle/store` / `ca-store-contracts.ncl`)
+#   L2_tree_snapshots                    - Immutable CA `tree://<blake3>` source snapshots (`mantle tree`)
+#   L3_hyperstore                        - Unified fleet CA Hyperstore & 2-of-2 Ed25519 quorum promotion (`mantle hyperstore`)
+#   L4_merkle_receipts                   - Parent-chained BLAKE3 Merkle receipt logs (`mantle receipt append/verify`)
+#   L5_ca_roots                          - Replicated 32-byte monotonic CA control-plane roots (`mantle root` + 7 canonical roots)
+#   L6_ucan_vault                        - Ed25519 UCAN capability tokens (`mantle ucan`), optional 401 unauth PUT gate (`--require-ucan`), + Aspen Vault / zero Clan `vars/`
+#   L7_app_silo_budget                   - Compile-time `LegacySiloBudget` contract in `ca-store-contracts.ncl` + zero legacy stateful silos on `britton-mac-pro`
+#   L8_fleet_5host_convergence           - All 5 fleet host inventories (`aspen1`, `aspen2`, `aspen3`, `britton-mac-pro`, `britton-desktop`) zero Clan `vars/` + `mantle-ca-plane` wiring
+#   L9_unified_cas_blobs                 - Zero split Mantle state dirs (`NoSplitMantleStateDirs`), `BoundedPeerTimeoutMs` (<= 2500ms), Snix `blobs/b3/`+`chunks/b3/` unification, + live `mantle ca-store unify-blobs` (`zero_double_storage == true`)
+#   L10_chunked_model_assets             - `CaModelAssets` contract, `scripts/vein_cas_sync.nu` validity, + live 5 MiB multi-chunk `put-large`/`verify-large`/`get-large` round-trip
+#   L11_lazy_store_and_mantle_exec       - `SeededLazyStoreRoots` contract, `/etc/mantle-ca/lazy-store-roots.json`, `DEFAULT_DEST_STORE_DIR == "/mantle/store"`, + live `/mantle/store` & `/mantle/lazy-store` checks
+#   L12_host_visible_fuse_and_mantle_exec - Host-visible FUSE3 mount (`assert_host_visible_fuse_mount`/`validate_host_visible_fuse_mount`, `MountFlags = "shared"`, zero mount-ns isolation), `/etc/mantle-ca/exec-mantle.nu` daemon wiring, + live `/proc/mounts` & `/proc/[0-9]*/cmdline` verification
 #
 # Supports both offline/CI mode (default) and live CAS round-trip probe mode (`--live`).
 # Automatically exports `MANTLE_CAS_UCAN_TOKEN_FILE` when `--ucan-token-file` or `/run/mantle-ca/cas-put.ucan` is present.
@@ -25,8 +26,19 @@ const DEFAULT_UCAN_TOKEN_FILE = "/run/mantle-ca/cas-put.ucan"
 const DEFAULT_MANTLE_STORE_DIR = "/mantle/store"
 const DEFAULT_CAS_DIR = "/var/lib/kiln-mantle/cas"
 const DEFAULT_LAZY_MOUNT_DIR = "/mantle/lazy-store"
+const DEFAULT_EXEC_MANTLE_SCRIPT = "/etc/mantle-ca/exec-mantle.nu"
 const DEFAULT_SYSTEMD_CA_ENV_FILE = "/etc/systemd/environment.d/50-mantle-ca-plane.conf"
 const MAX_PEER_TIMEOUT_MS = 2500
+const FORBIDDEN_LAZY_MOUNT_NS_DIRECTIVES = [
+  "InaccessiblePaths"
+  "ProtectHome"
+  "ProtectSystem"
+  "PrivateTmp"
+  "PrivateMounts"
+  "ReadWritePaths"
+  "ReadOnlyPaths"
+  "BindPaths"
+]
 const BASELINE_CANONICAL_CA_ROOTS = [
   "receipt-chain-head"
   "lattice-store-root"
@@ -445,6 +457,8 @@ def inspect_ca_store_contracts [onix_core_dir: string, nickel: record]: nothing 
       has_seeded_lazy_store_roots: false
       has_no_split_mantle_state_dirs: false
       has_ca_model_assets: false
+      has_assert_host_visible_fuse_mount: false
+      has_validate_host_visible_fuse_mount: false
       missing_baseline_canonical_roots: []
       missing_canonical_roots: []
     }
@@ -475,6 +489,8 @@ def inspect_ca_store_contracts [onix_core_dir: string, nickel: record]: nothing 
   let has_seeded_lazy_store_roots = ($active_lines =~ '\bSeededLazyStoreRoots\b')
   let has_no_split_mantle_state_dirs = (($active_lines =~ '\bNoSplitMantleStateDirs\b') or ($active_lines =~ '\bassert_no_split_mantle_state_dirs\b'))
   let has_ca_model_assets = ($active_lines =~ '\bCaModelAssets\b')
+  let has_assert_host_visible_fuse_mount = ($active_lines =~ '\bassert_host_visible_fuse_mount\b')
+  let has_validate_host_visible_fuse_mount = ($active_lines =~ '\bvalidate_host_visible_fuse_mount\b')
 
   mut missing_baseline_roots = []
   for rn in $BASELINE_CANONICAL_CA_ROOTS {
@@ -501,6 +517,8 @@ def inspect_ca_store_contracts [onix_core_dir: string, nickel: record]: nothing 
     has_seeded_lazy_store_roots: $has_seeded_lazy_store_roots
     has_no_split_mantle_state_dirs: $has_no_split_mantle_state_dirs
     has_ca_model_assets: $has_ca_model_assets
+    has_assert_host_visible_fuse_mount: $has_assert_host_visible_fuse_mount
+    has_validate_host_visible_fuse_mount: $has_validate_host_visible_fuse_mount
     missing_baseline_canonical_roots: $missing_baseline_roots
     missing_canonical_roots: $missing_roots
   }
@@ -1693,10 +1711,48 @@ def inspect_systemd_peer_timeout [env_file: string]: nothing -> record {
   }
 }
 
+def inspect_mantle_snix_unify [mantle_repo_dir: string]: nothing -> record {
+  let rel = "crates/crunch-store/src/distributed_ca_store.rs"
+  if ($mantle_repo_dir | is-empty) or (not ($mantle_repo_dir | path exists)) {
+    return {
+      repo_present: false
+      path: $rel
+      has_is_snix_encoded_blob_rel_path: null
+      has_blobs_b3: null
+      has_chunks_b3: null
+      ok: null
+    }
+  }
+  let full = ($mantle_repo_dir | path join $rel)
+  if not ($full | path exists) {
+    return {
+      repo_present: true
+      path: $rel
+      has_is_snix_encoded_blob_rel_path: false
+      has_blobs_b3: false
+      has_chunks_b3: false
+      ok: false
+    }
+  }
+  let raw = (open --raw $full)
+  let has_fn = ($raw =~ '\bis_snix_encoded_blob_rel_path\b')
+  let has_blobs_b3 = ($raw | str contains '"blobs/b3/"')
+  let has_chunks_b3 = ($raw | str contains '"chunks/b3/"')
+  {
+    repo_present: true
+    path: $rel
+    has_is_snix_encoded_blob_rel_path: $has_fn
+    has_blobs_b3: $has_blobs_b3
+    has_chunks_b3: $has_chunks_b3
+    ok: ($has_fn and $has_blobs_b3 and $has_chunks_b3)
+  }
+}
+
 def check_l9_unified_cas_blobs [
   mantle: record
   cli: record
   onix_core_dir: string
+  mantle_repo_dir: string
   ca_contracts: record
   state_dir: string
   cas_dir: string
@@ -1773,8 +1829,18 @@ def check_l9_unified_cas_blobs [
     }
   }
 
+  let snix_unify = (inspect_mantle_snix_unify $mantle_repo_dir)
+  if $snix_unify.repo_present and ($snix_unify.ok != true) {
+    if $strict_contracts or $live {
+      $errors = ($errors | append $"mantle repo ($snix_unify.path) missing required Snix blob unification helper `is_snix_encoded_blob_rel_path` \(`blobs/b3/` & `chunks/b3/`\)")
+    } else {
+      $pending_items = ($pending_items | append "mantle-repo:is_snix_encoded_blob_rel_path")
+    }
+  }
+
   let env_check = (inspect_systemd_peer_timeout $DEFAULT_SYSTEMD_CA_ENV_FILE)
   mut unify_report: any = null
+  mut unify_zero_double_storage: any = null
   mut probe_mode = (if $live {
     "live_unify_blobs_and_bounded_timeout"
   } else if ($pending_items | is-empty) {
@@ -1800,6 +1866,11 @@ def check_l9_unified_cas_blobs [
             $errors = ($errors | append "mantle ca-store unify-blobs emitted non-JSON output")
           } else {
             $unify_report = $parsed
+            let zds = (($parsed.zero_double_storage? | default false) == true)
+            $unify_zero_double_storage = $zds
+            if not $zds {
+              $errors = ($errors | append $"mantle ca-store unify-blobs reported zero_double_storage=($parsed.zero_double_storage? | default 'null'), expected true")
+            }
           }
         }
       }
@@ -1826,6 +1897,7 @@ def check_l9_unified_cas_blobs [
     mode: $probe_mode
     cli_subcommand_available: $has_unify_cli
     onix_core_dir: $onix_core_dir
+    mantle_repo_dir: (if ($mantle_repo_dir | is-empty) { null } else { $mantle_repo_dir })
     strict_contracts: $strict_contracts
     forbidden_split_state_dirs: $FORBIDDEN_SPLIT_STATE_DIRS
     contracts: {
@@ -1833,11 +1905,13 @@ def check_l9_unified_cas_blobs [
       has_no_split_mantle_state_dirs: $ca_contracts.has_no_split_mantle_state_dirs
       has_bounded_peer_timeout_ms: $ca_contracts.has_bounded_peer_timeout_ms
     }
+    mantle_snix_unify: $snix_unify
     scanned_files: $scanned_files
     zero_split_state_dir_refs: ($split_hits | is-empty)
     split_state_dir_violations: $split_hits
     pending_items: $pending_items
     systemd_peer_timeout: $env_check
+    unify_zero_double_storage: $unify_zero_double_storage
     unify_blobs_report: $unify_report
     errors: $errors
   }
@@ -2328,6 +2402,454 @@ def check_l11_lazy_store_and_mantle_exec [
   }
 }
 
+def count_char_occurrences [text: string, ch: string]: nothing -> int {
+  ($text | split chars | where { |c| $c == $ch } | length)
+}
+
+def extract_ncl_service_block [raw: string, unit_name: string]: nothing -> record {
+  let unit_re = ('"' + ($unit_name | str replace -a '.' '\.') + '"\s*=\s*\{')
+  mut in_unit = false
+  mut unit_depth = 0
+  mut awaiting_service_brace = false
+  mut in_service = false
+  mut service_depth = 0
+  mut unit_found = false
+  mut service_found = false
+  mut service_lines = []
+
+  for line in ($raw | lines) {
+    if ($line =~ '^\s*tests\s*(\||=)') {
+      break
+    }
+    let trimmed = ($line | str trim)
+    if ($trimmed | is-empty) or ($trimmed | str starts-with "#") {
+      continue
+    }
+    let opens = (count_char_occurrences $trimmed "{")
+    let closes = (count_char_occurrences $trimmed "}")
+    let delta = ($opens - $closes)
+
+    if not $in_unit {
+      if ($trimmed =~ $unit_re) {
+        $in_unit = true
+        $unit_found = true
+        $unit_depth = $delta
+      }
+      continue
+    }
+
+    if not $in_service {
+      if $awaiting_service_brace {
+        if $opens > 0 {
+          $awaiting_service_brace = false
+          $in_service = true
+          $service_found = true
+          $service_depth = $delta
+          $service_lines = ($service_lines | append $trimmed)
+          if $service_depth <= 0 {
+            $in_service = false
+          }
+        }
+      } else if ($trimmed =~ '^Service\s*=\s*\{') {
+        $in_service = true
+        $service_found = true
+        $service_depth = $delta
+        $service_lines = ($service_lines | append $trimmed)
+        if $service_depth <= 0 {
+          $in_service = false
+        }
+      } else if ($trimmed =~ '^Service\s*=$') {
+        $awaiting_service_brace = true
+      }
+    } else {
+      $service_lines = ($service_lines | append $trimmed)
+      $service_depth = ($service_depth + $delta)
+      if $service_depth <= 0 {
+        $in_service = false
+      }
+    }
+
+    $unit_depth = ($unit_depth + $delta)
+    if $unit_depth <= 0 {
+      $in_unit = false
+      break
+    }
+  }
+
+  {
+    unit_found: $unit_found
+    service_found: $service_found
+    service_lines: $service_lines
+  }
+}
+
+def service_exec_start_wires_exec_mantle [
+  service_lines: list<string>
+  file_has_exec_mantle_path: bool
+]: nothing -> bool {
+  mut in_exec_start = false
+  mut exec_buf = []
+  for l in $service_lines {
+    if not $in_exec_start {
+      if ($l =~ '^ExecStart\s*=') {
+        $in_exec_start = true
+        $exec_buf = ($exec_buf | append $l)
+        if ($l | str ends-with ",") {
+          break
+        }
+      }
+    } else {
+      if ($l =~ '^[A-Z][A-Za-z0-9_]*\s*=') {
+        break
+      }
+      $exec_buf = ($exec_buf | append $l)
+      if ($l | str ends-with ",") {
+        break
+      }
+    }
+  }
+  if ($exec_buf | is-empty) {
+    return false
+  }
+  let joined = ($exec_buf | str join " ")
+  if ($joined | str contains $DEFAULT_EXEC_MANTLE_SCRIPT) {
+    return true
+  }
+  if $file_has_exec_mantle_path and ($joined =~ 'exec_mantle') {
+    return true
+  }
+  false
+}
+
+def inspect_host_fuse_mount [mount_path: string]: nothing -> record {
+  if not ("/proc/mounts" | path exists) {
+    return {
+      mount_path: $mount_path
+      proc_mounts_present: false
+      host_mount_visible: false
+      fs_type: null
+      device: null
+    }
+  }
+  let raw = (try { open --raw "/proc/mounts" } catch { "" })
+  let matched_line = (
+    $raw
+    | lines
+    | where { |line|
+      let cols = ($line | split row " ")
+      (($cols | length) >= 3) and (($cols | get 1) == $mount_path)
+    }
+    | get -o 0
+  )
+  if $matched_line == null {
+    return {
+      mount_path: $mount_path
+      proc_mounts_present: true
+      host_mount_visible: false
+      fs_type: null
+      device: null
+    }
+  }
+  let cols = ($matched_line | split row " ")
+  {
+    mount_path: $mount_path
+    proc_mounts_present: true
+    host_mount_visible: true
+    fs_type: ($cols | get -o 2)
+    device: ($cols | get -o 0)
+  }
+}
+
+def count_relocated_store_entries [store_dir: string]: nothing -> int {
+  if not ($store_dir | path exists) {
+    return 0
+  }
+  let entries = (try { ls --short-names $store_dir } catch { [] })
+  $entries
+  | where { |e| ($e.name != "mantle-store-manifest.json") and (($e.type == "dir") or ($e.type == "symlink")) }
+  | length
+}
+
+def scan_mantle_store_processes [store_prefix: string]: nothing -> record {
+  let prefix_slash = $"($store_prefix | str trim --right --char '/')/"
+  let cmdline_files = (try { glob "/proc/[0-9]*/cmdline" } catch { [] })
+  mut scanned = 0
+  mut running_count = 0
+  mut samples = []
+
+  for f in $cmdline_files {
+    $scanned = ($scanned + 1)
+    let raw = (try { open --raw $f } catch { null })
+    if $raw == null {
+      continue
+    }
+    let argv0 = (try {
+      let b = ($raw | into binary)
+      if ($b | is-empty) {
+        ""
+      } else {
+        let nul_idx = ($b | bytes index-of 0x[00])
+        if $nul_idx == 0 {
+          ""
+        } else if $nul_idx > 0 {
+          $b | bytes at 0..<$nul_idx | decode utf-8
+        } else {
+          $b | decode utf-8
+        }
+      }
+    } catch { "" })
+    if ($argv0 | is-empty) {
+      continue
+    }
+    if ($argv0 | str starts-with $prefix_slash) {
+      $running_count = ($running_count + 1)
+      if (($samples | length) < 10) and (not ($argv0 in $samples)) {
+        $samples = ($samples | append $argv0)
+      }
+    }
+  }
+
+  {
+    store_prefix: $prefix_slash
+    scanned_proc_entries: $scanned
+    running_from_mantle_store: $running_count
+    sample_argv0: $samples
+  }
+}
+
+def check_l12_host_visible_fuse_and_mantle_exec [
+  onix_core_dir: string
+  ca_contracts: record
+  live: bool
+  strict_contracts: bool
+]: nothing -> record {
+  mut errors = []
+  mut pending_items = []
+  let onix_exists = ($onix_core_dir | path exists)
+  let enforce_static = (
+    $strict_contracts
+    or $live
+    or $ca_contracts.has_assert_host_visible_fuse_mount
+    or $ca_contracts.has_validate_host_visible_fuse_mount
+  )
+
+  mut ca_plane_present = false
+  mut lazy_unit_found = false
+  mut lazy_mount_flags_shared = false
+  mut lazy_forbidden_directives = []
+  mut emits_exec_mantle_nu = false
+
+  mut fleet_present = false
+  mut fleet_defines_exec_mantle = false
+  mut cas_http_wires_exec_mantle = false
+  mut rust_cache_wires_exec_mantle = false
+
+  let ca_plane_rel = "onixos/services/mantle-ca-plane.ncl"
+  let fleet_rel = "onixos/services/mantle-fleet.ncl"
+
+  if not $onix_exists {
+    $errors = ($errors | append $"onix-core directory does not exist: ($onix_core_dir)")
+  } else {
+    # 1. ca-store-contracts.ncl: assert_host_visible_fuse_mount + validate_host_visible_fuse_mount
+    if $ca_contracts.present {
+      if not $ca_contracts.has_assert_host_visible_fuse_mount {
+        if $enforce_static {
+          $errors = ($errors | append $"($ca_contracts.path) missing required `assert_host_visible_fuse_mount` contract")
+        } else {
+          $pending_items = ($pending_items | append "ca-store-contracts.ncl:assert_host_visible_fuse_mount")
+        }
+      }
+      if not $ca_contracts.has_validate_host_visible_fuse_mount {
+        if $enforce_static {
+          $errors = ($errors | append $"($ca_contracts.path) missing required `validate_host_visible_fuse_mount` validator")
+        } else {
+          $pending_items = ($pending_items | append "ca-store-contracts.ncl:validate_host_visible_fuse_mount")
+        }
+      }
+    } else if $strict_contracts or $live {
+      $errors = ($errors | append $"missing required OnixOS contracts file ($ca_contracts.path)")
+    } else {
+      $pending_items = ($pending_items | append "ca-store-contracts.ncl:pending_merge")
+    }
+
+    # 2. mantle-ca-plane.ncl: MountFlags = "shared", zero mount-ns isolation directives on mantle-lazy-store.service, and emits exec-mantle.nu
+    let ca_plane_full = ($onix_core_dir | path join $ca_plane_rel)
+    if ($ca_plane_full | path exists) {
+      $ca_plane_present = true
+      let raw = (open --raw $ca_plane_full)
+      let lazy_svc = (extract_ncl_service_block $raw "mantle-lazy-store.service")
+      $lazy_unit_found = ($lazy_svc.unit_found and $lazy_svc.service_found)
+
+      if not $lazy_unit_found {
+        if $enforce_static {
+          $errors = ($errors | append $"($ca_plane_rel) missing `mantle-lazy-store.service` sections.Service block")
+        } else {
+          $pending_items = ($pending_items | append "mantle-ca-plane.ncl:mantle-lazy-store.service")
+        }
+      } else {
+        $lazy_mount_flags_shared = ($lazy_svc.service_lines | any { |l| $l =~ '^MountFlags\s*=\s*"shared"' })
+        for dir_name in $FORBIDDEN_LAZY_MOUNT_NS_DIRECTIVES {
+          let dir_re = ('^' + $dir_name + '\s*=')
+          if ($lazy_svc.service_lines | any { |l| $l =~ $dir_re }) {
+            $lazy_forbidden_directives = ($lazy_forbidden_directives | append $dir_name)
+          }
+        }
+        if not $lazy_mount_flags_shared {
+          if $enforce_static {
+            $errors = ($errors | append $"($ca_plane_rel) `mantle-lazy-store.service` missing `MountFlags = \"shared\"`")
+          } else {
+            $pending_items = ($pending_items | append "mantle-ca-plane.ncl:MountFlags=shared")
+          }
+        }
+        if not ($lazy_forbidden_directives | is-empty) {
+          let found_str = ($lazy_forbidden_directives | str join ", ")
+          if $enforce_static {
+            $errors = ($errors | append $"($ca_plane_rel) `mantle-lazy-store.service` has forbidden mount-namespace isolation directive\(s\): ($found_str)")
+          } else {
+            $pending_items = ($pending_items | append $"mantle-ca-plane.ncl:forbidden_mount_ns_directives=($found_str)")
+          }
+        }
+      }
+
+      for line in ($raw | lines) {
+        if ($line =~ '^\s*tests\s*(\||=)') {
+          break
+        }
+        let trimmed = ($line | str trim)
+        if ($trimmed | is-empty) or ($trimmed | str starts-with "#") {
+          continue
+        }
+        if ($trimmed | str contains "mantle-ca/exec-mantle.nu") or ($trimmed | str contains $DEFAULT_EXEC_MANTLE_SCRIPT) {
+          $emits_exec_mantle_nu = true
+          break
+        }
+      }
+      if not $emits_exec_mantle_nu {
+        if $enforce_static {
+          $errors = ($errors | append $"($ca_plane_rel) does not emit ($DEFAULT_EXEC_MANTLE_SCRIPT)")
+        } else {
+          $pending_items = ($pending_items | append "mantle-ca-plane.ncl:exec-mantle.nu")
+        }
+      }
+    } else if $strict_contracts or $live {
+      $errors = ($errors | append $"missing OnixOS service module ($ca_plane_rel) in ($onix_core_dir)")
+    } else {
+      $pending_items = ($pending_items | append "mantle-ca-plane.ncl:pending_merge")
+    }
+
+    # 3. mantle-fleet.ncl: mantle-cas-http.service & mantle-rust-cache.service wire /etc/mantle-ca/exec-mantle.nu in ExecStart
+    let fleet_full = ($onix_core_dir | path join $fleet_rel)
+    if ($fleet_full | path exists) {
+      $fleet_present = true
+      let raw = (open --raw $fleet_full)
+      for line in ($raw | lines) {
+        if ($line =~ '^\s*tests\s*(\||=)') {
+          break
+        }
+        let trimmed = ($line | str trim)
+        if ($trimmed | is-empty) or ($trimmed | str starts-with "#") {
+          continue
+        }
+        if ($trimmed | str contains $DEFAULT_EXEC_MANTLE_SCRIPT) {
+          $fleet_defines_exec_mantle = true
+          break
+        }
+      }
+      let cas_svc = (extract_ncl_service_block $raw "mantle-cas-http.service")
+      let rust_svc = (extract_ncl_service_block $raw "mantle-rust-cache.service")
+      $cas_http_wires_exec_mantle = (service_exec_start_wires_exec_mantle $cas_svc.service_lines $fleet_defines_exec_mantle)
+      $rust_cache_wires_exec_mantle = (service_exec_start_wires_exec_mantle $rust_svc.service_lines $fleet_defines_exec_mantle)
+
+      if not $cas_http_wires_exec_mantle {
+        if $enforce_static {
+          $errors = ($errors | append $"($fleet_rel) `mantle-cas-http.service` ExecStart does not invoke ($DEFAULT_EXEC_MANTLE_SCRIPT)")
+        } else {
+          $pending_items = ($pending_items | append "mantle-fleet.ncl:mantle-cas-http:exec-mantle.nu")
+        }
+      }
+      if not $rust_cache_wires_exec_mantle {
+        if $enforce_static {
+          $errors = ($errors | append $"($fleet_rel) `mantle-rust-cache.service` ExecStart does not invoke ($DEFAULT_EXEC_MANTLE_SCRIPT)")
+        } else {
+          $pending_items = ($pending_items | append "mantle-fleet.ncl:mantle-rust-cache:exec-mantle.nu")
+        }
+      }
+    } else if $strict_contracts or $live {
+      $errors = ($errors | append $"missing OnixOS service module ($fleet_rel) in ($onix_core_dir)")
+    } else {
+      $pending_items = ($pending_items | append "mantle-fleet.ncl:pending_merge")
+    }
+  }
+
+  # 4. Pure-Nushell host /proc/mounts and /proc/[0-9]*/cmdline probes (required in --live)
+  let fuse_mount = (inspect_host_fuse_mount $DEFAULT_LAZY_MOUNT_DIR)
+  let relocated_count = (count_relocated_store_entries $DEFAULT_MANTLE_STORE_DIR)
+  let proc_scan = (if $live {
+    scan_mantle_store_processes $DEFAULT_MANTLE_STORE_DIR
+  } else {
+    {
+      store_prefix: $"($DEFAULT_MANTLE_STORE_DIR)/"
+      scanned_proc_entries: 0
+      running_from_mantle_store: 0
+      sample_argv0: []
+    }
+  })
+
+  if $live {
+    if not $fuse_mount.host_mount_visible {
+      $errors = ($errors | append $"host mount namespace /proc/mounts does not show ($DEFAULT_LAZY_MOUNT_DIR) mounted \(host_mount_visible=false\)")
+    }
+    if ($relocated_count > 0) and ($proc_scan.running_from_mantle_store < 1) {
+      $errors = ($errors | append $"($DEFAULT_MANTLE_STORE_DIR) has ($relocated_count) relocated store entry\(ies\) but running_from_mantle_store=($proc_scan.running_from_mantle_store) \(expected >= 1\)")
+    }
+  }
+
+  let probe_mode = (if $live {
+    "live_host_visible_fuse_and_mantle_exec"
+  } else if ($pending_items | is-empty) {
+    "static_host_visible_fuse_and_mantle_exec"
+  } else {
+    "pending_merge_host_visible_fuse_and_mantle_exec"
+  })
+  let ok = ($errors | is-empty)
+  {
+    layer: "L12_host_visible_fuse_and_mantle_exec"
+    ok: $ok
+    verdict: (if $ok { "PASS" } else { "FAIL" })
+    mode: $probe_mode
+    cli_subcommand_available: true
+    onix_core_dir: $onix_core_dir
+    strict_contracts: $strict_contracts
+    contracts: {
+      present: $ca_contracts.present
+      has_assert_host_visible_fuse_mount: $ca_contracts.has_assert_host_visible_fuse_mount
+      has_validate_host_visible_fuse_mount: $ca_contracts.has_validate_host_visible_fuse_mount
+    }
+    mantle_ca_plane: {
+      present: $ca_plane_present
+      path: $ca_plane_rel
+      lazy_store_unit_found: $lazy_unit_found
+      mount_flags_shared: $lazy_mount_flags_shared
+      forbidden_mount_ns_directives: $lazy_forbidden_directives
+      emits_exec_mantle_nu: $emits_exec_mantle_nu
+    }
+    mantle_fleet: {
+      present: $fleet_present
+      path: $fleet_rel
+      references_exec_mantle_script: $fleet_defines_exec_mantle
+      cas_http_wires_exec_mantle: $cas_http_wires_exec_mantle
+      rust_cache_wires_exec_mantle: $rust_cache_wires_exec_mantle
+    }
+    host_fuse_mount: $fuse_mount
+    host_mount_visible: $fuse_mount.host_mount_visible
+    relocated_count: $relocated_count
+    running_from_mantle_store: $proc_scan.running_from_mantle_store
+    proc_scan: $proc_scan
+    pending_items: $pending_items
+    errors: $errors
+  }
+}
+
 def main [
   --json                          # Emit structured JSON scorecard
   --cas-url: string = ""          # Aspen CAS HTTP URL (default: $env.MANTLE_CAS_URL or http://127.0.0.1:7780)
@@ -2401,11 +2923,12 @@ def main [
     let l6 = (check_l6_ucan_vault $mantle $cli $resolved_cas_url $resolved_onix_core $tmp_dir $ucan_token $nickel $live $require_ucan $strict_contracts)
     let l7 = (check_l7_app_silo_budget $resolved_onix_core $ca_contracts $nickel $strict_contracts)
     let l8 = (check_l8_fleet_5host_convergence $resolved_onix_core $strict_contracts)
-    let l9 = (check_l9_unified_cas_blobs $mantle $cli $resolved_onix_core $ca_contracts $state_dir $cas_dir $live $strict_contracts)
+    let l9 = (check_l9_unified_cas_blobs $mantle $cli $resolved_onix_core $resolved_mantle_repo $ca_contracts $state_dir $cas_dir $live $strict_contracts)
     let l10 = (check_l10_chunked_model_assets $mantle $cli $resolved_cas_url $kiln_repo_root $resolved_onix_core $ca_contracts $ucan_token $tmp_dir $live $strict_contracts)
     let l11 = (check_l11_lazy_store_and_mantle_exec $resolved_onix_core $resolved_mantle_repo $ca_contracts $live $strict_contracts)
+    let l12 = (check_l12_host_visible_fuse_and_mantle_exec $resolved_onix_core $ca_contracts $live $strict_contracts)
 
-    let layer_list = [$l1 $l2 $l3 $l4 $l5 $l6 $l7 $l8 $l9 $l10 $l11]
+    let layer_list = [$l1 $l2 $l3 $l4 $l5 $l6 $l7 $l8 $l9 $l10 $l11 $l12]
     let passed = ($layer_list | where ok == true | length)
     let total = ($layer_list | length)
     let all_ok = ($passed == $total)
@@ -2444,6 +2967,7 @@ def main [
         L9_unified_cas_blobs: $l9
         L10_chunked_model_assets: $l10
         L11_lazy_store_and_mantle_exec: $l11
+        L12_host_visible_fuse_and_mantle_exec: $l12
       }
     }
     let digest = (compute_digest ($body | to json --raw))
@@ -2490,6 +3014,7 @@ def main [
       $receipt.layers.L9_unified_cas_blobs
       $receipt.layers.L10_chunked_model_assets
       $receipt.layers.L11_lazy_store_and_mantle_exec
+      $receipt.layers.L12_host_visible_fuse_and_mantle_exec
     ] {
       print $"  [($entry.verdict)] ($entry.layer) \(mode=($entry.mode), cli=($entry.cli_subcommand_available)\)"
       for err in $entry.errors {
