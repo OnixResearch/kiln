@@ -1,20 +1,32 @@
 #!/usr/bin/env nu
-# Pure-Nushell 6-Layer Distributed CA Store Plane Verification Ratchet for `OnixResearch/kiln`.
+# Pure-Nushell 8-Layer Distributed CA Store Plane Verification Ratchet for `OnixResearch/kiln`.
 #
-# Verifies all 6 layers of the Mantle / Aspen / OnixOS Distributed CA Store Plane:
-#   L1_store_overlay   - Distributed lazy store & unified host state overlay (`mantle ca-store` / CAS health)
-#   L2_tree_snapshots  - Immutable CA `tree://<blake3>` source snapshots (`mantle tree`)
-#   L3_hyperstore      - Unified fleet CA Hyperstore & 2-of-2 Ed25519 quorum promotion (`mantle hyperstore`)
-#   L4_merkle_receipts - Parent-chained BLAKE3 Merkle receipt logs (`mantle receipt append/verify`)
-#   L5_ca_roots        - Replicated 32-byte monotonic CA control-plane roots (`mantle root`)
-#   L6_ucan_vault      - Ed25519 UCAN capability tokens (`mantle ucan`) + OnixOS Aspen Vault / zero Clan `vars/`
+# Verifies all 8 items/layers of the Mantle / Aspen / OnixOS Distributed CA Store Plane:
+#   L1_store_overlay           - Distributed lazy store & unified host state overlay (`mantle ca-store` / `/mantle/store` / `ca-store-contracts.ncl`)
+#   L2_tree_snapshots          - Immutable CA `tree://<blake3>` source snapshots (`mantle tree`)
+#   L3_hyperstore              - Unified fleet CA Hyperstore & 2-of-2 Ed25519 quorum promotion (`mantle hyperstore`)
+#   L4_merkle_receipts         - Parent-chained BLAKE3 Merkle receipt logs (`mantle receipt append/verify`)
+#   L5_ca_roots                - Replicated 32-byte monotonic CA control-plane roots (`mantle root` + 5 canonical roots)
+#   L6_ucan_vault              - Ed25519 UCAN capability tokens (`mantle ucan`), optional 401 unauth PUT gate (`--require-ucan`), + Aspen Vault / zero Clan `vars/`
+#   L7_app_silo_budget         - Compile-time `LegacySiloBudget` contract in `ca-store-contracts.ncl` + zero legacy stateful silos on `britton-mac-pro`
+#   L8_fleet_5host_convergence - All 5 fleet host inventories (`aspen1`, `aspen2`, `aspen3`, `britton-mac-pro`, `britton-desktop`) zero Clan `vars/` + `mantle-ca-plane` wiring
 #
 # Supports both offline/CI mode (default) and live CAS round-trip probe mode (`--live`).
+# Automatically exports `MANTLE_CAS_UCAN_TOKEN_FILE` when `--ucan-token-file` or `/run/mantle-ca/cas-put.ucan` is present.
 # Zero Nix invocations, zero Python, zero POSIX shell or coreutils.
 
 const SCHEMA = "kiln.distributed-ca-plane-ratchet.v1"
 const PEERS_SCHEMA = "kiln.mantle-cas-peers.v1"
 const NIX_INVOCATIONS = 0
+const DEFAULT_UCAN_TOKEN_FILE = "/run/mantle-ca/cas-put.ucan"
+const DEFAULT_MANTLE_STORE_DIR = "/mantle/store"
+const REQUIRED_CANONICAL_CA_ROOTS = [
+  "receipt-chain-head"
+  "lattice-store-root"
+  "pathinfo-root"
+  "tree-main-kiln"
+  "tree-main-onix-core"
+]
 const CANONICAL_CA_ROOTS = [
   "pathinfo-root"
   "lattice-store-root"
@@ -28,6 +40,23 @@ const HYPERSTORE_DOMAINS = [
   "nickel-eval"
   "verus-z3"
   "lattice-memo"
+]
+const LEGACY_STATEFUL_SILOS = [
+  "prometheus"
+  "loki"
+  "grafana"
+  "docker"
+  "borgbackup"
+  "music-assistant"
+  "syncthing"
+  "radicle-node"
+]
+const FLEET_5HOST_INVENTORIES = [
+  { host: "aspen1", rel: "onixos/host/aspen1-inventory.ncl" }
+  { host: "aspen2", rel: "onixos/host/inventory.ncl" }
+  { host: "aspen3", rel: "onixos/host/aspen3-inventory.ncl" }
+  { host: "britton-mac-pro", rel: "onixos/host/britton-mac-pro-inventory.ncl" }
+  { host: "britton-desktop", rel: "onixos/host/britton-desktop-inventory.ncl" }
 ]
 const ROOT_NAME_RE = '^[a-z0-9][a-z0-9._-]{0,63}$'
 const HEX64_RE = '^[0-9a-f]{64}$'
@@ -289,6 +318,131 @@ def probe_cas_health [cas_url: string]: nothing -> record {
   }
 }
 
+def resolve_ucan_token_file [override: string]: nothing -> record {
+  if not ($override | is-empty) {
+    let expanded = ($override | path expand)
+    return {
+      path: $expanded
+      present: ($expanded | path exists)
+      source: "flag"
+      explicit: true
+    }
+  }
+  let env_file = ($env.MANTLE_CAS_UCAN_TOKEN_FILE? | default "")
+  if not ($env_file | is-empty) {
+    let expanded = ($env_file | path expand)
+    return {
+      path: $expanded
+      present: ($expanded | path exists)
+      source: "env"
+      explicit: false
+    }
+  }
+  if ($DEFAULT_UCAN_TOKEN_FILE | path exists) {
+    return {
+      path: $DEFAULT_UCAN_TOKEN_FILE
+      present: true
+      source: "default"
+      explicit: false
+    }
+  }
+  {
+    path: null
+    present: false
+    source: "absent"
+    explicit: false
+  }
+}
+
+def probe_cas_unauth_put_rejected [cas_url: string]: nothing -> record {
+  let clean_url = ($cas_url | str trim --right --char '/')
+  let probe_payload = $"kiln-ca-ratchet-unauth-ucan-probe-(random uuid)\n"
+  let probe_digest = (compute_digest $probe_payload | get digest)
+  let probe_url = $"($clean_url)/v1/cas/objects/($probe_digest)"
+  let resp = (try {
+    let r = (http put --full --allow-errors --max-time 3sec --content-type "application/octet-stream" $probe_url $probe_payload)
+    { reachable: true, status: ($r.status? | default 0), error: null }
+  } catch { |e|
+    { reachable: false, status: null, error: $e.msg }
+  })
+
+  if not $resp.reachable {
+    return {
+      probed: true
+      required: true
+      url: $probe_url
+      http_status: null
+      rejected_401: false
+      error: $"failed to probe unauthenticated PUT at ($probe_url): ($resp.error)"
+    }
+  }
+
+  let rejected_401 = ($resp.status == 401)
+  {
+    probed: true
+    required: true
+    url: $probe_url
+    http_status: $resp.status
+    rejected_401: $rejected_401
+    error: (if $rejected_401 { null } else { $"expected HTTP 401 Unauthorized for unauthenticated PUT to ($probe_url), got HTTP ($resp.status)" })
+  }
+}
+
+def inspect_ca_store_contracts [onix_core_dir: string, nickel: record]: nothing -> record {
+  let rel = "onixos/lib/ca-store-contracts.ncl"
+  let full = ($onix_core_dir | path join $rel)
+  if not ($full | path exists) {
+    return {
+      present: false
+      path: $rel
+      status: "pending_merge"
+      typechecked: null
+      typecheck_error: null
+      has_legacy_silo_budget: false
+      missing_canonical_roots: []
+    }
+  }
+
+  mut typecheck_ok: any = null
+  mut typecheck_error: any = null
+  if $nickel.found {
+    let tc = (^$nickel.path typecheck $full | complete)
+    if $tc.exit_code != 0 {
+      $typecheck_ok = false
+      $typecheck_error = $"nickel typecheck failed for ($rel): ($tc.stderr | str trim)"
+    } else {
+      $typecheck_ok = true
+    }
+  }
+
+  let raw = (open --raw $full)
+  let active_lines = (
+    $raw
+    | lines
+    | each { |l| $l | str trim }
+    | where { |l| (not ($l | is-empty)) and (not ($l | str starts-with "#")) }
+    | str join "\n"
+  )
+  let has_legacy_silo_budget = ($active_lines =~ '\bLegacySiloBudget\b')
+
+  mut missing_roots = []
+  for rn in $REQUIRED_CANONICAL_CA_ROOTS {
+    if not ($active_lines | str contains $rn) {
+      $missing_roots = ($missing_roots | append $rn)
+    }
+  }
+
+  {
+    present: true
+    path: $rel
+    status: "present"
+    typechecked: $typecheck_ok
+    typecheck_error: $typecheck_error
+    has_legacy_silo_budget: $has_legacy_silo_budget
+    missing_canonical_roots: $missing_roots
+  }
+}
+
 def inspect_mantle_cli [mantle: record]: nothing -> record {
   if not $mantle.found {
     return {
@@ -372,13 +526,16 @@ def check_l1_store_overlay [
   cas_url: string
   peers_check: record
   state_dir: string
+  ca_contracts: record
   live: bool
+  strict_contracts: bool
 ]: nothing -> record {
   mut errors = []
   let has_cli = $cli.subcommands.ca_store
   let state_dir_exists = ($state_dir | path exists)
   let state_parent = ($state_dir | path dirname)
   let state_root_exists = ($state_parent | path exists)
+  let mantle_store_exists = ($DEFAULT_MANTLE_STORE_DIR | path exists)
 
   if not $cli.executable {
     $errors = ($errors | append ($cli.error | default "mantle binary not executable"))
@@ -386,6 +543,14 @@ def check_l1_store_overlay [
 
   if $peers_check.present and (not $peers_check.valid) {
     $errors = ($errors | append $peers_check.violations)
+  }
+
+  if $ca_contracts.present {
+    if $ca_contracts.typecheck_error != null {
+      $errors = ($errors | append $ca_contracts.typecheck_error)
+    }
+  } else if $strict_contracts {
+    $errors = ($errors | append $"missing required OnixOS CA store contracts file ($ca_contracts.path)")
   }
 
   let cas_health = (probe_cas_health $cas_url)
@@ -396,11 +561,14 @@ def check_l1_store_overlay [
     if not $cas_health.healthy {
       $errors = ($errors | append ($cas_health.error | default $"CAS health check failed at ($cas_url)"))
     }
+    if not $mantle_store_exists {
+      $errors = ($errors | append $"mantle store directory missing for --live L1 check: ($DEFAULT_MANTLE_STORE_DIR)")
+    }
     if $has_cli {
       $probe_mode = "live_ca_store_status"
       let res = (^$mantle.path ca-store status --state-dir $state_dir --cas-url $cas_url --json | complete)
       if $res.exit_code != 0 {
-        $errors = ($errors | append $"mantle ca-store status failed (exit ($res.exit_code)): ($res.stderr | str trim)")
+        $errors = ($errors | append $"mantle ca-store status failed \(exit ($res.exit_code)\): ($res.stderr | str trim)")
       } else {
         let parsed = (try { $res.stdout | from json } catch { null })
         if $parsed == null {
@@ -435,9 +603,17 @@ def check_l1_store_overlay [
     mode: $probe_mode
     cli_subcommand_available: $has_cli
     store_cli_available: $cli.subcommands.store
+    mantle_store_dir: $DEFAULT_MANTLE_STORE_DIR
+    mantle_store_exists: $mantle_store_exists
     state_dir: $state_dir
     unified_state_dir_exists: $state_dir_exists
     unified_state_root_exists: $state_root_exists
+    ca_store_contracts: {
+      present: $ca_contracts.present
+      path: $ca_contracts.path
+      status: $ca_contracts.status
+      typechecked: $ca_contracts.typechecked
+    }
     cas_health: $cas_health
     peers_manifest: $peers_check
     ca_store_status: $ca_store_status
@@ -515,7 +691,7 @@ def check_l2_tree_snapshots [
       $probe_mode = "offline_tree_snapshot"
       let snap = (^$mantle.path tree snapshot $fixture_dir --json | complete)
       if $snap.exit_code != 0 {
-        $errors = ($errors | append $"mantle tree snapshot (offline) failed: ($snap.stderr | str trim)")
+        $errors = ($errors | append $"mantle tree snapshot \(offline\) failed: ($snap.stderr | str trim)")
       } else {
         let doc = (try { $snap.stdout | from json } catch { null })
         let ref_val = (if $doc == null { "" } else {
@@ -585,11 +761,11 @@ def check_l3_hyperstore [
 
       let put_r = (^$mantle.path hyperstore put --domain nickel-eval --key $probe_key --file $payload_in --cas-url $cas_url --tier staging --host ratchet-probe --json | complete)
       if $put_r.exit_code != 0 {
-        $errors = ($errors | append $"mantle hyperstore put (staging) failed: ($put_r.stderr | str trim)")
+        $errors = ($errors | append $"mantle hyperstore put \(staging\) failed: ($put_r.stderr | str trim)")
       } else {
         let get_r = (^$mantle.path hyperstore get --domain nickel-eval --key $probe_key --out $payload_out --cas-url $cas_url --tier staging --json | complete)
         if $get_r.exit_code != 0 {
-          $errors = ($errors | append $"mantle hyperstore get (staging) failed: ($get_r.stderr | str trim)")
+          $errors = ($errors | append $"mantle hyperstore get \(staging\) failed: ($get_r.stderr | str trim)")
         } else {
           let roundtrip = (try { open --raw $payload_out } catch { "" })
           if $roundtrip != $payload_body {
@@ -684,11 +860,11 @@ def check_l4_merkle_receipts [
       let chain_file = ($tmp_dir | path join "l4-chain.json")
       let a1 = (^$mantle.path receipt append --kind ratchet --host ratchet-probe --payload-file $p1 --summary "ca-ratchet-genesis" --chain-file $chain_file --cas-url $cas_url --json | complete)
       if $a1.exit_code != 0 {
-        $errors = ($errors | append $"mantle receipt append (genesis) failed: ($a1.stderr | str trim)")
+        $errors = ($errors | append $"mantle receipt append \(genesis\) failed: ($a1.stderr | str trim)")
       } else {
         let a2 = (^$mantle.path receipt append --kind ratchet --host ratchet-probe --payload-file $p2 --summary "ca-ratchet-link2" --chain-file $chain_file --cas-url $cas_url --json | complete)
         if $a2.exit_code != 0 {
-          $errors = ($errors | append $"mantle receipt append (link2) failed: ($a2.stderr | str trim)")
+          $errors = ($errors | append $"mantle receipt append \(link2\) failed: ($a2.stderr | str trim)")
         } else {
           let doc2 = (try { $a2.stdout | from json } catch { null })
           let hd = (if $doc2 == null { "" } else {
@@ -741,6 +917,7 @@ def check_l5_ca_roots [
   cli: record
   cas_url: string
   peers_check: record
+  ca_contracts: record
   live: bool
 ]: nothing -> record {
   mut errors = []
@@ -755,9 +932,23 @@ def check_l5_ca_roots [
     $errors = ($errors | append $"invalid canonical CA root names: ($invalid_root_names | str join ', ')")
   }
 
+  mut missing_required_roots = []
+  for rn in $REQUIRED_CANONICAL_CA_ROOTS {
+    if (not ($rn in $CANONICAL_CA_ROOTS)) or (not ($rn =~ $ROOT_NAME_RE)) {
+      $missing_required_roots = ($missing_required_roots | append $rn)
+    }
+  }
+  if not ($missing_required_roots | is-empty) {
+    $errors = ($errors | append $"missing or invalid required canonical CA root names: ($missing_required_roots | str join ', ')")
+  }
+  if $ca_contracts.present and (not ($ca_contracts.missing_canonical_roots | is-empty)) {
+    $errors = ($errors | append $"ca-store-contracts.ncl missing required canonical roots: ($ca_contracts.missing_canonical_roots | str join ', ')")
+  }
+
   mut probe_root_name: any = null
   mut observed_generation: any = null
   mut sync_ok = false
+  mut canonical_roots_live = {}
   mut probe_mode = "offline_root_contract"
 
   if $live {
@@ -773,11 +964,11 @@ def check_l5_ca_roots [
 
       let s1 = (^$mantle.path root set --name $rname --root $root1 --host ratchet-probe --fence 1 --cas-url $cas_url --json | complete)
       if $s1.exit_code != 0 {
-        $errors = ($errors | append $"mantle root set (gen 1) failed: ($s1.stderr | str trim)")
+        $errors = ($errors | append $"mantle root set \(gen 1\) failed: ($s1.stderr | str trim)")
       } else {
         let s2 = (^$mantle.path root set --name $rname --root $root2 --host ratchet-probe --fence 2 --cas-url $cas_url --json | complete)
         if $s2.exit_code != 0 {
-          $errors = ($errors | append $"mantle root set (gen 2) failed: ($s2.stderr | str trim)")
+          $errors = ($errors | append $"mantle root set \(gen 2\) failed: ($s2.stderr | str trim)")
         } else {
           let g = (^$mantle.path root get --name $rname --cas-url $cas_url --json | complete)
           if $g.exit_code != 0 {
@@ -798,6 +989,24 @@ def check_l5_ca_roots [
           } else {
             $sync_ok = true
           }
+        }
+      }
+
+      for rn in $REQUIRED_CANONICAL_CA_ROOTS {
+        let cg = (^$mantle.path root get --name $rn --cas-url $cas_url --json | complete)
+        if $cg.exit_code == 0 {
+          let cdoc = (try { $cg.stdout | from json } catch { null })
+          $canonical_roots_live = ($canonical_roots_live | insert $rn {
+            present: true
+            generation: ($cdoc.generation? | default null)
+            root_blake3: ($cdoc.root_blake3? | default null)
+          })
+        } else {
+          $canonical_roots_live = ($canonical_roots_live | insert $rn {
+            present: false
+            generation: null
+            root_blake3: null
+          })
         }
       }
     }
@@ -825,7 +1034,10 @@ def check_l5_ca_roots [
     mode: $probe_mode
     cli_subcommand_available: $has_cli
     expected_schema: "mantle.ca-root-pointer.v1"
+    required_canonical_roots: $REQUIRED_CANONICAL_CA_ROOTS
     canonical_roots_count: ($CANONICAL_CA_ROOTS | length)
+    canonical_roots_contract_ok: (($missing_required_roots | is-empty) and ($ca_contracts.missing_canonical_roots | is-empty))
+    canonical_roots_live: $canonical_roots_live
     peers_ready: $peers_check.valid
     probe_root_name: $probe_root_name
     observed_generation: $observed_generation
@@ -856,12 +1068,77 @@ def scan_inventory_for_clan_vars [file_path: string, display_name: string]: noth
   $hits
 }
 
+def scan_inventory_for_legacy_silos [file_path: string, display_name: string]: nothing -> list<record> {
+  let raw = (open --raw $file_path)
+  mut hits = []
+  for row in ($raw | lines | enumerate) {
+    let trimmed = ($row.item | str trim)
+    if ($trimmed | is-empty) or ($trimmed | str starts-with "#") {
+      continue
+    }
+    for silo in $LEGACY_STATEFUL_SILOS {
+      let re_service = ('service\s*=\s*"' + $silo + '"')
+      let re_import = ('instances/' + $silo + '\.ncl')
+      let re_roles = ('(?:^|[^a-zA-Z0-9_-])' + $silo + '\.roles\.')
+      if ($trimmed =~ $re_service) or ($trimmed =~ $re_import) or ($trimmed =~ $re_roles) {
+        $hits = ($hits | append {
+          inventory: $display_name
+          silo: $silo
+          line: ($row.index + 1)
+          text: $trimmed
+        })
+      }
+    }
+  }
+  $hits
+}
+
+def inventory_wires_service [
+  file_path: string
+  service_name: string
+  sibling_instances_path: string
+]: nothing -> bool {
+  let re_service = ('service\s*=\s*"' + $service_name + '"')
+  let re_import = ('instances/' + $service_name + '\.ncl')
+  let raw = (open --raw $file_path)
+  mut imports_sibling = false
+  for row in ($raw | lines) {
+    let trimmed = ($row | str trim)
+    if ($trimmed | is-empty) or ($trimmed | str starts-with "#") {
+      continue
+    }
+    if ($trimmed =~ $re_service) or ($trimmed =~ $re_import) {
+      return true
+    }
+    if ($trimmed =~ 'import\s+"instances\.ncl"') {
+      $imports_sibling = true
+    }
+  }
+  if $imports_sibling and (not ($sibling_instances_path | is-empty)) and ($sibling_instances_path | path exists) {
+    let sib_raw = (open --raw $sibling_instances_path)
+    for row in ($sib_raw | lines) {
+      let trimmed = ($row | str trim)
+      if ($trimmed | is-empty) or ($trimmed | str starts-with "#") {
+        continue
+      }
+      if ($trimmed =~ $re_service) or ($trimmed =~ $re_import) {
+        return true
+      }
+    }
+  }
+  false
+}
+
 def check_l6_ucan_vault [
   mantle: record
   cli: record
+  cas_url: string
   onix_core_dir: string
   tmp_dir: string
+  ucan_token: record
+  nickel: record
   live: bool
+  require_ucan: bool
   strict_contracts: bool
 ]: nothing -> record {
   mut errors = []
@@ -870,6 +1147,10 @@ def check_l6_ucan_vault [
   mut scope_rejection_ok = false
   mut expiry_rejection_ok = false
   mut probe_mode = "offline_ucan_and_onixos_contracts"
+
+  if $ucan_token.explicit and (not $ucan_token.present) {
+    $errors = ($errors | append $"explicit --ucan-token-file does not exist: ($ucan_token.path)")
+  }
 
   # 1. UCAN mint / verify / scope & expiry rejection probe (runs whenever `mantle ucan` exists, required in --live)
   if $has_cli {
@@ -893,7 +1174,7 @@ def check_l6_ucan_vault [
         } else {
           let ver_ok = (^$mantle.path ucan verify --token $token --verifying-key $vk --required-cap cas:put --resource "/v1/cas/objects/probe" --json | complete)
           if $ver_ok.exit_code != 0 {
-            $errors = ($errors | append $"mantle ucan verify (valid token) failed: ($ver_ok.stderr | str trim)")
+            $errors = ($errors | append $"mantle ucan verify \(valid token\) failed: ($ver_ok.stderr | str trim)")
           } else {
             $ucan_roundtrip_ok = true
           }
@@ -933,12 +1214,29 @@ def check_l6_ucan_vault [
     $errors = ($errors | append "mantle `ucan` subcommand unavailable for --live L6 UCAN probe")
   }
 
-  # 2. OnixOS zero Clan vars/ check on aspen2 + aspen3 inventories & CA-plane/vault contract presence.
+  # 2. Optional live unauthenticated PUT -> 401 Unauthorized gate (--require-ucan).
+  let unauth_put_probe = (if $require_ucan {
+    let p = (probe_cas_unauth_put_rejected $cas_url)
+    if not $p.rejected_401 {
+      $errors = ($errors | append $"SECURITY FAILURE: ($p.error | default 'unauthenticated CAS PUT was not rejected with HTTP 401')")
+    }
+    $p
+  } else {
+    {
+      probed: false
+      required: false
+      url: null
+      http_status: null
+      rejected_401: null
+      error: null
+    }
+  })
+
+  # 3. OnixOS zero Clan vars/ check on aspen2 + aspen3 inventories & CA-plane/vault contract presence.
   let onix_exists = ($onix_core_dir | path exists)
   mut clan_vars_violations = []
   mut inventories_checked = {}
   mut contracts_checked = {}
-  let nickel = (resolve_nickel_bin)
 
   if not $onix_exists {
     $errors = ($errors | append $"onix-core directory does not exist: ($onix_core_dir)")
@@ -1020,6 +1318,11 @@ def check_l6_ucan_vault [
     mode: $probe_mode
     cli_subcommand_available: $has_cli
     expected_schema: "mantle.ucan.v1"
+    ucan_token_file: $ucan_token.path
+    ucan_token_file_present: $ucan_token.present
+    ucan_token_file_source: $ucan_token.source
+    require_ucan: $require_ucan
+    unauth_put_probe: $unauth_put_probe
     ucan_roundtrip_ok: $ucan_roundtrip_ok
     ucan_scope_rejection_ok: $scope_rejection_ok
     ucan_expiry_rejection_ok: $expiry_rejection_ok
@@ -1032,15 +1335,187 @@ def check_l6_ucan_vault [
   }
 }
 
+def check_l7_app_silo_budget [
+  onix_core_dir: string
+  ca_contracts: record
+  nickel: record
+  strict_contracts: bool
+]: nothing -> record {
+  mut errors = []
+  let onix_exists = ($onix_core_dir | path exists)
+  mut mac_pro_hits = []
+  mut mac_pro_info: record = {
+    present: false
+    path: "onixos/host/britton-mac-pro-inventory.ncl"
+    status: "pending_merge"
+    legacy_silo_count: 0
+    violations: []
+  }
+
+  if not $onix_exists {
+    $errors = ($errors | append $"onix-core directory does not exist: ($onix_core_dir)")
+  } else {
+    if $ca_contracts.present {
+      if $ca_contracts.typecheck_error != null {
+        $errors = ($errors | append $ca_contracts.typecheck_error)
+      }
+      if not $ca_contracts.has_legacy_silo_budget {
+        $errors = ($errors | append $"($ca_contracts.path) is missing required compile-time `LegacySiloBudget` contract")
+      }
+    } else if $strict_contracts {
+      $errors = ($errors | append $"missing required compile-time contract ($ca_contracts.path) \(`LegacySiloBudget`\) in ($onix_core_dir)")
+    }
+
+    let mac_pro_rel = "onixos/host/britton-mac-pro-inventory.ncl"
+    let mac_pro_full = ($onix_core_dir | path join $mac_pro_rel)
+    if ($mac_pro_full | path exists) {
+      $mac_pro_hits = (scan_inventory_for_legacy_silos $mac_pro_full $mac_pro_rel)
+      if not ($mac_pro_hits | is-empty) {
+        let found_silos = ($mac_pro_hits | get silo | uniq | str join ", ")
+        $errors = ($errors | append $"britton-mac-pro-inventory.ncl violates 0 legacy stateful silo budget \(found ($mac_pro_hits | length) ref\(s\): ($found_silos)\)")
+      }
+      $mac_pro_info = {
+        present: true
+        path: $mac_pro_rel
+        status: (if ($mac_pro_hits | is-empty) { "clean_zero_silos" } else { "budget_exceeded" })
+        legacy_silo_count: ($mac_pro_hits | length)
+        violations: $mac_pro_hits
+      }
+    } else if $strict_contracts {
+      $errors = ($errors | append $"missing required host inventory ($mac_pro_rel) in ($onix_core_dir)")
+    }
+  }
+
+  let probe_mode = (if $strict_contracts { "strict_app_silo_budget" } else { "contracts_app_silo_budget" })
+  let ok = ($errors | is-empty)
+  {
+    layer: "L7_app_silo_budget"
+    ok: $ok
+    verdict: (if $ok { "PASS" } else { "FAIL" })
+    mode: $probe_mode
+    cli_subcommand_available: $nickel.found
+    onix_core_dir: $onix_core_dir
+    strict_contracts: $strict_contracts
+    monitored_legacy_silos: $LEGACY_STATEFUL_SILOS
+    ca_store_contracts: {
+      present: $ca_contracts.present
+      path: $ca_contracts.path
+      status: $ca_contracts.status
+      typechecked: $ca_contracts.typechecked
+      has_legacy_silo_budget: $ca_contracts.has_legacy_silo_budget
+    }
+    britton_mac_pro: $mac_pro_info
+    mac_pro_legacy_silo_count: ($mac_pro_hits | length)
+    mac_pro_legacy_silo_budget: 0
+    errors: $errors
+  }
+}
+
+def check_l8_fleet_5host_convergence [
+  onix_core_dir: string
+  strict_contracts: bool
+]: nothing -> record {
+  mut errors = []
+  let onix_exists = ($onix_core_dir | path exists)
+  mut hosts_checked = {}
+  mut all_clan_hits = []
+  mut hosts_present = 0
+  mut hosts_converged = 0
+
+  if not $onix_exists {
+    $errors = ($errors | append $"onix-core directory does not exist: ($onix_core_dir)")
+  } else {
+    let sibling_instances = ($onix_core_dir | path join "onixos/host/instances.ncl")
+    for t in $FLEET_5HOST_INVENTORIES {
+      let full = ($onix_core_dir | path join $t.rel)
+      if ($full | path exists) {
+        $hosts_present = ($hosts_present + 1)
+        let clan_hits = (scan_inventory_for_clan_vars $full $t.rel)
+        $all_clan_hits = ($all_clan_hits | append $clan_hits)
+        let sib = (if $t.host == "aspen2" { $sibling_instances } else { "" })
+        let ca_plane_wired = (inventory_wires_service $full "mantle-ca-plane" $sib)
+        let fleet_wired = (inventory_wires_service $full "mantle-fleet" $sib)
+        let scheduler_wired = (inventory_wires_service $full "mantle-ratchet-scheduler" $sib)
+        let converged = (($clan_hits | is-empty) and $ca_plane_wired)
+        if $converged {
+          $hosts_converged = ($hosts_converged + 1)
+        }
+        if not ($clan_hits | is-empty) {
+          $errors = ($errors | append $"host ($t.host) inventory ($t.rel) has ($clan_hits | length) forbidden Clan vars/ reference\(s\)")
+        }
+        if not $ca_plane_wired {
+          if $strict_contracts {
+            $errors = ($errors | append $"host ($t.host) inventory ($t.rel) missing required `mantle-ca-plane` wiring")
+          }
+        }
+        let host_status = (if $converged {
+          "converged"
+        } else if not ($clan_hits | is-empty) {
+          "clan_vars_violation"
+        } else if $strict_contracts {
+          "missing_mantle_ca_plane"
+        } else {
+          "pending_merge"
+        })
+        $hosts_checked = ($hosts_checked | insert $t.host {
+          present: true
+          path: $t.rel
+          status: $host_status
+          clan_vars_violations: ($clan_hits | length)
+          mantle_ca_plane_wired: $ca_plane_wired
+          mantle_fleet_wired: $fleet_wired
+          mantle_ratchet_scheduler_wired: $scheduler_wired
+          converged: $converged
+        })
+      } else {
+        if $strict_contracts {
+          $errors = ($errors | append $"missing required fleet host inventory ($t.rel) for ($t.host) in ($onix_core_dir)")
+        }
+        $hosts_checked = ($hosts_checked | insert $t.host {
+          present: false
+          path: $t.rel
+          status: "pending_merge"
+          clan_vars_violations: 0
+          mantle_ca_plane_wired: false
+          mantle_fleet_wired: false
+          mantle_ratchet_scheduler_wired: false
+          converged: false
+        })
+      }
+    }
+  }
+
+  let probe_mode = (if $strict_contracts { "strict_5host_convergence" } else { "pending_merge_tolerant_5host_convergence" })
+  let ok = ($errors | is-empty)
+  {
+    layer: "L8_fleet_5host_convergence"
+    ok: $ok
+    verdict: (if $ok { "PASS" } else { "FAIL" })
+    mode: $probe_mode
+    cli_subcommand_available: true
+    onix_core_dir: $onix_core_dir
+    strict_contracts: $strict_contracts
+    hosts_total: ($FLEET_5HOST_INVENTORIES | length)
+    hosts_present: $hosts_present
+    hosts_converged: $hosts_converged
+    zero_clan_vars_enforced: ($all_clan_hits | is-empty)
+    clan_vars_violations: $all_clan_hits
+    hosts: $hosts_checked
+    errors: $errors
+  }
+}
+
 def main [
-  --json                       # Emit structured JSON scorecard
-  --cas-url: string = ""       # Aspen CAS HTTP URL (default: $env.MANTLE_CAS_URL or http://127.0.0.1:7780)
-  --peers-file: string = ""    # Aspen CAS peers manifest (default: /etc/kiln/mantle-cas-peers.json)
-  --mantle-bin: string = ""    # Mantle binary path (default: mantle or /run/current-system/sw/bin/mantle)
-  --onix-core-dir: string = "" # onix-core checkout directory (default: $ONIX_CORE_REPO_DIR or $ONIX_GIT_ROOT/onix-core)
+  --json                          # Emit structured JSON scorecard
+  --cas-url: string = ""          # Aspen CAS HTTP URL (default: $env.MANTLE_CAS_URL or http://127.0.0.1:7780)
+  --peers-file: string = ""       # Aspen CAS peers manifest (default: /etc/kiln/mantle-cas-peers.json)
+  --mantle-bin: string = ""       # Mantle binary path (default: mantle or /run/current-system/sw/bin/mantle)
+  --onix-core-dir: string = ""    # onix-core checkout directory (default: $ONIX_CORE_REPO_DIR or $ONIX_GIT_ROOT/onix-core)
   --state-dir: string = "/var/lib/kiln-mantle/state" # Unified host state directory
-  --live                       # Run live CAS round-trip probes against --cas-url
-  --strict-contracts           # Fail if pending OnixOS contracts/inventories are not yet merged in --onix-core-dir
+  --ucan-token-file: string = ""  # UCAN token file for live CAS PUTs (default: /run/mantle-ca/cas-put.ucan if present)
+  --require-ucan                  # Probe unauthenticated PUT to <cas-url>/v1/cas/objects/<probe> and assert 401 Unauthorized
+  --live                          # Run live CAS round-trip probes against --cas-url
+  --strict-contracts              # Fail if pending OnixOS contracts/inventories are not yet merged in --onix-core-dir
 ] {
   let resolved_cas_url = (
     if ($cas_url | is-empty) {
@@ -1066,24 +1541,29 @@ def main [
       $onix_core_dir | path expand
     }
   )
+  let ucan_token = (resolve_ucan_token_file $ucan_token_file)
 
   let run_id = (random uuid | str replace -a '-' '' | str substring 0..16)
   let tmp_dir = $"/tmp/kiln-ca-ratchet-($run_id)"
   mkdir $tmp_dir
 
-  let outcome = (try {
+  let run_checks = { ||
     let mantle = (resolve_mantle_bin $mantle_bin)
     let cli = (inspect_mantle_cli $mantle)
     let peers_check = (validate_peers_manifest $resolved_peers)
+    let nickel = (resolve_nickel_bin)
+    let ca_contracts = (inspect_ca_store_contracts $resolved_onix_core $nickel)
 
-    let l1 = (check_l1_store_overlay $mantle $cli $resolved_cas_url $peers_check $state_dir $live)
+    let l1 = (check_l1_store_overlay $mantle $cli $resolved_cas_url $peers_check $state_dir $ca_contracts $live $strict_contracts)
     let l2 = (check_l2_tree_snapshots $mantle $cli $resolved_cas_url $tmp_dir $live)
     let l3 = (check_l3_hyperstore $mantle $cli $resolved_cas_url $tmp_dir $live)
     let l4 = (check_l4_merkle_receipts $mantle $cli $resolved_cas_url $tmp_dir $live)
-    let l5 = (check_l5_ca_roots $mantle $cli $resolved_cas_url $peers_check $live)
-    let l6 = (check_l6_ucan_vault $mantle $cli $resolved_onix_core $tmp_dir $live $strict_contracts)
+    let l5 = (check_l5_ca_roots $mantle $cli $resolved_cas_url $peers_check $ca_contracts $live)
+    let l6 = (check_l6_ucan_vault $mantle $cli $resolved_cas_url $resolved_onix_core $tmp_dir $ucan_token $nickel $live $require_ucan $strict_contracts)
+    let l7 = (check_l7_app_silo_budget $resolved_onix_core $ca_contracts $nickel $strict_contracts)
+    let l8 = (check_l8_fleet_5host_convergence $resolved_onix_core $strict_contracts)
 
-    let layer_list = [$l1 $l2 $l3 $l4 $l5 $l6]
+    let layer_list = [$l1 $l2 $l3 $l4 $l5 $l6 $l7 $l8]
     let passed = ($layer_list | where ok == true | length)
     let total = ($layer_list | length)
     let all_ok = ($passed == $total)
@@ -1103,6 +1583,10 @@ def main [
       mantle_bin: $mantle.path
       mantle_version: $cli.version
       onix_core_dir: $resolved_onix_core
+      ucan_token_file: $ucan_token.path
+      ucan_token_file_present: $ucan_token.present
+      require_ucan: $require_ucan
+      strict_contracts: $strict_contracts
       layers: {
         L1_store_overlay: $l1
         L2_tree_snapshots: $l2
@@ -1110,11 +1594,23 @@ def main [
         L4_merkle_receipts: $l4
         L5_ca_roots: $l5
         L6_ucan_vault: $l6
+        L7_app_silo_budget: $l7
+        L8_fleet_5host_convergence: $l8
       }
     }
     let digest = (compute_digest ($body | to json --raw))
     let receipt = ($body | insert digest_algorithm $digest.algorithm | insert blake3_digest $digest.digest)
     { ok: true, receipt: $receipt, error: null }
+  }
+
+  let outcome = (try {
+    if $ucan_token.present and ($ucan_token.path != null) {
+      with-env { MANTLE_CAS_UCAN_TOKEN_FILE: $ucan_token.path } {
+        do $run_checks
+      }
+    } else {
+      do $run_checks
+    }
   } catch { |err|
     { ok: false, receipt: null, error: $err.msg }
   })
@@ -1141,6 +1637,8 @@ def main [
       $receipt.layers.L4_merkle_receipts
       $receipt.layers.L5_ca_roots
       $receipt.layers.L6_ucan_vault
+      $receipt.layers.L7_app_silo_budget
+      $receipt.layers.L8_fleet_5host_convergence
     ] {
       print $"  [($entry.verdict)] ($entry.layer) \(mode=($entry.mode), cli=($entry.cli_subcommand_available)\)"
       for err in $entry.errors {
