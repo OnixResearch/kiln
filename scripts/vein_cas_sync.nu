@@ -316,7 +316,7 @@ def put_manifest_object [cas_url: string, digest_hex: string, body_json: string,
     {}
   })
   let resp = (try {
-    let r = (http put --full --allow-errors --max-time 10sec --headers $headers --content-type "application/json" $obj_url $body_json)
+    let r = (http put --full --allow-errors --max-time 10sec --headers $headers --content-type "application/octet-stream" $obj_url ($body_json | into binary))
     let status = ($r.status? | default 0)
     let ok = ($status >= 200 and $status < 300)
     { ok: $ok, status: $status, url: $obj_url, error: (if $ok { null } else { $"HTTP ($status) uploading manifest to ($obj_url)" }) }
