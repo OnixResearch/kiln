@@ -2237,7 +2237,7 @@ def check_l11_lazy_store_and_mantle_exec [
       "/var/lib/kiln-mantle/mantle-store-manifest.json"
       "/mantle/store/mantle-store-manifest.json"
     ]
-    let found_manifest = ($manifest_candidates | where { |p| $p | path exists } | first?)
+    let found_manifest = ($manifest_candidates | where { |p| $p | path exists } | get -o 0)
     if $found_manifest == null {
       $manifest_info = {
         checked: true
@@ -2264,7 +2264,7 @@ def check_l11_lazy_store_and_mantle_exec [
       "/var/lib/kiln-mantle/lazy-store-roots.json"
       "/etc/mantle-ca/lazy-store-roots.json"
     ]
-    let found_roots = ($roots_candidates | where { |p| $p | path exists } | first?)
+    let found_roots = ($roots_candidates | where { |p| $p | path exists } | get -o 0)
     if $found_roots == null {
       $lazy_roots_info = {
         checked: true
