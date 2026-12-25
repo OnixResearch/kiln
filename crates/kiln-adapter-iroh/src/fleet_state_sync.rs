@@ -230,7 +230,7 @@ impl fmt::Display for FleetStateError {
             Self::InvalidStorePath { field } => {
                 write!(
                     f,
-                    "field '{field}' must be a valid /nix/store/<32char>-<name> path"
+                    "field '{field}' must be a valid /(mantle|nix)/store/<32char>-<name> path"
                 )
             }
             Self::InvalidDigest { field } => {

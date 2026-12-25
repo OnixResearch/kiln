@@ -1,17 +1,27 @@
-//! Strict fail-closed Nix store path validation (`/nix/store/<32-nixbase32>-<name>`).
+//! Strict fail-closed canonical store path validation
+//! (`/(mantle|nix)/store/<32-nixbase32>-<name>`).
 
 use core::fmt;
 
 use serde::{Deserialize, Serialize};
 
+/// Canonical Mantle store root prefix.
+pub const MANTLE_STORE_PREFIX: &str = "/mantle/store/";
 /// Canonical Nix store root prefix.
 pub const NIX_STORE_PREFIX: &str = "/nix/store/";
 /// Exact character length of a Nix base32 store path hash prefix.
 pub const NIX_STORE_HASH_LEN: usize = 32;
-/// Maximum byte length admitted for a Nix store path.
+/// Maximum byte length admitted for a canonical store path.
 pub const MAX_STORE_PATH_BYTES: usize = 512;
 
 const MAX_STORE_PATH_BYTES_U64: u64 = 512;
+
+/// Strip an admitted canonical store prefix (`/mantle/store/` or `/nix/store/`).
+#[must_use]
+pub fn strip_canonical_store_prefix(path: &str) -> Option<&str> {
+    path.strip_prefix(MANTLE_STORE_PREFIX)
+        .or_else(|| path.strip_prefix(NIX_STORE_PREFIX))
+}
 
 /// Fail-closed validation errors for Nix store paths.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -43,7 +53,10 @@ impl fmt::Display for StorePathError {
                 write!(f, "store path contains an ASCII control character")
             }
             Self::MissingStorePrefix => {
-                write!(f, "store path must start with '{NIX_STORE_PREFIX}'")
+                write!(
+                    f,
+                    "store path must start with '{MANTLE_STORE_PREFIX}' or '{NIX_STORE_PREFIX}'"
+                )
             }
             Self::ContainsPathSeparator => {
                 write!(
@@ -57,7 +70,7 @@ impl fmt::Display for StorePathError {
             Self::MissingNameSeparator => {
                 write!(
                     f,
-                    "store path must be formatted as /nix/store/<32-nixbase32>-<name>"
+                    "store path must be formatted as /(mantle|nix)/store/<32-nixbase32>-<name>"
                 )
             }
             Self::InvalidHashPrefix => {
@@ -78,12 +91,13 @@ impl fmt::Display for StorePathError {
 
 impl core::error::Error for StorePathError {}
 
-/// Validate a canonical `/nix/store/<32-nixbase32>-<name>` store path.
+/// Validate a canonical `/mantle/store/<32-nixbase32>-<name>` or
+/// `/nix/store/<32-nixbase32>-<name>` store path.
 ///
 /// Enforces:
 /// - length `<= MAX_STORE_PATH_BYTES` (512 bytes)
 /// - zero ASCII control characters (including NUL, CR, LF, and DEL `0x7f`)
-/// - exact `/nix/store/` prefix
+/// - exact `/mantle/store/` or `/nix/store/` prefix
 /// - zero additional `/` characters (rejecting `//`, trailing `/`, and subpaths)
 /// - zero `..` traversal sequences
 /// - exact 32-character Nix base32 hash (`0123456789abcdfghijklmnpqrsvwxyz`)
@@ -101,7 +115,7 @@ pub fn validate_nix_store_path(path: &str) -> Result<(), StorePathError> {
     if path.bytes().any(|b| b.is_ascii_control()) {
         return Err(StorePathError::ControlCharacter);
     }
-    let Some(rest) = path.strip_prefix(NIX_STORE_PREFIX) else {
+    let Some(rest) = strip_canonical_store_prefix(path) else {
         return Err(StorePathError::MissingStorePrefix);
     };
     if rest.contains('/') {
@@ -149,13 +163,41 @@ mod tests {
         "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-aspen1-25.05";
 
     #[test]
-    fn accepts_valid_nix_store_paths() {
+    fn accepts_valid_nix_and_mantle_store_paths() {
         assert_eq!(validate_nix_store_path(VALID_PATH), Ok(()));
         assert_eq!(
             validate_nix_store_path(
                 "/nix/store/zyxwvsqrpnmlkjihgfdcba9876543210-pkg_name+1.0-rc1?=ok"
             ),
             Ok(())
+        );
+        assert_eq!(
+            validate_nix_store_path(
+                "/mantle/store/faf1ib9q6bns3lq0lihws2pjm9l6sqcj-onixos-system-aspen2"
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            strip_canonical_store_prefix(
+                "/mantle/store/faf1ib9q6bns3lq0lihws2pjm9l6sqcj-onixos-system-aspen2"
+            ),
+            Some("faf1ib9q6bns3lq0lihws2pjm9l6sqcj-onixos-system-aspen2")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_mantle_store_paths() {
+        assert_eq!(
+            validate_nix_store_path("/mantle/store/short-name"),
+            Err(StorePathError::InvalidHashPrefix)
+        );
+        assert_eq!(
+            validate_nix_store_path("/mantle/store/0123456789abcdfghijklmnpqrsvwxyz-../escape"),
+            Err(StorePathError::ContainsPathSeparator)
+        );
+        assert_eq!(
+            validate_nix_store_path("/mantle/store/0123456789abcdfghijklmnpqrsvwxyz-.hidden"),
+            Err(StorePathError::InvalidStoreName)
         );
     }
 

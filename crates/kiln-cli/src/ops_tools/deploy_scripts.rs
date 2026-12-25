@@ -786,7 +786,9 @@ pub fn evaluate_switch_exit_4(
 
     let generation_switched = match expected_target {
         Some(expected) => active_gen == expected,
-        None => active_gen.starts_with("/nix/store/"),
+        None => {
+            onix_fleet_wire_core::store_path::strip_canonical_store_prefix(active_gen).is_some()
+        }
     };
 
     if !generation_switched {

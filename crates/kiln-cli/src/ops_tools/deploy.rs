@@ -1220,7 +1220,8 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
             }
             let (generation, baseline_failed) =
                 parse_gen_and_failed_units(&prev_res.stdout, "PRE_FAILED:");
-            if !generation.starts_with("/nix/store/") {
+            if onix_fleet_wire_core::store_path::strip_canonical_store_prefix(&generation).is_none()
+            {
                 return Err(ExecOutcome::DeployErr(DeployError::new(
                     format!(
                         "unexpected PREV_GEN path on {ssh_dest}: {:?}",
@@ -1588,11 +1589,13 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
                 .lines()
                 .map(str::trim)
                 .rfind(|l| !l.is_empty())
-                .filter(|l| l.starts_with("/nix/store/"))
+                .filter(|l| {
+                    onix_fleet_wire_core::store_path::strip_canonical_store_prefix(l).is_some()
+                })
                 .ok_or_else(|| {
                     ExecOutcome::DeployErr(DeployError::new(
                         format!(
-                            "nix build did not return a /nix/store path: {:?}",
+                            "build did not return a /mantle/store or /nix/store path: {:?}",
                             build_res.stdout
                         ),
                         1,

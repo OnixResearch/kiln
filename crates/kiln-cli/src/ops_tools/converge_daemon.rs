@@ -1982,18 +1982,36 @@ pub fn parse_profile_generation_link_name(profile_name: &str, entry_name: &str) 
     digits.parse::<u64>().ok().filter(|n| *n > 0)
 }
 
-/// Resolve a validated `/nix/store/<32char>-<name>` path under `store_root` fail-closed.
+/// Resolve a validated `/mantle/store/<32char>-<name>` or `/nix/store/<32char>-<name>`
+/// path on disk fail-closed.
+///
+/// When `store_root` is the default host store (`/nix/store`) and `gen_store_path`
+/// targets `/mantle/store/<leaf>`, resolves directly under `/mantle/store/<leaf>`
+/// so pure `/mantle/store` generations work alongside legacy `/nix/store` hosts.
+/// When a test or custom `store_root` is supplied, resolves strictly under `store_root`.
 ///
 /// # Errors
-/// Returns [`ConvergeDaemonError`] if `gen_store_path` is not a valid canonical Nix store path.
+/// Returns [`ConvergeDaemonError`] if `gen_store_path` is not a valid canonical store path.
 pub fn resolve_store_path_on_disk(
     store_root: &Path,
     gen_store_path: &str,
 ) -> Result<PathBuf, ConvergeDaemonError> {
     validate_nix_store_path(gen_store_path, "gen_store_path")?;
-    let Some(leaf) = gen_store_path.strip_prefix("/nix/store/") else {
+    if let Some(leaf) =
+        gen_store_path.strip_prefix(onix_fleet_wire_core::store_path::MANTLE_STORE_PREFIX)
+    {
+        if store_root == Path::new(DEFAULT_NIX_STORE_DIR) {
+            return Ok(Path::new("/mantle/store").join(leaf));
+        }
+        return Ok(store_root.join(leaf));
+    }
+    let Some(leaf) =
+        gen_store_path.strip_prefix(onix_fleet_wire_core::store_path::NIX_STORE_PREFIX)
+    else {
         return Err(ConvergeDaemonError::InvalidConfig {
-            reason: format!("generation store path '{gen_store_path}' missing /nix/store/ prefix"),
+            reason: format!(
+                "generation store path '{gen_store_path}' missing /mantle/store/ or /nix/store/ prefix"
+            ),
         });
     };
     Ok(store_root.join(leaf))
@@ -6030,7 +6048,10 @@ fn main() {{
         process::exit(5);
     }}
     if {materialize_flag} {{
-        if let Some(leaf) = store_path.strip_prefix("/nix/store/") {{
+        if let Some(leaf) = store_path
+            .strip_prefix("/mantle/store/")
+            .or_else(|| store_path.strip_prefix("/nix/store/"))
+        {{
             let dest = Path::new("{store_root_esc}").join(leaf);
             if fs::create_dir_all(&dest).is_err() {{
                 process::exit(6);
@@ -6422,5 +6443,26 @@ fn main() {{
         assert!(env.iter().any(|(k, v)| {
             k == &OsString::from("PATH") && v == &OsString::from(PINNED_SYSTEM_PATH_ENV)
         }));
+    }
+
+    #[test]
+    fn resolve_store_path_on_disk_supports_mantle_and_nix_stores() -> Result<(), ConvergeDaemonError>
+    {
+        let mantle_gen = "/mantle/store/faf1ib9q6bns3lq0lihws2pjm9l6sqcj-onixos-system-aspen2";
+        let resolved_default =
+            resolve_store_path_on_disk(Path::new(DEFAULT_NIX_STORE_DIR), mantle_gen)?;
+        assert_eq!(resolved_default, PathBuf::from(mantle_gen));
+
+        let custom_root = Path::new("/tmp/custom-store-root");
+        let resolved_custom = resolve_store_path_on_disk(custom_root, mantle_gen)?;
+        assert_eq!(
+            resolved_custom,
+            custom_root.join("faf1ib9q6bns3lq0lihws2pjm9l6sqcj-onixos-system-aspen2")
+        );
+
+        let nix_gen = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-onixos-system-aspen1";
+        let resolved_nix = resolve_store_path_on_disk(Path::new(DEFAULT_NIX_STORE_DIR), nix_gen)?;
+        assert_eq!(resolved_nix, PathBuf::from(nix_gen));
+        Ok(())
     }
 }
