@@ -122,10 +122,13 @@ fn clock() -> Result<u64, String> {
 }
 fn program_identity(path: &Path) -> Result<ContentId, String> {
     if !path.is_absolute()
-        || !path.starts_with("/nix/store")
+        || !path
+            .to_str()
+            .is_some_and(onix_fleet_wire_core::store_path::is_canonical_store_path_or_subpath)
         || !std::fs::canonicalize(path)
             .map_err(|error| error.to_string())?
-            .starts_with("/nix/store")
+            .to_str()
+            .is_some_and(onix_fleet_wire_core::store_path::is_canonical_store_path_or_subpath)
     {
         return Err("worker transport executable is not an admitted immutable Nix program".into());
     }

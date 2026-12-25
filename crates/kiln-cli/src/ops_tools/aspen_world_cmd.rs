@@ -365,9 +365,12 @@ fn read_declarative_config_utf8_bounded(path: &Path, max_bytes: u64) -> Result<S
     if pre_meta.file_type().is_symlink() {
         let canonical = fs::canonicalize(path)
             .map_err(|err| format!("failed to canonicalize '{}': {err}", path.display()))?;
-        if !canonical.starts_with("/nix/store") {
+        if !canonical
+            .to_str()
+            .is_some_and(onix_fleet_wire_core::store_path::is_canonical_store_path_or_subpath)
+        {
             return Err(format!(
-                "refusing symlink '{}' resolving outside /nix/store ('{}')",
+                "refusing symlink '{}' resolving outside canonical store ('{}')",
                 path.display(),
                 canonical.display()
             ));

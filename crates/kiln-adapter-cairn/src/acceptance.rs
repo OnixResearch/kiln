@@ -8,12 +8,12 @@ use cairn_core::{
     AgentArtifactReference, AgentExecutionResult, AgentVerificationContract, canonical_json_hash,
     evaluate_authoritative_agent_completion,
 };
-use kiln_review_core::change_review::CiCheck;
 use kiln_impl_core::{
     CandidateHandoff, CandidateVerification, ImplementationAttempt, ImplementationWork,
     VERIFICATION_SCHEMA, WorkSourceKind, admit_candidate_handoff, admit_candidate_verification,
 };
 use kiln_implementer::verification::{FrozenProgram, VerificationRun, command};
+use kiln_review_core::change_review::CiCheck;
 
 /// Adapt only controller-created observations. A JSON worker manifest cannot
 /// construct VerificationRun and CLI schema validation cannot substitute for it.
@@ -176,10 +176,14 @@ fn adapt_observation(
 fn frozen_json(material: &FrozenProgram) -> Result<serde_json::Value, String> {
     const MAX_MATERIAL_BYTES: u64 = 16 * 1024 * 1024;
     if !material.path.is_absolute()
-        || !material.path.starts_with("/nix/store")
+        || !material
+            .path
+            .to_str()
+            .is_some_and(onix_fleet_wire_core::store_path::is_canonical_store_path_or_subpath)
         || !fs::canonicalize(&material.path)
             .map_err(text)?
-            .starts_with("/nix/store")
+            .to_str()
+            .is_some_and(onix_fleet_wire_core::store_path::is_canonical_store_path_or_subpath)
     {
         return Err("Cairn policy/registry material must be immutable admitted inputs".into());
     }

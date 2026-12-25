@@ -10,8 +10,8 @@ use kiln_impl_core::campaign::{
     CampaignState, Freshness, MAX_CONTEXT_ITEMS, MAX_CONTEXT_MANIFEST_BYTES, MemberBinding,
     PendingEffect, RetainedAttemptContext,
 };
-use kiln_types::ContentId;
 use kiln_implementer::campaign::{CampaignObservation, CampaignStore};
+use kiln_types::ContentId;
 use serde_json::{Value, json};
 
 use super::{ImplementationCampaignDriveProfile, id, selected_member_binding, text};
@@ -23,7 +23,9 @@ pub(super) fn validate(profile: &ImplementationCampaignDriveProfile) -> Result<(
         || profile.decision_contexts.iter().any(|(identity, path)| {
             identity.validate().is_err()
                 || !path.is_absolute()
-                || !path.starts_with("/nix/store")
+                || !path.to_str().is_some_and(
+                    onix_fleet_wire_core::store_path::is_canonical_store_path_or_subpath,
+                )
                 || path
                     .components()
                     .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
@@ -39,7 +41,10 @@ pub(super) fn validate(profile: &ImplementationCampaignDriveProfile) -> Result<(
 
 fn read_projection(path: &Path, identity: &ContentId) -> Result<Vec<u8>, String> {
     let resolved = fs::canonicalize(path).map_err(text)?;
-    if !resolved.starts_with("/nix/store") {
+    if !resolved
+        .to_str()
+        .is_some_and(onix_fleet_wire_core::store_path::is_canonical_store_path_or_subpath)
+    {
         return Err("decision projection resolves outside the immutable store".into());
     }
     let metadata = fs::metadata(&resolved).map_err(text)?;

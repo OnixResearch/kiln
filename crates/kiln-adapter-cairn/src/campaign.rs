@@ -47,7 +47,10 @@ pub struct CairnCampaignReader<R> {
 impl<R: CairnRuntime> CairnCampaignReader<R> {
     pub fn new(profile: CairnCampaignProfile, runtime: R) -> Result<Self, String> {
         if !profile.executable.is_absolute()
-            || !profile.executable.starts_with("/nix/store")
+            || !profile
+                .executable
+                .to_str()
+                .is_some_and(onix_fleet_wire_core::store_path::is_canonical_store_path_or_subpath)
             || profile.executable.components().any(|part| {
                 matches!(
                     part,

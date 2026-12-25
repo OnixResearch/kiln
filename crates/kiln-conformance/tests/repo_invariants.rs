@@ -2651,3 +2651,186 @@ fn negative_mantlepkgs_lock_ratchet_rejects_drift_and_nix_store() {
         .is_err()
     );
 }
+
+const RAW_NIX_STORE_ADMISSION_PATTERNS: &[&str] =
+    &[".starts_with(\"/nix/store", ".strip_prefix(\"/nix/store"];
+
+const COLLAPSED_STORE_WAIST_CRATE_DIRS: &[&str] = &[
+    "crates/kiln-hosted",
+    "crates/kiln-microvm",
+    "crates/kiln-implementer",
+    "crates/kiln-adapter-lattice",
+    "crates/kiln-ci-core",
+    "crates/kiln-cairn-service",
+    "crates/kiln-adapter-cairn",
+    "crates/kiln-adapter-patchgate",
+    "crates/kiln-cli",
+];
+
+/// Scoped pure-Nix adapters and explicit `FORBIDDEN_NIX_STORE_PREFIX` guards
+/// permitted to reference raw `/nix/store` prefix checks. Every other
+/// production crate — including all [`COLLAPSED_STORE_WAIST_CRATE_DIRS`] — is
+/// ratcheted to exact count `0` and must route through
+/// `onix_fleet_wire_core::store_path`.
+const SCOPED_RAW_NIX_STORE_FILES: &[&str] = &[
+    "crates/kiln-adapter-mantle/src/mantlepkgs.rs",
+    "crates/kiln-adapter-nix-eval/src/onix.rs",
+    "crates/kiln-adapter-nix-eval/src/runtime.rs",
+    "crates/kiln-adapter-nix-eval/src/wire.rs",
+    "crates/kiln-onixos-pilot/src/main.rs",
+    "crates/kiln-onixos-pilot/src/mantlepkgs_catalog.rs",
+    "crates/kiln-review-service/src/preview/nix.rs",
+];
+
+fn is_non_test_production_rs_path(rel_path: &str) -> bool {
+    let file_name = Path::new(rel_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    !rel_path.contains("/tests/") && file_name != "tests.rs" && !file_name.ends_with("_tests.rs")
+}
+
+fn find_raw_nix_store_admission_in_source(source: &str) -> Vec<(usize, &'static str)> {
+    let prod = strip_cfg_test_sections(source);
+    let mut hits = Vec::new();
+    for (idx, line) in prod.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        for &pattern in RAW_NIX_STORE_ADMISSION_PATTERNS {
+            if line.contains(pattern) {
+                hits.push((idx.saturating_add(1), pattern));
+            }
+        }
+    }
+    hits
+}
+
+#[test]
+fn production_crates_funnel_store_path_checks_through_canonical_waist() -> Result<(), String> {
+    let root = workspace_root()?;
+    let scoped: BTreeSet<&str> = SCOPED_RAW_NIX_STORE_FILES.iter().copied().collect();
+
+    for &crate_dir in COLLAPSED_STORE_WAIST_CRATE_DIRS {
+        let src_dir = root.join(crate_dir).join("src");
+        if !src_dir.is_dir() {
+            return Err(format!(
+                "collapsed store-waist crate src directory missing: {crate_dir}/src"
+            ));
+        }
+        let prefix = format!("{crate_dir}/");
+        for &allowed in SCOPED_RAW_NIX_STORE_FILES {
+            if allowed.starts_with(&prefix) {
+                return Err(format!(
+                    "collapsed crate {crate_dir} must not appear in SCOPED_RAW_NIX_STORE_FILES ({allowed})"
+                ));
+            }
+        }
+    }
+
+    let crates_root = root.join("crates");
+    let entries = fs::read_dir(&crates_root)
+        .map_err(|err| format!("failed to read {}: {err}", crates_root.display()))?;
+    let mut violations = Vec::new();
+    let mut observed_scoped_hits = BTreeSet::new();
+
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("dir entry error in crates/: {err}"))?;
+        let src_dir = entry.path().join("src");
+        if !src_dir.is_dir() {
+            continue;
+        }
+        let mut rs_files = Vec::new();
+        collect_rs_files(&src_dir, &mut rs_files)?;
+        for file in rs_files {
+            let rel = file
+                .strip_prefix(&root)
+                .map_err(|err| format!("strip_prefix failed for {}: {err}", file.display()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if !is_non_test_production_rs_path(&rel) {
+                continue;
+            }
+            let content =
+                fs::read_to_string(&file).map_err(|err| format!("failed to read {rel}: {err}"))?;
+            let hits = find_raw_nix_store_admission_in_source(&content);
+            if hits.is_empty() {
+                continue;
+            }
+            if scoped.contains(rel.as_str()) {
+                observed_scoped_hits.insert(rel);
+                continue;
+            }
+            for (line_no, pattern) in hits {
+                violations.push(format!(
+                    "{rel}:{line_no}: raw `{pattern}` bypasses onix_fleet_wire_core::store_path narrow waist"
+                ));
+            }
+        }
+    }
+
+    for &allowed in SCOPED_RAW_NIX_STORE_FILES {
+        if !observed_scoped_hits.contains(allowed) {
+            violations.push(format!(
+                "stale SCOPED_RAW_NIX_STORE_FILES entry (tighten allowlist): {allowed}"
+            ));
+        }
+    }
+
+    if !violations.is_empty() {
+        return Err(format!(
+            "store-path narrow waist ratchet violations ({}):\n{}",
+            violations.len(),
+            violations.join("\n")
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn negative_store_waist_ratchet_rejects_raw_nix_store_checks() {
+    let clean = r#"
+use onix_fleet_wire_core::store_path::{
+    is_canonical_store_path_or_subpath, is_canonical_store_root_or_subpath,
+    strip_canonical_store_prefix,
+};
+// path.starts_with("/nix/store") in comment is ignored
+fn admit(p: &str) -> bool {
+    is_canonical_store_path_or_subpath(p)
+        && !is_canonical_store_root_or_subpath("/var/lib/work")
+        && strip_canonical_store_prefix(p).is_some()
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn mock() {
+        assert!("/nix/store/abc".starts_with("/nix/store/"));
+        assert!("/nix/store/abc".strip_prefix("/nix/store/").is_some());
+    }
+}
+"#;
+    assert!(
+        find_raw_nix_store_admission_in_source(clean).is_empty(),
+        "clean narrow-waist code and #[cfg(test)] must pass"
+    );
+
+    let bad_starts_with_root =
+        "fn f(p: &std::path::Path) -> bool { p.starts_with(\"/nix/store\") }\n";
+    assert_eq!(
+        find_raw_nix_store_admission_in_source(bad_starts_with_root),
+        vec![(1, ".starts_with(\"/nix/store")]
+    );
+
+    let bad_starts_with_prefix = "fn f(p: &str) -> bool { p.starts_with(\"/nix/store/\") }\n";
+    assert_eq!(
+        find_raw_nix_store_admission_in_source(bad_starts_with_prefix),
+        vec![(1, ".starts_with(\"/nix/store")]
+    );
+
+    let bad_strip_prefix = "fn f(p: &str) -> Option<&str> { p.strip_prefix(\"/nix/store/\") }\n";
+    assert_eq!(
+        find_raw_nix_store_admission_in_source(bad_strip_prefix),
+        vec![(1, ".strip_prefix(\"/nix/store")]
+    );
+}

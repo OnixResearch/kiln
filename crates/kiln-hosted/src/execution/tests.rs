@@ -1,9 +1,14 @@
 use super::*;
 use crate::fleet::Executable;
 use kiln_microvm::backend::{Capabilities, NetworkCapability};
+use kiln_types::ContentId;
 use rusqlite::params;
 use serde_json::json;
 use std::collections::BTreeMap;
+
+fn blake3_id(ch: &str) -> ContentId {
+    ContentId::from_blake3_hex(ch.repeat(64)).unwrap_or_else(|e| unreachable!("{e:?}"))
+}
 // r[verify kiln.hosted.execution.scenario.teardown]
 #[test]
 fn cancellation_does_not_turn_uncertain_teardown_into_safe_completion() {
@@ -34,7 +39,7 @@ fn financial_admission_rounds_up_and_enforces_operator_maximum() {
 fn namespaces_never_admit_hostile_jobs() {
     let e = Executable {
         path: "/missing".into(),
-        blake3: "0".repeat(64),
+        blake3: blake3_id("0"),
     };
     let backend = Backend::Namespaces {
         unshare: e.clone(),
@@ -371,7 +376,7 @@ fn untrusted_runs_need_a_declared_untrusted_capable_microvm_runner() {
     assert!(admit_untrusted_host(&overridden, &unsafe_host).is_ok());
     let e = Executable {
         path: "/missing".into(),
-        blake3: "0".repeat(64),
+        blake3: blake3_id("0"),
     };
     let namespaces = Backend::Namespaces {
         unshare: e.clone(),
@@ -731,11 +736,11 @@ fn snapshot_capability_refuses_warm_pools() {
 fn cloud_hypervisor_runner_declares_phase_one_capabilities() {
     let executable = Executable {
         path: "/missing".into(),
-        blake3: "0".repeat(64),
+        blake3: blake3_id("0"),
     };
     let image = Image {
         path: "/missing".into(),
-        blake3: "0".repeat(64),
+        blake3: blake3_id("0"),
     };
     let backend = Backend::CloudHypervisor {
         cloud_hypervisor: executable,
@@ -798,11 +803,11 @@ fn unikernel_admits_only_no_network_trusted_execution() {
     let backend = |network| Backend::Unikernel {
         firecracker: Executable {
             path: "/nix/store/example/firecracker".into(),
-            blake3: "0".repeat(64),
+            blake3: blake3_id("0"),
         },
         kernel: Image {
             path: "/nix/store/example/unikraft".into(),
-            blake3: "1".repeat(64),
+            blake3: blake3_id("1"),
         },
         project: "unikraft".into(),
         version: "a4c494e80141bd402961c7d96150dd218c79db37".into(),

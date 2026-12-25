@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kiln_ci_core::provider::{Operation, OperationRequest, ProviderRole, admit_operation};
+use kiln_provider_api::{PortFailure, PortResult};
 use kiln_review_core::review::{
     ChangeReview, ReviewDecision, ReviewEffectPlan, ReviewEvaluationObservation,
     admit_review_observation, validate_review_effect_plan,
 };
 use kiln_types::CONTRACT_VERSION_V1;
-use kiln_provider_api::{PortFailure, PortResult};
 use serde::Deserialize;
 
 use crate::profile::{canonical_identity, native_hash, sha256, validate_main, validate_profile};
@@ -553,7 +553,8 @@ fn validate_record(
 }
 
 fn store_path(value: &str) -> bool {
-    value.starts_with("/nix/store/") && !value.chars().any(char::is_control)
+    onix_fleet_wire_core::store_path::is_canonical_store_path_or_subpath(value)
+        && !value.chars().any(char::is_control)
 }
 
 fn valid_tree(tree: &StoreTree) -> bool {

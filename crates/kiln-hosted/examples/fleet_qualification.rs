@@ -640,7 +640,8 @@ fn operator_config(db: &Connection, setup: SetupInput) -> Result<Config> {
     Ok(Config {
         driver: Executable {
             path: setup.driver_path,
-            blake3: setup.driver_blake3,
+            blake3: kiln_types::ContentId::from_blake3_hex(setup.driver_blake3)
+                .map_err(|err| format!("{err:?}"))?,
         },
         organizations: vec![ORGANIZATION.into()],
         pricing,

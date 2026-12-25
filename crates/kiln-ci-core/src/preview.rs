@@ -95,7 +95,7 @@ fn reject(code: &str, message: &str) -> Diagnostic {
 }
 #[must_use]
 pub fn store_path(path: &str) -> bool {
-    let Some(name) = path.strip_prefix("/nix/store/") else {
+    let Some(name) = onix_fleet_wire_core::store_path::strip_canonical_store_prefix(path) else {
         return false;
     };
     name.len() > 33

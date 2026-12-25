@@ -742,7 +742,7 @@ fn host_effect(
             token,
             "cloud-hypervisor",
             &binary,
-            &runner.vmm.blake3,
+            runner.vmm.blake3.as_str(),
             true,
             Duration::from_millis(runner.policy.boot_timeout_ms),
         )?;
@@ -782,7 +782,7 @@ fn host_effect(
                 token,
                 "cloud-hypervisor",
                 &binary,
-                &runner.vmm.blake3,
+                runner.vmm.blake3.as_str(),
                 true,
                 API_TIMEOUT,
             )?;
@@ -794,7 +794,7 @@ fn host_effect(
         token,
         "cloud-hypervisor",
         &binary,
-        &runner.vmm.blake3,
+        runner.vmm.blake3.as_str(),
         true,
         API_TIMEOUT,
     )?
@@ -808,7 +808,7 @@ fn host_effect(
                     token,
                     "cloud-hypervisor",
                     &binary,
-                    &runner.vmm.blake3,
+                    runner.vmm.blake3.as_str(),
                     true,
                     API_TIMEOUT,
                 )?;
@@ -834,7 +834,7 @@ fn host_effect(
                         token,
                         "cloud-hypervisor",
                         &binary,
-                        &runner.vmm.blake3,
+                        runner.vmm.blake3.as_str(),
                         true,
                         API_TIMEOUT,
                     )?;
@@ -915,7 +915,7 @@ fn host_control_observation(
         &operation.binding.unit,
         "cloud-hypervisor",
         &binary,
-        &runner.vmm.blake3,
+        runner.vmm.blake3.as_str(),
         true,
         API_TIMEOUT,
     )?
@@ -936,7 +936,7 @@ fn host_control_observation(
         &operation.binding.unit,
         "cloud-hypervisor",
         &binary,
-        &runner.vmm.blake3,
+        runner.vmm.blake3.as_str(),
         true,
         API_TIMEOUT,
     )?;

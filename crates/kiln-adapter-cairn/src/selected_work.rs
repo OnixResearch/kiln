@@ -150,7 +150,10 @@ pub struct CairnSelectedWorkReader<R> {
 impl<R: CairnRuntime> CairnSelectedWorkReader<R> {
     pub fn new(profile: CairnCampaignProfile, runtime: R) -> Result<Self, String> {
         if !profile.executable.is_absolute()
-            || !profile.executable.starts_with("/nix/store")
+            || !profile
+                .executable
+                .to_str()
+                .is_some_and(onix_fleet_wire_core::store_path::is_canonical_store_path_or_subpath)
             || !profile.repository_root.is_absolute()
             || !profile.policy_path.is_absolute()
             || profile.executable_identity.validate().is_err()

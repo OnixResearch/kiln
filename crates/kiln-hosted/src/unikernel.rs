@@ -501,7 +501,7 @@ pub(crate) fn run_job(
                 unit,
                 "firecracker",
                 &executable,
-                &firecracker.blake3,
+                firecracker.blake3.as_str(),
                 false,
                 Duration::from_secs(5).min(remaining(deadline, Instant::now())?),
             );

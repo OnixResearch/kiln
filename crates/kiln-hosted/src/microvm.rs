@@ -394,13 +394,13 @@ pub(crate) fn admit_pool_path(directory: &Path, work_root: &Path) -> Result<(), 
     let length = directory.as_os_str().len();
     let Some(dir_text) = directory.to_str() else {
         return Err(
-            "warm pool directory must be a short private path outside work_root and /nix/store"
+            "warm pool directory must be a short private path outside work_root and canonical store"
                 .into(),
         );
     };
     if !normalized
         || directory == Path::new("/")
-        || directory.starts_with("/nix/store")
+        || onix_fleet_wire_core::store_path::is_canonical_store_root_or_subpath(dir_text)
         || directory.starts_with(work_root)
         || work_root.starts_with(directory)
         || length + POOL_SOCKET_SUFFIX_BYTES > MAX_SOCKET_PATH_BYTES
@@ -409,7 +409,7 @@ pub(crate) fn admit_pool_path(directory: &Path, work_root: &Path) -> Result<(), 
             .any(|b| b == 0 || b == b',' || b.is_ascii_control())
     {
         return Err(
-            "warm pool directory must be a short private path outside work_root and /nix/store"
+            "warm pool directory must be a short private path outside work_root and canonical store"
                 .into(),
         );
     }
@@ -1093,9 +1093,9 @@ fn snapshot_identity(runner: &Runner<'_>, slot: &Slot) -> Result<String, String>
     let base = plan::snapshot_identity(&plan::SnapshotInputs {
         vmm_kind: runner.kind,
         vmm_version: runner.version.unwrap_or("unknown"),
-        vmm_blake3: &runner.vmm.blake3,
-        kernel_blake3: &runner.kernel.blake3,
-        initrd_blake3: &runner.initrd.blake3,
+        vmm_blake3: runner.vmm.blake3.as_str(),
+        kernel_blake3: runner.kernel.blake3.as_str(),
+        initrd_blake3: runner.initrd.blake3.as_str(),
         vcpus: runner.policy.vcpus,
         memory_mib: runner.policy.memory_mib,
         source_image_mib: runner.policy.source_image_mib,
@@ -1986,7 +1986,7 @@ pub(crate) fn run_job(
                         job.unit,
                         runner.kind,
                         &paths.vmm,
-                        &runner.vmm.blake3,
+                        runner.vmm.blake3.as_str(),
                         runner.kind == "cloud-hypervisor",
                         Duration::from_millis(runner.policy.boot_timeout_ms.min(2_000)),
                     );
@@ -2341,6 +2341,23 @@ mod tests {
             "/run/kiln/v\x7f.sock",
         ] {
             assert!(text(Path::new(bad)).is_err(), "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn admit_pool_path_rejects_both_nix_and_mantle_store_paths() {
+        let work_root = Path::new("/var/lib/kiln/work");
+        assert!(admit_pool_path(Path::new("/run/kiln/pool"), work_root).is_ok());
+        for forbidden in [
+            "/nix/store",
+            "/nix/store/pool",
+            "/mantle/store",
+            "/mantle/store/pool",
+        ] {
+            assert!(
+                admit_pool_path(Path::new(forbidden), work_root).is_err(),
+                "must reject immutable store pool path {forbidden:?}"
+            );
         }
     }
 }

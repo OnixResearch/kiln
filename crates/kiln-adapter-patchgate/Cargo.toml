@@ -17,6 +17,7 @@ kiln-codec.workspace = true
 kiln-ci-core.workspace = true
 kiln-review-core.workspace = true
 kiln-types.workspace = true
+onix-fleet-wire-core.workspace = true
 kiln-provider-api.workspace = true
 serde.workspace = true
 serde_json.workspace = true

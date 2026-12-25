@@ -6,6 +6,7 @@ use bounded_exec::{
     CommandSpec, Completion, EnvironmentMode, ExecutionLimits, Input, OutcomePolicy, RunRequest,
     TerminationScope,
 };
+use kiln_types::ContentId;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,7 +17,7 @@ use serde_json::{Value, json};
 #[serde(deny_unknown_fields)]
 pub struct Executable {
     pub path: PathBuf,
-    pub blake3: String,
+    pub blake3: ContentId,
 }
 impl Executable {
     pub fn verify(&self) -> Result<PathBuf, String> {
@@ -25,17 +26,22 @@ impl Executable {
             .canonicalize()
             .map_err(|_| "reviewed executable unavailable")?;
         if !self.path.is_absolute()
-            || !self.path.starts_with("/nix/store")
+            || !self
+                .path
+                .to_str()
+                .is_some_and(onix_fleet_wire_core::store_path::is_canonical_store_path_or_subpath)
             || self.path.components().any(|part| {
                 !matches!(
                     part,
                     std::path::Component::RootDir | std::path::Component::Normal(_)
                 )
             })
-            || !path.starts_with("/nix/store")
-            || self.blake3.len() != 64
+            || !path
+                .to_str()
+                .is_some_and(onix_fleet_wire_core::store_path::is_canonical_store_path_or_subpath)
+            || self.blake3.validate().is_err()
         {
-            return Err("executable must have an immutable Nix-store path and exact BLAKE3".into());
+            return Err("executable must have an immutable store path and exact BLAKE3".into());
         }
         let metadata = std::fs::metadata(&path).map_err(|_| "executable unavailable")?;
         if !metadata.is_file() || metadata.len() > 268_435_456 {
@@ -54,7 +60,7 @@ impl Executable {
             }
             hasher.update(buffer.get(..count).ok_or("executable read count invalid")?);
         }
-        if hasher.finalize().to_hex().as_str() != self.blake3 {
+        if hasher.finalize().to_hex().as_str() != self.blake3.as_str() {
             return Err("reviewed executable changed".into());
         }
         // Preserve the immutable admitted basename: multicall binaries select
@@ -581,7 +587,8 @@ mod tests {
         let config = Config {
             driver: Executable {
                 path: "/tmp/unreviewed".into(),
-                blake3: "0".repeat(64),
+                blake3: ContentId::from_blake3_hex("0".repeat(64))
+                    .unwrap_or_else(|e| unreachable!("{e:?}")),
             },
             organizations: vec!["org".into()],
             pricing: None,

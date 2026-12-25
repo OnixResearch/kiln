@@ -273,14 +273,14 @@ impl StepPropertyValue {
             }
             Self::ContentDigest(digest) => digest.validate(),
             Self::StorePath(path) => {
-                if !path.starts_with("/nix/store/")
+                if !onix_fleet_wire_core::store_path::is_canonical_store_path_or_subpath(path)
                     || path.len() > MAX_PARAM_STRING_BYTES
                     || path.chars().any(|ch| ch.is_whitespace() || ch.is_control())
                 {
                     return Err(Diagnostic::new(
                         "invalid_step_store_path",
                         "step.property",
-                        "store_path property must start with `/nix/store/` and contain no whitespace",
+                        "store_path property must start with `/mantle/store/` or `/nix/store/` and contain no whitespace",
                     ));
                 }
                 Ok(())
@@ -1066,5 +1066,44 @@ impl StepExecutionTracker {
             }
         }
         cancelled
+    }
+}
+
+#[cfg(test)]
+mod store_waist_tests {
+    use alloc::string::String;
+
+    use super::StepPropertyValue;
+
+    #[test]
+    fn step_store_path_property_admits_mantle_and_nix_stores() {
+        assert!(
+            StepPropertyValue::StorePath(String::from(
+                "/mantle/store/faf1ib9q6bns3lq0lihws2pjm9l6sqcj-pkg"
+            ))
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            StepPropertyValue::StorePath(String::from(
+                "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-pkg"
+            ))
+            .validate()
+            .is_ok()
+        );
+        for rejected in [
+            "/mantle/store",
+            "/mantle/store/",
+            "/nix/store",
+            "/nix/store/",
+            "/tmp/pkg",
+        ] {
+            assert!(
+                StepPropertyValue::StorePath(String::from(rejected))
+                    .validate()
+                    .is_err(),
+                "expected rejection for {rejected}"
+            );
+        }
     }
 }

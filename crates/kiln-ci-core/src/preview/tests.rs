@@ -250,3 +250,17 @@ fn preview_decision_never_changes_original_build_evidence() {
     assert!(admitted(&p, &o, &d).is_err());
     assert_eq!(o, before);
 }
+
+#[test]
+fn preview_store_path_admits_mantle_and_nix_stores() {
+    assert!(store_path(
+        "/mantle/store/faf1ib9q6bns3lq0lihws2pjm9l6sqcj-hello"
+    ));
+    assert!(store_path(
+        "/nix/store/00000000000000000000000000000000-hello"
+    ));
+    assert!(!store_path(
+        "/mantle/store/faf1ib9q6bns3lq0lihws2pjm9l6sqcj-hello.drv"
+    ));
+    assert!(!store_path("/tmp/00000000000000000000000000000000-hello"));
+}

@@ -53,7 +53,7 @@ pub fn load_manifest(path: &Path) -> Result<(GuestManifest, ContentId), String> 
     for object in [&manifest.kernel, &manifest.initrd, &manifest.vmm.binary] {
         Executable {
             path: PathBuf::from(&object.path),
-            blake3: object.blake3.as_str().to_string(),
+            blake3: object.blake3.clone(),
         }
         .verify()
         .map_err(|e| format!("guest object {}: {e}", object.path))?;
@@ -67,15 +67,15 @@ pub fn backend(manifest: &GuestManifest, boot_timeout_ms: u64) -> Backend {
     Backend::CloudHypervisor {
         cloud_hypervisor: Executable {
             path: PathBuf::from(&manifest.vmm.binary.path),
-            blake3: manifest.vmm.binary.blake3.as_str().to_string(),
+            blake3: manifest.vmm.binary.blake3.clone(),
         },
         kernel: Image {
             path: PathBuf::from(&manifest.kernel.path),
-            blake3: manifest.kernel.blake3.as_str().to_string(),
+            blake3: manifest.kernel.blake3.clone(),
         },
         initrd: Image {
             path: PathBuf::from(&manifest.initrd.path),
-            blake3: manifest.initrd.blake3.as_str().to_string(),
+            blake3: manifest.initrd.blake3.clone(),
         },
         guest_shell: GUEST_SHELL.into(),
         vcpus: manifest.resources.vcpus,
@@ -181,7 +181,7 @@ fn accept(
         &operation.binding.unit,
         "cloud-hypervisor",
         &binary,
-        &runner.vmm.blake3,
+        runner.vmm.blake3.as_str(),
         true,
         CONFINEMENT_WAIT,
     )?

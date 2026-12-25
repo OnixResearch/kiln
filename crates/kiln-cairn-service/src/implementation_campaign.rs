@@ -19,7 +19,6 @@ use kiln_impl_core::{
     },
     continuation::ContinuationPolicy,
 };
-use kiln_types::ContentId;
 use kiln_implementer::{
     campaign::{
         CampaignClaim, CampaignDriveShell, CampaignEffectConsumer, CampaignOwnerObservation,
@@ -27,6 +26,7 @@ use kiln_implementer::{
     },
     campaign_consumer::{CampaignClaimOutcome, CanonicalCampaignLedgers},
 };
+use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
 
 mod adoption;
@@ -43,12 +43,13 @@ pub use delivery::{NativeDeliveryRoute, route_supports_goal};
 /// Callback supplied by `kiln-web-service` to observe native Git review
 /// authority from `service.json` and `review.json` profiles without creating
 /// a crate dependency cycle back to `kiln-web-service`.
-pub type NativeReviewAuthorityFn = fn(
-    &Path,
-    &Path,
-    &str,
-    &str,
-) -> Result<kiln_implementer::native_publication::NativeGitReviewAuthority, String>;
+pub type NativeReviewAuthorityFn =
+    fn(
+        &Path,
+        &Path,
+        &str,
+        &str,
+    ) -> Result<kiln_implementer::native_publication::NativeGitReviewAuthority, String>;
 
 const MAX_VERIFICATION_ROUTES: usize = 64;
 const MAX_DRIVE_OPERATIONS: u32 = 128;
@@ -477,10 +478,7 @@ impl CampaignDriveShell for NativeCampaignConsumer {
         let enrollment = read_json(&profile.worker.enrollment)?;
         let mut owner =
             kiln_implementer::Implementer::open(&profile.implementation_database, enrollment)?;
-        profile.configure_authority(
-            &mut owner,
-            kiln_impl_core::grant::GrantRole::Coding,
-        )?;
+        profile.configure_authority(&mut owner, kiln_impl_core::grant::GrantRole::Coding)?;
         let now_ms = wall_clock_ms()?;
         attach_swarm_mirror(profile, &mut owner, now_ms)?;
         let work = owner
@@ -898,8 +896,7 @@ impl NativeCampaignConsumer {
             .handoff
             .as_ref()
             .map(|handoff| {
-                kiln_impl_core::admit_candidate_handoff(work, attempt, handoff)
-                    .map_err(show)
+                kiln_impl_core::admit_candidate_handoff(work, attempt, handoff).map_err(show)
             })
             .transpose()?;
         let verified = attempt.phase == AttemptPhase::Verified && attempt.verification.is_some();
@@ -1292,8 +1289,12 @@ fn worker_arguments(
 
 fn immutable_program(path: &Path) -> Result<PathBuf, String> {
     let resolved = fs::canonicalize(path).map_err(text)?;
-    if !resolved.starts_with("/nix/store") || !resolved.is_file() {
-        return Err("campaign role program must resolve to its immutable Nix-store cohort".into());
+    if !resolved
+        .to_str()
+        .is_some_and(onix_fleet_wire_core::store_path::is_canonical_store_path_or_subpath)
+        || !resolved.is_file()
+    {
+        return Err("campaign role program must resolve to its immutable store cohort".into());
     }
     Ok(resolved)
 }
@@ -1468,12 +1469,7 @@ fn attach_swarm_mirror(
                 .cloned()
                 .unwrap_or_else(|| work.project.clone()),
         };
-        match kiln_impl_core::swarm::evaluate_overlap(
-            &views,
-            &closure_from,
-            &scope,
-            now_ms,
-        ) {
+        match kiln_impl_core::swarm::evaluate_overlap(&views, &closure_from, &scope, now_ms) {
             kiln_impl_core::swarm::OverlapDecision::Deferred {
                 message_id,
                 author,

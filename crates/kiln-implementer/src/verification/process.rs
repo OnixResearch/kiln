@@ -14,13 +14,17 @@ pub(super) struct Output {
 }
 
 pub(super) fn admit_program(program: &FrozenProgram) -> Result<(), String> {
-    // Nix store is the admitted immutable executable cohort, not a worker path.
+    // Canonical immutable store (/mantle/store or /nix/store) is the admitted executable cohort.
     if !program.path.is_absolute()
-        || !program.path.starts_with("/nix/store")
+        || !program
+            .path
+            .to_str()
+            .is_some_and(onix_fleet_wire_core::store_path::is_canonical_store_path_or_subpath)
         || program.blake3.len() != 64
         || !std::fs::canonicalize(&program.path)
             .map_err(text)?
-            .starts_with("/nix/store")
+            .to_str()
+            .is_some_and(onix_fleet_wire_core::store_path::is_canonical_store_path_or_subpath)
         || digest(&bounded_file(&program.path, MAX_FILE_BYTES)?) != program.blake3
     {
         return Err("verification executable path or BLAKE3 differs from immutable profile".into());

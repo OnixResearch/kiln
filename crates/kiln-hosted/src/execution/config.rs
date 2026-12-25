@@ -3,13 +3,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::fleet::Executable;
+use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Image {
     pub path: PathBuf,
-    pub blake3: String,
+    pub blake3: ContentId,
 }
 impl Image {
     pub(crate) fn verify(&self) -> Result<PathBuf, String> {
@@ -443,7 +444,11 @@ impl Config {
             .work_root
             .canonicalize()
             .map_err(|_| "execution workspace root unavailable")?;
-        if root == Path::new("/") || root.starts_with("/nix/store") {
+        if root == Path::new("/")
+            || root
+                .to_str()
+                .is_none_or(onix_fleet_wire_core::store_path::is_canonical_store_root_or_subpath)
+        {
             return Err("invalid private customer workspace root".into());
         }
         for (label, backend) in &self.runners {

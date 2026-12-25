@@ -287,18 +287,19 @@ pub struct GuestManifest {
 
 fn store_path(object: &StoreObject, field: &str) -> Result<(), Diagnostic> {
     content(&object.blake3, field)?;
-    let admitted = object.path.starts_with("/nix/store/")
-        && object.path.len() <= MAX_TEXT_BYTES
-        && !object.path.contains("/../")
-        && !object.path.contains("/./")
-        && !object.path.contains('\0');
+    let admitted =
+        onix_fleet_wire_core::store_path::is_canonical_store_path_or_subpath(&object.path)
+            && object.path.len() <= MAX_TEXT_BYTES
+            && !object.path.contains("/../")
+            && !object.path.contains("/./")
+            && !object.path.contains('\0');
     if admitted {
         Ok(())
     } else {
         Err(refused(
             "lattice_worker_store_object",
             field,
-            "guest object must be an exact Nix store path",
+            "guest object must be an exact canonical store path",
         ))
     }
 }
@@ -1098,5 +1099,36 @@ mod tests {
         let tail = bounded_tail(&long);
         assert!(tail.len() <= MAX_REPORT_TAIL_BYTES + 1);
         assert!(tail.ends_with(" é"));
+    }
+
+    #[test]
+    fn guest_store_object_admits_mantle_and_nix_store_paths() {
+        let hash = id('a');
+        let mantle = StoreObject {
+            path: "/mantle/store/faf1ib9q6bns3lq0lihws2pjm9l6sqcj-kernel".into(),
+            blake3: hash.clone(),
+        };
+        assert!(store_path(&mantle, "kernel").is_ok());
+        let nix = StoreObject {
+            path: "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-kernel".into(),
+            blake3: hash.clone(),
+        };
+        assert!(store_path(&nix, "kernel").is_ok());
+        for rejected in [
+            "/mantle/store",
+            "/mantle/store/",
+            "/nix/store",
+            "/nix/store/",
+            "/tmp/kernel",
+        ] {
+            let bad = StoreObject {
+                path: rejected.into(),
+                blake3: hash.clone(),
+            };
+            assert!(
+                store_path(&bad, "kernel").is_err(),
+                "expected rejection for {rejected}"
+            );
+        }
     }
 }

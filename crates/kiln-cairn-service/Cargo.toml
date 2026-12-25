@@ -24,6 +24,7 @@ kiln-ci-core.workspace = true
 kiln-impl-core.workspace = true
 kiln-review-core.workspace = true
 kiln-types.workspace = true
+onix-fleet-wire-core.workspace = true
 kiln-implementer.workspace = true
 kiln-provider-api.workspace = true
 kiln-review-service = { path = "../kiln-review-service" }

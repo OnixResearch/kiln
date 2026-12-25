@@ -5,6 +5,10 @@ use core::fmt;
 
 use serde::{Deserialize, Serialize};
 
+/// Canonical Mantle store root directory (without trailing slash).
+pub const MANTLE_STORE_ROOT: &str = "/mantle/store";
+/// Canonical Nix store root directory (without trailing slash).
+pub const NIX_STORE_ROOT: &str = "/nix/store";
 /// Canonical Mantle store root prefix.
 pub const MANTLE_STORE_PREFIX: &str = "/mantle/store/";
 /// Canonical Nix store root prefix.
@@ -21,6 +25,30 @@ const MAX_STORE_PATH_BYTES_U64: u64 = 512;
 pub fn strip_canonical_store_prefix(path: &str) -> Option<&str> {
     path.strip_prefix(MANTLE_STORE_PREFIX)
         .or_else(|| path.strip_prefix(NIX_STORE_PREFIX))
+}
+
+/// Return `true` when `path` names a store entry or subpath strictly under an
+/// admitted canonical store root (`/mantle/store/<entry>...` or
+/// `/nix/store/<entry>...`), rejecting bare store roots, empty trailing
+/// prefixes, double leading slashes, and lookalike prefixes such as
+/// `/nix/store-evil/...`.
+#[must_use]
+pub fn is_canonical_store_path_or_subpath(path: &str) -> bool {
+    strip_canonical_store_prefix(path)
+        .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'))
+}
+
+/// Return `true` when `path` is an admitted canonical store root itself
+/// (`/mantle/store` or `/nix/store`) or any path beneath it
+/// (`/mantle/store/...` or `/nix/store/...`).
+///
+/// Intended for fail-closed negative/forbidden guards rejecting mutable work
+/// roots or warm pool directories inside immutable stores.
+#[must_use]
+pub fn is_canonical_store_root_or_subpath(path: &str) -> bool {
+    path == MANTLE_STORE_ROOT
+        || path == NIX_STORE_ROOT
+        || strip_canonical_store_prefix(path).is_some()
 }
 
 /// Fail-closed validation errors for Nix store paths.
@@ -272,5 +300,61 @@ mod tests {
             validate_nix_store_path(&oversized),
             Err(StorePathError::TooLong { .. })
         ));
+    }
+
+    #[test]
+    fn canonical_store_path_and_root_helpers_admit_mantle_and_nix() {
+        for admitted in [
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-foo",
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-foo/bin/tool",
+            "/mantle/store/faf1ib9q6bns3lq0lihws2pjm9l6sqcj-onixos-system-aspen2",
+            "/mantle/store/faf1ib9q6bns3lq0lihws2pjm9l6sqcj-pkg/bin/cairn",
+        ] {
+            assert!(
+                is_canonical_store_path_or_subpath(admitted),
+                "expected subpath helper to admit {admitted}"
+            );
+            assert!(
+                is_canonical_store_root_or_subpath(admitted),
+                "expected root-or-subpath helper to match {admitted}"
+            );
+        }
+
+        for bare_or_empty in [
+            "/nix/store",
+            "/mantle/store",
+            "/nix/store/",
+            "/mantle/store/",
+            "/nix/store//double",
+            "/mantle/store//double",
+        ] {
+            assert!(
+                !is_canonical_store_path_or_subpath(bare_or_empty),
+                "expected subpath helper to reject {bare_or_empty}"
+            );
+            assert!(
+                is_canonical_store_root_or_subpath(bare_or_empty),
+                "expected root-or-subpath helper to match {bare_or_empty}"
+            );
+        }
+
+        for outside in [
+            "/",
+            "/tmp/foo",
+            "/var/lib/kiln/work",
+            "/nix/store-evil/bin/tool",
+            "/mantle/store-evil/bin/tool",
+            "nix/store/relative",
+            "mantle/store/relative",
+        ] {
+            assert!(
+                !is_canonical_store_path_or_subpath(outside),
+                "expected subpath helper to reject {outside}"
+            );
+            assert!(
+                !is_canonical_store_root_or_subpath(outside),
+                "expected root-or-subpath helper to reject {outside}"
+            );
+        }
     }
 }

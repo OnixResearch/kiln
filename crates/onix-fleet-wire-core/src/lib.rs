@@ -36,6 +36,7 @@ pub use hex::{
     hex_nibble_lower, is_canonical_blake3_hex,
 };
 pub use store_path::{
-    MAX_STORE_PATH_BYTES, NIX_STORE_HASH_LEN, NIX_STORE_PREFIX, StorePathError,
-    validate_nix_store_path,
+    MANTLE_STORE_PREFIX, MANTLE_STORE_ROOT, MAX_STORE_PATH_BYTES, NIX_STORE_HASH_LEN,
+    NIX_STORE_PREFIX, NIX_STORE_ROOT, StorePathError, is_canonical_store_path_or_subpath,
+    is_canonical_store_root_or_subpath, strip_canonical_store_prefix, validate_nix_store_path,
 };

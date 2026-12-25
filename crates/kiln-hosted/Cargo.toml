@@ -33,6 +33,7 @@ irpc.workspace = true
 kiln-adapter-github = { path = "../kiln-adapter-github" }
 kiln-adapter-git = { path = "../kiln-adapter-git" }
 kiln-codec.workspace = true
+onix-fleet-wire-core.workspace = true
 kiln-ci-core.workspace = true
 kiln-fleet-core.workspace = true
 kiln-types.workspace = true
