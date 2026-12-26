@@ -6,7 +6,7 @@
 #   2. Vein Rust<->Nickel Parity (zero-Nix `nickel typecheck` + 0 legacy toolchain strings in workflows)
 #   3. Aspen Fleet Topology & Live Peer Health Projection (strict RFC1918 direct-LAN, iroh-only,
 #      64-hex Ed25519 endpoints, live reachability probe, RankedCasSession-ready JSON projection)
-#   4. Kiln Deploy Control-Plane Hygiene (`scripts/nix_elimination_ratchet.nu` 6/6 PASS)
+#   4. Kiln Deploy Control-Plane Hygiene (`scripts/nix_elimination_ratchet.nu` 9/9 PASS)
 #
 # Zero legacy toolchain invocations, zero Python, zero POSIX shell or coreutils.
 
@@ -670,7 +670,7 @@ def check_kiln_pillar [kiln_repo: string]: nothing -> record {
       ok: false
       nix_invocations: $NIX_INVOCATIONS
       passed_checks: 0
-      total_checks: 6
+      total_checks: 9
       errors: [$"missing ($ratchet_script)"]
       checks: []
     }
@@ -683,7 +683,7 @@ def check_kiln_pillar [kiln_repo: string]: nothing -> record {
       ok: false
       nix_invocations: $NIX_INVOCATIONS
       passed_checks: 0
-      total_checks: 6
+      total_checks: 9
       errors: [$"nix_elimination_ratchet.nu exited ($res.exit_code): ($res.stderr | str trim)"]
       checks: []
     }
@@ -695,7 +695,7 @@ def check_kiln_pillar [kiln_repo: string]: nothing -> record {
       ok: false
       nix_invocations: $NIX_INVOCATIONS
       passed_checks: 0
-      total_checks: 6
+      total_checks: 9
       errors: [$"invalid JSON from nix_elimination_ratchet.nu: ($e.msg)"]
       checks: []
     }
@@ -703,7 +703,7 @@ def check_kiln_pillar [kiln_repo: string]: nothing -> record {
 
   let passed = ($doc.passed_checks? | default 0)
   let total = ($doc.total_checks? | default 0)
-  let ok = (($doc.ok? | default false) and ($passed == 6) and ($total == 6))
+  let ok = (($doc.ok? | default false) and ($passed == 9) and ($total == 9))
   let summary_checks = (
     ($doc.checks? | default [])
     | each { |c|
@@ -724,7 +724,7 @@ def check_kiln_pillar [kiln_repo: string]: nothing -> record {
     passed_checks: $passed
     total_checks: $total
     checks: $summary_checks
-    errors: (if $ok { [] } else { [$"expected 6/6 PASS from nix_elimination_ratchet.nu, got ($passed)/($total)"] })
+    errors: (if $ok { [] } else { [$"expected 9/9 PASS from nix_elimination_ratchet.nu, got ($passed)/($total)"] })
   }
 }
 

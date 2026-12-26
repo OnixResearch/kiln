@@ -3,12 +3,13 @@
 # r[impl kiln.assurance.control_plane_benchmarks]
 # r[impl kiln.assurance.control_plane_benchmarks.scenario]
 
-def run_nickel [args: list<string>] {
+def run_nickel [repo_root: string, args: list<string>] {
     let direct = (which nickel | get -o 0.path | default "")
     if not ($direct | is-empty) {
         ^$direct ...$args | complete
     } else {
-        ^nix develop --option builders "" -c nickel ...$args | complete
+        let mantle_shell = ($repo_root | path join "scripts" "mantle_shell.nu")
+        ^nu $mantle_shell --repo-root $repo_root --exec nickel ...$args | complete
     }
 }
 
@@ -35,13 +36,13 @@ def main [
         if not ($f | path exists) {
             error make { msg: $"missing required Nickel contract: ($f)" }
         }
-        let tc = (run_nickel ["typecheck", $f])
+        let tc = (run_nickel $repo_root ["typecheck", $f])
         if $tc.exit_code != 0 {
             error make { msg: $"nickel typecheck failed for ($f): ($tc.stderr)" }
         }
     }
 
-    let exported = (run_nickel ["export", "--format", "json", $cohort_ncl])
+    let exported = (run_nickel $repo_root ["export", "--format", "json", $cohort_ncl])
     if $exported.exit_code != 0 {
         error make { msg: $"nickel export failed for ($cohort_ncl): ($exported.stderr)" }
     }
@@ -57,6 +58,7 @@ def main [
     }
     $exported.stdout | save --force $cohort_json
 
+    let mantle_shell = ($repo_root | path join "scripts" "mantle_shell.nu")
     let bench_bin = ($env.KILN_BENCH_BIN? | default "" | str trim)
     let bench_res = if not ($bench_bin | is-empty) {
         ^$bench_bin --cohort $cohort_json --out $report_json --json | complete
@@ -65,7 +67,7 @@ def main [
         if not ($cargo_direct | is-empty) {
             ^$cargo_direct run ...$profile_args --locked -p kiln-sim --bin kiln-control-plane-bench -- --cohort $cohort_json --out $report_json --json | complete
         } else {
-            ^nix develop --option builders "" -c cargo run ...$profile_args --locked -p kiln-sim --bin kiln-control-plane-bench -- --cohort $cohort_json --out $report_json --json | complete
+            ^nu $mantle_shell --repo-root $repo_root --exec cargo run ...$profile_args --locked -p kiln-sim --bin kiln-control-plane-bench -- --cohort $cohort_json --out $report_json --json | complete
         }
     }
     if $bench_res.exit_code != 0 {
@@ -85,7 +87,7 @@ def main [
     let validate_src = $"let Contract = import \"($report_contract_ncl)\" in\nlet Raw = ($raw_json_literal) in\n\(std.deserialize 'Json Raw\) | Contract.Report\n"
     $validate_src | save --force $validate_ncl
 
-    let eval_res = (run_nickel ["eval", $validate_ncl])
+    let eval_res = (run_nickel $repo_root ["eval", $validate_ncl])
     if $eval_res.exit_code != 0 {
         rm -rf $work_dir
         error make { msg: $"fail-closed: report failed report-contract.ncl validation: ($eval_res.stderr)" }
@@ -99,7 +101,7 @@ def main [
         if not ($cargo_direct | is-empty) {
             ^$cargo_direct run ...$profile_args --locked -p kiln-sim --bin kiln-control-plane-bench -- --verify-report $report_json | complete
         } else {
-            ^nix develop --option builders "" -c cargo run ...$profile_args --locked -p kiln-sim --bin kiln-control-plane-bench -- --verify-report $report_json | complete
+            ^nu $mantle_shell --repo-root $repo_root --exec cargo run ...$profile_args --locked -p kiln-sim --bin kiln-control-plane-bench -- --verify-report $report_json | complete
         }
     }
     if $seal_res.exit_code != 0 {
