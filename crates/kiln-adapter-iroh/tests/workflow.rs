@@ -1486,23 +1486,20 @@ async fn idle_workflow_stream_times_out_and_releases_concurrency_permit() {
     // Server must time out the idle stream receive and return Deadline (or close the idle
     // connection with Transport if the subsequent accept-loop idle timeout races delivery),
     // releasing its sole concurrency permit.
-    let idle_outcome = timeout(Duration::from_secs(2), idle_rx.recv())
-        .await
-        .expect("idle stream must time out within 2s");
+    let idle_outcome = timeout(Duration::from_secs(2), idle_rx.recv()).await;
     assert!(
         matches!(
             idle_outcome,
-            Err(kiln_adapter_iroh::Error::Deadline | kiln_adapter_iroh::Error::Transport)
+            Ok(Err(
+                kiln_adapter_iroh::Error::Deadline | kiln_adapter_iroh::Error::Transport
+            ))
         ),
-        "expected idle stream to terminate with Deadline or Transport, got {idle_outcome:?}"
+        "expected idle stream to terminate with Deadline or Transport within 2s, got {idle_outcome:?}"
     );
 
     // Peer 2's exchange succeeds immediately even while Peer 1 has not dropped `_idle_tx`!
-    let recovered = timeout(Duration::from_secs(2), rpc2.exchange(&command("recover")))
-        .await
-        .expect("peer 2 RPC must not stall after peer 1 idle stream timeout")
-        .expect("peer 2 exchange should succeed once permit is released");
-    assert_eq!(recovered, recovery().not_found_response);
+    let recovered = timeout(Duration::from_secs(2), rpc2.exchange(&command("recover"))).await;
+    assert_eq!(recovered, Ok(Ok(recovery().not_found_response)));
 
     client1_ep.close().await;
     client2_ep.close().await;

@@ -235,8 +235,7 @@ impl IrohClient {
     }
 
     pub async fn exchange(&self, request: &ExchangeRequest) -> Result<ExchangeResponse, Error> {
-        self.profile.admit_request(request)?;
-        let body = serde_json::to_vec(request).map_err(|_| Error::InvalidRequest)?;
+        let body = self.profile.encode_admitted_request(request)?;
         let (_body, response) = self.exchange_body(request, &body).await?;
         Ok(response)
     }
@@ -536,15 +535,14 @@ async fn read_body_bounded(
     let mut remaining = length;
     while remaining > 0 {
         let to_read = remaining.min(READ_BODY_CHUNK_BYTES);
-        let read = reader
-            .read(&mut chunk[..to_read])
-            .await
-            .map_err(|_| Error::Transport)?;
+        let target = chunk.get_mut(..to_read).ok_or(Error::Transport)?;
+        let read = reader.read(target).await.map_err(|_| Error::Transport)?;
         if read == 0 {
             return Err(Error::Transport);
         }
-        body.extend_from_slice(&chunk[..read]);
-        remaining -= read;
+        let received = chunk.get(..read).ok_or(Error::Transport)?;
+        body.extend_from_slice(received);
+        remaining = remaining.saturating_sub(read);
     }
     Ok(body)
 }
@@ -615,10 +613,10 @@ mod tests {
         framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         framed.extend_from_slice(&payload);
         let mut cursor = Cursor::new(framed);
-        let read = read_body_bounded(&mut cursor, max_frame_bytes)
-            .await
-            .expect("multi-chunk read_body_bounded should succeed");
-        assert_eq!(read, payload);
+        assert_eq!(
+            read_body_bounded(&mut cursor, max_frame_bytes).await,
+            Ok(payload)
+        );
 
         // 2. Truncated frame claiming maximum_frame_bytes fails cleanly without allocating full length.
         let mut truncated = Vec::new();

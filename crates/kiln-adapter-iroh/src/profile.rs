@@ -105,6 +105,14 @@ impl Profile {
         Ok(())
     }
 
+    pub(crate) fn encode_admitted_request(
+        &self,
+        request: &ExchangeRequest,
+    ) -> Result<Vec<u8>, Error> {
+        self.admit_request(request)?;
+        serde_json::to_vec(request).map_err(|_| Error::InvalidRequest)
+    }
+
     pub fn admit_response(
         &self,
         request: &ExchangeRequest,

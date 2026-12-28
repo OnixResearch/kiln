@@ -492,43 +492,66 @@ fn convert_bound_u64_to_usize(
     })
 }
 
-fn validate_bounds_config(
-    max_frame_bytes: u64,
-    max_log_bytes: u64,
-    max_receipt_bytes: u64,
+#[derive(Clone, Copy, Debug)]
+struct VerifyBoundsConfig {
+    max_frame_bytes: usize,
+    max_log_bytes: usize,
+    max_receipt_bytes: usize,
     rpc_timeout: Duration,
-) -> Result<(usize, usize, usize), VerifyDispatchError> {
-    if max_frame_bytes == 0 {
-        return Err(VerifyDispatchError::InvalidBounds {
-            reason: "max_frame_bytes must be > 0".to_owned(),
-        });
+}
+
+impl Default for VerifyBoundsConfig {
+    fn default() -> Self {
+        Self {
+            max_frame_bytes: DEFAULT_MAX_VERIFY_FRAME_BYTES,
+            max_log_bytes: DEFAULT_MAX_VERIFY_LOG_BYTES,
+            max_receipt_bytes: DEFAULT_MAX_VERIFY_RECEIPT_BYTES,
+            rpc_timeout: DEFAULT_VERIFY_RPC_TIMEOUT,
+        }
     }
-    if max_log_bytes == 0 {
-        return Err(VerifyDispatchError::InvalidBounds {
-            reason: "max_log_bytes must be > 0".to_owned(),
-        });
+}
+
+impl VerifyBoundsConfig {
+    fn validated(
+        max_frame_bytes: u64,
+        max_log_bytes: u64,
+        max_receipt_bytes: u64,
+        rpc_timeout: Duration,
+    ) -> Result<Self, VerifyDispatchError> {
+        if max_frame_bytes == 0 {
+            return Err(VerifyDispatchError::InvalidBounds {
+                reason: "max_frame_bytes must be > 0".to_owned(),
+            });
+        }
+        if max_log_bytes == 0 {
+            return Err(VerifyDispatchError::InvalidBounds {
+                reason: "max_log_bytes must be > 0".to_owned(),
+            });
+        }
+        if max_receipt_bytes == 0 {
+            return Err(VerifyDispatchError::InvalidBounds {
+                reason: "max_receipt_bytes must be > 0".to_owned(),
+            });
+        }
+        if max_receipt_bytes >= max_frame_bytes {
+            return Err(VerifyDispatchError::InvalidBounds {
+                reason: format!(
+                    "max_receipt_bytes ({max_receipt_bytes}) must be strictly less than max_frame_bytes ({max_frame_bytes})"
+                ),
+            });
+        }
+        if rpc_timeout.is_zero() {
+            return Err(VerifyDispatchError::InvalidBounds {
+                reason: "rpc_timeout must be non-zero".to_owned(),
+            });
+        }
+        Ok(Self {
+            max_frame_bytes: convert_bound_u64_to_usize(max_frame_bytes, "max_frame_bytes")?,
+            max_log_bytes: convert_bound_u64_to_usize(max_log_bytes, "max_log_bytes")?,
+            max_receipt_bytes: convert_bound_u64_to_usize(max_receipt_bytes, "max_receipt_bytes")?,
+            rpc_timeout,
+        })
     }
-    if max_receipt_bytes == 0 {
-        return Err(VerifyDispatchError::InvalidBounds {
-            reason: "max_receipt_bytes must be > 0".to_owned(),
-        });
-    }
-    if max_receipt_bytes >= max_frame_bytes {
-        return Err(VerifyDispatchError::InvalidBounds {
-            reason: format!(
-                "max_receipt_bytes ({max_receipt_bytes}) must be strictly less than max_frame_bytes ({max_frame_bytes})"
-            ),
-        });
-    }
-    if rpc_timeout.is_zero() {
-        return Err(VerifyDispatchError::InvalidBounds {
-            reason: "rpc_timeout must be non-zero".to_owned(),
-        });
-    }
-    let frame_usize = convert_bound_u64_to_usize(max_frame_bytes, "max_frame_bytes")?;
-    let log_usize = convert_bound_u64_to_usize(max_log_bytes, "max_log_bytes")?;
-    let receipt_usize = convert_bound_u64_to_usize(max_receipt_bytes, "max_receipt_bytes")?;
-    Ok((frame_usize, log_usize, receipt_usize))
 }
 
 /// Boxed future returned by [`VerifyRunnerPort::run_verify`].
@@ -552,12 +575,9 @@ pub struct VerifyDispatchServer {
     allowed_peers: Arc<BTreeSet<EndpointId>>,
     runner: Arc<dyn VerifyRunnerPort>,
     max_request_bytes: usize,
-    max_frame_bytes: usize,
-    max_log_bytes: usize,
-    max_receipt_bytes: usize,
+    bounds: VerifyBoundsConfig,
     request_read_timeout: Duration,
     idle_connection_timeout: Duration,
-    rpc_timeout: Duration,
     concurrency: Arc<Semaphore>,
     #[cfg(test)]
     skip_server_result_validation_for_test: bool,
@@ -569,12 +589,12 @@ impl fmt::Debug for VerifyDispatchServer {
             .field("allowed_peer_count", &self.allowed_peers.len())
             .field("runner", &self.runner)
             .field("max_request_bytes", &self.max_request_bytes)
-            .field("max_frame_bytes", &self.max_frame_bytes)
-            .field("max_log_bytes", &self.max_log_bytes)
-            .field("max_receipt_bytes", &self.max_receipt_bytes)
+            .field("max_frame_bytes", &self.bounds.max_frame_bytes)
+            .field("max_log_bytes", &self.bounds.max_log_bytes)
+            .field("max_receipt_bytes", &self.bounds.max_receipt_bytes)
             .field("request_read_timeout", &self.request_read_timeout)
             .field("idle_connection_timeout", &self.idle_connection_timeout)
-            .field("rpc_timeout", &self.rpc_timeout)
+            .field("rpc_timeout", &self.bounds.rpc_timeout)
             .finish_non_exhaustive()
     }
 }
@@ -587,12 +607,9 @@ impl VerifyDispatchServer {
             allowed_peers: Arc::new(allowed_peers),
             runner,
             max_request_bytes: MAX_VERIFY_REQUEST_BYTES,
-            max_frame_bytes: DEFAULT_MAX_VERIFY_FRAME_BYTES,
-            max_log_bytes: DEFAULT_MAX_VERIFY_LOG_BYTES,
-            max_receipt_bytes: DEFAULT_MAX_VERIFY_RECEIPT_BYTES,
+            bounds: VerifyBoundsConfig::default(),
             request_read_timeout: DEFAULT_VERIFY_REQUEST_READ_TIMEOUT,
             idle_connection_timeout: DEFAULT_VERIFY_IDLE_CONNECTION_TIMEOUT,
-            rpc_timeout: DEFAULT_VERIFY_RPC_TIMEOUT,
             concurrency: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_VERIFY_STREAMS)),
             #[cfg(test)]
             skip_server_result_validation_for_test: false,
@@ -611,17 +628,13 @@ impl VerifyDispatchServer {
         max_receipt_bytes: u64,
         rpc_timeout: Duration,
     ) -> Result<Self, VerifyDispatchError> {
-        let (frame_usize, log_usize, receipt_usize) = validate_bounds_config(
+        self.bounds = VerifyBoundsConfig::validated(
             max_frame_bytes,
             max_log_bytes,
             max_receipt_bytes,
             rpc_timeout,
         )?;
-        self.max_frame_bytes = frame_usize;
-        self.max_request_bytes = MAX_VERIFY_REQUEST_BYTES.min(frame_usize);
-        self.max_log_bytes = log_usize;
-        self.max_receipt_bytes = receipt_usize;
-        self.rpc_timeout = rpc_timeout;
+        self.max_request_bytes = MAX_VERIFY_REQUEST_BYTES.min(self.bounds.max_frame_bytes);
         Ok(self)
     }
 
@@ -655,7 +668,7 @@ impl VerifyDispatchServer {
         if let Err(write_err) = write_verify_frame(
             send,
             &VerifyStreamFrame::Error(message),
-            self.max_frame_bytes,
+            self.bounds.max_frame_bytes,
         )
         .await
         {
@@ -673,10 +686,10 @@ impl VerifyDispatchServer {
         streamed_log_bytes: &mut usize,
     ) -> Result<(), VerifyDispatchError> {
         *streamed_log_bytes = streamed_log_bytes.saturating_add(chunk.len());
-        if *streamed_log_bytes > self.max_log_bytes {
+        if *streamed_log_bytes > self.bounds.max_log_bytes {
             let err = VerifyDispatchError::LogLimitExceeded {
                 received: *streamed_log_bytes,
-                max: self.max_log_bytes,
+                max: self.bounds.max_log_bytes,
             };
             self.send_error_and_finish_best_effort(send, err.to_string())
                 .await;
@@ -686,7 +699,7 @@ impl VerifyDispatchServer {
         if let Err(err) = write_verify_frame(
             send,
             &VerifyStreamFrame::LogChunk(chunk),
-            self.max_frame_bytes,
+            self.bounds.max_frame_bytes,
         )
         .await
         {
@@ -723,7 +736,7 @@ impl VerifyDispatchServer {
                     write_verify_frame(
                         &mut send,
                         &VerifyStreamFrame::Error(err.to_string()),
-                        self.max_frame_bytes,
+                        self.bounds.max_frame_bytes,
                     )
                     .await?;
                     finish_send(&mut send)?;
@@ -779,13 +792,16 @@ impl VerifyDispatchServer {
                     }
                 };
                 if !skip_validation
-                    && let Err(err) =
-                        validate_verify_result(&request, &result, self.max_receipt_bytes as u64)
+                    && let Err(err) = validate_verify_result(
+                        &request,
+                        &result,
+                        self.bounds.max_receipt_bytes as u64,
+                    )
                 {
                     write_verify_frame(
                         &mut send,
                         &VerifyStreamFrame::Error(err.to_string()),
-                        self.max_frame_bytes,
+                        self.bounds.max_frame_bytes,
                     )
                     .await?;
                     finish_send(&mut send)?;
@@ -794,7 +810,7 @@ impl VerifyDispatchServer {
                 write_verify_frame(
                     &mut send,
                     &VerifyStreamFrame::Completed(result),
-                    self.max_frame_bytes,
+                    self.bounds.max_frame_bytes,
                 )
                 .await?;
             }
@@ -802,7 +818,7 @@ impl VerifyDispatchServer {
                 write_verify_frame(
                     &mut send,
                     &VerifyStreamFrame::Error(err.to_string()),
-                    self.max_frame_bytes,
+                    self.bounds.max_frame_bytes,
                 )
                 .await?;
             }
@@ -847,7 +863,7 @@ impl ProtocolHandler for VerifyDispatchServer {
                     let server = self.clone();
                     tasks.spawn(async move {
                         let outcome = timeout(
-                            server.rpc_timeout,
+                            server.bounds.rpc_timeout,
                             server.handle_bi_stream(send, recv),
                         )
                         .await;
@@ -876,20 +892,17 @@ pub fn spawn_verify_dispatch_router(endpoint: Endpoint, server: VerifyDispatchSe
 #[derive(Clone)]
 pub struct VerifyDispatchClient {
     endpoint: Endpoint,
-    max_frame_bytes: usize,
-    max_log_bytes: usize,
-    max_receipt_bytes: usize,
-    rpc_timeout: Duration,
+    bounds: VerifyBoundsConfig,
 }
 
 impl fmt::Debug for VerifyDispatchClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VerifyDispatchClient")
             .field("endpoint_id", &self.endpoint.id().to_string())
-            .field("max_frame_bytes", &self.max_frame_bytes)
-            .field("max_log_bytes", &self.max_log_bytes)
-            .field("max_receipt_bytes", &self.max_receipt_bytes)
-            .field("rpc_timeout", &self.rpc_timeout)
+            .field("max_frame_bytes", &self.bounds.max_frame_bytes)
+            .field("max_log_bytes", &self.bounds.max_log_bytes)
+            .field("max_receipt_bytes", &self.bounds.max_receipt_bytes)
+            .field("rpc_timeout", &self.bounds.rpc_timeout)
             .finish()
     }
 }
@@ -900,10 +913,7 @@ impl VerifyDispatchClient {
     pub fn new(endpoint: Endpoint) -> Self {
         Self {
             endpoint,
-            max_frame_bytes: DEFAULT_MAX_VERIFY_FRAME_BYTES,
-            max_log_bytes: DEFAULT_MAX_VERIFY_LOG_BYTES,
-            max_receipt_bytes: DEFAULT_MAX_VERIFY_RECEIPT_BYTES,
-            rpc_timeout: DEFAULT_VERIFY_RPC_TIMEOUT,
+            bounds: VerifyBoundsConfig::default(),
         }
     }
 
@@ -919,16 +929,12 @@ impl VerifyDispatchClient {
         max_receipt_bytes: u64,
         rpc_timeout: Duration,
     ) -> Result<Self, VerifyDispatchError> {
-        let (frame_usize, log_usize, receipt_usize) = validate_bounds_config(
+        self.bounds = VerifyBoundsConfig::validated(
             max_frame_bytes,
             max_log_bytes,
             max_receipt_bytes,
             rpc_timeout,
         )?;
-        self.max_frame_bytes = frame_usize;
-        self.max_log_bytes = log_usize;
-        self.max_receipt_bytes = receipt_usize;
-        self.rpc_timeout = rpc_timeout;
         Ok(self)
     }
 
@@ -950,7 +956,7 @@ impl VerifyDispatchClient {
     {
         request.validate()?;
 
-        timeout(self.rpc_timeout, async {
+        timeout(self.bounds.rpc_timeout, async {
             let connection = self
                 .endpoint
                 .connect(peer_addr, VERIFY_ALPN)
@@ -992,7 +998,7 @@ impl VerifyDispatchClient {
         write_verify_frame(
             &mut send,
             request,
-            self.max_frame_bytes.min(MAX_VERIFY_REQUEST_BYTES),
+            self.bounds.max_frame_bytes.min(MAX_VERIFY_REQUEST_BYTES),
         )
         .await?;
         finish_send(&mut send)?;
@@ -1001,19 +1007,21 @@ impl VerifyDispatchClient {
         let mut total_log_bytes: usize = 0;
 
         loop {
-            let maybe_frame =
-                read_verify_frame_optional::<VerifyStreamFrame>(&mut recv, self.max_frame_bytes)
-                    .await?;
+            let maybe_frame = read_verify_frame_optional::<VerifyStreamFrame>(
+                &mut recv,
+                self.bounds.max_frame_bytes,
+            )
+            .await?;
             let Some(frame) = maybe_frame else {
                 return Err(VerifyDispatchError::StreamEndedWithoutCompletion);
             };
             match frame {
                 VerifyStreamFrame::LogChunk(chunk) => {
                     total_log_bytes = total_log_bytes.saturating_add(chunk.len());
-                    if total_log_bytes > self.max_log_bytes {
+                    if total_log_bytes > self.bounds.max_log_bytes {
                         return Err(VerifyDispatchError::LogLimitExceeded {
                             received: total_log_bytes,
-                            max: self.max_log_bytes,
+                            max: self.bounds.max_log_bytes,
                         });
                     }
                     if streamed_logs.len() >= MAX_VERIFY_LOG_CHUNKS {
@@ -1026,7 +1034,7 @@ impl VerifyDispatchClient {
                     streamed_logs.push(chunk);
                 }
                 VerifyStreamFrame::Completed(result) => {
-                    validate_verify_result(request, &result, self.max_receipt_bytes as u64)?;
+                    validate_verify_result(request, &result, self.bounds.max_receipt_bytes as u64)?;
                     return Ok(VerifyDispatchOutcome {
                         result,
                         streamed_logs,

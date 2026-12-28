@@ -251,8 +251,7 @@ impl WorkflowRpcClient {
     }
 
     pub async fn exchange(&self, request: &ExchangeRequest) -> Result<ExchangeResponse, Error> {
-        self.profile.admit_request(request)?;
-        let body = serde_json::to_vec(request).map_err(|_| Error::InvalidRequest)?;
+        let body = self.profile.encode_admitted_request(request)?;
         let (_bytes, response) = self.exchange_raw(request, &body).await?;
         Ok(response)
     }
