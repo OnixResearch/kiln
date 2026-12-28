@@ -26,10 +26,10 @@ use super::deploy_scripts::{
     DeployError, DeployReceiptInput, DryRunPlanInput, HTTP_TIMEOUT_SECS, MAX_AGENT_FIELD_BYTES,
     OSC_7501_APP, RaftClusterSnapshot, SWITCH_PARTIAL_FAILURE_EXIT_CODE, build_canary_slo_script,
     build_clan_update_cmd, build_deploy_guard_confirm_script, build_deploy_receipt,
-    build_kiln_microvm_gate_cmd, build_microvm_gate_cmd, build_nix_build_cmd, build_nix_copy_cmd,
-    build_onix_deploy_cmd, build_onix_prev_gen_script, build_onix_session_restart_lint_script,
-    build_post_switch_status_script, build_prev_gen_script, build_rollback_script,
-    build_rollback_timer_arm_script, build_rollback_timer_disarm_script,
+    build_kiln_machine_drain_cmd, build_kiln_microvm_gate_cmd, build_microvm_gate_cmd,
+    build_nix_build_cmd, build_nix_copy_cmd, build_onix_deploy_cmd, build_onix_prev_gen_script,
+    build_onix_session_restart_lint_script, build_post_switch_status_script, build_prev_gen_script,
+    build_rollback_script, build_rollback_timer_arm_script, build_rollback_timer_disarm_script,
     build_session_restart_lint_script, build_smoke_script, build_ssh_command, build_switch_script,
     check_raft_rolling_step_gate, encode_osc7501, evaluate_switch_exit_4, format_dry_run_plan,
     format_raft_rolling_dry_run_plan, has_converged_onixos_host, make_deploy_id,
@@ -296,6 +296,9 @@ fn build_single_host_forwarded_argv(
     }
     if args.osc7501 {
         step_argv.push(String::from("--osc7501"));
+    }
+    if args.drain {
+        step_argv.push(String::from("--drain"));
     }
     if args.microvm_gate {
         step_argv.push(String::from("--microvm-gate"));
@@ -804,17 +807,33 @@ pub fn run_with_env(
 
     let mut kiln_resolved: Option<String> = None;
     let mut dry_run_microvm_gate_cmd = args.microvm_gate_cmd.clone();
-    if args.microvm_gate {
+    let mut dry_run_drain_cmd: Option<String> = None;
+    if args.microvm_gate || args.drain {
         let Some(kpath) = (denv.which_fn)("kiln").map(|p| p.to_string_lossy().into_owned()) else {
-            let msg = "--microvm-gate requested, but 'kiln' was not found on PATH";
+            let flag = if args.drain {
+                "--drain"
+            } else {
+                "--microvm-gate"
+            };
+            let msg = format!("{flag} requested, but 'kiln' was not found on PATH");
             let _ = writeln!(err, "ERROR: {msg}");
             let _ = err.flush();
-            emit_osc(err, osc_enabled, "error", msg);
+            emit_osc(err, osc_enabled, "error", &msg);
             return 2;
         };
-        dry_run_microvm_gate_cmd = Some(shell_join(&build_kiln_microvm_gate_cmd(
-            &kpath, &host, "<TARGET>",
-        )));
+        if args.microvm_gate {
+            dry_run_microvm_gate_cmd = Some(shell_join(&build_kiln_microvm_gate_cmd(
+                &kpath, &host, "<TARGET>",
+            )));
+        }
+        if args.drain {
+            dry_run_drain_cmd = Some(shell_join(&build_kiln_machine_drain_cmd(
+                &kpath,
+                &host,
+                &args.claims_url,
+                true,
+            )));
+        }
         kiln_resolved = Some(kpath);
     }
 
@@ -875,6 +894,7 @@ pub fn run_with_env(
             confirm_guard: args.confirm_guard,
             require_deploy_guard: args.require_deploy_guard,
             require_fence: args.require_fence,
+            drain_cmd: dry_run_drain_cmd.as_deref(),
             microvm_gate_cmd: dry_run_microvm_gate_cmd.as_deref(),
             fleet_canary_targets: &fleet_canary_targets,
             slo_url: slo_url.as_deref(),
@@ -1064,6 +1084,9 @@ pub fn run_with_env(
             if args.osc7501 {
                 sec_argv.push(String::from("--osc7501"));
             }
+            if args.drain {
+                sec_argv.push(String::from("--drain"));
+            }
             if args.microvm_gate {
                 sec_argv.push(String::from("--microvm-gate"));
             }
@@ -1196,6 +1219,38 @@ fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
                     let _ = out.flush();
                 }
             }
+        }
+
+        if args.drain {
+            check_sig(trap)?;
+            let Some(kbin) = kiln_resolved else {
+                return Err(ExecOutcome::DeployErr(DeployError::new(
+                    "--drain requested, but 'kiln' was not resolved",
+                    2,
+                )));
+            };
+            let drain_cmd = build_kiln_machine_drain_cmd(kbin, host, &args.claims_url, false);
+            let drain_res = runner.run(&drain_cmd, None);
+            if !drain_res.stdout.is_empty() {
+                let _ = out.write_all(drain_res.stdout.as_bytes());
+                let _ = out.flush();
+            }
+            if !drain_res.stderr.is_empty() {
+                let _ = err.write_all(drain_res.stderr.as_bytes());
+                let _ = err.flush();
+            }
+            check_sig(trap)?;
+            if drain_res.code != 0 {
+                return Err(ExecOutcome::DeployErr(DeployError::new(
+                    format!(
+                        "pre-deploy zero-downtime drain failed for {host} (exit {})",
+                        drain_res.code
+                    ),
+                    drain_res.code,
+                )));
+            }
+            let _ = writeln!(out, "DRAINED {host}");
+            let _ = out.flush();
         }
 
         let capture_prev_gen = |runner: &mut dyn CommandRunner,

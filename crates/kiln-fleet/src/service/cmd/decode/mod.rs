@@ -3,6 +3,7 @@
 pub(super) mod capacity;
 pub(super) mod identity;
 pub(super) mod local_plan;
+pub(in crate::service::cmd) mod machine_drain;
 pub(crate) mod mantle_plan;
 pub(super) mod options;
 pub(super) mod policy;

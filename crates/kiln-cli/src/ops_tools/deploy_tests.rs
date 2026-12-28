@@ -3426,3 +3426,188 @@ fn explicit_raw_and_clan_backend_overrides_still_work_for_converged_onixos_host(
     );
     Ok(())
 }
+
+#[test]
+fn onix_deploy_drain_dry_run_includes_evacuate_pre_step_and_refuses_missing_kiln()
+-> Result<(), String> {
+    let td = TempDir::new("drain-dry-run")?;
+    let repo = make_temp_git_repo(&td.0, "main", false)?;
+    let which_kiln = |bin: &str| {
+        if bin == "kiln" {
+            Some(PathBuf::from("/usr/local/bin/kiln"))
+        } else {
+            None
+        }
+    };
+    let denv = make_env(&which_kiln);
+    let mut runner = FakeRunner::new();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+
+    let rc = run_with_env(
+        &[
+            String::from("aspen1"),
+            String::from("--repo"),
+            repo.clone(),
+            String::from("--backend"),
+            String::from("raw"),
+            String::from("--drain"),
+            String::from("--dry-run"),
+        ],
+        &mut runner,
+        &mut out,
+        &mut err,
+        &denv,
+    );
+    assert_eq!(rc, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    let plan = String::from_utf8_lossy(&out);
+    assert!(
+        plan.contains(
+            "pre-deploy drain: /usr/local/bin/kiln machine drain aspen1 --evacuate --json"
+        ),
+        "expected drain pre-step in plan:\n{plan}"
+    );
+    assert!(
+        plan.contains("--dry-run"),
+        "expected dry-run flag on drain command:\n{plan}"
+    );
+
+    // Missing `kiln` binary on PATH fails closed with exit code 2.
+    let no_kiln_env = make_env(&no_which);
+    let mut out2 = Vec::new();
+    let mut err2 = Vec::new();
+    let rc2 = run_with_env(
+        &[
+            String::from("aspen1"),
+            String::from("--repo"),
+            repo,
+            String::from("--backend"),
+            String::from("raw"),
+            String::from("--drain"),
+            String::from("--dry-run"),
+        ],
+        &mut runner,
+        &mut out2,
+        &mut err2,
+        &no_kiln_env,
+    );
+    assert_eq!(rc2, 2);
+    assert!(String::from_utf8_lossy(&err2).contains("--drain requested, but 'kiln' was not found"));
+    Ok(())
+}
+
+#[test]
+fn onix_deploy_drain_pre_step_executes_before_switch_and_aborts_fail_closed_on_error()
+-> Result<(), String> {
+    struct DrainAwareRunner {
+        inner: FakeRunner,
+        drain_rc: i32,
+        drain_calls: Vec<Vec<String>>,
+    }
+
+    impl CommandRunner for DrainAwareRunner {
+        fn run(&mut self, cmd: &[String], input_text: Option<&str>) -> CmdResult {
+            if cmd.get(1).map(String::as_str) == Some("machine")
+                && cmd.get(2).map(String::as_str) == Some("drain")
+            {
+                self.drain_calls.push(cmd.to_vec());
+                return CmdResult {
+                    code: self.drain_rc,
+                    stdout: String::from("{\"ok\":true}"),
+                    stderr: if self.drain_rc == 0 {
+                        String::new()
+                    } else {
+                        String::from("{\"code\":\"host_drain_quorum_loss\"}")
+                    },
+                };
+            }
+            self.inner.run(cmd, input_text)
+        }
+    }
+
+    let td = TempDir::new("drain-exec")?;
+    let repo = make_temp_git_repo(&td.0, "main", false)?;
+    let receipt_dir = td.0.join("receipts");
+    let srv = MockKilnServer::start(MockKilnState::new())?;
+    let which_kiln = |bin: &str| {
+        if bin == "kiln" {
+            Some(PathBuf::from("/usr/local/bin/kiln"))
+        } else {
+            None
+        }
+    };
+    let denv = make_env(&which_kiln);
+
+    // 1. Happy path: drain runs and succeeds before switch.
+    let mut ok_runner = DrainAwareRunner {
+        inner: FakeRunner::new(),
+        drain_rc: 0,
+        drain_calls: Vec::new(),
+    };
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let rc = run_with_env(
+        &[
+            String::from("aspen3"),
+            String::from("--repo"),
+            repo.clone(),
+            String::from("--backend"),
+            String::from("raw"),
+            String::from("--claims-url"),
+            srv.url.clone(),
+            String::from("--drain"),
+            String::from("--receipt-dir"),
+            receipt_dir.to_string_lossy().into_owned(),
+        ],
+        &mut ok_runner,
+        &mut out,
+        &mut err,
+        &denv,
+    );
+    assert_eq!(rc, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    assert_eq!(ok_runner.drain_calls.len(), 1);
+    assert!(String::from_utf8_lossy(&out).contains("DRAINED aspen3"));
+
+    // 2. Failing drain aborts fail-closed BEFORE any nix build or SSH switch!
+    let mut fail_runner = DrainAwareRunner {
+        inner: FakeRunner::new(),
+        drain_rc: 1,
+        drain_calls: Vec::new(),
+    };
+    let mut out_f = Vec::new();
+    let mut err_f = Vec::new();
+    let rc_f = run_with_env(
+        &[
+            String::from("aspen3"),
+            String::from("--repo"),
+            repo,
+            String::from("--backend"),
+            String::from("raw"),
+            String::from("--claims-url"),
+            srv.url.clone(),
+            String::from("--drain"),
+            String::from("--receipt-dir"),
+            receipt_dir.to_string_lossy().into_owned(),
+        ],
+        &mut fail_runner,
+        &mut out_f,
+        &mut err_f,
+        &denv,
+    );
+    assert_eq!(rc_f, 1);
+    assert_eq!(fail_runner.drain_calls.len(), 1);
+    assert!(
+        !fail_runner
+            .inner
+            .calls
+            .iter()
+            .any(|(cmd, _)| cmd.first().map(String::as_str) == Some("ssh")),
+        "failed drain must abort before any SSH activation calls"
+    );
+    assert!(
+        String::from_utf8_lossy(&err_f).contains("pre-deploy zero-downtime drain failed"),
+        "stderr: {}",
+        String::from_utf8_lossy(&err_f)
+    );
+    Ok(())
+}

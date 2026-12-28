@@ -103,6 +103,7 @@ pub struct DeployArgs {
     pub clan_bin: String,
     pub onix_bin: String,
     pub require_fence: bool,
+    pub drain: bool,
     pub microvm_gate: bool,
     pub microvm_gate_cmd: Option<String>,
     pub receipt_dir: String,
@@ -146,6 +147,7 @@ Options:
   --clan-bin PATH             Path or name of clan CLI binary
   --onix-bin PATH             Path or name of onix CLI binary (default: onix)
   --require-fence             Assert active Kiln claim with positive fence before switching
+  --drain                     Run zero-downtime pre-deploy evacuation via 'kiln machine drain <host> --evacuate --json'
   --microvm-gate              Run pre-flight kiln microvm-gate before touching live hosts
   --microvm-gate-cmd CMD      Pre-flight closure verification command template
   --receipt-dir PATH          Directory for deterministic deploy provenance JSON receipts
@@ -230,6 +232,7 @@ where
         clan_bin: default_clan_bin,
         onix_bin: default_onix_bin,
         require_fence: false,
+        drain: false,
         microvm_gate: false,
         microvm_gate_cmd: None,
         receipt_dir: default_receipt_dir,
@@ -304,6 +307,10 @@ where
             }
             "--require-fence" => {
                 args.require_fence = true;
+                idx = idx.saturating_add(1);
+            }
+            "--drain" => {
+                args.drain = true;
                 idx = idx.saturating_add(1);
             }
             "--microvm-gate" => {

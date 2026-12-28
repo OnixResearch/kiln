@@ -49,6 +49,9 @@ pub mod decision {
     pub use crate::vault::choices::*;
 }
 pub mod drain;
+pub mod drain_orchestrator {
+    pub use crate::ops::drain_orchestrator::*;
+}
 pub mod drift {
     pub use crate::ops::skew::*;
 }

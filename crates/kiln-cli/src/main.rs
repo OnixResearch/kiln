@@ -17,6 +17,7 @@ const COMMAND_DOCTOR: &str = "doctor";
 const COMMAND_CHECK: &str = "check";
 const COMMAND_SERVE: &str = "serve";
 const COMMAND_FLEET: &str = "fleet";
+const COMMAND_MACHINE: &str = "machine";
 const COMMAND_POOL: &str = "pool";
 const COMMAND_CI: &str = "ci";
 const COMMAND_MANTLE: &str = "mantle";
@@ -56,6 +57,8 @@ Factory & Service API:
 Fleet & CI:
   fleet [arguments]
       multi-machine claims & agent dispatch (delegates to kiln-fleet)
+  machine <drain|resume> <host> [--evacuate] [--dry-run] [--json] [--allow-pinned-stop] [--reason TEXT] [--server URL]
+      orchestrate zero-downtime host drain/evacuation and post-maintenance resume
   pool <daemon|status|link|quarantine> [options]
       run, inspect, and manage the live Iroh QUIC zero-trust P2P Nix/Mantle builder pool
   ci --profile PATH --identity BLAKE3 <subcommand> [arguments]
@@ -226,6 +229,13 @@ fn run_cli(
             ));
         }
         COMMAND_FLEET => run_fleet(arguments, context),
+        COMMAND_MACHINE => {
+            let args: Vec<String> = arguments.collect();
+            std::process::exit(onix_kiln_cli::ops_tools::machine_drain::run_subcommand(
+                &args,
+                context.current_exe.as_deref(),
+            ));
+        }
         COMMAND_POOL => {
             let outcome = pool::execute(arguments, state_directory);
             std::process::exit(emit_cli_outcome(

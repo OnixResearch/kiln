@@ -72,6 +72,8 @@ pub const USAGE: &str = "usage:
   kiln-fleet events [--since RV] [--wait-ms MS] [--server URL]
   kiln-fleet pause --machine HOST --reason TEXT [--force true|false] [--server URL]
   kiln-fleet resume --machine HOST [--force true|false] [--server URL]
+  kiln-fleet machine drain <HOST> [--evacuate] [--dry-run] [--json] [--allow-pinned-stop] [--reason TEXT] [--input PATH] [--request-id ID] [--server URL]
+  kiln-fleet machine resume <HOST> [--force] [--json] [--server URL]
   kiln-fleet forget-machine --machine HOST [--server URL]
   kiln-fleet report-status --machine HOST [--body-file PATH] [--server URL]
   kiln-fleet force-clear --attempt ID --key KEY --reason TEXT [--server URL]

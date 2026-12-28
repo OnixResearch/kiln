@@ -10,6 +10,7 @@ pub mod deploy_scripts;
 pub mod disk_gc;
 pub mod hot_ship;
 pub mod iroh_converge;
+pub mod machine_drain;
 pub mod verify_runner;
 pub mod worktree_gc;
 

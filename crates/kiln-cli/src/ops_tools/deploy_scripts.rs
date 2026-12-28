@@ -2515,6 +2515,30 @@ pub fn build_kiln_microvm_gate_cmd(kiln_bin: &str, host: &str, closure_path: &st
     ]
 }
 
+/// Build the `kiln machine drain <host> --evacuate --json` pre-deploy evacuation command.
+#[must_use]
+pub fn build_kiln_machine_drain_cmd(
+    kiln_bin: &str,
+    host: &str,
+    claims_url: &str,
+    dry_run: bool,
+) -> Vec<String> {
+    let mut cmd = vec![
+        kiln_bin.to_owned(),
+        String::from("machine"),
+        String::from("drain"),
+        host.to_owned(),
+        String::from("--evacuate"),
+        String::from("--json"),
+        String::from("--server"),
+        claims_url.to_owned(),
+    ];
+    if dry_run {
+        cmd.push(String::from("--dry-run"));
+    }
+    cmd
+}
+
 /// Input parameters for constructing a deterministic deploy receipt.
 #[derive(Debug, Clone)]
 pub struct DeployReceiptInput<'a> {
@@ -2671,6 +2695,7 @@ pub struct DryRunPlanInput<'a> {
     pub confirm_guard: bool,
     pub require_deploy_guard: bool,
     pub require_fence: bool,
+    pub drain_cmd: Option<&'a str>,
     pub microvm_gate_cmd: Option<&'a str>,
     pub fleet_canary_targets: &'a [String],
     pub slo_url: Option<&'a str>,
@@ -2734,6 +2759,10 @@ pub fn format_dry_run_plan(input: &DryRunPlanInput<'_>) -> String {
 
     let ssh_cmd_str = shell_join(&build_ssh_command(input.ssh_dest));
     let mut step_num: usize = 3;
+    if let Some(drain) = input.drain_cmd {
+        lines.push(format!("{step_num}. pre-deploy drain: {drain}"));
+        step_num = step_num.saturating_add(1);
+    }
     if input.backend == "onix"
         && let Some(onix_cmd) = input.onix_cmd
     {

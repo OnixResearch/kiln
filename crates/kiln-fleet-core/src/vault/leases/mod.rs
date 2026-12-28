@@ -10,6 +10,7 @@ mod resize;
 pub mod resources;
 #[cfg(test)]
 mod tests;
+pub mod transfer;
 
 pub use engine::decide;
 pub use kiln_impl_core::fleet_claim_types::{
@@ -27,6 +28,10 @@ pub use resources::{
     ResourceLeaseState, ResourceLockError, ResourceLockMode, ResourceLockRequest,
     acquire_resource_leases, lease_proofs_for, release_resource_lease, renew_resource_lease,
     resource_lease_identity, sweep_resource_leases,
+};
+pub use transfer::{
+    CLAIM_HOST_TRANSFER_COMMAND_SCHEMA, ClaimHostTransferCommand, ClaimHostTransferOutcome,
+    MAX_CLAIM_HOST_TRANSFER_BATCH, transfer_claim_host, transfer_claim_hosts_batch,
 };
 
 pub const FLEET_CLAIM_SCHEMA: &str = "kiln.fleet-claim.v1";

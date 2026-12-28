@@ -76,6 +76,7 @@ fn route_command(command: &str, rest: &[String]) -> Result<i32, super::args::Usa
         | "report-status" | "forget-machine" => {
             super::actions::handle_queries_and_machines(command, rest)
         }
+        "machine" => super::decode::machine_drain::handle_machine(rest),
         "force-clear" | "handoff" | "answer" | "cancel" => {
             super::actions::handle_attempt_controls(command, rest)
         }

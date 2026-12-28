@@ -453,6 +453,47 @@ impl ClaimsClient {
         Ok(true)
     }
 
+    pub fn drain_machine(
+        &self,
+        host: &str,
+        is_draining: bool,
+        reason: Option<&str>,
+        request_id: Option<&str>,
+    ) -> Result<Value, DeployError> {
+        let mut payload = json!({ "draining": is_draining });
+        if let Some(raw_reason) = reason {
+            let clean = sanitize_single_line(raw_reason, MAX_PURPOSE_BYTES);
+            if !clean.is_empty()
+                && let Some(obj) = payload.as_object_mut()
+            {
+                obj.insert(String::from("reason"), json!(clean));
+            }
+        }
+        if let Some(req_id) = request_id
+            && !req_id.trim().is_empty()
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert(String::from("request_id"), json!(req_id.trim()));
+        }
+        let (status, data) = self.post_json(&format!("/v1/machines/{host}/drain"), &payload)?;
+        if status == 409 {
+            let err_msg = data
+                .get("error")
+                .map(value_display)
+                .unwrap_or_else(|| data.to_string());
+            return Err(DeployError::conflict(format!(
+                "machine drain conflict for {host} (HTTP 409): {err_msg}"
+            )));
+        }
+        if !(200..300).contains(&status) {
+            return Err(DeployError::new(
+                format!("machine drain failed for {host} (HTTP {status}): {data}"),
+                1,
+            ));
+        }
+        Ok(data)
+    }
+
     pub fn report_status(
         &self,
         host: &str,

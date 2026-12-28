@@ -1,5 +1,6 @@
 pub(crate) mod canary_rollout;
 pub(crate) mod converge;
+pub(crate) mod drain_orchestrator;
 pub(crate) mod extend;
 pub(crate) mod heal;
 pub(crate) mod p2p_builder_pool;
