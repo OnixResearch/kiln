@@ -1217,7 +1217,7 @@ fn len_u64(len: usize) -> u64 {
 }
 
 fn usize_of(value: u64) -> usize {
-    usize::try_from(value).unwrap_or(usize::MAX)
+    kiln_types::text_bound(value)
 }
 
 #[cfg(test)]

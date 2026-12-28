@@ -168,10 +168,7 @@ pub fn validate_nix_store_path(path: &str) -> Result<(), StorePathError> {
 }
 
 const fn is_nix_base32_byte(b: u8) -> bool {
-    matches!(
-        b,
-        b'0'..=b'9' | b'a'..=b'd' | b'f'..=b'n' | b'p'..=b's' | b'v'..=b'z'
-    )
+    kiln_types::is_nix_base32_byte(b)
 }
 
 const fn is_valid_store_name_byte(b: u8) -> bool {

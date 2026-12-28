@@ -1340,14 +1340,7 @@ fn validate_fixed_recursive_ca(
 }
 
 const fn is_nix_base32_byte(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'0'..=b'9'
-            | b'a'..=b'd'
-            | b'f'..=b'n'
-            | b'p'..=b's'
-            | b'v'..=b'z'
-    )
+    kiln_types::is_nix_base32_byte(byte)
 }
 
 const fn is_valid_store_name_byte(byte: u8) -> bool {

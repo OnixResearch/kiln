@@ -109,7 +109,9 @@ pub fn parse_memory_mib(raw: &str) -> Result<u32, String> {
     let split_idx = trimmed
         .find(|ch: char| !ch.is_ascii_digit())
         .unwrap_or(trimmed.len());
-    let (digits, unit) = trimmed.split_at(split_idx);
+    let (digits, unit) = trimmed
+        .split_at_checked(split_idx)
+        .ok_or_else(|| format!("invalid --memory '{raw}': invalid UTF-8 boundary"))?;
     if digits.is_empty() {
         return Err(format!("invalid --memory '{raw}': missing numeric prefix"));
     }

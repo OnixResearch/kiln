@@ -1853,11 +1853,9 @@ fn find_panicking_split_at_calls(source: &str) -> Vec<(usize, &'static str)> {
     hits
 }
 
-/// Pre-existing out-of-scope `.split_at(` sites inherited from base `178486f9`.
-/// Downward-only baseline: delete each entry as soon as the owning crate migrates
-/// to `split_at_checked` / `.get(..)`. Any new file or higher count fails closed.
-const LEGACY_SPLIT_AT_MAX_BY_FILE: &[(&str, usize)] =
-    &[("crates/kiln-adapter-iroh/src/p2p_pool_transport.rs", 1)];
+/// Downward-only baseline for panicking `.split_at(` / `.split_at_mut(` sites.
+/// Permanently zeroed: any panicking `split_at` in workspace `crates/*/src/` fails closed.
+const LEGACY_SPLIT_AT_MAX_BY_FILE: &[(&str, usize)] = &[];
 
 #[test]
 fn workspace_forbids_panicking_split_at() -> Result<(), String> {

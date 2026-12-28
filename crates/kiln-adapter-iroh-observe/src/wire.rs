@@ -39,7 +39,7 @@ pub enum IrohResult {
 #[serde(deny_unknown_fields)]
 pub struct PayloadIdentity {
     pub kind: String,
-    pub blake3: String,
+    pub blake3: kiln_types::Blake3Hex,
 }
 
 impl IrohObserveResponse {
@@ -73,7 +73,7 @@ pub fn payload_identity(view: &ObservationView) -> ObserveResult<Option<PayloadI
         ViewBody::LogRange(range) => match &range.bytes {
             Some(bytes) => Ok(Some(PayloadIdentity {
                 kind: String::from(PAYLOAD_LOG_BYTES),
-                blake3: blake3_hex(bytes),
+                blake3: blake3_hex(bytes)?,
             })),
             None => Ok(None),
         },
@@ -86,7 +86,7 @@ pub fn payload_identity(view: &ObservationView) -> ObserveResult<Option<PayloadI
             })?;
             Ok(Some(PayloadIdentity {
                 kind: String::from(PAYLOAD_EVENT_RECORDS),
-                blake3: blake3_hex(&bytes),
+                blake3: blake3_hex(&bytes)?,
             }))
         }
         _ => Ok(None),
@@ -221,6 +221,11 @@ fn encode_value<T: Serialize>(value: &T, max_bytes: usize) -> ObserveResult<Vec<
     Ok(bytes)
 }
 
-fn blake3_hex(bytes: &[u8]) -> String {
-    blake3::hash(bytes).to_hex().to_string()
+fn blake3_hex(bytes: &[u8]) -> ObserveResult<kiln_types::Blake3Hex> {
+    kiln_types::Blake3Hex::new(blake3::hash(bytes).to_hex().to_string()).map_err(|_| {
+        ObserveError::new(
+            "iroh_payload_digest",
+            "computed BLAKE3 digest failed canonical validation",
+        )
+    })
 }

@@ -455,7 +455,8 @@ impl WorkspaceMountPort for BranchManager {
             } else {
                 None
             };
-            let blake3 = blake3_entry(&backing).map_err(io_failure)?;
+            let blake3 = kiln_types::Blake3Hex::new(blake3_entry(&backing).map_err(io_failure)?)
+                .map_err(PortFailure::Domain)?;
             let mode = entry_mode(&backing).map_err(io_failure)?;
             added_or_modified.push(DeltaFileEntry {
                 path: manifest_path,

@@ -359,7 +359,7 @@ fn payload_identity_binds_log_bytes_and_event_records() {
     assert_eq!(payload.kind, PAYLOAD_LOG_BYTES);
     verify_payload(&log_view, Some(&payload)).unwrap_or_else(|_| unreachable!());
     let mut corrupted = payload.clone();
-    corrupted.blake3 = "00".repeat(32);
+    corrupted.blake3 = kiln_types::Blake3Hex::new("00".repeat(32)).unwrap_or_else(|_| unreachable!());
     assert_eq!(
         verify_payload(&log_view, Some(&corrupted))
             .err()

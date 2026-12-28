@@ -263,7 +263,7 @@ enum Operation {
 }
 
 fn require(condition: bool, refusal: &'static str) -> Result<(), &'static str> {
-    if condition { Ok(()) } else { Err(refusal) }
+    kiln_types::require(condition, refusal)
 }
 
 fn is_token(value: &str) -> bool {

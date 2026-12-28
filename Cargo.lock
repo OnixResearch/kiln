@@ -3447,6 +3447,7 @@ name = "kiln-adapter-animus"
 version = "0.1.0"
 dependencies = [
  "kiln-ci-core",
+ "kiln-types",
  "serde",
  "serde_json",
 ]
@@ -5798,6 +5799,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "ed25519-dalek 2.2.0",
+ "kiln-types",
  "serde",
  "serde_json",
 ]

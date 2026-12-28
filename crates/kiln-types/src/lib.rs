@@ -151,3 +151,18 @@ pub fn is_canonical_blake3_hex(value: &str) -> bool {
 pub const fn decode_lower_hex_nibble(byte: u8) -> Option<u8> {
     content_identity_core::lower_hex_nibble(byte)
 }
+
+pub fn text_bound(value: u64) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
+pub const fn is_nix_base32_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b'0'..=b'9' | b'a'..=b'd' | b'f'..=b'n' | b'p'..=b's' | b'v'..=b'z'
+    )
+}
+
+pub fn require(condition: bool, refusal: &'static str) -> Result<(), &'static str> {
+    if condition { Ok(()) } else { Err(refusal) }
+}

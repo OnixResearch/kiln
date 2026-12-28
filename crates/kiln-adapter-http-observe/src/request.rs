@@ -455,5 +455,5 @@ fn stream_id(value: &str) -> Result<StreamId, HttpError> {
 }
 
 fn bound(value: u64) -> usize {
-    usize::try_from(value).unwrap_or(usize::MAX)
+    kiln_types::text_bound(value)
 }

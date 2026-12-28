@@ -65,7 +65,7 @@ pub struct DeltaFileEntry {
     pub path: String,
     pub mode: u32,
     pub size_bytes: u64,
-    pub blake3: String,
+    pub blake3: kiln_types::Blake3Hex,
     pub symlink_target: Option<String>,
     pub delta_backing_path: std::path::PathBuf,
 }
