@@ -35,7 +35,7 @@ pub struct SnapshotPayloads {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotImage {
     /// Lowercase hex BLAKE3 digest over all payloads and fencing metadata.
-    pub blake3_hex: String,
+    pub blake3_hex: kiln_types::ContentId,
     #[serde(with = "super::fence::hex_body")]
     pub sqlite_bytes: Vec<u8>,
     #[serde(default, with = "super::fence::opt_hex_body")]
@@ -58,7 +58,7 @@ pub struct SnapshotImage {
 /// payloads immediately follow as an unencoded binary attachment.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct SnapshotImageMeta {
-    blake3_hex: String,
+    blake3_hex: kiln_types::ContentId,
     sqlite_len: usize,
     #[serde(default)]
     merge_train_len: Option<usize>,
@@ -224,8 +224,20 @@ impl SnapshotImage {
         term_fence: Option<LeaderFence>,
         max_sqlite_bytes: usize,
     ) -> Result<Self, RaftClusterError> {
-        let mut image = Self {
-            blake3_hex: String::new(),
+        let digest = compute_snapshot_digest(&SnapshotDigestInput {
+            sqlite_bytes: &payloads.sqlite_bytes,
+            merge_train_bytes: payloads.merge_train_bytes.as_deref(),
+            controls_bytes: payloads.controls_bytes.as_deref(),
+            projects_overlay_bytes: payloads.projects_overlay_bytes.as_deref(),
+            hc_connections_bytes: payloads.hc_connections_bytes.as_deref(),
+            last_applied_fencing_token,
+            applied_total,
+            term_fence: term_fence.as_ref(),
+        });
+        let blake3_hex = kiln_types::ContentId::from_blake3_hex(digest.to_hex().as_str())
+            .map_err(|err| RaftClusterError::Codec(err.message))?;
+        let image = Self {
+            blake3_hex,
             sqlite_bytes: payloads.sqlite_bytes,
             merge_train_bytes: payloads.merge_train_bytes,
             controls_bytes: payloads.controls_bytes,
@@ -236,7 +248,6 @@ impl SnapshotImage {
             term_fence,
         };
         image.check_bounds(max_sqlite_bytes)?;
-        image.blake3_hex = image.compute_digest().to_hex().to_string();
         Ok(image)
     }
 
@@ -264,37 +275,23 @@ impl SnapshotImage {
     }
 
     fn compute_digest(&self) -> blake3::Hash {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(SNAPSHOT_DIGEST_DOMAIN);
-        hash_slice(&mut hasher, &self.sqlite_bytes);
-        hash_opt_slice(&mut hasher, self.merge_train_bytes.as_deref());
-        hash_opt_slice(&mut hasher, self.controls_bytes.as_deref());
-        hash_opt_slice(&mut hasher, self.projects_overlay_bytes.as_deref());
-        hash_opt_slice(&mut hasher, self.hc_connections_bytes.as_deref());
-        hasher.update(&self.last_applied_fencing_token.to_le_bytes());
-        hasher.update(&self.applied_total.to_le_bytes());
-        match &self.term_fence {
-            Some(fence) => {
-                hasher.update(&[1]);
-                hash_slice(&mut hasher, fence.owner.as_bytes());
-                hasher.update(&fence.term.to_le_bytes());
-                hasher.update(&fence.term_start_index.to_le_bytes());
-                hasher.update(&fence.token.to_le_bytes());
-                hash_slice(&mut hasher, fence.token_ref.as_bytes());
-                hash_slice(&mut hasher, fence.commit_receipt_ref.as_bytes());
-            }
-            None => {
-                hasher.update(&[0]);
-            }
-        }
-        hasher.finalize()
+        compute_snapshot_digest(&SnapshotDigestInput {
+            sqlite_bytes: &self.sqlite_bytes,
+            merge_train_bytes: self.merge_train_bytes.as_deref(),
+            controls_bytes: self.controls_bytes.as_deref(),
+            projects_overlay_bytes: self.projects_overlay_bytes.as_deref(),
+            hc_connections_bytes: self.hc_connections_bytes.as_deref(),
+            last_applied_fencing_token: self.last_applied_fencing_token,
+            applied_total: self.applied_total,
+            term_fence: self.term_fence.as_ref(),
+        })
     }
 
     /// Canonical `molten-raft-core` `application_state_ref` binding the Raft
     /// snapshot metadata to this image's BLAKE3 checksum.
     #[must_use]
     pub fn application_state_ref(&self) -> String {
-        KilnRaftIdentity::labeled_ref("kiln-fleet-plane-snapshot", &self.blake3_hex)
+        KilnRaftIdentity::labeled_ref("kiln-fleet-plane-snapshot", self.blake3_hex.as_str())
     }
 
     /// Verify payload bounds against `max_sqlite_bytes`, BLAKE3 checksum, and
@@ -305,7 +302,7 @@ impl SnapshotImage {
         max_sqlite_bytes: usize,
     ) -> Result<(), RaftClusterError> {
         self.check_bounds(max_sqlite_bytes)?;
-        let expected_hash = blake3::Hash::from_hex(&self.blake3_hex).map_err(|err| {
+        let expected_hash = blake3::Hash::from_hex(self.blake3_hex.as_str()).map_err(|err| {
             RaftClusterError::Codec(format!("snapshot blake3_hex is invalid: {err}"))
         })?;
         let actual_hash = self.compute_digest();
@@ -321,6 +318,44 @@ impl SnapshotImage {
         }
         Ok(())
     }
+}
+
+struct SnapshotDigestInput<'a> {
+    sqlite_bytes: &'a [u8],
+    merge_train_bytes: Option<&'a [u8]>,
+    controls_bytes: Option<&'a [u8]>,
+    projects_overlay_bytes: Option<&'a [u8]>,
+    hc_connections_bytes: Option<&'a [u8]>,
+    last_applied_fencing_token: u64,
+    applied_total: u64,
+    term_fence: Option<&'a LeaderFence>,
+}
+
+fn compute_snapshot_digest(input: &SnapshotDigestInput<'_>) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(SNAPSHOT_DIGEST_DOMAIN);
+    hash_slice(&mut hasher, input.sqlite_bytes);
+    hash_opt_slice(&mut hasher, input.merge_train_bytes);
+    hash_opt_slice(&mut hasher, input.controls_bytes);
+    hash_opt_slice(&mut hasher, input.projects_overlay_bytes);
+    hash_opt_slice(&mut hasher, input.hc_connections_bytes);
+    hasher.update(&input.last_applied_fencing_token.to_le_bytes());
+    hasher.update(&input.applied_total.to_le_bytes());
+    match input.term_fence {
+        Some(fence) => {
+            hasher.update(&[1]);
+            hash_slice(&mut hasher, fence.owner.as_bytes());
+            hasher.update(&fence.term.to_le_bytes());
+            hasher.update(&fence.term_start_index.to_le_bytes());
+            hasher.update(&fence.token.to_le_bytes());
+            hash_slice(&mut hasher, fence.token_ref.as_bytes());
+            hash_slice(&mut hasher, fence.commit_receipt_ref.as_bytes());
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
+    hasher.finalize()
 }
 
 use kiln_ci_core::preview::update_len_prefixed_le as hash_slice;

@@ -195,6 +195,39 @@ pub(super) fn safe_path_id(value: &str, label: &str) -> Result<String, Usage> {
     crate::service::tools::host::codec::valid_path_id(value, label).map_err(Usage)
 }
 
+pub(super) fn next_value<'a>(
+    arguments: &'a [String],
+    index: &mut usize,
+    flag: &str,
+) -> Result<&'a str, Usage> {
+    let value = arguments
+        .get(*index)
+        .ok_or_else(|| Usage(format!("{flag} needs a value")))?;
+    if value.starts_with("--") {
+        return Err(Usage(format!("{flag} needs a value")));
+    }
+    *index = index.saturating_add(1);
+    Ok(value.as_str())
+}
+
+pub(super) fn read_bounded_utf8_with_limit(
+    path: &std::path::Path,
+    max_bytes: usize,
+) -> Result<String, String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)
+        .map_err(|err| format!("failed to open {}: {err}", path.display()))?;
+    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    if bytes.len() > max_bytes {
+        return Err(format!("{} exceeds {max_bytes} byte bound", path.display()));
+    }
+    String::from_utf8(bytes).map_err(|_| format!("{} is not valid UTF-8", path.display()))
+}
+
 pub(super) const fn resolve_wal_mode(config_wal_mode: Option<bool>, is_wal_allowed: bool) -> bool {
     if !is_wal_allowed {
         false

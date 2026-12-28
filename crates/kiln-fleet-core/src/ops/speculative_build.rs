@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 use core::cmp::Reverse;
 use core::fmt;
 
+use crate::identity::GitRevision;
 use crate::support::bounded_token;
 
 /// Maximum UTF-8 byte length accepted for identifier tokens (repo, host, sha, endpoint).
@@ -72,7 +73,7 @@ pub struct AffectedHost {
 pub struct CommitEvent {
     pub repo: String,
     pub change_id: String,
-    pub commit_sha: String,
+    pub commit_sha: GitRevision,
     #[serde(default = "crate::support::vec")]
     pub affected_hosts: Vec<AffectedHost>,
 }
@@ -111,7 +112,7 @@ impl BuilderNode {
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CachedClosure {
-    pub commit_sha: String,
+    pub commit_sha: GitRevision,
     pub target_host: String,
 }
 
@@ -123,7 +124,7 @@ pub struct SpeculativeBuildJob {
     pub target_arch: TargetArch,
     pub assigned_builder: String,
     pub builder_iroh_endpoint_id: String,
-    pub commit_sha: String,
+    pub commit_sha: GitRevision,
     pub change_id: String,
     pub cas_publish_target: String,
     pub priority: u32,
@@ -134,7 +135,7 @@ pub struct SpeculativeBuildJob {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum SkippedReason {
     AlreadyCached {
-        commit_sha: String,
+        commit_sha: GitRevision,
     },
     DuplicateTargetInEvent,
     NoBuilderForArch {
@@ -167,7 +168,7 @@ pub struct SkippedHostBuild {
 pub struct SpeculativeBuildPlan {
     pub repo: String,
     pub change_id: String,
-    pub commit_sha: String,
+    pub commit_sha: GitRevision,
     #[serde(default = "crate::support::vec")]
     pub jobs: Vec<SpeculativeBuildJob>,
     #[serde(default = "crate::support::vec")]
@@ -468,7 +469,7 @@ mod tests {
     use alloc::vec::Vec;
 
     use super::{
-        AffectedHost, BuilderNode, CachedClosure, CommitEvent, SkippedReason,
+        AffectedHost, BuilderNode, CachedClosure, CommitEvent, GitRevision, SkippedReason,
         SpeculativeBuildError, SpeculativeBuildPlan, TargetArch, plan_speculative_builds,
     };
 
@@ -517,7 +518,8 @@ mod tests {
         CommitEvent {
             repo: String::from("onixcomputer/onix-core"),
             change_id: String::from("kvwllrqv"),
-            commit_sha: String::from("deadbeef0123456789"),
+            commit_sha: GitRevision::parse("deadbeef0123456789")
+                .unwrap_or_else(|err| unreachable!("{err}")),
             affected_hosts: vec![
                 AffectedHost {
                     host: String::from("britton-mac-pro"),

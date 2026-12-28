@@ -1,39 +1,41 @@
 //! Accelerator GRES-aware routing, hot-plug reconciliation, and fleet capacity aggregation
 //! over `molten.compute.offer.v1` offers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+
+use super::super::routing::occupancy_for_repository;
 
 /// Inputs for [`choose_machine_with_gres`].
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct GresChoiceInput<'a> {
-    pub(crate) inventory: &'a kiln_adapter_herdr::HerdrInventory,
-    pub(crate) occupancy: &'a kiln_adapter_herdr::Occupancy,
-    pub(crate) kinds: &'a [kiln_adapter_herdr::AgentKind],
-    pub(crate) repository: &'a str,
-    pub(crate) requirement: &'a kiln_adapter_herdr::WorkloadGresRequirement,
-    pub(crate) now_ms: u64,
-    pub(crate) policy: &'a kiln_adapter_herdr::PressurePolicy,
+pub struct GresChoiceInput<'a> {
+    pub inventory: &'a kiln_adapter_herdr::HerdrInventory,
+    pub occupancy: &'a kiln_adapter_herdr::Occupancy,
+    pub kinds: &'a [kiln_adapter_herdr::AgentKind],
+    pub repository: &'a str,
+    pub requirement: &'a kiln_adapter_herdr::WorkloadGresRequirement,
+    pub now_ms: u64,
+    pub policy: &'a kiln_adapter_herdr::PressurePolicy,
 }
 
 /// Inputs for [`reconcile_hotplug_for_repository`].
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct HotplugRepoReconcileInput<'a> {
-    pub(crate) previous_offers: &'a BTreeMap<String, kiln_adapter_herdr::ComputeOfferV1>,
-    pub(crate) current_offers: &'a BTreeMap<String, kiln_adapter_herdr::ComputeOfferV1>,
-    pub(crate) active_leases: &'a [kiln_adapter_herdr::ActiveAcceleratorLease],
-    pub(crate) inventory: &'a kiln_adapter_herdr::HerdrInventory,
-    pub(crate) occupancy: &'a kiln_adapter_herdr::Occupancy,
-    pub(crate) kinds: &'a [kiln_adapter_herdr::AgentKind],
-    pub(crate) repository: &'a str,
-    pub(crate) now_ms: u64,
-    pub(crate) policy: &'a kiln_adapter_herdr::PressurePolicy,
+pub struct HotplugRepoReconcileInput<'a> {
+    pub previous_offers: &'a BTreeMap<String, kiln_adapter_herdr::ComputeOfferV1>,
+    pub current_offers: &'a BTreeMap<String, kiln_adapter_herdr::ComputeOfferV1>,
+    pub active_leases: &'a [kiln_adapter_herdr::ActiveAcceleratorLease],
+    pub inventory: &'a kiln_adapter_herdr::HerdrInventory,
+    pub occupancy: &'a kiln_adapter_herdr::Occupancy,
+    pub kinds: &'a [kiln_adapter_herdr::AgentKind],
+    pub repository: &'a str,
+    pub now_ms: u64,
+    pub policy: &'a kiln_adapter_herdr::PressurePolicy,
 }
 
 /// Choose a machine, agent slot, and accelerator GRES binding for `input.repository`,
 /// respecting VRAM headroom, Bao CAS weight locality, KV-cache prefix affinity,
 /// NPU/accelerator preferences, and optional RDMA/TB multi-node spillover.
 #[must_use]
-pub(crate) fn choose_machine_with_gres(
+pub fn choose_machine_with_gres(
     input: &GresChoiceInput<'_>,
 ) -> Option<kiln_adapter_herdr::GresPlacementDecision> {
     let filtered = occupancy_for_repository(input.inventory, input.occupancy, input.repository);
@@ -51,7 +53,7 @@ pub(crate) fn choose_machine_with_gres(
 /// Reconcile hot-plug accelerator changes (such as USB4 RTX 5080 attach/detach) and
 /// compute clean replacement placements restricted to machines holding `input.repository`.
 #[must_use]
-pub(crate) fn reconcile_hotplug_for_repository(
+pub fn reconcile_hotplug_for_repository(
     input: &HotplugRepoReconcileInput<'_>,
 ) -> Vec<kiln_adapter_herdr::HotplugTransition> {
     let filtered = occupancy_for_repository(input.inventory, input.occupancy, input.repository);
@@ -75,7 +77,7 @@ pub(crate) fn reconcile_hotplug_for_repository(
 /// scalar `gpu_permille: Some(_)` contribute 1 compute GPU so live GPUs are never
 /// reported as zero.
 #[must_use]
-pub(crate) fn summarize_observed_fleet_gres<'a>(
+pub fn summarize_observed_fleet_gres<'a>(
     pressures: impl IntoIterator<Item = &'a kiln_adapter_herdr::HostPressure>,
 ) -> kiln_adapter_herdr::FleetGresSummary {
     let mut offers = Vec::new();
@@ -98,31 +100,4 @@ pub(crate) fn summarize_observed_fleet_gres<'a>(
         .attached_accelerators
         .saturating_add(legacy_gpu_hosts);
     summary
-}
-
-fn occupancy_for_repository(
-    inventory: &kiln_adapter_herdr::HerdrInventory,
-    occupancy: &kiln_adapter_herdr::Occupancy,
-    repository: &str,
-) -> kiln_adapter_herdr::Occupancy {
-    let with_checkout: BTreeSet<&str> = inventory
-        .machines
-        .iter()
-        .filter(|machine| machine.checkout(repository).is_some())
-        .map(|machine| machine.label.as_str())
-        .collect();
-    kiln_adapter_herdr::Occupancy {
-        machines: occupancy
-            .machines
-            .iter()
-            .filter(|(label, _)| with_checkout.contains(label.as_str()))
-            .map(|(label, load)| (label.clone(), load.clone()))
-            .collect(),
-        pressure: occupancy
-            .pressure
-            .iter()
-            .filter(|(label, _)| with_checkout.contains(label.as_str()))
-            .map(|(label, reading)| (label.clone(), reading.clone()))
-            .collect(),
-    }
 }

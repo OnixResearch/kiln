@@ -13,6 +13,10 @@ pub use self::blueprint::{
     worker_boot_environment, worker_boot_environment_with_mantle, workspace_identity,
     worktree_cargo_target_dir, worktree_path,
 };
+pub use self::constants::gres::{
+    GresChoiceInput, HotplugRepoReconcileInput, choose_machine_with_gres,
+    reconcile_hotplug_for_repository, summarize_observed_fleet_gres,
+};
 pub use self::constants::{
     BRANCHFS_CARGO_TARGET_CACHE_KIND, BRANCHFS_FUSE_PROGRAM, BRANCHFS_STATE_SUBDIR,
     CARGO_INCREMENTAL_DISABLED, CARGO_INCREMENTAL_ENV, CARGO_TARGET_DIR_ENV,

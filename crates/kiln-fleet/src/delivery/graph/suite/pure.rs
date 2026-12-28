@@ -154,7 +154,8 @@ fn parse_git_head_commit_and_git_base_ref_validate_strictly() -> Result<(), Stri
         super::super::parse_git_head_commit(&sha256),
         Some(sha256.clone())
     );
-    let base = super::super::git_base_ref(sha1).map_err(|err| format!("{err:?}"))?;
+    let sha1_rev = kiln_fleet_core::GitRevision::parse(sha1).map_err(String::from)?;
+    let base = super::super::git_base_ref(&sha1_rev).map_err(|err| format!("{err:?}"))?;
     assert_eq!(base.provider_namespace.as_str(), "git");
     assert_eq!(base.native_kind.as_str(), "commit");
     assert_eq!(base.native_id.as_str(), sha1.to_ascii_lowercase());
@@ -173,10 +174,12 @@ fn parse_git_head_commit_and_git_base_ref_validate_strictly() -> Result<(), Stri
             None,
             "expected rejection for {bad:?}"
         );
-        assert_eq!(
-            super::super::git_base_ref(bad).err().map(|e| e.code()),
-            Some("cairn_git_base_invalid")
-        );
+        if let Ok(rev) = kiln_fleet_core::GitRevision::parse(bad) {
+            assert_eq!(
+                super::super::git_base_ref(&rev).err().map(|e| e.code()),
+                Some("cairn_git_base_invalid")
+            );
+        }
     }
     Ok(())
 }

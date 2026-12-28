@@ -3,7 +3,6 @@
 //! - `kiln-fleet mneme-compile-guards --store <PLAYBOOK_JSON> --out <COMPILED_JSON> [--no-promote-legacy] [--json]`
 //! - `kiln-fleet mneme-record-incident --store <PLAYBOOK_JSON> (--from-chaoscontrol <REPORT_JSON> | --rule-id <ID> --pattern <STR> --rationale <TEXT> [--scope <GLOB>] [--replacement <HINT>] [--seed <N>] [--severity <error|warning>]) [--compile-out <COMPILED_JSON>] [--json]`
 
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use kiln_review_core::{
@@ -312,20 +311,7 @@ fn parse_record_options(
     })
 }
 
-fn next_value<'a>(
-    arguments: &'a [String],
-    index: &mut usize,
-    flag: &str,
-) -> Result<&'a str, super::args::Usage> {
-    let value = arguments
-        .get(*index)
-        .ok_or_else(|| super::args::Usage(format!("{flag} needs a value")))?;
-    if value.starts_with("--") {
-        return Err(super::args::Usage(format!("{flag} needs a value")));
-    }
-    *index = index.saturating_add(1);
-    Ok(value.as_str())
-}
+use super::args::next_value;
 
 /// Executes `mneme-compile-guards` and writes JSON or human output.
 pub fn execute_compile_guards(
@@ -605,18 +591,5 @@ pub(super) fn default_mneme_guards_path() -> Option<PathBuf> {
 }
 
 fn read_bounded_utf8(path: &Path) -> Result<String, String> {
-    let file = std::fs::File::open(path)
-        .map_err(|err| format!("failed to open {}: {err}", path.display()))?;
-    let limit = u64::try_from(MAX_INPUT_FILE_BYTES).unwrap_or(u64::MAX);
-    let mut bytes = Vec::new();
-    file.take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-    if bytes.len() > MAX_INPUT_FILE_BYTES {
-        return Err(format!(
-            "{} exceeds {MAX_INPUT_FILE_BYTES} byte bound",
-            path.display()
-        ));
-    }
-    String::from_utf8(bytes).map_err(|_| format!("{} is not valid UTF-8", path.display()))
+    super::args::read_bounded_utf8_with_limit(path, MAX_INPUT_FILE_BYTES)
 }

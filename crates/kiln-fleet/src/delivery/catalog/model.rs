@@ -7,21 +7,7 @@ pub const MAX_ENROLLED_PROJECTS: usize = 256;
 pub const MAX_PROJECT_SLUG_BYTES: usize = 64;
 pub(super) const OVERLAY_FILE_MODE: u32 = 0o600;
 
-/// Operational mode of an enrolled project in `kiln-fleet`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProjectMode {
-    Observed,
-    Dispatchable,
-}
-
-/// Origin of a project entry in the merged registry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProjectSource {
-    Static,
-    Dynamic,
-}
+pub use kiln_fleet_core::wire_types::{ProjectMode, ProjectSource};
 
 /// Effective project record returned by `GET /v1/projects` and `POST /v1/projects/enroll`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

@@ -42,13 +42,7 @@ pub const MAX_RECEIPT_HOST_BYTES: usize = 128;
 pub const MAX_ASPEN_URI_BYTES: usize = 256;
 
 /// Returns `true` iff `value` is a canonical lowercase 64-character hex BLAKE3 digest.
-#[must_use]
-pub fn is_canonical_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LEN
-        && value
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
+pub use kiln_types::is_valid_lowercase_blake3_hex as is_canonical_blake3_hex;
 
 /// Rising-Tide verification evidence classes with strict anti-substitution semantics.
 #[derive(

@@ -160,7 +160,7 @@ impl SpeculativeWorkAdmissionBridge {
         }
 
         let Ok(validated_commit_sha) = kiln_types::BoundedText::new(
-            &plan.commit_sha,
+            plan.commit_sha.as_str(),
             kiln_types::DEFAULT_MAX_ID_BYTES,
             "commit_sha",
         ) else {
@@ -245,7 +245,7 @@ impl SpeculativeWorkAdmissionBridge {
         }
 
         let Ok(validated_commit_sha) = kiln_types::BoundedText::new(
-            &plan.commit_sha,
+            plan.commit_sha.as_str(),
             kiln_types::DEFAULT_MAX_ID_BYTES,
             "commit_sha",
         ) else {
@@ -1560,8 +1560,11 @@ fn decode_speculative_plan_response(
     let commit_sha = response
         .get("commit_sha")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "live speculative-plan response missing `commit_sha`".to_owned())?
-        .to_owned();
+        .ok_or_else(|| "live speculative-plan response missing `commit_sha`".to_owned())
+        .and_then(|raw| {
+            kiln_fleet_core::GitRevision::parse(raw)
+                .map_err(|err| format!("invalid live speculative-plan `commit_sha`: {err}"))
+        })?;
     let jobs: Vec<kiln_fleet_core::speculative_build::SpeculativeBuildJob> =
         serde_json::from_value(
             response
@@ -1897,7 +1900,8 @@ mod tests {
         let gates = kiln_fleet_core::canary_rollout::HealthGate::standard_fleet_gates();
         kiln_fleet_core::canary_rollout::RolloutPlan {
             rollout_id: "rollout-wave31-loop".to_owned(),
-            commit_sha: "rev-wave31-001".to_owned(),
+            commit_sha: kiln_fleet_core::GitRevision::parse("rev-wave31-001")
+                .unwrap_or_else(|err| unreachable!("{err}")),
             fence_epoch,
             waves: vec![
                 kiln_fleet_core::canary_rollout::RolloutWave {
@@ -2281,7 +2285,8 @@ mod tests {
         // A canary rollout targeting fenced `britton-desktop` in Wave 0 halts fail-closed immediately.
         let fenced_plan = kiln_fleet_core::canary_rollout::RolloutPlan {
             rollout_id: "rollout-wave31-fenced".to_owned(),
-            commit_sha: "rev-wave31-paused-fenced".to_owned(),
+            commit_sha: kiln_fleet_core::GitRevision::parse("rev-wave31-paused-fenced")
+                .unwrap_or_else(|err| unreachable!("{err}")),
             fence_epoch: 400,
             waves: vec![kiln_fleet_core::canary_rollout::RolloutWave {
                 name: "wave0-desktop".to_owned(),

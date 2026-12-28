@@ -10,7 +10,6 @@
 //! Existing user pre-commit hook logic outside the managed sentinel block is preserved
 //! verbatim, and repeated runs are 100% idempotent.
 
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -280,20 +279,7 @@ fn parse_options(arguments: &[String]) -> Result<InstallShiftLeftHooksOptions, s
     })
 }
 
-fn next_value<'a>(
-    arguments: &'a [String],
-    index: &mut usize,
-    flag: &str,
-) -> Result<&'a str, super::args::Usage> {
-    let value = arguments
-        .get(*index)
-        .ok_or_else(|| super::args::Usage(format!("{flag} needs a value")))?;
-    if value.starts_with("--") {
-        return Err(super::args::Usage(format!("{flag} needs a value")));
-    }
-    *index = index.saturating_add(1);
-    Ok(value.as_str())
-}
+use super::args::next_value;
 
 /// Executes the idempotent shift-left hook installation and writes output to `stdout`/`stderr`.
 pub fn execute(
@@ -1237,20 +1223,7 @@ fn has_executable_mode(path: &Path) -> bool {
 }
 
 fn read_bounded_utf8(path: &Path) -> Result<String, String> {
-    let file = std::fs::File::open(path)
-        .map_err(|err| format!("failed to open {}: {err}", path.display()))?;
-    let limit = u64::try_from(MAX_HOOK_FILE_BYTES).unwrap_or(u64::MAX);
-    let mut bytes = Vec::new();
-    file.take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-    if bytes.len() > MAX_HOOK_FILE_BYTES {
-        return Err(format!(
-            "{} exceeds {MAX_HOOK_FILE_BYTES} byte bound",
-            path.display()
-        ));
-    }
-    String::from_utf8(bytes).map_err(|_| format!("{} is not valid UTF-8", path.display()))
+    super::args::read_bounded_utf8_with_limit(path, MAX_HOOK_FILE_BYTES)
 }
 
 fn shell_single_quote(value: &str) -> Result<String, String> {

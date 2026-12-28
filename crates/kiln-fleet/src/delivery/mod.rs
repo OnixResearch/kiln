@@ -37,6 +37,17 @@ pub(crate) fn detect_fence_marker(trimmed: &str) -> Option<(u8, usize)> {
     (len >= 3).then_some((first, len))
 }
 
+/// Maximum byte length accepted for bounded single-line gate identifiers/fields.
+pub(crate) const MAX_GATE_TEXT_BYTES: usize = 256;
+
+/// Returns `true` iff `value` is non-empty after trimming, within
+/// [`MAX_GATE_TEXT_BYTES`], and contains no ASCII control bytes.
+pub(crate) fn is_valid_bounded_text(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= MAX_GATE_TEXT_BYTES
+        && !value.bytes().any(|b| b.is_ascii_control())
+}
+
 /// Strip trailing `:line` or `:start-end` numeric suffixes from a path token.
 pub(crate) fn strip_line_number_suffix(mut input: &str) -> &str {
     while let Some((prefix, suffix)) = input.rsplit_once(':') {

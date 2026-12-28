@@ -1,1 +1,11 @@
 [octet]
+core_source_scopes = [
+    "crates/kiln-types",
+    "crates/kiln-ci-core",
+    "crates/kiln-review-core",
+    "crates/kiln-impl-core",
+    "crates/kiln-fleet-core",
+    "crates/kiln-core",
+    "crates/kiln-observe-core",
+    "crates/onix-fleet-wire-core",
+]

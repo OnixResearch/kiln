@@ -76,6 +76,20 @@ fn build_cairn_text_fields(
     (title, requested_outcome, acceptance_statement, project_slug)
 }
 
+fn parse_git_base_ref(raw: &str) -> Result<kiln_types::ExternalRef, super::fault::CairnDagError> {
+    let revision = kiln_fleet_core::GitRevision::parse(raw.trim()).map_err(|_| {
+        super::fault::CairnDagError::InvalidInput {
+            code: "cairn_git_base_invalid",
+            message: format!(
+                "git base commit must be {}..={} hex characters",
+                super::consts::MIN_GIT_COMMIT_HEX_BYTES,
+                super::consts::MAX_GIT_COMMIT_HEX_BYTES
+            ),
+        }
+    })?;
+    super::shell::git_base_ref(&revision)
+}
+
 /// Pure builder constructing an idempotent [`kiln_impl_core::ImplementationWork`] item for one
 /// auto-imported Cairn change using deterministic BLAKE3 work identity
 /// (`kiln.cairn-auto-import.v1\0<repo>\0<change_id>`).
@@ -118,10 +132,7 @@ pub fn build_cairn_auto_import_work_with_base(
             message: "work revision must be >= 1".to_owned(),
         });
     }
-    let base = options
-        .base_commit
-        .map(super::shell::git_base_ref)
-        .transpose()?;
+    let base = options.base_commit.map(parse_git_base_ref).transpose()?;
     let source_ref = build_cairn_source_ref(
         &project.repository,
         &change.change_id,
@@ -196,10 +207,7 @@ pub fn build_promoted_cairn_work(
             ),
         });
     }
-    let base = params
-        .base_commit
-        .map(super::shell::git_base_ref)
-        .transpose()?;
+    let base = params.base_commit.map(parse_git_base_ref).transpose()?;
     let source_ref = build_cairn_source_ref(
         &project.repository,
         params.change_id,

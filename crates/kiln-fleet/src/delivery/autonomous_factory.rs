@@ -24,9 +24,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use kiln_fleet_core::GitRevision;
 use kiln_fleet_core::canary_rollout::{
-    CanaryRolloutMachine, HealthGate, RolloutCommand, RolloutError, RolloutEvent, RolloutHostTarget,
-    RolloutPlan, RolloutState, RolloutWave, WatchdogGatePolicy, WatchdogHealthProbe,
+    CanaryRolloutMachine, HealthGate, RolloutCommand, RolloutError, RolloutEvent,
+    RolloutHostTarget, RolloutPlan, RolloutState, RolloutWave, WatchdogGatePolicy,
+    WatchdogHealthProbe,
 };
 use kiln_fleet_core::live_policy::SpeculativeAdmissionMode;
 use kiln_fleet_core::remediation::{
@@ -81,7 +83,7 @@ pub struct SpeculativePrebuildReceipt {
     pub schema: String,
     pub repo: String,
     pub change_id: String,
-    pub commit_sha: String,
+    pub commit_sha: GitRevision,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floating_tip: Option<String>,
     pub admission_mode: SpeculativeAdmissionMode,
@@ -307,7 +309,7 @@ pub struct CanaryGateRequest {
     pub rollout_id: String,
     pub repository: String,
     pub branch: String,
-    pub commit_sha: String,
+    pub commit_sha: GitRevision,
     pub candidate_id: String,
     pub derivation_id: String,
     pub fence_epoch: u64,
@@ -465,7 +467,7 @@ pub fn evaluate_reproducibility_and_admit_canary(
             let report = RemediationFailureReport {
                 repository: request.repository.clone(),
                 branch: request.branch.clone(),
-                revision: request.commit_sha.clone(),
+                revision: request.commit_sha.as_str().to_owned(),
                 candidate_id: request.candidate_id.clone(),
                 source: FailureSource::CheckGate {
                     gate_name: format!("reproducibility_equivocation:{}", request.derivation_id),
@@ -482,9 +484,13 @@ pub fn evaluate_reproducibility_and_admit_canary(
                 eval_warnings: Vec::new(),
                 reported_ms: request.now_ms,
             };
-            let remediation_decision =
-                plan_remediation(remediation_policy, &report, remediation_history, request.now_ms)
-                    .map_err(|diag| AutonomousFactoryError::Remediation(diag.message))?;
+            let remediation_decision = plan_remediation(
+                remediation_policy,
+                &report,
+                remediation_history,
+                request.now_ms,
+            )
+            .map_err(|diag| AutonomousFactoryError::Remediation(diag.message))?;
 
             Ok(CanaryGateDecision::EquivocationCordoned {
                 verdict: FactoryReproducibilityVerdict::EquivocationDetected,
@@ -621,11 +627,7 @@ fn evaluate_attestations(
                 .or_default()
                 .push(host.clone());
         }
-        let max_count = digest_hosts
-            .values()
-            .map(Vec::len)
-            .max()
-            .unwrap_or(0);
+        let max_count = digest_hosts.values().map(Vec::len).max().unwrap_or(0);
         let majority_candidates: Vec<&String> = digest_hosts
             .iter()
             .filter(|(_, hosts)| hosts.len() == max_count && hosts.len() > 1)
@@ -633,9 +635,7 @@ fn evaluate_attestations(
             .collect();
 
         let (majority_digest, mut outliers) = if majority_candidates.len() == 1 {
-            let maj = majority_candidates
-                .first()
-                .map(|d| (*d).clone());
+            let maj = majority_candidates.first().map(|d| (*d).clone());
             let outlier_hosts: Vec<String> = host_digests
                 .iter()
                 .filter(|(_, d)| Some(*d) != maj.as_ref())
@@ -748,7 +748,7 @@ pub struct MultiForgeSubmission {
     pub forge: ForgeKind,
     pub repository: String,
     pub change_ref: String,
-    pub commit_sha: String,
+    pub commit_sha: GitRevision,
     pub author: String,
     pub summary: String,
     pub vein_equiv_passed: bool,
@@ -766,7 +766,7 @@ pub struct ZeroDriftAdmissionReceipt {
     pub forge: ForgeKind,
     pub repository: String,
     pub change_ref: String,
-    pub commit_sha: String,
+    pub commit_sha: GitRevision,
     pub receipt_digest_blake3: String,
 }
 
@@ -807,13 +807,17 @@ pub fn admit_multiforge_zero_drift(
         return Err(MultiForgeGateRejection::DriftGateFailed { gate: "vein_equiv" });
     }
     if !submission.octet_seams_passed {
-        return Err(MultiForgeGateRejection::DriftGateFailed { gate: "octet_seams" });
+        return Err(MultiForgeGateRejection::DriftGateFailed {
+            gate: "octet_seams",
+        });
     }
     if !submission.kamacite_valid {
         return Err(MultiForgeGateRejection::DriftGateFailed { gate: "kamacite" });
     }
     if !submission.cairn_drift_clean {
-        return Err(MultiForgeGateRejection::DriftGateFailed { gate: "cairn_drift" });
+        return Err(MultiForgeGateRejection::DriftGateFailed {
+            gate: "cairn_drift",
+        });
     }
 
     let mut hasher = blake3::Hasher::new();
@@ -927,12 +931,16 @@ mod tests {
         ]
     }
 
+    fn test_rev(value: &str) -> GitRevision {
+        GitRevision::parse(value).unwrap_or_else(|err| unreachable!("{err}"))
+    }
+
     fn sample_canary_request() -> CanaryGateRequest {
         CanaryGateRequest {
             rollout_id: "rollout-w8-001".to_string(),
             repository: "onixcomputer/onix-core".to_string(),
             branch: "main".to_string(),
-            commit_sha: "abc123def456".to_string(),
+            commit_sha: test_rev("abc123def456"),
             candidate_id: "cand-w8-1".to_string(),
             derivation_id: "drv-kiln-fleet".to_string(),
             fence_epoch: 10,
@@ -980,7 +988,7 @@ mod tests {
             commit_event: CommitEvent {
                 repo: "onixcomputer/onix-core".to_string(),
                 change_id: "kvwllrqv".to_string(),
-                commit_sha: "deadbeef01234567".to_string(),
+                commit_sha: test_rev("deadbeef01234567"),
                 affected_hosts: vec![
                     AffectedHost {
                         host: "aspen2".to_string(),
@@ -1109,7 +1117,11 @@ mod tests {
         }
 
         // SingleHostOnly, SameHostRejected, and InvalidDigest all fail closed.
-        let single_host = equivocating.first().cloned().into_iter().collect::<Vec<_>>();
+        let single_host = equivocating
+            .first()
+            .cloned()
+            .into_iter()
+            .collect::<Vec<_>>();
         let dec_single = evaluate_reproducibility_and_admit_canary(
             &req,
             &single_host,
@@ -1127,8 +1139,14 @@ mod tests {
         ));
 
         let same_host = vec![
-            equivocating.first().cloned().unwrap_or_else(|| unreachable!()),
-            equivocating.first().cloned().unwrap_or_else(|| unreachable!()),
+            equivocating
+                .first()
+                .cloned()
+                .unwrap_or_else(|| unreachable!()),
+            equivocating
+                .first()
+                .cloned()
+                .unwrap_or_else(|| unreachable!()),
         ];
         let dec_same = evaluate_reproducibility_and_admit_canary(
             &req,
@@ -1194,14 +1212,9 @@ mod tests {
             },
         ];
 
-        let decision = evaluate_reproducibility_and_admit_canary(
-            &req,
-            &verified,
-            &mut cordoned,
-            &policy,
-            &[],
-        )
-        .map_err(|e| e.to_string())?;
+        let decision =
+            evaluate_reproducibility_and_admit_canary(&req, &verified, &mut cordoned, &policy, &[])
+                .map_err(|e| e.to_string())?;
 
         let (mut machine, pruned) = match decision {
             CanaryGateDecision::AdmittedToCanary {
@@ -1283,7 +1296,7 @@ mod tests {
                 forge,
                 repository: "OnixResearch/kiln".to_string(),
                 change_ref: "chg-1".to_string(),
-                commit_sha: "deadbeef".to_string(),
+                commit_sha: test_rev("deadbeef"),
                 author: "brittonr".to_string(),
                 summary: "clean zero-drift submission".to_string(),
                 vein_equiv_passed: true,
@@ -1301,7 +1314,7 @@ mod tests {
             forge: ForgeKind::RadicleCob,
             repository: "OnixResearch/kiln".to_string(),
             change_ref: "chg-2".to_string(),
-            commit_sha: "deadbeef".to_string(),
+            commit_sha: test_rev("deadbeef"),
             author: "brittonr".to_string(),
             summary: "debug api_key=supersecret".to_string(),
             vein_equiv_passed: true,
@@ -1318,7 +1331,7 @@ mod tests {
             forge: ForgeKind::Tangled,
             repository: "OnixResearch/kiln".to_string(),
             change_ref: "chg-3".to_string(),
-            commit_sha: "deadbeef".to_string(),
+            commit_sha: test_rev("deadbeef"),
             author: "brittonr".to_string(),
             summary: "weaker seam drift".to_string(),
             vein_equiv_passed: true,

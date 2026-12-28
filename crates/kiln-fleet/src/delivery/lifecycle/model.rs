@@ -19,45 +19,7 @@ pub(super) const MAX_VALIDATION_DIAGNOSTICS: usize = 256;
 pub(super) const MAX_PROJECTS_SCAN: usize = 512;
 pub(super) const MAX_ARCHIVE_MATCHES_SCAN: usize = 512;
 
-/// Lifecycle stage of a Cairn change package.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CairnStage {
-    Proposal,
-    Design,
-    Tasks,
-    Ready,
-    Archived,
-}
-
-/// Editable markdown artifact inside a Cairn change directory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CairnArtifactKind {
-    Proposal,
-    Design,
-    Tasks,
-}
-
-impl CairnArtifactKind {
-    /// Canonical relative filename inside `.cairn/changes/<change_id>/`.
-    #[must_use]
-    pub const fn filename(self) -> &'static str {
-        match self {
-            Self::Proposal => "proposal.md",
-            Self::Design => "design.md",
-            Self::Tasks => "tasks.md",
-        }
-    }
-}
-
-/// Dependency mutation operation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CairnDependAction {
-    Add,
-    Remove,
-}
+pub use kiln_fleet_core::wire_types::{CairnArtifactKind, CairnDependAction, CairnStage};
 
 /// One parsed markdown checklist item from `tasks.md`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

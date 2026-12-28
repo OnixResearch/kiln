@@ -25,6 +25,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::identity::GitRevision;
 use crate::support::{bounded_line, bounded_token};
 
 pub use crate::ops::watchdog_gate::{
@@ -100,7 +101,7 @@ pub struct RolloutWave {
 #[serde(deny_unknown_fields)]
 pub struct RolloutPlan {
     pub rollout_id: String,
-    pub commit_sha: String,
+    pub commit_sha: GitRevision,
     pub waves: Vec<RolloutWave>,
     pub fence_epoch: u64,
 }
@@ -343,7 +344,7 @@ pub enum RolloutCommand {
         rollout_id: String,
         wave_idx: usize,
         host: String,
-        commit_sha: String,
+        commit_sha: GitRevision,
         fence_epoch: u64,
     },
     VerifyHealthGates {
@@ -1171,14 +1172,18 @@ mod tests {
     use alloc::vec::Vec;
 
     use super::{
-        CanaryRolloutMachine, HealthGate, RolloutCommand, RolloutError, RolloutEvent,
+        CanaryRolloutMachine, GitRevision, HealthGate, RolloutCommand, RolloutError, RolloutEvent,
         RolloutHostTarget, RolloutPlan, RolloutState, RolloutWave,
     };
+
+    fn test_rev(value: &str) -> GitRevision {
+        GitRevision::parse(value).unwrap_or_else(|err| unreachable!("{err}"))
+    }
 
     fn fleet_three_wave_plan() -> RolloutPlan {
         RolloutPlan {
             rollout_id: String::from("wave26-topology-001"),
-            commit_sha: String::from("0123456789abcdef"),
+            commit_sha: test_rev("0123456789abcdef"),
             fence_epoch: 10,
             waves: vec![
                 RolloutWave {
@@ -1258,7 +1263,7 @@ mod tests {
                 rollout_id: String::from("wave26-topology-001"),
                 wave_idx: 0,
                 host: String::from("aspen2"),
-                commit_sha: String::from("0123456789abcdef"),
+                commit_sha: test_rev("0123456789abcdef"),
                 fence_epoch: 11,
             }]
         );
@@ -1328,7 +1333,7 @@ mod tests {
                         rollout_id: String::from("wave26-topology-001"),
                         wave_idx: wave_idx.saturating_add(1),
                         host: String::from(*next_host),
-                        commit_sha: String::from("0123456789abcdef"),
+                        commit_sha: test_rev("0123456789abcdef"),
                         fence_epoch: 11,
                     }]
                 );
@@ -1586,7 +1591,7 @@ mod tests {
     fn multi_host_wave_failure_rolls_back_entire_wave_and_preserves_invariants() {
         let plan = RolloutPlan {
             rollout_id: String::from("wave26-multi-host"),
-            commit_sha: String::from("abcdef0123456789"),
+            commit_sha: test_rev("abcdef0123456789"),
             fence_epoch: 5,
             waves: vec![
                 RolloutWave {

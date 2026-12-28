@@ -266,20 +266,7 @@ fn parse_options(arguments: &[String]) -> Result<PreCommitVeinGateOptions, super
     })
 }
 
-fn next_value<'a>(
-    arguments: &'a [String],
-    index: &mut usize,
-    flag: &str,
-) -> Result<&'a str, super::args::Usage> {
-    let value = arguments
-        .get(*index)
-        .ok_or_else(|| super::args::Usage(format!("{flag} needs a value")))?;
-    if value.starts_with("--") {
-        return Err(super::args::Usage(format!("{flag} needs a value")));
-    }
-    *index = index.saturating_add(1);
-    Ok(value.as_str())
-}
+use super::args::next_value;
 
 fn push_changed_paths(dest: &mut Vec<String>, raw: &str) {
     for part in raw.split(',') {

@@ -23,7 +23,10 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+use kiln_fleet_core::GitRevision;
 use serde::{Deserialize, Serialize};
+
+use super::is_valid_bounded_text;
 
 /// Schema identifier for Kiln Wave 14 model-promotion gate decisions.
 pub const MODEL_PROMOTION_GATE_SCHEMA_V1: &str = "kiln.fleet.model-promotion-gate.v1";
@@ -49,16 +52,9 @@ pub const REQUIRED_ENGRAM_VERIFIED_PAIRS: u32 = 65_536;
 /// Required `inference-lab` `spark-rdma-tp` hardware class for RoCEv2 Pareto qualification.
 pub const REQUIRED_ROCEV2_HARDWARE_CLASS: &str = "PhysicalHardware";
 
-const MAX_GATE_TEXT_BYTES: usize = 256;
 const LINEAGE_RECEIPT_DOMAIN_V1: &[u8] = b"kiln.fleet.wave14.theta-lineage-receipt.v1\0";
 const LOCKBOX_TOMBSTONE_DOMAIN_V1: &[u8] = b"kiln.fleet.wave14.lockbox-tombstone.v1\0";
 const MODEL_PROMOTION_RECEIPT_DOMAIN_V1: &[u8] = b"kiln.fleet.wave14.model-promotion-receipt.v1\0";
-
-fn is_valid_bounded_text(value: &str) -> bool {
-    !value.trim().is_empty()
-        && value.len() <= MAX_GATE_TEXT_BYTES
-        && !value.bytes().any(|b| b.is_ascii_control())
-}
 
 fn push_framed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -190,7 +186,7 @@ pub struct ModelPromotionGateInput {
     pub promotion_id: String,
     pub candidate_id: String,
     pub repository: String,
-    pub commit_sha: String,
+    pub commit_sha: GitRevision,
     pub target_branch: String,
     pub lockbox: LockboxGateEvidence,
     pub theta_lineage: ThetaLineageGateEvidence,
@@ -249,7 +245,10 @@ impl fmt::Display for ModelPromotionRejectionReason {
                 write!(f, "theta_lineage_screen rejected candidate: {detail}")
             }
             Self::Rocev2OrLiveServeRejected { detail } => {
-                write!(f, "RoCEv2 Pareto or live-serve verification failed: {detail}")
+                write!(
+                    f,
+                    "RoCEv2 Pareto or live-serve verification failed: {detail}"
+                )
             }
             Self::UnqualifiedSiliconKernel { detail } => {
                 write!(f, "unqualified sm_121a silicon kernel receipt: {detail}")
@@ -290,7 +289,7 @@ pub struct ModelPromotionReceiptV1 {
     pub promotion_id: String,
     pub candidate_id: String,
     pub repository: String,
-    pub commit_sha: String,
+    pub commit_sha: GitRevision,
     pub target_branch: String,
     pub lockbox_suite_id: String,
     pub lockbox_token_id: String,
@@ -722,8 +721,7 @@ pub fn evaluate_model_promotion_gate(
         });
     }
     if !input.rsi_governance.ood_shrinkage_passed
-        || input.rsi_governance.ood_loss_delta_milli
-            > input.rsi_governance.max_ood_loss_delta_milli
+        || input.rsi_governance.ood_loss_delta_milli > input.rsi_governance.max_ood_loss_delta_milli
     {
         reasons.push(ModelPromotionRejectionReason::RsiGovernanceOrOodRejected {
             detail: format!(
@@ -850,7 +848,8 @@ mod tests {
             promotion_id: "promo-wave14-001".to_string(),
             candidate_id: "qwen4-rsi-v11-cand-01".to_string(),
             repository: "OnixResearch/rsi-lab".to_string(),
-            commit_sha: "f695930b12345678".to_string(),
+            commit_sha: GitRevision::parse("f695930b12345678")
+                .unwrap_or_else(|err| unreachable!("{err}")),
             target_branch: "main".to_string(),
             lockbox: LockboxGateEvidence {
                 suite_id: "python-algo-t4".to_string(),
@@ -907,7 +906,10 @@ mod tests {
             LOCKBOX_SINGLE_USE_UNCONSUMED_TOKEN
         );
         assert_eq!(receipt.target_arch, REQUIRED_SM_ARCH);
-        assert_eq!(receipt.engram_verified_pairs, REQUIRED_ENGRAM_VERIFIED_PAIRS);
+        assert_eq!(
+            receipt.engram_verified_pairs,
+            REQUIRED_ENGRAM_VERIFIED_PAIRS
+        );
         verify_model_promotion_receipt(&receipt).map_err(|e| e.to_string())?;
 
         // Tampering with the sealed receipt fails closed.

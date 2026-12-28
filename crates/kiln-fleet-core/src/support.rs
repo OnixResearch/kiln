@@ -99,6 +99,19 @@ pub(crate) use kiln_types::bounded_ascii_token as bounded_token;
 
 pub(crate) use kiln_impl_core::refusal;
 
+/// Constant-time byte slice equality comparison.
+#[must_use]
+pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff: u8 = zero_u8();
+    for (&lhs, &rhs) in left.iter().zip(right.iter()) {
+        diff |= lhs ^ rhs;
+    }
+    core::hint::black_box(diff) == 0
+}
+
 /// First `count` characters of an identity, for human-facing labels.
 pub(crate) fn short(identity: &crate::types::ContentId, count: usize) -> &str {
     identity.as_str().get(..count).unwrap_or(identity.as_str())

@@ -70,16 +70,7 @@ pub fn repo_matches_scope(repository: &str, pattern: &str) -> bool {
     is_valid_repository(pattern) && repository.eq_ignore_ascii_case(pattern)
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff: u8 = crate::support::zero_u8();
-    for (&lhs, &rhs) in left.iter().zip(right.iter()) {
-        diff |= lhs ^ rhs;
-    }
-    core::hint::black_box(diff) == 0
-}
+use crate::support::constant_time_eq;
 
 fn check_revocation_snapshot(
     record: &super::ApiTokenRecord,

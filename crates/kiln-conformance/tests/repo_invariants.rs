@@ -1135,6 +1135,12 @@ const ZERO_UNREACHABLE_HARDENED_CRATES: &[&str] = &[
     "crates/kiln-radicle-ci",
     "crates/onix-fleet-wire-core",
     "crates/kiln-adapter-zulip",
+    "crates/kiln-core",
+    "crates/kiln-observe-core",
+    "crates/kiln-codec",
+    "crates/kiln-fleet-core",
+    "crates/kiln-fleet",
+    "crates/kiln-conformance",
 ];
 
 /// Downward-only workspace ceiling for remaining production `unreachable!()` sites
@@ -2833,4 +2839,116 @@ mod tests {
         find_raw_nix_store_admission_in_source(bad_strip_prefix),
         vec![(1, ".strip_prefix(\"/nix/store")]
     );
+}
+
+const REQUIRED_DETERMINISM_CLIPPY_BANS: &[&str] = &[
+    "std::collections::HashMap",
+    "std::collections::HashSet",
+    "std::time::SystemTime::now",
+    "std::time::Instant::now",
+    "std::fs::read_dir",
+];
+
+fn validate_determinism_clippy_toml(crate_dir: &str, clippy_toml: &str) -> Result<(), String> {
+    let active_body: String = clippy_toml
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let missing: Vec<&str> = REQUIRED_DETERMINISM_CLIPPY_BANS
+        .iter()
+        .copied()
+        .filter(|&banned| !active_body.contains(&format!("\"{banned}\"")))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "{crate_dir}/clippy.toml is missing required determinism bans: {}",
+            missing.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+fn validate_dylint_core_source_scopes(
+    dylint_toml: &str,
+    required_core_dirs: &[&str],
+) -> Result<(), String> {
+    let scopes = parse_toml_string_array(dylint_toml, "octet", "core_source_scopes")
+        .map_err(|_| String::from("dylint.toml must declare [octet] core_source_scopes = [...]"))?;
+    let scope_set: BTreeSet<&str> = scopes.iter().map(String::as_str).collect();
+    let missing: Vec<&str> = required_core_dirs
+        .iter()
+        .copied()
+        .filter(|crate_dir| !scope_set.contains(crate_dir))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "dylint.toml [octet] core_source_scopes is missing PURE_CORE_CRATE_DIRS entries: {}",
+            missing.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn pure_core_crates_have_determinism_clippy_toml_and_dylint_scopes() -> Result<(), String> {
+    let root = workspace_root()?;
+    for &crate_dir in PURE_CORE_CRATE_DIRS
+        .iter()
+        .chain(["crates/kiln-codec"].iter())
+    {
+        let clippy_path = root.join(crate_dir).join("clippy.toml");
+        let clippy_toml = fs::read_to_string(&clippy_path).map_err(|err| {
+            format!(
+                "missing determinism ratchet {}: {err}",
+                clippy_path.display()
+            )
+        })?;
+        validate_determinism_clippy_toml(crate_dir, &clippy_toml)?;
+    }
+
+    let dylint_toml = fs::read_to_string(root.join("dylint.toml"))
+        .map_err(|err| format!("failed to read root dylint.toml: {err}"))?;
+    validate_dylint_core_source_scopes(&dylint_toml, PURE_CORE_CRATE_DIRS)
+}
+
+#[test]
+fn negative_pure_core_determinism_clippy_and_dylint_scopes_fail_closed() -> Result<(), String> {
+    let root = workspace_root()?;
+    let sample_clippy = fs::read_to_string(root.join("crates/kiln-fleet-core/clippy.toml"))
+        .map_err(|err| format!("failed to read sample clippy.toml: {err}"))?;
+    validate_determinism_clippy_toml("crates/kiln-fleet-core", &sample_clippy)?;
+
+    for &banned in REQUIRED_DETERMINISM_CLIPPY_BANS {
+        let needle = format!("\"{banned}\"");
+        let weakened = sample_clippy.replace(&needle, "\"std::collections::BTreeMap\"");
+        let err = validate_determinism_clippy_toml("crates/kiln-fleet-core", &weakened)
+            .err()
+            .unwrap_or_default();
+        assert!(
+            err.contains(banned),
+            "removing `{banned}` from clippy.toml must fail closed, got `{err}`"
+        );
+    }
+
+    let dylint_toml = fs::read_to_string(root.join("dylint.toml"))
+        .map_err(|err| format!("failed to read dylint.toml: {err}"))?;
+    validate_dylint_core_source_scopes(&dylint_toml, PURE_CORE_CRATE_DIRS)?;
+
+    assert!(
+        validate_dylint_core_source_scopes("[octet]\n", PURE_CORE_CRATE_DIRS).is_err(),
+        "missing core_source_scopes in dylint.toml must fail closed"
+    );
+    for &crate_dir in PURE_CORE_CRATE_DIRS {
+        let needle = format!("\"{crate_dir}\"");
+        let narrowed = dylint_toml.replace(&needle, "\"crates/other-crate\"");
+        let err = validate_dylint_core_source_scopes(&narrowed, PURE_CORE_CRATE_DIRS)
+            .err()
+            .unwrap_or_default();
+        assert!(
+            err.contains(crate_dir),
+            "removing `{crate_dir}` from dylint.toml core_source_scopes must fail closed, got `{err}`"
+        );
+    }
+    Ok(())
 }

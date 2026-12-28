@@ -9,6 +9,8 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use crate::support::constant_time_eq;
+
 /// Exact ASCII hexadecimal length of a BLAKE3 claim identity or payload digest.
 pub const FENCE_HEX_DIGEST_LEN: usize = 64;
 
@@ -304,17 +306,6 @@ pub fn verify_signed_fence_for_action(
     }
 
     verify_fence_for_action(&signed.attestation, &bound.snapshot, now_ms)
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff: u8 = crate::support::zero_u8();
-    for (&lhs, &rhs) in left.iter().zip(right.iter()) {
-        diff |= lhs ^ rhs;
-    }
-    core::hint::black_box(diff) == 0
 }
 
 /// Purely verify a [`FenceAttestation`] against an [`ActiveFenceSnapshot`] at

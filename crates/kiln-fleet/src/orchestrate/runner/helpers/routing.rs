@@ -105,7 +105,7 @@ pub fn choose_machine_with_policy(input: &MachineChoiceInput<'_>) -> Option<Stri
     .map(|placement| placement.machine)
 }
 
-fn occupancy_for_repository(
+pub(super) fn occupancy_for_repository(
     inventory: &kiln_adapter_herdr::HerdrInventory,
     occupancy: &kiln_adapter_herdr::Occupancy,
     repository: &str,

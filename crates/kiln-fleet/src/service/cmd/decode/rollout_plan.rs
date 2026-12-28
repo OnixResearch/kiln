@@ -186,12 +186,20 @@ fn parse_speculative_plan_str(
                     }),
                 });
             }
+            let commit_sha =
+                kiln_fleet_core::GitRevision::parse(&rev).map_err(|_| RolloutPlanEvalError {
+                    status: 400,
+                    body: serde_json::json!({
+                        "code": "fleet_speculative_input",
+                        "error": "`commit_rev` must be a non-empty token without whitespace",
+                    }),
+                })?;
             let commit = kiln_fleet_core::speculative_build::CommitEvent {
                 repo: wire
                     .repo
                     .unwrap_or_else(|| DEFAULT_LIVE_SPECULATIVE_REPO.to_owned()),
                 change_id: wire.change_id.unwrap_or_else(|| rev.clone()),
-                commit_sha: rev,
+                commit_sha,
                 affected_hosts: Vec::new(),
             };
             Ok(SpeculativePlanInput {

@@ -16,8 +16,10 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+use kiln_fleet_core::GitRevision;
 use serde::{Deserialize, Serialize};
 
+use super::is_valid_bounded_text;
 use crate::merge_train::FAILURE_TRACE_SCHEMA_V1;
 
 /// Strict single-vCPU boundary required by ChaosControl deterministic hypervisor
@@ -50,16 +52,9 @@ pub const CANONICAL_COHORT_SDK_ASSERTIONS: [&str; 6] = [
     "iroh-only-liveness",
 ];
 
-const MAX_GATE_TEXT_BYTES: usize = 256;
 const MAX_FAILURE_TRACES_PER_GATE: usize = 64;
 const ATTESTATION_DIGEST_DOMAIN_V1: &[u8] = b"kiln.fleet.hypervisor-attestation.v1\0";
 const RELEASE_RECEIPT_DIGEST_DOMAIN_V1: &[u8] = b"kiln.fleet.release-hypervisor-receipt.v1\0";
-
-fn is_valid_bounded_text(value: &str) -> bool {
-    !value.trim().is_empty()
-        && value.len() <= MAX_GATE_TEXT_BYTES
-        && !value.bytes().any(|b| b.is_ascii_control())
-}
 
 /// Closed-world runtime repeatability status emitted by ChaosControl.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
@@ -157,7 +152,7 @@ pub struct ChaosCohortFailureTraceInput {
 pub struct MergeTrainHypervisorGateInput {
     pub candidate_id: String,
     pub repository: String,
-    pub commit_sha: String,
+    pub commit_sha: GitRevision,
     pub target_branch: String,
     pub campaign_summary: ChaosCampaignSummaryInput,
     pub repeatability: ChaosRepeatabilityAttestation,
@@ -245,7 +240,10 @@ impl fmt::Display for HypervisorGateRejectionReason {
                 "campaign not clean: outcome={outcome:?} bugs={bugs_found} failed_assertions={assertions_failed} floor_failures={assertion_floor_failures}"
             ),
             Self::MissingCanonicalSdkAssertion { assertion_id } => {
-                write!(f, "missing mandatory canonical SDK assertion {assertion_id:?}")
+                write!(
+                    f,
+                    "missing mandatory canonical SDK assertion {assertion_id:?}"
+                )
             }
             Self::InvalidSdkAssertionSet { detail } => {
                 write!(f, "invalid SDK assertion set: {detail}")
@@ -438,7 +436,7 @@ pub struct KilnFleetReleaseHypervisorReceipt {
     pub release_id: String,
     pub candidate_id: String,
     pub repository: String,
-    pub commit_sha: String,
+    pub commit_sha: GitRevision,
     pub target_branch: String,
     pub hypervisor_attestation: HypervisorReleaseAttestation,
     pub receipt_digest_blake3: String,
@@ -462,7 +460,11 @@ impl KilnFleetReleaseHypervisorReceipt {
         hasher.update(&[0]);
         hasher.update(self.target_branch.as_bytes());
         hasher.update(&[0]);
-        hasher.update(self.hypervisor_attestation.attestation_digest_blake3.as_bytes());
+        hasher.update(
+            self.hypervisor_attestation
+                .attestation_digest_blake3
+                .as_bytes(),
+        );
         hasher.finalize().to_hex().to_string()
     }
 }
@@ -484,7 +486,10 @@ pub fn evaluate_merge_train_hypervisor_gate(
         ("repository", input.repository.as_str()),
         ("commit_sha", input.commit_sha.as_str()),
         ("target_branch", input.target_branch.as_str()),
-        ("campaign_summary.campaign_id", input.campaign_summary.campaign_id.as_str()),
+        (
+            "campaign_summary.campaign_id",
+            input.campaign_summary.campaign_id.as_str(),
+        ),
     ] {
         if !is_valid_bounded_text(value) {
             reasons.push(HypervisorGateRejectionReason::InvalidInput {
@@ -579,7 +584,10 @@ pub fn evaluate_merge_train_hypervisor_gate(
             if !kiln_types::is_hex64(&trace.trace_digest_blake3) {
                 reasons.push(HypervisorGateRejectionReason::InvalidInput {
                     field: "failure_traces.trace_digest_blake3".to_string(),
-                    detail: format!("trace {:?} has malformed trace_digest_blake3", trace.trace_id),
+                    detail: format!(
+                        "trace {:?} has malformed trace_digest_blake3",
+                        trace.trace_id
+                    ),
                 });
             }
             trace_ids.push(trace.trace_id.clone());
@@ -587,10 +595,12 @@ pub fn evaluate_merge_train_hypervisor_gate(
                 failing_assertions.insert(assertion_id.clone());
             }
         }
-        reasons.push(HypervisorGateRejectionReason::RegressionFailureTracePresent {
-            trace_ids,
-            failing_assertions: failing_assertions.into_iter().collect(),
-        });
+        reasons.push(
+            HypervisorGateRejectionReason::RegressionFailureTracePresent {
+                trace_ids,
+                failing_assertions: failing_assertions.into_iter().collect(),
+            },
+        );
     }
 
     // 3. Enforce `REPEATABILITY_GATE=PASS` with zero probe drift and >0 compared rounds.
@@ -631,7 +641,10 @@ pub fn evaluate_merge_train_hypervisor_gate(
     for item in &input.sdk_assertions {
         if !canonical_set.contains(item.assertion_id.as_str()) {
             reasons.push(HypervisorGateRejectionReason::InvalidSdkAssertionSet {
-                detail: format!("unknown non-canonical SDK assertion {:?}", item.assertion_id),
+                detail: format!(
+                    "unknown non-canonical SDK assertion {:?}",
+                    item.assertion_id
+                ),
             });
             continue;
         }
@@ -705,9 +718,7 @@ pub fn propagate_to_fleet_release_receipt(
         }]);
     }
     match decision {
-        MergeTrainHypervisorGateDecision::BlockedFailClosed { reasons, .. } => {
-            Err(reasons.clone())
-        }
+        MergeTrainHypervisorGateDecision::BlockedFailClosed { reasons, .. } => Err(reasons.clone()),
         MergeTrainHypervisorGateDecision::Promoted { attestation, .. } => {
             if let Err(err) = attestation.validate() {
                 return Err(vec![err]);
@@ -800,7 +811,8 @@ mod tests {
         MergeTrainHypervisorGateInput {
             candidate_id: "cand-wave10-001".to_string(),
             repository: "brittonr/chaoscontrol".to_string(),
-            commit_sha: "abc1234567890def".to_string(),
+            commit_sha: GitRevision::parse("abc1234567890def")
+                .unwrap_or_else(|err| unreachable!("{err}")),
             target_branch: "main".to_string(),
             campaign_summary: ChaosCampaignSummaryInput {
                 schema: CAMPAIGN_SUMMARY_SCHEMA_V1.to_string(),
@@ -928,10 +940,11 @@ mod tests {
         let sdk_decision = evaluate_merge_train_hypervisor_gate(&sdk_fail);
         assert!(!sdk_decision.is_promoted());
         if let MergeTrainHypervisorGateDecision::BlockedFailClosed { reasons, .. } = sdk_decision {
-            assert!(reasons.iter().any(|r| matches!(
-                r,
-                HypervisorGateRejectionReason::FailedSdkAssertion { .. }
-            )));
+            assert!(
+                reasons
+                    .iter()
+                    .any(|r| matches!(r, HypervisorGateRejectionReason::FailedSdkAssertion { .. }))
+            );
         }
 
         // Case 4: Missing canonical SDK assertion

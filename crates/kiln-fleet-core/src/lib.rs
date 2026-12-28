@@ -64,6 +64,7 @@ pub mod git_ai {
 pub mod guest_move {
     pub use crate::vault::migrate::*;
 }
+pub mod identity;
 pub mod iroh_peer {
     pub use crate::guard::iroh_peer::*;
 }
@@ -135,6 +136,7 @@ pub use claims::*;
 pub use decision::*;
 pub use git_ai::*;
 pub use guest_move::*;
+pub use identity::GitRevision;
 pub use prompt::*;
 pub use scope::*;
 pub use session::*;

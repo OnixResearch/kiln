@@ -138,24 +138,6 @@ pub fn build_cairn_agent_command(
 ///
 /// Rejects archived changes, proposal-only drafts, and changes whose task
 /// checklist is already 100% complete (`cairn_change_tasks_complete`).
-const fn to_wire_stage(
-    stage: crate::cairn_lifecycle::CairnStage,
-) -> kiln_fleet_core::wire_types::CairnStage {
-    match stage {
-        crate::cairn_lifecycle::CairnStage::Proposal => {
-            kiln_fleet_core::wire_types::CairnStage::Proposal
-        }
-        crate::cairn_lifecycle::CairnStage::Design => {
-            kiln_fleet_core::wire_types::CairnStage::Design
-        }
-        crate::cairn_lifecycle::CairnStage::Tasks => kiln_fleet_core::wire_types::CairnStage::Tasks,
-        crate::cairn_lifecycle::CairnStage::Ready => kiln_fleet_core::wire_types::CairnStage::Ready,
-        crate::cairn_lifecycle::CairnStage::Archived => {
-            kiln_fleet_core::wire_types::CairnStage::Archived
-        }
-    }
-}
-
 #[must_use]
 pub const fn is_cairn_change_eligible(
     stage: crate::cairn_lifecycle::CairnStage,
@@ -164,7 +146,7 @@ pub const fn is_cairn_change_eligible(
     include_incomplete: bool,
 ) -> bool {
     kiln_fleet_core::cairn_dag::is_cairn_change_eligible_for_import(
-        to_wire_stage(stage),
+        stage,
         task_done,
         task_total,
         include_incomplete,
@@ -207,9 +189,9 @@ pub fn parse_git_head_commit(raw: &str) -> Option<String> {
 /// # Errors
 /// Returns [`super::fault::CairnDagError::InvalidInput`] if `commit_sha` is not a valid full git SHA.
 pub fn git_base_ref(
-    commit_sha: &str,
+    commit_sha: &kiln_fleet_core::GitRevision,
 ) -> Result<kiln_types::ExternalRef, super::fault::CairnDagError> {
-    let normalized = parse_git_head_commit(commit_sha).ok_or_else(|| {
+    let normalized = parse_git_head_commit(commit_sha.as_str()).ok_or_else(|| {
         super::fault::CairnDagError::InvalidInput {
             code: "cairn_git_base_invalid",
             message: format!(
