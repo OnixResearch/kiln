@@ -288,22 +288,21 @@ impl ClaimFenceBinding {
     }
 }
 
-/// Validate that `claim_id` is exactly 64 ASCII hexadecimal characters.
+/// Validate that `claim_id` is a canonical lowercase 64-character BLAKE3 hex digest.
 ///
 /// # Errors
 /// Returns [`FencePolicyError::InvalidClaimIdentity`] if invalid.
 pub fn validate_claim_identity(claim_id: &str) -> Result<(), FencePolicyError> {
-    if claim_id.len() == CLAIM_ID_HEX_LEN && claim_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        Ok(())
-    } else {
-        Err(FencePolicyError::InvalidClaimIdentity {
+    kiln_types::Blake3Hex::new(claim_id).map(|_| ()).map_err(|_| {
+        FencePolicyError::InvalidClaimIdentity {
             claim_id: claim_id.to_string(),
-        })
-    }
+        }
+    })
 }
 
 /// Validate that a `mantle-rust-cache` Unix socket path is absolute, has a
-/// terminal file name, and contains neither `..` (`ParentDir`) nor NUL bytes.
+/// terminal file name, and contains neither `..` (`ParentDir`), backslashes,
+/// NUL/control bytes, nor Unicode whitespace/format characters.
 ///
 /// # Errors
 /// Returns [`FencePolicyError::CacheSocketTraversal`] if validation fails.
@@ -313,10 +312,19 @@ pub fn validate_cache_socket_path(path: &Path) -> Result<(), FencePolicyError> {
         || bytes.len() > MAX_UNIX_SOCKET_PATH_BYTES
         || bytes
             .iter()
-            .any(|byte| *byte == 0 || *byte < 0x20 || *byte == 0x7f)
+            .any(|byte| *byte == 0 || *byte < 0x20 || *byte == 0x7f || *byte == b'\\')
     {
         return Err(FencePolicyError::CacheSocketTraversal {
             path: path.to_string_lossy().into_owned(),
+        });
+    }
+    if let Some(as_str) = path.to_str()
+        && as_str
+            .chars()
+            .any(crate::bounded_tree_cap::is_forbidden_unicode_format_or_ws)
+    {
+        return Err(FencePolicyError::CacheSocketTraversal {
+            path: as_str.to_owned(),
         });
     }
     if !path.is_absolute() {
@@ -379,6 +387,7 @@ mod tests {
             "",
             "short",
             "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+            "A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90",
             "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90ff",
         ] {
             assert!(matches!(
@@ -397,6 +406,9 @@ mod tests {
             "/run/mantle/sub/../../escape.sock",
             "/run/./mantle/cache.sock",
             "/run/mantle/bad\ncache.sock",
+            "/run/mantle/bad\u{00A0}cache.sock",
+            "/run/mantle/bad\u{200B}cache.sock",
+            "/run/mantle\\cache.sock",
             "/",
             "",
         ] {

@@ -3608,3 +3608,174 @@ fn watchdog_probe_enforces_leader_fence_peer_host_identity_and_policy_override_d
     let _ = cluster.shutdown();
     Ok(())
 }
+
+#[test]
+fn ban5_promotion_requires_production_entrypoint_negative_deny_tests_fail_closed() -> TestResult {
+    use kiln_review_core::merge_train::vein_gate::{
+        NEGATIVE_DENY_RECEIPT_SCHEMA_V1, NegativeDenyPromotionDenial, NegativeDenyPromotionPolicy,
+        NegativeDenyTestEvidenceV1, ObservedGateVerdict, SecurityGateEntrypointKind,
+        SecurityGateNegativeDenyReceiptV1, evaluate_security_gate_negative_deny_promotion,
+    };
+
+    // 1. Exercise real production HTTP & MCP promotion entrypoints with adversarial inputs
+    //    and assert fail-closed DENY verdicts (409 Conflict / isError: true).
+    let fleet = spawn_loopback_fleet()?;
+    let client = crate::client::ApiClient::new(&fleet.url)?;
+    let gen_a = "a".repeat(64);
+    let upper_receipt = "A".repeat(64);
+
+    let adversarial_upper_req = serde_json::json!({
+        "plan": three_wave_canary_plan(800),
+        "events": happy_canary_events(800),
+        "rising_tide_policy": {
+            "required_classes": ["deterministic_chaoscontrol_vm", "cross_host_live"],
+            "expected_generation_blake3": gen_a,
+            "allow_hardware_break_glass": false
+        },
+        "rising_tide_receipts": [{
+            "receipt_blake3": upper_receipt,
+            "generation_blake3": gen_a,
+            "verification_class": "cross_host_live",
+            "verdict": "pass",
+            "non_claims": ["Uppercase hex spoof."]
+        }]
+    });
+    let (http_status, http_body) =
+        client.request("POST", "/v1/fleet/canary-plan", Some(&adversarial_upper_req))?;
+    assert_eq!(
+        http_status, 409,
+        "HTTP promotion entrypoint must deny uppercase hex receipt fail-closed: {http_body}"
+    );
+    assert_eq!(
+        http_body.get("code"),
+        Some(&serde_json::json!("fleet_canary_rising_tide_denied"))
+    );
+
+    let mut mcp = super::super::McpServer::new(client, Some("antigravity".to_owned()));
+    let mcp_denied = mcp_rpc(
+        &mut mcp,
+        801,
+        "tools/call",
+        serde_json::json!({
+            "name": "kiln_canary_plan",
+            "arguments": adversarial_upper_req
+        }),
+    )?;
+    assert_eq!(
+        mcp_denied.pointer("/result/isError"),
+        Some(&serde_json::json!(true))
+    );
+    assert_eq!(
+        mcp_denied.pointer("/result/structuredContent/status"),
+        Some(&serde_json::json!(409))
+    );
+
+    // 2. Verify Ban 5 promotion policy accepts a verified production-entrypoint negative DENY receipt
+    //    and binds its digest into the promotion decision.
+    let policy = NegativeDenyPromotionPolicy::strict_default();
+    let head_sha = "c".repeat(64);
+    let receipt_digest = "d".repeat(64);
+    let changed = vec![
+        "crates/kiln-fleet-core/src/rising_tide_gate.rs".to_owned(),
+        "crates/kiln-fleet/src/service/tools/host/verify/rollout_plan.rs".to_owned(),
+    ];
+
+    let passing_receipt = SecurityGateNegativeDenyReceiptV1 {
+        schema: NEGATIVE_DENY_RECEIPT_SCHEMA_V1.to_owned(),
+        receipt_blake3: receipt_digest.clone(),
+        head_sha: head_sha.clone(),
+        evidence: vec![
+            NegativeDenyTestEvidenceV1 {
+                gate_path: "crates/kiln-fleet-core/src/rising_tide_gate.rs".to_owned(),
+                test_name:
+                    "ban5_promotion_requires_production_entrypoint_negative_deny_tests_fail_closed"
+                        .to_owned(),
+                entrypoint_kind: SecurityGateEntrypointKind::HttpRouter,
+                entrypoint_symbol: "POST /v1/fleet/canary-plan".to_owned(),
+                adversarial_input_summary: "uppercase BLAKE3 receipt rejected with HTTP 409"
+                    .to_owned(),
+                observed_verdict: ObservedGateVerdict::Deny,
+                passed: true,
+            },
+            NegativeDenyTestEvidenceV1 {
+                gate_path: "crates/kiln-fleet/src/service/tools/host/verify/rollout_plan.rs"
+                    .to_owned(),
+                test_name:
+                    "ban5_promotion_requires_production_entrypoint_negative_deny_tests_fail_closed"
+                        .to_owned(),
+                entrypoint_kind: SecurityGateEntrypointKind::McpRouter,
+                entrypoint_symbol: "tools/call kiln_canary_plan".to_owned(),
+                adversarial_input_summary: "uppercase BLAKE3 receipt rejected with isError=true"
+                    .to_owned(),
+                observed_verdict: ObservedGateVerdict::Deny,
+                passed: true,
+            },
+        ],
+    };
+    let admitted = evaluate_security_gate_negative_deny_promotion(
+        &policy,
+        &head_sha,
+        &changed,
+        &[passing_receipt],
+    );
+    assert!(
+        admitted.eligible,
+        "expected Ban 5 promotion gate to allow verified production-entrypoint negative DENY receipt: {:?}",
+        admitted.denials
+    );
+    assert_eq!(admitted.bound_receipt_digests, vec![receipt_digest.clone()]);
+
+    // 3. Helper-only unit test suite MUST be denied fail-closed before promotion.
+    let helper_only = SecurityGateNegativeDenyReceiptV1 {
+        schema: NEGATIVE_DENY_RECEIPT_SCHEMA_V1.to_owned(),
+        receipt_blake3: receipt_digest.clone(),
+        head_sha: head_sha.clone(),
+        evidence: vec![NegativeDenyTestEvidenceV1 {
+            gate_path: "crates/kiln-fleet-core/src/rising_tide_gate.rs".to_owned(),
+            test_name: "unit_helper_only".to_owned(),
+            entrypoint_kind: SecurityGateEntrypointKind::HelperUnitOnly,
+            entrypoint_symbol: "validate_policy".to_owned(),
+            adversarial_input_summary: "helper only".to_owned(),
+            observed_verdict: ObservedGateVerdict::Deny,
+            passed: true,
+        }],
+    };
+    let denied_helper =
+        evaluate_security_gate_negative_deny_promotion(&policy, &head_sha, &changed, &[helper_only]);
+    assert!(!denied_helper.eligible);
+    assert!(denied_helper.denials.iter().any(|d| matches!(
+        d,
+        NegativeDenyPromotionDenial::HelperOnlyTestRejected { test_name, .. }
+            if test_name == "unit_helper_only"
+    )));
+
+    // 4. Positive-only ALLOW suite MUST be denied fail-closed before promotion.
+    let positive_only = SecurityGateNegativeDenyReceiptV1 {
+        schema: NEGATIVE_DENY_RECEIPT_SCHEMA_V1.to_owned(),
+        receipt_blake3: receipt_digest,
+        head_sha: head_sha.clone(),
+        evidence: vec![NegativeDenyTestEvidenceV1 {
+            gate_path: "crates/kiln-fleet-core/src/rising_tide_gate.rs".to_owned(),
+            test_name: "happy_path_only".to_owned(),
+            entrypoint_kind: SecurityGateEntrypointKind::HttpRouter,
+            entrypoint_symbol: "POST /v1/fleet/canary-plan".to_owned(),
+            adversarial_input_summary: "none".to_owned(),
+            observed_verdict: ObservedGateVerdict::Allow,
+            passed: true,
+        }],
+    };
+    let denied_positive = evaluate_security_gate_negative_deny_promotion(
+        &policy,
+        &head_sha,
+        &changed,
+        &[positive_only],
+    );
+    assert!(!denied_positive.eligible);
+    assert!(denied_positive.denials.iter().any(|d| matches!(
+        d,
+        NegativeDenyPromotionDenial::PositiveOnlyTestRejected { test_name, .. }
+            if test_name == "happy_path_only"
+    )));
+
+    Ok(())
+}

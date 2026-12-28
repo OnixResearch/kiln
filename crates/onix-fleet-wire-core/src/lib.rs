@@ -11,6 +11,7 @@
 extern crate alloc;
 
 pub mod canonical_json;
+pub mod capabilities;
 pub mod disk_headroom;
 pub mod fleet_manifest;
 pub mod hex;
@@ -19,6 +20,12 @@ pub mod store_path;
 pub use canonical_json::{
     CanonicalJsonError, MAX_CANONICAL_JSON_DEPTH, canonical_python_json_string,
     compute_canonical_receipt_blake3, try_canonical_python_json_string,
+};
+pub use capabilities::{
+    ArgvSafe, ArgvSafeError, B3_WIRE_PREFIX, Blake3Hex64, Blake3Hex64Error,
+    DEFAULT_DIRECT_LAN_IROH_PORT, DirectLanIrohUri, DirectLanIrohUriError, MAX_ARGV_SAFE_BYTES,
+    MAX_DIRECT_LAN_IROH_URI_BYTES, MAX_SAFE_ABS_PATH_BYTES, PinnedTrustRoot, SafeAbsPath,
+    SafeAbsPathError, is_control_or_nul, is_forbidden_whitespace_or_format_char,
 };
 pub use disk_headroom::{
     DEFAULT_MIN_FREE_BYTES, DISK_CRITICAL_USED_PCT, DISK_WARN_USED_PCT, DiskHealthReport,

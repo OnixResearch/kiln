@@ -27,9 +27,11 @@ use core::fmt;
 use core::net::Ipv4Addr;
 
 use crate::iroh_peer::IrohEndpointId;
-use crate::rising_tide_gate::is_canonical_blake3_hex;
 use crate::speculative_build::TargetArch;
 use crate::support::{bounded_line, bounded_token};
+
+/// Canonical Preserves packed v2 identity scheme bound to Kamacite domain types.
+pub const KAMACITE_PRESERVES_IDENTITY_SCHEME_V2: &str = "kamacite-preserves-packed-canonical-v2";
 
 /// Environment variable pointing to the local `mantle-rust-cache` Unix socket.
 pub const ENV_KILN_MANTLE_RUST_CACHE_SOCKET: &str = "KILN_MANTLE_RUST_CACHE_SOCKET";
@@ -691,7 +693,7 @@ pub fn extract_flake_replay_record(raw_json: &str) -> Result<FlakeReplayRecord, 
             reason: err.to_string(),
         }
     })?;
-    if !is_canonical_blake3_hex(&wire.bundle_blake3) {
+    if kiln_types::Blake3Hex::new(&wire.bundle_blake3).is_err() {
         return Err(MantleExecError::InvalidFlakeReplay {
             reason: String::from("bundle_blake3 must be a 64-character lowercase hex digest"),
         });
@@ -865,10 +867,16 @@ pub fn parse_direct_lan_iroh_uri(
             reason: format!("URI must be 1..={MAX_DIRECT_LAN_URI_BYTES} bytes"),
         });
     }
-    if raw.starts_with('-') || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+    if raw.starts_with('-')
+        || raw
+            .chars()
+            .any(|ch| ch == '\0' || ch.is_control() || is_forbidden_unicode_format_or_ws(ch))
+    {
         return Err(MantleExecError::InvalidDirectLanEndpoint {
             machine: String::from(machine),
-            reason: String::from("URI must not start with '-' or contain whitespace/control chars"),
+            reason: String::from(
+                "URI must not start with '-' or contain whitespace, format, or control chars",
+            ),
         });
     }
     let Some(authority) = raw.strip_prefix("iroh://") else {
@@ -1116,8 +1124,102 @@ pub fn plan_remote_arch_route(
 }
 
 // ---------------------------------------------------------------------------
-// Shared pure path & token validators
+// Kamacite Preserves-v2 canonical identity helpers (`#![no_std]`)
 // ---------------------------------------------------------------------------
+
+fn hash_preserves_v2_tag_and_json<T: serde::Serialize>(type_tag: &str, value: &T) -> String {
+    let mut hasher = blake3::Hasher::new();
+    let push_len_bytes = |h: &mut blake3::Hasher, bytes: &[u8]| {
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        h.update(&len.to_be_bytes());
+        h.update(bytes);
+    };
+    push_len_bytes(&mut hasher, KAMACITE_PRESERVES_IDENTITY_SCHEME_V2.as_bytes());
+    push_len_bytes(&mut hasher, type_tag.as_bytes());
+    let encoded = serde_json::to_vec(value).unwrap_or_default();
+    push_len_bytes(&mut hasher, &encoded);
+    hasher.finalize().to_hex().to_string()
+}
+
+impl MantleHostFacts {
+    /// Deterministic lowercase 64-hex BLAKE3 identity under
+    /// [`KAMACITE_PRESERVES_IDENTITY_SCHEME_V2`].
+    #[must_use]
+    pub fn canonical_preserves_v2_blake3(&self) -> String {
+        hash_preserves_v2_tag_and_json("kiln.mantle_exec.MantleHostFacts", self)
+    }
+}
+
+impl MantleRustCacheEnv {
+    /// Deterministic lowercase 64-hex BLAKE3 identity under
+    /// [`KAMACITE_PRESERVES_IDENTITY_SCHEME_V2`].
+    #[must_use]
+    pub fn canonical_preserves_v2_blake3(&self) -> String {
+        hash_preserves_v2_tag_and_json("kiln.mantle_exec.MantleRustCacheEnv", self)
+    }
+}
+
+impl BlastRadiusInput {
+    /// Deterministic lowercase 64-hex BLAKE3 identity under
+    /// [`KAMACITE_PRESERVES_IDENTITY_SCHEME_V2`].
+    #[must_use]
+    pub fn canonical_preserves_v2_blake3(&self) -> String {
+        hash_preserves_v2_tag_and_json("kiln.mantle_exec.BlastRadiusInput", self)
+    }
+}
+
+impl TestCachedPlanInput {
+    /// Deterministic lowercase 64-hex BLAKE3 identity under
+    /// [`KAMACITE_PRESERVES_IDENTITY_SCHEME_V2`].
+    #[must_use]
+    pub fn canonical_preserves_v2_blake3(&self) -> String {
+        hash_preserves_v2_tag_and_json("kiln.mantle_exec.TestCachedPlanInput", self)
+    }
+}
+
+impl FlakeReplayRecord {
+    /// Deterministic lowercase 64-hex BLAKE3 identity under
+    /// [`KAMACITE_PRESERVES_IDENTITY_SCHEME_V2`].
+    #[must_use]
+    pub fn canonical_preserves_v2_blake3(&self) -> String {
+        hash_preserves_v2_tag_and_json("kiln.mantle_exec.FlakeReplayRecord", self)
+    }
+}
+
+impl RemoteArchRoute {
+    /// Deterministic lowercase 64-hex BLAKE3 identity under
+    /// [`KAMACITE_PRESERVES_IDENTITY_SCHEME_V2`].
+    #[must_use]
+    pub fn canonical_preserves_v2_blake3(&self) -> String {
+        hash_preserves_v2_tag_and_json("kiln.mantle_exec.RemoteArchRoute", self)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared pure path & token validators (parity with onix-fleet-wire-core)
+// ---------------------------------------------------------------------------
+
+const fn is_forbidden_unicode_format_or_ws(ch: char) -> bool {
+    if ch.is_whitespace() {
+        return true;
+    }
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
+}
 
 fn validate_safe_absolute_path(field: &str, raw: &str) -> Result<String, MantleExecError> {
     if raw.is_empty() {
@@ -1132,10 +1234,15 @@ fn validate_safe_absolute_path(field: &str, raw: &str) -> Result<String, MantleE
             reason: format!("path exceeds {MAX_MANTLE_PATH_BYTES} bytes"),
         });
     }
-    if raw.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+    if raw
+        .chars()
+        .any(|ch| ch == '\0' || ch.is_control() || is_forbidden_unicode_format_or_ws(ch))
+    {
         return Err(MantleExecError::UnsafePath {
             field: String::from(field),
-            reason: String::from("path must not contain control characters or whitespace"),
+            reason: String::from(
+                "path must not contain NUL, control characters, whitespace, or Unicode format chars",
+            ),
         });
     }
     if raw.contains('\\') {
@@ -1906,5 +2013,58 @@ mod tests {
             extract_flake_replay_record(&with_foreign_field),
             Err(MantleExecError::InvalidFlakeReplay { .. })
         ));
+    }
+
+    #[test]
+    fn unicode_format_chars_and_kamacite_preserves_v2_identity_are_enforced()
+    -> Result<(), MantleExecError> {
+        // Unicode invisible/format chars (\u{200B}, \u{FEFF}, \u{202E}) denied on paths & URIs.
+        for bad in [
+            "/var/lib/\u{200B}mantle",
+            "/var/lib/\u{FEFF}mantle",
+            "/var/lib/\u{202E}mantle",
+        ] {
+            assert!(matches!(
+                plan_attempt_mantle_env(&MantleHostFacts {
+                    state_dir: Some(String::from(bad)),
+                    ..MantleHostFacts::default()
+                }),
+                Err(MantleExecError::UnsafePath { .. })
+            ));
+        }
+        assert!(matches!(
+            parse_direct_lan_iroh_uri(
+                "zwsp",
+                &alloc::format!("iroh://{EID_A}@10.0.0.1:7781\u{200B}")
+            ),
+            Err(MantleExecError::InvalidDirectLanEndpoint { .. })
+        ));
+
+        // Canonical Preserves v2 identity is deterministic lowercase 64-hex and detects mutations.
+        let facts_a = MantleHostFacts {
+            rust_cache_socket_present: true,
+            rust_cache_socket_path: Some(String::from("/run/mantle-rust-cache/daemon.sock")),
+            rustc_wrapper_path: Some(String::from("/nix/store/abc-mantle/bin/mantle-rustc-wrapper")),
+            state_dir: Some(String::from("/var/lib/mantle")),
+            cas_peers_path: None,
+            store_prefix: Some(String::from("/nix/store")),
+        };
+        let digest_a1 = facts_a.canonical_preserves_v2_blake3();
+        let digest_a2 = facts_a.canonical_preserves_v2_blake3();
+        assert_eq!(digest_a1, digest_a2);
+        assert!(kiln_types::Blake3Hex::new(&digest_a1).is_ok());
+
+        let mut facts_b = facts_a.clone();
+        facts_b.rust_cache_socket_present = false;
+        assert_ne!(digest_a1, facts_b.canonical_preserves_v2_blake3());
+
+        // Missing required field fails deserialization fail-closed.
+        assert!(
+            serde_json::from_str::<super::FlakeReplayRecord>(
+                r#"{"schema":"mantle.flake-replay.v1"}"#
+            )
+            .is_err()
+        );
+        Ok(())
     }
 }

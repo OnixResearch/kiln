@@ -1,0 +1,300 @@
+{
+  "schema": "kamacite.cockpit-gui-dto-contract.v1",
+  "identity_scheme": "kamacite-preserves-packed-canonical-v2",
+  "producer_repo": "OnixResearch/kiln",
+  "consumer_repo": "OnixResearch/kiln-cockpit-gui",
+  "types": [
+    {
+      "name": "TargetArch",
+      "module": "kiln_fleet_core::speculative_build",
+      "kind": "string_enum",
+      "variants": [
+        { "rust": "X86_64Linux", "wire": "x86_64-linux" },
+        { "rust": "Aarch64Linux", "wire": "aarch64-linux" }
+      ]
+    },
+    {
+      "name": "WirePaneScroll",
+      "module": "kiln_fleet_core::surface::frames",
+      "kind": "interface",
+      "fields": [
+        { "name": "offset_from_bottom", "ts": "number", "optional": false },
+        { "name": "max_offset_from_bottom", "ts": "number", "optional": false },
+        { "name": "viewport_rows", "ts": "number", "optional": false }
+      ]
+    },
+    {
+      "name": "WireHerdrPane",
+      "module": "kiln_fleet_core::surface::frames",
+      "kind": "interface",
+      "fields": [
+        { "name": "pane_id", "ts": "string", "optional": false },
+        { "name": "workspace_id", "ts": "string", "optional": false },
+        { "name": "tab_id", "ts": "string", "optional": false },
+        { "name": "agent_status", "ts": "string", "optional": true },
+        { "name": "agent", "ts": "string", "optional": true },
+        { "name": "name", "ts": "string", "optional": true },
+        { "name": "pane_label", "ts": "string", "optional": true },
+        { "name": "cwd", "ts": "string", "optional": true },
+        { "name": "foreground_cwd", "ts": "string", "optional": true },
+        { "name": "focused", "ts": "boolean", "optional": true },
+        { "name": "seen", "ts": "boolean", "optional": true },
+        { "name": "terminal_title_stripped", "ts": "string", "optional": true },
+        { "name": "scroll", "ts": "WirePaneScroll", "optional": true },
+        { "name": "revision", "ts": "number", "optional": true },
+        { "name": "terminal_id", "ts": "string", "optional": true },
+        { "name": "status_kind", "ts": "string", "optional": true },
+        { "name": "status_msg", "ts": "string", "optional": true },
+        { "name": "status_progress", "ts": "number", "optional": true },
+        { "name": "status_ms", "ts": "number", "optional": true },
+        { "name": "turn", "ts": "number", "optional": true },
+        { "name": "unseen_turns", "ts": "number", "optional": true }
+      ]
+    },
+    {
+      "name": "MantleHostFacts",
+      "module": "kiln_fleet_core::mantle_exec",
+      "rust_source": "crates/kiln-fleet-core/src/mantle_exec.rs",
+      "kind": "interface",
+      "fields": [
+        { "name": "rust_cache_socket_present", "ts": "boolean", "optional": false },
+        { "name": "rust_cache_socket_path", "ts": "string", "optional": true },
+        { "name": "rustc_wrapper_path", "ts": "string", "optional": true },
+        { "name": "state_dir", "ts": "string", "optional": true },
+        { "name": "cas_peers_path", "ts": "string", "optional": true },
+        { "name": "store_prefix", "ts": "string", "optional": true }
+      ]
+    },
+    {
+      "name": "MantleRustCacheEnv",
+      "module": "kiln_fleet_core::mantle_exec",
+      "rust_source": "crates/kiln-fleet-core/src/mantle_exec.rs",
+      "kind": "interface",
+      "fields": [
+        { "name": "env", "ts": "Record<string, string>", "optional": false },
+        { "name": "rust_cache_enabled", "ts": "boolean", "optional": false },
+        { "name": "fail_open_reason", "ts": "string", "optional": true }
+      ]
+    },
+    {
+      "name": "BlastRadiusInput",
+      "module": "kiln_fleet_core::mantle_exec",
+      "rust_source": "crates/kiln-fleet-core/src/mantle_exec.rs",
+      "kind": "interface",
+      "fields": [
+        { "name": "changed_paths", "ts": "readonly string[]", "optional": false },
+        { "name": "rdeps_targets", "ts": "readonly string[]", "optional": true }
+      ]
+    },
+    {
+      "name": "BlastRadiusMode",
+      "module": "kiln_fleet_core::mantle_exec",
+      "rust_source": "crates/kiln-fleet-core/src/mantle_exec.rs",
+      "kind": "string_enum",
+      "variants": [
+        { "rust": "NarrowedByRdeps", "wire": "narrowed_by_rdeps" },
+        { "rust": "FullWorkspaceFallback", "wire": "full_workspace_fallback" }
+      ]
+    },
+    {
+      "name": "BlastRadiusPlan",
+      "module": "kiln_fleet_core::mantle_exec",
+      "rust_source": "crates/kiln-fleet-core/src/mantle_exec.rs",
+      "kind": "interface",
+      "fields": [
+        { "name": "mode", "ts": "BlastRadiusMode", "optional": false },
+        { "name": "changed_paths", "ts": "readonly string[]", "optional": false },
+        { "name": "selected_targets", "ts": "readonly string[]", "optional": false },
+        { "name": "full_workspace_required", "ts": "boolean", "optional": false },
+        { "name": "non_claims", "ts": "readonly string[]", "optional": false }
+      ]
+    },
+    {
+      "name": "TestCachedPlanInput",
+      "module": "kiln_fleet_core::mantle_exec",
+      "rust_source": "crates/kiln-fleet-core/src/mantle_exec.rs",
+      "kind": "interface",
+      "fields": [
+        { "name": "mantle_bin", "ts": "string", "optional": true },
+        { "name": "targets", "ts": "readonly string[]", "optional": false },
+        { "name": "shard_count", "ts": "number", "optional": false },
+        { "name": "shard_index", "ts": "number", "optional": true },
+        { "name": "flake_retries", "ts": "number", "optional": false },
+        { "name": "flake_replay_output_path", "ts": "string", "optional": false },
+        { "name": "state_dir", "ts": "string", "optional": true }
+      ]
+    },
+    {
+      "name": "TestCachedCommandPlan",
+      "module": "kiln_fleet_core::mantle_exec",
+      "rust_source": "crates/kiln-fleet-core/src/mantle_exec.rs",
+      "kind": "interface",
+      "fields": [
+        { "name": "program", "ts": "string", "optional": false },
+        { "name": "argv", "ts": "readonly string[]", "optional": false },
+        { "name": "targets", "ts": "readonly string[]", "optional": false },
+        { "name": "shard_count", "ts": "number", "optional": false },
+        { "name": "shard_index", "ts": "number", "optional": true },
+        { "name": "flake_retries", "ts": "number", "optional": false },
+        { "name": "flake_replay_schema", "ts": "string", "optional": false },
+        { "name": "flake_replay_output_path", "ts": "string", "optional": false }
+      ]
+    },
+    {
+      "name": "FlakeReplayRecord",
+      "module": "kiln_fleet_core::mantle_exec",
+      "rust_source": "crates/kiln-fleet-core/src/mantle_exec.rs",
+      "kind": "interface",
+      "fields": [
+        { "name": "schema", "ts": "string", "optional": false },
+        { "name": "target", "ts": "string", "optional": false },
+        { "name": "test_name", "ts": "string", "optional": true },
+        { "name": "bundle_blake3", "ts": "string", "optional": false },
+        { "name": "replay_bundle_path", "ts": "string", "optional": false },
+        { "name": "attempts", "ts": "number", "optional": false },
+        { "name": "flaked_then_passed", "ts": "boolean", "optional": false },
+        { "name": "exit_code", "ts": "number", "optional": true },
+        { "name": "seed", "ts": "number", "optional": true },
+        { "name": "failure_summary", "ts": "string", "optional": true },
+        { "name": "cockpit_index_key", "ts": "string", "optional": false }
+      ]
+    },
+    {
+      "name": "RemoteBuilderCandidate",
+      "module": "kiln_fleet_core::mantle_exec",
+      "rust_source": "crates/kiln-fleet-core/src/mantle_exec.rs",
+      "kind": "interface",
+      "fields": [
+        { "name": "machine", "ts": "string", "optional": false },
+        { "name": "arch", "ts": "TargetArch", "optional": false },
+        { "name": "direct_lan_iroh_uri", "ts": "string", "optional": false },
+        { "name": "healthy", "ts": "boolean", "optional": false },
+        { "name": "paused", "ts": "boolean", "optional": false },
+        { "name": "active_jobs", "ts": "number", "optional": false },
+        { "name": "max_jobs", "ts": "number", "optional": false }
+      ]
+    },
+    {
+      "name": "RejectedRemoteBuilder",
+      "module": "kiln_fleet_core::mantle_exec",
+      "rust_source": "crates/kiln-fleet-core/src/mantle_exec.rs",
+      "kind": "interface",
+      "fields": [
+        { "name": "machine", "ts": "string", "optional": false },
+        { "name": "arch", "ts": "TargetArch", "optional": false },
+        { "name": "reason", "ts": "string", "optional": false }
+      ]
+    },
+    {
+      "name": "RemoteArchRoute",
+      "module": "kiln_fleet_core::mantle_exec",
+      "rust_source": "crates/kiln-fleet-core/src/mantle_exec.rs",
+      "kind": "interface",
+      "fields": [
+        { "name": "target_arch", "ts": "TargetArch", "optional": false },
+        { "name": "selected_machine", "ts": "string", "optional": false },
+        { "name": "endpoint_id", "ts": "string", "optional": false },
+        { "name": "direct_lan_ipv4", "ts": "string", "optional": false },
+        { "name": "port", "ts": "number", "optional": false },
+        { "name": "direct_lan_iroh_uri", "ts": "string", "optional": false },
+        { "name": "mantle_remote_args", "ts": "readonly string[]", "optional": false },
+        { "name": "rejected_candidates", "ts": "readonly RejectedRemoteBuilder[]", "optional": false }
+      ]
+    },
+    {
+      "name": "MantleExecError",
+      "module": "kiln_fleet_core::mantle_exec",
+      "rust_source": "crates/kiln-fleet-core/src/mantle_exec.rs",
+      "kind": "external_tagged_enum",
+      "variants": [
+        { "rust": "UnsafePath", "wire": "unsafe_path", "payload": "{ readonly field: string; readonly reason: string }" },
+        { "rust": "InvalidToken", "wire": "invalid_token", "payload": "{ readonly field: string; readonly reason: string }" },
+        { "rust": "CollectionTooLarge", "wire": "collection_too_large", "payload": "{ readonly field: string; readonly limit: number; readonly found: number }" },
+        { "rust": "InvalidTestConfig", "wire": "invalid_test_config", "payload": "{ readonly field: string; readonly reason: string }" },
+        { "rust": "InvalidFlakeReplay", "wire": "invalid_flake_replay", "payload": "{ readonly reason: string }" },
+        { "rust": "DuplicateBuilder", "wire": "duplicate_builder", "payload": "{ readonly machine: string }" },
+        { "rust": "TailscaleCgnatDisallowed", "wire": "tailscale_cgnat_disallowed", "payload": "{ readonly machine: string; readonly ip: string }" },
+        { "rust": "UnspecifiedEndpoint", "wire": "unspecified_endpoint", "payload": "{ readonly machine: string }" },
+        { "rust": "InvalidDirectLanEndpoint", "wire": "invalid_direct_lan_endpoint", "payload": "{ readonly machine: string; readonly reason: string }" },
+        { "rust": "NoEligibleBuilder", "wire": "no_eligible_builder", "payload": "{ readonly arch: TargetArch; readonly rejected_candidates: readonly RejectedRemoteBuilder[] }" }
+      ]
+    },
+    {
+      "name": "VerificationClass",
+      "module": "kiln_fleet_core::rising_tide_gate",
+      "rust_source": "crates/kiln-fleet-core/src/rising_tide_gate.rs",
+      "kind": "string_enum",
+      "variants": [
+        { "rust": "LoopbackUnit", "wire": "loopback_unit" },
+        { "rust": "CassetteReplay", "wire": "cassette_replay" },
+        { "rust": "DeterministicChaoscontrolVm", "wire": "deterministic_chaoscontrol_vm" },
+        { "rust": "FreshPhysicalHost", "wire": "fresh_physical_host" },
+        { "rust": "CrossHostLive", "wire": "cross_host_live" }
+      ]
+    },
+    {
+      "name": "ReceiptVerdict",
+      "module": "kiln_fleet_core::rising_tide_gate",
+      "rust_source": "crates/kiln-fleet-core/src/rising_tide_gate.rs",
+      "kind": "string_enum",
+      "variants": [
+        { "rust": "Pass", "wire": "pass" },
+        { "rust": "Fail", "wire": "fail" },
+        { "rust": "NotApplicable", "wire": "not-applicable" }
+      ]
+    },
+    {
+      "name": "RisingTideReceiptSummary",
+      "module": "kiln_fleet_core::rising_tide_gate",
+      "rust_source": "crates/kiln-fleet-core/src/rising_tide_gate.rs",
+      "kind": "interface",
+      "fields": [
+        { "name": "receipt_blake3", "ts": "string", "optional": false },
+        { "name": "generation_blake3", "ts": "string", "optional": false },
+        { "name": "verification_class", "ts": "VerificationClass", "optional": false },
+        { "name": "verdict", "ts": "ReceiptVerdict", "optional": false },
+        { "name": "non_claims", "ts": "readonly string[]", "optional": false },
+        { "name": "host", "ts": "string", "optional": true },
+        { "name": "aspen_uri", "ts": "string", "optional": true }
+      ]
+    },
+    {
+      "name": "RolloutRisingTidePolicy",
+      "module": "kiln_fleet_core::rising_tide_gate",
+      "rust_source": "crates/kiln-fleet-core/src/rising_tide_gate.rs",
+      "kind": "interface",
+      "fields": [
+        { "name": "required_classes", "ts": "readonly VerificationClass[]", "optional": false },
+        { "name": "expected_generation_blake3", "ts": "string", "optional": false },
+        { "name": "allow_hardware_break_glass", "ts": "boolean", "optional": false }
+      ]
+    },
+    {
+      "name": "RisingTideGateDenialReason",
+      "module": "kiln_fleet_core::rising_tide_gate",
+      "rust_source": "crates/kiln-fleet-core/src/rising_tide_gate.rs",
+      "kind": "external_tagged_enum",
+      "variants": [
+        { "rust": "InvalidPolicy", "wire": "invalid_policy", "payload": "{ readonly field: string; readonly detail: string }" },
+        { "rust": "InvalidReceipt", "wire": "invalid_receipt", "payload": "{ readonly receipt_blake3: string; readonly field: string; readonly detail: string }" },
+        { "rust": "NotApplicableVerdict", "wire": "not_applicable_verdict", "payload": "{ readonly receipt_blake3: string; readonly verification_class: VerificationClass }" },
+        { "rust": "FailedReceipt", "wire": "failed_receipt", "payload": "{ readonly receipt_blake3: string; readonly verification_class: VerificationClass }" },
+        { "rust": "EmptyNonClaims", "wire": "empty_non_claims", "payload": "{ readonly receipt_blake3: string; readonly verification_class: VerificationClass }" },
+        { "rust": "StaleGeneration", "wire": "stale_generation", "payload": "{ readonly receipt_blake3: string; readonly expected_generation_blake3: string; readonly observed_generation_blake3: string }" },
+        { "rust": "SubstitutionRejected", "wire": "substitution_rejected", "payload": "{ readonly required: VerificationClass; readonly observed_non_substitutable: readonly VerificationClass[] }" },
+        { "rust": "MissingRequiredClass", "wire": "missing_required_class", "payload": "{ readonly required: VerificationClass }" }
+      ]
+    },
+    {
+      "name": "RisingTideGateDecision",
+      "module": "kiln_fleet_core::rising_tide_gate",
+      "rust_source": "crates/kiln-fleet-core/src/rising_tide_gate.rs",
+      "kind": "internal_tagged_enum",
+      "tag": "decision",
+      "variants": [
+        { "rust": "Allow", "wire": "allow", "fields": [] },
+        { "rust": "Deny", "wire": "deny", "fields": [{ "name": "reasons", "ts": "readonly RisingTideGateDenialReason[]" }] }
+      ]
+    }
+  ]
+}

@@ -13,6 +13,10 @@ use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use kiln_review_core::merge_train::vein_gate::{
+    NegativeDenyPromotionPolicy, NegativeDenyPromotionVerdict,
+    evaluate_security_gate_negative_deny_promotion, parse_negative_deny_receipt_json,
+};
 use kiln_review_core::merge_train::{
     ProofCertVerificationBindings, parse_kamacite_receipt_with_bindings_json,
 };
@@ -46,7 +50,7 @@ const MAX_MNEME_GUARD_FILES: usize = 256;
 const PLAYBOOK_FILE_MODE: u32 = 0o644;
 
 const PRE_COMMIT_USAGE: &str = "usage:
-  kiln-fleet pre-commit-vein-gate [--repo PATH] [--diff-base REV] [--changed-files PATH...] [--vein-report PATH] [--octet-report PATH] [--kamacite-receipt PATH]... [--verifier-pubkey 64-HEX]... [--vein-bin PATH] [--fleet-index PATH] [--octet-bin PATH] [--octet-cache-dir PATH] [--mneme-guards PATH] [--emit-playbook PATH] [--ingest-mneme PATH] [--mneme-bin PATH] [--json]";
+  kiln-fleet pre-commit-vein-gate [--repo PATH] [--diff-base REV] [--changed-files PATH...] [--vein-report PATH] [--octet-report PATH] [--kamacite-receipt PATH]... [--verifier-pubkey 64-HEX]... [--negative-deny-receipt PATH]... [--require-negative-deny] [--vein-bin PATH] [--fleet-index PATH] [--octet-bin PATH] [--octet-cache-dir PATH] [--mneme-guards PATH] [--emit-playbook PATH] [--ingest-mneme PATH] [--mneme-bin PATH] [--json]";
 
 /// Parsed CLI options for `kiln-fleet pre-commit-vein-gate`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -58,6 +62,8 @@ pub struct PreCommitVeinGateOptions {
     pub octet_report: Option<PathBuf>,
     pub kamacite_receipts: Vec<PathBuf>,
     pub verifier_pubkeys: Vec<String>,
+    pub negative_deny_receipts: Vec<PathBuf>,
+    pub require_negative_deny: bool,
     pub vein_bin: Option<PathBuf>,
     pub fleet_index: Option<PathBuf>,
     pub octet_bin: Option<PathBuf>,
@@ -103,6 +109,8 @@ pub struct PreCommitVeinGateOutput {
     pub playbook_store_path: Option<String>,
     #[serde(default)]
     pub mneme_ingested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negative_deny_verdict: Option<NegativeDenyPromotionVerdict>,
     pub elapsed_ms: u64,
 }
 
@@ -130,6 +138,8 @@ fn parse_options(arguments: &[String]) -> Result<PreCommitVeinGateOptions, super
     let mut octet_report: Option<PathBuf> = None;
     let mut kamacite_receipts: Vec<PathBuf> = Vec::new();
     let mut verifier_pubkeys: Vec<String> = Vec::new();
+    let mut negative_deny_receipts: Vec<PathBuf> = Vec::new();
+    let mut require_negative_deny = false;
     let mut vein_bin: Option<PathBuf> = None;
     let mut fleet_index: Option<PathBuf> = None;
     let mut octet_bin: Option<PathBuf> = None;
@@ -186,6 +196,13 @@ fn parse_options(arguments: &[String]) -> Result<PreCommitVeinGateOptions, super
             "--verifier-pubkey" => {
                 let value = next_value(arguments, &mut index, "--verifier-pubkey")?;
                 verifier_pubkeys.push(value.to_owned());
+            }
+            "--negative-deny-receipt" => {
+                let value = next_value(arguments, &mut index, "--negative-deny-receipt")?;
+                negative_deny_receipts.push(PathBuf::from(value));
+            }
+            "--require-negative-deny" => {
+                require_negative_deny = true;
             }
             "--vein-bin" => {
                 let value = next_value(arguments, &mut index, "--vein-bin")?;
@@ -254,6 +271,8 @@ fn parse_options(arguments: &[String]) -> Result<PreCommitVeinGateOptions, super
         octet_report,
         kamacite_receipts,
         verifier_pubkeys,
+        negative_deny_receipts,
+        require_negative_deny,
         vein_bin,
         fleet_index,
         octet_bin,
@@ -389,7 +408,7 @@ fn evaluate_local(
 
     let input = VeinMergeTrainGateInput {
         pr_number: 0,
-        head_sha,
+        head_sha: head_sha.clone(),
         changed_files: changed_files.clone(),
         drift_report,
         proof_receipts,
@@ -405,7 +424,38 @@ fn evaluate_local(
     let has_blocking_mneme_violation = mneme_guard_violations
         .iter()
         .any(MnemeGuardViolation::is_error);
-    let passed = verdict.admitted && !has_blocking_mneme_violation;
+
+    // Gate #6 (Octet Anti-Theater Ban 5): require verified production-entrypoint
+    // negative DENY integration tests for touched security gates before promotion.
+    let negative_deny_verdict = if options.require_negative_deny
+        || !options.negative_deny_receipts.is_empty()
+    {
+        let mut parsed_nd_receipts = Vec::with_capacity(options.negative_deny_receipts.len());
+        for receipt_path in &options.negative_deny_receipts {
+            let raw = read_bounded_utf8(receipt_path)?;
+            let parsed = parse_negative_deny_receipt_json(&raw).map_err(|err| {
+                format!(
+                    "failed to parse negative-DENY receipt {}: {err}",
+                    receipt_path.display()
+                )
+            })?;
+            parsed_nd_receipts.push(parsed);
+        }
+        let policy = NegativeDenyPromotionPolicy::strict_default();
+        Some(evaluate_security_gate_negative_deny_promotion(
+            &policy,
+            &head_sha,
+            &changed_files,
+            &parsed_nd_receipts,
+        ))
+    } else {
+        None
+    };
+    let negative_deny_passed = negative_deny_verdict
+        .as_ref()
+        .is_none_or(|nd| nd.eligible);
+
+    let passed = verdict.admitted && !has_blocking_mneme_violation && negative_deny_passed;
 
     let mut playbook_written_to = None;
     let mut playbook_store_path = None;
@@ -467,6 +517,7 @@ fn evaluate_local(
         playbook_written_to,
         playbook_store_path,
         mneme_ingested,
+        negative_deny_verdict,
         elapsed_ms,
     })
 }
@@ -1482,7 +1533,15 @@ fn write_human_report(
         .iter()
         .filter(|v| v.is_error())
         .count();
-    let total_violations = output.violations.len().saturating_add(mneme_error_count);
+    let ban5_denial_count = output
+        .negative_deny_verdict
+        .as_ref()
+        .map_or(0, |nd| nd.denials.len());
+    let total_violations = output
+        .violations
+        .len()
+        .saturating_add(mneme_error_count)
+        .saturating_add(ban5_denial_count);
     writeln!(
         writer,
         "pre-commit-vein-gate: FAIL ({total_violations} violation(s), {}ms, digest={short_digest})",
@@ -1507,6 +1566,11 @@ fn write_human_report(
     }
     for violation in &output.mneme_guard_violations {
         write_mneme_guard_violation_human(violation, writer)?;
+    }
+    if let Some(ref nd) = output.negative_deny_verdict {
+        for denial in &nd.denials {
+            writeln!(writer, "  [error] anti_theater.ban5: {denial}")?;
+        }
     }
     if let Some(ref path) = output.playbook_written_to {
         writeln!(
@@ -1546,4 +1610,133 @@ fn write_mneme_guard_violation_human(
         writeln!(writer, "    fix: {hint}")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod ban5_entrypoint_tests {
+    use super::*;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    #[test]
+    fn cli_entrypoint_enforces_ban5_negative_deny_receipts_fail_closed() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let drift_path = dir.path().join("clean-drift.json");
+        std::fs::write(
+            &drift_path,
+            r#"{"diff_base":"HEAD","command_passed":true,"strictly_weaker_count":0,"findings":[]}"#,
+        )?;
+        let gate_file = "crates/kiln-fleet-core/src/rising_tide_gate.rs";
+        let receipt_digest = "a".repeat(64);
+
+        // 1. Missing receipt when --require-negative-deny is set on a security gate change -> EXIT_REFUSED.
+        let missing_opts = parse_options(&[
+            "--repo".to_owned(),
+            dir.path().display().to_string(),
+            "--changed-files".to_owned(),
+            gate_file.to_owned(),
+            "--vein-report".to_owned(),
+            drift_path.display().to_string(),
+            "--require-negative-deny".to_owned(),
+            "--json".to_owned(),
+        ])
+        .map_err(|e| e.0)?;
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute(&missing_opts, &mut out, &mut err);
+        assert_eq!(code, super::super::EXIT_REFUSED);
+        let parsed: PreCommitVeinGateOutput = serde_json::from_slice(&out)?;
+        assert!(!parsed.passed);
+        assert!(parsed.negative_deny_verdict.is_some_and(|v| !v.eligible));
+
+        // 2. Helper-only unit test receipt -> EXIT_REFUSED.
+        let helper_receipt_path = dir.path().join("helper-only.json");
+        std::fs::write(
+            &helper_receipt_path,
+            serde_json::json!({
+                "schema": "kiln.security-gate-negative-deny-receipt.v1",
+                "receipt_blake3": receipt_digest,
+                "head_sha": FALLBACK_HEAD_SHA,
+                "evidence": [{
+                    "gate_path": gate_file,
+                    "test_name": "internal_helper_only",
+                    "entrypoint_kind": "helper_unit_only",
+                    "entrypoint_symbol": "validate_policy",
+                    "adversarial_input_summary": "empty classes",
+                    "observed_verdict": "deny",
+                    "passed": true
+                }]
+            })
+            .to_string(),
+        )?;
+        let helper_opts = parse_options(&[
+            "--repo".to_owned(),
+            dir.path().display().to_string(),
+            "--changed-files".to_owned(),
+            gate_file.to_owned(),
+            "--vein-report".to_owned(),
+            drift_path.display().to_string(),
+            "--negative-deny-receipt".to_owned(),
+            helper_receipt_path.display().to_string(),
+            "--require-negative-deny".to_owned(),
+            "--json".to_owned(),
+        ])
+        .map_err(|e| e.0)?;
+        let mut out2 = Vec::new();
+        let mut err2 = Vec::new();
+        assert_eq!(
+            execute(&helper_opts, &mut out2, &mut err2),
+            super::super::EXIT_REFUSED
+        );
+
+        // 3. Passing production-entrypoint negative DENY receipt -> EXIT_OK + bound digest.
+        let valid_receipt_path = dir.path().join("valid-nd.json");
+        std::fs::write(
+            &valid_receipt_path,
+            serde_json::json!({
+                "schema": "kiln.security-gate-negative-deny-receipt.v1",
+                "receipt_blake3": receipt_digest,
+                "head_sha": FALLBACK_HEAD_SHA,
+                "evidence": [{
+                    "gate_path": gate_file,
+                    "test_name": "http_and_mcp_canary_plan_enforce_rising_tide_preflight_gate_fail_closed",
+                    "entrypoint_kind": "http_router",
+                    "entrypoint_symbol": "POST /v1/fleet/canary-plan",
+                    "adversarial_input_summary": "synthetic loopback receipt submitted for live fleet policy",
+                    "observed_verdict": "deny",
+                    "passed": true
+                }]
+            })
+            .to_string(),
+        )?;
+        let valid_opts = parse_options(&[
+            "--repo".to_owned(),
+            dir.path().display().to_string(),
+            "--changed-files".to_owned(),
+            gate_file.to_owned(),
+            "--vein-report".to_owned(),
+            drift_path.display().to_string(),
+            "--negative-deny-receipt".to_owned(),
+            valid_receipt_path.display().to_string(),
+            "--require-negative-deny".to_owned(),
+            "--json".to_owned(),
+        ])
+        .map_err(|e| e.0)?;
+        let mut out3 = Vec::new();
+        let mut err3 = Vec::new();
+        assert_eq!(
+            execute(&valid_opts, &mut out3, &mut err3),
+            super::super::EXIT_OK
+        );
+        let ok_parsed: PreCommitVeinGateOutput = serde_json::from_slice(&out3)?;
+        assert!(ok_parsed.passed);
+        assert_eq!(
+            ok_parsed
+                .negative_deny_verdict
+                .as_ref()
+                .map(|v| v.bound_receipt_digests.as_slice()),
+            Some([receipt_digest].as_slice())
+        );
+        Ok(())
+    }
 }

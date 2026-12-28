@@ -23,6 +23,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bounded_tree_cap;
 pub mod branch;
 pub mod cache;
 pub mod control;
@@ -32,6 +33,7 @@ pub mod policy;
 pub mod storage;
 pub mod vfs;
 
+pub use bounded_tree_cap::{BoundedTreeError, BoundedTreeRoot};
 pub use branch::{
     BranchConfig, BranchManager, FencedSandboxCreateRequest, FencedSandboxSummary,
 };

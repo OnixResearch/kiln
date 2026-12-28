@@ -755,8 +755,23 @@ fn validate_plan(plan: &PublicationPlan) -> PortResult<()> {
             && value.len() <= 128
             && !value.starts_with('/')
             && !value.ends_with('/')
+            && !value.starts_with('-')
             && !value.contains("..")
-            && !value.chars().any(char::is_control)
+            && !value.contains('\\')
+            && !value.chars().any(|ch| {
+                ch == '\0'
+                    || ch.is_control()
+                    || ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        '\u{00AD}'
+                            | '\u{180E}'
+                            | '\u{200B}'..='\u{200F}'
+                            | '\u{202A}'..='\u{202E}'
+                            | '\u{2060}'..='\u{206F}'
+                            | '\u{FEFF}'
+                    )
+            })
     };
     let commit = plan.candidate.native_id.as_str();
     if plan.schema != kiln_impl_core::PUBLICATION_SCHEMA
@@ -769,8 +784,7 @@ fn validate_plan(plan: &PublicationPlan) -> PortResult<()> {
         || plan.title.trim().is_empty()
         || plan.title.len() > 256
         || plan.body.len() > 16_384
-        || !matches!(commit.len(), 40 | 64)
-        || !commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || kiln_types::GitRevision::new(commit).is_err()
     {
         return Err(domain(
             "github_publication_plan",

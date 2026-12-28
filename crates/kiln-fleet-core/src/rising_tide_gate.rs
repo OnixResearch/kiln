@@ -41,8 +41,44 @@ pub const MAX_RECEIPT_HOST_BYTES: usize = 128;
 /// Maximum UTF-8 byte length for optional Aspen URI lines.
 pub const MAX_ASPEN_URI_BYTES: usize = 256;
 
+/// Canonical Preserves packed v2 identity scheme bound to Kamacite domain types.
+pub const KAMACITE_PRESERVES_IDENTITY_SCHEME_V2: &str = "kamacite-preserves-packed-canonical-v2";
+
 /// Returns `true` iff `value` is a canonical lowercase 64-character hex BLAKE3 digest.
 pub use kiln_types::is_valid_lowercase_blake3_hex as is_canonical_blake3_hex;
+
+const fn is_forbidden_unicode_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
+}
+
+fn hash_preserves_v2_tag_and_json<T: serde::Serialize>(type_tag: &str, value: &T) -> String {
+    let mut hasher = blake3::Hasher::new();
+    let push_len_bytes = |h: &mut blake3::Hasher, bytes: &[u8]| {
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        h.update(&len.to_be_bytes());
+        h.update(bytes);
+    };
+    push_len_bytes(&mut hasher, KAMACITE_PRESERVES_IDENTITY_SCHEME_V2.as_bytes());
+    push_len_bytes(&mut hasher, type_tag.as_bytes());
+    let encoded = serde_json::to_vec(value).unwrap_or_default();
+    push_len_bytes(&mut hasher, &encoded);
+    alloc::string::ToString::to_string(&hasher.finalize().to_hex())
+}
 
 /// Rising-Tide verification evidence classes with strict anti-substitution semantics.
 #[derive(
@@ -88,6 +124,13 @@ impl VerificationClass {
     pub const fn is_live_or_vm_tier(self) -> bool {
         !self.is_synthetic_tier()
     }
+
+    /// Deterministic lowercase 64-hex BLAKE3 identity under
+    /// [`KAMACITE_PRESERVES_IDENTITY_SCHEME_V2`].
+    #[must_use]
+    pub fn canonical_preserves_v2_blake3(self) -> String {
+        hash_preserves_v2_tag_and_json("kiln.rising_tide_gate.VerificationClass", &self)
+    }
 }
 
 impl fmt::Display for VerificationClass {
@@ -117,6 +160,13 @@ impl ReceiptVerdict {
             Self::Fail => "fail",
             Self::NotApplicable => "not-applicable",
         }
+    }
+
+    /// Deterministic lowercase 64-hex BLAKE3 identity under
+    /// [`KAMACITE_PRESERVES_IDENTITY_SCHEME_V2`].
+    #[must_use]
+    pub fn canonical_preserves_v2_blake3(self) -> String {
+        hash_preserves_v2_tag_and_json("kiln.rising_tide_gate.ReceiptVerdict", &self)
     }
 }
 
@@ -148,6 +198,15 @@ pub struct RisingTideReceiptSummary {
     pub aspen_uri: Option<String>,
 }
 
+impl RisingTideReceiptSummary {
+    /// Deterministic lowercase 64-hex BLAKE3 identity under
+    /// [`KAMACITE_PRESERVES_IDENTITY_SCHEME_V2`].
+    #[must_use]
+    pub fn canonical_preserves_v2_blake3(&self) -> String {
+        hash_preserves_v2_tag_and_json("kiln.rising_tide_gate.RisingTideReceiptSummary", self)
+    }
+}
+
 /// Fail-closed policy governing pre-flight Rising-Tide verification requirements for a rollout.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -172,6 +231,13 @@ impl RolloutRisingTidePolicy {
             expected_generation_blake3,
             allow_hardware_break_glass: false,
         }
+    }
+
+    /// Deterministic lowercase 64-hex BLAKE3 identity under
+    /// [`KAMACITE_PRESERVES_IDENTITY_SCHEME_V2`].
+    #[must_use]
+    pub fn canonical_preserves_v2_blake3(&self) -> String {
+        hash_preserves_v2_tag_and_json("kiln.rising_tide_gate.RolloutRisingTidePolicy", self)
     }
 }
 
@@ -324,6 +390,13 @@ impl RisingTideGateDecision {
             }
         }
     }
+
+    /// Deterministic lowercase 64-hex BLAKE3 identity under
+    /// [`KAMACITE_PRESERVES_IDENTITY_SCHEME_V2`].
+    #[must_use]
+    pub fn canonical_preserves_v2_blake3(&self) -> String {
+        hash_preserves_v2_tag_and_json("kiln.rising_tide_gate.RisingTideGateDecision", self)
+    }
 }
 
 /// Pure fail-closed pre-flight Rising-Tide rollout gate bound to a [`RolloutRisingTidePolicy`].
@@ -369,7 +442,7 @@ fn validate_policy(
             detail: format!("required_classes exceeds cap ({MAX_REQUIRED_VERIFICATION_CLASSES})"),
         });
     }
-    if !is_canonical_blake3_hex(&policy.expected_generation_blake3) {
+    if kiln_types::Blake3Hex::new(&policy.expected_generation_blake3).is_err() {
         expected_gen_valid = false;
         reasons.push(RisingTideGateDenialReason::InvalidPolicy {
             field: String::from("expected_generation_blake3"),
@@ -390,7 +463,7 @@ fn validate_and_index_receipt(
 ) -> Option<VerificationClass> {
     let mut receipt_valid = true;
 
-    if !is_canonical_blake3_hex(&receipt.receipt_blake3) {
+    if kiln_types::Blake3Hex::new(&receipt.receipt_blake3).is_err() {
         receipt_valid = false;
         reasons.push(RisingTideGateDenialReason::InvalidReceipt {
             receipt_blake3: receipt.receipt_blake3.clone(),
@@ -406,7 +479,7 @@ fn validate_and_index_receipt(
         });
     }
 
-    if !is_canonical_blake3_hex(&receipt.generation_blake3) {
+    if kiln_types::Blake3Hex::new(&receipt.generation_blake3).is_err() {
         receipt_valid = false;
         reasons.push(RisingTideGateDenialReason::InvalidReceipt {
             receipt_blake3: receipt.receipt_blake3.clone(),
@@ -423,7 +496,9 @@ fn validate_and_index_receipt(
     }
 
     if let Some(host) = receipt.host.as_deref()
-        && !bounded_token(host, MAX_RECEIPT_HOST_BYTES)
+        && (!bounded_token(host, MAX_RECEIPT_HOST_BYTES)
+            || host.starts_with('-')
+            || host.chars().any(is_forbidden_unicode_format_char))
     {
         receipt_valid = false;
         reasons.push(RisingTideGateDenialReason::InvalidReceipt {
@@ -434,7 +509,8 @@ fn validate_and_index_receipt(
     }
 
     if let Some(uri) = receipt.aspen_uri.as_deref()
-        && !bounded_line(uri, MAX_ASPEN_URI_BYTES)
+        && (!bounded_line(uri, MAX_ASPEN_URI_BYTES)
+            || uri.chars().any(is_forbidden_unicode_format_char))
     {
         receipt_valid = false;
         reasons.push(RisingTideGateDenialReason::InvalidReceipt {
@@ -457,11 +533,10 @@ fn validate_and_index_receipt(
             field: String::from("non_claims"),
             detail: format!("non_claims exceeds cap ({MAX_RECEIPT_NON_CLAIMS})"),
         });
-    } else if receipt
-        .non_claims
-        .iter()
-        .any(|line| !bounded_line(line, MAX_NON_CLAIM_BYTES))
-    {
+    } else if receipt.non_claims.iter().any(|line| {
+        !bounded_line(line, MAX_NON_CLAIM_BYTES)
+            || line.chars().any(is_forbidden_unicode_format_char)
+    }) {
         receipt_valid = false;
         reasons.push(RisingTideGateDenialReason::InvalidReceipt {
             receipt_blake3: receipt.receipt_blake3.clone(),
@@ -799,5 +874,44 @@ mod tests {
         );
         assert!(serde_json::from_str::<RisingTideReceiptSummary>(&unknown).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn rejects_uppercase_hex_unicode_format_chars_and_computes_preserves_v2_identity() {
+        let policy = RolloutRisingTidePolicy {
+            required_classes: vec![VerificationClass::CrossHostLive],
+            expected_generation_blake3: hex64('a'),
+            allow_hardware_break_glass: false,
+        };
+        let mut upper = valid_receipt('1', 'a', VerificationClass::CrossHostLive);
+        upper.receipt_blake3 = hex64('A');
+        assert!(evaluate_rising_tide_rollout_gate(&[upper], &policy).is_denied());
+
+        let mut zwsp_nc = valid_receipt('2', 'a', VerificationClass::CrossHostLive);
+        zwsp_nc.non_claims = vec![String::from("Scoped\u{200B}only")];
+        assert!(evaluate_rising_tide_rollout_gate(&[zwsp_nc], &policy).is_denied());
+
+        let mut flag_host = valid_receipt('3', 'a', VerificationClass::CrossHostLive);
+        flag_host.host = Some(String::from("--evil-host"));
+        assert!(evaluate_rising_tide_rollout_gate(&[flag_host], &policy).is_denied());
+
+        let r = valid_receipt('4', 'a', VerificationClass::CrossHostLive);
+        let d1 = r.canonical_preserves_v2_blake3();
+        let d2 = r.canonical_preserves_v2_blake3();
+        assert_eq!(d1, d2);
+        assert!(kiln_types::Blake3Hex::new(&d1).is_ok());
+        assert_ne!(
+            VerificationClass::LoopbackUnit.canonical_preserves_v2_blake3(),
+            VerificationClass::CrossHostLive.canonical_preserves_v2_blake3()
+        );
+        assert_ne!(
+            ReceiptVerdict::Pass.canonical_preserves_v2_blake3(),
+            ReceiptVerdict::Fail.canonical_preserves_v2_blake3()
+        );
+        assert!(kiln_types::Blake3Hex::new(&policy.canonical_preserves_v2_blake3()).is_ok());
+        assert!(
+            kiln_types::Blake3Hex::new(&RisingTideGateDecision::Allow.canonical_preserves_v2_blake3())
+                .is_ok()
+        );
     }
 }

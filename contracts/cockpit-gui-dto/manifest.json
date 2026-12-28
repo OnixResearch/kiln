@@ -1,0 +1,32 @@
+{
+  "schema": "kamacite.cockpit-gui-dto-contract.v1",
+  "identity_scheme": "kamacite-preserves-packed-canonical-v2",
+  "producer_repo": "OnixResearch/kiln",
+  "consumer_repo": "OnixResearch/kiln-cockpit-gui",
+  "schema_blake3": "d6fad24bb3fc29608012e76b10c7291ff1f1b04da58d9503898ce290646111e4",
+  "dts_file": "index.d.ts",
+  "dts_blake3": "f8a6ef799b5495564c63b5497c43e6128aadb25f61d0033706f3658a3b59c0e5",
+  "exported_types": [
+    "TargetArch",
+    "WirePaneScroll",
+    "WireHerdrPane",
+    "MantleHostFacts",
+    "MantleRustCacheEnv",
+    "BlastRadiusInput",
+    "BlastRadiusMode",
+    "BlastRadiusPlan",
+    "TestCachedPlanInput",
+    "TestCachedCommandPlan",
+    "FlakeReplayRecord",
+    "RemoteBuilderCandidate",
+    "RejectedRemoteBuilder",
+    "RemoteArchRoute",
+    "MantleExecError",
+    "VerificationClass",
+    "ReceiptVerdict",
+    "RisingTideReceiptSummary",
+    "RolloutRisingTidePolicy",
+    "RisingTideGateDenialReason",
+    "RisingTideGateDecision"
+  ]
+}

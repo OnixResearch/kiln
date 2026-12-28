@@ -127,6 +127,90 @@
       "vein_algo_equiv_max": 0,
       "vein_large_seam_max": 0,
       "bug_class_allow_max": 0
+    },
+    "onix_fleet_wire_core_capabilities": {
+      "path_prefix": "crates/onix-fleet-wire-core/src/capabilities.rs",
+      "octet_tier1_max": 0,
+      "octet_tier2_max": 0,
+      "octet_lint_ceilings": {
+        "no_unwrap": 0,
+        "no_recursion": 0,
+        "ignored_result": 0,
+        "unchecked_division": 0,
+        "unchecked_narrowing": 0,
+        "platform_dependent_cast": 0,
+        "unbounded_collection_growth": 0,
+        "fallible_int_fallback": 0,
+        "sentinel_fallback": 0,
+        "raw_bool_parameter": 0,
+        "usize_in_public_api": 0
+      },
+      "vein_algo_equiv_max": 0,
+      "vein_large_seam_max": 0,
+      "bug_class_allow_max": 0
+    },
+    "kiln_workspace_branchfs_bounded_tree_cap": {
+      "path_prefix": "crates/kiln-workspace-branchfs/src/bounded_tree_cap.rs",
+      "octet_tier1_max": 0,
+      "octet_tier2_max": 0,
+      "octet_lint_ceilings": {
+        "no_unwrap": 0,
+        "no_recursion": 0,
+        "ignored_result": 0,
+        "unchecked_division": 0,
+        "unchecked_narrowing": 0,
+        "platform_dependent_cast": 0,
+        "unbounded_collection_growth": 0,
+        "fallible_int_fallback": 0,
+        "sentinel_fallback": 0,
+        "raw_bool_parameter": 0,
+        "usize_in_public_api": 0
+      },
+      "vein_algo_equiv_max": 0,
+      "vein_large_seam_max": 0,
+      "bug_class_allow_max": 0
+    },
+    "kiln_fleet_core_mantle_exec": {
+      "path_prefix": "crates/kiln-fleet-core/src/mantle_exec.rs",
+      "octet_tier1_max": 0,
+      "octet_tier2_max": 0,
+      "octet_lint_ceilings": {
+        "no_unwrap": 0,
+        "no_recursion": 0,
+        "ignored_result": 0,
+        "unchecked_division": 0,
+        "unchecked_narrowing": 0,
+        "platform_dependent_cast": 0,
+        "unbounded_collection_growth": 0,
+        "fallible_int_fallback": 0,
+        "sentinel_fallback": 0,
+        "raw_bool_parameter": 0,
+        "usize_in_public_api": 0
+      },
+      "vein_algo_equiv_max": 0,
+      "vein_large_seam_max": 0,
+      "bug_class_allow_max": 0
+    },
+    "kiln_fleet_core_rising_tide_gate": {
+      "path_prefix": "crates/kiln-fleet-core/src/rising_tide_gate.rs",
+      "octet_tier1_max": 0,
+      "octet_tier2_max": 0,
+      "octet_lint_ceilings": {
+        "no_unwrap": 0,
+        "no_recursion": 0,
+        "ignored_result": 0,
+        "unchecked_division": 0,
+        "unchecked_narrowing": 0,
+        "platform_dependent_cast": 0,
+        "unbounded_collection_growth": 0,
+        "fallible_int_fallback": 0,
+        "sentinel_fallback": 0,
+        "raw_bool_parameter": 0,
+        "usize_in_public_api": 0
+      },
+      "vein_algo_equiv_max": 0,
+      "vein_large_seam_max": 0,
+      "bug_class_allow_max": 0
     }
   }
 }

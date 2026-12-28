@@ -211,15 +211,43 @@ in
       {
         nativeBuildInputs = [
           self.checks.${system}.aspen-runtime-octet-deny-all
+          self.checks.${system}.cockpit-gui-dto-check
           self.checks.${system}.factory-pure-octet-deny-all
           self.checks.${system}.factory-octet-deny-all
           self.checks.${system}.kiln-aspen-host-octet-deny-all
           self.checks.${system}.kiln-migration-bridge-octet-deny-all
           self.checks.${system}.kiln-radicle-nix-provider-octet-deny-all
+          self.checks.${system}.octet-anti-theater-bans
           self.checks.${system}.radicle-broker-wire-octet-deny-all
         ];
       }
       ''
+        touch "$out"
+      '';
+
+  octet-anti-theater-bans =
+    pkgs.runCommand "kiln-octet-anti-theater-bans"
+      {
+        nativeBuildInputs = [
+          pkgs.nushell
+        ];
+      }
+      ''
+        ${pkgs.nushell}/bin/nu ${root + "/checks/octet-anti-theater/test.nu"} --repo-root ${root}
+        touch "$out"
+      '';
+
+  cockpit-gui-dto-check =
+    pkgs.runCommand "kiln-cockpit-gui-dto-check"
+      {
+        nativeBuildInputs = [
+          pkgs.b3sum
+          pkgs.nushell
+        ];
+      }
+      ''
+        ${pkgs.nushell}/bin/nu ${root + "/contracts/cockpit-gui-dto/generate.nu"} --check --repo-root ${root}
+        ${pkgs.nushell}/bin/nu ${root + "/contracts/cockpit-gui-dto/test_drift.nu"} --repo-root ${root}
         touch "$out"
       '';
 

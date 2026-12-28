@@ -64,6 +64,31 @@ pub const MAX_GATE_DRIFT_FINDINGS: usize = 4_096;
 /// Maximum number of proof receipts accepted by one gate evaluation.
 pub const MAX_GATE_PROOF_RECEIPTS: usize = 64;
 
+/// Canonical schema identifier for Ban 5 production-entrypoint negative DENY CI receipts.
+pub const NEGATIVE_DENY_RECEIPT_SCHEMA_V1: &str = "kiln.security-gate-negative-deny-receipt.v1";
+
+/// Domain-separation prefix for deterministic Ban 5 promotion verdicts.
+pub const NEGATIVE_DENY_PROMOTION_DOMAIN_V1: &str = "kiln.promotion.negative_deny.v1";
+
+/// Maximum number of Ban 5 negative-DENY test receipts accepted per promotion check.
+pub const MAX_NEGATIVE_DENY_RECEIPTS: usize = 64;
+
+/// Maximum number of evidence records permitted inside one negative-DENY receipt.
+pub const MAX_NEGATIVE_DENY_EVIDENCE_ITEMS: usize = 256;
+
+/// Default repo-path tokens identifying security-gate files subject to Ban 5 promotion rules.
+pub const DEFAULT_SECURITY_GATE_PATH_PATTERNS: [&str; 9] = [
+    "vein_gate.rs",
+    "rising_tide_gate.rs",
+    "pre_commit_vein_gate.rs",
+    "bounded_tree_cap.rs",
+    "capabilities.rs",
+    "fence.rs",
+    "policy.rs",
+    "admission.rs",
+    "rollout_plan.rs",
+];
+
 /// Returns `true` iff `value` is a canonical 64-character lowercase hexadecimal BLAKE3 digest.
 #[must_use]
 pub fn is_canonical_blake3_hex(value: &str) -> bool {
@@ -1428,6 +1453,413 @@ pub fn parse_kamacite_receipt_with_bindings_json(
     Ok((receipt, sig_binding))
 }
 
+// ---------------------------------------------------------------------------
+// Ban 5: Mandatory production-entrypoint negative DENY integration tests
+// ---------------------------------------------------------------------------
+
+/// Entrypoint class exercised by a security-gate verification test (Ban 5).
+///
+/// Only real production entrypoints (`CliCommandHandler`, `HttpRouter`, `McpRouter`,
+/// `MergeTrainGate`, `RolloutGate`) satisfy Ban 5; [`Self::HelperUnitOnly`] is
+/// explicitly rejected fail-closed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecurityGateEntrypointKind {
+    CliCommandHandler,
+    HttpRouter,
+    McpRouter,
+    MergeTrainGate,
+    RolloutGate,
+    HelperUnitOnly,
+}
+
+impl SecurityGateEntrypointKind {
+    /// Returns `true` iff this kind exercises a real production entrypoint.
+    #[must_use]
+    pub const fn is_production_entrypoint(self) -> bool {
+        match self {
+            Self::CliCommandHandler
+            | Self::HttpRouter
+            | Self::McpRouter
+            | Self::MergeTrainGate
+            | Self::RolloutGate => true,
+            Self::HelperUnitOnly => false,
+        }
+    }
+
+    /// Canonical wire string for this entrypoint kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CliCommandHandler => "cli_command_handler",
+            Self::HttpRouter => "http_router",
+            Self::McpRouter => "mcp_router",
+            Self::MergeTrainGate => "merge_train_gate",
+            Self::RolloutGate => "rollout_gate",
+            Self::HelperUnitOnly => "helper_unit_only",
+        }
+    }
+}
+
+/// Gate verdict asserted by an integration test case.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservedGateVerdict {
+    Deny,
+    Allow,
+}
+
+/// Single test-execution evidence item inside a [`SecurityGateNegativeDenyReceiptV1`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NegativeDenyTestEvidenceV1 {
+    pub gate_path: String,
+    pub test_name: String,
+    pub entrypoint_kind: SecurityGateEntrypointKind,
+    pub entrypoint_symbol: String,
+    pub adversarial_input_summary: String,
+    pub observed_verdict: ObservedGateVerdict,
+    pub passed: bool,
+}
+
+/// Verified CI receipt binding production-entrypoint negative DENY test results (Ban 5).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecurityGateNegativeDenyReceiptV1 {
+    pub schema: String,
+    pub receipt_blake3: String,
+    pub head_sha: String,
+    #[serde(default)]
+    pub evidence: Vec<NegativeDenyTestEvidenceV1>,
+}
+
+/// Policy configuring which changed repository paths require Ban 5 negative-DENY coverage.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NegativeDenyPromotionPolicy {
+    pub require_for_security_gate_changes: bool,
+    pub security_gate_path_patterns: Vec<String>,
+}
+
+impl Default for NegativeDenyPromotionPolicy {
+    fn default() -> Self {
+        Self::strict_default()
+    }
+}
+
+impl NegativeDenyPromotionPolicy {
+    /// Strict fail-closed default Ban 5 promotion policy.
+    #[must_use]
+    pub fn strict_default() -> Self {
+        Self {
+            require_for_security_gate_changes: true,
+            security_gate_path_patterns: DEFAULT_SECURITY_GATE_PATH_PATTERNS
+                .iter()
+                .map(|p| (*p).to_string())
+                .collect(),
+        }
+    }
+
+    /// Returns `true` iff `repo_path` matches a configured security-gate path pattern.
+    #[must_use]
+    pub fn is_security_gate_path(&self, repo_path: &str) -> bool {
+        let norm = normalize_cert_path(repo_path);
+        let base = path_basename(norm);
+        self.security_gate_path_patterns
+            .iter()
+            .any(|pattern| base == pattern.as_str() || norm == pattern.as_str())
+    }
+}
+
+/// Structured fail-closed denial reason emitted by Ban 5 promotion checks.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum NegativeDenyPromotionDenial {
+    InputLimitExceeded {
+        field: String,
+        count: usize,
+        max: usize,
+    },
+    InvalidReceiptSchema {
+        expected: String,
+        actual: String,
+    },
+    InvalidReceiptDigest {
+        field: String,
+    },
+    ReceiptHeadShaMismatch {
+        expected_head_sha: String,
+        receipt_head_sha: String,
+    },
+    HelperOnlyTestRejected {
+        gate_path: String,
+        test_name: String,
+    },
+    PositiveOnlyTestRejected {
+        gate_path: String,
+        test_name: String,
+    },
+    FailedNegativeDenyTest {
+        gate_path: String,
+        test_name: String,
+    },
+    IncompleteEvidenceField {
+        gate_path: String,
+        test_name: String,
+        field: String,
+    },
+    MissingNegativeDenyReceipt {
+        gate_path: String,
+    },
+}
+
+impl fmt::Display for NegativeDenyPromotionDenial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InputLimitExceeded { field, count, max } => {
+                write!(f, "ban5 input '{field}' count {count} exceeds max {max}")
+            }
+            Self::InvalidReceiptSchema { expected, actual } => write!(
+                f,
+                "negative-DENY receipt has schema '{actual}', expected '{expected}'"
+            ),
+            Self::InvalidReceiptDigest { field } => {
+                write!(f, "negative-DENY receipt has non-canonical lowercase 64-hex in '{field}'")
+            }
+            Self::ReceiptHeadShaMismatch {
+                expected_head_sha,
+                receipt_head_sha,
+            } => write!(
+                f,
+                "negative-DENY receipt head_sha '{receipt_head_sha}' does not match candidate '{expected_head_sha}'"
+            ),
+            Self::HelperOnlyTestRejected {
+                gate_path,
+                test_name,
+            } => write!(
+                f,
+                "Ban 5 DENY: security gate '{gate_path}' test '{test_name}' is helper_unit_only; a production-entrypoint negative DENY integration test is required before promotion"
+            ),
+            Self::PositiveOnlyTestRejected {
+                gate_path,
+                test_name,
+            } => write!(
+                f,
+                "Ban 5 DENY: security gate '{gate_path}' test '{test_name}' only asserts ALLOW; a negative DENY test exercising adversarial input is required before promotion"
+            ),
+            Self::FailedNegativeDenyTest {
+                gate_path,
+                test_name,
+            } => write!(
+                f,
+                "Ban 5 DENY: security gate '{gate_path}' negative DENY test '{test_name}' did not pass"
+            ),
+            Self::IncompleteEvidenceField {
+                gate_path,
+                test_name,
+                field,
+            } => write!(
+                f,
+                "Ban 5 DENY: security gate '{gate_path}' test '{test_name}' is missing required field '{field}'"
+            ),
+            Self::MissingNegativeDenyReceipt { gate_path } => write!(
+                f,
+                "Ban 5 DENY: security gate '{gate_path}' lacks a passing production-entrypoint negative DENY integration test receipt before kiln-fleet promotion"
+            ),
+        }
+    }
+}
+
+/// Deterministic promotion verdict emitted by [`evaluate_security_gate_negative_deny_promotion`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NegativeDenyPromotionVerdict {
+    pub eligible: bool,
+    pub promotion_digest: String,
+    pub touched_security_gates: Vec<String>,
+    pub verified_gate_paths: Vec<String>,
+    pub bound_receipt_digests: Vec<String>,
+    pub denials: Vec<NegativeDenyPromotionDenial>,
+}
+
+/// Parse a Ban 5 [`SecurityGateNegativeDenyReceiptV1`] from JSON fail-closed.
+///
+/// # Errors
+/// Returns a diagnostic string when JSON is malformed or contains unknown fields.
+pub fn parse_negative_deny_receipt_json(
+    raw_json: &str,
+) -> Result<SecurityGateNegativeDenyReceiptV1, String> {
+    serde_json::from_str::<SecurityGateNegativeDenyReceiptV1>(raw_json)
+        .map_err(|err| format!("invalid negative-DENY receipt JSON: {err}"))
+}
+
+/// Pure fail-closed Ban 5 evaluator requiring passing production-entrypoint negative DENY
+/// integration tests for every security gate touched in `changed_files` before promotion.
+#[must_use]
+pub fn evaluate_security_gate_negative_deny_promotion(
+    policy: &NegativeDenyPromotionPolicy,
+    head_sha: &str,
+    changed_files: &[String],
+    receipts: &[SecurityGateNegativeDenyReceiptV1],
+) -> NegativeDenyPromotionVerdict {
+    let mut denials: Vec<NegativeDenyPromotionDenial> = Vec::new();
+    let mut touched_set: BTreeSet<String> = BTreeSet::new();
+
+    for path in changed_files {
+        let norm = normalize_cert_path(path);
+        if validate_repo_path("changed_files", norm).is_ok() && policy.is_security_gate_path(norm) {
+            touched_set.insert(norm.to_string());
+        }
+    }
+    let touched_security_gates: Vec<String> = touched_set.into_iter().collect();
+
+    if receipts.len() > MAX_NEGATIVE_DENY_RECEIPTS {
+        denials.push(NegativeDenyPromotionDenial::InputLimitExceeded {
+            field: "negative_deny_receipts".to_string(),
+            count: receipts.len(),
+            max: MAX_NEGATIVE_DENY_RECEIPTS,
+        });
+    }
+
+    let mut verified_gates: BTreeSet<String> = BTreeSet::new();
+    let mut bound_digests: BTreeSet<String> = BTreeSet::new();
+
+    if policy.require_for_security_gate_changes && !touched_security_gates.is_empty() {
+        for receipt in receipts.iter().take(MAX_NEGATIVE_DENY_RECEIPTS) {
+            let mut receipt_ok = true;
+            if receipt.schema != NEGATIVE_DENY_RECEIPT_SCHEMA_V1 {
+                receipt_ok = false;
+                denials.push(NegativeDenyPromotionDenial::InvalidReceiptSchema {
+                    expected: NEGATIVE_DENY_RECEIPT_SCHEMA_V1.to_string(),
+                    actual: receipt.schema.clone(),
+                });
+            }
+            if !is_canonical_blake3_hex(&receipt.receipt_blake3) {
+                receipt_ok = false;
+                denials.push(NegativeDenyPromotionDenial::InvalidReceiptDigest {
+                    field: "receipt_blake3".to_string(),
+                });
+            }
+            if !head_sha.is_empty() && receipt.head_sha != head_sha {
+                receipt_ok = false;
+                denials.push(NegativeDenyPromotionDenial::ReceiptHeadShaMismatch {
+                    expected_head_sha: head_sha.to_string(),
+                    receipt_head_sha: receipt.head_sha.clone(),
+                });
+            }
+            if receipt.evidence.len() > MAX_NEGATIVE_DENY_EVIDENCE_ITEMS {
+                receipt_ok = false;
+                denials.push(NegativeDenyPromotionDenial::InputLimitExceeded {
+                    field: "receipt.evidence".to_string(),
+                    count: receipt.evidence.len(),
+                    max: MAX_NEGATIVE_DENY_EVIDENCE_ITEMS,
+                });
+            }
+            if !receipt_ok {
+                continue;
+            }
+
+            let mut receipt_contributed = false;
+            for ev in &receipt.evidence {
+                let norm_gate = normalize_cert_path(&ev.gate_path);
+                if !touched_security_gates.iter().any(|g| g == norm_gate) {
+                    continue;
+                }
+                if ev.test_name.trim().is_empty() {
+                    denials.push(NegativeDenyPromotionDenial::IncompleteEvidenceField {
+                        gate_path: norm_gate.to_string(),
+                        test_name: "<empty>".to_string(),
+                        field: "test_name".to_string(),
+                    });
+                    continue;
+                }
+                if ev.entrypoint_symbol.trim().is_empty() {
+                    denials.push(NegativeDenyPromotionDenial::IncompleteEvidenceField {
+                        gate_path: norm_gate.to_string(),
+                        test_name: ev.test_name.clone(),
+                        field: "entrypoint_symbol".to_string(),
+                    });
+                    continue;
+                }
+                if ev.adversarial_input_summary.trim().is_empty() {
+                    denials.push(NegativeDenyPromotionDenial::IncompleteEvidenceField {
+                        gate_path: norm_gate.to_string(),
+                        test_name: ev.test_name.clone(),
+                        field: "adversarial_input_summary".to_string(),
+                    });
+                    continue;
+                }
+                if !ev.entrypoint_kind.is_production_entrypoint() {
+                    denials.push(NegativeDenyPromotionDenial::HelperOnlyTestRejected {
+                        gate_path: norm_gate.to_string(),
+                        test_name: ev.test_name.clone(),
+                    });
+                    continue;
+                }
+                if ev.observed_verdict != ObservedGateVerdict::Deny {
+                    denials.push(NegativeDenyPromotionDenial::PositiveOnlyTestRejected {
+                        gate_path: norm_gate.to_string(),
+                        test_name: ev.test_name.clone(),
+                    });
+                    continue;
+                }
+                if !ev.passed {
+                    denials.push(NegativeDenyPromotionDenial::FailedNegativeDenyTest {
+                        gate_path: norm_gate.to_string(),
+                        test_name: ev.test_name.clone(),
+                    });
+                    continue;
+                }
+                verified_gates.insert(norm_gate.to_string());
+                receipt_contributed = true;
+            }
+
+            if receipt_contributed {
+                bound_digests.insert(receipt.receipt_blake3.clone());
+            }
+        }
+
+        for gate_path in &touched_security_gates {
+            if !verified_gates.contains(gate_path) {
+                denials.push(NegativeDenyPromotionDenial::MissingNegativeDenyReceipt {
+                    gate_path: gate_path.clone(),
+                });
+            }
+        }
+    }
+
+    let verified_gate_paths: Vec<String> = verified_gates.into_iter().collect();
+    let bound_receipt_digests: Vec<String> = bound_digests.into_iter().collect();
+    let eligible = denials.is_empty();
+
+    let mut hasher = blake3::Hasher::new();
+    hash_str(&mut hasher, NEGATIVE_DENY_PROMOTION_DOMAIN_V1);
+    hash_str(&mut hasher, head_sha);
+    hasher.update(&[u8::from(eligible)]);
+    for g in &touched_security_gates {
+        hash_str(&mut hasher, g);
+    }
+    for g in &verified_gate_paths {
+        hash_str(&mut hasher, g);
+    }
+    for d in &bound_receipt_digests {
+        hash_str(&mut hasher, d);
+    }
+    for denial in &denials {
+        hash_str(&mut hasher, &denial.to_string());
+    }
+    let promotion_digest = hasher.finalize().to_hex().to_string();
+
+    NegativeDenyPromotionVerdict {
+        eligible,
+        promotion_digest,
+        touched_security_gates,
+        verified_gate_paths,
+        bound_receipt_digests,
+        denials,
+    }
+}
+
 fn path_basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
@@ -1987,6 +2419,111 @@ mod tests {
             r,
             VeinGateRejectionReason::WeakerSemanticDrift { function_name, .. }
                 if function_name == "weak_parser"
+        )));
+    }
+
+    #[test]
+    fn ban5_promotion_admits_production_entrypoint_negative_deny_and_rejects_helper_or_positive_only()
+    {
+        let policy = NegativeDenyPromotionPolicy::strict_default();
+        let head = hex64('a');
+        let receipt_digest = hex64('7');
+        let gate_file = "crates/kiln-fleet-core/src/rising_tide_gate.rs".to_string();
+
+        // 1. Passing production-entrypoint negative DENY receipt is eligible and binds digest.
+        let valid_receipt = SecurityGateNegativeDenyReceiptV1 {
+            schema: NEGATIVE_DENY_RECEIPT_SCHEMA_V1.to_string(),
+            receipt_blake3: receipt_digest.clone(),
+            head_sha: head.clone(),
+            evidence: vec![NegativeDenyTestEvidenceV1 {
+                gate_path: gate_file.clone(),
+                test_name: "http_canary_plan_denies_synthetic_substitution".to_string(),
+                entrypoint_kind: SecurityGateEntrypointKind::HttpRouter,
+                entrypoint_symbol: "POST /v1/fleet/canary-plan".to_string(),
+                adversarial_input_summary: "loopback_unit receipt submitted for cross_host_live policy"
+                    .to_string(),
+                observed_verdict: ObservedGateVerdict::Deny,
+                passed: true,
+            }],
+        };
+        let ok = evaluate_security_gate_negative_deny_promotion(
+            &policy,
+            &head,
+            core::slice::from_ref(&gate_file),
+            &[valid_receipt],
+        );
+        assert!(ok.eligible, "expected eligible verdict, got {:?}", ok.denials);
+        assert_eq!(ok.bound_receipt_digests, vec![receipt_digest.clone()]);
+        assert!(is_canonical_blake3_hex(&ok.promotion_digest));
+
+        // 2. Helper-only unit test MUST be rejected fail-closed.
+        let helper_only = SecurityGateNegativeDenyReceiptV1 {
+            schema: NEGATIVE_DENY_RECEIPT_SCHEMA_V1.to_string(),
+            receipt_blake3: receipt_digest.clone(),
+            head_sha: head.clone(),
+            evidence: vec![NegativeDenyTestEvidenceV1 {
+                gate_path: gate_file.clone(),
+                test_name: "helper_unit_check".to_string(),
+                entrypoint_kind: SecurityGateEntrypointKind::HelperUnitOnly,
+                entrypoint_symbol: "validate_policy".to_string(),
+                adversarial_input_summary: "empty required_classes".to_string(),
+                observed_verdict: ObservedGateVerdict::Deny,
+                passed: true,
+            }],
+        };
+        let helper_verdict = evaluate_security_gate_negative_deny_promotion(
+            &policy,
+            &head,
+            core::slice::from_ref(&gate_file),
+            &[helper_only],
+        );
+        assert!(!helper_verdict.eligible);
+        assert!(helper_verdict.denials.iter().any(|d| matches!(
+            d,
+            NegativeDenyPromotionDenial::HelperOnlyTestRejected { test_name, .. }
+                if test_name == "helper_unit_check"
+        )));
+
+        // 3. Positive-only ALLOW test MUST be rejected fail-closed.
+        let positive_only = SecurityGateNegativeDenyReceiptV1 {
+            schema: NEGATIVE_DENY_RECEIPT_SCHEMA_V1.to_string(),
+            receipt_blake3: receipt_digest,
+            head_sha: head.clone(),
+            evidence: vec![NegativeDenyTestEvidenceV1 {
+                gate_path: gate_file.clone(),
+                test_name: "happy_path_only".to_string(),
+                entrypoint_kind: SecurityGateEntrypointKind::HttpRouter,
+                entrypoint_symbol: "POST /v1/fleet/canary-plan".to_string(),
+                adversarial_input_summary: "none".to_string(),
+                observed_verdict: ObservedGateVerdict::Allow,
+                passed: true,
+            }],
+        };
+        let pos_verdict = evaluate_security_gate_negative_deny_promotion(
+            &policy,
+            &head,
+            core::slice::from_ref(&gate_file),
+            &[positive_only],
+        );
+        assert!(!pos_verdict.eligible);
+        assert!(pos_verdict.denials.iter().any(|d| matches!(
+            d,
+            NegativeDenyPromotionDenial::PositiveOnlyTestRejected { test_name, .. }
+                if test_name == "happy_path_only"
+        )));
+
+        // 4. Missing receipt completely MUST be rejected fail-closed.
+        let missing = evaluate_security_gate_negative_deny_promotion(
+            &policy,
+            &head,
+            core::slice::from_ref(&gate_file),
+            &[],
+        );
+        assert!(!missing.eligible);
+        assert!(missing.denials.iter().any(|d| matches!(
+            d,
+            NegativeDenyPromotionDenial::MissingNegativeDenyReceipt { gate_path }
+                if gate_path == &gate_file
         )));
     }
 }

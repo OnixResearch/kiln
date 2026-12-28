@@ -138,7 +138,28 @@ kiln_forge_shell::define_forge_profile_support!(
 );
 
 fn valid_queue_config(queue: &ImplementationQueueConfig) -> bool {
+    let bytes = queue.path.as_os_str().as_encoded_bytes();
+    let safe_utf8_chars = queue.path.to_str().is_none_or(|s| {
+        !s.contains('\\')
+            && !s.chars().any(|ch| {
+                ch == '\0'
+                    || ch.is_control()
+                    || ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        '\u{00AD}'
+                            | '\u{180E}'
+                            | '\u{200B}'..='\u{200F}'
+                            | '\u{202A}'..='\u{202E}'
+                            | '\u{2060}'..='\u{206F}'
+                            | '\u{FEFF}'
+                    )
+            })
+    });
     queue.path.is_absolute()
+        && queue.path.file_name().is_some()
+        && !bytes.contains(&0)
+        && safe_utf8_chars
         && !queue.path.components().any(|part| {
             matches!(
                 part,

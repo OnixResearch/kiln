@@ -1,0 +1,18 @@
+{
+  "schema": "onix.octet-anti-theater-allowlist.v1",
+  "repo": "OnixResearch/kiln",
+  "zero_new_suppression": true,
+  "max_allowlist_entries": 4,
+  "audited_capability_allowlist": [
+    "crates/kiln-workspace-branchfs/src/bounded_tree_cap.rs",
+    "crates/onix-fleet-wire-core/",
+    "vendor/cap-root/",
+    "vendor/bounded-exec/"
+  ],
+  "required_zero_ceiling_quality_ratchet_scopes": [
+    "onix_fleet_wire_core_capabilities",
+    "kiln_workspace_branchfs_bounded_tree_cap",
+    "kiln_fleet_core_mantle_exec",
+    "kiln_fleet_core_rising_tide_gate"
+  ]
+}
