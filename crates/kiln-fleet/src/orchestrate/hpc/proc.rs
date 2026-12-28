@@ -44,6 +44,23 @@ pub trait SlurmCommandRunner: std::fmt::Debug + Send + Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BoundedSlurmRunner;
 
+fn resolve_slurm_cwd(current_dir: &std::path::Path) -> std::path::PathBuf {
+    if current_dir.as_os_str().is_empty() {
+        return std::path::PathBuf::from("/");
+    }
+    if current_dir.is_absolute() {
+        return if current_dir.is_dir() {
+            current_dir.to_path_buf()
+        } else {
+            std::path::PathBuf::from("/")
+        };
+    }
+    std::fs::canonicalize(current_dir)
+        .ok()
+        .filter(|path| path.is_absolute() && path.is_dir())
+        .unwrap_or_else(|| std::path::PathBuf::from("/"))
+}
+
 impl SlurmCommandRunner for BoundedSlurmRunner {
     fn run(
         &self,
@@ -52,14 +69,10 @@ impl SlurmCommandRunner for BoundedSlurmRunner {
         current_dir: &std::path::Path,
         stdin: Option<&[u8]>,
     ) -> Result<SlurmCommandOutput, String> {
-        let cwd = if current_dir.is_dir() {
-            current_dir
-        } else {
-            std::path::Path::new("/")
-        };
+        let cwd = resolve_slurm_cwd(current_dir);
         let mut child = crate::exec::Child::new(
             program,
-            cwd,
+            &cwd,
             super::fault::SLURM_COMMAND_TIMEOUT_MS,
             super::fault::SLURM_MAX_OUTPUT_BYTES,
         )
@@ -135,5 +148,28 @@ impl TrackedSlurmJob {
             exit_code: None,
             reason: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_slurm_cwd;
+
+    #[test]
+    fn resolve_slurm_cwd_always_returns_absolute_directory() {
+        assert_eq!(
+            resolve_slurm_cwd(std::path::Path::new("")),
+            std::path::PathBuf::from("/")
+        );
+        assert_eq!(
+            resolve_slurm_cwd(std::path::Path::new("nonexistent-slurm-relative-dir-xyz")),
+            std::path::PathBuf::from("/")
+        );
+        let dot = resolve_slurm_cwd(std::path::Path::new("."));
+        assert!(
+            dot.is_absolute() && dot.is_dir(),
+            "expected absolute dir for `.`, got {}",
+            dot.display()
+        );
     }
 }

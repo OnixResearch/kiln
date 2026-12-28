@@ -1134,7 +1134,10 @@ fn hash_preserves_v2_tag_and_json<T: serde::Serialize>(type_tag: &str, value: &T
         h.update(&len.to_be_bytes());
         h.update(bytes);
     };
-    push_len_bytes(&mut hasher, KAMACITE_PRESERVES_IDENTITY_SCHEME_V2.as_bytes());
+    push_len_bytes(
+        &mut hasher,
+        KAMACITE_PRESERVES_IDENTITY_SCHEME_V2.as_bytes(),
+    );
     push_len_bytes(&mut hasher, type_tag.as_bytes());
     let encoded = serde_json::to_vec(value).unwrap_or_default();
     push_len_bytes(&mut hasher, &encoded);
@@ -1919,7 +1922,7 @@ mod tests {
     }
 
     #[test]
-    fn flake_replay_v1_canonical_schema_fields_are_frozen() {
+    fn flake_replay_v1_canonical_schema_fields_are_frozen() -> Result<(), String> {
         use alloc::collections::BTreeSet;
         assert_eq!(FLAKE_REPLAY_SCHEMA_V1, "mantle.flake-replay.v1");
 
@@ -1933,12 +1936,14 @@ mod tests {
                 "attempts": 1
             }}"#
         );
-        let minimal = extract_flake_replay_record(&minimal_json)
-            .expect("canonical minimal mantle.flake-replay.v1 must validate");
-        let minimal_val = serde_json::to_value(&minimal).expect("serialize minimal record");
+        let minimal = extract_flake_replay_record(&minimal_json).map_err(|err| {
+            alloc::format!("canonical minimal mantle.flake-replay.v1 must validate: {err}")
+        })?;
+        let minimal_val = serde_json::to_value(&minimal)
+            .map_err(|err| alloc::format!("serialize minimal record: {err}"))?;
         let minimal_keys: BTreeSet<&str> = minimal_val
             .as_object()
-            .expect("serialized record must be JSON object")
+            .ok_or_else(|| String::from("serialized record must be JSON object"))?
             .keys()
             .map(String::as_str)
             .collect();
@@ -1971,12 +1976,14 @@ mod tests {
                 "failure_summary": "transient socket timeout on attempt 1"
             }}"#
         );
-        let full = extract_flake_replay_record(&full_json)
-            .expect("canonical full mantle.flake-replay.v1 must validate");
-        let full_val = serde_json::to_value(&full).expect("serialize full record");
+        let full = extract_flake_replay_record(&full_json).map_err(|err| {
+            alloc::format!("canonical full mantle.flake-replay.v1 must validate: {err}")
+        })?;
+        let full_val = serde_json::to_value(&full)
+            .map_err(|err| alloc::format!("serialize full record: {err}"))?;
         let full_keys: BTreeSet<&str> = full_val
             .as_object()
-            .expect("serialized record must be JSON object")
+            .ok_or_else(|| String::from("serialized record must be JSON object"))?
             .keys()
             .map(String::as_str)
             .collect();
@@ -2013,6 +2020,7 @@ mod tests {
             extract_flake_replay_record(&with_foreign_field),
             Err(MantleExecError::InvalidFlakeReplay { .. })
         ));
+        Ok(())
     }
 
     #[test]
@@ -2044,7 +2052,9 @@ mod tests {
         let facts_a = MantleHostFacts {
             rust_cache_socket_present: true,
             rust_cache_socket_path: Some(String::from("/run/mantle-rust-cache/daemon.sock")),
-            rustc_wrapper_path: Some(String::from("/nix/store/abc-mantle/bin/mantle-rustc-wrapper")),
+            rustc_wrapper_path: Some(String::from(
+                "/nix/store/abc-mantle/bin/mantle-rustc-wrapper",
+            )),
             state_dir: Some(String::from("/var/lib/mantle")),
             cas_peers_path: None,
             store_prefix: Some(String::from("/nix/store")),

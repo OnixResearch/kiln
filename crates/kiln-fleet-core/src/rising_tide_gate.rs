@@ -73,7 +73,10 @@ fn hash_preserves_v2_tag_and_json<T: serde::Serialize>(type_tag: &str, value: &T
         h.update(&len.to_be_bytes());
         h.update(bytes);
     };
-    push_len_bytes(&mut hasher, KAMACITE_PRESERVES_IDENTITY_SCHEME_V2.as_bytes());
+    push_len_bytes(
+        &mut hasher,
+        KAMACITE_PRESERVES_IDENTITY_SCHEME_V2.as_bytes(),
+    );
     push_len_bytes(&mut hasher, type_tag.as_bytes());
     let encoded = serde_json::to_vec(value).unwrap_or_default();
     push_len_bytes(&mut hasher, &encoded);
@@ -908,10 +911,12 @@ mod tests {
             ReceiptVerdict::Pass.canonical_preserves_v2_blake3(),
             ReceiptVerdict::Fail.canonical_preserves_v2_blake3()
         );
-        assert!(kiln_types::Blake3Hex::new(&policy.canonical_preserves_v2_blake3()).is_ok());
+        assert!(kiln_types::Blake3Hex::new(policy.canonical_preserves_v2_blake3()).is_ok());
         assert!(
-            kiln_types::Blake3Hex::new(&RisingTideGateDecision::Allow.canonical_preserves_v2_blake3())
-                .is_ok()
+            kiln_types::Blake3Hex::new(
+                RisingTideGateDecision::Allow.canonical_preserves_v2_blake3()
+            )
+            .is_ok()
         );
     }
 }

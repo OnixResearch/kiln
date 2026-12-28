@@ -44,26 +44,48 @@ pub(super) fn resolve_deploy_binary() -> std::path::PathBuf {
     std::path::PathBuf::from(DEFAULT_ONIX_DEPLOY_PATH)
 }
 
+fn normalize_absolute_dir(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    if path.is_absolute() {
+        return Some(path.to_path_buf());
+    }
+    std::fs::canonicalize(path)
+        .ok()
+        .filter(|resolved| resolved.is_absolute() && resolved.is_dir())
+}
+
 pub(super) fn resolve_deploy_working_dir(service: &crate::api::Service) -> std::path::PathBuf {
     if let Ok(record) = service.projects.get("onixcomputer/onix-core")
-        && let Some(checkout) = record.checkout
+        && let Some(checkout) = record.checkout.as_deref().and_then(normalize_absolute_dir)
     {
         return checkout;
     }
-    if let Some(root) = service.config.cairn_roots.get("onixcomputer/onix-core") {
-        return root.clone();
+    if let Some(root) = service
+        .config
+        .cairn_roots
+        .get("onixcomputer/onix-core")
+        .and_then(|path| normalize_absolute_dir(path))
+    {
+        return root;
     }
-    if let Some(root) = service.config.repository_scan_roots.first() {
-        return root.clone();
+    if let Some(root) = service
+        .config
+        .repository_scan_roots
+        .first()
+        .and_then(|path| normalize_absolute_dir(path))
+    {
+        return root;
     }
     if let Some(parent) = service
         .config
         .implementer
         .database
         .parent()
-        .filter(|path| !path.as_os_str().is_empty())
+        .and_then(normalize_absolute_dir)
     {
-        return parent.to_path_buf();
+        return parent;
     }
     std::path::PathBuf::from("/")
 }

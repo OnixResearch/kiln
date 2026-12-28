@@ -134,6 +134,28 @@ impl SubprocessDeployDriver {
             "reconcile_driver_limit: max_output_bytes exceeds platform usize".to_owned()
         })
     }
+
+    fn resolved_working_dir(&self) -> Result<std::path::PathBuf, String> {
+        if self.working_dir.as_os_str().is_empty() {
+            return Err("reconcile_driver_cwd: working_dir must not be empty".to_owned());
+        }
+        if self.working_dir.is_absolute() {
+            return Ok(self.working_dir.clone());
+        }
+        let resolved = std::fs::canonicalize(&self.working_dir).map_err(|err| {
+            format!(
+                "reconcile_driver_cwd: cannot resolve working_dir `{}`: {err}",
+                self.working_dir.display()
+            )
+        })?;
+        if !resolved.is_dir() {
+            return Err(format!(
+                "reconcile_driver_cwd: working_dir `{}` is not a directory",
+                resolved.display()
+            ));
+        }
+        Ok(resolved)
+    }
 }
 
 impl super::port::DeployDriver for SubprocessDeployDriver {
@@ -154,9 +176,10 @@ impl super::port::DeployDriver for SubprocessDeployDriver {
             super::port::validate_driver_arg("claim_id", id)?;
         }
         let max_output_bytes = self.max_output_limit()?;
+        let working_dir = self.resolved_working_dir()?;
         let mut child = crate::exec::Child::new(
             &self.deploy_binary,
-            &self.working_dir,
+            &working_dir,
             self.timeout_ms,
             max_output_bytes,
         )
@@ -177,8 +200,9 @@ impl super::port::DeployDriver for SubprocessDeployDriver {
             );
         };
         let max_output_bytes = self.max_output_limit()?;
+        let working_dir = self.resolved_working_dir()?;
         let mut child =
-            crate::exec::Child::new(binary, &self.working_dir, self.timeout_ms, max_output_bytes)
+            crate::exec::Child::new(binary, &working_dir, self.timeout_ms, max_output_bytes)
                 .arg(key)
                 .arg(kind);
         for (name, value) in &self.environment {

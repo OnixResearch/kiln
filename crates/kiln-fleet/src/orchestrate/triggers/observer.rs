@@ -79,6 +79,31 @@ impl RefObserver for GitRefObserver {
     }
 }
 
+/// Resolve `cwd` to a non-empty absolute directory path before invoking
+/// `bounded_exec`, so relative or empty working directories never fail inside
+/// `bounded_exec` with `"working directory is not absolute"`.
+fn resolve_absolute_cwd(cwd: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    if cwd.as_os_str().is_empty() {
+        return Err("working directory must not be empty".to_owned());
+    }
+    if cwd.is_absolute() {
+        return Ok(cwd.to_path_buf());
+    }
+    let resolved = std::fs::canonicalize(cwd).map_err(|err| {
+        format!(
+            "cannot resolve working directory `{}`: {err}",
+            cwd.display()
+        )
+    })?;
+    if !resolved.is_dir() {
+        return Err(format!(
+            "working directory `{}` is not a directory",
+            resolved.display()
+        ));
+    }
+    Ok(resolved)
+}
+
 /// Run `child` like [`crate::exec::Child::run`], but tear its process group
 /// down as soon as `cancel` is raised instead of waiting for the deadline.
 fn run_cancellable(
@@ -89,6 +114,8 @@ fn run_cancellable(
         || "child".to_owned(),
         |name| name.to_string_lossy().into_owned(),
     );
+    let current_dir = resolve_absolute_cwd(&child.current_dir)
+        .map_err(|err| format!("{name} could not run: {err}"))?;
     let max_output_bytes = child
         .max_output_bytes
         .and_then(|limit| usize::try_from(limit).ok())
@@ -99,7 +126,7 @@ fn run_cancellable(
         command: bounded_exec::CommandSpec {
             program: child.program,
             args: child.args,
-            current_dir: child.current_dir,
+            current_dir,
             environment_mode: bounded_exec::EnvironmentMode::Clear,
             environment: child.environment,
             input: bounded_exec::Input::Null,
@@ -266,7 +293,9 @@ pub async fn run_poller(
 
 #[cfg(test)]
 mod tests {
-    use super::{GitRefObserver, RefObserver, parse_ls_remote};
+    use super::{
+        GitRefObserver, RefObserver, parse_ls_remote, resolve_absolute_cwd, run_cancellable,
+    };
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -290,7 +319,8 @@ mod tests {
     #[test]
     fn ls_remote_child_runs_in_root_cwd_to_avoid_transient_cwd_errors() {
         let observer = GitRefObserver::new(std::path::PathBuf::from("git"));
-        let child = observer.build_ls_remote_child("https://example.invalid/repo.git", "refs/heads/main");
+        let child =
+            observer.build_ls_remote_child("https://example.invalid/repo.git", "refs/heads/main");
         assert_eq!(child.current_dir, std::path::PathBuf::from("/"));
         assert_eq!(
             child.args,
@@ -302,8 +332,7 @@ mod tests {
         );
         assert!(
             child.environment.iter().any(|(k, v)| {
-                k == std::ffi::OsStr::new("GIT_TERMINAL_PROMPT")
-                    && v == std::ffi::OsStr::new("0")
+                k == std::ffi::OsStr::new("GIT_TERMINAL_PROMPT") && v == std::ffi::OsStr::new("0")
             }),
             "expected GIT_TERMINAL_PROMPT=0 in {:?}",
             child.environment
@@ -356,11 +385,80 @@ mod tests {
             let cancel = std::sync::atomic::AtomicBool::new(false);
             let observed = observer.observe(&root.to_string_lossy(), "refs/heads/main", &cancel)?;
             assert_eq!(observed, Some(head));
-            let missing = observer.observe(&root.to_string_lossy(), "refs/heads/missing", &cancel)?;
+            let missing =
+                observer.observe(&root.to_string_lossy(), "refs/heads/missing", &cancel)?;
             assert_eq!(missing, None);
             Ok(())
         })();
         let _ = std::fs::remove_dir_all(&root);
         res
+    }
+
+    #[test]
+    fn run_cancellable_resolves_relative_cwd_and_fails_closed_on_empty_or_missing_cwd()
+    -> Result<(), String> {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+
+        // 1. Empty cwd fails closed before invoking bounded-exec (never "working directory is not absolute").
+        let empty_err = resolve_absolute_cwd(std::path::Path::new(""))
+            .err()
+            .ok_or_else(|| "expected empty cwd to fail closed".to_owned())?;
+        assert!(
+            empty_err.contains("must not be empty")
+                && !empty_err.contains("working directory is not absolute"),
+            "unexpected empty cwd error: {empty_err}"
+        );
+        let empty_child = crate::exec::Child::new(
+            std::path::Path::new("git"),
+            std::path::Path::new(""),
+            super::LS_REMOTE_TIMEOUT_MS,
+            super::LS_REMOTE_MAX_OUTPUT_BYTES,
+        );
+        let empty_run_err = run_cancellable(empty_child, &cancel)
+            .err()
+            .ok_or_else(|| "expected run_cancellable with empty cwd to fail closed".to_owned())?;
+        assert!(
+            !empty_run_err.contains("working directory is not absolute"),
+            "empty cwd must fail closed cleanly, got: {empty_run_err}"
+        );
+
+        // 2. Non-existent relative cwd fails closed cleanly before bounded-exec.
+        let missing_rel = std::path::Path::new("definitely-missing-kiln-relative-cwd-987654");
+        let missing_err = resolve_absolute_cwd(missing_rel)
+            .err()
+            .ok_or_else(|| "expected missing relative cwd to fail closed".to_owned())?;
+        assert!(
+            missing_err.contains("cannot resolve working directory")
+                && !missing_err.contains("working directory is not absolute"),
+            "unexpected missing relative cwd error: {missing_err}"
+        );
+
+        // 3. Relative "." resolves to an absolute existing directory and runs cleanly without
+        //    hitting bounded-exec's "working directory is not absolute" error.
+        let resolved_dot = resolve_absolute_cwd(std::path::Path::new("."))?;
+        assert!(
+            resolved_dot.is_absolute() && resolved_dot.is_dir(),
+            "expected `.` to resolve to an absolute directory, got {}",
+            resolved_dot.display()
+        );
+        let git_bin = std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+            .map(|dir| dir.join("git"))
+            .find(|candidate| candidate.is_file())
+            .ok_or_else(|| "git executable not found on PATH".to_owned())?;
+        let dot_child = crate::exec::Child::new(
+            &git_bin,
+            std::path::Path::new("."),
+            super::LS_REMOTE_TIMEOUT_MS,
+            super::LS_REMOTE_MAX_OUTPUT_BYTES,
+        )
+        .arg("--version");
+        let finished = run_cancellable(dot_child, &cancel)?;
+        assert!(
+            finished.succeeded(),
+            "expected git --version with relative `.` cwd to succeed"
+        );
+        Ok(())
     }
 }
