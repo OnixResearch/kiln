@@ -10,7 +10,7 @@ let MaxTextBytes = 4096 in
 let Exact = fun expected => std.contract.from_predicate (fun value => value == expected) in
 let Name =
   std.contract.from_predicate (fun value =>
-    std.is_string value && std.string.is_match "^[a-z][a-z0-9-]{0,63}$" value
+    std.is_string value && std.string.is_match "^[a-z][a-z0-9-]{0,47}$" value
   )
 in
 let Path =

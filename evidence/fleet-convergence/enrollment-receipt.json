@@ -1,0 +1,155 @@
+{
+  "schema": "kiln.fleet-convergence-enrollment-receipt.v1",
+  "verdict": "PASS",
+  "change_id": "gate-merge-train-with-vein-octet-kamacite-and-fix-cairn-drift",
+  "upstream_workflow": {
+    "repository": "onixresearch/vein",
+    "path": "workflows/fleet-convergence.ncl",
+    "commit": "63e4a9008b6b2ad82050c88a89796ecb95ef5be5",
+    "blake3": "90488d1cfec4d51fd50c24f976b870cb634014fb5b7115a61802f5beb801a256"
+  },
+  "enrolled_workflow": {
+    "name": "vein-fleet-convergence",
+    "path": "workflows/vein-fleet-convergence.ncl",
+    "blake3": "73855b343a68673e45cf6e4fe8b8a21caff12310bc3b414c8db88e936f3245c5",
+    "lattice_workflow_revision": "682ac58f2e5dc960f9746028db9ed2da7124cfa3600ffa9e4c1ba08c5dd30ca9",
+    "stages": [
+      "vein-drift-fix",
+      "vein-consolidate",
+      "compiler-lab-batch-audit",
+      "kamacite-evidence-chain",
+      "octet-pr-gate",
+      "mneme-publish"
+    ],
+    "schedule_trigger_id": "vein-fleet-convergence-6h",
+    "schedule_interval_secs": 21600,
+    "overlap_policy": "forbid",
+    "nickel_typecheck": "PASS",
+    "nickel_export": "PASS",
+    "lattice_import_check": "PASS",
+    "zero_posix_ratchet": "PASS"
+  },
+  "enrollment_manifest": {
+    "path": "config/vein-fleet-convergence-enrollment.ncl",
+    "blake3": "668b91740caff9a4326755034da05b05ac1668325fafcbc8b1a52840747e268e",
+    "contract_path": "config/vein-fleet-convergence-enrollment-contracts.ncl",
+    "contract_blake3": "f06b403e2ecb348b527dce82441998caa8b9691a7659d16a045e85c0d449bd44",
+    "nickel_typecheck": "PASS",
+    "nickel_export": "PASS"
+  },
+  "enrolled_repository_count": 14,
+  "enrolled_repositories": [
+    {
+      "slug": "brittonr/aspen",
+      "canonical_remote": "https://github.com/brittonr/aspen",
+      "enrolled": true,
+      "verified": true,
+      "workflow_pin": "73855b343a68673e45cf6e4fe8b8a21caff12310bc3b414c8db88e936f3245c5"
+    },
+    {
+      "slug": "brittonr/kiln-fleet-sandbox",
+      "canonical_remote": "https://github.com/brittonr/kiln-fleet-sandbox",
+      "enrolled": true,
+      "verified": true,
+      "workflow_pin": "73855b343a68673e45cf6e4fe8b8a21caff12310bc3b414c8db88e936f3245c5"
+    },
+    {
+      "slug": "onixcomputer/onix-core",
+      "canonical_remote": "https://github.com/onixcomputer/onix-core",
+      "enrolled": true,
+      "verified": true,
+      "workflow_pin": "73855b343a68673e45cf6e4fe8b8a21caff12310bc3b414c8db88e936f3245c5"
+    },
+    {
+      "slug": "onixcomputer/onix-modules",
+      "canonical_remote": "https://github.com/onixcomputer/onix-modules",
+      "enrolled": true,
+      "verified": true,
+      "workflow_pin": "73855b343a68673e45cf6e4fe8b8a21caff12310bc3b414c8db88e936f3245c5"
+    },
+    {
+      "slug": "onixresearch/bounded-exec",
+      "canonical_remote": "https://github.com/onixresearch/bounded-exec",
+      "enrolled": true,
+      "verified": true,
+      "workflow_pin": "73855b343a68673e45cf6e4fe8b8a21caff12310bc3b414c8db88e936f3245c5"
+    },
+    {
+      "slug": "onixresearch/cairn",
+      "canonical_remote": "https://github.com/onixresearch/cairn",
+      "enrolled": true,
+      "verified": true,
+      "workflow_pin": "73855b343a68673e45cf6e4fe8b8a21caff12310bc3b414c8db88e936f3245c5"
+    },
+    {
+      "slug": "onixresearch/kiln",
+      "canonical_remote": "https://github.com/onixresearch/kiln",
+      "enrolled": true,
+      "verified": true,
+      "workflow_pin": "73855b343a68673e45cf6e4fe8b8a21caff12310bc3b414c8db88e936f3245c5"
+    },
+    {
+      "slug": "onixresearch/lattice",
+      "canonical_remote": "https://github.com/onixresearch/lattice",
+      "enrolled": true,
+      "verified": true,
+      "workflow_pin": "73855b343a68673e45cf6e4fe8b8a21caff12310bc3b414c8db88e936f3245c5"
+    },
+    {
+      "slug": "onixresearch/mantle",
+      "canonical_remote": "https://github.com/onixresearch/mantle",
+      "enrolled": true,
+      "verified": true,
+      "workflow_pin": "73855b343a68673e45cf6e4fe8b8a21caff12310bc3b414c8db88e936f3245c5"
+    },
+    {
+      "slug": "onixresearch/mneme",
+      "canonical_remote": "https://github.com/onixresearch/mneme",
+      "enrolled": true,
+      "verified": true,
+      "workflow_pin": "73855b343a68673e45cf6e4fe8b8a21caff12310bc3b414c8db88e936f3245c5"
+    },
+    {
+      "slug": "onixresearch/noble-lang",
+      "canonical_remote": "https://github.com/onixresearch/noble-lang",
+      "enrolled": true,
+      "verified": true,
+      "workflow_pin": "73855b343a68673e45cf6e4fe8b8a21caff12310bc3b414c8db88e936f3245c5"
+    },
+    {
+      "slug": "onixresearch/octet",
+      "canonical_remote": "https://github.com/onixresearch/octet",
+      "enrolled": true,
+      "verified": true,
+      "workflow_pin": "73855b343a68673e45cf6e4fe8b8a21caff12310bc3b414c8db88e936f3245c5"
+    },
+    {
+      "slug": "onixresearch/onix-artifact",
+      "canonical_remote": "https://github.com/onixresearch/onix-artifact",
+      "enrolled": true,
+      "verified": true,
+      "workflow_pin": "73855b343a68673e45cf6e4fe8b8a21caff12310bc3b414c8db88e936f3245c5"
+    },
+    {
+      "slug": "onixresearch/valence",
+      "canonical_remote": "https://github.com/onixresearch/valence",
+      "enrolled": true,
+      "verified": true,
+      "workflow_pin": "73855b343a68673e45cf6e4fe8b8a21caff12310bc3b414c8db88e936f3245c5"
+    }
+  ],
+  "cairn_validation": {
+    "change_id": "gate-merge-train-with-vein-octet-kamacite-and-fix-cairn-drift",
+    "findings": 0
+  },
+  "requirements_verified": [
+    "kiln.merge_train.vein_gate",
+    "kiln.merge_train.vein_gate.weaker_drift",
+    "kiln.merge_train.vein_gate.proof_cert_receipt",
+    "kiln.merge_train.fleet_convergence",
+    "kiln.merge_train.fleet_convergence.enrollment"
+  ],
+  "non_claims": [
+    "Local enrollment verification proves workflow contract validity, cryptographic BLAKE3 pinning, zero-POSIX compliance, and exact 14-repository coverage in Kiln; it does not prove remote scheduler execution or external repository push/merge status."
+  ]
+}
