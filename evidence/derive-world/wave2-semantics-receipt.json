@@ -1,0 +1,66 @@
+{
+  "schema": "derive-world.wave-pass-receipt.v1",
+  "wave": 2,
+  "verdict": "PASS",
+  "change_ids": [
+    "derive-world-aspen-policy-rebase",
+    "derive-world-egglog-commutative-commits",
+    "derive-world-mneme-functional-vaults"
+  ],
+  "workflow": {
+    "path": "workflows/derive-world-wave2-semantics.ncl",
+    "blake3": "c7c11f4ded2e0788c6129fc150ba457ae0f62d01f7f3a94bb875633ae20e2c31",
+    "nickel_typecheck": "PASS",
+    "nickel_export": "PASS"
+  },
+  "cairn_validation": {
+    "change_show": "PASS",
+    "cairn_validate_findings": 0
+  },
+  "execution_mode": "offline_local_worktree",
+  "arms": {
+    "aspen_policy_rebase": {
+      "crates": {
+        "kiln-adapter-basalt": { "passed": 27, "failed": 0, "ignored": 0 },
+        "kiln-adapter-aspen": { "passed": 54, "failed": 0, "ignored": 0 }
+      },
+      "verdict": "PASS"
+    },
+    "egglog_commutative_commits": {
+      "crates": {
+        "kiln-adapter-egglog": { "passed": 15, "failed": 0, "ignored": 0 }
+      },
+      "verdict": "PASS"
+    },
+    "mneme_functional_vaults": {
+      "crates": {
+        "kiln-adapter-animus": { "passed": 11, "failed": 0, "ignored": 0 }
+      },
+      "verdict": "PASS"
+    }
+  },
+  "totals": {
+    "passed": 107,
+    "failed": 0,
+    "ignored": 0
+  },
+  "new_fail_closed_tests": [
+    "crates/kiln-adapter-basalt/tests/policy_rebase_negative_fixtures.rs",
+    "crates/kiln-adapter-egglog/tests/commutative_commit_negative_fixtures.rs",
+    "crates/kiln-adapter-animus/tests/mneme_functional_vaults_parity.rs"
+  ],
+  "requirements_verified": [
+    "derive.aspen.trace_drv",
+    "derive.aspen.policy_rebase",
+    "derive.aspen.fail_closed",
+    "derive.aspen.early_cutoff",
+    "derive.egglog.recipe",
+    "derive.egglog.budget_fail_closed",
+    "derive.egglog.commutativity",
+    "derive.egglog.compiler_repro",
+    "derive.mneme.vault_drv",
+    "derive.mneme.early_cutoff",
+    "derive.mneme.counterfactual_rebase",
+    "derive.mneme.oracle_parity"
+  ]
+}

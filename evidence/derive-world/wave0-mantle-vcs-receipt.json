@@ -1,0 +1,54 @@
+{
+  "schema": "derive-world.wave-pass-receipt.v1",
+  "wave": 0,
+  "verdict": "PASS",
+  "change_id": "derive-world-mantle-vcs-core",
+  "workflow": {
+    "path": "workflows/derive-world-wave0-mantle-vcs.ncl",
+    "blake3": "e9a13d9b1c407d5fce54a2315ab3d3df095eb01a4ec8322852a45bfb778a88ce",
+    "nickel_typecheck": "PASS",
+    "nickel_export": "PASS"
+  },
+  "cairn_validation": {
+    "change_show": "PASS",
+    "cairn_validate_findings": 0
+  },
+  "execution_mode": "offline_local_worktree",
+  "arms": {
+    "kiln_vcs_adapters": {
+      "command": "cargo test --locked -p kiln-adapter-mantle -p kiln-adapter-jj -p kiln-adapter-pijul",
+      "verdict": "PASS",
+      "crates": {
+        "kiln-adapter-mantle": { "passed": 102, "failed": 0, "ignored": 2 },
+        "kiln-adapter-jj": { "passed": 15, "failed": 0, "ignored": 0 },
+        "kiln-adapter-pijul": { "passed": 18, "failed": 0, "ignored": 0 }
+      }
+    },
+    "iroh_cas_branchfs": {
+      "command": "cargo test --locked -p kiln-adapter-iroh -p kiln-workspace-branchfs",
+      "verdict": "PASS",
+      "crates": {
+        "kiln-adapter-iroh": { "passed": 71, "failed": 0, "ignored": 0 },
+        "kiln-workspace-branchfs": { "passed": 19, "failed": 0, "ignored": 0 }
+      }
+    }
+  },
+  "totals": {
+    "passed": 225,
+    "failed": 0,
+    "ignored": 2
+  },
+  "requirements_verified": [
+    "derive.vcs.schema",
+    "derive.vcs.sandbox",
+    "derive.vcs.rebase_replay",
+    "derive.vcs.early_cutoff",
+    "derive.vcs.pijul_residual",
+    "derive.vcs.fod",
+    "derive.vcs.verify",
+    "derive.vcs.iroh_cache"
+  ],
+  "non_claims": [
+    "Local offline worktree execution verifies Kiln VCS/CAS crates and Nickel workflow contracts; remote peer network sync and external upstream repo runs are outside this worktree receipt."
+  ]
+}

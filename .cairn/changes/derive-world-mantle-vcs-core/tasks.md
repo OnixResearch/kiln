@@ -13,4 +13,4 @@
 ## Phase 3: Negative Fault Tests & Wave 0 Gate
 
 - [x] [serial] Add negative conformance tests verifying tampered `tree_id` receipts, undeclared network/ambient filesystem access, and unpinned FOD outputs fail closed. r[derive.vcs.sandbox] r[derive.vcs.verify] r[derive.vcs.fod]
-- [ ] [serial] Run `workflows/derive-world-wave0-mantle-vcs.ncl` and record Wave 0 pass receipt. r[derive.vcs.schema] r[derive.vcs.rebase_replay]
+- [x] [serial] Run `workflows/derive-world-wave0-mantle-vcs.ncl` and record Wave 0 pass receipt (`nickel typecheck` + `nickel export` PASS, `cairn change show` + `cairn validate` 0 findings, `cargo test --locked -p kiln-adapter-mantle -p kiln-adapter-jj -p kiln-adapter-pijul -p kiln-adapter-iroh -p kiln-workspace-branchfs` 225 passed / 0 failed; receipt recorded at `evidence/derive-world/wave0-mantle-vcs-receipt.json`). r[derive.vcs.schema] r[derive.vcs.rebase_replay]

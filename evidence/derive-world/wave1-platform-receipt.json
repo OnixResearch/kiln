@@ -1,0 +1,78 @@
+{
+  "schema": "derive-world.wave-pass-receipt.v1",
+  "wave": 1,
+  "verdict": "PASS",
+  "change_ids": [
+    "derive-world-cairn-recipe-verify",
+    "derive-world-kiln-replay-train",
+    "derive-world-onixos-intent-recipes"
+  ],
+  "workflow": {
+    "path": "workflows/derive-world-wave1-platform.ncl",
+    "blake3": "9c1899e015737a2235aea8ea833823eafb8205be6eb25ab5b10f68a56abb495d",
+    "nickel_typecheck": "PASS",
+    "nickel_export": "PASS"
+  },
+  "cairn_validation": {
+    "change_show": "PASS",
+    "cairn_validate_findings": 0
+  },
+  "execution_mode": "offline_local_worktree",
+  "arms": {
+    "replay_train": {
+      "crates": {
+        "kiln-ci-core": { "passed": 298, "failed": 0, "ignored": 0 },
+        "kiln-implementer": { "passed": 105, "failed": 0, "ignored": 7 },
+        "kiln-conformance::replay_train_wave1": { "passed": 3, "failed": 0, "ignored": 0 }
+      },
+      "verdict": "PASS"
+    },
+    "cairn_recipe_verify": {
+      "crates": {
+        "kiln-adapter-cairn": { "passed": 65, "failed": 0, "ignored": 0 },
+        "kiln-review-core": { "passed": 297, "failed": 0, "ignored": 0 },
+        "kiln-adapter-valence": { "passed": 7, "failed": 0, "ignored": 0 },
+        "kiln-conformance::cairn_recipe_verify_wave1": { "passed": 3, "failed": 0, "ignored": 0 }
+      },
+      "verdict": "PASS"
+    },
+    "onixos_intent_recipes": {
+      "crates": {
+        "kiln-onixos-pilot": { "passed": 28, "failed": 0, "ignored": 0 },
+        "kiln-onixos-worker": { "passed": 15, "failed": 0, "ignored": 0 }
+      },
+      "verdict": "PASS"
+    },
+    "kiln_conformance_full": {
+      "crates": {
+        "kiln-conformance": { "passed": 97, "failed": 0, "ignored": 0 }
+      },
+      "verdict": "PASS"
+    }
+  },
+  "totals": {
+    "passed": 912,
+    "failed": 0,
+    "ignored": 7
+  },
+  "new_fail_closed_tests": [
+    "crates/kiln-conformance/tests/cairn_recipe_verify_wave1.rs",
+    "crates/kiln-conformance/tests/replay_train_wave1.rs",
+    "crates/kiln-onixos-pilot/tests/intent_recipe_negative_fixtures.rs"
+  ],
+  "requirements_verified": [
+    "derive.cairn.verify_recipe",
+    "derive.cairn.tamper_fail_closed",
+    "derive.cairn.review_partition",
+    "derive.cairn.octet_binding",
+    "derive.cairn.kiln_gate",
+    "derive.train.replay_merge",
+    "derive.train.early_cutoff_ci",
+    "derive.train.floating_tips",
+    "derive.train.distill",
+    "derive.train.distill_equiv",
+    "derive.onixos.intent_contract",
+    "derive.onixos.rebase_coverage",
+    "derive.onixos.per_host_cutoff"
+  ]
+}

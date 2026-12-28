@@ -6,4 +6,4 @@
 ## Phase 2: Per-Host Early Cutoff & Pre-Deploy Gate
 
 - [x] [serial] Compute per-host BLAKE3 closure digests and skip unchanged hosts via early cutoff in `kiln-onixos-worker` rollout plans. r[derive.onixos.per_host_cutoff]
-- [ ] [serial] Add negative selector-drift / invalid-contract fixture tests (purely offline/sandboxed) and pass `workflows/derive-world-wave1-platform.ncl`. r[derive.onixos.intent_contract] r[derive.onixos.rebase_coverage]
+- [x] [serial] Add negative selector-drift / invalid-contract fixture tests (purely offline/sandboxed) and pass `workflows/derive-world-wave1-platform.ncl` (added `crates/kiln-onixos-pilot/tests/intent_recipe_negative_fixtures.rs` [3/3 passed], `kiln-onixos-pilot` 28/28, `kiln-onixos-worker` 15/15, fixed `spec.md` normative strength for 0 `cairn validate` findings, `nickel typecheck`+`export` PASS; receipt at `evidence/derive-world/wave1-platform-receipt.json`). r[derive.onixos.intent_contract] r[derive.onixos.rebase_coverage]

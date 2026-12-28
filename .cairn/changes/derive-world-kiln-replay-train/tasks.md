@@ -10,4 +10,4 @@
 
 ## Phase 3: Conformance & Negative Tests
 
-- [ ] [serial] Add multi-agent concurrent-rename replay tests and failing floating-tip dequeue tests in `kiln-conformance`, then pass `workflows/derive-world-wave1-platform.ncl`. r[derive.train.replay_merge] r[derive.train.floating_tips]
+- [x] [serial] Add multi-agent concurrent-rename replay tests and failing floating-tip dequeue tests in `kiln-conformance`, then pass `workflows/derive-world-wave1-platform.ncl` (added `crates/kiln-conformance/tests/replay_train_wave1.rs` [3/3 passed], `kiln-conformance` 97/97, `kiln-ci-core --lib` 298/298, `kiln-implementer --lib` 105/105, `nickel typecheck`+`export` PASS; receipt at `evidence/derive-world/wave1-platform-receipt.json`). r[derive.train.replay_merge] r[derive.train.floating_tips]

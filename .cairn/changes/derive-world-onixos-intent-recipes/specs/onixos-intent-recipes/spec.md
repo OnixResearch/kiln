@@ -19,7 +19,10 @@ r[derive.onixos.rebase_coverage]
 
 ### Requirement: Unchanged host closures short-circuit rollout via early cutoff
 
-r[derive.onixos.per_host_cutoff]
+r[derive.onixos.per_host_cutoff] Rollout planning MUST compare per-host BLAKE3 closure digests against trunk and MUST record `early_cutoff_noop` for every unchanged host without scheduling a deployment.
+
+#### Scenario: Only hosts with modified closure digests are scheduled for deployment
+
 - GIVEN a replayed fleet-intent derivation where 3 of 4 hosts produce identical BLAKE3 closure digests to trunk
 - WHEN generating the rollout plan
 - THEN only the 1 changed host is scheduled for deployment and the 3 unchanged hosts record `early_cutoff_noop`
