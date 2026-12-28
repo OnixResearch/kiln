@@ -643,7 +643,7 @@ fn validate_proof_result(
         profile.identity()?,
         RetainedProofArtifact {
             path: policy.proof_artifact.clone(),
-            blake3: proof_observation.hash.clone(),
+            blake3: kiln_types::Blake3Hex::new(proof_observation.hash.clone()).map_err(text)?,
             bytes: proof_observation.bytes,
         },
     )

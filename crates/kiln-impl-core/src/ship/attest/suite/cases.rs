@@ -51,7 +51,11 @@ fn rejects_subject_profile_policy_claim_tool_and_control_substitution() {
             2 => manifest.repository = "other-repo".into(),
             3 => manifest.candidate = "other-candidate".into(),
             4 => manifest.tree = "other-tree".into(),
-            5 => manifest.proof_artifact.blake3 = super::fixtures::hex('8'),
+            5 => {
+                manifest.proof_artifact.blake3 =
+                    crate::types::Blake3Hex::new(super::fixtures::hex('8'))
+                        .unwrap_or_else(|_| unreachable!())
+            }
             6 => {
                 super::fixtures::check_mut(&mut manifest, 0).disposition =
                     super::super::ProofDisposition::TimedOut;

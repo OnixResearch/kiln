@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::onixos_worker::{
     OnixosWorkerBootAudit, OnixosWorkerBootVerdict, OnixosWorkerVmError, OnixosWorkerVmSpec,
-    evaluate_boot_audit, plan_onixos_worker_vm,
+    evaluate_boot_audit, plan_onixos_worker_vm, update_str,
 };
 
 /// Canonical schema identifier for OnixOS KVM serial boot-audit reports.
@@ -294,11 +294,6 @@ fn compute_boot_proof_digest(
         }
     }
     hasher.finalize().to_hex().to_string()
-}
-
-fn update_str(hasher: &mut blake3::Hasher, value: &str) {
-    hasher.update(&(value.len() as u64).to_le_bytes());
-    hasher.update(value.as_bytes());
 }
 
 #[cfg(test)]

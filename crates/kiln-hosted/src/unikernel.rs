@@ -25,7 +25,7 @@ const PREBOOT_POLICY: &str = "kiln.native.preboot.v1";
 #[serde(deny_unknown_fields)]
 pub struct FileSpec {
     pub path: String,
-    pub blake3: String,
+    pub blake3: kiln_types::Blake3Hex,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -187,7 +187,7 @@ fn read_file(workspace: &Path, file: &FileSpec) -> Result<Vec<u8>, String> {
         .take(MAX_FILE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_FILE_BYTES || blake3::hash(&bytes).to_hex().as_str() != file.blake3 {
+    if bytes.len() > MAX_FILE_BYTES || file.blake3 != blake3::hash(&bytes).to_hex().as_str() {
         return Err("unikernel input size or digest mismatch".into());
     }
     Ok(bytes)
@@ -715,7 +715,8 @@ mod tests {
         TestSpec {
             binary: FileSpec {
                 path: "binary".into(),
-                blake3: blake3::hash(bytes).to_hex().to_string(),
+                blake3: kiln_types::Blake3Hex::new(blake3::hash(bytes).to_hex().to_string())
+                    .unwrap_or_else(|_| unreachable!()),
             },
             argv: vec!["pass".into()],
             fixtures: vec![],
@@ -824,7 +825,8 @@ mod tests {
         let mut s = spec(&binary);
         s.fixtures.push(FileSpec {
             path: "data/input".into(),
-            blake3: blake3::hash(b"fixture").to_hex().to_string(),
+            blake3: kiln_types::Blake3Hex::new(blake3::hash(b"fixture").to_hex().to_string())
+                .unwrap_or_else(|_| unreachable!()),
         });
         let image = build_image(workspace.path(), &s).unwrap_or_else(|e| unreachable!("{e}"));
         let mut offset = 0;
@@ -894,7 +896,8 @@ mod tests {
             let mut s = spec(&elf());
             s.fixtures.push(FileSpec {
                 path: path.into(),
-                blake3: "0".repeat(64),
+                blake3: kiln_types::Blake3Hex::new("0".repeat(64))
+                    .unwrap_or_else(|_| unreachable!()),
             });
             assert!(validate_spec(&s).is_err());
         }

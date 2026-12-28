@@ -27,7 +27,7 @@ impl HintKind {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContentReference {
-    pub blake3: String,
+    pub blake3: kiln_core::types::Blake3Hex,
     pub length: u64,
 }
 
@@ -132,7 +132,7 @@ impl GossipHint {
             return Err(GossipError::Lifetime);
         }
         if let Some(content) = &self.content
-            && (!lower_hex_64(&content.blake3)
+            && (!kiln_core::types::is_blake3_hex(&content.blake3)
                 || content.length == 0
                 || content.length > bounds.max_content_bytes)
         {
@@ -193,11 +193,4 @@ pub fn now_ms() -> Result<u64, GossipError> {
 
 pub(super) fn bounded_text(value: &str) -> bool {
     !value.is_empty() && value.len() <= 256 && value.bytes().all(|byte| (32..=126).contains(&byte))
-}
-
-fn lower_hex_64(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }

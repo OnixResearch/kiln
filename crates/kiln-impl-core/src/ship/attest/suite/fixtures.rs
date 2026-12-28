@@ -70,17 +70,17 @@ fn make_policy(
             super::super::ProofApprovedInput {
                 id: "specification".into(),
                 path: "proof/spec.lean".into(),
-                blake3: hex('b'),
+                blake3: crate::types::Blake3Hex::new(hex('b')).unwrap_or_else(|_| unreachable!()),
             },
             super::super::ProofApprovedInput {
                 id: "assumption_policy".into(),
                 path: "proof/axioms.json".into(),
-                blake3: hex('c'),
+                blake3: crate::types::Blake3Hex::new(hex('c')).unwrap_or_else(|_| unreachable!()),
             },
             super::super::ProofApprovedInput {
                 id: "dep-sha256-a".into(),
                 path: "proof/dep.lean".into(),
-                blake3: hex('d'),
+                blake3: crate::types::Blake3Hex::new(hex('d')).unwrap_or_else(|_| unreachable!()),
             },
         ],
         producer_source_revision: "producer-rev".into(),
@@ -109,7 +109,7 @@ fn make_expected() -> super::super::ProofExpectedBinding {
         profile_digest: cid('3'),
         artifact: super::super::RetainedProofArtifact {
             path: "proof/module.olean".into(),
-            blake3: hex('4'),
+            blake3: crate::types::Blake3Hex::new(hex('4')).unwrap_or_else(|_| unreachable!()),
             bytes: 32,
         },
     }

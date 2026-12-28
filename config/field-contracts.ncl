@@ -115,7 +115,7 @@
     ),
   HexIdentity =
     std.contract.from_predicate (fun value =>
-      std.is_string value && std.string.is_match "^[0-9a-fA-F]{64}$" value
+      std.is_string value && std.string.is_match "^[0-9a-f]{64}$" value
     ),
   PathUnder = fun root path =>
     let parts = fun value => std.array.filter (fun part => part != "") (std.string.split "/" value)

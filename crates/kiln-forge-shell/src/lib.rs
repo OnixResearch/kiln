@@ -464,11 +464,7 @@ pub mod webhook {
     /// Decode one lowercase ASCII hexadecimal digit (`0-9`, `a-f`).
     #[must_use]
     pub const fn hex_digit(byte: u8) -> Option<u8> {
-        match byte {
-            b'0'..=b'9' => Some(byte.saturating_sub(b'0')),
-            b'a'..=b'f' => Some(byte.saturating_sub(b'a').saturating_add(10)),
-            _ => None,
-        }
+        kiln_types::decode_lower_hex_nibble(byte)
     }
 
     /// Compute a bounded webhook HMAC-SHA256 lowercase hex digest.

@@ -965,10 +965,15 @@ impl SubstrateCapabilityMatrix {
         );
         firewall_primitives.insert(
             FirewallBackend::Pf,
-            ["anchor-rules", "drop-default", "nat-masquerade", "stateful-ct"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
+            [
+                "anchor-rules",
+                "drop-default",
+                "nat-masquerade",
+                "stateful-ct",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
         );
 
         Self {
@@ -1598,10 +1603,7 @@ impl BasaltGenerationSealAdapter {
 /// Returns `true` iff `value` is an exact 64-character lowercase hexadecimal `BLAKE3` digest.
 #[must_use]
 pub fn is_canonical_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LEN
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    kiln_types::is_canonical_blake3_hex(value)
 }
 
 /// Compute the deterministic lowercase 64-hex `BLAKE3` digest of an admitted policy projection.
@@ -1806,7 +1808,10 @@ pub fn evaluate_floating_host_derivation(
         .boot_generation
         .composefs_projection
         .post_top_script_tree_blake3
-        != derivation.transition_request.generation_seal.tree_root_blake3
+        != derivation
+            .transition_request
+            .generation_seal
+            .tree_root_blake3
     {
         return Err(GenerationSealError::TransitionSealMismatch {
             field: "composefs_projection.post_top_script_tree_blake3",
@@ -1903,7 +1908,7 @@ fn compute_floating_derivation_digest(
     frame.finish_hex()
 }
 
-fn bounded_non_empty_text(value: &str, max_bytes: usize) -> bool {
+pub(crate) fn bounded_non_empty_text(value: &str, max_bytes: usize) -> bool {
     !value.is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control)
 }
 
@@ -1923,40 +1928,40 @@ fn validate_digest(field: &'static str, value: &str) -> Result<(), GenerationSea
     }
 }
 
-struct CanonicalFrame(blake3::Hasher);
+pub(crate) struct CanonicalFrame(blake3::Hasher);
 
 impl CanonicalFrame {
-    fn new(domain: &str) -> Self {
+    pub(crate) fn new(domain: &str) -> Self {
         let mut hasher = blake3::Hasher::new();
         hasher.update(domain.as_bytes());
         Self(hasher)
     }
 
-    fn bytes(&mut self, label: &str, value: &[u8]) {
+    pub(crate) fn bytes(&mut self, label: &str, value: &[u8]) {
         self.part(label.as_bytes());
         self.part(value);
     }
 
-    fn text(&mut self, label: &str, value: &str) {
+    pub(crate) fn text(&mut self, label: &str, value: &str) {
         self.bytes(label, value.as_bytes());
     }
 
-    fn u64_le(&mut self, label: &str, value: u64) {
+    pub(crate) fn u64_le(&mut self, label: &str, value: u64) {
         self.bytes(label, &value.to_le_bytes());
     }
 
-    fn count(&mut self, label: &str, count: usize) {
+    pub(crate) fn count(&mut self, label: &str, count: usize) {
         let encoded = u64::try_from(count).unwrap_or(u64::MAX);
         self.u64_le(label, encoded);
     }
 
-    fn part(&mut self, value: &[u8]) {
+    pub(crate) fn part(&mut self, value: &[u8]) {
         let length = u64::try_from(value.len()).unwrap_or(u64::MAX);
         self.0.update(&length.to_le_bytes());
         self.0.update(value);
     }
 
-    fn finish_hex(self) -> String {
+    pub(crate) fn finish_hex(self) -> String {
         self.0.finalize().to_hex().to_string()
     }
 }
@@ -2024,11 +2029,9 @@ mod tests {
             (TargetArch::X86_64, TargetKernel::Bsd) => {
                 (ServiceSupervisor::BsdRc, FirewallBackend::Pf, "x86_64-bsd")
             }
-            (TargetArch::Aarch64, TargetKernel::Bsd) => (
-                ServiceSupervisor::BsdRc,
-                FirewallBackend::Pf,
-                "aarch64-bsd",
-            ),
+            (TargetArch::Aarch64, TargetKernel::Bsd) => {
+                (ServiceSupervisor::BsdRc, FirewallBackend::Pf, "aarch64-bsd")
+            }
         };
 
         Ok(FloatingHostDerivation {

@@ -649,7 +649,7 @@ fn validate_report_surface(report: &NativeBuildReport) -> PortResult<()> {
         ));
     }
     if let Some(digest) = &report.overlay_plan_blake3
-        && !is_blake3_hex(digest)
+        && !kiln_types::is_blake3_hex(digest)
     {
         return Err(PortFailure::domain(
             "mantle_native_report_digest",
@@ -869,10 +869,6 @@ fn count_metric(name: &str, value: usize) -> PortResult<MetricObservation> {
         )
     })?;
     metric(name, value)
-}
-
-fn is_blake3_hex(value: &str) -> bool {
-    kiln_types::is_valid_lowercase_blake3_hex(value)
 }
 
 pub(crate) fn shell_outcome(

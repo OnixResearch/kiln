@@ -573,7 +573,7 @@ pub struct MantleStoreAddPathSummary {
     pub store_path: String,
     pub nar_hash: String,
     pub nar_size: u64,
-    pub blake3: String,
+    pub blake3: kiln_types::Blake3Hex,
     pub ca: String,
 }
 
@@ -1017,11 +1017,7 @@ fn validate_ed25519_endpoint_id(uri: &str, hex: &str) -> Result<(), MantleCasTra
 }
 
 const fn decode_lower_hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte.saturating_sub(b'0')),
-        b'a'..=b'f' => Some(byte.saturating_sub(b'a').saturating_add(10)),
-        _ => None,
-    }
+    kiln_types::decode_lower_hex_nibble(byte)
 }
 
 fn validate_direct_lan_ipv4(uri: &str, ip: Ipv4Addr) -> Result<(), MantleCasTransferError> {

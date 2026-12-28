@@ -50,7 +50,7 @@ pub struct ProofCheckRequirement {
 #[serde(deny_unknown_fields)]
 pub struct ProofArtifact {
     pub path: alloc::string::String,
-    pub blake3: alloc::string::String,
+    pub blake3: crate::types::Blake3Hex,
     pub bytes: u64,
 }
 
@@ -58,7 +58,7 @@ pub struct ProofArtifact {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RetainedProofArtifact {
     pub path: alloc::string::String,
-    pub blake3: alloc::string::String,
+    pub blake3: crate::types::Blake3Hex,
     pub bytes: u64,
 }
 
@@ -132,7 +132,7 @@ pub struct ProofToolIdentity {
 pub struct ProofApprovedInput {
     pub id: alloc::string::String,
     pub path: alloc::string::String,
-    pub blake3: alloc::string::String,
+    pub blake3: crate::types::Blake3Hex,
 }
 
 /// Frozen proof policy belongs to the trusted verification profile, never to

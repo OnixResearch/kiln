@@ -12,11 +12,13 @@
 extern crate alloc;
 
 mod digest;
+mod domain;
 mod scalars;
 #[cfg(test)]
 mod tests;
 
 pub use crate::digest::{Alias, ContentId, ExternalRef, encode_framed_parts, push_framed_bytes};
+pub use crate::domain::{B3Digest, Blake3Hex, GitRevision, contains_secret_pattern};
 pub use crate::scalars::{
     BoundedText, ByteBound, bound_equals_u16, bounded_ascii_token, bounded_line,
     bounded_no_ws_or_control, bounded_nonblank_no_nul, bounded_nonblank_text, bounded_principal,
@@ -31,6 +33,9 @@ pub use crate::scalars::{
     is_valid_slug_id, is_valid_uppercase_token, percent_encode_unreserved, sanitize_bounded_text,
     short_id, slice_get, slice_get_mut, truncate_utf8, truncate_utf8_str,
     validate_bounded_ascii_token, validate_bounded_line, validate_repository_slug,
+};
+pub use content_identity_core::{
+    is_blake3_hex, is_git_oid_hex, is_lower_hex, is_lower_hex_len, is_prefixed_blake3,
 };
 
 pub const CONTRACT_VERSION_V1: u16 = 1;
@@ -135,4 +140,14 @@ impl Default for Limits {
             max_diagnostic_bytes: DEFAULT_MAX_DIAGNOSTIC_BYTES,
         }
     }
+}
+
+#[must_use]
+pub fn is_canonical_blake3_hex(value: &str) -> bool {
+    content_identity_core::is_blake3_hex(value)
+}
+
+#[must_use]
+pub const fn decode_lower_hex_nibble(byte: u8) -> Option<u8> {
+    content_identity_core::lower_hex_nibble(byte)
 }

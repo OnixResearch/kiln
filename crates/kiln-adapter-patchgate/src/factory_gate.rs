@@ -80,7 +80,7 @@ pub struct MultiForgeCandidate {
     pub forge: SourceForge,
     pub repository: String,
     pub change_ref: String,
-    pub commit_sha: String,
+    pub commit_sha: kiln_types::GitRevision,
     pub author: String,
     pub summary: String,
     pub changed_paths: Vec<String>,
@@ -96,7 +96,7 @@ pub struct FactoryGateReceipt {
     pub forge: SourceForge,
     pub repository: String,
     pub change_ref: String,
-    pub commit_sha: String,
+    pub commit_sha: kiln_types::GitRevision,
     pub secret_screen_clean: bool,
     pub zero_drift_verified: bool,
     pub evidence_digest: ContentId,
@@ -201,46 +201,7 @@ pub fn admit_multiforge_with_profile(
 /// Return `true` if `text` matches a disallowed secret or credential pattern.
 #[must_use]
 pub fn contains_secret_pattern(text: &str) -> bool {
-    const LITERAL_MARKERS: [&str; 17] = [
-        "-----BEGIN ",
-        "PRIVATE KEY-----",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "AKIA",
-        "ASIA",
-        "sk-ant-",
-        "sk-proj-",
-        "xoxb-",
-        "xoxp-",
-        "AIza",
-        "glpat-",
-        "Bearer ",
-    ];
-    if LITERAL_MARKERS.iter().any(|marker| text.contains(marker)) {
-        return true;
-    }
-    let lower = text.to_ascii_lowercase();
-    for key in [
-        "password=",
-        "passwd=",
-        "secret=",
-        "api_key=",
-        "apikey=",
-        "access_token=",
-        "auth_token=",
-        "private_key=",
-        "authorization: basic ",
-        "authorization: bearer ",
-    ] {
-        if lower.contains(key) {
-            return true;
-        }
-    }
-    false
+    kiln_types::contains_secret_pattern(text)
 }
 
 fn screen_secret_field(value: &str, field_name: &str) -> PortResult<()> {
@@ -363,7 +324,8 @@ mod tests {
                 SourceForge::Tangled => "knot/aspen/pr-77".to_string(),
                 SourceForge::Patchgate => "patchgate/change-55".to_string(),
             },
-            commit_sha: "deadbeef0123456789abcdef0123456789abcdef".to_string(),
+            commit_sha: kiln_types::GitRevision::new("deadbeef0123456789abcdef0123456789abcdef")
+                .unwrap_or_else(|_| unreachable!()),
             author: "brittonr".to_string(),
             summary: "Wave 8 autonomous factory zero-drift verification".to_string(),
             changed_paths: vec![

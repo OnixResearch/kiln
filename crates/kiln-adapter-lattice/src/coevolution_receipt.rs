@@ -42,7 +42,7 @@ impl CoevolutionRepoKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoevolutionArmProof {
     pub repo: CoevolutionRepoKind,
-    pub commit_sha: String,
+    pub commit_sha: kiln_types::GitRevision,
     pub passed: bool,
     pub receipt_blake3: String,
 }
@@ -159,10 +159,15 @@ mod tests {
         std::iter::repeat_n(ch, BLAKE3_HEX_LEN).collect()
     }
 
+    fn git_rev(ch: char) -> kiln_types::GitRevision {
+        let hex: String = std::iter::repeat_n(ch, 40).collect();
+        kiln_types::GitRevision::new(hex).unwrap_or_else(|_| unreachable!())
+    }
+
     fn arm(repo: CoevolutionRepoKind, ch: char, passed: bool) -> CoevolutionArmProof {
         CoevolutionArmProof {
             repo,
-            commit_sha: format!("commit-{}", repo.as_str()),
+            commit_sha: git_rev(ch),
             passed,
             receipt_blake3: hex_digest(ch),
         }
@@ -302,7 +307,7 @@ mod tests {
         let mut bad_arm_digest = valid_receipt();
         bad_arm_digest.arms.push(CoevolutionArmProof {
             repo: CoevolutionRepoKind::Aspen,
-            commit_sha: "abc1234".to_string(),
+            commit_sha: git_rev('a'),
             passed: true,
             receipt_blake3: hex_digest('z'),
         });
@@ -311,17 +316,8 @@ mod tests {
             CoevolutionReceiptVerdict::InvalidDigest
         );
 
-        let mut empty_commit = valid_receipt();
-        empty_commit.arms.push(CoevolutionArmProof {
-            repo: CoevolutionRepoKind::Aspen,
-            commit_sha: "   ".to_string(),
-            passed: true,
-            receipt_blake3: hex_digest('a'),
-        });
-        assert_eq!(
-            verify_coevolution_receipt(&empty_commit, &[]),
-            CoevolutionReceiptVerdict::InvalidDigest
-        );
+        assert!(kiln_types::GitRevision::new("   ").is_err());
+        assert!(kiln_types::GitRevision::new("abc1234").is_err());
     }
 
     #[test]

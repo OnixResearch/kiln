@@ -17,7 +17,8 @@ fn hint(now_ms: u64) -> GossipHint {
         epoch: 7,
         expires_at_ms: now_ms + 5_000,
         content: Some(ContentReference {
-            blake3: "a".repeat(64),
+            blake3: kiln_core::types::Blake3Hex::new("a".repeat(64))
+                .unwrap_or_else(|_| unreachable!()),
             length: 128,
         }),
     }

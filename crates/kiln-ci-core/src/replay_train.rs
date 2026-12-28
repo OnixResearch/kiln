@@ -50,10 +50,7 @@ pub const MAX_DIAGNOSTIC_BYTES: usize = 512;
 /// Returns `true` iff `value` is a canonical lowercase 64-character hex BLAKE3 digest.
 #[must_use]
 pub fn is_canonical_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LEN
-        && value
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    kiln_types::is_canonical_blake3_hex(value)
 }
 
 /// First-class execution/determinism boundary of a commit derivation.
@@ -236,7 +233,10 @@ impl fmt::Display for ReplayTrainError {
                 max,
             } => write!(f, "{collection} length {count} exceeds bound {max}"),
             Self::EmptyDerivationChain => {
-                write!(f, "candidate derivation chain must contain at least one step")
+                write!(
+                    f,
+                    "candidate derivation chain must contain at least one step"
+                )
             }
             Self::BrokenDerivationChain {
                 step_index,
@@ -310,8 +310,8 @@ impl DerivationStep {
         validate_digest(recipe_digest, "recipe_digest")?;
         validate_digest(tool_closure_digest, "tool_closure_digest")?;
 
-        let parent_count = u32::try_from(parent_tree_ids.len())
-            .map_err(|_| ReplayTrainError::EncodingFailed)?;
+        let parent_count =
+            u32::try_from(parent_tree_ids.len()).map_err(|_| ReplayTrainError::EncodingFailed)?;
         let mut framed = Vec::new();
         push_framed_bytes(
             &mut framed,
@@ -348,12 +348,8 @@ impl DerivationStep {
         tool_closure_digest: String,
         expected_tree_id: Option<String>,
     ) -> Result<Self, ReplayTrainError> {
-        let drv_id = Self::compute_drv_id(
-            &parent_tree_ids,
-            &recipe_digest,
-            &tool_closure_digest,
-            mode,
-        )?;
+        let drv_id =
+            Self::compute_drv_id(&parent_tree_ids, &recipe_digest, &tool_closure_digest, mode)?;
         let step = Self {
             schema_version: COMMIT_DERIVATION_SCHEMA.to_string(),
             drv_id,
@@ -499,10 +495,7 @@ impl FloatingTipSpec {
     }
 
     /// Attach an optional bounded guardrail tip label (e.g., `"rustfmt"`, `"basalt-policy"`).
-    pub fn with_tip_name(
-        mut self,
-        tip_name: impl Into<String>,
-    ) -> Result<Self, ReplayTrainError> {
+    pub fn with_tip_name(mut self, tip_name: impl Into<String>) -> Result<Self, ReplayTrainError> {
         let name = tip_name.into();
         validate_tip_name(&name)?;
         self.tip_name = Some(name);
@@ -675,9 +668,7 @@ pub enum ReplayCiDecision {
         receipt_digest: String,
     },
     /// Realized `tree_id` is novel (or lacks a passing verified receipt); CI must run.
-    RunCi {
-        tree_id: String,
-    },
+    RunCi { tree_id: String },
 }
 
 /// One candidate queued in the derivation replay train.
@@ -1252,10 +1243,7 @@ pub fn evaluate_floating_tip_replay(
 /// Evaluate early-cutoff CI reuse for a canonical `tree_id` against `ci_cache`.
 // r[impl derive.train.early_cutoff_ci]
 #[must_use]
-pub fn decide_ci_early_cutoff(
-    ci_cache: &VerifiedTreeCiCache,
-    tree_id: &str,
-) -> ReplayCiDecision {
+pub fn decide_ci_early_cutoff(ci_cache: &VerifiedTreeCiCache, tree_id: &str) -> ReplayCiDecision {
     match ci_cache.lookup_verified_pass(tree_id) {
         Some(receipt) => ReplayCiDecision::ReuseEarlyCutoff {
             tree_id: tree_id.to_string(),
@@ -1384,10 +1372,7 @@ fn validate_tip_name(name: &str) -> Result<(), ReplayTrainError> {
             reason: "tip_name must be 1..=128 bytes",
         });
     }
-    if name
-        .bytes()
-        .any(|byte| byte < b' ' || byte == 0x7f)
-    {
+    if name.bytes().any(|byte| byte < b' ' || byte == 0x7f) {
         return Err(ReplayTrainError::InvalidTipName {
             reason: "tip_name must not contain control characters",
         });
@@ -1405,7 +1390,9 @@ fn validate_relative_path(path: &str, field: &'static str) -> Result<(), ReplayT
     if path.starts_with('/')
         || path.ends_with('/')
         || path.contains('\\')
-        || path.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        || path
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
         || path.bytes().any(|byte| byte < b' ' || byte == 0x7f)
     {
         return Err(ReplayTrainError::InvalidPath {
@@ -1436,12 +1423,8 @@ fn compute_ci_receipt_digest(
     passed: bool,
 ) -> Result<String, ReplayTrainError> {
     let mut framed = Vec::new();
-    push_framed_bytes(
-        &mut framed,
-        VERIFIED_CI_RECEIPT_DOMAIN.as_bytes(),
-        "domain",
-    )
-    .map_err(|_| ReplayTrainError::EncodingFailed)?;
+    push_framed_bytes(&mut framed, VERIFIED_CI_RECEIPT_DOMAIN.as_bytes(), "domain")
+        .map_err(|_| ReplayTrainError::EncodingFailed)?;
     push_framed_bytes(&mut framed, tree_id.as_bytes(), "tree_id")
         .map_err(|_| ReplayTrainError::EncodingFailed)?;
     push_framed_bytes(
@@ -1490,7 +1473,12 @@ mod tests {
         CandidateId::new(label).unwrap_or_else(|_| unreachable!())
     }
 
-    fn hermetic_step(parent: &str, recipe: &str, tool: &str, tree: &str) -> Result<DerivationStep, ReplayTrainError> {
+    fn hermetic_step(
+        parent: &str,
+        recipe: &str,
+        tool: &str,
+        tree: &str,
+    ) -> Result<DerivationStep, ReplayTrainError> {
         DerivationStep::new(
             vec![parent.to_string()],
             tree.to_string(),
@@ -1501,7 +1489,12 @@ mod tests {
         )
     }
 
-    fn residual_step(parent: &str, recipe: &str, tool: &str, tree: &str) -> Result<DerivationStep, ReplayTrainError> {
+    fn residual_step(
+        parent: &str,
+        recipe: &str,
+        tool: &str,
+        tree: &str,
+    ) -> Result<DerivationStep, ReplayTrainError> {
         DerivationStep::new(
             vec![parent.to_string()],
             tree.to_string(),
@@ -1565,7 +1558,10 @@ mod tests {
         observed_hit.insert(rebased_drv.clone(), converged_tree.clone());
         let plan_hit = plan_moving_trunk_replay(&train, &cid("cand-hit"), &observed_hit)?;
         assert_eq!(plan_hit.replayed_count, 1);
-        assert_eq!(plan_hit.realized_tree_id.as_deref(), Some(converged_tree.as_str()));
+        assert_eq!(
+            plan_hit.realized_tree_id.as_deref(),
+            Some(converged_tree.as_str())
+        );
         assert_eq!(
             plan_hit.ci_decision,
             Some(ReplayCiDecision::ReuseEarlyCutoff {
@@ -1578,7 +1574,10 @@ mod tests {
         let mut observed_miss = BTreeMap::new();
         observed_miss.insert(rebased_drv, novel_tree.clone());
         let plan_miss = plan_moving_trunk_replay(&train, &cid("cand-miss"), &observed_miss)?;
-        assert_eq!(plan_miss.realized_tree_id.as_deref(), Some(novel_tree.as_str()));
+        assert_eq!(
+            plan_miss.realized_tree_id.as_deref(),
+            Some(novel_tree.as_str())
+        );
         assert_eq!(
             plan_miss.ci_decision,
             Some(ReplayCiDecision::RunCi {
@@ -1590,7 +1589,8 @@ mod tests {
 
     // r[verify derive.train.replay_merge]
     #[test]
-    fn multi_agent_concurrent_rename_replay_and_fail_closed_conflicts() -> Result<(), ReplayTrainError> {
+    fn multi_agent_concurrent_rename_replay_and_fail_closed_conflicts()
+    -> Result<(), ReplayTrainError> {
         let base_t0 = hex('0');
         let agent_a_trunk_t1 = hex('1');
         let recipe_codemod = hex('4');
@@ -1655,7 +1655,8 @@ mod tests {
             residual_paths: BTreeSet::new(),
         };
         train.enqueue(agent_c)?;
-        let err_c = plan_moving_trunk_replay(&train, &cid("agent-c-divergent-rename"), &BTreeMap::new());
+        let err_c =
+            plan_moving_trunk_replay(&train, &cid("agent-c-divergent-rename"), &BTreeMap::new());
         assert!(matches!(
             err_c,
             Err(ReplayTrainError::ConcurrentRenameConflict {
@@ -1678,7 +1679,8 @@ mod tests {
             residual_paths,
         };
         train.enqueue(agent_d)?;
-        let err_d = plan_moving_trunk_replay(&train, &cid("agent-d-stale-residual"), &BTreeMap::new());
+        let err_d =
+            plan_moving_trunk_replay(&train, &cid("agent-d-stale-residual"), &BTreeMap::new());
         assert!(matches!(
             err_d,
             Err(ReplayTrainError::ConcurrentRenameConflict {
@@ -1692,7 +1694,8 @@ mod tests {
     // r[verify derive.train.floating_tips]
     // r[verify derive.train.early_cutoff_ci]
     #[test]
-    fn failing_floating_tip_dequeues_candidate_and_passing_tip_reuses_ci() -> Result<(), ReplayTrainError> {
+    fn failing_floating_tip_dequeues_candidate_and_passing_tip_reuses_ci()
+    -> Result<(), ReplayTrainError> {
         let base_t0 = hex('0');
         let cand_tree = hex('1');
         let fmt_tree = hex('2');
@@ -1843,8 +1846,8 @@ mod tests {
         assert!(matches!(upper, Err(ReplayTrainError::InvalidDigest { .. })));
 
         // Tampered CI receipt fails closed and is never reused.
-        let mut receipt = VerifiedCiReceipt::issue(hex('1'), hex('2'), true)
-            .unwrap_or_else(|_| unreachable!());
+        let mut receipt =
+            VerifiedCiReceipt::issue(hex('1'), hex('2'), true).unwrap_or_else(|_| unreachable!());
         receipt.passed = false;
         assert!(matches!(
             receipt.validate(),
@@ -1858,8 +1861,8 @@ mod tests {
         ));
 
         // A valid failing CI receipt must never trigger ReuseEarlyCutoff.
-        let failed_receipt = VerifiedCiReceipt::issue(hex('3'), hex('4'), false)
-            .unwrap_or_else(|_| unreachable!());
+        let failed_receipt =
+            VerifiedCiReceipt::issue(hex('3'), hex('4'), false).unwrap_or_else(|_| unreachable!());
         assert!(cache.insert(failed_receipt).is_ok());
         assert_eq!(
             decide_ci_early_cutoff(&cache, &hex('3')),
@@ -1879,11 +1882,8 @@ mod tests {
 
         let tip_no_dequeue =
             FloatingTipSpec::new("refs/heads/main", &tip_recipe, &tip_tool, false)?;
-        let mut train = ReplayTrainState::new(
-            "refs/heads/main",
-            &base_t0,
-            vec![tip_no_dequeue.clone()],
-        )?;
+        let mut train =
+            ReplayTrainState::new("refs/heads/main", &base_t0, vec![tip_no_dequeue.clone()])?;
         let step = hermetic_step(&base_t0, &hex('4'), &hex('5'), &cand_tree)?;
         train.enqueue(ReplayTrainCandidate {
             candidate_id: cid("cand-block"),
@@ -1898,8 +1898,12 @@ mod tests {
         let tip_drv = tip_no_dequeue.compute_drv_id(&cand_tree)?;
 
         // Missing execution result fails closed.
-        let missing_err =
-            evaluate_floating_tip_replay(&mut train, &cid("cand-block"), &cand_tree, &BTreeMap::new());
+        let missing_err = evaluate_floating_tip_replay(
+            &mut train,
+            &cid("cand-block"),
+            &cand_tree,
+            &BTreeMap::new(),
+        );
         assert_eq!(
             missing_err,
             Err(ReplayTrainError::MissingFloatingTipExecution {
@@ -1917,7 +1921,8 @@ mod tests {
                 diagnostic: "basalt policy drift detected".to_string(),
             },
         );
-        let outcome = evaluate_floating_tip_replay(&mut train, &cid("cand-block"), &cand_tree, &execs)?;
+        let outcome =
+            evaluate_floating_tip_replay(&mut train, &cid("cand-block"), &cand_tree, &execs)?;
         assert_eq!(
             outcome,
             FloatingTipOutcome::BlockedOnFailure {

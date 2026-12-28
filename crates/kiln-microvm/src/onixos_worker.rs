@@ -406,7 +406,7 @@ fn compute_plan_digest(spec: &OnixosWorkerVmSpec, kernel_cmdline: &str) -> Strin
     hasher.finalize().to_hex().to_string()
 }
 
-fn update_str(hasher: &mut blake3::Hasher, value: &str) {
+pub(crate) fn update_str(hasher: &mut blake3::Hasher, value: &str) {
     hasher.update(&(value.len() as u64).to_le_bytes());
     hasher.update(value.as_bytes());
 }

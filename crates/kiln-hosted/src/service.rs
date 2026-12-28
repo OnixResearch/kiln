@@ -20,7 +20,7 @@ pub(crate) type CancellationRegistry = Arc<Mutex<BTreeMap<(String, String), Arc<
 #[serde(deny_unknown_fields)]
 pub struct SourceProfile {
     pub path: PathBuf,
-    pub blake3: String,
+    pub blake3: kiln_types::Blake3Hex,
     #[serde(default)]
     pub network_activation: bool,
     pub organization: String,

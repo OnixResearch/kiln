@@ -14,6 +14,8 @@ use basalt::policy_projection::validate_projection;
 use basalt::{CapabilityGrant, EnforcementRequest, Policy, enforce};
 use serde::{Deserialize, Serialize};
 
+use crate::generation_seal::{CanonicalFrame, bounded_non_empty_text};
+
 /// Wire schema version for Aspen policy-rebase audit diff receipts.
 pub const ASPEN_POLICY_AUDIT_DIFF_SCHEMA_V1: &str = "aspen.policy-audit-diff.v1";
 
@@ -296,7 +298,10 @@ pub enum PolicyRebaseError {
     /// Turn indices were not strictly increasing.
     NonMonotonicTurnIndex { previous: u64, current: u64 },
     /// A required turn field failed text or digest validation.
-    InvalidTurnField { turn_index: u64, field: &'static str },
+    InvalidTurnField {
+        turn_index: u64,
+        field: &'static str,
+    },
     /// UCAN attenuation chain exceeded [`MAX_UCAN_CHAIN_DEPTH`].
     UcanChainDepthExceeded {
         turn_index: u64,
@@ -347,7 +352,10 @@ impl fmt::Display for PolicyRebaseError {
                 )
             }
             Self::UnsupportedSchemaVersion { version } => {
-                write!(f, "unsupported policy audit diff schema version {version:?}")
+                write!(
+                    f,
+                    "unsupported policy audit diff schema version {version:?}"
+                )
             }
             Self::ReceiptSummaryMismatch { field } => {
                 write!(f, "policy audit diff receipt summary mismatch for {field}")
@@ -696,7 +704,10 @@ pub fn compute_receipt_digest(receipt: &PolicyAuditDiffReceiptV1) -> String {
         "ambient_authority_denied_count",
         receipt.ambient_authority_denied_count,
     );
-    frame.u64_le("revoked_ucan_denied_count", receipt.revoked_ucan_denied_count);
+    frame.u64_le(
+        "revoked_ucan_denied_count",
+        receipt.revoked_ucan_denied_count,
+    );
     frame.text("final_state_hash_v1", &receipt.final_state_hash_v1);
     frame.text("final_state_hash_v2", &receipt.final_state_hash_v2);
     frame.count("flip_count", receipt.flips.len());
@@ -727,14 +738,7 @@ pub fn compute_receipt_digest(receipt: &PolicyAuditDiffReceiptV1) -> String {
 /// Returns `true` iff `value` is an exact 64-character lowercase hexadecimal BLAKE3 digest.
 #[must_use]
 pub fn is_canonical_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LEN
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-fn bounded_non_empty_text(value: &str, max_bytes: usize) -> bool {
-    !value.is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control)
+    kiln_types::is_canonical_blake3_hex(value)
 }
 
 fn evaluate_turn(
@@ -773,11 +777,12 @@ fn evaluate_turn(
         return (AuthzOutcome::Deny, Some(DenialCategory::ResourceOutOfScope));
     }
 
-    let request = EnforcementRequest::new(&turn.contract_id, &turn.resource, &turn.capability_action)
-        .with_capability(CapabilityGrant::new(
-            &turn.resource,
-            &turn.capability_action,
-        ));
+    let request =
+        EnforcementRequest::new(&turn.contract_id, &turn.resource, &turn.capability_action)
+            .with_capability(CapabilityGrant::new(
+                &turn.resource,
+                &turn.capability_action,
+            ));
     match enforce(&snapshot.policy, &request) {
         Ok(receipt) if receipt.is_allowed() => (AuthzOutcome::Allow, None),
         Ok(_) | Err(_) => (AuthzOutcome::Deny, Some(DenialCategory::PolicyDenied)),
@@ -955,44 +960,6 @@ fn compute_rebased_state_hash(
     frame.finish_hex()
 }
 
-struct CanonicalFrame(blake3::Hasher);
-
-impl CanonicalFrame {
-    fn new(domain: &str) -> Self {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(domain.as_bytes());
-        Self(hasher)
-    }
-
-    fn bytes(&mut self, label: &str, value: &[u8]) {
-        self.part(label.as_bytes());
-        self.part(value);
-    }
-
-    fn text(&mut self, label: &str, value: &str) {
-        self.bytes(label, value.as_bytes());
-    }
-
-    fn u64_le(&mut self, label: &str, value: u64) {
-        self.bytes(label, &value.to_le_bytes());
-    }
-
-    fn count(&mut self, label: &str, count: usize) {
-        let encoded = u64::try_from(count).unwrap_or(u64::MAX);
-        self.u64_le(label, encoded);
-    }
-
-    fn part(&mut self, value: &[u8]) {
-        let length = u64::try_from(value.len()).unwrap_or(u64::MAX);
-        self.0.update(&length.to_le_bytes());
-        self.0.update(value);
-    }
-
-    fn finish_hex(self) -> String {
-        self.0.finalize().to_hex().to_string()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1061,14 +1028,15 @@ mod tests {
 
     // r[verify derive.aspen.policy_rebase]
     #[test]
-    fn clean_policy_rebase_emits_verified_zero_flip_receipt() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn clean_policy_rebase_emits_verified_zero_flip_receipt()
+    -> Result<(), Box<dyn std::error::Error>> {
         let policy = basalt::parse_policy_json(sample_policy_json())?;
         let snap_v1 = PolicyRebaseSnapshot::new(policy.clone(), BTreeSet::new())?;
         let snap_v2 = PolicyRebaseSnapshot::new(policy, BTreeSet::new())?;
         let adapter = BasaltPolicyRebaseAdapter::new();
 
-        let receipt = adapter.evaluate_and_gate(&snap_v1, &snap_v2, &sample_turns(), false, false)?;
+        let receipt =
+            adapter.evaluate_and_gate(&snap_v1, &snap_v2, &sample_turns(), false, false)?;
         assert_eq!(receipt.schema_version, ASPEN_POLICY_AUDIT_DIFF_SCHEMA_V1);
         assert_eq!(receipt.allow_to_deny_count, 0);
         assert_eq!(receipt.deny_to_allow_count, 0);

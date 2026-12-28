@@ -12,6 +12,7 @@ extern crate alloc;
 
 pub mod build;
 pub mod ci_scheduler;
+pub mod commit_derivation;
 pub mod convergence;
 pub mod discovery;
 pub mod domain;

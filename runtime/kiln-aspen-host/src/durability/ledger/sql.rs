@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use kiln_core::types::ExternalRef;
 use rusqlite::{Connection, params};
 
@@ -99,16 +97,7 @@ pub(super) fn operation_key(operation_id: &ExternalRef) -> Result<String> {
         .map_err(|_| HostBridgeError::State("encode operation identity".to_string()))
 }
 
-pub(super) fn require_regular_file(path: &Path, label: &str) -> Result<()> {
-    let metadata = std::fs::symlink_metadata(path)
-        .map_err(|error| HostBridgeError::Io(format!("inspect {label}: {error}")))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(HostBridgeError::State(format!(
-            "{label} is not an admitted regular file"
-        )));
-    }
-    Ok(())
-}
+pub(super) use super::super::state::require_regular_file;
 
 pub(super) fn ledger_io(label: &str, error: rusqlite::Error) -> HostBridgeError {
     HostBridgeError::Io(format!("{label}: {error}"))

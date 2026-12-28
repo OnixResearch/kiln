@@ -179,46 +179,7 @@ pub fn classify_factory_task_name(task_name: &str) -> Option<FactoryLifecycleEve
 /// Return `true` if `value` matches a disallowed secret/credential pattern.
 #[must_use]
 pub fn contains_secret_pattern(value: &str) -> bool {
-    const MARKERS: [&str; 17] = [
-        "-----BEGIN ",
-        "PRIVATE KEY-----",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "AKIA",
-        "ASIA",
-        "sk-ant-",
-        "sk-proj-",
-        "xoxb-",
-        "xoxp-",
-        "AIza",
-        "glpat-",
-        "Bearer ",
-    ];
-    if MARKERS.iter().any(|marker| value.contains(marker)) {
-        return true;
-    }
-    let lower = value.to_ascii_lowercase();
-    for marker in [
-        "password=",
-        "passwd=",
-        "secret=",
-        "api_key=",
-        "apikey=",
-        "access_token=",
-        "auth_token=",
-        "private_key=",
-        "authorization: basic ",
-        "authorization: bearer ",
-    ] {
-        if lower.contains(marker) {
-            return true;
-        }
-    }
-    false
+    kiln_types::contains_secret_pattern(value)
 }
 
 fn screen_field(value: &str, field: &'static str) -> CoreResult<()> {
@@ -291,7 +252,8 @@ mod tests {
             ),
         ];
 
-        for (idx, (kind, detail, expected_type, expected_outcome)) in cases.into_iter().enumerate() {
+        for (idx, (kind, detail, expected_type, expected_outcome)) in cases.into_iter().enumerate()
+        {
             let event_id = format!("factory-evt-{idx}");
             let emitted = emit_factory_event(
                 &profile,

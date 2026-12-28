@@ -62,7 +62,7 @@ impl Capabilities {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct IdentityInputs<'a> {
     pub kind: &'a str,
-    pub blake3: &'a str,
+    pub blake3: &'a kiln_types::Blake3Hex,
     pub version: &'a str,
 }
 
@@ -74,11 +74,11 @@ pub trait VmmBackend {
     fn listener_path(&self, vsock: &str) -> String {
         format!("{vsock}_{AGENT_PORT}")
     }
-    fn identity_inputs(
+    fn identity_inputs<'a>(
         &self,
-        blake3: &'static str,
-        version: &'static str,
-    ) -> IdentityInputs<'static> {
+        blake3: &'a kiln_types::Blake3Hex,
+        version: &'a str,
+    ) -> IdentityInputs<'a> {
         IdentityInputs {
             kind: self.kind(),
             blake3,

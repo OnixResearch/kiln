@@ -153,7 +153,8 @@ fn live_iroh_gossip_delivers_a_bounded_hint() {
         };
 
         let content = ContentReference {
-            blake3: "a".repeat(64),
+            blake3: kiln_core::types::Blake3Hex::new("a".repeat(64))
+                .unwrap_or_else(|_| unreachable!()),
             length: 128,
         };
         let hint = hint(HintKind::CacheAvailable, scope, sender_id, 1, content);
@@ -216,7 +217,8 @@ fn gossip_listener_decodes_and_dedupes_hints() {
         let (sender, _) = sender_topic.split();
 
         let content = ContentReference {
-            blake3: "b".repeat(64),
+            blake3: kiln_core::types::Blake3Hex::new("b".repeat(64))
+                .unwrap_or_else(|_| unreachable!()),
             length: 64,
         };
         let hint = hint(HintKind::StateChanged, scope, sender_id, 2, content);
