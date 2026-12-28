@@ -140,7 +140,11 @@ fn persist_check_artifacts(
     record: &mut crate::engine::model::RunRecord,
     executed: &kiln_implementer::verification::VerificationRun,
     binding: (&kiln_types::ExternalRef, &str),
-    items: (&[kiln_review_core::change_review::CiCheck], Option<Vec<u8>>, u64),
+    items: (
+        &[kiln_review_core::change_review::CiCheck],
+        Option<Vec<u8>>,
+        u64,
+    ),
 ) -> Result<(), String> {
     let mut total_bytes = service
         .state
@@ -237,7 +241,7 @@ fn publish_check_artifact(
         node_id: check.name.clone(),
         attempt_id: record.plan.attempt_id.clone(),
         bytes: bytes.len(),
-        blake3: digest.to_owned(),
+        blake3: crate::reports::Blake3Hex::parse(digest)?,
         download_path: format!("/api/runs/{}/artifacts/{artifact_id}", record.id),
     };
     record.artifacts.push(artifact.clone());

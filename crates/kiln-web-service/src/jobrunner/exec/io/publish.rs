@@ -4,7 +4,7 @@ use base64::Engine;
 
 struct EncodedReport {
     body_base64: Option<String>,
-    blake3: Option<String>,
+    blake3: Option<crate::reports::Blake3Hex>,
     unavailable: Option<String>,
     has_bytes: bool,
 }
@@ -24,7 +24,7 @@ fn encode_declared(
             }
             Ok(EncodedReport {
                 body_base64: Some(base64::engine::general_purpose::STANDARD.encode(&bytes)),
-                blake3: Some(blake3::hash(&bytes).to_hex().to_string()),
+                blake3: Some(crate::reports::Blake3Hex::of_bytes(&bytes)),
                 unavailable: None,
                 has_bytes: true,
             })

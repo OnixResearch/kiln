@@ -84,7 +84,8 @@ fn assert_conflicting_hits_rejected(
         .is_err()
     );
     let mut corrupt = envelope.clone();
-    corrupt.blake3 = "0".repeat(64);
+    corrupt.blake3 = crate::reports::Blake3Hex::parse("0".repeat(64))
+        .unwrap_or_else(|error| unreachable!("{error}"));
     assert!(
         crate::worker::cache::net::admit_restore(
             crate::cache::CacheRestore {
@@ -162,7 +163,8 @@ fn local_transfers_bind_current_source_and_verify_before_writes() -> super::help
     assert!(!consumer.path().join("cache-output").exists());
     std::fs::write(consumer.path().join("input"), b"source")?;
     let mut corrupt = envelope.clone();
-    corrupt.blake3 = "0".repeat(64);
+    corrupt.blake3 = crate::reports::Blake3Hex::parse("0".repeat(64))
+        .unwrap_or_else(|error| unreachable!("{error}"));
     assert!(crate::worker::cache::restore_local(consumer.path(), &corrupt, &cfg).is_err());
     assert!(!consumer.path().join("cache-output").exists());
     crate::worker::cache::restore_local(consumer.path(), &envelope, &cfg)?;

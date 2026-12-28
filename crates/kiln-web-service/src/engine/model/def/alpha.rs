@@ -176,7 +176,7 @@ pub struct ArtifactView {
     pub node_id: String,
     pub attempt_id: kiln_types::AttemptId,
     pub bytes: usize,
-    pub blake3: String,
+    pub blake3: crate::reports::Blake3Hex,
     pub download_path: String,
 }
 
@@ -191,7 +191,7 @@ pub struct LogChunk {
     pub stream: String,
     pub cursor: u64,
     pub bytes: usize,
-    pub blake3: String,
+    pub blake3: crate::reports::Blake3Hex,
     pub truncated: bool,
 }
 

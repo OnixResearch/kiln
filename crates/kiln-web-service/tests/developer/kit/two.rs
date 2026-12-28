@@ -60,12 +60,12 @@ fn build_tls_config() -> crate::kit::one::TestResult<std::sync::Arc<rustls::Serv
     match rustls::crypto::ring::default_provider().install_default() {
         Ok(()) | Err(_) => {}
     }
-    let certs = rustls_pemfile::certs(&mut std::io::Cursor::new(CERT))
+    use rustls_pki_types::pem::PemObject as _;
+    let certs = rustls_pki_types::CertificateDer::pem_slice_iter(CERT)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| format!("parse certs: {err}"))?;
-    let key = rustls_pemfile::private_key(&mut std::io::Cursor::new(KEY))
-        .map_err(|err| format!("parse key: {err}"))?
-        .ok_or_else(|| String::from("missing tls private key"))?;
+    let key = rustls_pki_types::PrivateKeyDer::from_pem_slice(KEY)
+        .map_err(|err| format!("parse key: {err}"))?;
     let config = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
         .with_no_client_auth()
         .with_single_cert(certs, key)

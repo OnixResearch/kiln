@@ -508,7 +508,7 @@ fn migrates_partial_v2_database_with_service_state_and_legacy_media_to_schema_v2
             &extra_chunk.stream,
             i64::try_from(extra_chunk.cursor).map_err(|e| e.to_string())?,
             i64::try_from(extra_chunk.bytes).map_err(|e| e.to_string())?,
-            &extra_chunk.blake3,
+            extra_chunk.blake3.as_str(),
             i64::from(extra_chunk.truncated),
         ],
     )
@@ -522,7 +522,7 @@ fn migrates_partial_v2_database_with_service_state_and_legacy_media_to_schema_v2
             &extra_artifact.node_id,
             extra_artifact.attempt_id.as_str(),
             i64::try_from(extra_artifact.bytes).map_err(|e| e.to_string())?,
-            &extra_artifact.blake3,
+            extra_artifact.blake3.as_str(),
             &extra_artifact.download_path,
         ],
     )

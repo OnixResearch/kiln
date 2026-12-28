@@ -47,7 +47,7 @@ pub struct CacheKey {
     pub paths: Vec<std::path::PathBuf>,
 }
 
-const fn default_none() -> Option<String> {
+const fn default_none() -> Option<crate::reports::Blake3Hex> {
     None
 }
 
@@ -63,7 +63,7 @@ pub struct CacheObservation {
     pub transferred_bytes: u64,
     pub duration_ms: u64,
     #[serde(default = "default_none", skip_serializing_if = "Option::is_none")]
-    pub entry_blake3: Option<String>,
+    pub entry_blake3: Option<crate::reports::Blake3Hex>,
     #[serde(default = "local_tier")]
     pub source_tier: String,
 }
@@ -105,7 +105,7 @@ pub struct CacheRestore {
 #[serde(deny_unknown_fields)]
 pub struct CacheFile {
     pub path: std::path::PathBuf,
-    pub blake3: String,
+    pub blake3: crate::reports::Blake3Hex,
     pub body_base64: String,
 }
 
@@ -120,7 +120,7 @@ pub struct CacheEntry {
 #[serde(deny_unknown_fields)]
 pub struct CacheEnvelope {
     pub entry: CacheEntry,
-    pub blake3: String,
+    pub blake3: crate::reports::Blake3Hex,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

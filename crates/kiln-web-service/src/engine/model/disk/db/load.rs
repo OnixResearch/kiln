@@ -33,6 +33,8 @@ pub(super) fn parse_log_chunk_row(
         serde_json::from_str(&exec_json).map_err(|_| "retained log execution malformed")?;
     let cursor = u64::try_from(cursor_i64).map_err(|_| "retained log cursor negative")?;
     let bytes = usize::try_from(bytes_i64).map_err(|_| "retained log size invalid")?;
+    let blake3 = crate::reports::Blake3Hex::parse(blake3)
+        .map_err(|_| "retained log blake3 digest invalid")?;
     let chunk = crate::engine::model::LogChunk {
         id,
         attempt_id,
@@ -74,6 +76,8 @@ pub(super) fn parse_artifact_row(
     let attempt_id = kiln_types::AttemptId::new(attempt_raw)
         .map_err(|_| "retained artifact attempt identity invalid")?;
     let bytes = usize::try_from(bytes_i64).map_err(|_| "retained artifact size invalid")?;
+    let blake3 = crate::reports::Blake3Hex::parse(blake3)
+        .map_err(|_| "retained artifact blake3 digest invalid")?;
     let view = crate::engine::model::ArtifactView {
         id,
         name,

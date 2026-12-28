@@ -62,7 +62,7 @@ fn sample_entry() -> crate::support::TestResult<kiln_web_service::cache::CacheEn
         key: cache_key(),
         files: vec![kiln_web_service::cache::CacheFile {
             path: "cache-output/data".into(),
-            blake3: blake3::hash(bytes).to_hex().to_string(),
+            blake3: kiln_web_service::reports::Blake3Hex::of_bytes(bytes),
             body_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
         }],
     })

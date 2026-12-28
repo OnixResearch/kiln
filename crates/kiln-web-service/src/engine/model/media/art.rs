@@ -156,7 +156,8 @@ impl crate::engine::Engine {
             node_id: upload.node_id,
             attempt_id: upload.attempt_id,
             bytes: bytes.len(),
-            blake3: upload.blake3,
+            blake3: crate::reports::Blake3Hex::parse(upload.blake3)
+                .map_err(|_| "artifact blake3 invalid")?,
             download_path: format!("/api/runs/{id}/artifacts/{artifact_id}"),
         };
         self.bump_version()?;

@@ -11,7 +11,8 @@ use kiln_observe_core::{
     project_observation,
 };
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
-use rustls_pemfile::{certs, private_key};
+use rustls_pki_types::pem::{Error as PemError, PemObject};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::auth::{AuthRequest, ReplayState, parse_principal, verify_auth_header};
 use crate::live::{LiveEventBuffer, LiveFrame, sse_frame};
@@ -301,7 +302,7 @@ pub fn load_tls_config(profile: &HttpObservationProfile) -> ObserveResult<Arc<Se
             "TLS certificate file could not be opened",
         )
     })?;
-    let certificates = certs(&mut BufReader::new(cert_file))
+    let certificates = CertificateDer::pem_reader_iter(&mut BufReader::new(cert_file))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| ObserveError::new("tls_certificate", "TLS certificate file is malformed"))?;
     if certificates.is_empty() {
@@ -312,9 +313,15 @@ pub fn load_tls_config(profile: &HttpObservationProfile) -> ObserveResult<Arc<Se
     }
     let key_file = File::open(&profile.tls.private_key_path)
         .map_err(|_| ObserveError::new("tls_key", "TLS private key file could not be opened"))?;
-    let key = private_key(&mut BufReader::new(key_file))
-        .map_err(|_| ObserveError::new("tls_key", "TLS private key file is malformed"))?
-        .ok_or_else(|| ObserveError::new("tls_key", "TLS private key file is empty"))?;
+    let key =
+        PrivateKeyDer::from_pem_reader(&mut BufReader::new(key_file)).map_err(
+            |error| match error {
+                PemError::NoItemsFound => {
+                    ObserveError::new("tls_key", "TLS private key file is empty")
+                }
+                _ => ObserveError::new("tls_key", "TLS private key file is malformed"),
+            },
+        )?;
     let versions: &[&rustls::SupportedProtocolVersion] = if profile.tls.min_version == "tls13" {
         &[&rustls::version::TLS13]
     } else {

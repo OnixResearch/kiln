@@ -29,17 +29,17 @@ impl ConcurrentMockServer {
         match rustls::crypto::ring::default_provider().install_default() {
             Ok(()) | Err(_) => {}
         }
+        use rustls_pki_types::pem::PemObject as _;
         let certificates =
-            rustls_pemfile::certs(&mut std::io::Cursor::new(include_bytes!(concat!(
+            rustls_pki_types::CertificateDer::pem_slice_iter(include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/../../fixtures/http-observation/tls/cert.pem"
-            ))))
+            )))
             .collect::<Result<Vec<_>, _>>()?;
-        let key = rustls_pemfile::private_key(&mut std::io::Cursor::new(include_bytes!(concat!(
+        let key = rustls_pki_types::PrivateKeyDer::from_pem_slice(include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../fixtures/http-observation/tls/key.pem"
-        ))))?
-        .ok_or("TLS key missing")?;
+        )))?;
         let config = Arc::new(
             rustls::ServerConfig::builder()
                 .with_no_client_auth()

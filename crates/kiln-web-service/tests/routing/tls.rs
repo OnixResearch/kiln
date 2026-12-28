@@ -39,8 +39,9 @@ fn connect_https(
         Ok(()) | Err(_) => {}
     }
     let mut roots = rustls::RootCertStore::empty();
+    use rustls_pki_types::pem::PemObject as _;
     let certs =
-        rustls_pemfile::certs(&mut std::io::Cursor::new(CA)).collect::<Result<Vec<_>, _>>()?;
+        rustls_pki_types::CertificateDer::pem_slice_iter(CA).collect::<Result<Vec<_>, _>>()?;
     assert!(roots.add_parsable_certificates(certs).0 > 0);
     let tls = rustls::ClientConfig::builder()
         .with_root_certificates(roots)

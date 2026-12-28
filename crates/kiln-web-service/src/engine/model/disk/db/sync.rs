@@ -560,7 +560,7 @@ pub(super) fn insert_log_chunk_with_stmt(
         chunk.stream,
         cursor_i64,
         bytes_i64,
-        chunk.blake3,
+        chunk.blake3.as_str(),
         truncated_i64,
     ])
     .map_err(|_| "log chunk relational write failed")?;
@@ -585,7 +585,7 @@ pub(super) fn insert_artifact_row(
             artifact.node_id,
             artifact.attempt_id.as_str(),
             bytes_i64,
-            artifact.blake3,
+            artifact.blake3.as_str(),
             artifact.download_path,
         ],
     )

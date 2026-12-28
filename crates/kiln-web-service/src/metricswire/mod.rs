@@ -115,7 +115,10 @@ mod tests {
             outcome: "published".into(),
             transferred_bytes: 42,
             duration_ms: 1,
-            entry_blake3: Some("b".repeat(64)),
+            entry_blake3: Some(
+                crate::reports::Blake3Hex::parse("b".repeat(64))
+                    .unwrap_or_else(|error| unreachable!("{error}")),
+            ),
             source_tier: "local".into(),
         });
         assert!(super::validate_step(&step).is_err());
@@ -141,7 +144,10 @@ mod tests {
                 outcome: "published".into(),
                 transferred_bytes: 5,
                 duration_ms: 1,
-                entry_blake3: Some("b".repeat(64)),
+                entry_blake3: Some(
+                    crate::reports::Blake3Hex::parse("b".repeat(64))
+                        .unwrap_or_else(|error| unreachable!("{error}")),
+                ),
                 source_tier: "local".into(),
             });
             assert!(super::validate_step(&step).is_err());

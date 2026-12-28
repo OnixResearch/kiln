@@ -27,7 +27,7 @@ fn upload(
         kind,
         name: "results/report.xml".into(),
         body_base64: Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
-        blake3: Some(blake3::hash(bytes).to_hex().to_string()),
+        blake3: Some(kiln_web_service::reports::Blake3Hex::of_bytes(bytes)),
         unavailable: None,
     }
 }

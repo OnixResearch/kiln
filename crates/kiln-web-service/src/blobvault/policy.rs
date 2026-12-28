@@ -167,10 +167,9 @@ impl super::CacheEntry {
 
 impl super::CacheEnvelope {
     pub fn new(entry: super::CacheEntry) -> Result<Self, String> {
-        let blake3 =
-            blake3::hash(&serde_json::to_vec(&entry).map_err(|_| "cache encoding failed")?)
-                .to_hex()
-                .to_string();
+        let blake3 = crate::reports::Blake3Hex::of_bytes(
+            &serde_json::to_vec(&entry).map_err(|_| "cache encoding failed")?,
+        );
         Ok(Self { entry, blake3 })
     }
 

@@ -45,12 +45,8 @@ pub(super) fn build_observation(
         workflow_policy_id: plan.workflow_policy_id.clone(),
         provider_profile: plan.provider_profile.clone(),
         idempotency_key: plan.idempotency_key.clone(),
-        workflow: kiln_types::ExternalRef::new(
-            "kiln",
-            "verification-profile",
-            profile_id.as_str(),
-        )
-        .map_err(crate::engine::verify::proof::debug_text)?,
+        workflow: kiln_types::ExternalRef::new("kiln", "verification-profile", profile_id.as_str())
+            .map_err(crate::engine::verify::proof::debug_text)?,
         execution: execution.clone(),
         sequence: 1,
         state: workflow_state,

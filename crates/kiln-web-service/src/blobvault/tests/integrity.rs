@@ -202,7 +202,8 @@ fn hostile_returns_cannot_replace_existing_entry() {
     );
     let before = std::fs::read(&path).unwrap_or_else(|e| unreachable!("{e}"));
     let mut mismatch = original.clone();
-    mismatch.blake3 = "0".repeat(64);
+    mismatch.blake3 = crate::reports::Blake3Hex::parse("0".repeat(64))
+        .unwrap_or_else(|error| unreachable!("{error}"));
     for hostile in [
         super::envelope(&vec![0; 4097]),
         mismatch,

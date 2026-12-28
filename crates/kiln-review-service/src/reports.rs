@@ -33,6 +33,107 @@ pub struct ReportDeclaration {
     pub path: PathBuf,
 }
 
+/// Validated lowercase 64-character hexadecimal BLAKE3 digest.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Blake3Hex(String);
+
+impl Blake3Hex {
+    pub fn parse(value: impl Into<String>) -> Result<Self, String> {
+        let raw = value.into();
+        if kiln_types::is_valid_lowercase_blake3_hex(&raw) {
+            Ok(Self(raw))
+        } else {
+            Err("invalid lowercase 64-character hexadecimal BLAKE3 digest".to_owned())
+        }
+    }
+
+    #[must_use]
+    pub fn from_hash(hash: blake3::Hash) -> Self {
+        Self(hash.to_hex().to_string())
+    }
+
+    #[must_use]
+    pub fn of_bytes(bytes: &[u8]) -> Self {
+        Self::from_hash(blake3::hash(bytes))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for Blake3Hex {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl From<Blake3Hex> for String {
+    fn from(value: Blake3Hex) -> Self {
+        value.0
+    }
+}
+
+impl std::ops::Deref for Blake3Hex {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<str> for Blake3Hex {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for Blake3Hex {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl PartialEq<str> for Blake3Hex {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for Blake3Hex {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<String> for Blake3Hex {
+    fn eq(&self, other: &String) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<Blake3Hex> for str {
+    fn eq(&self, other: &Blake3Hex) -> bool {
+        self == other.0
+    }
+}
+
+impl PartialEq<Blake3Hex> for &str {
+    fn eq(&self, other: &Blake3Hex) -> bool {
+        *self == other.0
+    }
+}
+
+impl PartialEq<Blake3Hex> for String {
+    fn eq(&self, other: &Blake3Hex) -> bool {
+        *self == other.0
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReportBinding {
@@ -50,7 +151,7 @@ pub struct ReportUpload {
     pub kind: ReportKind,
     pub name: String,
     pub body_base64: Option<String>,
-    pub blake3: Option<String>,
+    pub blake3: Option<Blake3Hex>,
     pub unavailable: Option<String>,
 }
 
@@ -69,7 +170,7 @@ impl<'de> Deserialize<'de> for ReportUpload {
             kind: ReportKind,
             name: String,
             body_base64: Option<String>,
-            blake3: Option<String>,
+            blake3: Option<Blake3Hex>,
             unavailable: Option<String>,
         }
         let wire = Wire::deserialize(deserializer)?;

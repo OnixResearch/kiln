@@ -1,9 +1,11 @@
-use std::io::{Cursor, Read};
+use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kiln_types::{ContentId, Diagnostic};
 use kiln_provider_api::{EventStoreSnapshot, InfrastructureFailure, PortFailure};
+use kiln_types::{ContentId, Diagnostic};
+use rustls_pki_types::CertificateDer;
+use rustls_pki_types::pem::PemObject;
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
@@ -45,7 +47,7 @@ impl HttpCelldRuntime {
                 "a secret and deadline are required",
             ));
         }
-        let certificates = rustls_pemfile::certs(&mut Cursor::new(trusted_ca_pem))
+        let certificates = CertificateDer::pem_slice_iter(trusted_ca_pem)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| domain("celld_ca", "trusted origin certificate is invalid"))?;
         if certificates.is_empty() {

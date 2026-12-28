@@ -33,7 +33,7 @@ fn seed_existing_log_chunks(
         };
         let payload = format!("pre-{index:04}\n");
         let bytes = payload.as_bytes();
-        let digest = blake3::hash(bytes).to_hex().to_string();
+        let digest = crate::reports::Blake3Hex::of_bytes(bytes);
         let mut chunk = crate::engine::model::LogChunk {
             id: String::new(),
             attempt_id: attempt_id.clone(),

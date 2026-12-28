@@ -191,7 +191,8 @@ impl crate::engine::Engine {
             stream: upload.stream,
             cursor: upload.cursor,
             bytes: bytes.len(),
-            blake3: upload.blake3,
+            blake3: crate::reports::Blake3Hex::parse(upload.blake3)
+                .map_err(|_| "log chunk blake3 invalid")?,
             truncated: upload.truncated,
         };
         chunk.id = chunk.identity(id)?.as_str().to_owned();

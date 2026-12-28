@@ -28,7 +28,7 @@ pub(super) fn envelope(bytes: &[u8]) -> super::CacheEnvelope {
         key: key(),
         files: vec![super::CacheFile {
             path: "target/cache/object".into(),
-            blake3: blake3::hash(bytes).to_hex().to_string(),
+            blake3: crate::reports::Blake3Hex::of_bytes(bytes),
             body_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
         }],
     })

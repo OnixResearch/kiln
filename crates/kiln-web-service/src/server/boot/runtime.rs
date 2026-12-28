@@ -52,7 +52,8 @@ pub(crate) fn tls_config(
         false,
     )
     .map_err(|_| "TLS certificate unavailable or unsafe".to_owned())?;
-    let certificates = rustls_pemfile::certs(&mut std::io::BufReader::new(certificate.as_slice()))
+    use rustls_pki_types::pem::{Error as PemError, PemObject as _};
+    let certificates = rustls_pki_types::CertificateDer::pem_slice_iter(certificate.as_slice())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| "TLS certificate malformed".to_owned())?;
     if certificates.is_empty() {
@@ -66,9 +67,13 @@ pub(crate) fn tls_config(
         )
         .map_err(|_| "TLS key unavailable or unsafe".to_owned())?,
     );
-    let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(key_bytes.as_slice()))
-        .map_err(|_| "TLS key malformed".to_owned())?
-        .ok_or_else(|| "TLS key empty".to_owned())?;
+    let key =
+        rustls_pki_types::PrivateKeyDer::from_pem_slice(key_bytes.as_slice()).map_err(|error| {
+            match error {
+                PemError::NoItemsFound => "TLS key empty".to_owned(),
+                _ => "TLS key malformed".to_owned(),
+            }
+        })?;
     let mut config =
         rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
             .with_no_client_auth()
@@ -240,7 +245,8 @@ mod tests {
     ) -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut roots = rustls::RootCertStore::empty();
-        for cert in rustls_pemfile::certs(&mut std::io::Cursor::new(TLS_CA)) {
+        use rustls_pki_types::pem::PemObject as _;
+        for cert in rustls_pki_types::CertificateDer::pem_slice_iter(TLS_CA) {
             let der = cert.map_err(|err| format!("ca cert parse: {err}"))?;
             roots
                 .add(der)

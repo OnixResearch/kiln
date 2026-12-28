@@ -875,7 +875,9 @@ pub fn build_provenance_chain(
     observation: &BuildEvaluationObservation,
     host_system_path: Option<&str>,
 ) -> MantleProvenanceChain {
-    let commit_sha = observation.pipeline_revision.as_str().to_owned();
+    let commit_sha = super::snapshot::ProvenanceCommitRevision::from_revision(
+        observation.pipeline_revision.clone(),
+    );
     let aterm_hash = observation.derivation_identity.as_ref().map_or_else(
         || format!("b3:{}", observation.plan_identity.as_str()),
         |id| format!("b3:{}", id.as_str()),
@@ -1692,7 +1694,7 @@ pub fn build_status_snapshot(facts: MantleHostFacts, metrics: &MantleMetricsStat
     let provenance = match (&metrics.provenance, &facts.host_system_path) {
         (Some(existing), _) => Some(existing.clone()),
         (None, Some(sys_path)) if !sys_path.trim().is_empty() => Some(MantleProvenanceChain {
-            commit_sha: String::new(),
+            commit_sha: super::snapshot::ProvenanceCommitRevision::empty(),
             aterm_hash: String::new(),
             nar_sha256: String::new(),
             host_system_path: sys_path.clone(),

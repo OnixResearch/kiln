@@ -2,11 +2,13 @@
 //! fan-outs (`#98`) to `kiln-web-service`.
 
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read};
+use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
+use rustls_pki_types::CertificateDer;
+use rustls_pki_types::pem::PemObject;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -110,7 +112,7 @@ impl WebRunbookDispatchClient {
     ) -> PortResult<Self> {
         validate_https_origin(&config.service_origin)?;
         validate_bounds(&config, &token)?;
-        let certificates = rustls_pemfile::certs(&mut Cursor::new(ca_certificate_pem))
+        let certificates = CertificateDer::pem_slice_iter(ca_certificate_pem)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| {
                 domain(

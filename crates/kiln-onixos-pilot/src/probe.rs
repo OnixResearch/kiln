@@ -195,7 +195,8 @@ fn exchange(
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut roots = rustls::RootCertStore::empty();
     // Parent supplies a certificate chain suitable as a trust anchor (fresh self-signed is supported).
-    for certificate in rustls_pemfile::certs(&mut BufReader::new(
+    use rustls_pki_types::pem::PemObject as _;
+    for certificate in rustls_pki_types::CertificateDer::pem_reader_iter(&mut BufReader::new(
         File::open(&http.tls.certificate_path).map_err(|error| error.to_string())?,
     )) {
         roots

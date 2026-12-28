@@ -180,7 +180,7 @@ fn read_regular_file(
     }
     state.files.push(crate::cache::CacheFile {
         path: relative.into(),
-        blake3: blake3::hash(&bytes).to_hex().to_string(),
+        blake3: crate::reports::Blake3Hex::of_bytes(&bytes),
         body_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
     });
     Ok(())

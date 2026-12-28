@@ -92,8 +92,8 @@ fn open_tls_stream(
     let socket = std::net::TcpStream::connect_timeout(&addr, connect_timeout).ok()?;
     // Use the same committed fixture CA as the real service; never disable verification.
     let mut roots = rustls::RootCertStore::empty();
-    let mut pem = std::io::Cursor::new(CA);
-    let certs = rustls_pemfile::certs(&mut pem)
+    use rustls_pki_types::pem::PemObject as _;
+    let certs = rustls_pki_types::CertificateDer::pem_slice_iter(CA)
         .collect::<Result<Vec<_>, _>>()
         .ok()?;
     if roots.add_parsable_certificates(certs).0 == 0 {

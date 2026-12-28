@@ -442,14 +442,14 @@ fn only_proven_presend_failure_retries_with_same_recipient_identity_and_bounded_
 fn configured_https_receiver_accepts_published_mention_and_subscription_after_durable_restart()
 -> TestResult {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let certs = rustls_pemfile::certs(&mut std::io::Cursor::new(include_bytes!(
+    use rustls_pki_types::pem::PemObject as _;
+    let certs = rustls_pki_types::CertificateDer::pem_slice_iter(include_bytes!(
         "../../../../fixtures/http-observation/tls/cert.pem"
-    )))
+    ))
     .collect::<Result<Vec<_>, _>>()?;
-    let key = rustls_pemfile::private_key(&mut std::io::Cursor::new(include_bytes!(
+    let key = rustls_pki_types::PrivateKeyDer::from_pem_slice(include_bytes!(
         "../../../../fixtures/http-observation/tls/key.pem"
-    )))?
-    .ok_or("missing TLS key")?;
+    ))?;
     let tls = Arc::new(
         rustls::ServerConfig::builder()
             .with_no_client_auth()

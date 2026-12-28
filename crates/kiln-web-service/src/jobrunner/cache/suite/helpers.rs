@@ -35,7 +35,7 @@ pub(super) fn sample_entry(files: Vec<crate::cache::CacheFile>) -> crate::cache:
 pub(super) fn sample_file(path: &str, bytes: &[u8]) -> crate::cache::CacheFile {
     crate::cache::CacheFile {
         path: path.into(),
-        blake3: blake3::hash(bytes).to_hex().to_string(),
+        blake3: crate::reports::Blake3Hex::of_bytes(bytes),
         body_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
     }
 }

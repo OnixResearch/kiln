@@ -156,7 +156,7 @@ fn project_node_check(
                     report
                         .artifact
                         .as_ref()
-                        .map(|artifact| artifact.blake3.clone())
+                        .map(|artifact| artifact.blake3.as_str().to_owned())
                 })
         });
     kiln_review_core::change_review::CiCheck {

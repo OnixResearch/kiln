@@ -56,8 +56,9 @@ fn tls_connect(
     Box<dyn std::error::Error>,
 > {
     let mut roots = rustls::RootCertStore::empty();
-    let mut pem = std::io::Cursor::new(CA);
-    let certs = rustls_pemfile::certs(&mut pem).collect::<Result<Vec<_>, _>>()?;
+    use rustls_pki_types::pem::PemObject as _;
+    let certs =
+        rustls_pki_types::CertificateDer::pem_slice_iter(CA).collect::<Result<Vec<_>, _>>()?;
     roots.add_parsable_certificates(certs);
     let _installed = rustls::crypto::ring::default_provider()
         .install_default()

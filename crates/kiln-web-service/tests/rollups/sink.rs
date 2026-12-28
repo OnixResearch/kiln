@@ -156,10 +156,10 @@ pub fn start_tls_webhook_receiver(
     }
     let cert_pem = super::setup::tls_fixture_bytes("cert.pem")?;
     let key_pem = super::setup::tls_fixture_bytes("key.pem")?;
+    use rustls_pki_types::pem::PemObject as _;
     let certs: Vec<_> =
-        rustls_pemfile::certs(&mut std::io::Cursor::new(cert_pem)).collect::<Result<_, _>>()?;
-    let key = rustls_pemfile::private_key(&mut std::io::Cursor::new(key_pem))?
-        .ok_or("missing TLS private key")?;
+        rustls_pki_types::CertificateDer::pem_slice_iter(&cert_pem).collect::<Result<_, _>>()?;
+    let key = rustls_pki_types::PrivateKeyDer::from_pem_slice(&key_pem)?;
     let tls_cfg = std::sync::Arc::new(
         rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
             .with_no_client_auth()

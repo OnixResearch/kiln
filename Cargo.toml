@@ -181,7 +181,7 @@ base64 = "0.22.1"
 ed25519-dalek = "=2.2.0"
 fs2 = "0.4.3"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pemfile = "2.2.0"
+rustls-pki-types = { version = "1.15.1", features = ["std"] }
 tokio-rustls = { version = "0.26.6", default-features = false }
 zeroize = "1.8.1"
 preserves = { version = "5.0.0-rc.7", features = ["serde"] }

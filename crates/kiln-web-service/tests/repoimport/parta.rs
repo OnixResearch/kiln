@@ -54,8 +54,9 @@ pub fn tls_connect(
 ) -> TestResult<rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>> {
     let ca_bytes = tls_fixture_bytes("ca-cert.pem")?;
     let mut roots = rustls::RootCertStore::empty();
-    let mut pem = std::io::Cursor::new(ca_bytes);
-    let certs = rustls_pemfile::certs(&mut pem).collect::<Result<Vec<_>, _>>()?;
+    use rustls_pki_types::pem::PemObject as _;
+    let certs = rustls_pki_types::CertificateDer::pem_slice_iter(&ca_bytes)
+        .collect::<Result<Vec<_>, _>>()?;
     roots.add_parsable_certificates(certs);
     if let Err(provider) = rustls::crypto::ring::default_provider().install_default() {
         drop(provider);

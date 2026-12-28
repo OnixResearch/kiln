@@ -26,12 +26,9 @@ pub(in crate::engine::verify::suite) fn make_record(
     ))?;
     let pipeline = crate::engine::identity(&project.workflow)?;
     let plan = build_plan(project, &source, &run_identity, &pipeline)?;
-    let execution = kiln_types::ExternalRef::new(
-        "kiln",
-        "independent-verification",
-        run_identity.as_str(),
-    )
-    .map_err(crate::engine::verify::proof::debug_text)?;
+    let execution =
+        kiln_types::ExternalRef::new("kiln", "independent-verification", run_identity.as_str())
+            .map_err(crate::engine::verify::proof::debug_text)?;
     let artifact_hash = blake3::hash(FIXTURE_EVIDENCE).to_hex().to_string();
     let observation = parts::build_observation(
         &plan,
@@ -136,7 +133,7 @@ fn attach_evidence(
         node_id: "job".into(),
         attempt_id: record.plan.attempt_id.clone(),
         bytes: FIXTURE_EVIDENCE.len(),
-        blake3: artifact_hash,
+        blake3: crate::reports::Blake3Hex::parse(artifact_hash)?,
         download_path: format!("/api/runs/{}/artifacts/{}", record.id, artifact_id.as_str()),
     };
     record.artifacts.push(artifact.clone());

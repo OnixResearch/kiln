@@ -188,8 +188,14 @@ impl MantleFleetModuleInvariant {
                 detail: format!("invalid mantle store path: {:?}", self.store_path),
             });
         }
-        validate_digest("mantle_fleet.rustc_wrapper_blake3", &self.rustc_wrapper_blake3)?;
-        validate_digest("mantle_fleet.fleet_module_blake3", &self.fleet_module_blake3)?;
+        validate_digest(
+            "mantle_fleet.rustc_wrapper_blake3",
+            &self.rustc_wrapper_blake3,
+        )?;
+        validate_digest(
+            "mantle_fleet.fleet_module_blake3",
+            &self.fleet_module_blake3,
+        )?;
         if !bounded_non_empty_text(&self.binary_cache_uri) {
             return Err(MultiKernelFleetError::MantleFleetInvariantViolated {
                 host: host.to_owned(),
@@ -224,7 +230,10 @@ impl MnemeAgentClientInvariant {
                 detail: "module_id must be non-empty bounded text".to_owned(),
             });
         }
-        validate_digest("mneme_client.client_module_blake3", &self.client_module_blake3)?;
+        validate_digest(
+            "mneme_client.client_module_blake3",
+            &self.client_module_blake3,
+        )?;
         validate_digest(
             "mneme_client.host_derivation_blake3",
             &self.host_derivation_blake3,
@@ -380,7 +389,10 @@ impl MultiArchFleetManifest {
                 actual: self.schema_version.clone(),
             });
         }
-        validate_digest("manifest.fleet_revision_blake3", &self.fleet_revision_blake3)?;
+        validate_digest(
+            "manifest.fleet_revision_blake3",
+            &self.fleet_revision_blake3,
+        )?;
         self.lowering_receipts.validate()?;
         if self.hosts.is_empty() {
             return Err(MultiKernelFleetError::EmptyFleetManifest);
@@ -448,7 +460,10 @@ impl MultiArchFleetManifest {
 
         let mut ordered: Vec<&MultiArchHostManifest> = self.hosts.iter().collect();
         ordered.sort_by(|left, right| left.host.cmp(&right.host));
-        hash_u64(&mut hasher, u64::try_from(ordered.len()).unwrap_or(u64::MAX));
+        hash_u64(
+            &mut hasher,
+            u64::try_from(ordered.len()).unwrap_or(u64::MAX),
+        );
         for host in ordered {
             hash_str(&mut hasher, &host.host);
             hash_str(&mut hasher, host.arch.as_str());
@@ -495,7 +510,11 @@ pub struct FleetExecutionBrake {
 
 impl FleetExecutionBrake {
     /// Enforce execution brake invariants against a single host transition command.
-    pub fn enforce(&self, host: &str, command_argv: &[String]) -> Result<(), MultiKernelFleetError> {
+    pub fn enforce(
+        &self,
+        host: &str,
+        command_argv: &[String],
+    ) -> Result<(), MultiKernelFleetError> {
         if self.blocked_argv_prefixes.len() > MAX_BLOCKED_ARGV_PREFIXES {
             return Err(MultiKernelFleetError::CollectionLimitExceeded {
                 field: "brake.blocked_argv_prefixes",
@@ -535,7 +554,9 @@ impl FleetExecutionBrake {
                 });
             }
             if joined.starts_with(prefix.as_str())
-                || command_argv.iter().any(|arg| arg.starts_with(prefix.as_str()))
+                || command_argv
+                    .iter()
+                    .any(|arg| arg.starts_with(prefix.as_str()))
             {
                 return Err(MultiKernelFleetError::BlockedArgvPrefix {
                     prefix: prefix.clone(),
@@ -587,7 +608,10 @@ impl CohortBeforeMetalProof {
                 actual: self.wave_id.clone(),
             });
         }
-        validate_digest("cohort.cohort_manifest_blake3", &self.cohort_manifest_blake3)?;
+        validate_digest(
+            "cohort.cohort_manifest_blake3",
+            &self.cohort_manifest_blake3,
+        )?;
         validate_digest("expected_manifest_digest", expected_manifest_digest)?;
         if self.nodes.len() > MAX_COHORT_NODES {
             return Err(MultiKernelFleetError::CollectionLimitExceeded {
@@ -765,7 +789,10 @@ impl fmt::Display for MultiKernelFleetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidSchema { expected, actual } => {
-                write!(f, "invalid schema_version {actual:?}, expected {expected:?}")
+                write!(
+                    f,
+                    "invalid schema_version {actual:?}, expected {expected:?}"
+                )
             }
             Self::InvalidField { field } => write!(f, "invalid field {field}"),
             Self::InvalidDigest { field } => {
@@ -860,7 +887,10 @@ impl fmt::Display for MultiKernelFleetError {
                 "approval for {host:?} expired at boundary: now {now_unix_s} >= {expires_at_exclusive_unix_s}"
             ),
             Self::InvalidCohortWaveId { expected, actual } => {
-                write!(f, "invalid cohort wave id {actual:?}, expected {expected:?}")
+                write!(
+                    f,
+                    "invalid cohort wave id {actual:?}, expected {expected:?}"
+                )
             }
             Self::CohortBootFailed { node_id } => {
                 write!(f, "ChaosControl cohort node {node_id:?} failed boot")
@@ -996,7 +1026,10 @@ pub fn verify_onix_deploy_admission_receipt(
             actual: receipt.schema_version.clone(),
         });
     }
-    validate_digest("receipt.fleet_manifest_digest", &receipt.fleet_manifest_digest)?;
+    validate_digest(
+        "receipt.fleet_manifest_digest",
+        &receipt.fleet_manifest_digest,
+    )?;
     validate_digest("receipt.receipt_digest", &receipt.receipt_digest)?;
     if receipt.generation_seal_status != GenerationSealStatus::ZeroExclusion
         || receipt.generation_seal_marker != GENERATION_SEAL_ZERO_EXCLUSION_MARKER
@@ -1056,13 +1089,7 @@ pub fn compute_admission_receipt_digest(receipt: &OnixDeployAdmissionReceipt) ->
 }
 
 /// Return `true` iff `value` is a canonical 64-character lowercase hexadecimal `BLAKE3` digest.
-#[must_use]
-pub fn is_canonical_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LEN
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
+pub use kiln_types::is_valid_lowercase_blake3_hex as is_canonical_blake3_hex;
 
 fn validate_digest(field: &'static str, value: &str) -> Result<(), MultiKernelFleetError> {
     if is_canonical_blake3_hex(value) {
@@ -1093,11 +1120,7 @@ mod tests {
         blake3::hash(label.as_bytes()).to_hex().to_string()
     }
 
-    fn host_entry(
-        host: &str,
-        arch: FleetTargetArch,
-        generation_id: u64,
-    ) -> MultiArchHostManifest {
+    fn host_entry(host: &str, arch: FleetTargetArch, generation_id: u64) -> MultiArchHostManifest {
         let tree_root = hash_of(&format!("{host}-gen-{generation_id}-tree"));
         MultiArchHostManifest {
             host: host.to_owned(),
@@ -1290,7 +1313,10 @@ mod tests {
 
         // 3. Missing aarch64 host coverage (dropping britton-mac-pro & edge-bsd-01)
         let mut missing_aarch64 = base.clone();
-        missing_aarch64.manifest.hosts.retain(|h| h.arch.is_x86_64());
+        missing_aarch64
+            .manifest
+            .hosts
+            .retain(|h| h.arch.is_x86_64());
         assert_eq!(
             admit_multi_kernel_onix_deploy(&missing_aarch64),
             Err(MultiKernelFleetError::MissingArchCoverage { arch: "aarch64" })

@@ -1,0 +1,52 @@
+# Cargo-deny supply-chain advisory policy for OnixResearch/kiln.
+#
+# Run: `cargo deny check advisories`
+# All patchable vulnerabilities, yanked crates, and direct unmaintained crates
+# (including `rustls-pemfile`) must be fixed in Cargo.toml / Cargo.lock rather
+# than added here. Only upstream- or pin-blocked advisories with explicit
+# rationale are listed below and must be pruned as soon as upstream releases
+# or coordinated workspace upgrades unblock them.
+
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+unmaintained = "all"
+ignore = [
+  # --- Upstream- / pin-blocked vulnerabilities ---
+  { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 via elliptic-curve 0.13.8 (ssh-key 0.6.7 / radicle-crypto =0.19.0 and p256/k256 0.13 in kiln-adapter-tangled); awaiting upstream >=0.7.6 ecosystem migration" },
+  { id = "RUSTSEC-2023-0071", reason = "rsa 0.9.10 Marvin Attack via ssh-key 0.6.7 (radicle-crypto =0.19.0) and secretspec 0.17.0 (vendor/basalt); awaiting upstream rsa >=0.10.0 migration; kiln does not expose RSA decryption oracle paths" },
+  { id = "RUSTSEC-2024-0344", reason = "curve25519-dalek 3.2.0 via ed25519-dalek 1.0.1 in experimental libpijul =1.0.0-beta.11 (kiln-adapter-pijul); workspace pins ed25519-dalek =2.2.0 / curve25519-dalek 4.1.4 + 5.1.1" },
+  { id = "RUSTSEC-2022-0093", reason = "ed25519-dalek 1.0.1 in experimental libpijul =1.0.0-beta.11 (kiln-adapter-pijul); workspace directly pins ed25519-dalek =2.2.0" },
+  { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 backend bug on 3.2.0 (libpijul =1.0.0-beta.11) and 4.1.4 (ed25519-dalek =2.2.0 / ssh-key 0.6.7); 5.0.0 upgraded to 5.1.1; AVX-512 backend is not enabled in kiln" },
+  { id = "RUSTSEC-2026-0459", reason = "libsqlite3-sys 0.38.2 via pinned rusqlite =0.40.2 in workspace Cargo.toml; fix requires libsqlite3-sys >=0.39.0 / coordinated rusqlite major bump" },
+  { id = "RUSTSEC-2026-0649", reason = "serde_json 1.0.149 exact-pinned in vendor/ucan/Cargo.toml (=1.0.149); tracked for vendor/ucan pin lift to >=1.0.157" },
+  { id = "RUSTSEC-2026-0650", reason = "serde_json 1.0.149 exact-pinned in vendor/ucan/Cargo.toml (=1.0.149); tracked for vendor/ucan pin lift to >=1.0.157" },
+  { id = "RUSTSEC-2026-0659", reason = "serde_json 1.0.149 exact-pinned in vendor/ucan/Cargo.toml (=1.0.149); tracked for vendor/ucan pin lift to >=1.0.156" },
+
+  # --- Upstream- / pin-blocked unsound advisories ---
+  { id = "RUSTSEC-2026-0097", reason = "rand 0.7.3 via ed25519-dalek 1.0.1 in experimental libpijul =1.0.0-beta.11 (kiln-adapter-pijul); requires upstream libpijul migration off ed25519-dalek 1.x" },
+  { id = "RUSTSEC-2026-0486", reason = "rustix 1.1.4 exact-pinned (=1.1.4) in kiln-hosted, kiln-cairn-service, kiln-review-service, kiln-web-service; tracked for coordinated pin lift to >=1.1.6" },
+  { id = "RUSTSEC-2026-0706", reason = "git2 0.21.0 exact-pinned (=0.21.0) in workspace Cargo.toml; fix requires coordinated >=0.22.0 bump across radicle/git2 adapters" },
+  { id = "RUSTSEC-2026-0574", reason = "heapless 0.7.17 via postcard 1.1.3 (pinned irpc =1.0.0, iroh-blobs =0.105.0, iroh-gossip =0.103.0, rcan =0.4.1); awaiting upstream heapless >=0.9.4" },
+  { id = "RUSTSEC-2026-0575", reason = "heapless 0.7.17 via postcard 1.1.3 (pinned irpc/iroh/rcan); awaiting upstream heapless >=0.9.4" },
+  { id = "RUSTSEC-2026-0576", reason = "heapless 0.7.17 via postcard 1.1.3 (pinned irpc/iroh/rcan); awaiting upstream heapless >=0.9.4" },
+  { id = "RUSTSEC-2026-0577", reason = "heapless 0.7.17 via postcard 1.1.3 (pinned irpc/iroh/rcan); awaiting upstream heapless >=0.9.4" },
+  { id = "RUSTSEC-2026-0578", reason = "heapless 0.7.17 via postcard 1.1.3 (pinned irpc/iroh/rcan); awaiting upstream heapless >=0.9.4" },
+  { id = "RUSTSEC-2026-0579", reason = "heapless 0.7.17 via postcard 1.1.3 (pinned irpc/iroh/rcan); awaiting upstream heapless >=0.9.4" },
+  { id = "RUSTSEC-2026-0580", reason = "heapless 0.7.17 via postcard 1.1.3 (pinned irpc/iroh/rcan); awaiting upstream heapless >=0.9.4" },
+  { id = "RUSTSEC-2026-0581", reason = "heapless 0.7.17 via postcard 1.1.3 (pinned irpc/iroh/rcan); awaiting upstream heapless >=0.9.4" },
+  { id = "RUSTSEC-2026-0582", reason = "heapless 0.7.17 via postcard 1.1.3 (pinned irpc/iroh/rcan); awaiting upstream heapless >=0.9.4" },
+
+  # --- Upstream-blocked unmaintained advisories ---
+  { id = "RUSTSEC-2023-0089", reason = "atomic-polyfill 1.0.3 via heapless 0.7.17 -> postcard 1.1.3 (pinned irpc =1.0.0, iroh-blobs =0.105.0, iroh-gossip =0.103.0, rcan =0.4.1)" },
+  { id = "RUSTSEC-2025-0141", reason = "bincode 1.3.3 via zstd-seekable 0.1.23 and experimental libpijul =1.0.0-beta.11 (kiln-adapter-pijul)" },
+  { id = "RUSTSEC-2024-0384", reason = "instant 0.1.13 via parking_lot 0.11.2 -> pinned sanakirja =2.0.0-beta / libpijul =1.0.0-beta.11 (kiln-adapter-pijul)" },
+  { id = "RUSTSEC-2024-0370", reason = "proc-macro-error 0.4.12 via genawaiter 0.99.1 -> pinned bao-tree =0.17.0 and iroh-blobs =0.105.0" },
+  { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml 0.2.11 via serde_yaml 0.9.34+deprecated in kiln-hosted and kiln-adapter-tangled; tracked separately for serde_yaml replacement" },
+  { id = "RUSTSEC-2026-0542", reason = "humantime 2.4.0 via n0-qlog 0.2.0 -> noq-proto 1.5.0 -> pinned iroh =1.5.0" },
+  { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 via netwatch 0.20.2 / wmi 0.18.4 -> pinned iroh =1.5.0 (workspace directly uses jiff)" },
+]

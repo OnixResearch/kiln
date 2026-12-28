@@ -12,12 +12,13 @@ use ed25519_dalek::{Signer, SigningKey};
 use kiln_ci_core::domain::{AttemptState, Event, Outcome, RunState, State};
 use kiln_ci_core::operations::JournalRecord;
 use kiln_ci_core::task_ops::LogStreamMeta;
-use kiln_types::{AttemptId, CommandId, ExternalRef, ProviderProfileId, RunId, StreamId};
 use kiln_observe_core::{
     LogWindow, ObservationRequest, ObservationView, ObservationWindow, ReviewWindow, ViewBody,
     ViewRequest, project_observation,
 };
+use kiln_types::{AttemptId, CommandId, ExternalRef, ProviderProfileId, RunId, StreamId};
 use rustls::pki_types::ServerName;
+use rustls_pki_types::pem::PemObject;
 use serde::Deserialize;
 use ucan::{
     AudienceDid, CapabilityDocument, CapabilitySet, CaveatDocument, CompactToken,
@@ -295,7 +296,9 @@ fn tls_exchange(address: SocketAddr, request: &[u8]) -> Vec<u8> {
     ensure_provider();
     let cert_file = File::open(tls_path("ca-cert.pem")).unwrap_or_else(|_| unreachable!());
     let mut roots = rustls::RootCertStore::empty();
-    for certificate in rustls_pemfile::certs(&mut BufReader::new(cert_file)) {
+    for certificate in
+        rustls_pki_types::CertificateDer::pem_reader_iter(&mut BufReader::new(cert_file))
+    {
         let certificate = certificate.unwrap_or_else(|_| unreachable!());
         roots.add(certificate).unwrap_or_else(|_| unreachable!());
     }

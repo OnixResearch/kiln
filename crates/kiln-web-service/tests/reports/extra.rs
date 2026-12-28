@@ -40,7 +40,7 @@ fn upload_checks_all_binding_dimensions_hash_and_absence_without_inventing_tests
         assert!(kiln_web_service::reports::validate_upload(&changed, &super::binding()).is_err());
     }
     let mut changed = original.clone();
-    changed.blake3 = Some("0".repeat(64));
+    changed.blake3 = Some(kiln_web_service::reports::Blake3Hex::parse("0".repeat(64))?);
     assert!(kiln_web_service::reports::validate_upload(&changed, &super::binding()).is_err());
     changed = original.clone();
     changed.name = "../report.xml".into();

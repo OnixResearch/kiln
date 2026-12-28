@@ -164,7 +164,7 @@ impl AuthProfile {
         if self
             .revoked_proof_references
             .iter()
-            .any(|reference| !is_blake3_hex(reference))
+            .any(|reference| !kiln_types::is_valid_lowercase_blake3_hex(reference))
         {
             return Err(ObserveError::new(
                 "invalid_revocation_reference",
@@ -180,10 +180,6 @@ impl AuthProfile {
         crate::ucan_auth::verify_ucan_proof_anchors(self)?;
         Ok(())
     }
-}
-
-fn is_blake3_hex(value: &str) -> bool {
-    kiln_types::is_valid_lowercase_blake3_hex(value)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

@@ -57,7 +57,12 @@ fn validate_record<'a>(
         kind: record.kind,
         name: record.name.clone(),
         body_base64: None,
-        blake3: record.report.as_ref().map(|r| r.source_blake3.clone()),
+        blake3: record
+            .report
+            .as_ref()
+            .map(|r| crate::reports::Blake3Hex::parse(r.source_blake3.clone()))
+            .transpose()
+            .map_err(|_| "stored report blake3 invalid")?,
         unavailable: record.unavailable.clone(),
     };
     if record_digest(&run.id, &upload)? != record.id {

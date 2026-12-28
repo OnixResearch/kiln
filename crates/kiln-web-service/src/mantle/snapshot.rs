@@ -85,11 +85,56 @@ pub struct MantleCacheDiffSummary {
     pub summary: String,
 }
 
+/// Bounded provenance revision identifier: empty when only a host path is known,
+/// or a validated `kiln_types::PipelineRevisionId` for a recorded Mantle build.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ProvenanceCommitRevision(Option<kiln_types::PipelineRevisionId>);
+
+impl ProvenanceCommitRevision {
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self(None)
+    }
+
+    #[must_use]
+    pub const fn from_revision(revision: kiln_types::PipelineRevisionId) -> Self {
+        Self(Some(revision))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0
+            .as_ref()
+            .map_or("", kiln_types::PipelineRevisionId::as_str)
+    }
+}
+
+impl TryFrom<String> for ProvenanceCommitRevision {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value.is_empty() {
+            Ok(Self(None))
+        } else {
+            kiln_types::PipelineRevisionId::new(value)
+                .map(|rev| Self(Some(rev)))
+                .map_err(|diag| diag.message)
+        }
+    }
+}
+
+impl From<ProvenanceCommitRevision> for String {
+    fn from(value: ProvenanceCommitRevision) -> Self {
+        value.as_str().to_owned()
+    }
+}
+
 /// Cryptographic provenance chain for the latest Mantle build (`commit -> aterm -> nar -> host`).
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MantleProvenanceChain {
-    #[serde(default = "empty_string")]
-    pub commit_sha: String,
+    #[serde(default)]
+    pub commit_sha: ProvenanceCommitRevision,
     #[serde(default = "empty_string")]
     pub aterm_hash: String,
     #[serde(default = "empty_string")]

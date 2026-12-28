@@ -180,7 +180,8 @@ impl crate::engine::Engine {
             node_id: input.node_id.to_owned(),
             attempt_id,
             bytes: input.bytes.len(),
-            blake3: input.source_blake3.to_owned(),
+            blake3: crate::reports::Blake3Hex::parse(input.source_blake3)
+                .map_err(|_| "report source blake3 invalid")?,
             download_path: format!("/api/runs/{}/artifacts/{artifact_id}", input.run_id),
         }))
     }

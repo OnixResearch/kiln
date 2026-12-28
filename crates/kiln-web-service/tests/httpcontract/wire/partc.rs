@@ -27,12 +27,12 @@ fn build_server_config() -> Result<std::sync::Arc<rustls::ServerConfig>, String>
     {
         // Already installed in this test process.
     }
-    let certs = rustls_pemfile::certs(&mut std::io::Cursor::new(super::parta::CERT))
+    use rustls_pki_types::pem::PemObject as _;
+    let certs = rustls_pki_types::CertificateDer::pem_slice_iter(super::parta::CERT)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("cert parse: {error}"))?;
-    let key = rustls_pemfile::private_key(&mut std::io::Cursor::new(super::parta::KEY))
-        .map_err(|error| format!("key parse: {error}"))?
-        .ok_or_else(|| "private key absent".to_owned())?;
+    let key = rustls_pki_types::PrivateKeyDer::from_pem_slice(super::parta::KEY)
+        .map_err(|error| format!("key parse: {error}"))?;
     let config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)

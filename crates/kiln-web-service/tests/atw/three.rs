@@ -16,12 +16,12 @@ const TLS_CA: &[u8] = include_bytes!(concat!(
 
 fn server_tls_config() -> super::support::TestResult<std::sync::Arc<rustls::ServerConfig>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let certs = rustls_pemfile::certs(&mut std::io::Cursor::new(TLS_CERT))
+    use rustls_pki_types::pem::PemObject as _;
+    let certs = rustls_pki_types::CertificateDer::pem_slice_iter(TLS_CERT)
         .collect::<Result<Vec<_>, _>>()
         .map_err(super::support::err)?;
-    let key = rustls_pemfile::private_key(&mut std::io::Cursor::new(TLS_KEY))
-        .map_err(super::support::err)?
-        .ok_or_else(|| String::from("missing tls key"))?;
+    let key =
+        rustls_pki_types::PrivateKeyDer::from_pem_slice(TLS_KEY).map_err(super::support::err)?;
     let mut cfg = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
         .with_no_client_auth()
         .with_single_cert(certs, key)
@@ -35,7 +35,8 @@ fn client_tls_config(
 ) -> super::support::TestResult<std::sync::Arc<rustls::ClientConfig>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut roots = rustls::RootCertStore::empty();
-    for cert in rustls_pemfile::certs(&mut std::io::Cursor::new(TLS_CA)) {
+    use rustls_pki_types::pem::PemObject as _;
+    for cert in rustls_pki_types::CertificateDer::pem_slice_iter(TLS_CA) {
         roots
             .add(cert.map_err(super::support::err)?)
             .map_err(super::support::err)?;
