@@ -235,9 +235,11 @@ impl IrohClient {
     }
 
     pub async fn exchange(&self, request: &ExchangeRequest) -> Result<ExchangeResponse, Error> {
-        let body = self.profile.encode_admitted_request(request)?;
-        let (_body, response) = self.exchange_body(request, &body).await?;
-        Ok(response)
+        self.profile
+            .exchange_admitted(request, |body| async move {
+                self.exchange_body(request, &body).await
+            })
+            .await
     }
 
     // r[impl kiln.iroh.workflow.transport] r[impl kiln.iroh.workflow.recovery]

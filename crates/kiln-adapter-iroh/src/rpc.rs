@@ -251,9 +251,11 @@ impl WorkflowRpcClient {
     }
 
     pub async fn exchange(&self, request: &ExchangeRequest) -> Result<ExchangeResponse, Error> {
-        let body = self.profile.encode_admitted_request(request)?;
-        let (_bytes, response) = self.exchange_raw(request, &body).await?;
-        Ok(response)
+        self.profile
+            .exchange_admitted(request, |body| async move {
+                self.exchange_raw(request, &body).await
+            })
+            .await
     }
 
     pub async fn exchange_raw(

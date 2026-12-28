@@ -113,6 +113,20 @@ impl Profile {
         serde_json::to_vec(request).map_err(|_| Error::InvalidRequest)
     }
 
+    pub(crate) async fn exchange_admitted<F, Fut>(
+        &self,
+        request: &ExchangeRequest,
+        send: F,
+    ) -> Result<ExchangeResponse, Error>
+    where
+        F: FnOnce(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = Result<(Vec<u8>, ExchangeResponse), Error>>,
+    {
+        let body = self.encode_admitted_request(request)?;
+        let (_bytes, response) = send(body).await?;
+        Ok(response)
+    }
+
     pub fn admit_response(
         &self,
         request: &ExchangeRequest,

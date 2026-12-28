@@ -20,6 +20,7 @@ for a in "$@"; do
     read|post|groups) cmd="$a" ;;
   esac
 done
+printf '%s\n' "$$" > "$state/pid-$cmd"
 printf '%s\n' "$@" > "$state/argv-$cmd"
 printf '%s\n' "${IROH_NEWS_FROM-unset}" > "$state/from-$cmd"
 printf '%s\n' "${HOME-unset}" > "$state/home-$cmd"
@@ -373,4 +374,87 @@ fn conflicting_from_environment_is_refused() {
         "forged <forged@swarm.local>".to_owned(),
     );
     assert!(SwarmClient::new(conflicting).is_err());
+}
+
+#[cfg(target_os = "linux")]
+fn assert_child_reaped_with_zero_zombie_leak(pid: u32) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let still_our_child = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                let after_comm = stat.rsplit_once(')')?.1.trim_start();
+                let mut fields = after_comm.split_whitespace();
+                let state = fields.next()?;
+                let ppid = fields.next()?.parse::<u32>().ok()?;
+                Some((state.to_owned(), ppid))
+            })
+            .is_some_and(|(state, ppid)| {
+                let _ = state;
+                ppid == std::process::id()
+            });
+        if !still_our_child {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "child pid {pid} leaked as live or <defunct> zombie"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn timed_out_and_cancelled_children_are_killed_and_reaped_without_zombies() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // 1. Timed-out child process is killed and reaped.
+    let timeout_dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let timeout_state = timeout_dir.path();
+    fs::write(timeout_state.join("spin"), "1").unwrap_or_else(|_| unreachable!());
+    let timeout_client = client(timeout_state);
+    let timeout_err = timeout_client
+        .read(None, 10)
+        .err()
+        .unwrap_or_else(|| unreachable!("spinning read must time out"));
+    assert_eq!(timeout_err.detail, "swarm read timed out");
+    let timed_out_pid: u32 = fs::read_to_string(timeout_state.join("pid-read"))
+        .unwrap_or_else(|_| unreachable!("child pid must be recorded"))
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| unreachable!("child pid must be numeric"));
+    #[cfg(target_os = "linux")]
+    assert_child_reaped_with_zero_zombie_leak(timed_out_pid);
+
+    // 2. Cancelled child process is killed and reaped.
+    let cancel_dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let cancel_state = cancel_dir.path();
+    fs::write(cancel_state.join("spin"), "1").unwrap_or_else(|_| unreachable!());
+    let mut long_cfg = config(EXECUTABLE.clone(), cancel_state.to_path_buf());
+    long_cfg.timeout_ms = 10_000;
+    let cancel_client = SwarmClient::new(long_cfg).unwrap_or_else(|_| unreachable!());
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let flag_for_thread = Arc::clone(&cancel_flag);
+    let pid_file = cancel_state.join("pid-read");
+    let canceller = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while !pid_file.exists() && start.elapsed() < std::time::Duration::from_secs(2) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        flag_for_thread.store(true, Ordering::Release);
+    });
+    let cancel_err = cancel_client
+        .read_with_cancellation(None, 10, &cancel_flag)
+        .err()
+        .unwrap_or_else(|| unreachable!("cancelled read must fail"));
+    let _ = canceller.join();
+    assert_eq!(cancel_err.detail, "swarm read cancelled");
+    let cancelled_pid: u32 = fs::read_to_string(cancel_state.join("pid-read"))
+        .unwrap_or_else(|_| unreachable!("cancelled child pid must be recorded"))
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| unreachable!("cancelled child pid must be numeric"));
+    #[cfg(target_os = "linux")]
+    assert_child_reaped_with_zero_zombie_leak(cancelled_pid);
 }

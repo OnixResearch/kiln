@@ -20,6 +20,7 @@ pub mod client;
 pub mod config;
 pub mod gossip_presence;
 pub mod mirror;
+mod reaping_exec;
 pub mod watch_sync;
 
 pub use client::{Article, GroupEntry, PostOutcome, PostReceipt, SwarmClient, SwarmFailure};

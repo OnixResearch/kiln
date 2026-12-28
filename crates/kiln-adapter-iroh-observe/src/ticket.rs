@@ -25,20 +25,29 @@ impl RedactedEndpointTicket {
     }
 
     pub fn parse_admitted(raw: &str, profile: &IrohObservationProfile) -> ObserveResult<Self> {
+        Self::parse_admitted_with(
+            raw,
+            || {
+                ObserveError::new(
+                    "invalid_iroh_ticket",
+                    "Iroh observation endpoint ticket is empty, exceeds bound, or could not be parsed",
+                )
+            },
+            |peer| profile.admit_peer(peer),
+        )
+    }
+
+    pub fn parse_admitted_with<E>(
+        raw: &str,
+        on_invalid: impl FnOnce() -> E,
+        admit: impl FnOnce(EndpointId) -> Result<(), E>,
+    ) -> Result<Self, E> {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.len() > MAX_TICKET_BYTES {
-            return Err(ObserveError::new(
-                "invalid_iroh_ticket",
-                "Iroh observation endpoint ticket is empty or exceeds bound",
-            ));
+            return Err(on_invalid());
         }
-        let ticket = EndpointTicket::from_str(trimmed).map_err(|_| {
-            ObserveError::new(
-                "invalid_iroh_ticket",
-                "Iroh observation endpoint ticket could not be parsed",
-            )
-        })?;
-        profile.admit_peer(ticket.endpoint_addr().id)?;
+        let ticket = EndpointTicket::from_str(trimmed).map_err(|_| on_invalid())?;
+        admit(ticket.endpoint_addr().id)?;
         Ok(Self(ticket))
     }
 

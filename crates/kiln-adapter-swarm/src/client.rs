@@ -7,11 +7,9 @@
 //! redacted detail.
 
 use std::ffi::OsString;
+use std::sync::atomic::AtomicBool;
 
-use bounded_exec::{
-    CommandSpec, Completion, Disposition, EnvironmentMode, ExecutionLimits, Input, Operation,
-    OutcomePolicy, RunError, RunRequest, TerminationScope, run,
-};
+use bounded_exec::{Completion, Disposition, ExecutionLimits, OutcomePolicy};
 use kiln_impl_core::swarm::{
     ArticleView, ClaimArticle, MAX_MESSAGE_ID_BYTES, admit_body, parse_rfc2822_ms, parse_subject,
 };
@@ -19,6 +17,9 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::config::SwarmConfig;
+use crate::reaping_exec::{
+    BoundedRunError, BoundedRunOutput, BoundedRunSpec, ChildInput, run_bounded,
+};
 
 pub const MAX_DETAIL_BYTES: usize = 192;
 
@@ -173,6 +174,30 @@ impl SwarmClient {
     /// or stdout is not the expected bounded JSON. An unavailable read is never
     /// treated as an empty group.
     pub fn read(&self, since: Option<u64>, limit: usize) -> Result<Vec<Article>, SwarmFailure> {
+        self.read_inner(since, limit, None)
+    }
+
+    /// Read up to `limit` articles after `since`, observing an explicit
+    /// cancellation flag and reaping the child on timeout or cancellation.
+    ///
+    /// # Errors
+    /// Returns [`SwarmFailure`] when cancelled, timed out, unavailable, or when
+    /// stdout is not the expected bounded JSON.
+    pub fn read_with_cancellation(
+        &self,
+        since: Option<u64>,
+        limit: usize,
+        cancellation: &AtomicBool,
+    ) -> Result<Vec<Article>, SwarmFailure> {
+        self.read_inner(since, limit, Some(cancellation))
+    }
+
+    fn read_inner(
+        &self,
+        since: Option<u64>,
+        limit: usize,
+        cancellation: Option<&AtomicBool>,
+    ) -> Result<Vec<Article>, SwarmFailure> {
         let limit = limit.clamp(1, self.config.read_limit);
         let mut args = vec![
             OsString::from("read"),
@@ -183,7 +208,7 @@ impl SwarmClient {
         if let Some(since) = since {
             args.extend([OsString::from("--since"), OsString::from(since.to_string())]);
         }
-        self.run_json(args, "read", "a bounded article array")
+        self.run_json(args, "read", "a bounded article array", cancellation)
     }
 
     /// List the server's active groups through `iroh-news groups`.
@@ -196,6 +221,7 @@ impl SwarmClient {
             vec![OsString::from("groups")],
             "groups",
             "a bounded group array",
+            None,
         )
     }
 
@@ -229,10 +255,11 @@ impl SwarmClient {
         args: Vec<OsString>,
         operation: &str,
         shape: &str,
+        cancellation: Option<&AtomicBool>,
     ) -> Result<T, SwarmFailure> {
-        let request = self.request(args, Input::Null, 1)?;
-        let output = run(request).map_err(|error| SwarmFailure {
-            detail: run_detail(&error),
+        let request = self.request(args, ChildInput::Null, 1)?;
+        let output = run_bounded(request, cancellation).map_err(|error| SwarmFailure {
+            detail: error.detail().to_owned(),
         })?;
         if output.completion != Completion::Exited || output.disposition != Disposition::Succeeded {
             return Err(SwarmFailure {
@@ -258,6 +285,29 @@ impl SwarmClient {
     /// the article already.
     #[must_use]
     pub fn post(&self, subject: &str, references: Option<&str>, body: &str) -> PostReceipt {
+        self.post_inner(subject, references, body, None)
+    }
+
+    /// Post one claim or release article while observing an explicit
+    /// cancellation flag and reaping the child on timeout or cancellation.
+    #[must_use]
+    pub fn post_with_cancellation(
+        &self,
+        subject: &str,
+        references: Option<&str>,
+        body: &str,
+        cancellation: &AtomicBool,
+    ) -> PostReceipt {
+        self.post_inner(subject, references, body, Some(cancellation))
+    }
+
+    fn post_inner(
+        &self,
+        subject: &str,
+        references: Option<&str>,
+        body: &str,
+        cancellation: Option<&AtomicBool>,
+    ) -> PostReceipt {
         if matches!(parse_subject(subject), ClaimArticle::Other) {
             return PostReceipt::new(
                 PostOutcome::Rejected,
@@ -278,13 +328,14 @@ impl SwarmClient {
             args.extend([OsString::from("--references"), OsString::from(references)]);
         }
         let stdin_max = body.len().saturating_add(2);
-        let request = match self.request(args, Input::Bytes(body.as_bytes().to_vec()), stdin_max) {
-            Ok(request) => request,
-            Err(failure) => {
-                return PostReceipt::new(PostOutcome::Unavailable, Some(failure.detail));
-            }
-        };
-        match run(request) {
+        let request =
+            match self.request(args, ChildInput::Bytes(body.as_bytes().to_vec()), stdin_max) {
+                Ok(request) => request,
+                Err(failure) => {
+                    return PostReceipt::new(PostOutcome::Unavailable, Some(failure.detail));
+                }
+            };
+        match run_bounded(request, cancellation) {
             Ok(output) => match output.disposition {
                 Disposition::Succeeded => PostReceipt::accepted(&output.stdout.bytes),
                 Disposition::ExitFailed => {
@@ -303,7 +354,7 @@ impl SwarmClient {
                 } else {
                     PostOutcome::Unknown
                 };
-                PostReceipt::new(outcome, Some(run_detail(&error)))
+                PostReceipt::new(outcome, Some(error.detail().to_owned()))
             }
         }
     }
@@ -311,9 +362,9 @@ impl SwarmClient {
     fn request(
         &self,
         args: Vec<OsString>,
-        input: Input,
+        input: ChildInput,
         stdin_max_bytes: usize,
-    ) -> Result<RunRequest, SwarmFailure> {
+    ) -> Result<BoundedRunSpec, SwarmFailure> {
         let mut full = vec![
             OsString::from("--state-dir"),
             self.config.state_dir.as_os_str().to_owned(),
@@ -331,20 +382,17 @@ impl SwarmClient {
         let policy = OutcomePolicy::new(vec![0], true, true).map_err(|_| SwarmFailure {
             detail: "swarm execution policy is invalid".to_owned(),
         })?;
-        Ok(RunRequest {
-            command: CommandSpec {
-                program: self.config.executable.clone(),
-                args: full,
-                current_dir: self.config.state_dir.clone(),
-                environment_mode: EnvironmentMode::Clear,
-                environment: self
-                    .config
-                    .child_environment()
-                    .into_iter()
-                    .map(|(name, value)| (OsString::from(name), OsString::from(value)))
-                    .collect(),
-                input,
-            },
+        Ok(BoundedRunSpec {
+            program: self.config.executable.clone(),
+            args: full,
+            current_dir: self.config.state_dir.clone(),
+            environment: self
+                .config
+                .child_environment()
+                .into_iter()
+                .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+                .collect(),
+            input,
             limits: ExecutionLimits {
                 timeout_ms: self.config.timeout_ms,
                 stdin_max_bytes,
@@ -353,13 +401,12 @@ impl SwarmClient {
                 poll_interval_ms: 20,
                 teardown_timeout_ms: 2_000,
             },
-            termination_scope: TerminationScope::ProcessGroup,
             outcome_policy: policy,
         })
     }
 }
 
-fn classify_failure(output: &bounded_exec::ExecutionOutput, operation: &str) -> String {
+fn classify_failure(output: &BoundedRunOutput, operation: &str) -> String {
     if output.completion == Completion::TimedOut {
         return format!("swarm {operation} timed out");
     }
@@ -373,45 +420,8 @@ fn classify_failure(output: &bounded_exec::ExecutionOutput, operation: &str) -> 
     detail.unwrap_or_else(|| format!("swarm {operation} failed"))
 }
 
-fn spawn_failed(error: &RunError) -> bool {
-    matches!(
-        error,
-        RunError::EmptyProgram
-            | RunError::ProgramNotAbsolute
-            | RunError::EmptyCurrentDirectory
-            | RunError::CurrentDirectoryNotAbsolute
-            | RunError::InvalidLimits(_)
-            | RunError::DuplicateEnvironmentName
-            | RunError::InputLimitExceeded
-            | RunError::Io {
-                operation: Operation::Spawn,
-                ..
-            }
-    )
-}
-
-fn run_detail(error: &RunError) -> String {
-    match error {
-        RunError::Io {
-            operation: Operation::Spawn,
-            ..
-        } => "swarm client is unavailable".to_owned(),
-        RunError::InvalidLimits(_)
-        | RunError::EmptyProgram
-        | RunError::ProgramNotAbsolute
-        | RunError::EmptyCurrentDirectory
-        | RunError::CurrentDirectoryNotAbsolute
-        | RunError::DuplicateEnvironmentName
-        | RunError::InputLimitExceeded
-        | RunError::MissingPipe(_)
-        | RunError::Io { .. }
-        | RunError::CaptureCountOverflow(_)
-        | RunError::WorkerDisconnected(_)
-        | RunError::WorkerPanicked(_)
-        | RunError::WorkerTeardownTimedOut(_)
-        | RunError::ChildTeardownTimedOut
-        | RunError::ProcessIdentifierOverflow => "swarm client failed".to_owned(),
-    }
+const fn spawn_failed(error: &BoundedRunError) -> bool {
+    error.is_spawn_failure()
 }
 
 /// Keep only a bounded, control-free first line of client diagnostics.
