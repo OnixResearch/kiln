@@ -13,6 +13,18 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use bounded_cache::Cache as ShardedCache;
+use bounded_cache_core::{
+    Capacity, PromotionThreshold, Proportion, RetentionBounds, Watermarks, mix_hash,
+};
+use bounded_tree_core::{
+    Blake3Digest, EntryKind, FileMode, LimitValues, RawObservation, SymlinkPolicy, TreeLimits,
+    TreePlan, TreeRequest, plan_tree,
+};
+use durable_file_publication::core::{
+    DurabilityMode, PublicationRequest, ReplacementMode, validate_request,
+};
+
 /// Deterministic bounded cache enforcing both entry-count and estimated-byte caps
 /// with LRU-on-hit eviction and zero `unsafe_code`.
 #[derive(Clone, Debug)]
@@ -249,7 +261,108 @@ pub fn walk_bounded_tree(
     }
 
     files.sort();
+    admit_tree_observations_via_core(&canonical_root, &files, policy)?;
     Ok(files)
+}
+
+/// Build a sharded concurrent bounded cache backed directly by `bounded-cache`
+/// and `bounded-cache-core`.
+///
+/// # Errors
+/// Returns a diagnostic when `max_entries` is zero or exceeds `u32::MAX`.
+// r[impl kiln.eco.infra.cache_tree]
+// r[impl kiln.eco.infra.cache_tree.evict]
+pub fn build_sharded_bounded_cache<V: Send>(
+    max_entries: u32,
+) -> Result<ShardedCache<String, V, fn(&String) -> u64>, String> {
+    if max_entries == 0 {
+        return Err("bounded-cache capacity must be positive".to_owned());
+    }
+    let cap = Capacity::new(max_entries);
+    let high = Proportion::new(90).map_err(|err| format!("{err:?}"))?;
+    let low = Proportion::new(75).map_err(|err| format!("{err:?}"))?;
+    let watermarks = Watermarks::new(high, low).map_err(|err| format!("{err:?}"))?;
+    let bounds = RetentionBounds::new(cap, PromotionThreshold::STRICT_LRU, watermarks);
+    let hasher: fn(&String) -> u64 = hash_cache_key;
+    ShardedCache::new(bounds, 1, 4, hasher).map_err(|err| format!("{err:?}"))
+}
+
+fn hash_cache_key(key: &String) -> u64 {
+    let digest = blake3::hash(key.as_bytes());
+    let bytes = digest.as_bytes();
+    let head = [
+        bytes.first().copied().unwrap_or(0),
+        bytes.get(1).copied().unwrap_or(0),
+        bytes.get(2).copied().unwrap_or(0),
+        bytes.get(3).copied().unwrap_or(0),
+        bytes.get(4).copied().unwrap_or(0),
+        bytes.get(5).copied().unwrap_or(0),
+        bytes.get(6).copied().unwrap_or(0),
+        bytes.get(7).copied().unwrap_or(0),
+    ];
+    mix_hash(u64::from_le_bytes(head))
+}
+
+/// Admit observed relative file paths through `bounded-tree-core::plan_tree`,
+/// rejecting symlinks, escaping segments, duplicates, and bound violations.
+///
+/// # Errors
+/// Returns [`BoundedTreeError`] when `bounded-tree-core` rejects any observation.
+// r[impl kiln.eco.infra.cache_tree.traversal]
+pub fn admit_tree_observations_via_core(
+    canonical_root: &Path,
+    relative_files: &[PathBuf],
+    policy: BoundedTreePolicy,
+) -> Result<TreePlan, BoundedTreeError> {
+    let mut dirs_seen = std::collections::BTreeSet::<Vec<Vec<u8>>>::new();
+    let mut observations = Vec::new();
+    for rel in relative_files {
+        let components: Vec<Vec<u8>> = rel
+            .components()
+            .map(|c| c.as_os_str().as_encoded_bytes().to_vec())
+            .collect();
+        for prefix_len in 1..components.len() {
+            if let Some(prefix) = components.get(..prefix_len) {
+                let prefix_vec = prefix.to_vec();
+                if dirs_seen.insert(prefix_vec.clone()) {
+                    observations.push(RawObservation {
+                        path_components: prefix_vec,
+                        kind: EntryKind::Directory,
+                        mode: FileMode::new(0o755),
+                        file_bytes: 0,
+                        symlink_target: None,
+                        file_content: None,
+                    });
+                }
+            }
+        }
+        let full_path = canonical_root.join(rel);
+        let bytes = fs::read(&full_path).map_err(|err| BoundedTreeError::Io(err.to_string()))?;
+        let digest = blake3::hash(&bytes);
+        observations.push(RawObservation {
+            path_components: components,
+            kind: EntryKind::File,
+            mode: FileMode::new(0o644),
+            file_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            symlink_target: None,
+            file_content: Some(Blake3Digest::from_bytes(*digest.as_bytes())),
+        });
+    }
+    let limits = TreeLimits::new(LimitValues {
+        entries: u64::try_from(policy.max_entries.max(1)).unwrap_or(u64::MAX),
+        depth: u64::try_from(policy.max_depth.saturating_add(1).max(1)).unwrap_or(u64::MAX),
+        path_bytes: u64::try_from(policy.max_path_bytes.max(1)).unwrap_or(u64::MAX),
+        file_bytes: 64 * 1024 * 1024,
+        total_bytes: 256 * 1024 * 1024,
+        symlink_target_bytes: 1_024,
+    })
+    .map_err(|err| BoundedTreeError::InvalidRoot(format!("invalid tree limits: {err:?}")))?;
+    plan_tree(TreeRequest {
+        observations,
+        limits,
+        symlink_policy: SymlinkPolicy::Reject,
+    })
+    .map_err(|err| BoundedTreeError::Io(format!("bounded-tree-core refused plan: {err:?}")))
 }
 
 /// Crash-safe atomic file publication: writes `bytes` to a sibling staging file
@@ -277,6 +390,21 @@ pub fn publish_file_atomic(target: &Path, bytes: &[u8], max_bytes: usize) -> Res
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| "atomic publication target requires a valid UTF-8 file name".to_owned())?;
+    let pub_request = PublicationRequest {
+        destination_leaf: file_name.to_owned(),
+        payload_bytes: bytes.len(),
+        maximum_payload_bytes: max_bytes,
+        collision_attempt_limit: 8,
+        final_mode: 0o600,
+        replacement: ReplacementMode::Replace,
+        durability: DurabilityMode::DurabilityRequired,
+    };
+    let issues = validate_request(&pub_request);
+    if !issues.is_empty() {
+        return Err(format!(
+            "durable-file-publication rejected request: {issues:?}"
+        ));
+    }
 
     let digest_prefix = &blake3::hash(bytes).to_hex()[..12];
     let staging = parent.join(format!(".{file_name}.staging-{digest_prefix}.tmp"));
@@ -440,5 +568,17 @@ mod tests {
             .unwrap_or_else(|e| unreachable!("{e:?}"))
             .collect();
         assert_eq!(entries.len(), 1);
+    }
+
+    // r[verify kiln.eco.infra.cache_tree]
+    // r[verify kiln.eco.infra.cache_tree.evict]
+    #[test]
+    fn sharded_bounded_cache_evicts_and_rejects_zero_capacity() {
+        assert!(build_sharded_bounded_cache::<u64>(0).is_err());
+        let cache = build_sharded_bounded_cache::<u64>(4).unwrap_or_else(|e| unreachable!("{e:?}"));
+        for i in 0..32u64 {
+            let _ = cache.insert(format!("repo-{i}"), i);
+        }
+        assert!(cache.len() <= 4);
     }
 }

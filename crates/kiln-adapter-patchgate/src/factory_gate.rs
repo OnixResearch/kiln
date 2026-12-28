@@ -444,6 +444,139 @@ fn validate_bounded_text(value: &str, max_bytes: usize, code: &str) -> PortResul
     Ok(())
 }
 
+/// Commutative Pijul delta candidate bound to an exact target channel head and
+/// explicit dependency set for merge-train enqueue/reconciliation.
+// r[impl kiln.eco.fleet.patchgate_train]
+// r[impl kiln.eco.fleet.patchgate_train.stale_candidate]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommutativeTrainCandidate {
+    pub target_channel: String,
+    pub expected_channel_head: ContentId,
+    /// Commutative delta patch identities (order-independent set).
+    pub commutative_deltas: Vec<ContentId>,
+    /// Explicit prerequisite patch identities that must remain unchanged.
+    pub dependency_patches: Vec<ContentId>,
+}
+
+/// Sealed candidate-set identity binding for one merge-train submission.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommutativeTrainBinding {
+    pub target_channel: String,
+    pub expected_channel_head: ContentId,
+    pub candidate_root: ContentId,
+    pub dependency_root: ContentId,
+}
+
+/// Compute an order-invariant BLAKE3 `candidate_root` for commutative deltas
+/// plus a pinned `dependency_root` and bind them to `expected_channel_head`.
+///
+/// # Errors
+/// Returns [`PortFailure::Domain`] if the channel name is invalid, any digest
+/// is malformed, or the delta set is empty or exceeds `MAX_GATE_CHANGED_PATHS`.
+// r[impl kiln.eco.fleet.patchgate_train]
+pub fn bind_commutative_train_candidate(
+    candidate: &CommutativeTrainCandidate,
+) -> PortResult<CommutativeTrainBinding> {
+    validate_token(&candidate.target_channel, "patchgate_target_channel")?;
+    candidate
+        .expected_channel_head
+        .validate()
+        .map_err(kiln_provider_api::PortFailure::Domain)?;
+    if candidate.commutative_deltas.is_empty()
+        || candidate.commutative_deltas.len() > MAX_GATE_CHANGED_PATHS
+    {
+        return Err(domain(
+            "patchgate_train_deltas_bound",
+            "Commutative merge-train candidate must carry 1..=MAX_GATE_CHANGED_PATHS deltas",
+        ));
+    }
+    let mut sorted_deltas: Vec<String> = Vec::with_capacity(candidate.commutative_deltas.len());
+    for delta in &candidate.commutative_deltas {
+        delta
+            .validate()
+            .map_err(kiln_provider_api::PortFailure::Domain)?;
+        sorted_deltas.push(delta.as_str().to_owned());
+    }
+    sorted_deltas.sort();
+    sorted_deltas.dedup();
+
+    let mut sorted_deps: Vec<String> = Vec::with_capacity(candidate.dependency_patches.len());
+    for dep in &candidate.dependency_patches {
+        dep.validate()
+            .map_err(kiln_provider_api::PortFailure::Domain)?;
+        sorted_deps.push(dep.as_str().to_owned());
+    }
+    sorted_deps.sort();
+    sorted_deps.dedup();
+
+    let candidate_root =
+        hash_sorted_identities(b"kiln.patchgate.commutative-root.v1\0", &sorted_deltas)?;
+    let dependency_root =
+        hash_sorted_identities(b"kiln.patchgate.dependency-root.v1\0", &sorted_deps)?;
+
+    Ok(CommutativeTrainBinding {
+        target_channel: candidate.target_channel.clone(),
+        expected_channel_head: candidate.expected_channel_head.clone(),
+        candidate_root,
+        dependency_root,
+    })
+}
+
+/// Verify that a previously bound merge-train candidate is still fresh against
+/// the live target channel head and live dependency patch set, failing closed
+/// if the channel head moved or any dependency changed mid-train.
+///
+/// # Errors
+/// Returns [`PortFailure::Domain`] with `patchgate_stale_target_head` or
+/// `patchgate_stale_dependency` when freshness fails.
+// r[impl kiln.eco.fleet.patchgate_train.stale_candidate]
+pub fn verify_commutative_train_freshness(
+    binding: &CommutativeTrainBinding,
+    observed_channel_head: &ContentId,
+    observed_dependencies: &[ContentId],
+) -> PortResult<()> {
+    observed_channel_head
+        .validate()
+        .map_err(kiln_provider_api::PortFailure::Domain)?;
+    if *observed_channel_head != binding.expected_channel_head {
+        return Err(domain(
+            "patchgate_stale_target_head",
+            "Target channel head moved mid-train; candidate invalidated",
+        ));
+    }
+    let mut sorted_deps: Vec<String> = Vec::with_capacity(observed_dependencies.len());
+    for dep in observed_dependencies {
+        dep.validate()
+            .map_err(kiln_provider_api::PortFailure::Domain)?;
+        sorted_deps.push(dep.as_str().to_owned());
+    }
+    sorted_deps.sort();
+    sorted_deps.dedup();
+    let observed_dep_root =
+        hash_sorted_identities(b"kiln.patchgate.dependency-root.v1\0", &sorted_deps)?;
+    if observed_dep_root != binding.dependency_root {
+        return Err(domain(
+            "patchgate_stale_dependency",
+            "Dependency patch set changed mid-train; candidate invalidated",
+        ));
+    }
+    Ok(())
+}
+
+fn hash_sorted_identities(domain_tag: &[u8], items: &[String]) -> PortResult<ContentId> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(domain_tag);
+    for item in items {
+        let len = u64::try_from(item.len()).unwrap_or(u64::MAX);
+        hasher.update(&len.to_le_bytes());
+        hasher.update(item.as_bytes());
+    }
+    ContentId::from_blake3_hex(hasher.finalize().to_hex().to_string())
+        .map_err(kiln_provider_api::PortFailure::Domain)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,5 +767,56 @@ mod tests {
             }
             MultiForgeCdEventHint::MergeTrainAdmitted { .. } => unreachable!(),
         }
+    }
+
+    // r[verify kiln.eco.fleet.patchgate_train]
+    // r[verify kiln.eco.fleet.patchgate_train.stale_candidate]
+    #[test]
+    fn commutative_train_candidate_is_permutation_invariant_and_rejects_stale_head_or_deps() {
+        let head =
+            ContentId::from_blake3_hex("1".repeat(64)).unwrap_or_else(|e| unreachable!("{e:?}"));
+        let moved_head =
+            ContentId::from_blake3_hex("2".repeat(64)).unwrap_or_else(|e| unreachable!("{e:?}"));
+        let delta_a =
+            ContentId::from_blake3_hex("a".repeat(64)).unwrap_or_else(|e| unreachable!("{e:?}"));
+        let delta_b =
+            ContentId::from_blake3_hex("b".repeat(64)).unwrap_or_else(|e| unreachable!("{e:?}"));
+        let dep_1 =
+            ContentId::from_blake3_hex("c".repeat(64)).unwrap_or_else(|e| unreachable!("{e:?}"));
+        let dep_2 =
+            ContentId::from_blake3_hex("d".repeat(64)).unwrap_or_else(|e| unreachable!("{e:?}"));
+
+        let forward = bind_commutative_train_candidate(&CommutativeTrainCandidate {
+            target_channel: "main".to_owned(),
+            expected_channel_head: head.clone(),
+            commutative_deltas: vec![delta_a.clone(), delta_b.clone()],
+            dependency_patches: vec![dep_1.clone()],
+        })
+        .unwrap_or_else(|e| unreachable!("{e:?}"));
+        let reversed = bind_commutative_train_candidate(&CommutativeTrainCandidate {
+            target_channel: "main".to_owned(),
+            expected_channel_head: head.clone(),
+            commutative_deltas: vec![delta_b, delta_a],
+            dependency_patches: vec![dep_1.clone()],
+        })
+        .unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert_eq!(forward.candidate_root, reversed.candidate_root);
+        assert!(verify_commutative_train_freshness(&forward, &head, &[dep_1.clone()]).is_ok());
+
+        // Moved channel head fails closed.
+        let stale_head = verify_commutative_train_freshness(&forward, &moved_head, &[dep_1]);
+        assert!(matches!(
+            stale_head,
+            Err(kiln_provider_api::PortFailure::Domain(ref d))
+                if d.code == "patchgate_stale_target_head"
+        ));
+
+        // Changed dependency patch fails closed.
+        let stale_dep = verify_commutative_train_freshness(&forward, &head, &[dep_2]);
+        assert!(matches!(
+            stale_dep,
+            Err(kiln_provider_api::PortFailure::Domain(ref d))
+                if d.code == "patchgate_stale_dependency"
+        ));
     }
 }

@@ -9,6 +9,13 @@
 // r[impl kiln.eco.infra.http.timeout]
 
 use std::io::Read;
+use std::net::IpAddr;
+
+pub use bounded_http_core;
+use bounded_http_core::{
+    AddressClass, CanonicalUrl, DestinationProfile, HttpMethod, RedirectDecision, RedirectInput,
+    RedirectProfile, UrlError, classify_address, plan_redirect,
+};
 
 /// Default connect timeout in milliseconds (`5s`).
 pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 5_000;
@@ -208,6 +215,16 @@ pub fn admit_outbound_url<'a>(
         return Err(OutboundHttpError::InvalidAuthority);
     }
     let (scheme, rest) = if let Some(rest) = url.strip_prefix("https://") {
+        // Delegate canonical HTTPS authority/userinfo/host/port/target checks to `bounded-http-core`.
+        CanonicalUrl::parse_https(url).map_err(|err| match err {
+            UrlError::UnsupportedScheme => OutboundHttpError::InvalidScheme,
+            UrlError::UserInformation => OutboundHttpError::EmbeddedUserinfo,
+            UrlError::InvalidAuthority
+            | UrlError::InvalidHost
+            | UrlError::InvalidPort
+            | UrlError::InvalidTarget
+            | UrlError::Fragment => OutboundHttpError::InvalidAuthority,
+        })?;
         ("https", rest)
     } else if let Some(rest) = url.strip_prefix("http://") {
         match policy.allowed_schemes {
@@ -545,6 +562,47 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+/// Classify an IP address via `bounded-http-core` for SSRF/network-policy checks.
+#[must_use]
+pub fn classify_outbound_address(ip: IpAddr) -> AddressClass {
+    classify_address(ip)
+}
+
+/// Evaluate a candidate HTTPS redirect hop through `bounded-http-core::plan_redirect`.
+///
+/// Enforces no-redirect-by-default (`RedirectPolicy::None` => `max_hops = 0`),
+/// cross-authority refusal, and destination allowlisting without performing I/O.
+#[must_use]
+// r[impl kiln.eco.infra.http]
+pub fn plan_outbound_redirect(
+    current_url: &CanonicalUrl,
+    next_url: &CanonicalUrl,
+    method: HttpMethod,
+    status: u16,
+    followed_hops: u32,
+    policy: &OutboundHttpPolicy,
+    destination: &DestinationProfile,
+) -> RedirectDecision {
+    let max_hops = match policy.redirect_policy {
+        RedirectPolicy::None => 0,
+        RedirectPolicy::Limited { max_hops } => u32::from(max_hops),
+    };
+    let redirect = RedirectProfile {
+        max_hops,
+        allow_cross_authority: false,
+        forward_credentials_same_authority: false,
+    };
+    plan_redirect(RedirectInput {
+        current_url,
+        next_url,
+        method,
+        status,
+        followed_hops,
+        redirect,
+        destination,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{self, Cursor};
@@ -732,5 +790,77 @@ mod tests {
             }
         );
         assert_eq!(err.code(), "http_request_timed_out");
+    }
+
+    // r[verify kiln.eco.infra.http]
+    #[test]
+    fn bounded_http_core_redirect_and_address_classification_fail_closed() {
+        use bounded_http_core::{AddressPolicy, HostPattern, RedirectError};
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        assert_eq!(
+            classify_outbound_address(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            AddressClass::Loopback
+        );
+        assert_eq!(
+            classify_outbound_address(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            AddressClass::Private
+        );
+        assert_eq!(
+            classify_outbound_address(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            AddressClass::Loopback
+        );
+
+        let Ok(current) = CanonicalUrl::parse_https("https://api.github.com/repos/a/b") else {
+            unreachable!("valid https url");
+        };
+        let Ok(next_same) = CanonicalUrl::parse_https("https://api.github.com/repos/a/c") else {
+            unreachable!("valid https url");
+        };
+        let Ok(next_cross) = CanonicalUrl::parse_https("https://evil.example/steal") else {
+            unreachable!("valid https url");
+        };
+        let Ok(host_pattern) = HostPattern::exact("api.github.com") else {
+            unreachable!("valid host pattern");
+        };
+        let Ok(dest) = DestinationProfile::new(
+            "kiln-github",
+            vec![host_pattern],
+            vec![443],
+            AddressPolicy::public_only(),
+        ) else {
+            unreachable!("valid destination profile");
+        };
+
+        // Default RedirectPolicy::None refuses even same-origin redirects.
+        let denied = plan_outbound_redirect(
+            &current,
+            &next_same,
+            HttpMethod::Get,
+            302,
+            0,
+            &OutboundHttpPolicy::default(),
+            &dest,
+        );
+        assert_eq!(denied, RedirectDecision::Stop(RedirectError::Disabled));
+
+        // Explicit Limited policy still refuses cross-authority redirects.
+        let limited = OutboundHttpPolicy {
+            redirect_policy: RedirectPolicy::Limited { max_hops: 2 },
+            ..OutboundHttpPolicy::default()
+        };
+        let cross_denied = plan_outbound_redirect(
+            &current,
+            &next_cross,
+            HttpMethod::Get,
+            302,
+            0,
+            &limited,
+            &dest,
+        );
+        assert_eq!(
+            cross_denied,
+            RedirectDecision::Stop(RedirectError::CrossAuthority)
+        );
     }
 }

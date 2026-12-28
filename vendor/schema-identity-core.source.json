@@ -1,0 +1,28 @@
+{
+  "source_repository": "https://seed.radicle.garden/z6gGpUJtzdVBCCtZTzh4cV1skv4H.git",
+  "source_commit": "dace0c70eef55baaaa1af2c9162a7f64d629299a",
+  "full_archive_format": "git archive --format=tar <source_commit>",
+  "full_archive_blake3": "9152e84b72abcaabad788eb6046084f92356c5b3c43bca4a86b8695e4506b668",
+  "archive_format": "git archive --format=tar <source_commit> -- <archive_paths...>",
+  "archive_paths": [
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+    "crates/schema-identity-core"
+  ],
+  "archive_blake3": "d6ae8651c8e6bc0582997e7d2de3220735f0894ffa7dbec838a4d25944a57222",
+  "importer": "scripts/import-pinned-source.nu",
+  "manifest_rewrites": [
+    {
+      "path": "Cargo.toml",
+      "from": "rev = \"7f55597b5dc879b7601856e8d7fd0dbacaa2a498\"",
+      "to": "rev = \"17a083188d360e09d0eb03b170b72a27a0977d88\"",
+      "occurrences": 1
+    }
+  ],
+  "package_licenses": {
+    "schema-identity-core": "AGPL-3.0-or-later"
+  },
+  "scope": "Selected upstream pure no_std core (schema-identity-core); content-identity-core aligned to Kiln workspace pin, absent workspace members pruned, and local rustfmt disabled.",
+  "nonclaims": "Local immutable import for offline reproducible Kiln builds."
+}

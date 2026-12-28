@@ -10,11 +10,13 @@
 
 extern crate alloc;
 
+pub mod ecosystem_engines;
+
 pub use kiln_ci_core::{
     build, ci_scheduler, convergence, discovery, domain, failure_triage, forge_projection, gating,
-    interchange, inventory, mneme_recall, monorepo, nix_ci, operations, parity_cutover, paths, preview, provider,
-    remote, repository_catalog, source, source_graph, speculative_train, task_ops, trigger,
-    trigger_filter, untrusted, workflow,
+    interchange, inventory, mneme_recall, monorepo, nix_ci, operations, parity_cutover, paths,
+    preview, provider, remote, repository_catalog, source, source_graph, speculative_train,
+    task_ops, trigger, trigger_filter, untrusted, workflow,
 };
 pub use kiln_review_core::{change_review, cob, hosting, projection, review, semantic_merge};
 

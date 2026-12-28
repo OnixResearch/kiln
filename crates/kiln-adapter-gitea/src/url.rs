@@ -36,6 +36,11 @@ pub(crate) fn admit_https_origin(
         return Err(invalid());
     }
     let rest = value.strip_prefix("https://").ok_or_else(invalid)?;
+    kiln_http_shell::outbound::admit_outbound_url(
+        value,
+        &kiln_http_shell::outbound::OutboundHttpPolicy::default(),
+    )
+    .map_err(|_| invalid())?;
     let (authority, path) = match rest.split_once('/') {
         Some((authority, path)) => (authority, path),
         None => (rest, ""),

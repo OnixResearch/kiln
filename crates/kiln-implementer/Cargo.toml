@@ -8,7 +8,12 @@ publish = false
 
 [dependencies]
 blake3.workspace = true
+bounded-cache.workspace = true
+bounded-cache-core.workspace = true
 bounded-exec.workspace = true
+bounded-tree-core.workspace = true
+component-lifecycle-core.workspace = true
+durable-file-publication.workspace = true
 git2.workspace = true
 kiln-adapter-basalt.workspace = true
 kiln-adapter-egglog.workspace = true
@@ -19,9 +24,14 @@ kiln-provider-api.workspace = true
 kiln-review-core.workspace = true
 kiln-types.workspace = true
 onix-fleet-wire-core.workspace = true
+replay-ledger-core.workspace = true
+revocation-view-core.workspace = true
 rusqlite.workspace = true
+schema-identity-core.workspace = true
+schema-migration-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+transactional-reconciliation-core.workspace = true
 ucan.workspace = true
 
 [lints]

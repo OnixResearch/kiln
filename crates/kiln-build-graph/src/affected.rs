@@ -10,6 +10,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
+use execution_graph_core::{
+    admission::{DiagnosticCode, admit_graph},
+    structure::{Edge as ExecutionEdge, Node as ExecutionNode, Topology as ExecutionTopology},
+};
 use kiln_ci_core::monorepo::{
     BuildGraph, MAX_CHANGED_PATH_BYTES, MAX_CHANGED_PATHS, MAX_GRAPH_EDGES, MAX_GRAPH_PACKAGES,
     blake3_framed_identity,
@@ -226,6 +230,66 @@ where
         full_rebuild_reason,
         slice_identity,
     })
+}
+
+/// Compute the deterministic dependency-first topological build order of all
+/// packages in `graph` via `execution-graph-core` (`choregraph-core`).
+///
+/// Fails closed on cycles, self-loops, unknown endpoints, duplicate directories,
+/// or exceeded graph bounds.
+///
+/// # Errors
+/// Returns [`SliceError`] when graph validation or cycle detection fails.
+// r[impl kiln.eco.core.execution_graph]
+// r[impl kiln.eco.core.execution_graph.cycle]
+pub fn compute_topological_build_order(graph: &BuildGraph) -> Result<Vec<String>, SliceError> {
+    let _ = ValidatedGraph::build(graph)?;
+    let mut id_by_dir: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut nodes: Vec<ExecutionNode> = Vec::with_capacity(graph.packages.len());
+    for pkg in &graph.packages {
+        id_by_dir.insert(pkg.dir.as_str(), pkg.id.as_str());
+        nodes.push(ExecutionNode::new(pkg.id.as_str()));
+    }
+    let mut seen_edges: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut edges: Vec<ExecutionEdge> = Vec::with_capacity(graph.edges.len());
+    for (dependent_dir, dependency_dir) in &graph.edges {
+        let Some(&dependent_id) = id_by_dir.get(dependent_dir.as_str()) else {
+            return Err(SliceError::UnknownEdgeEndpoint {
+                dependent: dependent_dir.clone(),
+                dependency: dependency_dir.clone(),
+            });
+        };
+        let Some(&dependency_id) = id_by_dir.get(dependency_dir.as_str()) else {
+            return Err(SliceError::UnknownEdgeEndpoint {
+                dependent: dependent_dir.clone(),
+                dependency: dependency_dir.clone(),
+            });
+        };
+        if seen_edges.insert((dependency_id, dependent_id)) {
+            edges.push(ExecutionEdge::new(dependency_id, dependent_id));
+        }
+    }
+    let topology = ExecutionTopology::new(nodes, edges);
+    let plan = admit_graph(&topology).map_err(|diags| {
+        if diags.iter().any(|d| {
+            matches!(
+                d.code,
+                DiagnosticCode::CycleDetected | DiagnosticCode::SelfLoop
+            )
+        }) {
+            let cycle_nodes = diags
+                .into_iter()
+                .filter_map(|d| d.node_id)
+                .collect::<Vec<_>>();
+            SliceError::CycleDetected { cycle_nodes }
+        } else {
+            SliceError::GraphPackageBoundExceeded {
+                count: graph.packages.len(),
+                limit: MAX_GRAPH_PACKAGES,
+            }
+        }
+    })?;
+    Ok(plan.topological_order)
 }
 
 fn normalize_changed_paths<I, S>(changed_paths: I) -> Result<BTreeSet<String>, SliceError>
@@ -605,10 +669,7 @@ mod tests {
         assert_eq!(cli_slice.full_rebuild_reason, None);
         assert_eq!(
             cli_slice.targets,
-            BTreeSet::from([
-                "kiln-cli".to_string(),
-                "kiln-workflows-ncl".to_string(),
-            ])
+            BTreeSet::from(["kiln-cli".to_string(), "kiln-workflows-ncl".to_string(),])
         );
 
         let types_slice = compute_affected_slice(&graph, ["crates/kiln-types/src/lib.rs"])?;
@@ -695,7 +756,10 @@ mod tests {
             ("./", PathRejectionReason::Empty),
             ("/etc/passwd", PathRejectionReason::Absolute),
             ("../outside/lib.rs", PathRejectionReason::ParentEscape),
-            ("crates/kiln-cli/../secret", PathRejectionReason::ParentEscape),
+            (
+                "crates/kiln-cli/../secret",
+                PathRejectionReason::ParentEscape,
+            ),
             ("crates\\kiln-cli\\lib.rs", PathRejectionReason::Backslash),
             ("crates/a\0b.rs", PathRejectionReason::ControlCharacter),
         ] {
@@ -725,10 +789,7 @@ mod tests {
         )?;
         let reversed = compute_affected_slice(
             &graph,
-            [
-                "./nix/docs/default.nix",
-                "crates/kiln-cli/src/main.rs",
-            ],
+            ["./nix/docs/default.nix", "crates/kiln-cli/src/main.rs"],
         )?;
         assert_eq!(forward.targets, reversed.targets);
         assert_eq!(forward.slice_identity, reversed.slice_identity);
@@ -745,6 +806,30 @@ mod tests {
         let slice = compute_affected_slice(&graph, ["README.md"])?;
         assert!(slice.targets.is_empty());
         assert_eq!(slice.full_rebuild_reason, None);
+        Ok(())
+    }
+
+    // r[verify kiln.eco.core.execution_graph]
+    // r[verify kiln.eco.core.execution_graph.cycle]
+    #[test]
+    fn topological_build_order_uses_execution_graph_core_and_rejects_cycles()
+    -> Result<(), SliceError> {
+        let graph = sample_graph();
+        let order = compute_topological_build_order(&graph)?;
+        assert_eq!(order.len(), graph.packages.len());
+        let pos = |id: &str| order.iter().position(|item| item == id);
+        assert!(pos("kiln-types") < pos("kiln-ci-core"));
+        assert!(pos("kiln-ci-core") < pos("kiln-cli"));
+
+        let mut cyclic = sample_graph();
+        cyclic.edges.push((
+            "crates/kiln-types".to_string(),
+            "crates/kiln-cli".to_string(),
+        ));
+        assert!(matches!(
+            compute_topological_build_order(&cyclic),
+            Err(SliceError::CycleDetected { .. })
+        ));
         Ok(())
     }
 }

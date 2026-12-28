@@ -31,6 +31,7 @@ pub mod publication_effects;
 pub mod queue;
 pub mod recipe_distiller;
 pub mod runbook_routing;
+pub mod schema_migration;
 pub mod stack_publication;
 pub mod vein_distill;
 pub mod verification;

@@ -87,6 +87,31 @@ pub fn upstream_path(method: &str, target: &str) -> Option<String> {
     Some(format!("{v1_path}{query_suffix}"))
 }
 
+/// Admit a loopback or HTTPS fleet coordinator upstream URL through
+/// `kiln-http-shell` (`bounded-http-core`) enforcing strict scheme, no-userinfo,
+/// no-control-byte, and no-redirect bounds before any socket is opened.
+///
+/// # Errors
+/// Returns [`kiln_http_shell::outbound::OutboundHttpError`] when the upstream
+/// origin or path violates bounded HTTP admission rules.
+// r[impl kiln.eco.infra.http]
+pub fn admit_upstream_target_url(
+    origin: &str,
+    path: &str,
+) -> Result<String, kiln_http_shell::outbound::OutboundHttpError> {
+    let normalized_origin = origin.trim_end_matches('/');
+    let full = format!("{normalized_origin}{path}");
+    let policy = kiln_http_shell::outbound::OutboundHttpPolicy {
+        allowed_schemes: kiln_http_shell::outbound::AllowedSchemes::HttpAndHttps,
+        redirect_policy: kiln_http_shell::outbound::RedirectPolicy::None,
+        max_request_bytes: MAX_FLEET_REQUEST_BYTES,
+        max_response_bytes: MAX_FLEET_RESPONSE_BYTES,
+        ..kiln_http_shell::outbound::OutboundHttpPolicy::default()
+    };
+    kiln_http_shell::outbound::admit_outbound_url(&full, &policy)?;
+    Ok(full)
+}
+
 fn validate_rpc_path_params(
     route: kiln_fleet_core::routes::FleetRpcId,
     concrete_path: &str,

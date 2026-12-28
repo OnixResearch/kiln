@@ -42,7 +42,7 @@ use kiln_ci_core::monorepo::{
 pub use affected::{
     AffectedSlice, FullRebuildReason, MAX_SLICE_CHANGED_PATH_BYTES, MAX_SLICE_CHANGED_PATHS,
     PathRejectionReason, SLICE_IDENTITY_DOMAIN, SliceError, WORKSPACE_ROOT_INVALIDATORS,
-    compute_affected_slice,
+    compute_affected_slice, compute_topological_build_order,
 };
 pub use cargo::{cargo_graph, cargo_layout};
 pub use nix::{StreamingNixBuildGraph, nix_graph, sealed_discovery_to_build_graph};

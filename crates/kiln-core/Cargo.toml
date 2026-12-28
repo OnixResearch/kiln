@@ -12,6 +12,12 @@ publish = false
 name = "kiln_core"
 
 [dependencies]
+campaign-core.workspace = true
+choregraph-core.workspace = true
+choregraph-history.workspace = true
+component-lifecycle-core.workspace = true
+content-identity-core.workspace = true
+execution-graph-core.workspace = true
 kiln-ci-core.workspace = true
 kiln-fleet-core.workspace = true
 kiln-impl-core.workspace = true

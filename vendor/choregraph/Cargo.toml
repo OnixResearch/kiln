@@ -1,0 +1,57 @@
+[workspace]
+members = [
+  "crates/choregraph-core",
+  "crates/choregraph-history",
+  "crates/execution-graph-core",
+]
+exclude = [
+  "vendor/bounded-exec-selected",
+  "vendor/cap-root-core-selected",
+  "vendor/execution-graph-core-selected",
+]
+resolver = "3"
+
+[workspace.metadata.octet]
+default_scope = ["--workspace"]
+cargo_check_args = ["--all-targets"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96.0"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+blake3 = "1.8.2"
+bounded-exec = { path = "vendor/bounded-exec-selected/crates/bounded-exec", version = "=0.1.0" }
+cap-fs-ext = "=4.0.2"
+cap-root-core = { path = "vendor/cap-root-core-selected", version = "=0.1.0" }
+cap-std = "=4.0.2"
+cargo_metadata = "=0.23.1"
+choregraph-choreography = { path = "crates/choregraph-choreography", version = "=0.1.0" }
+choregraph-core = { path = "crates/choregraph-core", version = "=0.1.0" }
+choregraph-history = { path = "crates/choregraph-history", version = "=0.1.0" }
+choregraph-history-machine = { path = "crates/choregraph-history-machine", version = "=0.1.0" }
+choregraph-kamacite = { path = "crates/choregraph-kamacite", version = "=0.1.0" }
+choregraph-nickel = { path = "crates/choregraph-nickel", version = "=0.1.0" }
+choregraph-release = { path = "crates/choregraph-release", version = "=0.1.0" }
+choregraph-seaglass = { path = "crates/choregraph-seaglass", version = "=0.1.0" }
+choregraph-wasm = { path = "crates/choregraph-wasm", version = "=0.1.0" }
+choregraph-weave = { path = "crates/choregraph-weave", version = "=0.1.0" }
+preserves = { version = "=5.0.0-rc.10", features = ["serde"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_bytes = "=0.11.19"
+serde_json = "1.0.149"
+verified-logic = { git = "https://github.com/OnixResearch/trellis.git", rev = "d65974b14978e1a44b0f5067beb9ef6d83317dc8", version = "=0.2.0" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+expect_used = "deny"

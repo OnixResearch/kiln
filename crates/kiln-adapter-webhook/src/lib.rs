@@ -11,8 +11,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
 
+use bounded_http_core::{AddressClass, CanonicalUrl, classify_address};
 use kiln_ci_core::domain::{NotificationIntent, Outcome};
 use kiln_codec::identity_from_bytes;
+use kiln_http_shell::outbound::{OutboundHttpPolicy, admit_outbound_url};
 use kiln_provider_api::{
     InfrastructureFailure, NotificationObservation, NotificationOutcome, NotificationPort,
     NotificationRequest, PortFailure,
@@ -105,6 +107,24 @@ pub fn admit_profile(profile: &WebhookProfile) -> CoreResult<()> {
             "webhook_endpoint",
             "webhook.endpoint",
             "webhook endpoint host or path is malformed or contains inline authority",
+        ));
+    }
+    let formatted_url = format!(
+        "{}://{}:{}{}",
+        profile.scheme, profile.host, profile.port, profile.path
+    );
+    let http_policy = OutboundHttpPolicy {
+        max_request_bytes: profile.max_request_bytes.max(1),
+        max_response_bytes: profile.max_response_bytes.max(1),
+        ..OutboundHttpPolicy::default()
+    };
+    if admit_outbound_url(&formatted_url, &http_policy).is_err()
+        || CanonicalUrl::parse_https(&formatted_url).is_err()
+    {
+        return Err(Diagnostic::new(
+            "webhook_endpoint",
+            "webhook.endpoint",
+            "webhook endpoint failed bounded-http-core HTTPS admission",
         ));
     }
     if profile.max_request_bytes == 0
@@ -263,11 +283,14 @@ pub fn admit_addresses(profile: &WebhookProfile, addresses: &[IpAddr]) -> CoreRe
         ));
     }
     for address in addresses {
-        let denied = address.is_loopback() && !profile.network.allow_loopback
-            || is_private(*address) && !profile.network.allow_private
-            || is_link_local(*address) && !profile.network.allow_link_local
-            || address.is_multicast() && !profile.network.allow_multicast
-            || address.is_unspecified() && !profile.network.allow_unspecified;
+        let denied = match classify_address(*address) {
+            AddressClass::Global | AddressClass::Documentation | AddressClass::Reserved => false,
+            AddressClass::Loopback => !profile.network.allow_loopback,
+            AddressClass::Private => !profile.network.allow_private,
+            AddressClass::LinkLocal => !profile.network.allow_link_local,
+            AddressClass::Multicast => !profile.network.allow_multicast,
+            AddressClass::Unspecified => !profile.network.allow_unspecified,
+        };
         if denied {
             return Err(Diagnostic::new(
                 "webhook_address_denied",
@@ -277,20 +300,6 @@ pub fn admit_addresses(profile: &WebhookProfile, addresses: &[IpAddr]) -> CoreRe
         }
     }
     Ok(())
-}
-
-fn is_private(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(value) => value.is_private(),
-        IpAddr::V6(value) => value.is_unique_local(),
-    }
-}
-
-fn is_link_local(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(value) => value.is_link_local(),
-        IpAddr::V6(value) => value.is_unicast_link_local(),
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]

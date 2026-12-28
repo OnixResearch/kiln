@@ -207,3 +207,77 @@ fn check_files_reads_bundle_without_requiring_runtime_state_dirs() -> Result<(),
     assert!(super::super::check_config_files(&cfg_path, Some(&missing), None, true).is_err());
     Ok(())
 }
+
+// r[verify kiln.eco.fleet.nickel_eval.bounded_diag]
+// r[verify kiln.eco.fleet.nickel_export]
+// r[verify kiln.eco.fleet.nickel_export.stale_fixture]
+#[test]
+fn nickel_export_manifest_verifies_fleet_fixture_and_rejects_drift_and_deep_nesting()
+-> Result<(), String> {
+    let fleet_fixture_bytes = include_bytes!("../../../../tests/fixtures/fleet.json");
+    let source_ncl = b"{ schema = \"kiln.fleet.v1\", machine = \"britton-desktop\" }\n";
+    let verified = super::super::build_fleet_export_manifest(
+        "config/fleet.ncl",
+        source_ncl,
+        "crates/kiln-fleet/tests/fixtures/fleet.json",
+        fleet_fixture_bytes,
+        "nickel-1.15.0",
+    )?;
+    let checked_in = verified.as_wire().clone();
+
+    // Positive: exact fixture matches checked-in manifest.
+    super::super::verify_fleet_export_freshness(
+        checked_in.clone(),
+        "config/fleet.ncl",
+        source_ncl,
+        "crates/kiln-fleet/tests/fixtures/fleet.json",
+        fleet_fixture_bytes,
+        "nickel-1.15.0",
+    )?;
+
+    // Negative: hand-edited / stale exported JSON fails closed.
+    let mut drifted_fixture = fleet_fixture_bytes.to_vec();
+    drifted_fixture.push(b' ');
+    assert!(
+        super::super::verify_fleet_export_freshness(
+            checked_in.clone(),
+            "config/fleet.ncl",
+            source_ncl,
+            "crates/kiln-fleet/tests/fixtures/fleet.json",
+            &drifted_fixture,
+            "nickel-1.15.0",
+        )
+        .is_err()
+    );
+
+    // Negative: tampered manifest identity fails closed on integrity check.
+    let mut tampered = checked_in;
+    tampered.manifest_identity =
+        "b3:0000000000000000000000000000000000000000000000000000000000000000".to_owned();
+    assert!(
+        super::super::verify_fleet_export_freshness(
+            tampered,
+            "config/fleet.ncl",
+            source_ncl,
+            "crates/kiln-fleet/tests/fixtures/fleet.json",
+            fleet_fixture_bytes,
+            "nickel-1.15.0",
+        )
+        .is_err()
+    );
+
+    // Negative: deeply nested recursive JSON input fails closed before deserialization.
+    let mut deeply_nested = Vec::new();
+    for _ in 0..=super::super::MAX_CONFIG_JSON_DEPTH {
+        deeply_nested.push(b'[');
+    }
+    for _ in 0..=super::super::MAX_CONFIG_JSON_DEPTH {
+        deeply_nested.push(b']');
+    }
+    assert!(super::super::admit_bounded_config_json(&deeply_nested).is_err());
+
+    // Negative: oversized config JSON fails closed.
+    let oversized = vec![b' '; usize::try_from(super::super::MAX_CONFIG_BYTES).unwrap_or(0) + 1];
+    assert!(super::super::admit_bounded_config_json(&oversized).is_err());
+    Ok(())
+}

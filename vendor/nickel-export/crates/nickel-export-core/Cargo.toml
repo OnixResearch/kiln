@@ -1,0 +1,21 @@
+[package]
+name = "nickel-export-core"
+description = "Evaluator-neutral deterministic Nickel export identities and receipts"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MPL-2.0"
+repository.workspace = true
+
+[features]
+default = ["serde"]
+serde = ["dep:serde", "dep:serde_json"]
+
+[dependencies]
+blake3.workspace = true
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+
+[lints]
+workspace = true

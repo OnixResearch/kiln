@@ -111,6 +111,13 @@ fn sorted_dir_entries(dir: &std::path::Path, is_truncated: &mut bool) -> Vec<std
         if name.to_string_lossy().starts_with('.') {
             continue;
         }
+        let rel_bytes = name.as_encoded_bytes().to_vec();
+        let Ok(rel_path) = bounded_tree_core::RelativePath::new(vec![rel_bytes]) else {
+            continue;
+        };
+        if rel_path.encoded_bytes() > 255 {
+            continue;
+        }
         let path = entry.path();
         if is_plain_dir(&path) && entries.len() < super::types::MAX_SCAN_ENTRIES_PER_DIR {
             entries.push(path);

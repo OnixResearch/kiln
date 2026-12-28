@@ -1,0 +1,20 @@
+{
+  "source_repository": "rad://z3NcPep7iJfaN6A3MbnsUBmg52FRX",
+  "source_commit": "bc4fe8d81f3defc178ed702096452f73d9675c76",
+  "full_archive_format": "git archive --format=tar <source_commit>",
+  "full_archive_blake3": "271c181dce20e709ee40ae3e9a06a0ea9fa69e00a5a4b66708d0d910bdbe8416",
+  "archive_format": "git archive --format=tar <source_commit> -- <archive_paths...>",
+  "archive_paths": [
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+    "crates/bounded-http-core"
+  ],
+  "archive_blake3": "8d054554685b4b74ef59aea82891ff9410ddd31f347f16e7a9e8ee815cc94018",
+  "importer": "scripts/import-pinned-source.nu",
+  "package_licenses": {
+    "bounded-http-core": "MIT"
+  },
+  "scope": "Selected upstream pure no_std core (bounded-http-core); absent workspace members pruned and local rustfmt disabled.",
+  "nonclaims": "Local immutable import for offline reproducible Kiln builds."
+}

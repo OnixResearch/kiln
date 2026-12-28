@@ -1,0 +1,38 @@
+{
+  "source_repository": "https://github.com/OnixResearch/choregraph.git",
+  "source_commit": "bec559fadaffd29a7f4d67d54e300d305d883e22",
+  "full_archive_format": "git archive --format=tar <source_commit>",
+  "full_archive_blake3": "696bfd7800c27d753cf77c8655114d1843601dc301b56cb233f258b56f4627df",
+  "archive_format": "git archive --format=tar <source_commit> -- <archive_paths...>",
+  "archive_paths": [
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+    "crates/choregraph-core",
+    "crates/choregraph-history",
+    "crates/execution-graph-core"
+  ],
+  "archive_blake3": "daa38a6e2996cdddf32f25d736909aee5402373662678b162708205964c885b3",
+  "importer": "scripts/import-pinned-source.nu",
+  "manifest_rewrites": [
+    {
+      "path": "Cargo.toml",
+      "from": "serde = { version = \"=1.0.228\", features = [\"derive\"] }",
+      "to": "serde = { version = \"1.0.228\", features = [\"derive\"] }",
+      "occurrences": 1
+    },
+    {
+      "path": "crates/execution-graph-core/Cargo.toml",
+      "from": "serde = { version = \"=1.0.228\", default-features = false, features = [\"alloc\", \"derive\"] }",
+      "to": "serde = { version = \"1.0.228\", default-features = false, features = [\"alloc\", \"derive\"] }",
+      "occurrences": 1
+    }
+  ],
+  "package_licenses": {
+    "choregraph-core": "AGPL-3.0-or-later",
+    "choregraph-history": "AGPL-3.0-or-later",
+    "execution-graph-core": "AGPL-3.0-or-later"
+  },
+  "scope": "Selected upstream pure no_std cores (choregraph-core, choregraph-history, execution-graph-core); absent workspace members pruned and local rustfmt disabled.",
+  "nonclaims": "Local immutable import for offline reproducible Kiln builds."
+}

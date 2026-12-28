@@ -45,6 +45,13 @@ impl ApiClient {
             .strip_prefix(SCHEME)
             .ok_or("server must be an http:// or iroh:// URL")?
             .trim_end_matches('/');
+        let outbound_policy = kiln_http_shell::outbound::OutboundHttpPolicy {
+            allowed_schemes: kiln_http_shell::outbound::AllowedSchemes::HttpAndHttps,
+            max_response_bytes: MAX_RESPONSE_LIMIT,
+            ..kiln_http_shell::outbound::OutboundHttpPolicy::default()
+        };
+        kiln_http_shell::outbound::admit_outbound_url(server, &outbound_policy)
+            .map_err(|_| "server must be http://host:port".to_owned())?;
         if authority.is_empty()
             || authority.contains('/')
             || authority.contains('@')

@@ -8,6 +8,7 @@ publish = false
 description = "Pure Cargo workspace and Nix flake path-input graphs from exact manifest bytes"
 
 [dependencies]
+execution-graph-core.workspace = true
 kiln-ci-core.workspace = true
 kiln-review-core.workspace = true
 kiln-types.workspace = true

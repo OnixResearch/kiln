@@ -1,0 +1,20 @@
+{
+  "source_repository": "https://github.com/OnixResearch/component-lifecycle.git",
+  "source_commit": "bffb07368293852ea49513d7650afbede6a0b59c",
+  "full_archive_format": "git archive --format=tar <source_commit>",
+  "full_archive_blake3": "fbcdc96a5da2955d4d99192f95a962f99c07d8520e10e57b7df52233a2e9c6b4",
+  "archive_format": "git archive --format=tar <source_commit> -- <archive_paths...>",
+  "archive_paths": [
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+    "crates/component-lifecycle-core"
+  ],
+  "archive_blake3": "f326955ddc6cc3a9785750ed17d84b5116ba7a58c8d0c8ecadf709623cfe4adc",
+  "importer": "scripts/import-pinned-source.nu",
+  "package_licenses": {
+    "component-lifecycle-core": "AGPL-3.0-or-later"
+  },
+  "scope": "Selected upstream pure no_std core (component-lifecycle-core); absent workspace members pruned and local rustfmt disabled.",
+  "nonclaims": "Local immutable import for offline reproducible Kiln builds."
+}

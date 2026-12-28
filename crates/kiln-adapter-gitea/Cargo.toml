@@ -30,6 +30,7 @@ lattice-workflow-contract.workspace = true
 kiln-ci-core.workspace = true
 kiln-types.workspace = true
 kiln-forge-shell.workspace = true
+kiln-http-shell = { path = "../kiln-http-shell", default-features = false }
 kiln-provider-api.workspace = true
 kiln-review-core.workspace = true
 kiln-codec.workspace = true

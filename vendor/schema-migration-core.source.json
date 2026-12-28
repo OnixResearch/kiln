@@ -1,0 +1,34 @@
+{
+  "source_repository": "https://seed.radicle.garden/z1C4YVMgDGyVdQa72uPNj3UDS5cY.git",
+  "source_commit": "1e70648bcb06f3194eaf4eb5e7c30b130700a1c0",
+  "full_archive_format": "git archive --format=tar <source_commit>",
+  "full_archive_blake3": "5491a9b53783e6d131b6c260a371dd6dfdd2282f0987f9aad1d20b3e58e95059",
+  "archive_format": "git archive --format=tar <source_commit> -- <archive_paths...>",
+  "archive_paths": [
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+    "crates/schema-migration-core"
+  ],
+  "archive_blake3": "f4889843d497d52cd887ea02f08ca1befd310134fb04b25fcf5fd222d488519d",
+  "importer": "scripts/import-pinned-source.nu",
+  "manifest_rewrites": [
+    {
+      "path": "Cargo.toml",
+      "from": "rev = \"7f55597b5dc879b7601856e8d7fd0dbacaa2a498\"",
+      "to": "rev = \"17a083188d360e09d0eb03b170b72a27a0977d88\"",
+      "occurrences": 1
+    },
+    {
+      "path": "Cargo.toml",
+      "from": "schema-identity-core = { git = \"https://seed.radicle.garden/z6gGpUJtzdVBCCtZTzh4cV1skv4H.git\", rev = \"2562c8aa38a034061f9af9f3e17280494a5b8de2\", default-features = false }",
+      "to": "schema-identity-core = { path = \"../schema-identity-core/crates/schema-identity-core\", default-features = false }",
+      "occurrences": 1
+    }
+  ],
+  "package_licenses": {
+    "schema-migration-core": "AGPL-3.0-or-later"
+  },
+  "scope": "Selected upstream pure no_std core (schema-migration-core); content-identity-core aligned to Kiln pin, schema-identity-core bound to local vendor import, absent workspace members pruned, and local rustfmt disabled.",
+  "nonclaims": "Local immutable import for offline reproducible Kiln builds."
+}

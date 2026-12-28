@@ -1,0 +1,31 @@
+{
+  "source_repository": "https://github.com/OnixResearch/nickel-export.git",
+  "source_commit": "07ea21c0666f72994d69849cf22e0cfec3132cc5",
+  "full_archive_format": "git archive --format=tar <source_commit>",
+  "full_archive_blake3": "1b67d046da2711485241391a6272139cc6d2962ea97592b7e97111510020db74",
+  "archive_format": "git archive --format=tar <source_commit> -- <archive_paths...>",
+  "archive_paths": [
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+    "config/generated/resource-limits.json",
+    "crates/nickel-export-core",
+    "crates/nickel-export"
+  ],
+  "archive_blake3": "c79dcbc536a7bef5f1420606844ea8d9a2feaf374a414eb78ddb19c15231b4be",
+  "importer": "scripts/import-pinned-source.nu",
+  "manifest_rewrites": [
+    {
+      "path": "crates/nickel-export/Cargo.toml",
+      "from": "bounded-exec = { git = \"https://git.onix.computer/z2CpqLFpdP36fZXYUK5ZNWxMibpCo.git\", rev = \"29dac88ecded94457572db3fdfaaaab95fa91525\" }",
+      "to": "bounded-exec = { path = \"../../../bounded-exec/crates/bounded-exec\" }",
+      "occurrences": 1
+    }
+  ],
+  "package_licenses": {
+    "nickel-export-core": "AGPL-3.0-or-later",
+    "nickel-export": "AGPL-3.0-or-later"
+  },
+  "scope": "Selected upstream crates (nickel-export-core, nickel-export); bounded-exec wired to local vendor/bounded-exec pin (identical rev), local rustfmt disabled.",
+  "nonclaims": "Local immutable import for offline reproducible Kiln builds."
+}

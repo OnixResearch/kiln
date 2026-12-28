@@ -234,6 +234,21 @@ impl GithubHttpClient {
                 spec.timeout_message,
             ));
         }
+        let outbound_policy = kiln_http_shell::outbound::OutboundHttpPolicy {
+            allowed_schemes: if https {
+                kiln_http_shell::outbound::AllowedSchemes::HttpsOnly
+            } else {
+                kiln_http_shell::outbound::AllowedSchemes::HttpAndHttps
+            },
+            ..kiln_http_shell::outbound::OutboundHttpPolicy::default()
+        };
+        if kiln_http_shell::outbound::admit_outbound_url(&endpoint, &outbound_policy).is_err() {
+            return Err(domain(
+                "github_endpoint",
+                "endpoint",
+                "GitHub endpoint failed bounded-http-core admission",
+            ));
+        }
         if spec.validate_token_header_bytes
             && !token.as_bytes().iter().all(|b| (b'!'..=b'~').contains(b))
         {

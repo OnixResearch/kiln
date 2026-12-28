@@ -8,20 +8,12 @@ use preserves::PackedWriter;
 use serde::Serialize;
 use std::fmt::{Display, Formatter};
 
+use content_identity_core::{Domain, IdentityHasher};
 use kiln_types::ContentId;
 
 pub const PACKED_PRESERVES_PROFILE: &str = "kiln.packed-preserves.v1";
 pub const DEFAULT_MAX_CANONICAL_BYTES: usize = 4 * 1024 * 1024;
 
-const VERSION_MARKERS: &[&str] = &[":v", ".v", "-v"];
-const SECRET_DOMAIN_MARKERS: &[&str] = &[
-    "credential",
-    "kdf",
-    "password",
-    "secret",
-    "signature",
-    "vault",
-];
 const PAYLOAD_TAG: &[u8] = b"payload";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -74,20 +66,20 @@ pub fn encode_and_identify<T: Serialize>(
     Ok((bytes, identity))
 }
 
-/// Validate a versioned, non-secret content-identity domain and derive a
-/// domain-separated BLAKE3 identity using the `lattice-tagged-le.v1` framing
-/// (`domain || "payload" || u64_le(bytes.len()) || bytes`).
+/// Validate a versioned, non-secret content-identity domain via
+/// `content-identity-core` and derive a domain-separated BLAKE3 identity using
+/// the `lattice-tagged-le.v1` framing (`domain || "payload" || u64_le(bytes.len()) || bytes`).
+// r[impl kiln.eco.core.schema_identity]
 // r[impl kiln.eco.core.schema_identity.blake3]
 pub fn identify_tagged_bytes(domain: &str, bytes: &[u8]) -> Result<ContentId, CodecError> {
-    let domain = validate_identity_domain(domain)?;
+    let domain = Domain::new(domain.trim()).map_err(|_| CodecError::InvalidIdentity)?;
     let byte_len = u64::try_from(bytes.len()).map_err(|_| CodecError::InvalidIdentity)?;
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(domain.as_bytes());
-    hasher.update(PAYLOAD_TAG);
-    hasher.update(&byte_len.to_le_bytes());
-    hasher.update(bytes);
-    ContentId::from_blake3_hex(hasher.finalize().to_hex().to_string())
-        .map_err(|_| CodecError::InvalidIdentity)
+    let mut hasher = IdentityHasher::new(domain);
+    hasher
+        .update_raw(PAYLOAD_TAG)
+        .update_raw(&byte_len.to_le_bytes())
+        .update_raw(bytes);
+    ContentId::from_blake3_hex(hasher.finish().to_hex()).map_err(|_| CodecError::InvalidIdentity)
 }
 
 /// Encode `value` into bounded packed Preserves bytes and derive a
@@ -101,29 +93,6 @@ pub fn encode_and_identify_tagged<T: Serialize>(
     let bytes = encode_packed(value, max_bytes)?;
     let identity = identify_tagged_bytes(domain, &bytes)?;
     Ok((bytes, identity))
-}
-
-fn validate_identity_domain(raw: &str) -> Result<&str, CodecError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || !has_version_suffix(trimmed) {
-        return Err(CodecError::InvalidIdentity);
-    }
-    let lowered = trimmed.to_ascii_lowercase();
-    if SECRET_DOMAIN_MARKERS
-        .iter()
-        .any(|marker| lowered.contains(marker))
-    {
-        return Err(CodecError::InvalidIdentity);
-    }
-    Ok(trimmed)
-}
-
-fn has_version_suffix(value: &str) -> bool {
-    VERSION_MARKERS.iter().any(|marker| {
-        value.rsplit_once(marker).is_some_and(|(_, suffix)| {
-            !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
-        })
-    })
 }
 
 #[cfg(test)]

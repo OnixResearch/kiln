@@ -11,10 +11,6 @@ const PINS = {
     source_commit: "ea31209158db4774216f438bc876a8aeefb26009"
     archive_blake3: "5845b6a96616933b20babae48184da47dbfc24c360d829eedc9045e516cc4b8c"
   }
-  "cairn-kiln-core": {
-    source_commit: "5d99f4e9bb954743443e340baece31256b4c53f1"
-    archive_blake3: "c99e9f1d5dfec309187fa7f807062fd5da6f014a65188ea51ccecb0f6f96097e"
-  }
   "valence": {
     source_commit: "220307a371e7bc4e3309447b09447d0fe6c4db5f"
     archive_blake3: "219c641cbdc074054809bbc906b9cfce853c0691ea8b4119ca654f1a0c520572"
@@ -82,6 +78,38 @@ const PINS = {
   "quantity-contracts": {
     source_commit: "8ef7a3bad91db4d735a021f91319f5fb89219315"
     archive_blake3: "0181d0fff30a729019edd27059ede491b9a2ba67041b6c14667ca6ad07b0f613"
+  }
+  "bounded-http": {
+    source_commit: "bc4fe8d81f3defc178ed702096452f73d9675c76"
+    archive_blake3: "8d054554685b4b74ef59aea82891ff9410ddd31f347f16e7a9e8ee815cc94018"
+  }
+  "bounded-tree": {
+    source_commit: "ec305bf2ada5c5ac63e055c874cae420ed502566"
+    archive_blake3: "a0314dddb6a1e44f6f0b0644ca532610d69fc3dcd36b1b5189584ee4c2387163"
+  }
+  "campaign": {
+    source_commit: "5c40d92cefe386f7ebb47384d1201e9e2942e940"
+    archive_blake3: "67a9093eecf5ba50b30a8d11a17a04078d737a16d6ab30033bb356f7f9b412c9"
+  }
+  "schema-identity-core": {
+    source_commit: "dace0c70eef55baaaa1af2c9162a7f64d629299a"
+    archive_blake3: "d6ae8651c8e6bc0582997e7d2de3220735f0894ffa7dbec838a4d25944a57222"
+  }
+  "schema-migration-core": {
+    source_commit: "1e70648bcb06f3194eaf4eb5e7c30b130700a1c0"
+    archive_blake3: "f4889843d497d52cd887ea02f08ca1befd310134fb04b25fcf5fd222d488519d"
+  }
+  "choregraph": {
+    source_commit: "bec559fadaffd29a7f4d67d54e300d305d883e22"
+    archive_blake3: "daa38a6e2996cdddf32f25d736909aee5402373662678b162708205964c885b3"
+  }
+  "component-lifecycle": {
+    source_commit: "bffb07368293852ea49513d7650afbede6a0b59c"
+    archive_blake3: "f326955ddc6cc3a9785750ed17d84b5116ba7a58c8d0c8ecadf709623cfe4adc"
+  }
+  "nickel-export": {
+    source_commit: "07ea21c0666f72994d69849cf22e0cfec3132cc5"
+    archive_blake3: "c79dcbc536a7bef5f1420606844ea8d9a2feaf374a414eb78ddb19c15231b4be"
   }
 }
 

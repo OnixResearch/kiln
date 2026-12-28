@@ -163,6 +163,14 @@ exclude = [
   "vendor/durable-authority-state",
   "vendor/differential-execution-harness",
   "vendor/host-control",
+  "vendor/bounded-http",
+  "vendor/bounded-tree",
+  "vendor/campaign",
+  "vendor/schema-identity-core",
+  "vendor/schema-migration-core",
+  "vendor/choregraph",
+  "vendor/component-lifecycle",
+  "vendor/nickel-export",
   "verification/chaoscontrol",
 ]
 resolver = "3"
@@ -243,6 +251,17 @@ replay-ledger-core = { path = "vendor/durable-authority-state/crates/replay-ledg
 revocation-view-core = { path = "vendor/durable-authority-state/crates/revocation-view-core" }
 differential-execution-core = { path = "vendor/differential-execution-harness/crates/differential-execution-core" }
 host-control-core = { path = "vendor/host-control/crates/host-control-core" }
+bounded-http-core = { path = "vendor/bounded-http/crates/bounded-http-core" }
+bounded-tree-core = { path = "vendor/bounded-tree/crates/bounded-tree-core" }
+campaign-core = { path = "vendor/campaign/crates/campaign-core" }
+schema-identity-core = { path = "vendor/schema-identity-core/crates/schema-identity-core" }
+schema-migration-core = { path = "vendor/schema-migration-core/crates/schema-migration-core" }
+choregraph-core = { path = "vendor/choregraph/crates/choregraph-core" }
+choregraph-history = { path = "vendor/choregraph/crates/choregraph-history" }
+execution-graph-core = { path = "vendor/choregraph/crates/execution-graph-core" }
+component-lifecycle-core = { path = "vendor/component-lifecycle/crates/component-lifecycle-core" }
+nickel-export-core = { path = "vendor/nickel-export/crates/nickel-export-core" }
+nickel-export = { path = "vendor/nickel-export/crates/nickel-export" }
 content-identity-core = { git = "https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git", rev = "17a083188d360e09d0eb03b170b72a27a0977d88" }
 secret-screen-core = { git = "https://github.com/OnixResearch/secret-screen-core.git", rev = "51a42ca3f0f5be5bf15802e2ebdbf6e941497bca" }
 molten-preserves-core = { git = "https://github.com/brittonr/aspen.git", rev = "765772f244e62ec885274e38a6f7d9229b82dfc0", default-features = false }

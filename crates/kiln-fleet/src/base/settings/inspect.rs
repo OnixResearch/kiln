@@ -1,5 +1,148 @@
 use std::io::Read;
 
+/// Maximum JSON nesting depth accepted for exported Nickel fleet configs.
+pub const MAX_CONFIG_JSON_DEPTH: usize = 32;
+/// Maximum bounded diagnostic entries surfaced for one config validation pass.
+pub const MAX_CONFIG_DIAGNOSTICS: usize = 32;
+
+/// Bounded JSON nesting-depth and size pre-validator before deserializing
+/// exported Nickel configuration documents.
+///
+/// Fails closed when payload size exceeds `MAX_CONFIG_BYTES` or nesting depth
+/// exceeds `MAX_CONFIG_JSON_DEPTH` (guarding against pathological recursive inputs).
+///
+/// # Errors
+/// Returns a bounded diagnostic if the payload exceeds size or nesting bounds.
+// r[impl kiln.eco.fleet.nickel_eval.bounded_diag]
+pub fn admit_bounded_config_json(bytes: &[u8]) -> Result<(), String> {
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > super::MAX_CONFIG_BYTES {
+        return Err(format!(
+            "config JSON ({} bytes) exceeds MAX_CONFIG_BYTES ({})",
+            bytes.len(),
+            super::MAX_CONFIG_BYTES
+        ));
+    }
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &byte in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth = depth.saturating_add(1);
+                if depth > MAX_CONFIG_JSON_DEPTH {
+                    return Err(format!(
+                        "config JSON nesting depth exceeds MAX_CONFIG_JSON_DEPTH ({MAX_CONFIG_JSON_DEPTH})"
+                    ));
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Build a deterministic `nickel-export-core` export manifest binding one
+/// Nickel source file (`source_path`, `source_bytes`) and its exported JSON
+/// fixture (`output_path`, `output_bytes`) to exact BLAKE3 digests.
+///
+/// # Errors
+/// Returns a diagnostic if `nickel-export-core` refuses the request, secret
+/// material is detected, or manifest construction fails.
+// r[impl kiln.eco.fleet.nickel_export]
+pub fn build_fleet_export_manifest(
+    source_path: &str,
+    source_bytes: &[u8],
+    output_path: &str,
+    output_bytes: &[u8],
+    evaluator_version: &str,
+) -> Result<nickel_export_core::VerifiedManifest, String> {
+    admit_bounded_config_json(output_bytes)?;
+    let _shell_exit_code = nickel_export::FAILURE_EXIT_CODE;
+    let request = nickel_export_core::ExportRequest {
+        schema: nickel_export_core::REQUEST_SCHEMA.to_owned(),
+        family_id: "kiln.fleet.v1".to_owned(),
+        source: source_path.to_owned(),
+        dependencies: Vec::new(),
+        import_paths: Vec::new(),
+        selector: String::new(),
+        contract: "config/fleet.ncl".to_owned(),
+        format: nickel_export_core::ExportFormat::Json,
+        destination: output_path.to_owned(),
+        allow_secret_material: false,
+    };
+    let evaluator = nickel_export_core::EvaluatorDescriptor {
+        identity: "nickel-export-kiln".to_owned(),
+        artifact_identity: nickel_export_core::blake3_identity(evaluator_version.as_bytes()),
+        closure_identity: String::new(),
+        plan_identity: nickel_export_core::blake3_identity(source_path.as_bytes()),
+        version: evaluator_version.to_owned(),
+        options: vec!["--format=json".to_owned()],
+        import_path_policy: nickel_export_core::ImportPathPolicy::DeclaredOnly,
+    };
+    let observation = nickel_export_core::EvaluationObservation {
+        request: &request,
+        source: nickel_export_core::ArtifactMaterial {
+            path: source_path,
+            bytes: source_bytes,
+        },
+        dependencies: Vec::new(),
+        output: nickel_export_core::ArtifactMaterial {
+            path: output_path,
+            bytes: output_bytes,
+        },
+        evaluator: &evaluator,
+        observed_dependencies: Vec::new(),
+        diagnostics: Vec::new(),
+    };
+    let receipt = nickel_export_core::build_receipt(&observation)
+        .map_err(|err| format!("nickel-export receipt refused: {err:?}"))?;
+    nickel_export_core::build_manifest(&[receipt])
+        .map_err(|err| format!("nickel-export manifest refused: {err:?}"))
+}
+
+/// Verify that a checked-in `nickel-export-core` manifest is internally
+/// authentic AND matches the freshly derived manifest for current source/output
+/// bytes, failing closed on stale or hand-edited exported fixtures.
+///
+/// # Errors
+/// Returns a diagnostic if manifest integrity or freshness verification fails.
+// r[impl kiln.eco.fleet.nickel_export]
+// r[impl kiln.eco.fleet.nickel_export.stale_fixture]
+pub fn verify_fleet_export_freshness(
+    checked_in: nickel_export_core::ExportManifest,
+    source_path: &str,
+    source_bytes: &[u8],
+    output_path: &str,
+    output_bytes: &[u8],
+    evaluator_version: &str,
+) -> Result<(), String> {
+    let expected = nickel_export_core::verify_manifest_integrity(checked_in)
+        .map_err(|err| format!("nickel-export manifest integrity failed: {err:?}"))?;
+    let actual = build_fleet_export_manifest(
+        source_path,
+        source_bytes,
+        output_path,
+        output_bytes,
+        evaluator_version,
+    )?;
+    nickel_export_core::verify_manifest_fresh(&expected, &actual)
+        .map_err(|err| format!("nickel-export fixture stale or drifted: {err:?}"))
+}
+
 /// Structured output of zero-side-effect `kiln-fleet check-config` validation.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ConfigCheckReport {
@@ -65,6 +208,7 @@ pub fn validate_config_bundle(
     enrollment_bytes: Option<&[u8]>,
     should_skip_path_existence: bool,
 ) -> Result<ConfigCheckReport, String> {
+    admit_bounded_config_json(config_bytes)?;
     let config = super::FleetConfig::from_json(config_bytes)?;
     let inventory_machines = match inventory_json {
         Some(text) => Some(

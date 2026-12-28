@@ -80,8 +80,9 @@ pub const PLACEHOLDERS: [&str; 8] = [
 
 pub use self::hooks::{SlurmFleetConfig, UserHcConnectionConfig};
 pub use self::inspect::{
-    ConfigCheckReport, check_config_files, read_bounded, validate_config_bundle,
-    validate_enrollment_json,
+    ConfigCheckReport, MAX_CONFIG_DIAGNOSTICS, MAX_CONFIG_JSON_DEPTH, admit_bounded_config_json,
+    build_fleet_export_manifest, check_config_files, read_bounded, validate_config_bundle,
+    validate_enrollment_json, verify_fleet_export_freshness,
 };
 pub use self::rules::{
     fleet_console_target, machine_label, tailnet, valid_herdr_core_version,

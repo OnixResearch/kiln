@@ -1,0 +1,15 @@
+[package]
+name = "bounded-tree-core"
+description = "Pure bounded filesystem-tree admission and copy planning"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[lints]
+workspace = true

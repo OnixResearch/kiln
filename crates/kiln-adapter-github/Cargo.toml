@@ -31,6 +31,7 @@ kiln-impl-core.workspace = true
 kiln-review-core.workspace = true
 kiln-types.workspace = true
 kiln-forge-shell.workspace = true
+kiln-http-shell = { path = "../kiln-http-shell", default-features = false }
 kiln-implementer.workspace = true
 kiln-provider-api.workspace = true
 kiln-codec.workspace = true
