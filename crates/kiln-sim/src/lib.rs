@@ -4,6 +4,7 @@
 //! pure state machines (`claims`, `drift`, `scheduling`, `finalizers`, `watch`,
 //! and `admission`) and validates global safety invariants after every step.
 
+pub mod assurance;
 pub mod candidate_diff;
 pub mod diff;
 mod diff_sqlite;

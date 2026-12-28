@@ -30,6 +30,7 @@ pub mod fleet_cas_and_liveness_chaos;
 pub mod implementer_wal_chaos;
 pub mod jobrunner_chaos;
 pub mod kvm_preflight;
+pub mod manifest;
 pub mod mantle_adapter_chaos;
 pub mod merge_train_chaos;
 pub mod negative_fault;

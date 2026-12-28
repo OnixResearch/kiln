@@ -17,15 +17,15 @@ pub fn run_protocol_and_rex_chaos(
     let mut saw_rex_enrichment = false;
 
     let impossible_dates = [
-        "2026-02-29T00:00:00Z", // non-leap year Feb 29
-        "2026-02-30T12:00:00Z", // Feb 30
-        "2026-02-31T23:59:59Z", // Feb 31
-        "2026-04-31T00:00:00Z", // Apr 31
-        "2026-06-31T00:00:00Z", // Jun 31
-        "2026-09-31T00:00:00Z", // Sep 31
-        "2026-11-31T00:00:00Z", // Nov 31
-        "1900-02-29T00:00:00Z", // century non-leap year
-        "2026-2-5T00:00:00Z",   // non-zero-padded date
+        "2026-02-29T00:00:00Z",  // non-leap year Feb 29
+        "2026-02-30T12:00:00Z",  // Feb 30
+        "2026-02-31T23:59:59Z",  // Feb 31
+        "2026-04-31T00:00:00Z",  // Apr 31
+        "2026-06-31T00:00:00Z",  // Jun 31
+        "2026-09-31T00:00:00Z",  // Sep 31
+        "2026-11-31T00:00:00Z",  // Nov 31
+        "1900-02-29T00:00:00Z",  // century non-leap year
+        "2026-2-5T00:00:00Z",    // non-zero-padded date
         "+2026-01-01T00:00:00Z", // leading plus sign
     ];
 
@@ -63,7 +63,8 @@ pub fn run_protocol_and_rex_chaos(
                 if let Some(&(d1, d2)) = valid_consecutive_pairs.get(pair_idx) {
                     let t1 = kiln_adapter_rex::parse_rfc3339_to_epoch_ms(d1);
                     let t2 = kiln_adapter_rex::parse_rfc3339_to_epoch_ms(d2);
-                    let exact_day = matches!((t1, t2), (Some(a), Some(b)) if b == a.saturating_add(86_400_000));
+                    let exact_day =
+                        matches!((t1, t2), (Some(a), Some(b)) if b == a.saturating_add(86_400_000));
                     cc_assert_always!(
                         exact_day,
                         "kiln.rex.rfc3339_strict_monotonic_across_valid_days",

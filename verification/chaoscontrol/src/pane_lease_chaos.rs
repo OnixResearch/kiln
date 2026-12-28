@@ -14,13 +14,14 @@ use serde_json::json;
 
 use crate::{AssertionOracle, ChaosEntropy, PropertyKind};
 
-const PRINCIPALS: [&str; 4] = ["alice@onix.dev", "bob@onix.dev", "carol@onix.dev", "admin@onix.dev"];
-const MACHINES: [&str; 2] = ["britton-desktop", "aspen3"];
-const PANES: [&str; 3] = [
-    "t11",
-    "w1:p1",
-    "block:01234567-89ab-cdef-0123-456789abcde1",
+const PRINCIPALS: [&str; 4] = [
+    "alice@onix.dev",
+    "bob@onix.dev",
+    "carol@onix.dev",
+    "admin@onix.dev",
 ];
+const MACHINES: [&str; 2] = ["britton-desktop", "aspen3"];
+const PANES: [&str; 3] = ["t11", "w1:p1", "block:01234567-89ab-cdef-0123-456789abcde1"];
 
 pub fn run_pane_lease_chaos(
     entropy: &mut dyn ChaosEntropy,
@@ -85,13 +86,17 @@ pub fn run_pane_lease_chaos(
                 match res {
                     Ok(dto) => {
                         if force_admin
-                            && pre_state.controller.as_deref().is_some_and(|h| h != principal)
+                            && pre_state
+                                .controller
+                                .as_deref()
+                                .is_some_and(|h| h != principal)
                         {
                             saw_admin_steal = true;
                         }
                         // Invariant 1: a successfully acquired lease MUST be active immediately
                         // at the acquisition timestamp (controller == Some(principal), fence > 0).
-                        let active_now = dto.controller.as_deref() == Some(principal) && dto.fence > 0;
+                        let active_now =
+                            dto.controller.as_deref() == Some(principal) && dto.fence > 0;
                         cc_assert_always!(
                             active_now,
                             "kiln.pane_lease.acquired_lease_is_immediately_active",
@@ -152,7 +157,11 @@ pub fn run_pane_lease_chaos(
                             "kiln.pane_lease.fence_monotonic",
                             &json!({ "prev": prev, "cur": dto.fence, "op": "acquire" })
                         );
-                        oracle.record("kiln.pane_lease.fence_monotonic", PropertyKind::Always, mono);
+                        oracle.record(
+                            "kiln.pane_lease.fence_monotonic",
+                            PropertyKind::Always,
+                            mono,
+                        );
                         if dto.fence > prev {
                             high_water_fence.insert(key.clone(), dto.fence);
                         }
@@ -165,7 +174,8 @@ pub fn run_pane_lease_chaos(
             }
             2 => {
                 let force_admin = u_idx == 3 && entropy.choose(2) == 1;
-                if let Ok(dto) = reg.release(machine, pane_id, principal, force_admin, call_now_ms) {
+                if let Ok(dto) = reg.release(machine, pane_id, principal, force_admin, call_now_ms)
+                {
                     let prev = high_water_fence.get(&key).copied().unwrap_or(0);
                     let mono = dto.fence >= prev;
                     cc_assert_always!(
@@ -173,7 +183,11 @@ pub fn run_pane_lease_chaos(
                         "kiln.pane_lease.fence_monotonic",
                         &json!({ "prev": prev, "cur": dto.fence, "op": "release" })
                     );
-                    oracle.record("kiln.pane_lease.fence_monotonic", PropertyKind::Always, mono);
+                    oracle.record(
+                        "kiln.pane_lease.fence_monotonic",
+                        PropertyKind::Always,
+                        mono,
+                    );
                 }
             }
             3 => {
@@ -209,13 +223,18 @@ pub fn run_pane_lease_chaos(
             state_mono,
         );
 
-        let bounded = usize::try_from(reg.tracked_pane_count()).unwrap_or(usize::MAX) <= MAX_TRACKED_PANES;
+        let bounded =
+            usize::try_from(reg.tracked_pane_count()).unwrap_or(usize::MAX) <= MAX_TRACKED_PANES;
         cc_assert_always!(
             bounded,
             "kiln.pane_lease.tracked_bounds",
             &json!({ "tracked": reg.tracked_pane_count() })
         );
-        oracle.record("kiln.pane_lease.tracked_bounds", PropertyKind::Always, bounded);
+        oracle.record(
+            "kiln.pane_lease.tracked_bounds",
+            PropertyKind::Always,
+            bounded,
+        );
     }
 
     cc_assert_sometimes!(
@@ -223,7 +242,11 @@ pub fn run_pane_lease_chaos(
         "kiln.pane_lease.conflict_exercised",
         &json!({ "saw_conflict": saw_conflict })
     );
-    oracle.record("kiln.pane_lease.conflict_exercised", PropertyKind::Sometimes, saw_conflict);
+    oracle.record(
+        "kiln.pane_lease.conflict_exercised",
+        PropertyKind::Sometimes,
+        saw_conflict,
+    );
 
     cc_assert_sometimes!(
         saw_admin_steal,
@@ -251,7 +274,11 @@ pub fn run_pane_lease_chaos(
         "kiln.pane_lease.harness_completed",
         &json!({ "steps": steps })
     );
-    oracle.record("kiln.pane_lease.harness_completed", PropertyKind::Reachable, true);
+    oracle.record(
+        "kiln.pane_lease.harness_completed",
+        PropertyKind::Reachable,
+        true,
+    );
 
     (hasher.finalize().to_hex().to_string(), steps)
 }

@@ -18,6 +18,7 @@ use differential_execution_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::diff::derive_id;
 use crate::rng::SimRng;
 
 const BUILD_CASE_PROGRAM_TAG: &[u8] = b"kiln-sim.candidate-execution-diff.v1";
@@ -113,10 +114,6 @@ pub struct CandidateBuildParityReport {
     pub replay_artifact: ReplayArtifact,
 }
 
-fn derive_id(domain: &[u8], parts: &[&[u8]]) -> Result<Identity, String> {
-    Identity::derive(domain, parts).map_err(|err| format!("differential identity error: {err:?}"))
-}
-
 /// Build a deterministic candidate build workload from `seed`.
 #[must_use]
 pub fn build_candidate_input(seed: u64) -> CandidateBuildInput {
@@ -130,7 +127,7 @@ pub fn build_candidate_input(seed: u64) -> CandidateBuildInput {
         let h = rng.next_u64();
         drv_paths.push(format!("/nix/store/{h:016x}-kiln-unit-{idx}.drv"));
     }
-    let fail_step_index = if rng.next_u64() % 4 == 0 {
+    let fail_step_index = if rng.next_u64().is_multiple_of(4) {
         Some(0)
     } else {
         None

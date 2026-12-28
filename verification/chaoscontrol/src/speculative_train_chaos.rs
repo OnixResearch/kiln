@@ -247,9 +247,9 @@ pub fn run_speculative_train_chaos(
                         candidate: cand.clone(),
                     }) {
                         Ok((next, effects)) => {
-                            let materialized = effects.iter().any(|e| {
-                                matches!(e, TrainEffect::MaterializeBranchfsStack { .. })
-                            });
+                            let materialized = effects
+                                .iter()
+                                .any(|e| matches!(e, TrainEffect::MaterializeBranchfsStack { .. }));
                             let launched = effects
                                 .iter()
                                 .any(|e| matches!(e, TrainEffect::LaunchSpeculativeGate { .. }));
@@ -403,8 +403,11 @@ pub fn run_speculative_train_chaos(
                     base_seq = base_seq.saturating_add(1);
                     let prev_gen = state.generation;
                     let prev_slot_count = state.slots.len();
-                    let prior_ids: Vec<ContentId> =
-                        state.slots.iter().map(|s| s.stack_identity.clone()).collect();
+                    let prior_ids: Vec<ContentId> = state
+                        .slots
+                        .iter()
+                        .map(|s| s.stack_identity.clone())
+                        .collect();
                     if let Ok((next, effects)) = state.apply(TrainEvent::BaseMoved {
                         new_base_revision: new_base,
                     }) {
@@ -630,12 +633,9 @@ mod tests {
                     let mut oracle = AssertionOracle::new();
                     let ok = record_train_invariant(&next, 0, &mut oracle);
                     assert!(!ok, "tampered stack_identity must fail invariant check");
-                    assert!(
-                        oracle
-                            .unsatisfied()
-                            .iter()
-                            .any(|n| n == "kiln.speculative_train.stack_identity_and_bisect_invariants")
-                    );
+                    assert!(oracle.unsatisfied().iter().any(
+                        |n| n == "kiln.speculative_train.stack_identity_and_bisect_invariants"
+                    ));
                 }
             }
         }

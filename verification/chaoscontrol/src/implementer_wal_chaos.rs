@@ -18,7 +18,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chaoscontrol_sdk::prelude::*;
-use kiln_fleet_core::claims::{ClaimCommand, ClaimOutcome, FleetAgent, FleetClaim, MIN_CLAIM_LEASE_MS};
+use kiln_fleet_core::claims::{
+    ClaimCommand, ClaimOutcome, FleetAgent, FleetClaim, MIN_CLAIM_LEASE_MS,
+};
 use kiln_fleet_core::finalizers::{
     AttemptLifecyclePhase, FinalizerCommand, FinalizerKey, FinalizerState, TargetOutcome,
 };
@@ -124,7 +126,8 @@ fn live_claims_mutually_exclusive(claims: &[FleetClaim], now_ms: u64) -> bool {
             if left.holder == right.holder {
                 continue;
             }
-            if contains_scope(&left.scope, &right.scope) || contains_scope(&right.scope, &left.scope)
+            if contains_scope(&left.scope, &right.scope)
+                || contains_scope(&right.scope, &left.scope)
             {
                 return false;
             }
@@ -207,7 +210,9 @@ fn check_watch_and_parity(
             state.last_watch_rv = head_rv;
             monotonic
         }
-        Ok(Err(WatchError::TooOld { current_head_rv, .. })) => {
+        Ok(Err(WatchError::TooOld {
+            current_head_rv, ..
+        })) => {
             state.last_watch_rv = current_head_rv;
             true
         }
@@ -413,7 +418,9 @@ fn step_widen_or_narrow(
                     monotonic,
                 );
                 if claim.fence > entry.fence {
-                    state.stale_fences.push((entry.identity.clone(), entry.fence));
+                    state
+                        .stale_fences
+                        .push((entry.identity.clone(), entry.fence));
                     state.last_fence_seen = state.last_fence_seen.max(claim.fence);
                 }
                 if let Some(slot) = state.tracked_claims.get_mut(idx) {
@@ -695,12 +702,9 @@ pub fn run_implementer_wal_chaos(
                 if entropy.choose(3) == 0 {
                     state.now_ms = state.now_ms.saturating_add(WAL_DEFAULT_LEASE_MS);
                 }
-                if let Ok((ClaimOutcome::Swept(swept_ids), _)) = implementer.fleet_claim(
-                    ClaimCommand::Sweep,
-                    state.now_ms,
-                    WAL_COORDINATOR,
-                    &[],
-                ) {
+                if let Ok((ClaimOutcome::Swept(swept_ids), _)) =
+                    implementer.fleet_claim(ClaimCommand::Sweep, state.now_ms, WAL_COORDINATOR, &[])
+                {
                     hasher.update(b"sweep");
                     hasher.update(&(swept_ids.len() as u64).to_le_bytes());
                     for id in &swept_ids {
@@ -885,7 +889,10 @@ mod tests {
             let mut e2 = SeededEntropy::new(seed ^ 0xA11E_5A17);
             let (d1, s1) = run_implementer_wal_chaos(&mut e1, 36, &mut oracle_a);
             let (d2, s2) = run_implementer_wal_chaos(&mut e2, 36, &mut oracle_b);
-            assert_eq!(d1, d2, "WAL digest must replay deterministically for seed {seed}");
+            assert_eq!(
+                d1, d2,
+                "WAL digest must replay deterministically for seed {seed}"
+            );
             assert_eq!(s1, s2);
         }
         assert!(

@@ -188,11 +188,15 @@ pub fn verify_cas_artifact(
     let hex_part = expected_digest
         .strip_prefix(BLAKE3_PREFIX)
         .ok_or(BundlePromotionError::InvalidDigestFormat)?;
-    if hex_part.len() != 64 || !hex_part.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if hex_part.len() != 64
+        || !hex_part
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return Err(BundlePromotionError::InvalidDigestFormat);
     }
-    let expected_hash = blake3::Hash::from_hex(hex_part)
-        .map_err(|_| BundlePromotionError::InvalidDigestFormat)?;
+    let expected_hash =
+        blake3::Hash::from_hex(hex_part).map_err(|_| BundlePromotionError::InvalidDigestFormat)?;
     let actual_hash = blake3::hash(payload);
     if actual_hash != expected_hash {
         return Err(BundlePromotionError::CasDigestMismatch);
@@ -480,7 +484,8 @@ pub fn run_service_bundle_chaos(
     oracle: &mut AssertionOracle,
 ) -> (String, usize) {
     let bounded_steps = steps.clamp(16, 256);
-    let mut store = ServiceBundleStore::with_genesis("gen-0000", b"kiln-genesis-bundle-v0".to_vec());
+    let mut store =
+        ServiceBundleStore::with_genesis("gen-0000", b"kiln-genesis-bundle-v0".to_vec());
     let mut hasher = blake3::Hasher::new();
 
     let mut authority_epoch: u64 = 10;
@@ -676,9 +681,9 @@ pub fn run_service_bundle_chaos(
                     CrashCutpoint::NoFault,
                 );
 
-                let fail_closed_no_mutation =
-                    res == Err(BundlePromotionError::FenceRejected(expected_err))
-                        && store == before_snapshot;
+                let fail_closed_no_mutation = res
+                    == Err(BundlePromotionError::FenceRejected(expected_err))
+                    && store == before_snapshot;
                 fence_rejection_seen |= fail_closed_no_mutation;
 
                 cc_assert_always!(
@@ -817,15 +822,10 @@ mod tests {
         let digest = compute_b3_digest(&payload);
 
         for cutpoint in CrashCutpoint::ALL {
-            let mut store = ServiceBundleStore::with_genesis("gen-0", b"service-bundle-v1".to_vec());
+            let mut store =
+                ServiceBundleStore::with_genesis("gen-0", b"service-bundle-v1".to_vec());
             let res = promote_service_bundle(
-                &mut store,
-                "gen-1",
-                &digest,
-                &payload,
-                &fence,
-                &authority,
-                cutpoint,
+                &mut store, "gen-1", &digest, &payload, &fence, &authority, cutpoint,
             );
 
             match cutpoint {

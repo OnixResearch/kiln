@@ -177,7 +177,10 @@ fn run_reconciler_chaos(
             1 => u64::MAX - 1_000,
             _ => 10_000,
         };
-        counts.insert(("att-1".to_owned(), FinalizerKey::WorktreePruned), (1, probe_now));
+        counts.insert(
+            ("att-1".to_owned(), FinalizerKey::WorktreePruned),
+            (1, probe_now),
+        );
         let backoff_policy = FinalizerBackoffPolicy {
             base_backoff_ms: 5_000,
             max_backoff_ms: 60_000,
@@ -434,12 +437,9 @@ fn run_finalizers_chaos(
             .unwrap_or(FinalizerKey::WorktreePruned);
         let active_key = match &state.phase {
             AttemptLifecyclePhase::FinalizerStuck { stuck_key, .. } => *stuck_key,
-            AttemptLifecyclePhase::Terminating { .. } => state
-                .pending
-                .iter()
-                .next()
-                .copied()
-                .unwrap_or(random_key),
+            AttemptLifecyclePhase::Terminating { .. } => {
+                state.pending.iter().next().copied().unwrap_or(random_key)
+            }
             AttemptLifecyclePhase::Running | AttemptLifecyclePhase::Terminal { .. } => random_key,
         };
 

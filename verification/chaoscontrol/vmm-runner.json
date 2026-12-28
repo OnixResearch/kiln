@@ -1,0 +1,118 @@
+{
+  "architecture": "x86_64",
+  "guest": {
+    "campaign_flag": "--campaign",
+    "init_binary": "/bin/kiln-chaos-guest",
+    "kernel_cmdline": [
+      "console=ttyS0",
+      "panic=-1",
+      "nokaslr",
+      "noapic",
+      "nosmp",
+      "init=/bin/kiln-chaos-guest"
+    ],
+    "negative_fault_flag": "--negative-fault-check",
+    "pid1_mode": true,
+    "preflight_flag": "--kvm-preflight",
+    "required_binaries": [
+      "kiln-chaos-guest",
+      "kiln-fleet",
+      "kiln-implementer",
+      "onix-deploy",
+      "kiln-microvm-guest"
+    ],
+    "storage": {
+      "atomic_publish": true,
+      "journal_mode": "WAL",
+      "synchronous": "FULL"
+    }
+  },
+  "replay": {
+    "base_seed": 4938271654321,
+    "evidence_schema": "kiln.chaoscontrol-evidence.v1",
+    "min_seeds": 16,
+    "seed_schedule_tuple_required": true,
+    "steps_per_seed": 80
+  },
+  "scenarios": [
+    {
+      "description": "Abrupt power-loss during SQLite WAL checkpoint, controls.json atomic publish, and mid-rollout onix-deploy switch with post-recovery reopen.",
+      "fault_schedule": "crash_power_loss",
+      "id": "wal-power-loss-mid-deploy",
+      "inject_clock_jump_ms": 0,
+      "inject_disk_errors": true,
+      "inject_partition_drop_pct": 0,
+      "kiln_sim_invariants": [
+        "claim_exclusivity",
+        "monotonic_fence_and_rv",
+        "fdb_quorum_budget",
+        "finalizer_terminal_safety",
+        "deterministic_replay"
+      ],
+      "post_recovery_reopen_sqlite": true,
+      "seed": 12648430,
+      "steps": 96,
+      "target_shells": [
+        "kiln-fleet",
+        "sqlite-wal",
+        "onix-deploy"
+      ]
+    },
+    {
+      "description": "Virtual clock skew across multi-host kiln-fleet claim leases, stale_status_after_ms drift detection, and microVM worker heartbeats.",
+      "fault_schedule": "clock_skew",
+      "id": "multi-host-clock-skew-leases",
+      "inject_clock_jump_ms": 180000,
+      "inject_disk_errors": false,
+      "inject_partition_drop_pct": 0,
+      "kiln_sim_invariants": [
+        "claim_exclusivity",
+        "monotonic_fence_and_rv",
+        "fdb_quorum_budget",
+        "finalizer_terminal_safety",
+        "deterministic_replay"
+      ],
+      "post_recovery_reopen_sqlite": true,
+      "seed": 23097379,
+      "steps": 96,
+      "target_shells": [
+        "kiln-fleet",
+        "sqlite-wal",
+        "microvm-worker"
+      ]
+    },
+    {
+      "description": "Network partition and packet drop between kiln-fleet daemon, onix-deploy probe reporting, and microVM worker lifecycle followed by heal and finalizer drain.",
+      "fault_schedule": "network_partition",
+      "id": "fleet-worker-network-partition-heal",
+      "inject_clock_jump_ms": 30000,
+      "inject_disk_errors": false,
+      "inject_partition_drop_pct": 50,
+      "kiln_sim_invariants": [
+        "claim_exclusivity",
+        "monotonic_fence_and_rv",
+        "fdb_quorum_budget",
+        "finalizer_terminal_safety",
+        "deterministic_replay"
+      ],
+      "post_recovery_reopen_sqlite": true,
+      "seed": 34056915,
+      "steps": 96,
+      "target_shells": [
+        "kiln-fleet",
+        "onix-deploy",
+        "microvm-worker"
+      ]
+    }
+  ],
+  "schema": "kiln.chaoscontrol-vmm-runner.v1",
+  "vmm": {
+    "deterministic_tsc": true,
+    "engine": "chaoscontrol-kvm",
+    "kvm_device": "/dev/kvm",
+    "memory_mib": 1024,
+    "snapshot_restore_enabled": true,
+    "vcpus": 1,
+    "virtual_clock_source": "chaoscontrol-vclock"
+  }
+}

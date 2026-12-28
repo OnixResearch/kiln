@@ -514,7 +514,7 @@ fn encode_canonical_report_bytes(
     bytes
 }
 
-fn derive_id(domain: &[u8], parts: &[&[u8]]) -> Result<Identity, String> {
+pub(crate) fn derive_id(domain: &[u8], parts: &[&[u8]]) -> Result<Identity, String> {
     Identity::derive(domain, parts).map_err(|err| format!("identity derivation failed: {err:?}"))
 }
 

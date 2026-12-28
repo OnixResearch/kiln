@@ -382,14 +382,14 @@ pub fn run_merge_train_chaos(
         now_ms = now_ms.saturating_add(dt_ms);
 
         // Ensure queue fills to exercise multi-PR batching and bisection.
-        let choice = if state.active_batch.is_none() && state.queued.len() < 3 && entropy.choose(3) != 0
-        {
-            0
-        } else if state.active_batch.is_some() && entropy.choose(2) == 0 {
-            2
-        } else {
-            entropy.choose(7)
-        };
+        let choice =
+            if state.active_batch.is_none() && state.queued.len() < 3 && entropy.choose(3) != 0 {
+                0
+            } else if state.active_batch.is_some() && entropy.choose(2) == 0 {
+                2
+            } else {
+                entropy.choose(7)
+            };
 
         match choice {
             0 => {
@@ -518,8 +518,7 @@ pub fn run_merge_train_chaos(
                         for eff in &effects {
                             match eff {
                                 MergeTrainEffect::FastForwardAndMarkMerged {
-                                    pr_numbers,
-                                    ..
+                                    pr_numbers, ..
                                 } => {
                                     saw_batch_landed = true;
                                     hasher.update(b"ff");
@@ -577,8 +576,12 @@ pub fn run_merge_train_chaos(
             }
             4 => {
                 // Direct conflict classifier adversarial check.
-                let (m, l) =
-                    probe_conflict_triage(&state.policy.mechanical_allowlist, entropy, oracle, &mut hasher);
+                let (m, l) = probe_conflict_triage(
+                    &state.policy.mechanical_allowlist,
+                    entropy,
+                    oracle,
+                    &mut hasher,
+                );
                 saw_conflict_triage_mechanical |= m;
                 saw_conflict_triage_logic |= l;
             }
@@ -603,9 +606,10 @@ pub fn run_merge_train_chaos(
                                         if batch_id == old_id
                                 )
                             });
-                            let active_fresh = state.active_batch.as_ref().is_none_or(|b| {
-                                &b.batch_id != old_id && b.base_sha == new_base
-                            });
+                            let active_fresh = state
+                                .active_batch
+                                .as_ref()
+                                .is_none_or(|b| &b.batch_id != old_id && b.base_sha == new_base);
                             cancelled_old && active_fresh
                         }
                     };

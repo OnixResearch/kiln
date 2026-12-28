@@ -24,10 +24,10 @@ use kiln_fleet_core::fairness::{
     rank_work_fair_share,
 };
 use kiln_fleet_core::guest_move::{
-    DestinationAdmission, DestinationPlacementGrant, GuestCompatibilityProfile,
-    GuestMoveOutcome, GuestMoveReconcileObservation, GuestMoveRequest, GuestMoveSource,
-    GuestMoveState, GuestMoveStepKind, GuestMoveStepObservation, GuestMoveStepStatus,
-    GuestRunState, GuestSourceKind, ReconnectConfirmation, plan_guest_move,
+    DestinationAdmission, DestinationPlacementGrant, GuestCompatibilityProfile, GuestMoveOutcome,
+    GuestMoveReconcileObservation, GuestMoveRequest, GuestMoveSource, GuestMoveState,
+    GuestMoveStepKind, GuestMoveStepObservation, GuestMoveStepStatus, GuestRunState,
+    GuestSourceKind, ReconnectConfirmation, plan_guest_move,
 };
 use kiln_fleet_core::types::ContentId;
 use serde_json::json;
@@ -372,8 +372,8 @@ fn run_autoscaler_chaos(
 
     for step in 0..steps {
         let min_workers = u32::try_from(entropy.choose(6)).unwrap_or(0);
-        let max_workers = (min_workers + u32::try_from(entropy.choose(24)).unwrap_or(1))
-            .min(MAX_POOL_WORKERS);
+        let max_workers =
+            (min_workers + u32::try_from(entropy.choose(24)).unwrap_or(1)).min(MAX_POOL_WORKERS);
         let unit_cost = match entropy.choose(4) {
             0 => 0,
             1 => 100,
@@ -650,9 +650,7 @@ fn run_fairness_chaos(
         let mut quota_ok = true;
         for entry in &plan.entries {
             let key = entry.tenant.to_ascii_lowercase();
-            let q = quotas
-                .iter()
-                .find(|q| q.tenant.to_ascii_lowercase() == key);
+            let q = quotas.iter().find(|q| q.tenant.to_ascii_lowercase() == key);
             match &entry.decision {
                 FairWorkDecision::Admit => {
                     added_attempts += 1;
