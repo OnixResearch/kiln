@@ -87,6 +87,18 @@ pub(crate) fn next_non_flag_value(iter: &mut impl Iterator<Item = String>) -> Op
         .filter(|value| !value.is_empty() && !value.starts_with("--"))
 }
 
+pub(crate) fn set_option_once<T, E>(
+    slot: &mut Option<T>,
+    value: T,
+    on_duplicate: impl FnOnce() -> E,
+) -> Result<(), E> {
+    if slot.is_some() {
+        return Err(on_duplicate());
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
 fn next_flag_value(iter: &mut impl Iterator<Item = String>) -> Result<String, Error> {
     next_non_flag_value(iter).ok_or_else(|| Error::Usage(USAGE.to_owned()))
 }

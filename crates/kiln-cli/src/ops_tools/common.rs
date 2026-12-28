@@ -696,24 +696,35 @@ where
     normalize_kiln_endpoint_url(&base, "/v1/claims")
 }
 
+/// Advance `idx` and return the required value for CLI `flag`.
+///
+/// # Errors
+/// Returns a usage error string if `flag` has no following argument.
+pub fn next_flag_value(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
+    *idx = idx.saturating_add(1);
+    args.get(*idx)
+        .cloned()
+        .ok_or_else(|| format!("flag '{flag}' requires a value"))
+}
+
+fn live_env_var(key: &str) -> Option<String> {
+    env::var(key).ok()
+}
+
+fn live_coordinator_config(path: &Path) -> Option<String> {
+    read_bounded_regular_config(path, MAX_COORDINATOR_CONFIG_BYTES)
+}
+
 /// Resolve the Kiln coordinator base URL from live environment and fabric files.
 #[must_use]
 pub fn resolve_kiln_coordinator_url(cli_override: Option<&str>) -> String {
-    resolve_kiln_coordinator_url_with(
-        cli_override,
-        |key| env::var(key).ok(),
-        |path| read_bounded_regular_config(path, MAX_COORDINATOR_CONFIG_BYTES),
-    )
+    resolve_kiln_coordinator_url_with(cli_override, live_env_var, live_coordinator_config)
 }
 
 /// Resolve the Kiln `/v1/claims` URL from live environment and fabric files.
 #[must_use]
 pub fn resolve_kiln_claims_url(cli_override: Option<&str>) -> String {
-    resolve_kiln_claims_url_with(
-        cli_override,
-        |key| env::var(key).ok(),
-        |path| read_bounded_regular_config(path, MAX_COORDINATOR_CONFIG_BYTES),
-    )
+    resolve_kiln_claims_url_with(cli_override, live_env_var, live_coordinator_config)
 }
 
 #[cfg(test)]

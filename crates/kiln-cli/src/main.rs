@@ -419,12 +419,7 @@ struct QualityRatchetCliOutcome {
     exit_code: i32,
 }
 
-fn next_cli_flag_value(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
-    *idx = idx.saturating_add(1);
-    args.get(*idx)
-        .cloned()
-        .ok_or_else(|| format!("flag '{flag}' requires a value"))
-}
+use onix_kiln_cli::ops_tools::common::next_flag_value as next_cli_flag_value;
 
 struct QualityRatchetParseState {
     action: QualityRatchetAction,

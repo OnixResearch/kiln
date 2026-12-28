@@ -129,20 +129,8 @@ fn next_val(iter: &mut impl Iterator<Item = String>) -> Result<String, String> {
     crate::init::next_non_flag_value(iter).ok_or_else(|| USAGE.to_owned())
 }
 
-fn set_path_once(slot: &mut Option<PathBuf>, val: String) -> Result<(), String> {
-    if slot.is_some() {
-        return Err(USAGE.to_owned());
-    }
-    *slot = Some(PathBuf::from(val));
-    Ok(())
-}
-
-fn set_str_once(slot: &mut Option<String>, val: String) -> Result<(), String> {
-    if slot.is_some() {
-        return Err(USAGE.to_owned());
-    }
-    *slot = Some(val);
-    Ok(())
+fn set_opt_once<T: From<String>>(slot: &mut Option<T>, val: String) -> Result<(), String> {
+    crate::init::set_option_once(slot, T::from(val), || USAGE.to_owned())
 }
 
 fn set_bool_once(slot: &mut bool) -> Result<(), String> {
@@ -168,7 +156,7 @@ pub(crate) fn parse_pkgs_args(
             while let Some(flag) = iter.next() {
                 match flag.as_str() {
                     "--help" | "-h" => return Ok(PkgsAction::Help),
-                    "--lock" => set_path_once(&mut lock, next_val(&mut iter)?)?,
+                    "--lock" => set_opt_once(&mut lock, next_val(&mut iter)?)?,
                     "--json" => set_bool_once(&mut is_json)?,
                     _ => return Err(USAGE.to_owned()),
                 }
@@ -185,8 +173,8 @@ pub(crate) fn parse_pkgs_args(
             while let Some(flag) = iter.next() {
                 match flag.as_str() {
                     "--help" | "-h" => return Ok(PkgsAction::Help),
-                    "--manifest" => set_path_once(&mut manifest, next_val(&mut iter)?)?,
-                    "--mantle" => set_path_once(&mut mantle, next_val(&mut iter)?)?,
+                    "--manifest" => set_opt_once(&mut manifest, next_val(&mut iter)?)?,
+                    "--mantle" => set_opt_once(&mut mantle, next_val(&mut iter)?)?,
                     "--json" => set_bool_once(&mut is_json)?,
                     _ => return Err(USAGE.to_owned()),
                 }
@@ -207,10 +195,10 @@ pub(crate) fn parse_pkgs_args(
             while let Some(flag) = iter.next() {
                 match flag.as_str() {
                     "--help" | "-h" => return Ok(PkgsAction::Help),
-                    "--manifest" => set_path_once(&mut manifest, next_val(&mut iter)?)?,
-                    "--nix-program" => set_path_once(&mut nix_program, next_val(&mut iter)?)?,
-                    "--output-root" => set_path_once(&mut output_root, next_val(&mut iter)?)?,
-                    "--mantle" => set_path_once(&mut mantle, next_val(&mut iter)?)?,
+                    "--manifest" => set_opt_once(&mut manifest, next_val(&mut iter)?)?,
+                    "--nix-program" => set_opt_once(&mut nix_program, next_val(&mut iter)?)?,
+                    "--output-root" => set_opt_once(&mut output_root, next_val(&mut iter)?)?,
+                    "--mantle" => set_opt_once(&mut mantle, next_val(&mut iter)?)?,
                     "--json" => set_bool_once(&mut is_json)?,
                     _ => return Err(USAGE.to_owned()),
                 }
@@ -235,8 +223,8 @@ pub(crate) fn parse_pkgs_args(
             while let Some(flag) = iter.next() {
                 match flag.as_str() {
                     "--help" | "-h" => return Ok(PkgsAction::Help),
-                    "--generation" => set_path_once(&mut generation, next_val(&mut iter)?)?,
-                    "--mantle" => set_path_once(&mut mantle, next_val(&mut iter)?)?,
+                    "--generation" => set_opt_once(&mut generation, next_val(&mut iter)?)?,
+                    "--mantle" => set_opt_once(&mut mantle, next_val(&mut iter)?)?,
                     "--json" => set_bool_once(&mut is_json)?,
                     _ => return Err(USAGE.to_owned()),
                 }
@@ -259,14 +247,14 @@ pub(crate) fn parse_pkgs_args(
             while let Some(flag) = iter.next() {
                 match flag.as_str() {
                     "--help" | "-h" => return Ok(PkgsAction::Help),
-                    "--generation" => set_path_once(&mut generation, next_val(&mut iter)?)?,
-                    "--package" => set_str_once(&mut package, next_val(&mut iter)?)?,
-                    "--system" => set_str_once(&mut system, next_val(&mut iter)?)?,
-                    "--plan-out" => set_path_once(&mut plan_out, next_val(&mut iter)?)?,
+                    "--generation" => set_opt_once(&mut generation, next_val(&mut iter)?)?,
+                    "--package" => set_opt_once(&mut package, next_val(&mut iter)?)?,
+                    "--system" => set_opt_once(&mut system, next_val(&mut iter)?)?,
+                    "--plan-out" => set_opt_once(&mut plan_out, next_val(&mut iter)?)?,
                     "--import-receipt-out" => {
-                        set_path_once(&mut import_receipt_out, next_val(&mut iter)?)?
+                        set_opt_once(&mut import_receipt_out, next_val(&mut iter)?)?
                     }
-                    "--mantle" => set_path_once(&mut mantle, next_val(&mut iter)?)?,
+                    "--mantle" => set_opt_once(&mut mantle, next_val(&mut iter)?)?,
                     "--json" => set_bool_once(&mut is_json)?,
                     _ => return Err(USAGE.to_owned()),
                 }
@@ -296,11 +284,11 @@ pub(crate) fn parse_pkgs_args(
             while let Some(flag) = iter.next() {
                 match flag.as_str() {
                     "--help" | "-h" => return Ok(PkgsAction::Help),
-                    "--generation" => set_path_once(&mut generation, next_val(&mut iter)?)?,
-                    "--package" => set_str_once(&mut package, next_val(&mut iter)?)?,
-                    "--system" => set_str_once(&mut system, next_val(&mut iter)?)?,
-                    "--out" => set_path_once(&mut out, next_val(&mut iter)?)?,
-                    "--mantle" => set_path_once(&mut mantle, next_val(&mut iter)?)?,
+                    "--generation" => set_opt_once(&mut generation, next_val(&mut iter)?)?,
+                    "--package" => set_opt_once(&mut package, next_val(&mut iter)?)?,
+                    "--system" => set_opt_once(&mut system, next_val(&mut iter)?)?,
+                    "--out" => set_opt_once(&mut out, next_val(&mut iter)?)?,
+                    "--mantle" => set_opt_once(&mut mantle, next_val(&mut iter)?)?,
                     "--json" => set_bool_once(&mut is_json)?,
                     _ => return Err(USAGE.to_owned()),
                 }
@@ -334,19 +322,19 @@ pub(crate) fn parse_pkgs_args(
             while let Some(flag) = iter.next() {
                 match flag.as_str() {
                     "--help" | "-h" => return Ok(PkgsAction::Help),
-                    "--generation" => set_path_once(&mut generation, next_val(&mut iter)?)?,
-                    "--package" => set_str_once(&mut package, next_val(&mut iter)?)?,
-                    "--system" => set_str_once(&mut system, next_val(&mut iter)?)?,
-                    "--source-bundle" => set_path_once(&mut source_bundle, next_val(&mut iter)?)?,
+                    "--generation" => set_opt_once(&mut generation, next_val(&mut iter)?)?,
+                    "--package" => set_opt_once(&mut package, next_val(&mut iter)?)?,
+                    "--system" => set_opt_once(&mut system, next_val(&mut iter)?)?,
+                    "--source-bundle" => set_opt_once(&mut source_bundle, next_val(&mut iter)?)?,
                     "--source-bundle-blake3" => {
-                        set_str_once(&mut source_bundle_blake3, next_val(&mut iter)?)?
+                        set_opt_once(&mut source_bundle_blake3, next_val(&mut iter)?)?
                     }
-                    "--plan-out" => set_path_once(&mut plan_out, next_val(&mut iter)?)?,
+                    "--plan-out" => set_opt_once(&mut plan_out, next_val(&mut iter)?)?,
                     "--import-receipt-out" => {
-                        set_path_once(&mut import_receipt_out, next_val(&mut iter)?)?
+                        set_opt_once(&mut import_receipt_out, next_val(&mut iter)?)?
                     }
-                    "--receipt-out" => set_path_once(&mut receipt_out, next_val(&mut iter)?)?,
-                    "--signing-key" => set_path_once(&mut signing_key, next_val(&mut iter)?)?,
+                    "--receipt-out" => set_opt_once(&mut receipt_out, next_val(&mut iter)?)?,
+                    "--signing-key" => set_opt_once(&mut signing_key, next_val(&mut iter)?)?,
                     "--jobs" => {
                         let raw = next_val(&mut iter)?;
                         let parsed = raw
@@ -357,7 +345,7 @@ pub(crate) fn parse_pkgs_args(
                         }
                     }
                     "--offline" => set_bool_once(&mut offline)?,
-                    "--mantle" => set_path_once(&mut mantle, next_val(&mut iter)?)?,
+                    "--mantle" => set_opt_once(&mut mantle, next_val(&mut iter)?)?,
                     "--json" => set_bool_once(&mut is_json)?,
                     _ => return Err(USAGE.to_owned()),
                 }
@@ -513,7 +501,7 @@ pub(crate) fn run_pkgs_action(
             let parsed =
                 parse_and_validate_catalog_lock_json(&bytes).map_err(|err| err.to_string())?;
             // Resolve policy paths relative to repo root (parent of `mantlepkgs/`).
-            let base = lock_path.parent().and_then(Path::parent).unwrap_or(&cwd);
+            let base = lock_path.parent().and_then(Path::parent).unwrap_or(cwd);
             let translation_ok = verify_policy_file_digest(
                 base,
                 &parsed.translation_policy_path,
@@ -748,8 +736,8 @@ mod tests {
     }
 
     #[test]
-    fn parses_status_verify_and_plan_subcommands() {
-        let status = parse_pkgs_args(vec_args(&["status", "--json"])).expect("parse status");
+    fn parses_status_verify_and_plan_subcommands() -> Result<(), String> {
+        let status = parse_pkgs_args(vec_args(&["status", "--json"]))?;
         assert_eq!(
             status,
             PkgsAction::Status {
@@ -758,8 +746,7 @@ mod tests {
             }
         );
 
-        let verify = parse_pkgs_args(vec_args(&["verify", "--generation", "/tmp/gen"]))
-            .expect("parse verify");
+        let verify = parse_pkgs_args(vec_args(&["verify", "--generation", "/tmp/gen"]))?;
         assert!(matches!(verify, PkgsAction::Verify { .. }));
 
         let plan = parse_pkgs_args(vec_args(&[
@@ -772,10 +759,10 @@ mod tests {
             "/tmp/p.json",
             "--import-receipt-out",
             "/tmp/i.json",
-        ]))
-        .expect("parse plan");
+        ]))?;
         assert!(matches!(plan, PkgsAction::Plan { .. }));
 
         assert!(parse_pkgs_args(vec_args(&["unknown"])).is_err());
+        Ok(())
     }
 }

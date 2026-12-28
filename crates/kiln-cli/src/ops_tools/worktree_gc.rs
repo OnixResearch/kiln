@@ -8,6 +8,7 @@ use std::env;
 use std::fmt;
 use std::fs;
 use std::io::Write;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Duration;
@@ -107,6 +108,63 @@ pub struct ClaimInfo {
     pub scope_path: Option<String>,
 }
 
+/// Validated `owner/repo` slug parsed at the worktree audit boundary.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, Serialize)]
+#[serde(transparent)]
+pub struct WorktreeRepoSlug(String);
+
+impl WorktreeRepoSlug {
+    /// Validate and normalize a repository `owner/repo` slug using `kiln_types`.
+    ///
+    /// # Errors
+    /// Returns an error string when `raw` is not a valid `owner/repo` slug.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let normalized = raw.trim().to_ascii_lowercase();
+        kiln_types::validate_repository_slug(
+            &normalized,
+            kiln_types::DEFAULT_MAX_REPOSITORY_BYTES,
+            "repo_slug",
+        )
+        .map_err(|diag| diag.message)?;
+        Ok(Self(normalized))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Deref for WorktreeRepoSlug {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<str> for WorktreeRepoSlug {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for WorktreeRepoSlug {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for WorktreeRepoSlug {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Classified secondary worktree record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeAuditItem {
@@ -114,7 +172,7 @@ pub struct WorktreeAuditItem {
     pub reason: String,
     pub worktree_path: String,
     pub canonical_repo: String,
-    pub repo_slug: Option<String>,
+    pub repo_slug: Option<WorktreeRepoSlug>,
     pub branch: Option<String>,
     pub head: Option<String>,
     pub detached: bool,
@@ -1031,7 +1089,9 @@ pub fn scan_and_maybe_apply(
                 reason,
                 worktree_path: entry.path,
                 canonical_repo: repo.to_string_lossy().into_owned(),
-                repo_slug: matched_slug.clone(),
+                repo_slug: matched_slug
+                    .as_deref()
+                    .and_then(|slug| WorktreeRepoSlug::parse(slug).ok()),
                 branch: entry.branch,
                 head: entry.head,
                 detached: entry.detached,

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
+use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -77,7 +78,7 @@ pub struct ComponentShipResult {
     pub component: String,
     pub service: String,
     pub store_path: String,
-    pub blake3: String,
+    pub blake3: ContentId,
     pub active_link: String,
     pub restart_unit: Option<String>,
     pub cas_status: String,
@@ -389,7 +390,7 @@ fn compute_bundle_digest(
     kiln_bin: &Path,
     bundle_path: &Path,
     runner: &mut dyn HotShipRunner,
-) -> Result<String, String> {
+) -> Result<ContentId, String> {
     let cwd = bundle_path.parent().unwrap_or_else(|| Path::new("/"));
     let cmd = vec![
         kiln_bin.to_string_lossy().into_owned(),
@@ -399,12 +400,8 @@ fn compute_bundle_digest(
     ];
     let stdout = runner.run_capture(&cmd, cwd, None)?;
     let digest = stdout.trim().to_owned();
-    if digest.len() != 64 {
-        return Err(format!(
-            "unexpected digest from kiln ship --digest: {digest:?}"
-        ));
-    }
-    Ok(digest)
+    ContentId::from_blake3_hex(digest.clone())
+        .map_err(|_| format!("unexpected digest from kiln ship --digest: {digest:?}"))
 }
 
 fn publish_to_cas(digest: &str, service: &str, store_path: &Path) -> String {
@@ -495,7 +492,7 @@ fn stage_binary_component(
     ctx: &ShipComponentCtx<'_>,
     binary_name: &str,
     runner: &mut dyn HotShipRunner,
-) -> Result<(PathBuf, String, f64, f64), String> {
+) -> Result<(PathBuf, ContentId, f64, f64), String> {
     let kiln_dir = ctx.kiln_dir;
     let kiln_bin = ctx.kiln_bin;
     let dry_run = ctx.dry_run;
@@ -518,9 +515,10 @@ fn stage_binary_component(
 
     let t1 = Instant::now();
     if dry_run {
-        let fake_digest = "0".repeat(64);
+        let fake_digest = ContentId::from_blake3_hex("0".repeat(64))
+            .map_err(|err| format!("invalid dry-run digest: {}", err.message))?;
         let store_path =
-            Path::new(MANTLE_STORE_DIR).join(format!("{fake_digest}-{}", spec.service));
+            Path::new(MANTLE_STORE_DIR).join(format!("{}-{}", fake_digest.as_str(), spec.service));
         return Ok((store_path, fake_digest, build_s, 0.0));
     }
 
@@ -541,7 +539,7 @@ fn stage_binary_component(
         now_utc_ms()
     ));
 
-    let res = (|| -> Result<(PathBuf, String), String> {
+    let res = (|| -> Result<(PathBuf, ContentId), String> {
         let bin_dir = staging_dir.join("bin");
         fs::create_dir_all(&bin_dir)
             .map_err(|e| format!("failed to create {}: {e}", bin_dir.display()))?;
@@ -560,7 +558,7 @@ fn stage_binary_component(
         ensure_staged_readable(&staging_dir)?;
 
         let digest = compute_bundle_digest(kiln_bin, &staging_dir, runner)?;
-        let final_store_path = store_dir.join(format!("{digest}-{}", spec.service));
+        let final_store_path = store_dir.join(format!("{}-{}", digest.as_str(), spec.service));
         if final_store_path.exists() {
             fs::remove_dir_all(&staging_dir)
                 .map_err(|e| format!("failed to remove duplicate staging dir: {e}"))?;
@@ -600,7 +598,7 @@ fn ship_component(
         stage_binary_component(&spec, ctx, spec.service, runner)?;
 
     let cas_status = if ctx.enable_cas && !ctx.dry_run {
-        publish_to_cas(&digest, spec.service, &store_path)
+        publish_to_cas(digest.as_str(), spec.service, &store_path)
     } else {
         String::from("disabled")
     };
@@ -613,7 +611,7 @@ fn ship_component(
         String::from("--store-path"),
         store_path.to_string_lossy().into_owned(),
         String::from("--binary-blake3"),
-        digest.clone(),
+        digest.as_str().to_owned(),
         String::from("--host"),
         String::from(DEFAULT_HOST),
         String::from("--active-link"),
@@ -864,7 +862,7 @@ fn run_inner(
         let _ = writeln!(out, "{text}");
     } else {
         for r in &summary.components {
-            let short_hash = r.blake3.get(..16).unwrap_or(&r.blake3);
+            let short_hash = r.blake3.as_str().get(..16).unwrap_or(r.blake3.as_str());
             let _ = writeln!(
                 out,
                 "HOT-SHIP OK  {:<20} blake3={short_hash}.. build={:.2}s stage={:.2}s ship={:.2}s total={:.2}s cas={}",

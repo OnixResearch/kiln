@@ -309,11 +309,11 @@ fn parse_cas_push_store_args(mut iter: impl Iterator<Item = String>) -> Result<A
         if !positional_only && arg.starts_with('-') {
             match arg.as_str() {
                 "--help" | "-h" => return Ok(Action::Help),
-                "--to" => set_string_once(&mut to, next_value(&mut iter)?)?,
+                "--to" => set_once(&mut to, next_value(&mut iter)?)?,
                 "--mantle" => set_once(&mut mantle, next_value(&mut iter)?)?,
                 "--store" => set_once(&mut store, next_value(&mut iter)?)?,
                 "--state-dir" => set_once(&mut state_dir, next_value(&mut iter)?)?,
-                "--store-prefix" => set_string_once(&mut store_prefix, next_value(&mut iter)?)?,
+                "--store-prefix" => set_once(&mut store_prefix, next_value(&mut iter)?)?,
                 "--nix-compat" => set_flag_once(&mut nix_compat)?,
                 "--trust-unsigned" => set_flag_once(&mut trust_unsigned)?,
                 "--json" => set_flag_once(&mut is_json)?,
@@ -359,12 +359,12 @@ fn parse_cas_pull_store_args(mut iter: impl Iterator<Item = String>) -> Result<A
     while let Some(flag) = iter.next() {
         match flag.as_str() {
             "--help" | "-h" => return Ok(Action::Help),
-            "--from" => set_string_once(&mut from, next_value(&mut iter)?)?,
-            "--object" => set_string_once(&mut object_blake3, next_value(&mut iter)?)?,
+            "--from" => set_once(&mut from, next_value(&mut iter)?)?,
+            "--object" => set_once(&mut object_blake3, next_value(&mut iter)?)?,
             "--mantle" => set_once(&mut mantle, next_value(&mut iter)?)?,
             "--store" => set_once(&mut store, next_value(&mut iter)?)?,
             "--state-dir" => set_once(&mut state_dir, next_value(&mut iter)?)?,
-            "--store-prefix" => set_string_once(&mut store_prefix, next_value(&mut iter)?)?,
+            "--store-prefix" => set_once(&mut store_prefix, next_value(&mut iter)?)?,
             "--nix-compat" => set_flag_once(&mut nix_compat)?,
             "--trusted-public-key" | "--trusted-public-keys" => {
                 trusted_public_keys.push(next_value(&mut iter)?);
@@ -414,12 +414,12 @@ fn parse_add_path_args(mut iter: impl Iterator<Item = String>) -> Result<Action,
         if !positional_only && arg.starts_with('-') {
             match arg.as_str() {
                 "--help" | "-h" => return Ok(Action::Help),
-                "--name" => set_string_once(&mut name, next_value(&mut iter)?)?,
+                "--name" => set_once(&mut name, next_value(&mut iter)?)?,
                 "--export" => set_flag_once(&mut export)?,
                 "--mantle" => set_once(&mut mantle, next_value(&mut iter)?)?,
                 "--store" => set_once(&mut store, next_value(&mut iter)?)?,
                 "--state-dir" => set_once(&mut state_dir, next_value(&mut iter)?)?,
-                "--store-prefix" => set_string_once(&mut store_prefix, next_value(&mut iter)?)?,
+                "--store-prefix" => set_once(&mut store_prefix, next_value(&mut iter)?)?,
                 "--nix-compat" => set_flag_once(&mut nix_compat)?,
                 "--json" => set_flag_once(&mut is_json)?,
                 _ => return Err(ParseError::Usage(USAGE.to_owned())),
@@ -449,20 +449,8 @@ fn next_value(iter: &mut impl Iterator<Item = String>) -> Result<String, ParseEr
     crate::init::next_non_flag_value(iter).ok_or_else(|| ParseError::Usage(USAGE.to_owned()))
 }
 
-fn set_once(slot: &mut Option<PathBuf>, value: String) -> Result<(), ParseError> {
-    if slot.is_some() {
-        return Err(ParseError::Usage(USAGE.to_owned()));
-    }
-    *slot = Some(PathBuf::from(value));
-    Ok(())
-}
-
-fn set_string_once(slot: &mut Option<String>, value: String) -> Result<(), ParseError> {
-    if slot.is_some() {
-        return Err(ParseError::Usage(USAGE.to_owned()));
-    }
-    *slot = Some(value);
-    Ok(())
+fn set_once<T: From<String>>(slot: &mut Option<T>, value: String) -> Result<(), ParseError> {
+    crate::init::set_option_once(slot, T::from(value), || ParseError::Usage(USAGE.to_owned()))
 }
 
 fn set_flag_once(slot: &mut bool) -> Result<(), ParseError> {
@@ -973,14 +961,38 @@ fn resolve_cas_store_options(
     })
 }
 
+fn prepare_cas_transfer<'a>(
+    peer_raw: &str,
+    mantle: Option<&Path>,
+    store: Option<&Path>,
+    state_dir: Option<&Path>,
+    store_prefix: Option<&str>,
+    nix_compat: bool,
+    context: &'a crate::runtime::ProcessContext,
+) -> Result<
+    (
+        DirectLanIrohPeer,
+        PathBuf,
+        &'a Path,
+        kiln_adapter_mantle::MantleCasStoreOptions,
+    ),
+    String,
+> {
+    let peer = DirectLanIrohPeer::parse(peer_raw).map_err(|err| err.to_string())?;
+    let mantle_bin = resolve_tool(mantle, "mantle", context)?;
+    let cwd = context.current_dir().map_err(str::to_owned)?;
+    let store_opts =
+        resolve_cas_store_options(store, state_dir, store_prefix, nix_compat, context)?;
+    Ok((peer, mantle_bin, cwd, store_opts))
+}
+
 fn run_cas_push_store(
     options: &CasPushStoreOptions,
     context: &crate::runtime::ProcessContext,
 ) -> Result<String, String> {
-    let peer = DirectLanIrohPeer::parse(&options.to).map_err(|err| err.to_string())?;
-    let mantle = resolve_tool(options.mantle.as_deref(), "mantle", context)?;
-    let cwd = context.current_dir().map_err(str::to_owned)?;
-    let store = resolve_cas_store_options(
+    let (peer, mantle, cwd, store) = prepare_cas_transfer(
+        &options.to,
+        options.mantle.as_deref(),
         options.store.as_deref(),
         options.state_dir.as_deref(),
         options.store_prefix.as_deref(),
@@ -1012,10 +1024,9 @@ fn run_cas_pull_store(
     options: &CasPullStoreOptions,
     context: &crate::runtime::ProcessContext,
 ) -> Result<String, String> {
-    let peer = DirectLanIrohPeer::parse(&options.from).map_err(|err| err.to_string())?;
-    let mantle = resolve_tool(options.mantle.as_deref(), "mantle", context)?;
-    let cwd = context.current_dir().map_err(str::to_owned)?;
-    let store = resolve_cas_store_options(
+    let (peer, mantle, cwd, store) = prepare_cas_transfer(
+        &options.from,
+        options.mantle.as_deref(),
         options.store.as_deref(),
         options.state_dir.as_deref(),
         options.store_prefix.as_deref(),

@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -54,7 +54,8 @@ use tokio::time::{sleep, timeout};
 
 use crate::ops_tools::iroh_converge::{
     DEFAULT_IROH_FLEET_CONFIG_PATH, IrohConvergeError, IrohFleetConfig, IrohFleetPeerConfig,
-    load_iroh_fleet_config, next_arg, parse_bool_flag,
+    load_iroh_fleet_config, next_arg, parse_bool_flag, parse_u64_flag, resolve_peer_udp_socket,
+    validate_nonflag_cli_arg,
 };
 
 /// Required schema identifier for QEMU boot-login gate receipts.
@@ -981,40 +982,8 @@ pub fn resolve_verify_peer_addrs_from_fleet(
 fn resolve_peer_verify_socket(
     peer: &IrohFleetPeerConfig,
 ) -> Result<Option<SocketAddr>, VerifyRunnerError> {
-    if let Some(endpoints) = &peer.endpoints
-        && let Some(raw_uri) = endpoints.get("verify")
-    {
-        let Some((_, host_port)) = raw_uri.split_once('@') else {
-            return Err(VerifyRunnerError::InvalidConfig {
-                reason: format!(
-                    "peer '{}' has malformed endpoints.verify URI '{raw_uri}'",
-                    peer.host
-                ),
-            });
-        };
-        let sock =
-            host_port
-                .parse::<SocketAddr>()
-                .map_err(|err| VerifyRunnerError::InvalidConfig {
-                    reason: format!(
-                        "peer '{}' has invalid endpoints.verify socket '{host_port}': {err}",
-                        peer.host
-                    ),
-                })?;
-        return Ok(Some(sock));
-    }
-    let Some(ip_str) = peer.lan_ipv4.as_deref() else {
-        return Ok(None);
-    };
-    let ip: IpAddr = ip_str
-        .parse()
-        .map_err(|err| VerifyRunnerError::InvalidConfig {
-            reason: format!(
-                "peer '{}' has invalid lan_ipv4 '{ip_str}': {err}",
-                peer.host
-            ),
-        })?;
-    Ok(Some(SocketAddr::new(ip, DEFAULT_VERIFY_UDP_PORT)))
+    resolve_peer_udp_socket(peer, "verify", DEFAULT_VERIFY_UDP_PORT)
+        .map_err(|reason| VerifyRunnerError::InvalidConfig { reason })
 }
 
 /// Bind an Iroh [`Endpoint`] with explicit [`SecretKey`], [`VerifyRelayPolicy`], and
@@ -1377,11 +1346,11 @@ pub fn run_verify_serve_from_args(args: &[String]) -> Result<String, IrohConverg
             }
             "--command-timeout-ms" => {
                 let raw = next_arg(args, &mut idx, "--command-timeout-ms")?;
-                command_timeout_ms = parse_verify_u64("--command-timeout-ms", &raw)?;
+                command_timeout_ms = parse_u64_flag("--command-timeout-ms", &raw)?;
             }
             "--shutdown-timeout-ms" => {
                 let raw = next_arg(args, &mut idx, "--shutdown-timeout-ms")?;
-                shutdown_timeout_ms = parse_verify_u64("--shutdown-timeout-ms", &raw)?;
+                shutdown_timeout_ms = parse_u64_flag("--shutdown-timeout-ms", &raw)?;
             }
             "--bind-addr" => {
                 let raw = next_arg(args, &mut idx, "--bind-addr")?;
@@ -1553,11 +1522,11 @@ pub fn run_verify_dispatch_from_args(args: &[String]) -> Result<String, IrohConv
             }
             "--min-free-bytes" => {
                 let raw = next_arg(args, &mut idx, "--min-free-bytes")?;
-                min_free_bytes_override = Some(parse_verify_u64("--min-free-bytes", &raw)?);
+                min_free_bytes_override = Some(parse_u64_flag("--min-free-bytes", &raw)?);
             }
             "--rpc-timeout-ms" => {
                 let raw = next_arg(args, &mut idx, "--rpc-timeout-ms")?;
-                rpc_timeout_ms = parse_verify_u64("--rpc-timeout-ms", &raw)?;
+                rpc_timeout_ms = parse_u64_flag("--rpc-timeout-ms", &raw)?;
             }
             "--loopback-only" => {
                 let raw = next_arg(args, &mut idx, "--loopback-only")?;
@@ -1720,24 +1689,16 @@ pub fn run_verify_dispatch_from_args(args: &[String]) -> Result<String, IrohConv
     })
 }
 
-fn parse_verify_u64(flag: &str, raw: &str) -> Result<u64, IrohConvergeError> {
-    raw.parse::<u64>()
-        .map_err(|_| IrohConvergeError::InvalidArgs {
-            reason: format!("flag '{flag}' expects an unsigned integer, got '{raw}'"),
-        })
-}
-
 fn validate_path_arg(path: &Path, field: &str) -> Result<(), VerifyRunnerError> {
     let raw = path.to_string_lossy();
-    if raw.is_empty() || raw.starts_with('-') || raw.bytes().any(|b| b.is_ascii_control()) {
-        return Err(VerifyRunnerError::InvalidConfig {
-            reason: format!(
-                "invalid {field} '{}': must be non-empty, not start with '-', and contain no control characters",
-                path.display()
-            ),
-        });
-    }
-    Ok(())
+    validate_nonflag_cli_arg(
+        &raw,
+        field,
+        None,
+        |b| b.is_ascii_control(),
+        "must be non-empty, not start with '-', and contain no control characters",
+    )
+    .map_err(|reason| VerifyRunnerError::InvalidConfig { reason })
 }
 
 fn ensure_non_symlink_directory(dir: &Path) -> Result<(), VerifyDispatchError> {

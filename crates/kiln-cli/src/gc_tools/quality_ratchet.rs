@@ -215,13 +215,7 @@ impl QualityRatchetBaseline {
     /// # Errors
     /// Returns [`QualityRatchetError`] on any invalid field or limit violation.
     pub fn validate(&self) -> Result<(), QualityRatchetError> {
-        if self.schema != QUALITY_RATCHET_SCHEMA {
-            return Err(QualityRatchetError::InvalidSchema {
-                expected: QUALITY_RATCHET_SCHEMA.to_owned(),
-                actual: self.schema.clone(),
-            });
-        }
-        validate_identifier(&self.repo, "baseline.repo")?;
+        validate_ratchet_document_header(&self.schema, &self.repo, self.scopes.len(), "baseline")?;
         if self.vein_large_cluster_min_lines == 0 {
             return Err(QualityRatchetError::InvalidInput {
                 context: "baseline.vein_large_cluster_min_lines".to_owned(),
@@ -234,29 +228,15 @@ impl QualityRatchetBaseline {
                 reason: "must contain at least one scope".to_owned(),
             });
         }
-        let scope_count = usize_to_u64(self.scopes.len(), "baseline.scopes")?;
-        if scope_count > MAX_RATCHET_SCOPES {
-            return Err(QualityRatchetError::LimitExceeded {
-                field: "baseline.scopes".to_owned(),
-                count: scope_count,
-                max: MAX_RATCHET_SCOPES,
-            });
-        }
         for (scope_name, ceiling) in &self.scopes {
             validate_identifier(scope_name, "baseline.scopes.key")?;
             validate_path_prefix(&ceiling.path_prefix, scope_name)?;
-            let lint_count =
-                usize_to_u64(ceiling.octet_lint_ceilings.len(), "octet_lint_ceilings")?;
-            if lint_count > MAX_RATCHET_LINTS_PER_SCOPE {
-                return Err(QualityRatchetError::LimitExceeded {
-                    field: format!("baseline.scopes.{scope_name}.octet_lint_ceilings"),
-                    count: lint_count,
-                    max: MAX_RATCHET_LINTS_PER_SCOPE,
-                });
-            }
-            for lint_name in ceiling.octet_lint_ceilings.keys() {
-                validate_identifier(lint_name, "octet_lint_ceilings.key")?;
-            }
+            validate_scope_lint_map(
+                &ceiling.octet_lint_ceilings,
+                "baseline",
+                scope_name,
+                "octet_lint_ceilings",
+            )?;
         }
         Ok(())
     }
@@ -291,37 +271,64 @@ impl QualityRatchetObservation {
     /// # Errors
     /// Returns [`QualityRatchetError`] on any invalid field or limit violation.
     pub fn validate(&self) -> Result<(), QualityRatchetError> {
-        if self.schema != QUALITY_RATCHET_SCHEMA {
-            return Err(QualityRatchetError::InvalidSchema {
-                expected: QUALITY_RATCHET_SCHEMA.to_owned(),
-                actual: self.schema.clone(),
-            });
-        }
-        validate_identifier(&self.repo, "observed.repo")?;
-        let scope_count = usize_to_u64(self.scopes.len(), "observed.scopes")?;
-        if scope_count > MAX_RATCHET_SCOPES {
-            return Err(QualityRatchetError::LimitExceeded {
-                field: "observed.scopes".to_owned(),
-                count: scope_count,
-                max: MAX_RATCHET_SCOPES,
-            });
-        }
+        validate_ratchet_document_header(&self.schema, &self.repo, self.scopes.len(), "observed")?;
         for (scope_name, metrics) in &self.scopes {
             validate_identifier(scope_name, "observed.scopes.key")?;
-            let lint_count = usize_to_u64(metrics.octet_lint_counts.len(), "octet_lint_counts")?;
-            if lint_count > MAX_RATCHET_LINTS_PER_SCOPE {
-                return Err(QualityRatchetError::LimitExceeded {
-                    field: format!("observed.scopes.{scope_name}.octet_lint_counts"),
-                    count: lint_count,
-                    max: MAX_RATCHET_LINTS_PER_SCOPE,
-                });
-            }
-            for lint_name in metrics.octet_lint_counts.keys() {
-                validate_identifier(lint_name, "octet_lint_counts.key")?;
-            }
+            validate_scope_lint_map(
+                &metrics.octet_lint_counts,
+                "observed",
+                scope_name,
+                "octet_lint_counts",
+            )?;
         }
         Ok(())
     }
+}
+
+fn validate_ratchet_document_header(
+    schema: &str,
+    repo: &str,
+    scopes_len: usize,
+    prefix: &str,
+) -> Result<(), QualityRatchetError> {
+    if schema != QUALITY_RATCHET_SCHEMA {
+        return Err(QualityRatchetError::InvalidSchema {
+            expected: QUALITY_RATCHET_SCHEMA.to_owned(),
+            actual: schema.to_owned(),
+        });
+    }
+    validate_identifier(repo, &format!("{prefix}.repo"))?;
+    let scopes_field = format!("{prefix}.scopes");
+    let scope_count = usize_to_u64(scopes_len, &scopes_field)?;
+    if scope_count > MAX_RATCHET_SCOPES {
+        return Err(QualityRatchetError::LimitExceeded {
+            field: scopes_field,
+            count: scope_count,
+            max: MAX_RATCHET_SCOPES,
+        });
+    }
+    Ok(())
+}
+
+fn validate_scope_lint_map(
+    lints: &BTreeMap<String, u64>,
+    doc_prefix: &str,
+    scope_name: &str,
+    map_field: &str,
+) -> Result<(), QualityRatchetError> {
+    let lint_count = usize_to_u64(lints.len(), map_field)?;
+    if lint_count > MAX_RATCHET_LINTS_PER_SCOPE {
+        return Err(QualityRatchetError::LimitExceeded {
+            field: format!("{doc_prefix}.scopes.{scope_name}.{map_field}"),
+            count: lint_count,
+            max: MAX_RATCHET_LINTS_PER_SCOPE,
+        });
+    }
+    let key_field = format!("{map_field}.key");
+    for lint_name in lints.keys() {
+        validate_identifier(lint_name, &key_field)?;
+    }
+    Ok(())
 }
 
 /// Exact per-metric regression emitted when `observed > ceiling`.
@@ -1461,38 +1468,41 @@ fn extract_required_u64(
         })
 }
 
-fn validate_identifier(value: &str, field: &str) -> Result<(), QualityRatchetError> {
+fn validate_bounded_token(
+    value: &str,
+    field: &str,
+    is_valid: fn(&str) -> bool,
+    reason: &str,
+) -> Result<(), QualityRatchetError> {
     let len = usize_to_u64(value.len(), field)?;
-    if value.is_empty()
-        || len > MAX_IDENTIFIER_BYTES
-        || value
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
+    if value.is_empty() || len > MAX_IDENTIFIER_BYTES || !is_valid(value) {
         return Err(QualityRatchetError::InvalidInput {
             context: field.to_owned(),
-            reason: "identifier is empty, oversized, or contains whitespace/control characters"
-                .to_owned(),
+            reason: reason.to_owned(),
         });
     }
     Ok(())
 }
 
+fn validate_identifier(value: &str, field: &str) -> Result<(), QualityRatchetError> {
+    validate_bounded_token(
+        value,
+        field,
+        |s| {
+            !s.bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        },
+        "identifier is empty, oversized, or contains whitespace/control characters",
+    )
+}
+
 fn validate_path_prefix(value: &str, field: &str) -> Result<(), QualityRatchetError> {
-    let len = usize_to_u64(value.len(), field)?;
-    if value.is_empty()
-        || len > MAX_IDENTIFIER_BYTES
-        || value.starts_with('/')
-        || value.contains("..")
-        || value.bytes().any(|b| b.is_ascii_control())
-    {
-        return Err(QualityRatchetError::InvalidInput {
-            context: field.to_owned(),
-            reason: "path_prefix must be a non-empty relative path without '..' or control chars"
-                .to_owned(),
-        });
-    }
-    Ok(())
+    validate_bounded_token(
+        value,
+        field,
+        |s| !s.starts_with('/') && !s.contains("..") && !s.bytes().any(|b| b.is_ascii_control()),
+        "path_prefix must be a non-empty relative path without '..' or control chars",
+    )
 }
 
 fn usize_to_u64(value: usize, field: &str) -> Result<u64, QualityRatchetError> {

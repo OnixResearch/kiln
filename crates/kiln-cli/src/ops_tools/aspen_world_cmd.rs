@@ -129,12 +129,7 @@ pub struct VaultPlanCliReport {
     pub world_delta_requests: Vec<FleetWorldDeltaRequest>,
 }
 
-fn next_flag_value(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
-    *idx = idx.saturating_add(1);
-    args.get(*idx)
-        .cloned()
-        .ok_or_else(|| format!("flag '{flag}' requires a value"))
-}
+use super::common::next_flag_value;
 
 /// Parse CLI arguments following `kiln aspen-world`.
 ///

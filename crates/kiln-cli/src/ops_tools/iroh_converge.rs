@@ -9,6 +9,7 @@
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
 use kiln_adapter_iroh::{
@@ -551,6 +552,61 @@ pub(crate) fn parse_bool_flag(flag: &str, raw: &str) -> Result<bool, IrohConverg
             reason: format!("flag '{flag}' expects 'true' or 'false', got '{other}'"),
         }),
     }
+}
+
+pub(crate) fn parse_u64_flag(flag: &str, raw: &str) -> Result<u64, IrohConvergeError> {
+    raw.parse::<u64>()
+        .map_err(|_| IrohConvergeError::InvalidArgs {
+            reason: format!("flag '{flag}' expects an unsigned integer, got '{raw}'"),
+        })
+}
+
+pub(crate) fn resolve_peer_udp_socket(
+    peer: &IrohFleetPeerConfig,
+    endpoint_key: &str,
+    fallback_port: u16,
+) -> Result<Option<SocketAddr>, String> {
+    if let Some(endpoints) = &peer.endpoints
+        && let Some(raw_uri) = endpoints.get(endpoint_key)
+    {
+        let Some((_, host_port)) = raw_uri.split_once('@') else {
+            return Err(format!(
+                "peer '{}' has malformed endpoints.{endpoint_key} URI '{raw_uri}'",
+                peer.host
+            ));
+        };
+        let sock = host_port.parse::<SocketAddr>().map_err(|err| {
+            format!(
+                "peer '{}' has invalid endpoints.{endpoint_key} socket '{host_port}': {err}",
+                peer.host
+            )
+        })?;
+        return Ok(Some(sock));
+    }
+    let Some(ip_str) = peer.lan_ipv4.as_deref() else {
+        return Ok(None);
+    };
+    let ip: IpAddr = ip_str.parse().map_err(|err| {
+        format!(
+            "peer '{}' has invalid lan_ipv4 '{ip_str}': {err}",
+            peer.host
+        )
+    })?;
+    Ok(Some(SocketAddr::new(ip, fallback_port)))
+}
+
+pub(crate) fn validate_nonflag_cli_arg(
+    raw: &str,
+    field: &str,
+    max_bytes: Option<usize>,
+    is_forbidden_byte: fn(u8) -> bool,
+    rule_description: &str,
+) -> Result<(), String> {
+    let over_max = max_bytes.is_some_and(|limit| raw.len() > limit);
+    if raw.is_empty() || over_max || raw.starts_with('-') || raw.bytes().any(is_forbidden_byte) {
+        return Err(format!("invalid {field} '{raw}': {rule_description}"));
+    }
+    Ok(())
 }
 
 /// Read a UTF-8 file with a strict `MAX_FLEET_CONFIG_BYTES + 1` streaming byte cap
