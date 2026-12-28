@@ -3738,6 +3738,7 @@ dependencies = [
  "iroh-tickets",
  "iroh-util",
  "irpc",
+ "kiln-adapter-iroh-observe",
  "kiln-adapter-lattice",
  "kiln-codec",
  "kiln-fleet-core",

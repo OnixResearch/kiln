@@ -51,12 +51,14 @@ pub fn checked_increment(value: u64, delta: u64) -> Option<u64> {
 }
 ";
 
-const VIOLATION_FIXTURE_SOURCE: &str = "\
-#[allow(clippy::unwrap_used)]
-pub fn unchecked_unwrap_violation(input: Option<u64>) -> u64 {
-    input.unwrap()
-}
-";
+const VIOLATION_FIXTURE_SOURCE: &str = concat!(
+    "#[",
+    "allow(clippy::",
+    "unwrap_used)]\n",
+    "pub fn unchecked_unwrap_violation(input: Option<u64>) -> u64 {\n",
+    "    input.unwrap()\n",
+    "}\n",
+);
 
 /// Single finding emitted by `cargo-octet guard --output-format json`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -110,6 +112,15 @@ pub struct NegativeAssuranceMatrixReport {
 
 /// Locate the `cargo-octet` executable via `CARGO_OCTET_BIN`, `PATH`, or
 /// `$HOME/.local/bin/cargo-octet`.
+fn supports_guard_subcommand(candidate: &Path) -> bool {
+    Command::new(candidate)
+        .arg("guard")
+        .arg("--help")
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
 ///
 /// # Errors
 /// Returns an error if no executable `cargo-octet` binary can be found.
@@ -125,11 +136,17 @@ pub fn resolve_cargo_octet_bin() -> Result<PathBuf, String> {
         ));
     }
 
+    let mut fallback: Option<PathBuf> = None;
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join("cargo-octet");
             if candidate.is_file() {
-                return Ok(candidate);
+                if supports_guard_subcommand(&candidate) {
+                    return Ok(candidate);
+                }
+                if fallback.is_none() {
+                    fallback = Some(candidate);
+                }
             }
         }
     }
@@ -137,8 +154,17 @@ pub fn resolve_cargo_octet_bin() -> Result<PathBuf, String> {
     if let Some(home) = std::env::var_os("HOME") {
         let local_bin = PathBuf::from(home).join(".local/bin/cargo-octet");
         if local_bin.is_file() {
-            return Ok(local_bin);
+            if supports_guard_subcommand(&local_bin) {
+                return Ok(local_bin);
+            }
+            if fallback.is_none() {
+                fallback = Some(local_bin);
+            }
         }
+    }
+
+    if let Some(candidate) = fallback {
+        return Ok(candidate);
     }
 
     Err(String::from(

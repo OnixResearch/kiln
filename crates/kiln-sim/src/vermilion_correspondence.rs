@@ -132,12 +132,25 @@ fn require_snippet(file: &str, src: &str, snippet: &str) -> Result<(), Vermilion
     Ok(())
 }
 
+/// Discover the workspace root at runtime by walking upward from the current
+/// working directory until `verification/vermilion/ClaimExclusivity.lean` is
+/// located (zero compile-time host-path leaks).
 #[must_use]
 pub fn default_workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+    if let Ok(mut dir) = std::env::current_dir() {
+        for _ in 0..8 {
+            if dir
+                .join("verification/vermilion/ClaimExclusivity.lean")
+                .is_file()
+            {
+                return dir;
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+    }
+    PathBuf::from(".")
 }
 
 #[cfg(test)]

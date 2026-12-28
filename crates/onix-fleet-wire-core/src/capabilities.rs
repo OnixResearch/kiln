@@ -62,10 +62,10 @@ pub const fn is_forbidden_whitespace_or_format_char(ch: char) -> bool {
     )
 }
 
-/// Returns `true` if `ch` is NUL (`\0`) or any ASCII/Unicode control character.
+/// Returns `true` if `ch` is NUL (`\0`) or any ASCII/Unicode control character (`Cc`).
 #[must_use]
 pub const fn is_control_or_nul(ch: char) -> bool {
-    ch == '\0' || ch.is_control()
+    matches!(ch as u32, 0x00..=0x1F | 0x7F..=0x9F)
 }
 
 // ---------------------------------------------------------------------------

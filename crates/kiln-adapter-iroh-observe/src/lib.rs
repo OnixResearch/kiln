@@ -3,7 +3,7 @@
 // r[impl kiln.observe.iroh.profile]
 mod conformance;
 mod profile;
-mod qlog;
+pub mod qlog;
 mod shell;
 mod ticket;
 mod wire;

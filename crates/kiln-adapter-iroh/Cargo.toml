@@ -17,6 +17,7 @@ iroh-smol-kv.workspace = true
 iroh-tickets.workspace = true
 iroh-util.workspace = true
 irpc.workspace = true
+kiln-adapter-iroh-observe.workspace = true
 kiln-fleet-core.workspace = true
 onix-fleet-wire-core.workspace = true
 lattice-workflow-contract.workspace = true
