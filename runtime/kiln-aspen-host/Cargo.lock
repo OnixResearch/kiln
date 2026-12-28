@@ -849,6 +849,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-gate-contract"
+version = "0.2.1"
+dependencies = [
+ "blake3",
+ "serde",
+]
+
+[[package]]
 name = "cap-fs-ext"
 version = "3.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1226,6 +1234,15 @@ name = "constant_time_eq"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
+
+[[package]]
+name = "content-identity-core"
+version = "0.1.0"
+source = "git+https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git?rev=17a083188d360e09d0eb03b170b72a27a0977d88#17a083188d360e09d0eb03b170b72a27a0977d88"
+dependencies = [
+ "blake3",
+ "serde",
+]
 
 [[package]]
 name = "content-identity-core"
@@ -4115,14 +4132,14 @@ dependencies = [
  "kiln-provider-api",
  "kiln-review-core",
  "kiln-types",
- "molten-capability-authority-core",
- "molten-coordination-core",
- "molten-core",
- "molten-dataspace-core",
- "molten-job-dag-core",
- "molten-preserves-core",
- "molten-raft-core",
- "molten-runtime-admission-core",
+ "molten-capability-authority-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0)",
+ "molten-coordination-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0)",
+ "molten-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0)",
+ "molten-dataspace-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0)",
+ "molten-job-dag-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0)",
+ "molten-preserves-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0)",
+ "molten-raft-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0)",
+ "molten-runtime-admission-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0)",
  "preserves",
  "serde",
  "serde_json",
@@ -4147,6 +4164,7 @@ name = "kiln-adapter-egglog"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "kiln-ci-core",
  "kiln-impl-core",
  "kiln-review-core",
  "kiln-types",
@@ -4170,6 +4188,7 @@ dependencies = [
  "kiln-types",
  "lattice-workflow-contract",
  "lattice-workflow-transport",
+ "onix-fleet-wire-core",
  "serde",
  "serde_json",
  "signal-hook",
@@ -4257,6 +4276,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "kiln-types",
+ "onix-fleet-wire-core",
  "serde",
  "serde_json",
 ]
@@ -4294,10 +4314,16 @@ dependencies = [
  "blake3",
  "bounded-exec 0.1.0",
  "hmac",
+ "kiln-ci-core",
+ "kiln-codec",
  "kiln-provider-api",
  "kiln-types",
+ "rusqlite",
+ "same-file",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "zeroize",
 ]
 
@@ -4327,6 +4353,7 @@ dependencies = [
  "kiln-provider-api",
  "kiln-review-core",
  "kiln-types",
+ "onix-fleet-wire-core",
  "rusqlite",
  "serde",
  "serde_json",
@@ -4355,6 +4382,7 @@ name = "kiln-review-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "cairn-gate-contract",
  "kiln-ci-core",
  "kiln-types",
  "serde",
@@ -4365,6 +4393,7 @@ dependencies = [
 name = "kiln-types"
 version = "0.1.0"
 dependencies = [
+ "content-identity-core 0.1.0 (git+https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git?rev=17a083188d360e09d0eb03b170b72a27a0977d88)",
  "serde",
 ]
 
@@ -4877,23 +4906,23 @@ dependencies = [
  "iroh-gossip",
  "kamacite-core",
  "mantle-wasm-consumer-verifier",
- "molten-capability-authority-core",
+ "molten-capability-authority-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8)",
  "molten-catalog-upgrades-core",
  "molten-composition-core",
- "molten-coordination-core",
- "molten-core",
- "molten-dataspace-core",
+ "molten-coordination-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8)",
+ "molten-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8)",
+ "molten-dataspace-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8)",
  "molten-evidence-proof-core",
  "molten-fastpath-core",
- "molten-job-dag-core",
+ "molten-job-dag-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8)",
  "molten-node-host",
- "molten-preserves-core",
+ "molten-preserves-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8)",
  "molten-protocol-session-core",
- "molten-raft-core",
+ "molten-raft-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8)",
  "molten-reliability-model-core",
  "molten-resources-core",
  "molten-retention-core",
- "molten-runtime-admission-core",
+ "molten-runtime-admission-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8)",
  "molten-service-fsm-core",
  "molten-wasm-policy-core",
  "n0-future",
@@ -4934,8 +4963,17 @@ name = "molten-capability-authority-core"
 version = "0.1.0"
 source = "git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8#3fc6b73dbffe105eb9bc6ad5a901c642823772b8"
 dependencies = [
- "molten-core",
- "molten-preserves-core",
+ "molten-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8)",
+ "molten-preserves-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8)",
+]
+
+[[package]]
+name = "molten-capability-authority-core"
+version = "0.1.0"
+source = "git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0#765772f244e62ec885274e38a6f7d9229b82dfc0"
+dependencies = [
+ "molten-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0)",
+ "molten-preserves-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0)",
 ]
 
 [[package]]
@@ -4944,7 +4982,7 @@ version = "0.1.0"
 source = "git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8#3fc6b73dbffe105eb9bc6ad5a901c642823772b8"
 dependencies = [
  "molten-evidence-proof-core",
- "molten-preserves-core",
+ "molten-preserves-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8)",
  "molten-protocol-session-core",
  "molten-retention-core",
 ]
@@ -4959,7 +4997,15 @@ name = "molten-coordination-core"
 version = "0.1.0"
 source = "git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8#3fc6b73dbffe105eb9bc6ad5a901c642823772b8"
 dependencies = [
- "molten-preserves-core",
+ "molten-preserves-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8)",
+]
+
+[[package]]
+name = "molten-coordination-core"
+version = "0.1.0"
+source = "git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0#765772f244e62ec885274e38a6f7d9229b82dfc0"
+dependencies = [
+ "molten-preserves-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0)",
 ]
 
 [[package]]
@@ -4972,8 +5018,23 @@ dependencies = [
  "basalt 0.1.0 (git+https://github.com/OnixResearch/basalt.git?rev=89675cd4f585f837323c049e4a25f7b94c903038)",
  "blake3",
  "choregraph-history",
- "content-identity-core",
+ "content-identity-core 0.1.0 (git+https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git?rev=7f55597b5dc879b7601856e8d7fd0dbacaa2a498)",
  "kamacite-core",
+ "schema-migration-core",
+ "serde",
+ "transactional-reconciliation-core 0.1.0 (git+https://seed.radicle.garden/z4Tky6zvC8w4Y6c4YBzNxVbq5n752.git?rev=eb2bd3441753af97bfcb247cef7cc22d72675b62)",
+]
+
+[[package]]
+name = "molten-core"
+version = "0.1.0"
+source = "git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0#765772f244e62ec885274e38a6f7d9229b82dfc0"
+dependencies = [
+ "artifact-auth-core 0.1.0 (git+https://github.com/OnixResearch/onix-artifact.git?rev=5f3962d7471d1547e044f57daeda72f56621fd52)",
+ "artifact-binding-core",
+ "blake3",
+ "choregraph-history",
+ "content-identity-core 0.1.0 (git+https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git?rev=7f55597b5dc879b7601856e8d7fd0dbacaa2a498)",
  "schema-migration-core",
  "serde",
  "transactional-reconciliation-core 0.1.0 (git+https://seed.radicle.garden/z4Tky6zvC8w4Y6c4YBzNxVbq5n752.git?rev=eb2bd3441753af97bfcb247cef7cc22d72675b62)",
@@ -4984,8 +5045,18 @@ name = "molten-dataspace-core"
 version = "0.1.0"
 source = "git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8#3fc6b73dbffe105eb9bc6ad5a901c642823772b8"
 dependencies = [
- "molten-preserves-core",
- "molten-runtime-admission-core",
+ "molten-preserves-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8)",
+ "molten-runtime-admission-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8)",
+ "serde",
+]
+
+[[package]]
+name = "molten-dataspace-core"
+version = "0.1.0"
+source = "git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0#765772f244e62ec885274e38a6f7d9229b82dfc0"
+dependencies = [
+ "molten-preserves-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0)",
+ "molten-runtime-admission-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0)",
  "serde",
 ]
 
@@ -4994,7 +5065,7 @@ name = "molten-evidence-proof-core"
 version = "0.1.0"
 source = "git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8#3fc6b73dbffe105eb9bc6ad5a901c642823772b8"
 dependencies = [
- "molten-preserves-core",
+ "molten-preserves-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8)",
 ]
 
 [[package]]
@@ -5007,7 +5078,15 @@ name = "molten-job-dag-core"
 version = "0.1.0"
 source = "git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8#3fc6b73dbffe105eb9bc6ad5a901c642823772b8"
 dependencies = [
- "molten-preserves-core",
+ "molten-preserves-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8)",
+]
+
+[[package]]
+name = "molten-job-dag-core"
+version = "0.1.0"
+source = "git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0#765772f244e62ec885274e38a6f7d9229b82dfc0"
+dependencies = [
+ "molten-preserves-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0)",
 ]
 
 [[package]]
@@ -5018,9 +5097,9 @@ dependencies = [
  "cap-fs-ext 3.4.6",
  "cap-std 3.4.6",
  "molten-catalog-upgrades-core",
- "molten-core",
- "molten-dataspace-core",
- "molten-preserves-core",
+ "molten-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8)",
+ "molten-dataspace-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8)",
+ "molten-preserves-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8)",
  "molten-retention-core",
 ]
 
@@ -5033,11 +5112,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "molten-preserves-core"
+version = "0.1.0"
+source = "git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0#765772f244e62ec885274e38a6f7d9229b82dfc0"
+dependencies = [
+ "blake3",
+]
+
+[[package]]
 name = "molten-protocol-session-core"
 version = "0.1.0"
 source = "git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8#3fc6b73dbffe105eb9bc6ad5a901c642823772b8"
 dependencies = [
- "molten-preserves-core",
+ "molten-preserves-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8)",
 ]
 
 [[package]]
@@ -5045,7 +5132,15 @@ name = "molten-raft-core"
 version = "0.1.0"
 source = "git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8#3fc6b73dbffe105eb9bc6ad5a901c642823772b8"
 dependencies = [
- "molten-core",
+ "molten-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8)",
+]
+
+[[package]]
+name = "molten-raft-core"
+version = "0.1.0"
+source = "git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0#765772f244e62ec885274e38a6f7d9229b82dfc0"
+dependencies = [
+ "molten-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0)",
 ]
 
 [[package]]
@@ -5061,7 +5156,7 @@ name = "molten-resources-core"
 version = "0.1.0"
 source = "git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8#3fc6b73dbffe105eb9bc6ad5a901c642823772b8"
 dependencies = [
- "molten-preserves-core",
+ "molten-preserves-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8)",
 ]
 
 [[package]]
@@ -5069,7 +5164,7 @@ name = "molten-retention-core"
 version = "0.1.0"
 source = "git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8#3fc6b73dbffe105eb9bc6ad5a901c642823772b8"
 dependencies = [
- "molten-preserves-core",
+ "molten-preserves-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8)",
 ]
 
 [[package]]
@@ -5078,12 +5173,17 @@ version = "0.1.0"
 source = "git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8#3fc6b73dbffe105eb9bc6ad5a901c642823772b8"
 
 [[package]]
+name = "molten-runtime-admission-core"
+version = "0.1.0"
+source = "git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0#765772f244e62ec885274e38a6f7d9229b82dfc0"
+
+[[package]]
 name = "molten-service-fsm-core"
 version = "0.1.0"
 source = "git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8#3fc6b73dbffe105eb9bc6ad5a901c642823772b8"
 dependencies = [
- "molten-dataspace-core",
- "molten-preserves-core",
+ "molten-dataspace-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8)",
+ "molten-preserves-core 0.1.0 (git+https://github.com/brittonr/aspen.git?rev=3fc6b73dbffe105eb9bc6ad5a901c642823772b8)",
 ]
 
 [[package]]
@@ -5759,6 +5859,17 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "onix-fleet-wire-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ed25519-dalek 2.2.0",
+ "kiln-types",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "onix-kiln-core"
@@ -7174,7 +7285,7 @@ name = "schema-identity-core"
 version = "0.1.0"
 source = "git+https://seed.radicle.garden/z6gGpUJtzdVBCCtZTzh4cV1skv4H.git?rev=2562c8aa38a034061f9af9f3e17280494a5b8de2#2562c8aa38a034061f9af9f3e17280494a5b8de2"
 dependencies = [
- "content-identity-core",
+ "content-identity-core 0.1.0 (git+https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git?rev=7f55597b5dc879b7601856e8d7fd0dbacaa2a498)",
 ]
 
 [[package]]
@@ -7182,7 +7293,7 @@ name = "schema-migration-core"
 version = "0.1.0"
 source = "git+https://seed.radicle.garden/z1C4YVMgDGyVdQa72uPNj3UDS5cY.git?rev=4fe90e130f2871cf69a6febcdc70785adca98aea#4fe90e130f2871cf69a6febcdc70785adca98aea"
 dependencies = [
- "content-identity-core",
+ "content-identity-core 0.1.0 (git+https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git?rev=7f55597b5dc879b7601856e8d7fd0dbacaa2a498)",
  "schema-identity-core",
 ]
 
