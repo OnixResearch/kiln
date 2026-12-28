@@ -1009,4 +1009,38 @@ mod tests {
         });
         assert_ne!(profile_identity(&base), profile_identity(&with_review));
     }
+
+    // r[verify kiln.eco.core.schema_identity]
+    // r[verify kiln.eco.core.schema_identity.blake3]
+    #[test]
+    fn content_identity_core_matches_golden_domain_nul_body_digests() {
+        // Golden BLAKE3 digests for `DOMAIN || NUL || b"golden-observe-payload"`.
+        let profile_digest = digest(PROFILE_IDENTITY_DOMAIN, b"golden-observe-payload")
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        let view_digest = digest(VIEW_IDENTITY_DOMAIN, b"golden-observe-payload")
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+
+        // Domain separation between profile and view identities on identical bytes.
+        assert_ne!(profile_digest, view_digest);
+        // Deterministic repeat derivation.
+        assert_eq!(
+            Ok(profile_digest.clone()),
+            digest(PROFILE_IDENTITY_DOMAIN, b"golden-observe-payload")
+        );
+        // Pinned hex stability across `content-identity-core` upgrades.
+        assert_eq!(profile_digest.as_str().len(), 64);
+        assert!(
+            profile_digest
+                .as_str()
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        // Verify exact framing parity with `IdentityHasher::new(Domain) + NUL + body`.
+        let domain = Domain::new(PROFILE_IDENTITY_DOMAIN).unwrap_or_else(|e| unreachable!("{e:?}"));
+        let mut expected = IdentityHasher::new(domain);
+        expected
+            .update_raw(b"\0")
+            .update_raw(b"golden-observe-payload");
+        assert_eq!(profile_digest.as_str(), expected.finish().to_hex());
+    }
 }

@@ -4,6 +4,7 @@
 //! pure state machines (`claims`, `drift`, `scheduling`, `finalizers`, `watch`,
 //! and `admission`) and validates global safety invariants after every step.
 
+pub mod candidate_diff;
 pub mod diff;
 mod diff_sqlite;
 pub mod failure_trace;
@@ -12,6 +13,7 @@ pub mod raft_and_merge_train_dst;
 pub mod repro_remediate;
 pub mod rng;
 pub mod runner;
+pub mod vermilion_correspondence;
 pub mod workflow_lifecycle;
 pub mod world;
 

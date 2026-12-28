@@ -22,6 +22,7 @@ use serde_json::Value;
 pub mod async_server;
 #[cfg(feature = "async-server")]
 pub mod blocking_pool;
+pub mod outbound;
 #[cfg(feature = "async-server")]
 pub mod watch_hub;
 

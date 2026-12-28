@@ -227,6 +227,60 @@ pub fn reconcile(
     actions
 }
 
+/// Reconcile any recorded `unknown` claim posts against the newest window from
+/// `transport`, promoting an entry to `accepted` with its `message_id` ONLY when
+/// an article matching `(subject, own_address, posted_at_ms window)` is observed.
+///
+/// Never re-posts any article; unresolved entries stay `unknown` (fail-closed)
+/// so duplicate claim articles are never emitted.
+///
+/// Returns the number of `unknown` entries resolved to `accepted`.
+// r[impl kiln.eco.fleet.renews_nntp.unknown_outcome]
+pub fn reconcile_unknown_claims(
+    transport: &dyn MirrorTransport,
+    journal: &mut MirrorJournal,
+    context: &MirrorContext<'_>,
+) -> usize {
+    let has_unknown = journal.entries.values().any(|entry| {
+        entry
+            .claim
+            .as_ref()
+            .is_some_and(|claim| claim.outcome == PostOutcome::Unknown.as_str())
+    });
+    if !has_unknown {
+        return 0;
+    }
+    let Ok(articles) = transport.read_recent(context.read_limit) else {
+        return 0;
+    };
+    let ours = from_address(context.from);
+    let mut resolved = 0_usize;
+    for entry in journal.entries.values_mut() {
+        let Some(claim) = entry.claim.as_mut() else {
+            continue;
+        };
+        if claim.outcome != PostOutcome::Unknown.as_str() {
+            continue;
+        }
+        let matched = articles
+            .iter()
+            .filter(|article| {
+                article.subject == claim.subject
+                    && from_address(&article.from) == ours
+                    && article.view().is_some_and(|view| {
+                        view.date_unix_ms.saturating_add(MESSAGE_ID_SKEW_MS) >= claim.posted_at_ms
+                    })
+            })
+            .max_by_key(|article| article.number);
+        if let Some(article) = matched {
+            claim.outcome = PostOutcome::Accepted.as_str().to_owned();
+            claim.message_id = Some(article.message_id.clone());
+            resolved = resolved.saturating_add(1);
+        }
+    }
+    resolved
+}
+
 fn resolve_message_id(
     transport: &dyn MirrorTransport,
     context: &MirrorContext<'_>,
@@ -405,6 +459,77 @@ mod tests {
             0
         );
         assert_eq!(transport.posts.borrow().len(), 1);
+    }
+
+    // r[verify kiln.eco.fleet.renews_nntp.unknown_outcome]
+    #[test]
+    fn unknown_claim_resolves_via_window_without_reposting_and_rejects_foreign_sender() {
+        let transport = Fake::new(PostOutcome::Unknown);
+        let mut journal = MirrorJournal::default();
+        let first = reconcile(&transport, &mut journal, &[attempt(false)], &context());
+        assert_eq!(first.len(), 1);
+        assert_eq!(first.first().map(|a| a.outcome), Some(PostOutcome::Unknown));
+
+        // Foreign sender posting the same subject MUST NOT resolve our unknown claim.
+        transport.articles.borrow_mut().push(Article {
+            number: 10,
+            message_id: "<foreign@aspen3>".to_owned(),
+            from: "other-agent <aspen3@swarm.local>".to_owned(),
+            subject: "CLAIM OnixResearch/kiln crates/kiln-core".to_owned(),
+            date: "Wed, 18 Nov 2026 23:01:00 +0000".to_owned(),
+            references: String::new(),
+            body: String::new(),
+        });
+        assert_eq!(
+            reconcile_unknown_claims(&transport, &mut journal, &context()),
+            0
+        );
+        assert_eq!(
+            journal
+                .entries
+                .get("attempt-a:3")
+                .and_then(|e| e.claim.as_ref())
+                .map(|c| c.outcome.as_str()),
+            Some("unknown")
+        );
+
+        // Once our own article appears in the window, reconcile_unknown_claims resolves
+        // its message_id without emitting any duplicate post, and release references it.
+        transport.articles.borrow_mut().push(Article {
+            number: 11,
+            message_id: "<recovered@aspen1>".to_owned(),
+            from: "kiln-aspen1 <kiln-aspen1@swarm.local>".to_owned(),
+            subject: "CLAIM OnixResearch/kiln crates/kiln-core".to_owned(),
+            date: "Wed, 18 Nov 2026 23:01:00 +0000".to_owned(),
+            references: String::new(),
+            body: String::new(),
+        });
+        assert_eq!(
+            reconcile_unknown_claims(&transport, &mut journal, &context()),
+            1
+        );
+        assert_eq!(transport.posts.borrow().len(), 1);
+        let entry = journal
+            .entries
+            .get("attempt-a:3")
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(
+            entry.claim.as_ref().map(|c| c.outcome.as_str()),
+            Some("accepted")
+        );
+        assert_eq!(
+            entry.claim.as_ref().and_then(|c| c.message_id.as_deref()),
+            Some("<recovered@aspen1>")
+        );
+
+        let release_actions = reconcile(&transport, &mut journal, &[attempt(true)], &context());
+        assert_eq!(release_actions.len(), 1);
+        let posts = transport.posts.borrow();
+        assert_eq!(posts.len(), 2);
+        assert_eq!(
+            posts.get(1).and_then(|(_, refs)| refs.as_deref()),
+            Some("<recovered@aspen1>")
+        );
     }
 
     #[test]

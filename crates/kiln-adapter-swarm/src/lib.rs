@@ -20,6 +20,7 @@ pub mod client;
 pub mod config;
 pub mod gossip_presence;
 pub mod mirror;
+pub mod watch_sync;
 
 pub use client::{Article, GroupEntry, PostOutcome, PostReceipt, SwarmClient, SwarmFailure};
 pub use config::SwarmConfig;
@@ -34,5 +35,10 @@ pub use gossip_presence::{
 };
 pub use kiln_impl_core::swarm::AttemptSnapshot;
 pub use mirror::{
-    MirrorAction, MirrorContext, MirrorEntry, MirrorJournal, MirrorPost, MirrorTransport, reconcile,
+    MirrorAction, MirrorContext, MirrorEntry, MirrorJournal, MirrorPost, MirrorTransport,
+    reconcile, reconcile_unknown_claims,
+};
+pub use watch_sync::{
+    MAX_CONSECUTIVE_WATCH_RESYNCS, MAX_WATCH_FRAME_BYTES, WatchDeltaFrame, WatchDeltaKind,
+    WatchSnapshotSeed, WatchSyncAction, WatchSyncError, WatchSyncState,
 };

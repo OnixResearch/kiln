@@ -25,6 +25,7 @@ use serde_json::json;
 // r[impl kiln.assurance.chaoscontrol_real_shells]
 
 pub mod claim_authority_chaos;
+pub mod fault_schedules;
 pub mod fleet_cas_and_liveness_chaos;
 pub mod implementer_wal_chaos;
 pub mod jobrunner_chaos;

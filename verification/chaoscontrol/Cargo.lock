@@ -211,8 +211,10 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 [[package]]
 name = "artifact-auth-core"
 version = "0.1.0"
+source = "git+https://github.com/OnixResearch/onix-artifact.git?rev=5f3962d7471d1547e044f57daeda72f56621fd52#5f3962d7471d1547e044f57daeda72f56621fd52"
 dependencies = [
  "blake3",
+ "serde",
 ]
 
 [[package]]
@@ -237,6 +239,7 @@ dependencies = [
 [[package]]
 name = "artifact-binding-core"
 version = "0.1.0"
+source = "git+https://github.com/OnixResearch/onix-artifact.git?rev=5f3962d7471d1547e044f57daeda72f56621fd52#5f3962d7471d1547e044f57daeda72f56621fd52"
 
 [[package]]
 name = "ascii"
@@ -548,6 +551,8 @@ dependencies = [
  "artifact-auth-core 0.1.0 (git+https://github.com/OnixResearch/onix-artifact.git?rev=e41340bec587b6d049b5cc518ec7db925dde84be)",
  "artifact-auth-ed25519",
  "blake3",
+ "content-identity-core 0.1.0 (git+https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git?rev=17a083188d360e09d0eb03b170b72a27a0977d88)",
+ "ed25519-dalek 2.2.0",
  "iddqd",
  "kiln-ci-core",
  "kiln-types",
@@ -653,6 +658,7 @@ dependencies = [
 [[package]]
 name = "choregraph-history"
 version = "0.1.0"
+source = "git+https://github.com/OnixResearch/choregraph.git?rev=318d4932d743fe4a583691efb54c070e351b0c1b#318d4932d743fe4a583691efb54c070e351b0c1b"
 dependencies = [
  "blake3",
 ]
@@ -788,6 +794,16 @@ checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 [[package]]
 name = "content-identity-core"
 version = "0.1.0"
+source = "git+https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git?rev=17a083188d360e09d0eb03b170b72a27a0977d88#17a083188d360e09d0eb03b170b72a27a0977d88"
+dependencies = [
+ "blake3",
+ "serde",
+]
+
+[[package]]
+name = "content-identity-core"
+version = "0.1.0"
+source = "git+https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git?rev=7f55597b5dc879b7601856e8d7fd0dbacaa2a498#7f55597b5dc879b7601856e8d7fd0dbacaa2a498"
 dependencies = [
  "blake3",
  "serde",
@@ -2798,6 +2814,7 @@ name = "kiln-adapter-animus"
 version = "0.1.0"
 dependencies = [
  "kiln-ci-core",
+ "kiln-types",
  "serde",
  "serde_json",
 ]
@@ -2832,6 +2849,7 @@ dependencies = [
  "kiln-provider-api",
  "kiln-review-core",
  "kiln-types",
+ "onix-fleet-wire-core",
  "serde",
  "serde_json",
 ]
@@ -2841,6 +2859,7 @@ name = "kiln-adapter-egglog"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "kiln-ci-core",
  "kiln-impl-core",
  "kiln-review-core",
  "kiln-types",
@@ -2887,7 +2906,7 @@ dependencies = [
  "nix 0.30.1",
  "rusqlite",
  "rustls",
- "rustls-pemfile",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2908,7 +2927,7 @@ dependencies = [
  "kiln-observe-core",
  "kiln-types",
  "rustls",
- "rustls-pemfile",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "signal-hook",
@@ -2944,6 +2963,7 @@ dependencies = [
  "kiln-types",
  "lattice-workflow-contract",
  "lattice-workflow-transport",
+ "onix-fleet-wire-core",
  "serde",
  "serde_json",
  "signal-hook",
@@ -2955,6 +2975,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "bounded-exec",
+ "ed25519-dalek 2.2.0",
  "kiln-ci-core",
  "kiln-nix-store",
  "kiln-provider-api",
@@ -3034,6 +3055,7 @@ dependencies = [
  "blake3",
  "bounded-exec",
  "bounded-exec-core",
+ "cairn-gate-contract",
  "fs2",
  "git2",
  "kiln-adapter-animus",
@@ -3052,6 +3074,7 @@ dependencies = [
  "libc",
  "nix 0.30.1",
  "nonempty",
+ "onix-fleet-wire-core",
  "onix-radicle-cob-git-store",
  "radicle-cob",
  "radicle-crypto",
@@ -3092,6 +3115,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "kiln-types",
+ "onix-fleet-wire-core",
  "serde",
  "serde_json",
 ]
@@ -3119,7 +3143,7 @@ dependencies = [
  "revocation-view-core",
  "serde",
  "serde_json",
- "transactional-reconciliation-core",
+ "transactional-reconciliation-core 0.1.0",
 ]
 
 [[package]]
@@ -3129,10 +3153,16 @@ dependencies = [
  "blake3",
  "bounded-exec",
  "hmac",
+ "kiln-ci-core",
+ "kiln-codec",
  "kiln-provider-api",
  "kiln-types",
+ "rusqlite",
+ "same-file",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "zeroize",
 ]
 
@@ -3201,6 +3231,7 @@ dependencies = [
  "kiln-provider-api",
  "kiln-review-core",
  "kiln-types",
+ "onix-fleet-wire-core",
  "rusqlite",
  "serde",
  "serde_json",
@@ -3227,7 +3258,7 @@ dependencies = [
 name = "kiln-observe-core"
 version = "0.1.0"
 dependencies = [
- "content-identity-core",
+ "content-identity-core 0.1.0 (git+https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git?rev=17a083188d360e09d0eb03b170b72a27a0977d88)",
  "kiln-ci-core",
  "kiln-review-core",
  "kiln-types",
@@ -3249,6 +3280,7 @@ name = "kiln-review-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "cairn-gate-contract",
  "kiln-ci-core",
  "kiln-types",
  "serde",
@@ -3261,6 +3293,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
+ "cairn-gate-contract",
  "ed25519-dalek 2.2.0",
  "fs2",
  "getrandom 0.3.4",
@@ -3287,7 +3320,7 @@ dependencies = [
  "rusqlite",
  "rustix",
  "rustls",
- "rustls-pemfile",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3310,8 +3343,10 @@ dependencies = [
  "kiln-impl-core",
  "kiln-implementer",
  "kiln-provider-api",
+ "kiln-review-core",
  "kiln-types",
  "kiln-web-service",
+ "molten-raft-core",
  "rusqlite",
  "serde",
  "serde_json",
@@ -3322,6 +3357,7 @@ dependencies = [
 name = "kiln-types"
 version = "0.1.0"
 dependencies = [
+ "content-identity-core 0.1.0 (git+https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git?rev=17a083188d360e09d0eb03b170b72a27a0977d88)",
  "serde",
 ]
 
@@ -3385,7 +3421,8 @@ dependencies = [
  "rusqlite",
  "rustix",
  "rustls",
- "rustls-pemfile",
+ "rustls-pki-types",
+ "secret-screen-core",
  "serde",
  "serde_ignored",
  "serde_json",
@@ -3668,6 +3705,7 @@ dependencies = [
 [[package]]
 name = "molten-capability-authority-core"
 version = "0.1.0"
+source = "git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0#765772f244e62ec885274e38a6f7d9229b82dfc0"
 dependencies = [
  "molten-core",
  "molten-preserves-core",
@@ -3676,20 +3714,22 @@ dependencies = [
 [[package]]
 name = "molten-core"
 version = "0.1.0"
+source = "git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0#765772f244e62ec885274e38a6f7d9229b82dfc0"
 dependencies = [
- "artifact-auth-core 0.1.0",
+ "artifact-auth-core 0.1.0 (git+https://github.com/OnixResearch/onix-artifact.git?rev=5f3962d7471d1547e044f57daeda72f56621fd52)",
  "artifact-binding-core",
  "blake3",
  "choregraph-history",
- "content-identity-core",
+ "content-identity-core 0.1.0 (git+https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git?rev=7f55597b5dc879b7601856e8d7fd0dbacaa2a498)",
  "schema-migration-core",
  "serde",
- "transactional-reconciliation-core",
+ "transactional-reconciliation-core 0.1.0 (git+https://seed.radicle.garden/z4Tky6zvC8w4Y6c4YBzNxVbq5n752.git?rev=eb2bd3441753af97bfcb247cef7cc22d72675b62)",
 ]
 
 [[package]]
 name = "molten-dataspace-core"
 version = "0.1.0"
+source = "git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0#765772f244e62ec885274e38a6f7d9229b82dfc0"
 dependencies = [
  "molten-preserves-core",
  "molten-runtime-admission-core",
@@ -3699,6 +3739,7 @@ dependencies = [
 [[package]]
 name = "molten-job-dag-core"
 version = "0.1.0"
+source = "git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0#765772f244e62ec885274e38a6f7d9229b82dfc0"
 dependencies = [
  "molten-preserves-core",
 ]
@@ -3706,13 +3747,23 @@ dependencies = [
 [[package]]
 name = "molten-preserves-core"
 version = "0.1.0"
+source = "git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0#765772f244e62ec885274e38a6f7d9229b82dfc0"
 dependencies = [
  "blake3",
 ]
 
 [[package]]
+name = "molten-raft-core"
+version = "0.1.0"
+source = "git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0#765772f244e62ec885274e38a6f7d9229b82dfc0"
+dependencies = [
+ "molten-core",
+]
+
+[[package]]
 name = "molten-runtime-admission-core"
 version = "0.1.0"
+source = "git+https://github.com/brittonr/aspen.git?rev=765772f244e62ec885274e38a6f7d9229b82dfc0#765772f244e62ec885274e38a6f7d9229b82dfc0"
 
 [[package]]
 name = "multibase"
@@ -4274,6 +4325,17 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "onix-fleet-wire-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ed25519-dalek 2.2.0",
+ "kiln-types",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "onix-kiln-core"
@@ -5323,15 +5385,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustls-pemfile"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dce314e5fee3f39953d46bb63bb8a46d40c2f8fb7cc5a3b6cab2bde9721d6e50"
-dependencies = [
- "rustls-pki-types",
-]
-
-[[package]]
 name = "rustls-pki-types"
 version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5412,15 +5465,17 @@ dependencies = [
 [[package]]
 name = "schema-identity-core"
 version = "0.1.0"
+source = "git+https://seed.radicle.garden/z6gGpUJtzdVBCCtZTzh4cV1skv4H.git?rev=2562c8aa38a034061f9af9f3e17280494a5b8de2#2562c8aa38a034061f9af9f3e17280494a5b8de2"
 dependencies = [
- "content-identity-core",
+ "content-identity-core 0.1.0 (git+https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git?rev=7f55597b5dc879b7601856e8d7fd0dbacaa2a498)",
 ]
 
 [[package]]
 name = "schema-migration-core"
 version = "0.1.0"
+source = "git+https://seed.radicle.garden/z1C4YVMgDGyVdQa72uPNj3UDS5cY.git?rev=4fe90e130f2871cf69a6febcdc70785adca98aea#4fe90e130f2871cf69a6febcdc70785adca98aea"
 dependencies = [
- "content-identity-core",
+ "content-identity-core 0.1.0 (git+https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git?rev=7f55597b5dc879b7601856e8d7fd0dbacaa2a498)",
  "schema-identity-core",
 ]
 
@@ -5498,6 +5553,11 @@ dependencies = [
  "serde",
  "zeroize",
 ]
+
+[[package]]
+name = "secret-screen-core"
+version = "0.1.0"
+source = "git+https://github.com/OnixResearch/secret-screen-core.git?rev=51a42ca3f0f5be5bf15802e2ebdbf6e941497bca#51a42ca3f0f5be5bf15802e2ebdbf6e941497bca"
 
 [[package]]
 name = "secretspec"
@@ -6628,6 +6688,11 @@ dependencies = [
 [[package]]
 name = "transactional-reconciliation-core"
 version = "0.1.0"
+
+[[package]]
+name = "transactional-reconciliation-core"
+version = "0.1.0"
+source = "git+https://seed.radicle.garden/z4Tky6zvC8w4Y6c4YBzNxVbq5n752.git?rev=eb2bd3441753af97bfcb247cef7cc22d72675b62#eb2bd3441753af97bfcb247cef7cc22d72675b62"
 
 [[package]]
 name = "tree-sitter"

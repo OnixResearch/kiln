@@ -1234,3 +1234,302 @@ impl ProtectedAuthority for RecordingAuthority {
         self.inner.decisions()
     }
 }
+
+/// Outcome of consume-once mutation replay admission backed by
+/// `kiln_fleet_core::admission` (`replay-ledger-core`) and `authority_replay`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CanonicalReplayOutcome {
+    /// Fresh nonce admitted and committed in an `IMMEDIATE` transaction.
+    AdmittedFresh,
+    /// Identical `(audience, generation, token_ref, nonce, payload_digest)` replay.
+    ExactDuplicate,
+}
+
+impl SqliteAuthorityState {
+    /// Admit a consume-once Fleet mutation nonce into `authority_replay` inside an
+    /// `IMMEDIATE` SQLite transaction after validating its canonical scope through
+    /// `kiln_fleet_core::admission::derive_mutation_replay_scope` (`replay-ledger-core`).
+    ///
+    /// Replaying the exact same canonical payload returns
+    /// [`CanonicalReplayOutcome::ExactDuplicate`]; reusing the nonce for a different
+    /// payload or invalid scope fails closed with `Err`.
+    ///
+    /// # Errors
+    /// Returns a diagnostic on scope rejection, nonce/payload conflict, or SQLite failure.
+    // r[impl kiln.eco.core.authority]
+    // r[impl kiln.eco.core.authority.replay]
+    pub fn admit_canonical_mutation_replay(
+        &self,
+        scope_input: &kiln_fleet_core::admission::MutationReplayScopeInput<'_>,
+        expires_ms: u64,
+    ) -> Result<CanonicalReplayOutcome, String> {
+        let (_scope, _attempt) =
+            kiln_fleet_core::admission::derive_mutation_replay_scope(scope_input)
+                .map_err(|rej| format!("{}: {}", rej.code, rej.message))?;
+
+        let audience = format!("{}::{}", scope_input.tenant, scope_input.ledger_namespace);
+        let token_ref =
+            blake3::hash(format!("{}:{:?}", scope_input.actor, scope_input.kind).as_bytes());
+        let nonce_digest = blake3::hash(scope_input.nonce.as_bytes());
+        let payload_digest = blake3::hash(scope_input.payload_canonical);
+
+        let mut connection = self.connection.borrow_mut();
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(text)?;
+
+        let existing: Option<Vec<u8>> = transaction
+            .query_row(
+                "SELECT resource_digest FROM authority_replay
+                 WHERE audience = ?1 AND generation = ?2 AND token_ref = ?3 AND nonce = ?4",
+                params![
+                    audience,
+                    sql_u64(scope_input.authority_generation)?,
+                    token_ref.as_bytes().as_slice(),
+                    nonce_digest.as_bytes().as_slice(),
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(text)?;
+
+        if let Some(retained_digest) = existing {
+            if retained_digest.as_slice() == payload_digest.as_bytes().as_slice() {
+                transaction.commit().map_err(text)?;
+                return Ok(CanonicalReplayOutcome::ExactDuplicate);
+            }
+            return Err("authority replay nonce conflict: different canonical payload".to_owned());
+        }
+
+        transaction
+            .execute(
+                "INSERT INTO authority_replay
+                    (audience, generation, token_ref, nonce, resource_digest, expires_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    audience,
+                    sql_u64(scope_input.authority_generation)?,
+                    token_ref.as_bytes().as_slice(),
+                    nonce_digest.as_bytes().as_slice(),
+                    payload_digest.as_bytes().as_slice(),
+                    sql_u64(expires_ms)?,
+                ],
+            )
+            .map_err(text)?;
+        transaction.commit().map_err(text)?;
+        Ok(CanonicalReplayOutcome::AdmittedFresh)
+    }
+
+    /// Enforce monotonic `revocation_generation` watermark advancement for a source-bound
+    /// operator revocation feed validated via `kiln_fleet_core::admission`
+    /// (`revocation-view-core`), failing closed on generation regression.
+    ///
+    /// # Errors
+    /// Returns a diagnostic on invalid source/actor identifiers, generation downgrade,
+    /// or SQLite commit failure.
+    // r[impl kiln.eco.core.authority.revocation]
+    pub fn advance_operator_revocation_generation(
+        &self,
+        source_id: &str,
+        generation: u64,
+        observed_at_ms: u64,
+        revoked_actors: &[&str],
+        current_rv: u64,
+    ) -> Result<(), String> {
+        if generation == 0 {
+            return Err("revocation generation must be non-zero".to_owned());
+        }
+        let _source = kiln_fleet_core::admission::derive_revocation_source(source_id, current_rv)
+            .map_err(|rej| format!("{}: {}", rej.code, rej.message))?;
+        let mut proof_refs = Vec::with_capacity(revoked_actors.len());
+        for actor in revoked_actors {
+            let _entry = kiln_fleet_core::admission::derive_revocation_entry(actor, current_rv)
+                .map_err(|rej| format!("{}: {}", rej.code, rej.message))?;
+            proof_refs.push(*blake3::hash(format!("{source_id}\0{actor}").as_bytes()).as_bytes());
+        }
+
+        let mut connection = self.connection.borrow_mut();
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(text)?;
+
+        let current_gen: Option<i64> = transaction
+            .query_row(
+                "SELECT revocation_generation FROM authority_revocation_feed_view WHERE feed = ?1",
+                params![source_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(text)?;
+
+        if let Some(retained) = current_gen {
+            let retained_u64 = u64::try_from(retained)
+                .map_err(|_| "stored revocation generation is negative".to_owned())?;
+            if generation < retained_u64 {
+                return Err(format!(
+                    "revocation generation regression refused: {generation} < {retained_u64}"
+                ));
+            }
+        }
+
+        for reference in &proof_refs {
+            transaction
+                .execute(
+                    "INSERT INTO authority_revocation (proof_ref, revoked_at_ms, revocation_generation)
+                     VALUES (?1, ?2, ?3) ON CONFLICT(proof_ref) DO NOTHING",
+                    params![
+                        reference.as_slice(),
+                        sql_u64(observed_at_ms)?,
+                        sql_u64(generation)?,
+                    ],
+                )
+                .map_err(text)?;
+        }
+        transaction
+            .execute(
+                ADVANCE_REVOCATION_VIEW,
+                params![source_id, sql_u64(generation)?, sql_u64(observed_at_ms)?],
+            )
+            .map_err(text)?;
+        transaction.commit().map_err(text)
+    }
+
+    /// Check whether `actor` is revoked under `source_id` in `authority_revocation`,
+    /// failing closed if `source_id` has no recorded revocation view or its stored
+    /// generation is older than `minimum_generation`.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if the revocation view is missing, stale, or unreadable.
+    // r[impl kiln.eco.core.authority.revocation]
+    pub fn is_operator_revoked(
+        &self,
+        source_id: &str,
+        actor: &str,
+        minimum_generation: u64,
+        current_rv: u64,
+    ) -> Result<bool, String> {
+        let _source = kiln_fleet_core::admission::derive_revocation_source(source_id, current_rv)
+            .map_err(|rej| format!("{}: {}", rej.code, rej.message))?;
+        let _entry = kiln_fleet_core::admission::derive_revocation_entry(actor, current_rv)
+            .map_err(|rej| format!("{}: {}", rej.code, rej.message))?;
+
+        let connection = self.connection.borrow();
+        let current_gen: Option<i64> = connection
+            .query_row(
+                "SELECT revocation_generation FROM authority_revocation_feed_view WHERE feed = ?1",
+                params![source_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(text)?;
+        let Some(retained) = current_gen else {
+            return Err(format!(
+                "revocation view unavailable for source {source_id}"
+            ));
+        };
+        let retained_u64 = u64::try_from(retained)
+            .map_err(|_| "stored revocation generation is negative".to_owned())?;
+        if retained_u64 < minimum_generation {
+            return Err(format!(
+                "revocation view generation {retained_u64} below minimum {minimum_generation}"
+            ));
+        }
+        let proof_ref = blake3::hash(format!("{source_id}\0{actor}").as_bytes());
+        let found: Option<i64> = connection
+            .query_row(
+                "SELECT 1 FROM authority_revocation WHERE proof_ref = ?1",
+                params![proof_ref.as_bytes().as_slice()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(text)?;
+        Ok(found.is_some())
+    }
+}
+
+#[cfg(test)]
+mod shared_engine_tests {
+    use super::*;
+    use kiln_fleet_core::admission::{AdmissionMutationKind, MutationReplayScopeInput};
+
+    // r[verify kiln.eco.core.authority]
+    // r[verify kiln.eco.core.authority.replay]
+    // r[verify kiln.eco.core.authority.revocation]
+    #[test]
+    fn canonical_replay_and_monotonic_revocation_enforce_fail_closed_semantics() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e:?}"));
+        let db = dir.path().join("ledger.sqlite.authority");
+        let state = SqliteAuthorityState::open(&db).unwrap_or_else(|e| unreachable!("{e:?}"));
+
+        let scope = MutationReplayScopeInput {
+            tenant: "onix-research",
+            actor: "britton-desktop",
+            kind: AdmissionMutationKind::ClaimAcquire,
+            payload_canonical: br#"{"target":"OnixResearch/kiln","path":"crates/kiln-core"}"#,
+            nonce: "nonce-001",
+            authority_generation: 3,
+            ledger_namespace: "fleet-main",
+            attempt_id: "att-1",
+            current_rv: 42,
+        };
+
+        // First admission succeeds freshly.
+        assert_eq!(
+            state.admit_canonical_mutation_replay(&scope, 2_000_000),
+            Ok(CanonicalReplayOutcome::AdmittedFresh)
+        );
+        // Exact replay is recognized idempotently.
+        assert_eq!(
+            state.admit_canonical_mutation_replay(&scope, 2_000_000),
+            Ok(CanonicalReplayOutcome::ExactDuplicate)
+        );
+        // Reusing the same nonce with a different payload fails closed.
+        let mut conflicting = scope;
+        conflicting.payload_canonical =
+            br#"{"target":"OnixResearch/kiln","path":"crates/kiln-fleet"}"#;
+        assert!(
+            state
+                .admit_canonical_mutation_replay(&conflicting, 2_000_000)
+                .is_err()
+        );
+
+        // Missing revocation view fails closed before lookup.
+        assert!(
+            state
+                .is_operator_revoked("fleet-root-feed", "compromised-op", 1, 42)
+                .is_err()
+        );
+
+        // Advance monotonic revocation generation to 5 with one revoked operator.
+        state
+            .advance_operator_revocation_generation(
+                "fleet-root-feed",
+                5,
+                1_500_000,
+                &["compromised-op"],
+                42,
+            )
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert_eq!(
+            state.is_operator_revoked("fleet-root-feed", "compromised-op", 5, 42),
+            Ok(true)
+        );
+        assert_eq!(
+            state.is_operator_revoked("fleet-root-feed", "healthy-op", 5, 42),
+            Ok(false)
+        );
+
+        // Stale minimum_generation > retained fails closed.
+        assert!(
+            state
+                .is_operator_revoked("fleet-root-feed", "healthy-op", 6, 42)
+                .is_err()
+        );
+        // Generation regression (4 < 5) fails closed.
+        assert!(
+            state
+                .advance_operator_revocation_generation("fleet-root-feed", 4, 1_600_000, &[], 42)
+                .is_err()
+        );
+    }
+}
