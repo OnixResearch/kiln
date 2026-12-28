@@ -16,6 +16,7 @@ pub mod fleet_scheduler;
 pub mod hyperstore_gate;
 pub mod mantlepkgs;
 mod mapping;
+pub mod noble_proof_chain;
 mod profile;
 mod realize;
 pub mod reproducibility;
@@ -70,8 +71,11 @@ pub use hyperstore_gate::{
     HyperstorePromotionGateInput, HyperstorePromotionGatePolicy, HyperstoreReproDiffDiagnostic,
     HyperstoreTrustKernelReceipt, HyperstoreTrustKernelTarget, MAX_CANONICALIZED_FORMATS,
     MAX_TRUST_KERNEL_RECEIPTS, PERTURB_VERDICT_REPRODUCIBLE, PerturbGateEvidence,
-    QuicDeltaSyncEvidence, REQUIRED_CROSS_ARCH_SYSTEMS, REQUIRED_PERTURBATION_AXES,
-    RmetaAbiAndCanonEvidence, evaluate_hyperstore_promotion_gate,
+    QuicDeltaSyncEvidence, REQUIRED_CROSS_ARCH_SYSTEMS, REQUIRED_NOSTD_TRUST_KERNEL_CRATES,
+    REQUIRED_PERTURBATION_AXES, RmetaAbiAndCanonEvidence, SPACEWASM_MOLTEN_ABI_BUNDLE,
+    TRUST_KERNEL_CONSUMPTION_SCHEMA, TrustKernelConsumptionBundle, TrustKernelConsumptionVerdict,
+    TrustKernelPackagingBoundary, evaluate_hyperstore_promotion_gate,
+    verify_nostd_trust_kernel_consumption,
 };
 pub use mantlepkgs::{
     MANTLEPKGS_CATALOG_LOCK_SCHEMA, MANTLEPKGS_CATALOG_SCHEMA, MANTLEPKGS_CONVERSION_MODE,
@@ -90,6 +94,14 @@ pub use mantlepkgs::{
     parse_and_validate_catalog_json, parse_and_validate_catalog_lock_json,
     resolve_buildable_package, validate_catalog, validate_catalog_lock,
     validate_target_store_prefix,
+};
+pub use noble_proof_chain::{
+    DEFAULT_LEANEXPORT_MAX_CHUNK_BYTES, LEANEXPORT_MANIFEST_ROOT_DOMAIN, LeanexportChunkManifest,
+    LeanexportChunkStore, MAX_LEANEXPORT_CHUNKS, NOBLE_PROOF_CHAIN_LINK_DOMAIN,
+    NOBLE_PROOF_CHAIN_SCHEMA, NobleProofChainError, NobleProofChainLinkInput,
+    NobleProofCommitChainLink, TripleKernelAttestation, chunk_leanexport_newline_aligned,
+    reassemble_leanexport_verified, record_noble_proof_chain_link,
+    verify_floating_npkg_early_cutoff, verify_noble_proof_chain_link,
 };
 pub use profile::*;
 pub use realize::*;

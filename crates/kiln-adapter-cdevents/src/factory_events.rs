@@ -7,6 +7,8 @@
 //! - [`FactoryLifecycleEventKind::EquivocationCordoned`]
 //! - [`FactoryLifecycleEventKind::CanaryPromoted`]
 //! - [`FactoryLifecycleEventKind::CanaryRolledBack`]
+//! - [`FactoryLifecycleEventKind::MergeTrainAdmitted`]
+//! - [`FactoryLifecycleEventKind::MergeTrainRejected`]
 //!
 //! Every supplied field is screened against secret patterns before projection
 //! or encoding; any match fails closed without echoing the offending value.
@@ -24,6 +26,8 @@ pub const SPECULATIVE_PREBUILD_PREFIX: &str = "factory.speculative_prebuild";
 pub const EQUIVOCATION_CORDONED_PREFIX: &str = "factory.equivocation_cordoned";
 pub const CANARY_PROMOTED_PREFIX: &str = "factory.canary_promoted";
 pub const CANARY_ROLLED_BACK_PREFIX: &str = "factory.canary_rolled_back";
+pub const MERGE_TRAIN_ADMITTED_PREFIX: &str = "factory.merge_train_admitted";
+pub const MERGE_TRAIN_REJECTED_PREFIX: &str = "factory.merge_train_rejected";
 
 /// Lifecycle milestone emitted by the Wave 8 autonomous factory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -32,6 +36,8 @@ pub enum FactoryLifecycleEventKind {
     EquivocationCordoned,
     CanaryPromoted,
     CanaryRolledBack,
+    MergeTrainAdmitted,
+    MergeTrainRejected,
 }
 
 impl FactoryLifecycleEventKind {
@@ -43,6 +49,8 @@ impl FactoryLifecycleEventKind {
             Self::EquivocationCordoned => EQUIVOCATION_CORDONED_PREFIX,
             Self::CanaryPromoted => CANARY_PROMOTED_PREFIX,
             Self::CanaryRolledBack => CANARY_ROLLED_BACK_PREFIX,
+            Self::MergeTrainAdmitted => MERGE_TRAIN_ADMITTED_PREFIX,
+            Self::MergeTrainRejected => MERGE_TRAIN_REJECTED_PREFIX,
         }
     }
 
@@ -54,6 +62,8 @@ impl FactoryLifecycleEventKind {
             Self::EquivocationCordoned => (TaskRunKind::Finished, Some(Outcome::DomainFailure)),
             Self::CanaryPromoted => (TaskRunKind::Finished, Some(Outcome::Success)),
             Self::CanaryRolledBack => (TaskRunKind::Finished, Some(Outcome::DomainFailure)),
+            Self::MergeTrainAdmitted => (TaskRunKind::Finished, Some(Outcome::Success)),
+            Self::MergeTrainRejected => (TaskRunKind::Finished, Some(Outcome::DomainFailure)),
         }
     }
 }
@@ -171,6 +181,18 @@ pub fn classify_factory_task_name(task_name: &str) -> Option<FactoryLifecycleEve
             .is_some_and(|rest| rest.starts_with('.'))
     {
         Some(FactoryLifecycleEventKind::CanaryRolledBack)
+    } else if task_name == MERGE_TRAIN_ADMITTED_PREFIX
+        || task_name
+            .strip_prefix(MERGE_TRAIN_ADMITTED_PREFIX)
+            .is_some_and(|rest| rest.starts_with('.'))
+    {
+        Some(FactoryLifecycleEventKind::MergeTrainAdmitted)
+    } else if task_name == MERGE_TRAIN_REJECTED_PREFIX
+        || task_name
+            .strip_prefix(MERGE_TRAIN_REJECTED_PREFIX)
+            .is_some_and(|rest| rest.starts_with('.'))
+    {
+        Some(FactoryLifecycleEventKind::MergeTrainRejected)
     } else {
         None
     }
@@ -311,5 +333,66 @@ mod tests {
         assert_eq!(err.code, "cdevents_secret_leak");
         assert!(!err.message.contains("ghp_"));
         assert!(!err.message.contains("secretvalue"));
+    }
+
+    // r[verify derive.w8.multiforge_gate]
+    #[test]
+    fn emits_structured_multiforge_merge_train_admitted_and_rejected_cdevents() {
+        let profile = test_profile();
+        for (forge, kind, detail, expected_outcome) in [
+            (
+                "github",
+                FactoryLifecycleEventKind::MergeTrainAdmitted,
+                "github-pr-420-verified",
+                "success",
+            ),
+            (
+                "radicle",
+                FactoryLifecycleEventKind::MergeTrainRejected,
+                "radicle-cob-secret-leak",
+                "failure",
+            ),
+            (
+                "tangled",
+                FactoryLifecycleEventKind::MergeTrainAdmitted,
+                "tangled-knot-pr-77-verified",
+                "success",
+            ),
+            (
+                "patchgate",
+                FactoryLifecycleEventKind::MergeTrainRejected,
+                "patchgate-quorum-failed",
+                "failure",
+            ),
+        ] {
+            let evt_id = format!("mt-evt-{forge}");
+            let emitted = emit_factory_event(
+                &profile,
+                &FactoryLifecycleEvent {
+                    kind,
+                    event_id: &evt_id,
+                    source: "/kiln/merge-train-gate",
+                    timestamp: "2026-12-28T15:00:00Z",
+                    attempt_id: "attempt-w8-mt",
+                    pipeline_run_id: "merge-train-w8",
+                    subject_detail: detail,
+                    correlation_id: Some("chain-w8-mt"),
+                    causation_id: None,
+                },
+            )
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+
+            assert_eq!(emitted.envelope.event_type, TASK_RUN_FINISHED_TYPE);
+            assert_eq!(
+                emitted.envelope.data.subject.content.outcome.as_deref(),
+                Some(expected_outcome)
+            );
+            let decoded =
+                decode(&profile, &emitted.encoded_json).unwrap_or_else(|e| unreachable!("{e:?}"));
+            assert_eq!(
+                classify_factory_task_name(&decoded.data.subject.content.task_name),
+                Some(kind)
+            );
+        }
     }
 }

@@ -262,12 +262,8 @@ impl FloatingVeinTipSpec {
         .map_err(|_| VeinRatchetError::EncodingFailed)?;
         push_framed_bytes(&mut framed, self.mode.as_str().as_bytes(), "mode")
             .map_err(|_| VeinRatchetError::EncodingFailed)?;
-        push_framed_bytes(
-            &mut framed,
-            self.recipe_digest.as_bytes(),
-            "recipe_digest",
-        )
-        .map_err(|_| VeinRatchetError::EncodingFailed)?;
+        push_framed_bytes(&mut framed, self.recipe_digest.as_bytes(), "recipe_digest")
+            .map_err(|_| VeinRatchetError::EncodingFailed)?;
         push_framed_bytes(
             &mut framed,
             self.cert_logical_path.as_bytes(),
@@ -298,9 +294,11 @@ impl FloatingVeinTipSpec {
             self.dequeue_on_failure,
         )
         .and_then(|spec| spec.with_tip_name(label))
-        .map_err(|err: ReplayTrainError| VeinRatchetError::ReplayTrainFailed {
-            reason: err.to_string(),
-        })?;
+        .map_err(
+            |err: ReplayTrainError| VeinRatchetError::ReplayTrainFailed {
+                reason: err.to_string(),
+            },
+        )?;
         Ok(tip)
     }
 }
@@ -322,7 +320,11 @@ pub fn admit_floating_vein_tip(
         });
     }
     let lowered = spec.to_floating_tip_spec()?;
-    if state.floating_tips.iter().any(|existing| existing == &lowered) {
+    if state
+        .floating_tips
+        .iter()
+        .any(|existing| existing == &lowered)
+    {
         return Ok(lowered);
     }
     let next_len = state.floating_tips.len().saturating_add(1);
@@ -443,11 +445,21 @@ impl VeinRatchetObservation {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RatchetRegressionReason {
-    NewSeams { count: u64 },
-    NewClusters { count: u64 },
-    GrownClusters { count: u64 },
-    NewTypeClusters { count: u64 },
-    WeakerRustNickelDrift { count: u64 },
+    NewSeams {
+        count: u64,
+    },
+    NewClusters {
+        count: u64,
+    },
+    GrownClusters {
+        count: u64,
+    },
+    NewTypeClusters {
+        count: u64,
+    },
+    WeakerRustNickelDrift {
+        count: u64,
+    },
     LyapunovPotentialIncreased {
         baseline_potential: u64,
         current_potential: u64,
@@ -702,13 +714,8 @@ where
     let first_diagnostic = match probe(hunks) {
         BisectProbeOutcome::Passed => {
             let safe_rollback_hunks = hunks.to_vec();
-            let plan_digest = compute_bisect_plan_digest(
-                &candidate_id,
-                &[],
-                &safe_rollback_hunks,
-                true,
-                false,
-            )?;
+            let plan_digest =
+                compute_bisect_plan_digest(&candidate_id, &[], &safe_rollback_hunks, true, false)?;
             return Ok(BisectRollbackPlan {
                 candidate_id,
                 original_hunk_count: hunks.len(),
@@ -733,8 +740,7 @@ where
         BisectProbeOutcome::Passed => {}
         BisectProbeOutcome::Failed { diagnostic } => {
             validate_bounded_str(&diagnostic, MAX_DIAGNOSTIC_BYTES, "bisect.base_diagnostic")?;
-            let plan_digest =
-                compute_bisect_plan_digest(&candidate_id, &[], &[], false, true)?;
+            let plan_digest = compute_bisect_plan_digest(&candidate_id, &[], &[], false, true)?;
             return Ok(BisectRollbackPlan {
                 candidate_id,
                 original_hunk_count: hunks.len(),
@@ -809,6 +815,76 @@ where
     })
 }
 
+/// Combined Replay-Train trunk-advancement outcome enforcing Vein's monotonic
+/// Lyapunov ratchet (`RATCHET_STATUS=MONOTONIC`) and deterministic multi-hunk
+/// bisection rollback (`VeinEditsAndScanner.lean`).
+// r[impl derive.w6.lyapunov_bisect]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ReplayTrainRatchetGateOutcome {
+    /// Candidate satisfied `RATCHET_STATUS=MONOTONIC`; trunk advanced to `new_trunk_tree_id`.
+    TrunkAdmitted {
+        verdict: LyapunovRatchetVerdict,
+        previous_trunk_tree_id: String,
+        new_trunk_tree_id: String,
+    },
+    /// Candidate violated the monotonic ratchet; trunk remained unchanged and
+    /// multi-hunk bisection isolated the minimal regressing hunk subset.
+    RegressedAndBisected {
+        verdict: LyapunovRatchetVerdict,
+        preserved_trunk_tree_id: String,
+        bisect_plan: BisectRollbackPlan,
+    },
+}
+
+/// Gate trunk advancement in [`ReplayTrainState`] on Vein's monotonic Lyapunov
+/// ratchet (`RATCHET_STATUS=MONOTONIC`), automatically triggering
+/// `VeinEditsAndScanner.lean` multi-hunk bisection rollback without advancing
+/// trunk on any regression.
+// r[impl derive.w6.lyapunov_bisect]
+pub fn enforce_replay_train_ratchet_and_bisect<F>(
+    state: &mut ReplayTrainState,
+    candidate_id: &CandidateId,
+    realized_tree_id: &str,
+    baseline: &VeinRatchetBaseline,
+    observation: &VeinRatchetObservation,
+    hunks: &[HunkRef],
+    probe: F,
+) -> Result<ReplayTrainRatchetGateOutcome, VeinRatchetError>
+where
+    F: FnMut(&[HunkRef]) -> BisectProbeOutcome,
+{
+    let previous_trunk_tree_id = state.trunk_tree_id.clone();
+    let verdict = evaluate_replay_train_ratchet(
+        state,
+        candidate_id,
+        realized_tree_id,
+        baseline,
+        observation,
+        true,
+    )?;
+
+    match &verdict {
+        LyapunovRatchetVerdict::Monotonic { .. } => {
+            let _ = state.dequeue_candidate(candidate_id);
+            state.trunk_tree_id = realized_tree_id.to_string();
+            Ok(ReplayTrainRatchetGateOutcome::TrunkAdmitted {
+                verdict,
+                previous_trunk_tree_id,
+                new_trunk_tree_id: state.trunk_tree_id.clone(),
+            })
+        }
+        LyapunovRatchetVerdict::Regressed { .. } => {
+            let bisect_plan = plan_bisect_rollback(candidate_id.clone(), hunks, probe)?;
+            Ok(ReplayTrainRatchetGateOutcome::RegressedAndBisected {
+                verdict,
+                preserved_trunk_tree_id: previous_trunk_tree_id,
+                bisect_plan,
+            })
+        }
+    }
+}
+
 fn collect_subset(hunks: &[HunkRef], indices: &[usize]) -> Vec<HunkRef> {
     let mut out = Vec::with_capacity(indices.len());
     for &idx in indices {
@@ -835,8 +911,12 @@ fn compute_ratchet_receipt_digest(
         "domain",
     )
     .map_err(|_| VeinRatchetError::EncodingFailed)?;
-    push_framed_bytes(&mut framed, candidate_id.as_str().as_bytes(), "candidate_id")
-        .map_err(|_| VeinRatchetError::EncodingFailed)?;
+    push_framed_bytes(
+        &mut framed,
+        candidate_id.as_str().as_bytes(),
+        "candidate_id",
+    )
+    .map_err(|_| VeinRatchetError::EncodingFailed)?;
     push_framed_bytes(&mut framed, tree_id.as_bytes(), "tree_id")
         .map_err(|_| VeinRatchetError::EncodingFailed)?;
     push_framed_bytes(&mut framed, baseline_digest.as_bytes(), "baseline_digest")
@@ -868,14 +948,17 @@ fn compute_bisect_plan_digest(
     all_passed: bool,
     base_failed: bool,
 ) -> Result<String, VeinRatchetError> {
-    let fail_count =
-        u32::try_from(failing.len()).map_err(|_| VeinRatchetError::EncodingFailed)?;
+    let fail_count = u32::try_from(failing.len()).map_err(|_| VeinRatchetError::EncodingFailed)?;
     let safe_count = u32::try_from(safe.len()).map_err(|_| VeinRatchetError::EncodingFailed)?;
     let mut framed = Vec::new();
     push_framed_bytes(&mut framed, VEIN_BISECT_PLAN_DOMAIN.as_bytes(), "domain")
         .map_err(|_| VeinRatchetError::EncodingFailed)?;
-    push_framed_bytes(&mut framed, candidate_id.as_str().as_bytes(), "candidate_id")
-        .map_err(|_| VeinRatchetError::EncodingFailed)?;
+    push_framed_bytes(
+        &mut framed,
+        candidate_id.as_str().as_bytes(),
+        "candidate_id",
+    )
+    .map_err(|_| VeinRatchetError::EncodingFailed)?;
     let flags = [u8::from(all_passed), u8::from(base_failed)];
     push_framed_bytes(&mut framed, &flags, "flags")
         .map_err(|_| VeinRatchetError::EncodingFailed)?;
@@ -951,8 +1034,8 @@ fn validate_relative_path(path: &str, field: &'static str) -> Result<(), VeinRat
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
     use crate::replay_train::{DerivationStep, DerivationStepMode, ReplayTrainCandidate};
+    use alloc::vec;
 
     fn hex(ch: char) -> String {
         ch.to_string().repeat(BLAKE3_HEX_LEN)
@@ -1162,14 +1245,187 @@ mod tests {
         assert!(plan.probe_count <= 14);
 
         // Broken base fails closed without blaming any hunk.
-        let broken = plan_bisect_rollback(cid("cand-broken"), &hunks, |_| {
-            BisectProbeOutcome::Failed {
+        let broken =
+            plan_bisect_rollback(cid("cand-broken"), &hunks, |_| BisectProbeOutcome::Failed {
                 diagnostic: "trunk already red".to_string(),
-            }
-        })?;
+            })?;
         assert!(broken.base_failed);
         assert!(broken.safe_rollback_hunks.is_empty());
         assert!(broken.isolated_failing_hunks.is_empty());
+        Ok(())
+    }
+
+    // r[verify derive.w6.lyapunov_bisect]
+    #[test]
+    fn replay_train_ratchet_gate_advances_on_monotonic_and_bisects_without_advancing_on_every_regression()
+    -> Result<(), VeinRatchetError> {
+        let baseline = VeinRatchetBaseline {
+            baseline_snapshot_digest: hex('4'),
+            total_seams: 10,
+            total_clusters: 4,
+            total_type_clusters: 2,
+            weaker_rust_nickel_drift: 0,
+        };
+        let hunks = vec![
+            HunkRef::new("hunk-a", "crates/demo/src/a.rs", hex('a'))?,
+            HunkRef::new("hunk-bad", "crates/demo/src/bad.rs", hex('b'))?,
+            HunkRef::new("hunk-c", "crates/demo/src/c.rs", hex('c'))?,
+        ];
+
+        // 1. Monotonic pass advances trunk without calling bisection probe.
+        let ok_cand = cid("cand-monotonic");
+        let mut ok_train = make_train_with_candidate(&ok_cand);
+        let neutral_obs = VeinRatchetObservation {
+            current_snapshot_digest: hex('5'),
+            total_seams: 10,
+            total_clusters: 4,
+            total_type_clusters: 2,
+            new_seams: 0,
+            new_clusters: 0,
+            grown_clusters: 0,
+            new_type_clusters: 0,
+            resolved_seams: 0,
+            resolved_clusters: 0,
+            weaker_rust_nickel_drift: 0,
+        };
+        let mut probe_calls: usize = 0;
+        let outcome = enforce_replay_train_ratchet_and_bisect(
+            &mut ok_train,
+            &ok_cand,
+            &hex('9'),
+            &baseline,
+            &neutral_obs,
+            &hunks,
+            |_| {
+                probe_calls = probe_calls.saturating_add(1);
+                BisectProbeOutcome::Passed
+            },
+        )?;
+        assert_eq!(probe_calls, 0);
+        assert_eq!(ok_train.trunk_tree_id, hex('9'));
+        assert!(ok_train.queue.is_empty());
+        assert!(matches!(
+            outcome,
+            ReplayTrainRatchetGateOutcome::TrunkAdmitted { ref verdict, .. }
+                if verdict.status_line() == RATCHET_STATUS_MONOTONIC
+        ));
+
+        // 2. Every regression category fails closed, preserves trunk, and bisects to hunk-bad.
+        let regressions: [(VeinRatchetObservation, RatchetRegressionReason); 6] = [
+            (
+                VeinRatchetObservation {
+                    new_seams: 1,
+                    ..neutral_obs.clone()
+                },
+                RatchetRegressionReason::NewSeams { count: 1 },
+            ),
+            (
+                VeinRatchetObservation {
+                    new_clusters: 2,
+                    ..neutral_obs.clone()
+                },
+                RatchetRegressionReason::NewClusters { count: 2 },
+            ),
+            (
+                VeinRatchetObservation {
+                    grown_clusters: 1,
+                    ..neutral_obs.clone()
+                },
+                RatchetRegressionReason::GrownClusters { count: 1 },
+            ),
+            (
+                VeinRatchetObservation {
+                    new_type_clusters: 1,
+                    ..neutral_obs.clone()
+                },
+                RatchetRegressionReason::NewTypeClusters { count: 1 },
+            ),
+            (
+                VeinRatchetObservation {
+                    weaker_rust_nickel_drift: 1,
+                    ..neutral_obs.clone()
+                },
+                RatchetRegressionReason::WeakerRustNickelDrift { count: 1 },
+            ),
+            (
+                VeinRatchetObservation {
+                    total_seams: 11,
+                    ..neutral_obs
+                },
+                RatchetRegressionReason::LyapunovPotentialIncreased {
+                    baseline_potential: 16,
+                    current_potential: 17,
+                },
+            ),
+        ];
+
+        for (idx, (obs, expected_reason)) in regressions.into_iter().enumerate() {
+            let cand = cid(&format!("cand-reg-{idx}"));
+            let mut train = make_train_with_candidate(&cand);
+            let orig_trunk = train.trunk_tree_id.clone();
+            let result = enforce_replay_train_ratchet_and_bisect(
+                &mut train,
+                &cand,
+                &hex('8'),
+                &baseline,
+                &obs,
+                &hunks,
+                |subset| {
+                    if subset.iter().any(|h| h.hunk_id == "hunk-bad") {
+                        BisectProbeOutcome::Failed {
+                            diagnostic: "ratchet regressed on hunk-bad".to_string(),
+                        }
+                    } else {
+                        BisectProbeOutcome::Passed
+                    }
+                },
+            )?;
+            assert_eq!(train.trunk_tree_id, orig_trunk);
+            assert!(train.queue.is_empty());
+            match result {
+                ReplayTrainRatchetGateOutcome::RegressedAndBisected {
+                    verdict,
+                    preserved_trunk_tree_id,
+                    bisect_plan,
+                } => {
+                    assert_eq!(verdict.status_line(), RATCHET_STATUS_REGRESSED);
+                    assert_eq!(preserved_trunk_tree_id, orig_trunk);
+                    match verdict {
+                        LyapunovRatchetVerdict::Regressed { reasons, .. } => {
+                            assert!(reasons.contains(&expected_reason));
+                        }
+                        LyapunovRatchetVerdict::Monotonic { .. } => unreachable!(),
+                    }
+                    assert_eq!(bisect_plan.isolated_failing_hunks.len(), 1);
+                    assert_eq!(
+                        bisect_plan
+                            .isolated_failing_hunks
+                            .first()
+                            .map(|h| h.hunk_id.as_str()),
+                        Some("hunk-bad")
+                    );
+                    assert_eq!(bisect_plan.safe_rollback_hunks.len(), 2);
+                }
+                ReplayTrainRatchetGateOutcome::TrunkAdmitted { .. } => unreachable!(),
+            }
+        }
+
+        // 3. Path traversal and duplicate hunk IDs fail closed.
+        assert!(matches!(
+            HunkRef::new("bad-path", "../escape.rs", hex('a')),
+            Err(VeinRatchetError::InvalidField { .. })
+        ));
+        assert!(matches!(
+            plan_bisect_rollback(
+                cid("cand-dup"),
+                &[
+                    HunkRef::new("dup", "crates/a.rs", hex('a'))?,
+                    HunkRef::new("dup", "crates/b.rs", hex('b'))?,
+                ],
+                |_| BisectProbeOutcome::Passed,
+            ),
+            Err(VeinRatchetError::DuplicateHunkId { .. })
+        ));
         Ok(())
     }
 }

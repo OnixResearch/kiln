@@ -6,4 +6,4 @@
 ## Phase 2: Iroh-CAS Memoizer & Immutable Ready-Frontier Dispatch
 
 - [x] [parallel] Connect Lattice's `Memoizer` + output-hash early cutoff to Kiln's 5-host Iroh CAS mesh (`/etc/kiln/mantle-cas-peers.json`). r[derive.w4.iroh_memo_cutoff]
-- [ ] [serial] Enable `ImmutableTreeSnapshot(tree_id)` conflict-free ready-frontier scheduling in `kiln-adapter-lattice` and pass `workflows/derive-world-wave4-lattice-fabric.ncl`. r[derive.w4.barrier_free_frontier]
+- [x] [serial] Enable `ImmutableTreeSnapshot(tree_id)` conflict-free ready-frontier scheduling in `kiln-adapter-lattice` and pass `workflows/derive-world-wave4-lattice-fabric.ncl`. r[derive.w4.barrier_free_frontier] (Verified: `ImmutableTreeSnapshot`, `ReadyFrontierDispatcher`, `next_ready_frontier`, `next_ready_frontier_with_memo` + Kahn cycle rejection, same-branch mutator serialization, and Iroh-CAS memo early-cutoff tests in `crates/kiln-adapter-lattice/src/wave4_fabric.rs`, `nickel typecheck` PASS on `workflows/derive-world-wave4-lattice-fabric.ncl`.)

@@ -1,4 +1,5 @@
 pub mod defelo;
+pub mod factory_gate;
 pub mod job;
 pub mod mutation;
 pub mod patch_read;

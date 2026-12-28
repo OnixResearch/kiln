@@ -24,6 +24,7 @@ pub mod raft_cluster;
 pub mod service;
 pub mod silicon_to_world;
 pub mod transport;
+pub mod world_replay_gate;
 
 #[cfg(test)]
 mod tests;
@@ -42,3 +43,4 @@ pub use provider::*;
 pub use service::*;
 pub use silicon_to_world::*;
 pub use transport::*;
+pub use world_replay_gate::*;

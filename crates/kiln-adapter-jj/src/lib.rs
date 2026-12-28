@@ -16,18 +16,21 @@ pub mod staging;
 pub use derivation::{
     COMMIT_DERIVATION_DRV_DOMAIN, COMMIT_DERIVATION_RECEIPT_DOMAIN, COMMIT_DERIVATION_SCHEMA,
     CommitDerivationMode, CommitDerivationReceipt, CommitDerivationRecord, DerivationTreeCache,
-    JjCommitDerivationEntry, JjDerivationError, JjDerivationRebasePlan, JjRebaseAction,
-    JjRebasePolicy, JjRebaseStep, MAX_DERIVATION_PARENTS, MAX_KNOWN_TREE_CACHE_ENTRIES,
-    MAX_REBASE_CHAIN_STEPS, plan_derivation_rebase,
+    FOD_ENVELOPE_RECIPE_DOMAIN, FOD_ENVELOPE_SCHEMA, FOD_RE_INFER_CHAIN_DOMAIN,
+    FodInferenceEnvelope, FodInferenceProvenance, FodReInferDispatchSpec, FodReInferRequest,
+    FodReInferResult, JjCommitDerivationEntry, JjDerivationError, JjDerivationRebasePlan,
+    JjRebaseAction, JjRebasePolicy, JjRebaseStep, MAX_DERIVATION_PARENTS,
+    MAX_KNOWN_TREE_CACHE_ENTRIES, MAX_REBASE_CHAIN_STEPS, execute_fod_re_infer,
+    parse_rebase_fod_flags, plan_derivation_rebase, plan_fod_re_infer,
 };
 
-use kiln_codec::identity_from_bytes;
 use kiln_ci_core::source::{
     JujutsuBackend, JujutsuFacts, SourceNativeFacts, SourceResolution, admit_jujutsu_facts,
     validate_resolution,
 };
-use kiln_types::{Diagnostic, ExternalRef, ProviderProfileId};
+use kiln_codec::identity_from_bytes;
 use kiln_provider_api::{PortFailure, PortResult, SourceRepositoryBackend, SourceRepositoryPort};
+use kiln_types::{Diagnostic, ExternalRef, ProviderProfileId};
 
 pub fn resolve_and_acquire<R: SourceRepositoryPort>(
     repository: &R,
@@ -90,8 +93,8 @@ pub fn resolve_and_acquire<R: SourceRepositoryPort>(
 mod tests {
     use std::cell::Cell;
 
-    use kiln_types::Alias;
     use kiln_provider_api::{SourceRepositoryObservation, SourceResolutionObservation};
+    use kiln_types::Alias;
 
     use super::*;
 

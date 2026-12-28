@@ -16,9 +16,11 @@ pub mod ship_gate;
 pub use adapter::CairnAdapter;
 pub use governance_fabric::{
     CairnGovernanceError, CommutativeSyncVerdict, FLOATING_SYNC_SCHEMA, FloatingSpecFragment,
-    FloatingSyncDerivation, PinnedWasmCairnPackSpec, WASM_CAIRN_INTERFACE, WASM_CAIRN_PACK_SCHEMA,
+    FloatingSyncCutoffVerdict, FloatingSyncDerivation, PinnedWasmCairnPackSpec,
+    RepoPinnedWasmCairnLock, WASM_CAIRN_INTERFACE, WASM_CAIRN_PACK_SCHEMA,
     compute_commutative_floating_specs_digest, evaluate_cairn_replay_evidence_transfer,
-    is_locked_b3_cairn_pack, validate_pinned_wasm_cairn_pack,
+    evaluate_floating_cairn_sync_with_cutoff, is_locked_b3_cairn_pack,
+    resolve_repo_pinned_wasm_cairn_pack, validate_pinned_wasm_cairn_pack,
     verify_commutative_floating_cairn_sync,
 };
 pub use profile::*;

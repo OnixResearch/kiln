@@ -68,6 +68,19 @@ pub const REQUIRED_PERTURBATION_AXES: &[&str] = &[
 /// Canonical architectures validated for cross-arch canonicalization and `.rmeta` parity.
 pub const REQUIRED_CROSS_ARCH_SYSTEMS: &[&str] = &["aarch64-linux", "x86_64-linux"];
 
+/// Canonical `#![no_std]` Mantle trust-kernel crates required in every verified bundle.
+pub const REQUIRED_NOSTD_TRUST_KERNEL_CRATES: &[&str] = &[
+    "crunch-delta-core",
+    "crunch-rust-cache-core",
+    "mantle-store-contract",
+];
+
+/// Canonical SpaceWasm ABI bundle tag for `#![no_std]` trust-kernel packaging.
+pub const SPACEWASM_MOLTEN_ABI_BUNDLE: &str = "spacewasm-molten-abi-bundle";
+
+/// Canonical schema version for `#![no_std]` trust-kernel dual-boundary verdicts.
+pub const TRUST_KERNEL_CONSUMPTION_SCHEMA: &str = "kiln.mantle.nostd-trust-kernel-consumption.v1";
+
 /// Maximum trust-kernel receipts accepted in a single gate evaluation.
 pub const MAX_TRUST_KERNEL_RECEIPTS: usize = 8;
 
@@ -245,20 +258,26 @@ impl fmt::Display for HyperstoreGateFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::QuorumFailed { detail } => write!(f, "quorum gate failed: {detail}"),
-            Self::MissingPerturbGateEvidence => {
-                f.write_str("missing required adversarial perturb-check + DWARF5 entropy gate evidence")
-            }
+            Self::MissingPerturbGateEvidence => f.write_str(
+                "missing required adversarial perturb-check + DWARF5 entropy gate evidence",
+            ),
             Self::PerturbGateRejected { detail } => {
-                write!(f, "adversarial perturb-check / DWARF5 gate rejected: {detail}")
+                write!(
+                    f,
+                    "adversarial perturb-check / DWARF5 gate rejected: {detail}"
+                )
             }
-            Self::MissingRmetaAbiAndCanonEvidence => {
-                f.write_str("missing required .rmeta ABI early-cutoff and cross-arch canonicalization evidence")
-            }
+            Self::MissingRmetaAbiAndCanonEvidence => f.write_str(
+                "missing required .rmeta ABI early-cutoff and cross-arch canonicalization evidence",
+            ),
             Self::RmetaAbiCutoffInvalid { detail } => {
                 write!(f, ".rmeta ABI early-cutoff evidence invalid: {detail}")
             }
             Self::CrossArchCanonicalMismatch { detail } => {
-                write!(f, "cross-arch 5-format canonicalization parity failed: {detail}")
+                write!(
+                    f,
+                    "cross-arch 5-format canonicalization parity failed: {detail}"
+                )
             }
             Self::MissingQuicDeltaSyncEvidence => {
                 f.write_str("missing required /onix/mantle-delta/1 QUIC FastCDC+Bao sync evidence")
@@ -276,7 +295,10 @@ impl fmt::Display for HyperstoreGateFailure {
                 write!(f, "#![no_std] trust-kernel receipt rejected: {detail}")
             }
             Self::MissingRequiredTrustKernelTarget { target } => {
-                write!(f, "missing verified #![no_std] trust-kernel receipt for target '{target}'")
+                write!(
+                    f,
+                    "missing verified #![no_std] trust-kernel receipt for target '{target}'"
+                )
             }
         }
     }
@@ -326,7 +348,9 @@ pub fn evaluate_hyperstore_promotion_gate(
                 supplied_receipt,
                 input.attestations,
             );
-            if verification.is_verified() && supplied_receipt.action_digest_blake3 == input.expected_drv_id {
+            if verification.is_verified()
+                && supplied_receipt.action_digest_blake3 == input.expected_drv_id
+            {
                 (verification, Some(supplied_receipt.clone()))
             } else if verification.is_verified() {
                 let mut mismatch = verification;
@@ -391,7 +415,9 @@ pub fn evaluate_hyperstore_promotion_gate(
         Some(evidence) => validate_rmeta_and_canon(
             evidence,
             agreed_tree_id.as_deref(),
-            quorum_verification.agreed_abi_cutoff_digest_blake3.as_deref(),
+            quorum_verification
+                .agreed_abi_cutoff_digest_blake3
+                .as_deref(),
             policy.require_cross_arch_canonical_parity,
             &mut failures,
         ),
@@ -530,7 +556,9 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() || needle.len() > haystack.len() {
         return false;
     }
-    haystack.windows(needle.len()).any(|window| window == needle)
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
 }
 
 fn validate_perturb_gate(
@@ -560,7 +588,8 @@ fn validate_perturb_gate(
             detail: "canonical_remap_enabled must be true".to_owned(),
         });
     }
-    let observed_axes: BTreeSet<&str> = evidence.perturbed_axes.iter().map(String::as_str).collect();
+    let observed_axes: BTreeSet<&str> =
+        evidence.perturbed_axes.iter().map(String::as_str).collect();
     for &required_axis in REQUIRED_PERTURBATION_AXES {
         if !observed_axes.contains(required_axis) {
             failures.push(HyperstoreGateFailure::PerturbGateRejected {
@@ -570,12 +599,18 @@ fn validate_perturb_gate(
     }
     if evidence.entropy_leak_count > 0 {
         failures.push(HyperstoreGateFailure::PerturbGateRejected {
-            detail: format!("detected {} ambient entropy leaks", evidence.entropy_leak_count),
+            detail: format!(
+                "detected {} ambient entropy leaks",
+                evidence.entropy_leak_count
+            ),
         });
     }
     if evidence.dwarf5_leak_count > 0 {
         failures.push(HyperstoreGateFailure::PerturbGateRejected {
-            detail: format!("detected {} ELF64 DWARF5 string path leaks", evidence.dwarf5_leak_count),
+            detail: format!(
+                "detected {} ELF64 DWARF5 string path leaks",
+                evidence.dwarf5_leak_count
+            ),
         });
     }
     if !evidence.compressed_dwarf_sections.is_empty() {
@@ -658,7 +693,10 @@ fn validate_rmeta_and_canon(
 
     if require_cross_arch {
         for &required_arch in REQUIRED_CROSS_ARCH_SYSTEMS {
-            if !evidence.canonical_tree_ids_by_arch.contains_key(required_arch) {
+            if !evidence
+                .canonical_tree_ids_by_arch
+                .contains_key(required_arch)
+            {
                 canon_ok = false;
                 failures.push(HyperstoreGateFailure::CrossArchCanonicalMismatch {
                     detail: format!("missing canonical tree_id attestation for '{required_arch}'"),
@@ -778,7 +816,10 @@ fn validate_trust_kernel_receipts(
     for receipt in receipts {
         if !seen_targets.insert(receipt.target) {
             failures.push(HyperstoreGateFailure::TrustKernelReceiptRejected {
-                detail: format!("duplicate trust-kernel receipt for target '{}'", receipt.target),
+                detail: format!(
+                    "duplicate trust-kernel receipt for target '{}'",
+                    receipt.target
+                ),
             });
             continue;
         }
@@ -879,6 +920,288 @@ fn validate_trust_kernel_receipts(
     verified_targets.into_iter().collect()
 }
 
+/// Packaging boundary metadata proving how a `#![no_std]` `mantle-store-contract`
+/// trust-kernel receipt was consumed as either a Noble `.npkg` or a
+/// `spacewasm-molten-abi-bundle` / Lattice WASM Operation Pack.
+// r[impl derive.w7.nostd_kernel]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "boundary", rename_all = "snake_case")]
+pub enum TrustKernelPackagingBoundary {
+    NobleNpkg {
+        /// Locked `b3:<64 hex>` `.npkg` reference.
+        pinned_npkg_ref: String,
+        /// Canonical 64-hex BLAKE3 digest of `noble-pinned-spec-manifest/v2`.
+        spec_manifest_v2_digest: String,
+        /// Canonical 64-hex BLAKE3 digest of LMS/HSS signature binding.
+        lms_hss_signature_digest: String,
+    },
+    SpaceWasmPack {
+        /// Locked `b3:<64 hex>` WASM Operation-Pack reference.
+        pinned_wasm_pack_ref: String,
+        /// Must equal [`SPACEWASM_MOLTEN_ABI_BUNDLE`] or `lattice:operation-pack/operation@1.0.0`.
+        abi_bundle_interface: String,
+        /// Host imports declared by the WASM pack; MUST be empty.
+        declared_host_imports: Vec<String>,
+        /// Zero-syscall execution sandbox enforced.
+        zero_syscall_enforced: bool,
+    },
+}
+
+/// Full `#![no_std]` trust-kernel consumption attestation binding a
+/// [`HyperstoreTrustKernelReceipt`] to its packaging boundary and crate closure.
+// r[impl derive.w7.nostd_kernel]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustKernelConsumptionBundle {
+    pub receipt: HyperstoreTrustKernelReceipt,
+    pub boundary: TrustKernelPackagingBoundary,
+    pub no_std_verified: bool,
+    pub ambient_inputs_rejected: bool,
+    pub trust_kernel_source_digest_blake3: String,
+    pub included_crates: Vec<String>,
+}
+
+/// Verified dual-boundary (`NobleNpkg` + `SpaceWasmPack`) `#![no_std]`
+/// trust-kernel consumption verdict.
+// r[impl derive.w7.nostd_kernel]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustKernelConsumptionVerdict {
+    pub schema: String,
+    pub verified: bool,
+    pub drv_id: String,
+    pub tree_id: String,
+    pub trust_kernel_source_digest_blake3: String,
+    pub verified_targets: Vec<HyperstoreTrustKernelTarget>,
+    pub consumption_digest_blake3: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<HyperstoreGateFailure>,
+}
+
+/// Verify fail-closed that Kiln and Lattice consume the pinned `#![no_std]`
+/// `mantle-store-contract` + `crunch-delta-core` + `crunch-rust-cache-core`
+/// trust kernel across BOTH Noble `.npkg` and SpaceWasm / Lattice WASM Operation
+/// Pack boundaries while rejecting unpinned ambient inputs.
+// r[impl derive.w7.nostd_kernel]
+#[must_use]
+pub fn verify_nostd_trust_kernel_consumption(
+    expected_drv_id: &str,
+    expected_tree_id: &str,
+    expected_quorum_receipt_digest: &str,
+    bundles: &[TrustKernelConsumptionBundle],
+) -> TrustKernelConsumptionVerdict {
+    let mut failures = Vec::new();
+    if bundles.len() > MAX_TRUST_KERNEL_RECEIPTS {
+        failures.push(HyperstoreGateFailure::TrustKernelReceiptRejected {
+            detail: format!(
+                "bundle count {} exceeds bound {MAX_TRUST_KERNEL_RECEIPTS}",
+                bundles.len()
+            ),
+        });
+    }
+
+    let raw_receipts: Vec<HyperstoreTrustKernelReceipt> =
+        bundles.iter().map(|b| b.receipt.clone()).collect();
+    let required_targets = [
+        HyperstoreTrustKernelTarget::NobleNpkg,
+        HyperstoreTrustKernelTarget::SpaceWasmPack,
+    ];
+    let receipt_verified_targets = validate_trust_kernel_receipts(
+        &required_targets,
+        expected_drv_id,
+        Some(expected_tree_id),
+        Some(expected_quorum_receipt_digest),
+        &raw_receipts,
+        &mut failures,
+    );
+    let receipt_verified_set: BTreeSet<HyperstoreTrustKernelTarget> =
+        receipt_verified_targets.into_iter().collect();
+
+    let mut source_digests = BTreeSet::<String>::new();
+    let mut fully_verified_targets = BTreeSet::<HyperstoreTrustKernelTarget>::new();
+
+    for bundle in bundles {
+        let target = bundle.receipt.target;
+        let mut ok = receipt_verified_set.contains(&target);
+
+        if !bundle.no_std_verified {
+            ok = false;
+            failures.push(HyperstoreGateFailure::TrustKernelReceiptRejected {
+                detail: format!("target '{target}': no_std_verified must be true"),
+            });
+        }
+        if !bundle.ambient_inputs_rejected {
+            ok = false;
+            failures.push(HyperstoreGateFailure::TrustKernelReceiptRejected {
+                detail: format!("target '{target}': ambient_inputs_rejected must be true"),
+            });
+        }
+        if !is_canonical_blake3_hex(&bundle.trust_kernel_source_digest_blake3) {
+            ok = false;
+            failures.push(HyperstoreGateFailure::TrustKernelReceiptRejected {
+                detail: format!("target '{target}': invalid trust_kernel_source_digest_blake3"),
+            });
+        } else {
+            source_digests.insert(bundle.trust_kernel_source_digest_blake3.clone());
+        }
+
+        let crate_set: BTreeSet<&str> = bundle.included_crates.iter().map(String::as_str).collect();
+        for &required_crate in REQUIRED_NOSTD_TRUST_KERNEL_CRATES {
+            if !crate_set.contains(required_crate) {
+                ok = false;
+                failures.push(HyperstoreGateFailure::TrustKernelReceiptRejected {
+                    detail: format!(
+                        "target '{target}': missing required #![no_std] crate '{required_crate}'"
+                    ),
+                });
+            }
+        }
+
+        match (&bundle.boundary, target) {
+            (
+                TrustKernelPackagingBoundary::NobleNpkg {
+                    pinned_npkg_ref,
+                    spec_manifest_v2_digest,
+                    lms_hss_signature_digest,
+                },
+                HyperstoreTrustKernelTarget::NobleNpkg,
+            ) => {
+                if !crate::wasm_pack_commit::is_locked_b3_ref(pinned_npkg_ref) {
+                    ok = false;
+                    failures.push(HyperstoreGateFailure::TrustKernelReceiptRejected {
+                        detail: format!(
+                            "noble-npkg boundary ref '{pinned_npkg_ref}' must be locked b3:<64 hex>"
+                        ),
+                    });
+                } else if pinned_npkg_ref
+                    .strip_prefix("b3:")
+                    .is_some_and(|hex| hex != bundle.receipt.artifact_package_digest_blake3)
+                {
+                    ok = false;
+                    failures.push(HyperstoreGateFailure::TrustKernelReceiptRejected {
+                        detail: "noble-npkg pinned_npkg_ref disagrees with receipt artifact_package_digest_blake3".to_owned(),
+                    });
+                }
+                if !is_canonical_blake3_hex(spec_manifest_v2_digest) {
+                    ok = false;
+                    failures.push(HyperstoreGateFailure::TrustKernelReceiptRejected {
+                        detail:
+                            "noble-npkg spec_manifest_v2_digest must be canonical 64-hex BLAKE3"
+                                .to_owned(),
+                    });
+                }
+                if !is_canonical_blake3_hex(lms_hss_signature_digest) {
+                    ok = false;
+                    failures.push(HyperstoreGateFailure::TrustKernelReceiptRejected {
+                        detail:
+                            "noble-npkg lms_hss_signature_digest must be canonical 64-hex BLAKE3"
+                                .to_owned(),
+                    });
+                }
+            }
+            (
+                TrustKernelPackagingBoundary::SpaceWasmPack {
+                    pinned_wasm_pack_ref,
+                    abi_bundle_interface,
+                    declared_host_imports,
+                    zero_syscall_enforced,
+                },
+                HyperstoreTrustKernelTarget::SpaceWasmPack,
+            ) => {
+                if !crate::wasm_pack_commit::is_locked_b3_ref(pinned_wasm_pack_ref) {
+                    ok = false;
+                    failures.push(HyperstoreGateFailure::TrustKernelReceiptRejected {
+                        detail: format!(
+                            "spacewasm-pack boundary ref '{pinned_wasm_pack_ref}' must be locked b3:<64 hex>"
+                        ),
+                    });
+                } else if pinned_wasm_pack_ref
+                    .strip_prefix("b3:")
+                    .is_some_and(|hex| hex != bundle.receipt.artifact_package_digest_blake3)
+                {
+                    ok = false;
+                    failures.push(HyperstoreGateFailure::TrustKernelReceiptRejected {
+                        detail: "spacewasm-pack pinned_wasm_pack_ref disagrees with receipt artifact_package_digest_blake3".to_owned(),
+                    });
+                }
+                if abi_bundle_interface != SPACEWASM_MOLTEN_ABI_BUNDLE
+                    && abi_bundle_interface
+                        != crate::wasm_pack_commit::WASM_PACK_OPERATION_INTERFACE
+                {
+                    ok = false;
+                    failures.push(HyperstoreGateFailure::TrustKernelReceiptRejected {
+                        detail: format!(
+                            "spacewasm-pack abi_bundle_interface '{abi_bundle_interface}' unsupported"
+                        ),
+                    });
+                }
+                if !declared_host_imports.is_empty() {
+                    ok = false;
+                    failures.push(HyperstoreGateFailure::TrustKernelReceiptRejected {
+                        detail: format!(
+                            "spacewasm-pack forbids ambient host imports: {}",
+                            declared_host_imports.join(", ")
+                        ),
+                    });
+                }
+                if !zero_syscall_enforced {
+                    ok = false;
+                    failures.push(HyperstoreGateFailure::TrustKernelReceiptRejected {
+                        detail: "spacewasm-pack must enforce zero_syscall_enforced=true".to_owned(),
+                    });
+                }
+            }
+            _ => {
+                ok = false;
+                failures.push(HyperstoreGateFailure::TrustKernelReceiptRejected {
+                    detail: format!("boundary kind does not match receipt target '{target}'"),
+                });
+            }
+        }
+
+        if ok {
+            fully_verified_targets.insert(target);
+        }
+    }
+
+    if source_digests.len() > 1 {
+        failures.push(HyperstoreGateFailure::TrustKernelReceiptRejected {
+            detail:
+                "Noble .npkg and SpaceWasm bundles disagree on trust_kernel_source_digest_blake3"
+                    .to_owned(),
+        });
+    }
+
+    let source_digest = source_digests.into_iter().next().unwrap_or_default();
+    let verified_targets: Vec<HyperstoreTrustKernelTarget> =
+        fully_verified_targets.into_iter().collect();
+    let verified = failures.is_empty()
+        && verified_targets.contains(&HyperstoreTrustKernelTarget::NobleNpkg)
+        && verified_targets.contains(&HyperstoreTrustKernelTarget::SpaceWasmPack);
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(TRUST_KERNEL_CONSUMPTION_SCHEMA.as_bytes());
+    hasher.update(&[FIELD_SEPARATOR, u8::from(verified)]);
+    hash_str(&mut hasher, b"drv_id", expected_drv_id);
+    hash_str(&mut hasher, b"tree_id", expected_tree_id);
+    hash_str(&mut hasher, b"source_digest", &source_digest);
+    for target in &verified_targets {
+        hash_str(&mut hasher, b"target", target.as_str());
+    }
+    let consumption_digest_blake3 = hasher.finalize().to_hex().to_string();
+
+    TrustKernelConsumptionVerdict {
+        schema: TRUST_KERNEL_CONSUMPTION_SCHEMA.to_owned(),
+        verified,
+        drv_id: expected_drv_id.to_owned(),
+        tree_id: expected_tree_id.to_owned(),
+        trust_kernel_source_digest_blake3: source_digest,
+        verified_targets,
+        consumption_digest_blake3,
+        failures,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_gate_digest(
     admitted: bool,
@@ -899,7 +1222,10 @@ fn compute_gate_digest(
     hash_str(&mut hasher, b"drv_id", drv_id);
     hash_opt_str(&mut hasher, b"agreed_tree_id", agreed_tree_id);
     hash_opt_str(&mut hasher, b"agreed_receipt_digest", agreed_receipt_digest);
-    hasher.update(&[u8::from(rmeta_local_hit), u8::from(cross_arch_canonical_parity)]);
+    hasher.update(&[
+        u8::from(rmeta_local_hit),
+        u8::from(cross_arch_canonical_parity),
+    ]);
     let target_len = u64::try_from(verified_targets.len()).unwrap_or(u64::MAX);
     hasher.update(&target_len.to_le_bytes());
     for target in verified_targets {
@@ -965,9 +1291,21 @@ mod tests {
     }
 
     fn fleet_policy_and_keys() -> FleetFixture {
-        let desktop = ("britton-desktop", "key-desktop", SigningKey::from_bytes(&[0x11_u8; 32]));
-        let aspen3 = ("aspen3", "key-aspen3", SigningKey::from_bytes(&[0x22_u8; 32]));
-        let macpro = ("britton-mac-pro", "key-macpro", SigningKey::from_bytes(&[0x33_u8; 32]));
+        let desktop = (
+            "britton-desktop",
+            "key-desktop",
+            SigningKey::from_bytes(&[0x11_u8; 32]),
+        );
+        let aspen3 = (
+            "aspen3",
+            "key-aspen3",
+            SigningKey::from_bytes(&[0x22_u8; 32]),
+        );
+        let macpro = (
+            "britton-mac-pro",
+            "key-macpro",
+            SigningKey::from_bytes(&[0x33_u8; 32]),
+        );
 
         let trusted_builders = vec![
             MantleTrustedBuilder {
@@ -1035,10 +1373,22 @@ mod tests {
         let tree_id = hex64('b');
         let abi_digest = hex64('c');
 
-        let att_x86 = sign_att(&fixture.desktop, &drv_id, &tree_id, &abi_digest, "x86_64-linux")
-            .map_err(|err| err.to_string())?;
-        let att_arm = sign_att(&fixture.macpro, &drv_id, &tree_id, &abi_digest, "aarch64-linux")
-            .map_err(|err| err.to_string())?;
+        let att_x86 = sign_att(
+            &fixture.desktop,
+            &drv_id,
+            &tree_id,
+            &abi_digest,
+            "x86_64-linux",
+        )
+        .map_err(|err| err.to_string())?;
+        let att_arm = sign_att(
+            &fixture.macpro,
+            &drv_id,
+            &tree_id,
+            &abi_digest,
+            "aarch64-linux",
+        )
+        .map_err(|err| err.to_string())?;
 
         let (_, receipt_opt) = evaluate_mantle_quorum_attestations(
             &fixture.policy.quorum_policy,
@@ -1142,7 +1492,11 @@ mod tests {
             },
         );
 
-        assert!(decision.admitted, "unexpected failures: {:?}", decision.failures);
+        assert!(
+            decision.admitted,
+            "unexpected failures: {:?}",
+            decision.failures
+        );
         assert_eq!(decision.quorum_status, HYPERSTORE_QUORUM_STATUS_ATTESTED);
         assert_eq!(decision.agreed_tree_id.as_deref(), Some(tree_id.as_str()));
         assert!(decision.rmeta_local_hit);
@@ -1159,17 +1513,30 @@ mod tests {
     }
 
     #[test]
-    fn fails_closed_with_repro_diff_on_builder_divergence_and_rejects_bad_gates() -> Result<(), String> {
+    fn fails_closed_with_repro_diff_on_builder_divergence_and_rejects_bad_gates()
+    -> Result<(), String> {
         let fixture = fleet_policy_and_keys();
         let drv_id = hex64('a');
         let tree_a = hex64('b');
         let tree_b = hex64('7');
         let abi_digest = hex64('c');
 
-        let att_x86 = sign_att(&fixture.desktop, &drv_id, &tree_a, &abi_digest, "x86_64-linux")
-            .map_err(|err| err.to_string())?;
-        let att_aspen = sign_att(&fixture.aspen3, &drv_id, &tree_b, &abi_digest, "x86_64-linux")
-            .map_err(|err| err.to_string())?;
+        let att_x86 = sign_att(
+            &fixture.desktop,
+            &drv_id,
+            &tree_a,
+            &abi_digest,
+            "x86_64-linux",
+        )
+        .map_err(|err| err.to_string())?;
+        let att_aspen = sign_att(
+            &fixture.aspen3,
+            &drv_id,
+            &tree_b,
+            &abi_digest,
+            "x86_64-linux",
+        )
+        .map_err(|err| err.to_string())?;
 
         let decision = evaluate_hyperstore_promotion_gate(
             &fixture.policy,
@@ -1197,18 +1564,158 @@ mod tests {
         assert_eq!(diag.primary_category, "path-leak");
         assert_eq!(diag.detected_ambient_paths, vec!["/home/"]);
         assert!(diag.first_diff_offset.is_some());
-        assert!(decision
-            .failures
-            .iter()
-            .any(|f| matches!(f, HyperstoreGateFailure::MissingPerturbGateEvidence)));
-        assert!(decision
-            .failures
-            .iter()
-            .any(|f| matches!(f, HyperstoreGateFailure::MissingQuicDeltaSyncEvidence)));
-        assert!(decision
-            .failures
-            .iter()
-            .any(|f| matches!(f, HyperstoreGateFailure::MissingRequiredTrustKernelTarget { .. })));
+        assert!(
+            decision
+                .failures
+                .iter()
+                .any(|f| matches!(f, HyperstoreGateFailure::MissingPerturbGateEvidence))
+        );
+        assert!(
+            decision
+                .failures
+                .iter()
+                .any(|f| matches!(f, HyperstoreGateFailure::MissingQuicDeltaSyncEvidence))
+        );
+        assert!(decision.failures.iter().any(|f| matches!(
+            f,
+            HyperstoreGateFailure::MissingRequiredTrustKernelTarget { .. }
+        )));
         Ok(())
+    }
+
+    // r[verify derive.w7.nostd_kernel]
+    #[test]
+    fn verifies_dual_boundary_nostd_trust_kernel_and_rejects_ambient_or_mismatched_bundles() {
+        let drv_id = hex64('a');
+        let tree_id = hex64('b');
+        let quorum_digest = hex64('c');
+        let source_digest = hex64('d');
+        let npkg_digest = hex64('1');
+        let wasm_digest = hex64('2');
+
+        let noble_bundle = TrustKernelConsumptionBundle {
+            receipt: HyperstoreTrustKernelReceipt {
+                schema: HYPERSTORE_TRUST_KERNEL_SCHEMA.to_owned(),
+                target: HyperstoreTrustKernelTarget::NobleNpkg,
+                zero_posix: true,
+                drv_id: drv_id.clone(),
+                tree_id: tree_id.clone(),
+                quorum_status: HYPERSTORE_QUORUM_STATUS_ATTESTED.to_owned(),
+                quorum_receipt_digest_blake3: quorum_digest.clone(),
+                delta_alpn: HYPERSTORE_DELTA_ALPN.to_owned(),
+                artifact_package_digest_blake3: npkg_digest.clone(),
+            },
+            boundary: TrustKernelPackagingBoundary::NobleNpkg {
+                pinned_npkg_ref: format!("b3:{npkg_digest}"),
+                spec_manifest_v2_digest: hex64('3'),
+                lms_hss_signature_digest: hex64('4'),
+            },
+            no_std_verified: true,
+            ambient_inputs_rejected: true,
+            trust_kernel_source_digest_blake3: source_digest.clone(),
+            included_crates: REQUIRED_NOSTD_TRUST_KERNEL_CRATES
+                .iter()
+                .map(|c| (*c).to_owned())
+                .collect(),
+        };
+
+        let spacewasm_bundle = TrustKernelConsumptionBundle {
+            receipt: HyperstoreTrustKernelReceipt {
+                schema: HYPERSTORE_TRUST_KERNEL_SCHEMA.to_owned(),
+                target: HyperstoreTrustKernelTarget::SpaceWasmPack,
+                zero_posix: true,
+                drv_id: drv_id.clone(),
+                tree_id: tree_id.clone(),
+                quorum_status: HYPERSTORE_QUORUM_STATUS_ATTESTED.to_owned(),
+                quorum_receipt_digest_blake3: quorum_digest.clone(),
+                delta_alpn: HYPERSTORE_DELTA_ALPN.to_owned(),
+                artifact_package_digest_blake3: wasm_digest.clone(),
+            },
+            boundary: TrustKernelPackagingBoundary::SpaceWasmPack {
+                pinned_wasm_pack_ref: format!("b3:{wasm_digest}"),
+                abi_bundle_interface: SPACEWASM_MOLTEN_ABI_BUNDLE.to_owned(),
+                declared_host_imports: Vec::new(),
+                zero_syscall_enforced: true,
+            },
+            no_std_verified: true,
+            ambient_inputs_rejected: true,
+            trust_kernel_source_digest_blake3: source_digest,
+            included_crates: REQUIRED_NOSTD_TRUST_KERNEL_CRATES
+                .iter()
+                .map(|c| (*c).to_owned())
+                .collect(),
+        };
+
+        let ok = verify_nostd_trust_kernel_consumption(
+            &drv_id,
+            &tree_id,
+            &quorum_digest,
+            &[noble_bundle.clone(), spacewasm_bundle.clone()],
+        );
+        assert!(ok.verified, "unexpected failures: {:?}", ok.failures);
+        assert_eq!(
+            ok.verified_targets,
+            vec![
+                HyperstoreTrustKernelTarget::NobleNpkg,
+                HyperstoreTrustKernelTarget::SpaceWasmPack,
+            ]
+        );
+        assert!(is_canonical_blake3_hex(&ok.consumption_digest_blake3));
+
+        // Negative 1: ambient/unpinned WASM pack ref + host import fails closed.
+        let mut ambient_wasm = spacewasm_bundle.clone();
+        ambient_wasm.boundary = TrustKernelPackagingBoundary::SpaceWasmPack {
+            pinned_wasm_pack_ref: "/usr/local/bin/mantle-kernel.wasm".to_owned(),
+            abi_bundle_interface: SPACEWASM_MOLTEN_ABI_BUNDLE.to_owned(),
+            declared_host_imports: vec!["wasi:io/streams@0.2.0".to_owned()],
+            zero_syscall_enforced: true,
+        };
+        let bad_ambient = verify_nostd_trust_kernel_consumption(
+            &drv_id,
+            &tree_id,
+            &quorum_digest,
+            &[noble_bundle.clone(), ambient_wasm],
+        );
+        assert!(!bad_ambient.verified);
+        assert!(bad_ambient.failures.len() >= 2);
+
+        // Negative 2: missing required #![no_std] crate (`mantle-store-contract`) fails closed.
+        let mut missing_crate = noble_bundle.clone();
+        missing_crate
+            .included_crates
+            .retain(|c| c != "mantle-store-contract");
+        let bad_crate = verify_nostd_trust_kernel_consumption(
+            &drv_id,
+            &tree_id,
+            &quorum_digest,
+            &[missing_crate, spacewasm_bundle.clone()],
+        );
+        assert!(!bad_crate.verified);
+
+        // Negative 3: Noble .npkg and SpaceWasm pack built from different source digests fails closed.
+        let mut diverged_source = spacewasm_bundle;
+        diverged_source.trust_kernel_source_digest_blake3 = hex64('9');
+        let bad_source = verify_nostd_trust_kernel_consumption(
+            &drv_id,
+            &tree_id,
+            &quorum_digest,
+            &[noble_bundle.clone(), diverged_source],
+        );
+        assert!(!bad_source.verified);
+
+        // Negative 4: missing SpaceWasm target fails closed.
+        let missing_target = verify_nostd_trust_kernel_consumption(
+            &drv_id,
+            &tree_id,
+            &quorum_digest,
+            &[noble_bundle],
+        );
+        assert!(!missing_target.verified);
+        assert!(missing_target.failures.iter().any(|f| matches!(
+            f,
+            HyperstoreGateFailure::MissingRequiredTrustKernelTarget {
+                target: HyperstoreTrustKernelTarget::SpaceWasmPack
+            }
+        )));
     }
 }

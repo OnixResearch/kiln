@@ -8,7 +8,11 @@ Replace shell-script commit recipes and coarse wave barriers with import-free WA
 
 ### Requirement: Deterministic recipes execute as locked WASM Operation Packs across architectures
 
-r[derive.w4.wasm_commits] r[derive.w4.wasm_egglog_pijul] `kiln-adapter-lattice` MUST execute locked `lattice:operation-pack/operation@1.0.0` WASM commits (including `onix_egglog` and Pijul residual packs) with zero host imports and identical BLAKE3 `tree_id` outputs across `x86_64-linux` and `aarch64-linux`.
+r[derive.w4.wasm_commits] `kiln-adapter-lattice` MUST execute locked `lattice:operation-pack/operation@1.0.0` WASM commits (`b3:<64 hex>`) with zero host imports and identical BLAKE3 `tree_id` outputs across `x86_64-linux` and `aarch64-linux`.
+
+### Requirement: Egglog rewrites and Pijul residuals package as import-free WASM Operation Packs
+
+r[derive.w4.wasm_egglog_pijul] `onix_egglog` rewrite execution and Pijul residual application MUST execute as locked import-free `b3:<64 hex>` WASM Operation Packs with deterministic cross-architecture replay parity.
 
 ### Requirement: Fleet-wide Iroh-CAS Memoizer applies early cutoff and barrier-free ready-frontier dispatch
 

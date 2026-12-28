@@ -66,6 +66,15 @@ pub enum CairnGovernanceError {
     AmbientHostImportForbidden {
         import_name: String,
     },
+    PackBytesDigestMismatch {
+        expected: String,
+        actual: String,
+    },
+    RepoPinMismatch {
+        repo_id: String,
+        expected_pack_ref: String,
+        actual_pack_ref: String,
+    },
     InvalidDigest {
         field: &'static str,
     },
@@ -115,6 +124,18 @@ impl fmt::Display for CairnGovernanceError {
             Self::AmbientHostImportForbidden { import_name } => write!(
                 f,
                 "ambient host import '{import_name}' is forbidden in pinned WASM Cairn packs"
+            ),
+            Self::PackBytesDigestMismatch { expected, actual } => write!(
+                f,
+                "WASM Cairn pack bytes digest '{actual}' does not match pinned ref '{expected}'"
+            ),
+            Self::RepoPinMismatch {
+                repo_id,
+                expected_pack_ref,
+                actual_pack_ref,
+            } => write!(
+                f,
+                "repo '{repo_id}' pins WASM Cairn pack '{expected_pack_ref}', rejecting '{actual_pack_ref}'"
             ),
             Self::InvalidDigest { field } => {
                 write!(
@@ -209,6 +230,110 @@ impl PinnedWasmCairnPackSpec {
         }
         Ok(())
     }
+
+    /// Verify raw WASM Cairn Operation-Pack bytes against this spec's locked
+    /// `b3:<64 hex>` digest fail-closed.
+    // r[impl derive.w5.wasm_cairn_sync]
+    pub fn verify_pack_bytes(&self, wasm_bytes: &[u8]) -> Result<String, CairnGovernanceError> {
+        self.validate()?;
+        let actual = format!("{LOCKED_B3_PREFIX}{}", blake3::hash(wasm_bytes).to_hex());
+        if actual != self.pack_ref {
+            return Err(CairnGovernanceError::PackBytesDigestMismatch {
+                expected: self.pack_ref.clone(),
+                actual,
+            });
+        }
+        Ok(actual)
+    }
+}
+
+/// Repository lock entry pinning the exact `b3:<64 hex>` WASM Cairn Operation
+/// Pack authorized for a repository (`kiln#111`).
+// r[impl derive.w5.wasm_cairn_sync]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepoPinnedWasmCairnLock {
+    pub repo_id: String,
+    pub pinned_pack_ref: String,
+    pub lock_tree_id: String,
+}
+
+/// Verify a candidate [`PinnedWasmCairnPackSpec`] and its raw WASM module bytes
+/// against the repository's [`RepoPinnedWasmCairnLock`] fail-closed.
+// r[impl derive.w5.wasm_cairn_sync]
+pub fn resolve_repo_pinned_wasm_cairn_pack(
+    lock: &RepoPinnedWasmCairnLock,
+    spec: &PinnedWasmCairnPackSpec,
+    wasm_bytes: &[u8],
+) -> Result<String, CairnGovernanceError> {
+    validate_id(&lock.repo_id, "repo_lock.repo_id")?;
+    if !is_locked_b3_cairn_pack(&lock.pinned_pack_ref) {
+        return Err(CairnGovernanceError::AmbientOrUnlockedCairnPack {
+            pack_ref: lock.pinned_pack_ref.clone(),
+        });
+    }
+    if !kiln_types::is_hex64(&lock.lock_tree_id) {
+        return Err(CairnGovernanceError::InvalidDigest {
+            field: "repo_lock.lock_tree_id",
+        });
+    }
+    spec.validate()?;
+    if spec.repo_id != lock.repo_id || spec.pack_ref != lock.pinned_pack_ref {
+        return Err(CairnGovernanceError::RepoPinMismatch {
+            repo_id: lock.repo_id.clone(),
+            expected_pack_ref: lock.pinned_pack_ref.clone(),
+            actual_pack_ref: spec.pack_ref.clone(),
+        });
+    }
+    spec.verify_pack_bytes(wasm_bytes)
+}
+
+/// Early-cutoff verdict for a commutative floating-tip `cairn sync` derivation.
+// r[impl derive.w5.wasm_cairn_sync]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "disposition", rename_all = "snake_case")]
+pub enum FloatingSyncCutoffVerdict {
+    /// Derived `.cairn/specs/` digest matches `prior_specs_digest`; early cutoff skips rewrite.
+    EarlyCutoffReused {
+        wasm_cairn_pack_ref: String,
+        specs_digest: String,
+    },
+    /// Derived `.cairn/specs/` digest changed; emit updated floating tip.
+    UpdatedTip {
+        wasm_cairn_pack_ref: String,
+        prior_specs_digest: Option<String>,
+        next_specs_digest: String,
+    },
+}
+
+/// Evaluate a commutative floating-tip `cairn sync` derivation behind a pinned
+/// `b3:<64 hex>` WASM Cairn Operation Pack with BLAKE3 early-cutoff detection.
+// r[impl derive.w5.wasm_cairn_sync]
+pub fn evaluate_floating_cairn_sync_with_cutoff(
+    pack: &PinnedWasmCairnPackSpec,
+    derivation: &FloatingSyncDerivation,
+    prior_specs_digest: Option<&str>,
+) -> Result<FloatingSyncCutoffVerdict, CairnGovernanceError> {
+    pack.validate()?;
+    validate_sync_derivation(pack, derivation)?;
+    if let Some(prior) = prior_specs_digest {
+        if !kiln_types::is_hex64(prior) {
+            return Err(CairnGovernanceError::InvalidDigest {
+                field: "floating_sync.prior_specs_digest",
+            });
+        }
+        if prior == derivation.derived_specs_digest {
+            return Ok(FloatingSyncCutoffVerdict::EarlyCutoffReused {
+                wasm_cairn_pack_ref: pack.pack_ref.clone(),
+                specs_digest: derivation.derived_specs_digest.clone(),
+            });
+        }
+    }
+    Ok(FloatingSyncCutoffVerdict::UpdatedTip {
+        wasm_cairn_pack_ref: pack.pack_ref.clone(),
+        prior_specs_digest: prior_specs_digest.map(str::to_owned),
+        next_specs_digest: derivation.derived_specs_digest.clone(),
+    })
 }
 
 /// Validates a pinned WASM Cairn pack specification fail-closed.
@@ -612,6 +737,110 @@ mod tests {
         assert!(matches!(
             verdict,
             Ok(ReplayEvidenceTransferVerdict::Transferred { .. })
+        ));
+    }
+
+    // r[verify derive.w5.wasm_cairn_sync]
+    #[test]
+    fn enforces_repo_pinned_wasm_cairn_bytes_early_cutoff_and_detects_non_commutativity() {
+        let wasm_bytes = b"\0asm\x01\x00\x00\x00pinned-cairn-wasm-pack";
+        let pinned_ref = format!("{LOCKED_B3_PREFIX}{}", blake3::hash(wasm_bytes).to_hex());
+        let mut pack = valid_pack();
+        pack.pack_ref = pinned_ref.clone();
+
+        let lock = RepoPinnedWasmCairnLock {
+            repo_id: "OnixResearch/kiln".to_owned(),
+            pinned_pack_ref: pinned_ref.clone(),
+            lock_tree_id: hex64('a'),
+        };
+        assert_eq!(
+            resolve_repo_pinned_wasm_cairn_pack(&lock, &pack, wasm_bytes),
+            Ok(pinned_ref.clone())
+        );
+
+        // 1-byte tamper of WASM module bytes fails closed.
+        assert!(matches!(
+            resolve_repo_pinned_wasm_cairn_pack(
+                &lock,
+                &pack,
+                b"\0asm\x01\x00\x00\x00tampered-cairn-wasm-pack"
+            ),
+            Err(CairnGovernanceError::PackBytesDigestMismatch { .. })
+        ));
+
+        // Repo pin mismatch fails closed.
+        let mut wrong_pin_pack = pack.clone();
+        wrong_pin_pack.pack_ref = b3_ref('e');
+        assert!(matches!(
+            resolve_repo_pinned_wasm_cairn_pack(&lock, &wrong_pin_pack, wasm_bytes),
+            Err(CairnGovernanceError::RepoPinMismatch { .. })
+        ));
+
+        // Floating-tip early cutoff reuses identical derived specs digest.
+        let base_tree = hex64('1');
+        let frags = vec![
+            FloatingSpecFragment {
+                spec_path: ".cairn/specs/a/spec.md".to_owned(),
+                change_id: "chg-1".to_owned(),
+                content_blake3: hex64('2'),
+            },
+            FloatingSpecFragment {
+                spec_path: ".cairn/specs/b/spec.md".to_owned(),
+                change_id: "chg-2".to_owned(),
+                content_blake3: hex64('3'),
+            },
+        ];
+        let digest_a = compute_commutative_floating_specs_digest(&base_tree, &frags)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let run_a = FloatingSyncDerivation {
+            schema_version: FLOATING_SYNC_SCHEMA.to_owned(),
+            wasm_cairn_pack_ref: pinned_ref.clone(),
+            base_tree_id: base_tree.clone(),
+            applied_change_order: vec!["chg-1".to_owned(), "chg-2".to_owned()],
+            fragments: frags,
+            derived_specs_digest: digest_a.clone(),
+        };
+        assert_eq!(
+            evaluate_floating_cairn_sync_with_cutoff(&pack, &run_a, Some(&digest_a)),
+            Ok(FloatingSyncCutoffVerdict::EarlyCutoffReused {
+                wasm_cairn_pack_ref: pinned_ref.clone(),
+                specs_digest: digest_a.clone(),
+            })
+        );
+        assert!(matches!(
+            evaluate_floating_cairn_sync_with_cutoff(&pack, &run_a, Some(&hex64('9'))),
+            Ok(FloatingSyncCutoffVerdict::UpdatedTip { .. })
+        ));
+
+        // Non-commutative pack producing different fragment content under reverse order is caught!
+        let diverged_frags = vec![
+            FloatingSpecFragment {
+                spec_path: ".cairn/specs/b/spec.md".to_owned(),
+                change_id: "chg-2".to_owned(),
+                content_blake3: hex64('3'),
+            },
+            FloatingSpecFragment {
+                spec_path: ".cairn/specs/a/spec.md".to_owned(),
+                change_id: "chg-1".to_owned(),
+                content_blake3: hex64('f'),
+            },
+        ];
+        let digest_b = compute_commutative_floating_specs_digest(&base_tree, &diverged_frags)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let run_b = FloatingSyncDerivation {
+            schema_version: FLOATING_SYNC_SCHEMA.to_owned(),
+            wasm_cairn_pack_ref: pinned_ref,
+            base_tree_id: base_tree,
+            applied_change_order: vec!["chg-2".to_owned(), "chg-1".to_owned()],
+            fragments: diverged_frags,
+            derived_specs_digest: digest_b,
+        };
+        let non_comm = verify_commutative_floating_cairn_sync(&pack, &run_a, &run_b)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(!non_comm.is_commutative());
+        assert!(matches!(
+            non_comm,
+            CommutativeSyncVerdict::NonCommutativeDivergence { .. }
         ));
     }
 }

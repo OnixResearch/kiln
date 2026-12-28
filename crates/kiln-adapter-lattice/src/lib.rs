@@ -18,8 +18,8 @@ pub mod workflow_revision_slots;
 
 pub use adapter::LatticeAdapter;
 pub use coevolution_receipt::{
-    CoevolutionArmProof, CoevolutionReceiptVerdict, CoevolutionRepoKind,
-    LatticeCoevolutionReceipt, verify_coevolution_receipt,
+    CoevolutionArmProof, CoevolutionReceiptVerdict, CoevolutionRepoKind, LatticeCoevolutionReceipt,
+    verify_coevolution_receipt,
 };
 pub use implementation::{
     admit_implementation_request, dispatch_implementation_request, recover_implementation_request,
@@ -34,11 +34,13 @@ pub use profile::{
 pub use unix::UnixWorkflowExchange;
 pub use wave4_fabric::{
     AGENT_REVISION_LIFECYCLE_SCHEMA, AgentRevisionFodBinding, CairnExportedObligation,
-    CairnObligationExport, FrontierDispatchBatch, FrontierNodeKind, FrontierNodeSpec,
-    ImmutableTreeSnapshot, PinnedWasmCairnInvocation, ReInferRemediationItem,
-    ReadyFrontierDispatcher, RevocationCascadePlan, RevocationCascadeRequest, Wave4FabricError,
-    WorkflowIntentCompareVerdict, compile_cairn_obligations_to_workflow_intent,
-    compare_workflow_intents, is_locked_b3_pack_ref, plan_agent_revision_revocation_cascade,
+    CairnObligationExport, DerivedWorkflowIntentPlan, FrontierDispatchBatch, FrontierNodeKind,
+    FrontierNodeSpec, ImmutableTreeSnapshot, MemoizedFrontierDispatchBatch,
+    PinnedWasmCairnInvocation, ReInferRemediationItem, ReadyFrontierDispatcher,
+    RevocationCascadePlan, RevocationCascadeRequest, Wave4FabricError,
+    WorkflowIntentCompareVerdict, compare_derived_workflow_plans, compare_workflow_intents,
+    compile_cairn_obligations_to_workflow_intent, derive_workflow_intent_dag_plan,
+    is_locked_b3_pack_ref, plan_agent_revision_revocation_cascade,
 };
 
 #[cfg(test)]

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::workflow_intent::{
     INTENT_SCHEMA, IntentAlternative, IntentCohort, IntentCoverage, IntentObligation,
-    IntentObservationContract, WorkflowIntent,
+    IntentObservationContract, MAX_INTENT_OBLIGATIONS, WorkflowIntent,
 };
 
 /// Canonical schema version for Lattice agent-revision lifecycle FOD bindings.
@@ -29,6 +29,8 @@ pub const LOCKED_B3_PREFIX: &str = "b3:";
 pub const REVOCATION_CASCADE_PLAN_DOMAIN: &str = "kiln.lattice.revocation-cascade-plan.v1";
 /// Domain tag separating workflow-intent plan comparison digests.
 pub const WORKFLOW_INTENT_DIFF_DOMAIN: &str = "kiln.lattice.workflow-intent-diff.v1";
+/// Domain tag separating canonical compiled workflow-intent DAG plan IDs.
+pub const WORKFLOW_INTENT_PLAN_DOMAIN: &str = "kiln.lattice.workflow-intent-plan.v1";
 /// Maximum number of DAG nodes scheduled by one ready-frontier dispatcher.
 pub const MAX_FRONTIER_NODES: usize = 1024;
 /// Maximum number of FOD bindings evaluated in one revocation cascade.
@@ -80,8 +82,25 @@ pub enum Wave4FabricError {
     AmbientCairnBinaryForbidden {
         pack_ref: String,
     },
+    AmbientHostImportForbidden {
+        import_name: String,
+    },
+    PackBytesDigestMismatch {
+        expected: String,
+        actual: String,
+    },
     InvalidOperationInterface {
         actual: String,
+    },
+    CyclicDag {
+        remaining_nodes: Vec<String>,
+    },
+    DuplicateObligationId {
+        obligation_id: String,
+    },
+    UnknownObligationPrerequisite {
+        obligation_id: String,
+        prerequisite_id: String,
     },
     EmptyObligations,
 }
@@ -90,7 +109,10 @@ impl fmt::Display for Wave4FabricError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidDigest { field } => {
-                write!(f, "field '{field}' must be a canonical lowercase 64-hex BLAKE3 digest")
+                write!(
+                    f,
+                    "field '{field}' must be a canonical lowercase 64-hex BLAKE3 digest"
+                )
             }
             Self::InvalidIdentifier { field } => {
                 write!(f, "identifier '{field}' is empty, oversized, or invalid")
@@ -102,7 +124,10 @@ impl fmt::Display for Wave4FabricError {
                 write!(f, "duplicate frontier DAG node_id '{node_id}'")
             }
             Self::UnknownParentNode { node_id, parent_id } => {
-                write!(f, "frontier node '{node_id}' references unknown parent '{parent_id}'")
+                write!(
+                    f,
+                    "frontier node '{node_id}' references unknown parent '{parent_id}'"
+                )
             }
             Self::BoundExceeded {
                 collection,
@@ -110,7 +135,10 @@ impl fmt::Display for Wave4FabricError {
                 max,
             } => write!(f, "{collection} length {count} exceeds bound {max}"),
             Self::ZeroDrfWeight { commit_drv_id } => {
-                write!(f, "FOD binding '{commit_drv_id}' must declare non-zero drf_weight")
+                write!(
+                    f,
+                    "FOD binding '{commit_drv_id}' must declare non-zero drf_weight"
+                )
             }
             Self::ZeroDrfQuota { tenant } => {
                 write!(f, "DRF quota for tenant '{tenant}' must be non-zero")
@@ -119,12 +147,38 @@ impl fmt::Display for Wave4FabricError {
                 f,
                 "ambient or unlocked Cairn invocation '{pack_ref}' is forbidden; require locked b3:<64 hex> WASM pack"
             ),
+            Self::AmbientHostImportForbidden { import_name } => write!(
+                f,
+                "ambient host import '{import_name}' is forbidden in pinned WASM Cairn packs"
+            ),
+            Self::PackBytesDigestMismatch { expected, actual } => write!(
+                f,
+                "WASM Cairn pack digest '{actual}' does not match repo-pinned ref '{expected}'"
+            ),
             Self::InvalidOperationInterface { actual } => write!(
                 f,
                 "invalid operation_interface '{actual}'; expected '{WASM_CAIRN_OPERATION_INTERFACE}'"
             ),
+            Self::CyclicDag { remaining_nodes } => write!(
+                f,
+                "cyclic DAG detected across nodes: {}",
+                remaining_nodes.join(", ")
+            ),
+            Self::DuplicateObligationId { obligation_id } => {
+                write!(f, "duplicate Cairn obligation id '{obligation_id}'")
+            }
+            Self::UnknownObligationPrerequisite {
+                obligation_id,
+                prerequisite_id,
+            } => write!(
+                f,
+                "Cairn obligation '{obligation_id}' references unknown prerequisite '{prerequisite_id}'"
+            ),
             Self::EmptyObligations => {
-                write!(f, "Cairn obligation export must contain at least one obligation")
+                write!(
+                    f,
+                    "Cairn obligation export must contain at least one obligation"
+                )
             }
         }
     }
@@ -247,6 +301,18 @@ impl ReadyFrontierDispatcher {
             }
         }
 
+        // Fail closed on any cycle (including self-loops) via deterministic Kahn ordering.
+        let adj: BTreeMap<&str, Vec<&str>> = nodes
+            .iter()
+            .map(|(id, spec)| {
+                (
+                    id.as_str(),
+                    spec.parents.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        let _ = compute_topological_waves(&adj)?;
+
         Ok(Self { nodes })
     }
 
@@ -306,6 +372,72 @@ impl ReadyFrontierDispatcher {
             deferred_mutable_conflicts,
         }
     }
+
+    /// Computes the next barrier-free ready frontier while short-circuiting any
+    /// ready nodes whose outputs are already memoized in the fleet Iroh-CAS
+    /// (`memoized_node_outputs`: `node_id -> output_tree_id`), immediately
+    /// releasing their downstream [`ImmutableTreeSnapshot`] children in the same
+    /// scheduling pass.
+    // r[impl derive.w4.barrier_free_frontier]
+    // r[impl derive.w4.iroh_memo_cutoff]
+    #[must_use]
+    pub fn next_ready_frontier_with_memo(
+        &self,
+        completed_nodes: &BTreeSet<String>,
+        in_flight_nodes: &BTreeSet<String>,
+        memoized_node_outputs: &BTreeMap<String, String>,
+    ) -> MemoizedFrontierDispatchBatch {
+        let mut effective_completed = completed_nodes.clone();
+        let mut memo_skipped_node_ids = Vec::new();
+
+        loop {
+            let mut progressed = false;
+            for (node_id, spec) in &self.nodes {
+                if effective_completed.contains(node_id) || in_flight_nodes.contains(node_id) {
+                    continue;
+                }
+                let parents_done = spec
+                    .parents
+                    .iter()
+                    .all(|parent| effective_completed.contains(parent));
+                if !parents_done {
+                    continue;
+                }
+                if memoized_node_outputs
+                    .get(node_id)
+                    .is_some_and(|tree_id| kiln_types::is_hex64(tree_id))
+                {
+                    effective_completed.insert(node_id.clone());
+                    memo_skipped_node_ids.push(node_id.clone());
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+
+        let batch = self.next_ready_frontier(&effective_completed, in_flight_nodes);
+        MemoizedFrontierDispatchBatch {
+            memo_skipped_node_ids,
+            dispatchable_node_ids: batch.dispatchable_node_ids,
+            deferred_mutable_conflicts: batch.deferred_mutable_conflicts,
+        }
+    }
+}
+
+/// Ready-frontier batch accounting for Iroh-CAS memoized early-cutoff skips.
+// r[impl derive.w4.barrier_free_frontier]
+// r[impl derive.w4.iroh_memo_cutoff]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoizedFrontierDispatchBatch {
+    /// Ready nodes satisfied directly from the fleet Iroh-CAS memoizer.
+    pub memo_skipped_node_ids: Vec<String>,
+    /// Remaining ready nodes eligible for immediate concurrent dispatch.
+    pub dispatchable_node_ids: Vec<String>,
+    /// Mutating nodes deferred only due to an active mutator on the same branch.
+    pub deferred_mutable_conflicts: Vec<String>,
 }
 
 // ===========================================================================
@@ -606,6 +738,30 @@ impl PinnedWasmCairnInvocation {
         }
         Ok(())
     }
+
+    /// Verify raw WASM Cairn Operation-Pack bytes against this repo-pinned
+    /// `b3:<64 hex>` digest and reject any ambient host imports fail-closed.
+    // r[impl derive.w5.wasm_cairn_sync]
+    pub fn verify_pinned_pack_bytes(
+        &self,
+        wasm_bytes: &[u8],
+        declared_imports: &[String],
+    ) -> Result<String, Wave4FabricError> {
+        self.validate()?;
+        if let Some(import_name) = declared_imports.first() {
+            return Err(Wave4FabricError::AmbientHostImportForbidden {
+                import_name: import_name.clone(),
+            });
+        }
+        let actual = format!("{LOCKED_B3_PREFIX}{}", blake3::hash(wasm_bytes).to_hex());
+        if actual != self.pack_ref {
+            return Err(Wave4FabricError::PackBytesDigestMismatch {
+                expected: self.pack_ref.clone(),
+                actual,
+            });
+        }
+        Ok(actual)
+    }
 }
 
 /// Typed obligation exported from a repo-pinned WASM Cairn pack for direct
@@ -648,15 +804,48 @@ pub fn compile_cairn_obligations_to_workflow_intent(
     if export.obligations.is_empty() {
         return Err(Wave4FabricError::EmptyObligations);
     }
+    if export.obligations.len() > MAX_INTENT_OBLIGATIONS {
+        return Err(Wave4FabricError::BoundExceeded {
+            collection: "cairn_export.obligations",
+            count: export.obligations.len(),
+            max: MAX_INTENT_OBLIGATIONS,
+        });
+    }
 
     let mut sorted_obs: Vec<&CairnExportedObligation> = export.obligations.iter().collect();
     sorted_obs.sort_by(|left, right| left.id.cmp(&right.id));
+
+    let mut seen_ids = BTreeSet::new();
+    for ob in &sorted_obs {
+        validate_id(&ob.id, "obligation.id")?;
+        if !seen_ids.insert(ob.id.as_str()) {
+            return Err(Wave4FabricError::DuplicateObligationId {
+                obligation_id: ob.id.clone(),
+            });
+        }
+    }
+
+    let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for ob in &sorted_obs {
+        for prereq in &ob.prerequisites {
+            if !seen_ids.contains(prereq.as_str()) {
+                return Err(Wave4FabricError::UnknownObligationPrerequisite {
+                    obligation_id: ob.id.clone(),
+                    prerequisite_id: prereq.clone(),
+                });
+            }
+        }
+        adj.insert(
+            ob.id.as_str(),
+            ob.prerequisites.iter().map(String::as_str).collect(),
+        );
+    }
+    let _ = compute_topological_waves(&adj)?;
 
     let mut intent_obligations = Vec::with_capacity(sorted_obs.len());
     let mut alt_obligation_ids = BTreeSet::new();
 
     for ob in sorted_obs {
-        validate_id(&ob.id, "obligation.id")?;
         if !kiln_types::is_hex64(&ob.obligation_identity) {
             return Err(Wave4FabricError::InvalidDigest {
                 field: "obligation.obligation_identity",
@@ -811,6 +1000,170 @@ pub fn compare_workflow_intents(
             diff_digest: digest,
         }
     }
+}
+
+/// Self-derived canonical Lattice execution DAG plan compiled directly from a
+/// pinned WASM Cairn obligation export (`lattice.workflow-intent-plan.v1`).
+// r[impl derive.w4.self_deriving_dag]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DerivedWorkflowIntentPlan {
+    pub plan_id: String,
+    pub wasm_cairn_pack_ref: String,
+    pub intent: WorkflowIntent,
+    /// Deterministic Kahn topological execution waves over obligation IDs.
+    pub topological_waves: Vec<Vec<String>>,
+}
+
+/// Compile a validated [`CairnObligationExport`] into a deterministic,
+/// permutation-invariant [`DerivedWorkflowIntentPlan`] with canonical
+/// topological execution waves and a BLAKE3 `plan_id`.
+// r[impl derive.w4.self_deriving_dag]
+pub fn derive_workflow_intent_dag_plan(
+    export: &CairnObligationExport,
+) -> Result<DerivedWorkflowIntentPlan, Wave4FabricError> {
+    let intent = compile_cairn_obligations_to_workflow_intent(export)?;
+    let adj: BTreeMap<&str, Vec<&str>> = intent
+        .obligations
+        .iter()
+        .map(|ob| {
+            (
+                ob.id.as_str(),
+                ob.prerequisites.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    let topological_waves = compute_topological_waves(&adj)?;
+
+    let mut hasher = blake3::Hasher::new();
+    kiln_ci_core::preview::update_len_prefixed_le(
+        &mut hasher,
+        WORKFLOW_INTENT_PLAN_DOMAIN.as_bytes(),
+    );
+    kiln_ci_core::preview::update_len_prefixed_le(
+        &mut hasher,
+        export.wasm_cairn.pack_ref.as_bytes(),
+    );
+    kiln_ci_core::preview::update_len_prefixed_le(
+        &mut hasher,
+        export.wasm_cairn.repo_root_tree_id.as_bytes(),
+    );
+    for wave in &topological_waves {
+        let wave_len = u64::try_from(wave.len()).unwrap_or(u64::MAX);
+        hasher.update(&wave_len.to_le_bytes());
+        for id in wave {
+            kiln_ci_core::preview::update_len_prefixed_le(&mut hasher, id.as_bytes());
+        }
+    }
+    for ob in &intent.obligations {
+        for field in [
+            ob.id.as_str(),
+            ob.obligation_identity.as_str(),
+            ob.operation_class.as_str(),
+            ob.action_identity.as_str(),
+            ob.precondition_identity.as_str(),
+        ] {
+            kiln_ci_core::preview::update_len_prefixed_le(&mut hasher, field.as_bytes());
+        }
+        for prereq in &ob.prerequisites {
+            kiln_ci_core::preview::update_len_prefixed_le(&mut hasher, prereq.as_bytes());
+        }
+        for cap in &ob.required_capabilities {
+            kiln_ci_core::preview::update_len_prefixed_le(&mut hasher, cap.as_bytes());
+        }
+    }
+    let plan_id = format!("{LOCKED_B3_PREFIX}{}", hasher.finalize().to_hex());
+
+    Ok(DerivedWorkflowIntentPlan {
+        plan_id,
+        wasm_cairn_pack_ref: export.wasm_cairn.pack_ref.clone(),
+        intent,
+        topological_waves,
+    })
+}
+
+/// Compare two [`DerivedWorkflowIntentPlan`]s so any obligation, edge, cohort,
+/// or pinned WASM Cairn pack change flags drift and blocks dispatch until owner
+/// readmission (`lattice workflow-intent compare`).
+// r[impl derive.w4.self_deriving_dag]
+#[must_use]
+pub fn compare_derived_workflow_plans(
+    baseline: &DerivedWorkflowIntentPlan,
+    proposed: &DerivedWorkflowIntentPlan,
+) -> WorkflowIntentCompareVerdict {
+    let base_verdict = compare_workflow_intents(&baseline.intent, &proposed.intent);
+    if base_verdict.requires_owner_readmission() {
+        return base_verdict;
+    }
+    if baseline.wasm_cairn_pack_ref != proposed.wasm_cairn_pack_ref
+        || baseline.plan_id != proposed.plan_id
+    {
+        return WorkflowIntentCompareVerdict::OwnerReadmissionRequired {
+            added_obligations: Vec::new(),
+            removed_obligations: Vec::new(),
+            modified_obligations: vec!["cairn.pack_or_plan_identity".to_owned()],
+            diff_digest: blake3::hash(
+                format!("{}:{}", baseline.plan_id, proposed.plan_id).as_bytes(),
+            )
+            .to_hex()
+            .to_string(),
+        };
+    }
+    base_verdict
+}
+
+fn compute_topological_waves(
+    parents_by_node: &BTreeMap<&str, Vec<&str>>,
+) -> Result<Vec<Vec<String>>, Wave4FabricError> {
+    let mut in_degree: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+
+    for (&node, parents) in parents_by_node {
+        let mut unique_parents = BTreeSet::new();
+        for &parent in parents {
+            if unique_parents.insert(parent) {
+                children.entry(parent).or_default().push(node);
+            }
+        }
+        in_degree.insert(node, unique_parents.len());
+    }
+
+    let mut waves = Vec::new();
+    let mut visited: usize = 0;
+
+    loop {
+        let ready: Vec<&str> = in_degree
+            .iter()
+            .filter_map(|(&node, &deg)| (deg == 0).then_some(node))
+            .collect();
+        if ready.is_empty() {
+            break;
+        }
+        let mut wave = Vec::with_capacity(ready.len());
+        for node in &ready {
+            in_degree.remove(node);
+            visited = visited.saturating_add(1);
+            wave.push((*node).to_owned());
+        }
+        for node in &ready {
+            if let Some(node_children) = children.get(node) {
+                for child in node_children {
+                    if let Some(deg) = in_degree.get_mut(child) {
+                        *deg = deg.saturating_sub(1);
+                    }
+                }
+            }
+        }
+        waves.push(wave);
+    }
+
+    if visited != parents_by_node.len() {
+        return Err(Wave4FabricError::CyclicDag {
+            remaining_nodes: in_degree.keys().map(|node| (*node).to_owned()).collect(),
+        });
+    }
+
+    Ok(waves)
 }
 
 fn validate_id(value: &str, field: &'static str) -> Result<(), Wave4FabricError> {
@@ -983,7 +1336,10 @@ mod tests {
             .iter()
             .map(|item| item.drf_tenant.as_str())
             .collect();
-        assert_eq!(tenants, vec!["tenant-heavy", "tenant-small", "tenant-heavy"]);
+        assert_eq!(
+            tenants,
+            vec!["tenant-heavy", "tenant-small", "tenant-heavy"]
+        );
         for item in &plan.remediation_queue {
             assert!(item.command_args.iter().any(|arg| arg == "--re-infer"));
         }
@@ -1081,5 +1437,247 @@ mod tests {
                 ..
             } if added_obligations == vec!["ob.noble_triple_kernel".to_owned()]
         ));
+    }
+
+    // r[verify derive.w4.self_deriving_dag]
+    // r[verify derive.w5.wasm_cairn_sync]
+    #[test]
+    fn self_deriving_dag_is_permutation_invariant_and_rejects_cycles_and_tampered_wasm_pack() {
+        let wasm_bytes = b"\0asm\x01\x00\x00\x00cairn-pack-v1";
+        let pinned_ref = format!("{LOCKED_B3_PREFIX}{}", blake3::hash(wasm_bytes).to_hex());
+        let wasm_cairn = PinnedWasmCairnInvocation {
+            pack_ref: pinned_ref.clone(),
+            operation_interface: WASM_CAIRN_OPERATION_INTERFACE.to_owned(),
+            repo_root_tree_id: hex64('a'),
+            args: vec!["export-obligations".to_owned()],
+            allow_ambient_path_fallback: false,
+        };
+        assert_eq!(
+            wasm_cairn.verify_pinned_pack_bytes(wasm_bytes, &[]),
+            Ok(pinned_ref)
+        );
+        // 1-byte tamper or ambient import fails closed.
+        assert!(matches!(
+            wasm_cairn.verify_pinned_pack_bytes(b"\0asm\x01\x00\x00\x00tampered", &[]),
+            Err(Wave4FabricError::PackBytesDigestMismatch { .. })
+        ));
+        assert!(matches!(
+            wasm_cairn.verify_pinned_pack_bytes(
+                wasm_bytes,
+                &["wasi:filesystem/preopens@0.2.0".to_owned()]
+            ),
+            Err(Wave4FabricError::AmbientHostImportForbidden { .. })
+        ));
+
+        let cohort = IntentCohort {
+            producer_identity: hex64('1'),
+            selection_identity: hex64('2'),
+            obligations_identity: hex64('3'),
+            profile_identity: hex64('4'),
+            context_identity: hex64('5'),
+            source_identity: hex64('6'),
+            policy_identity: hex64('7'),
+            dependency_identity: hex64('8'),
+        };
+        let ob_a = CairnExportedObligation {
+            id: "ob.a_mantle_replay".to_owned(),
+            obligation_identity: hex64('a'),
+            operation_class: "mantle.vcs.replay".to_owned(),
+            action_identity: hex64('1'),
+            prerequisites: vec![],
+            required_capabilities: BTreeSet::from(["mantle".to_owned()]),
+        };
+        let ob_b = CairnExportedObligation {
+            id: "ob.b_egglog_sat".to_owned(),
+            obligation_identity: hex64('b'),
+            operation_class: "egglog.saturate".to_owned(),
+            action_identity: hex64('2'),
+            prerequisites: vec!["ob.a_mantle_replay".to_owned()],
+            required_capabilities: BTreeSet::from(["wasm".to_owned()]),
+        };
+        let ob_c = CairnExportedObligation {
+            id: "ob.c_noble_kernel".to_owned(),
+            obligation_identity: hex64('c'),
+            operation_class: "noble.triple_kernel_check".to_owned(),
+            action_identity: hex64('3'),
+            prerequisites: vec![
+                "ob.b_egglog_sat".to_owned(),
+                "ob.a_mantle_replay".to_owned(),
+            ],
+            required_capabilities: BTreeSet::from(["noble".to_owned()]),
+        };
+
+        let export_abc = CairnObligationExport {
+            change_id: "derive-world-lattice-self-deriving".to_owned(),
+            wasm_cairn: wasm_cairn.clone(),
+            cohort: cohort.clone(),
+            implementation_identity: hex64('d'),
+            obligations: vec![ob_a.clone(), ob_b.clone(), ob_c.clone()],
+        };
+        let export_cba = CairnObligationExport {
+            change_id: "derive-world-lattice-self-deriving".to_owned(),
+            wasm_cairn: wasm_cairn.clone(),
+            cohort: cohort.clone(),
+            implementation_identity: hex64('d'),
+            obligations: vec![ob_c, ob_a.clone(), ob_b.clone()],
+        };
+
+        let plan_abc =
+            derive_workflow_intent_dag_plan(&export_abc).unwrap_or_else(|e| unreachable!("{e}"));
+        let plan_cba =
+            derive_workflow_intent_dag_plan(&export_cba).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(plan_abc, plan_cba);
+        assert_eq!(
+            plan_abc.topological_waves,
+            vec![
+                vec!["ob.a_mantle_replay".to_owned()],
+                vec!["ob.b_egglog_sat".to_owned()],
+                vec!["ob.c_noble_kernel".to_owned()],
+            ]
+        );
+        assert!(!compare_derived_workflow_plans(&plan_abc, &plan_cba).requires_owner_readmission());
+
+        // Cyclic obligations fail closed.
+        let mut cyc_a = ob_a.clone();
+        cyc_a.prerequisites.push("ob.b_egglog_sat".to_owned());
+        let cyclic_export = CairnObligationExport {
+            change_id: "cyclic-change".to_owned(),
+            wasm_cairn: wasm_cairn.clone(),
+            cohort: cohort.clone(),
+            implementation_identity: hex64('d'),
+            obligations: vec![cyc_a, ob_b],
+        };
+        assert!(matches!(
+            derive_workflow_intent_dag_plan(&cyclic_export),
+            Err(Wave4FabricError::CyclicDag { .. })
+        ));
+
+        // Unknown prerequisite fails closed.
+        let mut unknown_prereq = ob_a.clone();
+        unknown_prereq
+            .prerequisites
+            .push("ob.nonexistent".to_owned());
+        let bad_prereq_export = CairnObligationExport {
+            change_id: "unknown-prereq".to_owned(),
+            wasm_cairn: wasm_cairn.clone(),
+            cohort: cohort.clone(),
+            implementation_identity: hex64('d'),
+            obligations: vec![unknown_prereq],
+        };
+        assert!(matches!(
+            derive_workflow_intent_dag_plan(&bad_prereq_export),
+            Err(Wave4FabricError::UnknownObligationPrerequisite { .. })
+        ));
+
+        // Duplicate obligation ID fails closed.
+        let dup_export = CairnObligationExport {
+            change_id: "dup-ob".to_owned(),
+            wasm_cairn,
+            cohort,
+            implementation_identity: hex64('d'),
+            obligations: vec![ob_a.clone(), ob_a],
+        };
+        assert!(matches!(
+            derive_workflow_intent_dag_plan(&dup_export),
+            Err(Wave4FabricError::DuplicateObligationId { .. })
+        ));
+    }
+
+    // r[verify derive.w4.barrier_free_frontier]
+    // r[verify derive.w4.iroh_memo_cutoff]
+    #[test]
+    fn frontier_dispatcher_rejects_cycles_serializes_same_branch_mutators_and_memo_short_circuits()
+    {
+        // 1. Cycle in frontier DAG fails closed.
+        let snap = ImmutableTreeSnapshot::new(hex64('a')).unwrap_or_else(|e| unreachable!("{e}"));
+        let cyclic = ReadyFrontierDispatcher::new(vec![
+            FrontierNodeSpec {
+                node_id: "n1".to_owned(),
+                wave_arm: "arm_a".to_owned(),
+                parents: vec!["n2".to_owned()],
+                kind: FrontierNodeKind::ReadVerify {
+                    snapshot: snap.clone(),
+                },
+            },
+            FrontierNodeSpec {
+                node_id: "n2".to_owned(),
+                wave_arm: "arm_a".to_owned(),
+                parents: vec!["n1".to_owned()],
+                kind: FrontierNodeKind::ReadVerify {
+                    snapshot: snap.clone(),
+                },
+            },
+        ]);
+        assert!(matches!(cyclic, Err(Wave4FabricError::CyclicDag { .. })));
+
+        // 2. Invalid ImmutableTreeSnapshot fails closed.
+        assert!(matches!(
+            ImmutableTreeSnapshot::new("UPPERCASE_INVALID".to_owned()),
+            Err(Wave4FabricError::InvalidDigest { .. })
+        ));
+
+        // 3. Memoized upstream node skips directly to ImmutableTreeSnapshot children,
+        //    while two mutators on the same branch serialize cleanly.
+        let dispatcher = ReadyFrontierDispatcher::new(vec![
+            FrontierNodeSpec {
+                node_id: "upstream_memo_hit".to_owned(),
+                wave_arm: "arm_a".to_owned(),
+                parents: vec![],
+                kind: FrontierNodeKind::ReadVerify {
+                    snapshot: snap.clone(),
+                },
+            },
+            FrontierNodeSpec {
+                node_id: "child_verify_1".to_owned(),
+                wave_arm: "arm_a".to_owned(),
+                parents: vec!["upstream_memo_hit".to_owned()],
+                kind: FrontierNodeKind::ReadVerify {
+                    snapshot: snap.clone(),
+                },
+            },
+            FrontierNodeSpec {
+                node_id: "child_verify_2".to_owned(),
+                wave_arm: "arm_a".to_owned(),
+                parents: vec!["upstream_memo_hit".to_owned()],
+                kind: FrontierNodeKind::ReadVerify { snapshot: snap },
+            },
+            FrontierNodeSpec {
+                node_id: "mut_main_1".to_owned(),
+                wave_arm: "arm_b".to_owned(),
+                parents: vec![],
+                kind: FrontierNodeKind::Mutate {
+                    target_branch: "refs/heads/main".to_owned(),
+                },
+            },
+            FrontierNodeSpec {
+                node_id: "mut_main_2".to_owned(),
+                wave_arm: "arm_c".to_owned(),
+                parents: vec![],
+                kind: FrontierNodeKind::Mutate {
+                    target_branch: "refs/heads/main".to_owned(),
+                },
+            },
+        ])
+        .unwrap_or_else(|e| unreachable!("{e}"));
+
+        let memo = BTreeMap::from([("upstream_memo_hit".to_owned(), hex64('b'))]);
+        let batch =
+            dispatcher.next_ready_frontier_with_memo(&BTreeSet::new(), &BTreeSet::new(), &memo);
+        assert_eq!(
+            batch.memo_skipped_node_ids,
+            vec!["upstream_memo_hit".to_owned()]
+        );
+        assert_eq!(
+            batch.dispatchable_node_ids,
+            vec![
+                "child_verify_1".to_owned(),
+                "child_verify_2".to_owned(),
+                "mut_main_1".to_owned(),
+            ]
+        );
+        assert_eq!(
+            batch.deferred_mutable_conflicts,
+            vec!["mut_main_2".to_owned()]
+        );
     }
 }

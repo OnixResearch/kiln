@@ -198,6 +198,144 @@ pub fn admit_multiforge_with_profile(
     admit_multiforge_candidate(candidate)
 }
 
+/// Minimum distinct builders required for `VerifiedBitForBit` quorum admission.
+pub const MIN_QUORUM_BUILDERS: u8 = 2;
+
+/// `VerifiedBitForBit` multi-builder quorum proof required by the unified
+/// Wave 8 multi-forge merge-train gate (`r[derive.w8.multiforge_gate]`).
+// r[impl derive.w8.multiforge_gate]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuorumBitForBitEvidence {
+    pub verified_bit_for_bit: bool,
+    pub distinct_builders: u8,
+    pub quorum_receipt_digest: ContentId,
+}
+
+/// Complete multi-forge merge-train admission request combining candidate
+/// metadata, 4-way zero-drift checks, and `VerifiedBitForBit` quorum proof.
+// r[impl derive.w8.multiforge_gate]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnifiedMergeTrainRequest {
+    pub candidate: MultiForgeCandidate,
+    pub quorum: QuorumBitForBitEvidence,
+}
+
+/// Structured CDEvents emission hint emitted on BOTH admission and fail-closed
+/// rejection (never containing raw secret text).
+// r[impl derive.w8.multiforge_gate]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event_kind", rename_all = "snake_case")]
+pub enum MultiForgeCdEventHint {
+    MergeTrainAdmitted {
+        forge: SourceForge,
+        subject_detail: String,
+    },
+    MergeTrainRejected {
+        forge: SourceForge,
+        failure_code: String,
+        subject_detail: String,
+    },
+}
+
+/// Result of evaluating the unified Wave 8 multi-forge merge-train gate across
+/// GitHub, Radicle COBs, Tangled, and Patchgate.
+// r[impl derive.w8.multiforge_gate]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnifiedMergeTrainDecision {
+    pub admitted: bool,
+    pub trunk_mutated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<FactoryGateReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quorum_receipt_digest: Option<ContentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_code: Option<String>,
+    pub cdevents_hint: MultiForgeCdEventHint,
+}
+
+/// Evaluate the unified multi-forge merge-train gate fail-closed:
+/// 1. `secret-screen` across candidate fields (never echoing secrets).
+/// 2. 4-way zero-drift (`vein` + `octet` + `kamacite` + `cairn`).
+/// 3. `VerifiedBitForBit` quorum (`distinct_builders >= 2` + canonical digest).
+/// 4. Always returns a structured [`MultiForgeCdEventHint`] so failures emit a
+///    failure CDEvent without mutating trunk.
+// r[impl derive.w8.multiforge_gate]
+#[must_use]
+pub fn evaluate_unified_multiforge_merge_train_gate(
+    request: &UnifiedMergeTrainRequest,
+) -> UnifiedMergeTrainDecision {
+    let forge = request.candidate.forge;
+    let receipt = match admit_multiforge_candidate(&request.candidate) {
+        Ok(receipt) => receipt,
+        Err(err) => {
+            let code = match err {
+                kiln_provider_api::PortFailure::Domain(diag) => diag.code,
+                kiln_provider_api::PortFailure::Infrastructure(inf)
+                | kiln_provider_api::PortFailure::Retryable(inf)
+                | kiln_provider_api::PortFailure::TimedOut(inf)
+                | kiln_provider_api::PortFailure::Cancelled(inf)
+                | kiln_provider_api::PortFailure::Unknown(inf) => inf.code,
+            };
+            let subject_detail = format!("{}-{}", forge.as_str(), code);
+            return UnifiedMergeTrainDecision {
+                admitted: false,
+                trunk_mutated: false,
+                receipt: None,
+                quorum_receipt_digest: None,
+                failure_code: Some(code.clone()),
+                cdevents_hint: MultiForgeCdEventHint::MergeTrainRejected {
+                    forge,
+                    failure_code: code,
+                    subject_detail,
+                },
+            };
+        }
+    };
+
+    let quorum_failure: Option<&'static str> = if !request.quorum.verified_bit_for_bit {
+        Some("patchgate_quorum_not_verified_bit_for_bit")
+    } else if request.quorum.distinct_builders < MIN_QUORUM_BUILDERS {
+        Some("patchgate_quorum_insufficient_builders")
+    } else if request.quorum.quorum_receipt_digest.validate().is_err() {
+        Some("patchgate_quorum_invalid_digest")
+    } else {
+        None
+    };
+
+    if let Some(code) = quorum_failure {
+        let code_owned = code.to_owned();
+        let subject_detail = format!("{}-{code}", forge.as_str());
+        return UnifiedMergeTrainDecision {
+            admitted: false,
+            trunk_mutated: false,
+            receipt: None,
+            quorum_receipt_digest: None,
+            failure_code: Some(code_owned.clone()),
+            cdevents_hint: MultiForgeCdEventHint::MergeTrainRejected {
+                forge,
+                failure_code: code_owned,
+                subject_detail,
+            },
+        };
+    }
+
+    let subject_detail = format!("{}-verified", forge.as_str());
+    UnifiedMergeTrainDecision {
+        admitted: true,
+        trunk_mutated: false,
+        receipt: Some(receipt),
+        quorum_receipt_digest: Some(request.quorum.quorum_receipt_digest.clone()),
+        failure_code: None,
+        cdevents_hint: MultiForgeCdEventHint::MergeTrainAdmitted {
+            forge,
+            subject_detail,
+        },
+    }
+}
+
 /// Return `true` if `text` matches a disallowed secret or credential pattern.
 #[must_use]
 pub fn contains_secret_pattern(text: &str) -> bool {
@@ -407,6 +545,94 @@ mod tests {
                 err,
                 kiln_provider_api::PortFailure::Domain(ref diag) if diag.code == expected_code
             ));
+        }
+    }
+
+    // r[verify derive.w8.multiforge_gate]
+    #[test]
+    fn unified_multiforge_merge_train_gate_requires_quorum_and_emits_cdevents_hints() {
+        let valid_quorum = QuorumBitForBitEvidence {
+            verified_bit_for_bit: true,
+            distinct_builders: 2,
+            quorum_receipt_digest: ContentId::from_blake3_hex("d".repeat(64))
+                .unwrap_or_else(|_| unreachable!()),
+        };
+
+        for forge in [
+            SourceForge::GitHub,
+            SourceForge::RadicleCob,
+            SourceForge::Tangled,
+            SourceForge::Patchgate,
+        ] {
+            let decision =
+                evaluate_unified_multiforge_merge_train_gate(&UnifiedMergeTrainRequest {
+                    candidate: clean_candidate(forge),
+                    quorum: valid_quorum.clone(),
+                });
+            assert!(decision.admitted);
+            assert!(decision.receipt.is_some());
+            assert_eq!(
+                decision.cdevents_hint,
+                MultiForgeCdEventHint::MergeTrainAdmitted {
+                    forge,
+                    subject_detail: format!("{}-verified", forge.as_str()),
+                }
+            );
+        }
+
+        // Unverified bit-for-bit quorum fails closed with structured rejection CDEvent hint.
+        let mut unverified_quorum = valid_quorum.clone();
+        unverified_quorum.verified_bit_for_bit = false;
+        let rejected = evaluate_unified_multiforge_merge_train_gate(&UnifiedMergeTrainRequest {
+            candidate: clean_candidate(SourceForge::RadicleCob),
+            quorum: unverified_quorum,
+        });
+        assert!(!rejected.admitted);
+        assert!(!rejected.trunk_mutated);
+        assert!(rejected.receipt.is_none());
+        assert!(matches!(
+            rejected.cdevents_hint,
+            MultiForgeCdEventHint::MergeTrainRejected {
+                forge: SourceForge::RadicleCob,
+                ref failure_code,
+                ..
+            } if failure_code == "patchgate_quorum_not_verified_bit_for_bit"
+        ));
+
+        // Single-builder quorum fails closed.
+        let mut single_builder = valid_quorum.clone();
+        single_builder.distinct_builders = 1;
+        let single_rej = evaluate_unified_multiforge_merge_train_gate(&UnifiedMergeTrainRequest {
+            candidate: clean_candidate(SourceForge::Tangled),
+            quorum: single_builder,
+        });
+        assert!(!single_rej.admitted);
+        assert_eq!(
+            single_rej.failure_code.as_deref(),
+            Some("patchgate_quorum_insufficient_builders")
+        );
+
+        // Secret leak in changed_paths fails closed with structured failure CDEvent hint and no echo.
+        let mut leaked_path = clean_candidate(SourceForge::GitHub);
+        leaked_path
+            .changed_paths
+            .push("secrets/sk-ant-api03-supersecret".to_owned());
+        let leak_rej = evaluate_unified_multiforge_merge_train_gate(&UnifiedMergeTrainRequest {
+            candidate: leaked_path,
+            quorum: valid_quorum,
+        });
+        assert!(!leak_rej.admitted);
+        assert!(!leak_rej.trunk_mutated);
+        match leak_rej.cdevents_hint {
+            MultiForgeCdEventHint::MergeTrainRejected {
+                failure_code,
+                subject_detail,
+                ..
+            } => {
+                assert_eq!(failure_code, "patchgate_secret_leak");
+                assert!(!subject_detail.contains("sk-ant-"));
+            }
+            MultiForgeCdEventHint::MergeTrainAdmitted { .. } => unreachable!(),
         }
     }
 }

@@ -14,6 +14,7 @@
 pub mod auth;
 pub mod error;
 pub mod events;
+pub mod factory_gate;
 pub mod identity;
 pub mod pipeline;
 pub mod profile;

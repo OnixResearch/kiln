@@ -8,7 +8,11 @@ Make broken proofs unrepresentable in `mantle-vcs` history by fusing code edits 
 
 ### Requirement: Proof-carrying commits materialize only after triple-kernel Lean + Verus acceptance
 
-r[derive.noble.proof_commit] r[derive.noble.unrepresentable_broken] Every `mantle.vcs.proof-commit.v1` derivation MUST execute `vermilion` VC translation, Verus checking, and triple-kernel Lean 4.35 replay (`nanoda_bin`, `con-ron --verified --jobs=1`, `leanchecker-paranoid --fresh`) inside an offline Mantle sandbox; any `sorry`, unproved VC, or kernel rejection MUST prevent `tree_id` materialization.
+r[derive.noble.proof_commit] Every `mantle.vcs.proof-commit.v1` derivation MUST execute `vermilion` VC translation, Verus checking, and triple-kernel Lean 4.35 replay (`nanoda_bin`, `con-ron --verified --jobs=1`, `leanchecker-paranoid --fresh`) inside an offline Mantle sandbox before materializing a verified `tree_id`.
+
+### Requirement: Broken or incomplete proofs fail closed before tree publication
+
+r[derive.noble.unrepresentable_broken] Any `sorry`, unproved verification condition, or Lean kernel rejection in a `mantle.vcs.proof-commit.v1` derivation MUST fail closed and prevent `tree_id` publication in `crunch-store` and `noble-store-core`.
 
 ### Requirement: Proof-only refactors trigger early cutoff on `.npkg` packaging and LMS/HSS signing
 

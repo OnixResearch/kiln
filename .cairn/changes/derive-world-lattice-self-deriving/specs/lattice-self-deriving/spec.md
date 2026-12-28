@@ -6,9 +6,13 @@ Bind FOD commits to immutable Lattice Agent Revisions with revocation cascades, 
 
 ## ADDED Requirements
 
-### Requirement: Kiln FOD commits enforce Agent Revision provenance, upgrades, and revocation cascades
+### Requirement: Kiln FOD commits enforce Agent Revision provenance and upgrades
 
-r[derive.w4.agent_rev_fod] r[derive.w4.revocation_cascade] Every Kiln FOD commit MUST pin its `lattice-worker-profile-revision-v2` identity; revoking that revision in Lattice MUST block new dispatch and enqueue remediation for all affected FOD commits across enrolled repositories.
+r[derive.w4.agent_rev_fod] Every Kiln FOD commit MUST pin its `lattice-worker-profile-revision-v2` identity and qualification reference from `lattice.agent-revision-lifecycle.v1` and support deterministic upgrades via `agent_evaluation`.
+
+### Requirement: Revoking an Agent Revision cascades deterministic remediation across enrolled repositories
+
+r[derive.w4.revocation_cascade] Revoking an `agent_revision_id` in Lattice MUST block new dispatch for that revision and enqueue deterministic DRF-fair `--re-infer` remediation for all affected FOD commits across enrolled Kiln repositories.
 
 ### Requirement: Conditional durable Approval bypasses mechanical derivations and hard-gates creative/FOD deltas
 
