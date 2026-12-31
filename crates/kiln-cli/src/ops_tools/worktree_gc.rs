@@ -65,7 +65,7 @@ where
         });
     vec![onix_core, onix_research]
 }
-pub const DEFAULT_CLAIMS_URL: &str = "http://127.0.0.1:8095/v1/claims";
+pub const DEFAULT_CLAIMS_URL: &str = "http://127.0.0.1:8096/v1/claims";
 pub const DEFAULT_WORKTREE_ROOT: &str = "~/.local/state/worktrees";
 const CLAIMS_HTTP_TIMEOUT_SECS: u64 = 3;
 
@@ -268,45 +268,78 @@ fn parse_owner_repo_path(raw: &str) -> Option<String> {
     Some(format!("{}/{}", owner.to_lowercase(), repo.to_lowercase()))
 }
 
-/// Parse `/v1/claims` JSON into `{lowercase_owner_repo: [ClaimInfo, ...]}`.
-pub fn parse_open_claim_repos(payload: &Value) -> Result<BTreeMap<String, Vec<ClaimInfo>>, String> {
-    let raw_claims = match payload {
-        Value::Object(map) => match map.get("claims") {
-            Some(Value::Array(arr)) => arr.as_slice(),
-            None => &[],
-            Some(_) => return Err(String::from("Claims payload 'claims' field must be a list")),
-        },
-        Value::Array(arr) => arr.as_slice(),
-        _ => return Err(String::from("Claims payload must be a JSON object or list")),
-    };
+fn parse_kiln2_scope_target(raw_scope: &str) -> Option<(String, Option<String>)> {
+    let trimmed = raw_scope.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let target = parts.next()?;
+    let slug = WorktreeRepoSlug::parse(target).ok()?;
+    let scope_path = parts
+        .next()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(ToOwned::to_owned);
+    Some((slug.as_str().to_owned(), scope_path))
+}
 
-    let mut by_repo: BTreeMap<String, Vec<ClaimInfo>> = BTreeMap::new();
-    for entry in raw_claims {
-        let Some(obj) = entry.as_object() else {
-            continue;
-        };
-        let state = obj
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or("open")
-            .to_lowercase();
-        if state != "open" {
-            continue;
+fn extract_claim_holder(
+    obj: &serde_json::Map<String, Value>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let holder = obj.get("holder").and_then(Value::as_object);
+    let holder_tool = holder
+        .and_then(|h| h.get("tool"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let holder_host = holder
+        .and_then(|h| h.get("host"))
+        .and_then(Value::as_str)
+        .or_else(|| obj.get("host").and_then(Value::as_str))
+        .map(ToOwned::to_owned);
+    let holder_session = holder
+        .and_then(|h| h.get("session"))
+        .and_then(Value::as_str)
+        .or_else(|| obj.get("session_id").and_then(Value::as_str))
+        .map(ToOwned::to_owned);
+    (holder_tool, holder_host, holder_session)
+}
+
+fn collect_claim_repo_entries(
+    obj: &serde_json::Map<String, Value>,
+    by_repo: &mut BTreeMap<String, Vec<ClaimInfo>>,
+) {
+    let fence = obj.get("fence").and_then(Value::as_i64);
+    let (holder_tool, holder_host, holder_session) = extract_claim_holder(obj);
+
+    // kiln2.claims-summary.v1 flat `scopes: ["Org/repo path", ...]`
+    if let Some(scopes) = obj.get("scopes").and_then(Value::as_array) {
+        for raw_scope in scopes {
+            if let Some(scope_str) = raw_scope.as_str()
+                && let Some((norm_repo, scope_path)) = parse_kiln2_scope_target(scope_str)
+            {
+                by_repo
+                    .entry(norm_repo.clone())
+                    .or_default()
+                    .push(ClaimInfo {
+                        repository: norm_repo,
+                        fence,
+                        holder_tool: holder_tool.clone(),
+                        holder_host: holder_host.clone(),
+                        holder_session: holder_session.clone(),
+                        scope_path,
+                    });
+            }
         }
-        let Some(scope) = obj.get("scope").and_then(Value::as_object) else {
-            continue;
-        };
-        let Some(target) = scope.get("target").and_then(Value::as_object) else {
-            continue;
-        };
-        let Some(repo) = target.get("repository").and_then(Value::as_str) else {
-            continue;
-        };
-        if !repo.contains('/') {
-            continue;
-        }
-        let norm_repo = repo.trim().to_lowercase();
-        let holder = obj.get("holder").and_then(Value::as_object);
+    }
+
+    // Legacy nested `scope.target.repository`
+    if let Some(scope) = obj.get("scope").and_then(Value::as_object)
+        && let Some(target) = scope.get("target").and_then(Value::as_object)
+        && let Some(repo) = target.get("repository").and_then(Value::as_str)
+        && let Ok(slug) = WorktreeRepoSlug::parse(repo)
+    {
+        let norm_repo = slug.as_str().to_owned();
         let scope_path = match scope.get("path") {
             Some(Value::Object(pmap)) => pmap
                 .get("path")
@@ -315,25 +348,74 @@ pub fn parse_open_claim_repos(payload: &Value) -> Result<BTreeMap<String, Vec<Cl
             Some(Value::String(s)) => Some(s.clone()),
             _ => None,
         };
-        let fence = obj.get("fence").and_then(Value::as_i64);
-        let info = ClaimInfo {
-            repository: norm_repo.clone(),
-            fence,
-            holder_tool: holder
-                .and_then(|h| h.get("tool"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            holder_host: holder
-                .and_then(|h| h.get("host"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            holder_session: holder
-                .and_then(|h| h.get("session"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            scope_path,
+        by_repo
+            .entry(norm_repo.clone())
+            .or_default()
+            .push(ClaimInfo {
+                repository: norm_repo,
+                fence,
+                holder_tool,
+                holder_host,
+                holder_session,
+                scope_path,
+            });
+    }
+}
+
+/// Parse `/v1/claims` JSON into `{lowercase_owner_repo: [ClaimInfo, ...]}`.
+///
+/// Supports both `kiln2.claims-summary.v1` flat `scopes: ["Org/repo path"]` and legacy
+/// nested `scope.target.repository` payloads. Fails closed when the payload reports
+/// active claims (`total_active > 0` or non-empty active `claims`) yet zero repository
+/// scopes are recognized.
+pub fn parse_open_claim_repos(payload: &Value) -> Result<BTreeMap<String, Vec<ClaimInfo>>, String> {
+    let (raw_claims, total_active) = match payload {
+        Value::Object(map) => {
+            let total_active = match map.get("total_active") {
+                None => 0u64,
+                Some(v) => v.as_u64().ok_or_else(|| {
+                    String::from(
+                        "Claims payload 'total_active' field must be a non-negative integer",
+                    )
+                })?,
+            };
+            let claims = match map.get("claims") {
+                Some(Value::Array(arr)) => arr.as_slice(),
+                None => &[],
+                Some(_) => {
+                    return Err(String::from("Claims payload 'claims' field must be a list"));
+                }
+            };
+            (claims, total_active)
+        }
+        Value::Array(arr) => (arr.as_slice(), 0u64),
+        _ => return Err(String::from("Claims payload must be a JSON object or list")),
+    };
+
+    let mut by_repo: BTreeMap<String, Vec<ClaimInfo>> = BTreeMap::new();
+    let mut active_entries = 0usize;
+    for entry in raw_claims {
+        let Some(obj) = entry.as_object() else {
+            return Err(String::from(
+                "Claims payload contains a non-object entry; failing closed",
+            ));
         };
-        by_repo.entry(norm_repo).or_default().push(info);
+        let state = obj
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("open")
+            .to_ascii_lowercase();
+        if state != "open" && state != "active" {
+            continue;
+        }
+        active_entries = active_entries.saturating_add(1);
+        collect_claim_repo_entries(obj, &mut by_repo);
+    }
+
+    if (total_active > 0 || active_entries > 0) && by_repo.is_empty() {
+        return Err(format!(
+            "Claims payload reports active claims (total_active={total_active}, active_entries={active_entries}) but zero repository scopes were recognized; failing closed"
+        ));
     }
     Ok(by_repo)
 }
@@ -947,7 +1029,7 @@ pub fn scan_and_maybe_apply(
         }
     }
 
-    if apply && claims_status == "unreachable" && !ignore_claims {
+    if apply && claims_status != "loaded" && !ignore_claims {
         let counts: BTreeMap<String, usize> =
             ALL_BUCKETS.iter().map(|&b| (b.to_owned(), 0)).collect();
         let err_detail = claims_error.as_deref().unwrap_or("unreachable");

@@ -1027,3 +1027,166 @@ fn rust_cache_refuses_symlinks_escapes_toml_controls_and_rejects_extra_positiona
     );
     Ok(())
 }
+
+#[test]
+fn parse_open_claim_repos_supports_kiln2_summary_and_legacy_payloads() -> Result<(), String> {
+    // 1. Real kiln2.claims-summary.v1 payload
+    let kiln2_payload = serde_json::json!({
+        "schema": "kiln2.claims-summary.v1",
+        "state_digest": "b3:e6c871c533554d67f8843960473f449c8465b51298602a6605ac4e8f043eb7ef",
+        "total_active": 1,
+        "by_host_counts": {"britton-desktop": 1},
+        "claims": [{
+            "claim_id": "claim-000045",
+            "session_id": "antigravity-e2bd450e",
+            "host": "britton-desktop",
+            "fence": 71,
+            "renewals": 0,
+            "expires_at_ms": 1_798_686_520_248_u64,
+            "scopes": [
+                "OnixResearch/kiln crates/kiln-cli",
+                "OnixResearch/octet cargo-octet",
+                "OnixResearch/lattice src/main.rs",
+                "britton-desktop system"
+            ],
+            "touched_units": [],
+            "purpose": "Wave 26 tooling fixes"
+        }]
+    });
+    let parsed = parse_open_claim_repos(&kiln2_payload)?;
+    assert_eq!(parsed.len(), 3);
+    assert!(parsed.contains_key("onixresearch/kiln"));
+    assert!(parsed.contains_key("onixresearch/octet"));
+    assert!(parsed.contains_key("onixresearch/lattice"));
+
+    let kiln_claims = parsed
+        .get("onixresearch/kiln")
+        .ok_or_else(|| String::from("missing onixresearch/kiln"))?;
+    assert_eq!(kiln_claims.len(), 1);
+    assert_eq!(kiln_claims[0].fence, Some(71));
+    assert_eq!(
+        kiln_claims[0].holder_host.as_deref(),
+        Some("britton-desktop")
+    );
+    assert_eq!(
+        kiln_claims[0].holder_session.as_deref(),
+        Some("antigravity-e2bd450e")
+    );
+    assert_eq!(
+        kiln_claims[0].scope_path.as_deref(),
+        Some("crates/kiln-cli")
+    );
+
+    // 2. Empty active kiln2 summary succeeds with zero claimed repos
+    let empty_kiln2 = serde_json::json!({
+        "schema": "kiln2.claims-summary.v1",
+        "total_active": 0,
+        "claims": []
+    });
+    assert!(parse_open_claim_repos(&empty_kiln2)?.is_empty());
+
+    // 3. Legacy nested scope.target.repository compatibility
+    let legacy_payload = serde_json::json!({
+        "claims": [{
+            "state": "open",
+            "fence": 42,
+            "holder": {"tool": "codex", "host": "aspen3", "session": "s9"},
+            "scope": {"path": {"path": "src"}, "target": {"repository": "OnixResearch/octet"}}
+        }]
+    });
+    let legacy = parse_open_claim_repos(&legacy_payload)?;
+    assert!(legacy.contains_key("onixresearch/octet"));
+    assert_eq!(legacy["onixresearch/octet"][0].fence, Some(42));
+    assert_eq!(
+        legacy["onixresearch/octet"][0].holder_tool.as_deref(),
+        Some("codex")
+    );
+    assert_eq!(
+        legacy["onixresearch/octet"][0].scope_path.as_deref(),
+        Some("src")
+    );
+
+    // 4. Default claims URL targets live kiln2 :8096
+    assert_eq!(DEFAULT_CLAIMS_URL, "http://127.0.0.1:8096/v1/claims");
+    Ok(())
+}
+
+#[test]
+fn parse_open_claim_repos_fails_closed_on_unrecognized_or_malformed_active_claims()
+-> Result<(), String> {
+    // total_active > 0 with empty claims list must fail closed
+    let missing_claims = serde_json::json!({
+        "schema": "kiln2.claims-summary.v1",
+        "total_active": 1,
+        "claims": []
+    });
+    assert!(parse_open_claim_repos(&missing_claims).is_err());
+
+    // Active claim with unrecognized schema fields must fail closed
+    let unknown_schema = serde_json::json!({
+        "schema": "kiln3.future-schema.v9",
+        "total_active": 1,
+        "claims": [{"claim_id": "c-1", "targets": ["OnixResearch/kiln"]}]
+    });
+    assert!(parse_open_claim_repos(&unknown_schema).is_err());
+
+    // Active claim without total_active but non-empty claims and no parsed repos must fail closed
+    let unrecognized_entry = serde_json::json!({
+        "claims": [{"claim_id": "c-2", "scopes": ["not-a-valid-repo-scope"]}]
+    });
+    assert!(parse_open_claim_repos(&unrecognized_entry).is_err());
+
+    // Non-object entry in claims list must fail closed
+    let malformed_entry = serde_json::json!({
+        "claims": ["unexpected-string"]
+    });
+    assert!(parse_open_claim_repos(&malformed_entry).is_err());
+
+    // End-to-end: `--apply` refuses to prune when server returns unrecognized active claims
+    let td = temp_dir("fail-closed-schema")?;
+    let tmp = &td.path;
+    let (_, repo) = init_bare_and_clone(
+        tmp,
+        "OnixResearch",
+        "kiln",
+        Some("https://github.com/OnixResearch/kiln.git"),
+    )?;
+    let wt_safe = tmp.join("wt-would-prune");
+    git_ok(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            &wt_safe.to_string_lossy(),
+            "origin/main",
+        ],
+    )?;
+
+    let srv = MockClaimsServer::start(unknown_schema.to_string())?;
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let rc = run_with_io(
+        &[
+            String::from("scan"),
+            String::from("--apply"),
+            String::from("--json"),
+            String::from("--roots"),
+            tmp.join("roots").to_string_lossy().into_owned(),
+            String::from("--claims-url"),
+            srv.url.clone(),
+        ],
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(rc, 2, "expected --apply to fail closed with exit 2");
+    assert!(
+        wt_safe.exists(),
+        "worktree must NOT be pruned when active claims fail to parse"
+    );
+    let report: ScanReport =
+        serde_json::from_slice(&out).map_err(|e| format!("parse fail-closed report: {e}"))?;
+    assert!(report.claims_error.is_some());
+    assert!(report.error.is_some());
+    Ok(())
+}
