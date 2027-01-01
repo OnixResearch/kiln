@@ -220,41 +220,33 @@ fn handle_http_conn(
             } else {
                 (404, json!({"error": "not found"}))
             }
-        } else if method == "POST" && path == "/v1/claims" {
+        } else if method == "POST" && path == "/v1/claims/acquire" {
             st.acquire_requests.push(body.clone());
             if let Some(ref conflict) = st.conflict_payload {
                 (409, conflict.clone())
             } else {
-                let scope = body
-                    .get("scope")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
+                let scopes = body.get("scopes").cloned().unwrap_or_else(|| json!([]));
                 (
-                    201,
+                    200,
                     json!({
-                        "outcome": "granted",
-                        "claim": {
-                            "identity": st.identity,
+                        "lease": {
+                            "id": st.identity,
                             "fence": st.fence,
-                            "scope": scope,
-                            "expires_ms": 9_999_999_999_000i64
+                            "scopes": scopes,
+                            "expires_at_ms": 9_999_999_999_000i64
                         }
                     }),
                 )
             }
-        } else if method == "POST" && path.starts_with("/v1/claims/") && path.ends_with("/renew") {
-            let cid = path
-                .strip_prefix("/v1/claims/")
-                .and_then(|p| p.strip_suffix("/renew"))
+        } else if method == "POST" && path == "/v1/claims/renew" {
+            let cid = body
+                .get("claim_id")
+                .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
             st.renew_requests.push((cid.clone(), body.clone()));
             if st.strict_fence && body.get("fence").and_then(Value::as_i64) != Some(st.fence) {
-                (
-                    409,
-                    json!({"code": "fleet_claim_stale_fence", "error": "stale fence"}),
-                )
+                (409, json!({"error": "stale fence"}))
             } else {
                 st.fence = st.fence.saturating_add(1);
                 st.successful_renewals = st.successful_renewals.saturating_add(1);
@@ -262,33 +254,25 @@ fn handle_http_conn(
                 (
                     200,
                     json!({
-                        "outcome": "renewed",
-                        "claim": {
-                            "identity": cid,
+                        "lease": {
+                            "id": cid,
                             "fence": st.fence,
-                            "expires_ms": 9_999_999_999_000i64
+                            "expires_at_ms": 9_999_999_999_000i64
                         }
                     }),
                 )
             }
-        } else if method == "POST" && path.starts_with("/v1/claims/") && path.ends_with("/release")
-        {
-            let cid = path
-                .strip_prefix("/v1/claims/")
-                .and_then(|p| p.strip_suffix("/release"))
+        } else if method == "POST" && path == "/v1/claims/release" {
+            let cid = body
+                .get("claim_id")
+                .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
             st.release_requests.push((cid.clone(), body.clone()));
             if st.strict_fence && body.get("fence").and_then(Value::as_i64) != Some(st.fence) {
-                (
-                    409,
-                    json!({"code": "fleet_claim_stale_fence", "error": "stale release fence"}),
-                )
+                (409, json!({"error": "stale release fence"}))
             } else {
-                (
-                    200,
-                    json!({"outcome": "released", "claim": {"identity": cid, "fence": st.fence}}),
-                )
+                (200, json!({"lease": {"id": cid, "fence": st.fence}}))
             }
         } else if st.enable_control_plane && method == "POST" && path.starts_with("/v1/machines/") {
             if let Some(h) = path
@@ -867,8 +851,8 @@ fn switch_exit_4_evaluation_contracts() {
     let kiln_fail = evaluate_switch_exit_4(
         Some(target),
         target,
-        &[String::from("kiln-fleet.service")],
-        &[String::from("kiln-fleet.service")],
+        &[String::from("kiln2.service")],
+        &[String::from("kiln2.service")],
     );
     assert!(!kiln_fail.ok);
 
@@ -2066,9 +2050,9 @@ fn smoke_script_verifies_live_binary_identity_restarts_once_and_fails_closed() -
     fs::create_dir_all(&mock_bin).map_err(|e| format!("mkdir bin: {e}"))?;
     fs::create_dir_all(&bins_dir).map_err(|e| format!("mkdir store: {e}"))?;
 
-    let old_bin = bins_dir.join("kiln-fleet-old");
-    let new_bin = bins_dir.join("kiln-fleet-new");
-    let wrapper_bin = bins_dir.join("kiln-fleet-wrapper");
+    let old_bin = bins_dir.join("kiln2-old");
+    let new_bin = bins_dir.join("kiln2-new");
+    let wrapper_bin = bins_dir.join("kiln2-wrapper");
     fs::write(&old_bin, b"\x7fELF-old").map_err(|e| format!("write old_bin: {e}"))?;
     fs::write(&new_bin, b"\x7fELF-new").map_err(|e| format!("write new_bin: {e}"))?;
     fs::write(&wrapper_bin, "#!/bin/sh\necho custom wrapper\n")
@@ -2103,7 +2087,7 @@ fn smoke_script_verifies_live_binary_identity_restarts_once_and_fails_closed() -
            is-active)\n\
              # Expect --quiet -- <unit>\n\
              unit=\"$3\"\n\
-             if [ \"$unit\" = \"kiln-fleet.service\" ]; then exit 0; fi\n\
+             if [ \"$unit\" = \"kiln2.service\" ]; then exit 0; fi\n\
              exit 3\n\
              ;;\n\
            show)\n\
@@ -2111,7 +2095,7 @@ fn smoke_script_verifies_live_binary_identity_restarts_once_and_fails_closed() -
              unit=\"\"; for a in \"$@\"; do unit=\"$a\"; done\n\
              case \"$*\" in\n\
                *LoadState*ActiveState*)\n\
-                 if [ \"$unit\" != \"kiln-fleet.service\" ]; then\n\
+                 if [ \"$unit\" != \"kiln2.service\" ]; then\n\
                    printf 'not-found\\ninactive\\n'\n\
                    exit 0\n\
                  fi\n\
@@ -2205,7 +2189,7 @@ fn smoke_script_verifies_live_binary_identity_restarts_once_and_fails_closed() -
     assert!(!state_file.exists(), "must not restart when binary matches");
     assert!(
         String::from_utf8_lossy(&out1.stdout)
-            .contains("OK   live binary identity verified for kiln-fleet.service")
+            .contains("OK   live binary identity verified for kiln2.service")
     );
 
     // Case 2: Mismatched binary recovers after single restart -> passes, restart count == 1.
@@ -2230,10 +2214,10 @@ fn smoke_script_verifies_live_binary_identity_restarts_once_and_fails_closed() -
         "1",
         "must restart exactly once"
     );
-    assert!(String::from_utf8_lossy(&out2.stderr).contains("restarting kiln-fleet.service once"));
+    assert!(String::from_utf8_lossy(&out2.stderr).contains("restarting kiln2.service once"));
     assert!(
         String::from_utf8_lossy(&out2.stdout)
-            .contains("OK   live binary identity verified for kiln-fleet.service after restart")
+            .contains("OK   live binary identity verified for kiln2.service after restart")
     );
 
     // Case 3: Persistent mismatch after restart -> fails closed (exit 1 -> triggers rollback).
@@ -2259,7 +2243,7 @@ fn smoke_script_verifies_live_binary_identity_restarts_once_and_fails_closed() -
     );
     assert!(
         String::from_utf8_lossy(&out3.stderr)
-            .contains("binary-identity mismatch persisted for kiln-fleet.service")
+            .contains("binary-identity mismatch persisted for kiln2.service")
     );
 
     // Case 4 (Regression #3): Read-only `--smoke-only` mode MUST fail closed WITHOUT restarting.
@@ -2571,9 +2555,12 @@ fn raft_rolling_dry_run_live_order_and_inter_step_quorum_gate_abort() -> Result<
             .acquire_requests
             .iter()
             .filter_map(|v| {
-                v.get("scope")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
+                let first = v.get("scopes")?.as_array()?.first()?.as_object()?;
+                Some(format!(
+                    "{} {}",
+                    first.get("target")?.as_str()?,
+                    first.get("unit")?.as_str()?
+                ))
             })
             .collect();
         assert_eq!(
@@ -2645,9 +2632,12 @@ fn raft_rolling_dry_run_live_order_and_inter_step_quorum_gate_abort() -> Result<
             .acquire_requests
             .iter()
             .filter_map(|v| {
-                v.get("scope")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
+                let first = v.get("scopes")?.as_array()?.first()?.as_object()?;
+                Some(format!(
+                    "{} {}",
+                    first.get("target")?.as_str()?,
+                    first.get("unit")?.as_str()?
+                ))
             })
             .collect();
         assert_eq!(
@@ -2783,9 +2773,12 @@ fn raft_rolling_dry_run_live_order_and_inter_step_quorum_gate_abort() -> Result<
             .acquire_requests
             .iter()
             .filter_map(|v| {
-                v.get("scope")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
+                let first = v.get("scopes")?.as_array()?.first()?.as_object()?;
+                Some(format!(
+                    "{} {}",
+                    first.get("target")?.as_str()?,
+                    first.get("unit")?.as_str()?
+                ))
             })
             .collect();
         assert_eq!(
@@ -3608,6 +3601,112 @@ fn onix_deploy_drain_pre_step_executes_before_switch_and_aborts_fail_closed_on_e
         String::from_utf8_lossy(&err_f).contains("pre-deploy zero-downtime drain failed"),
         "stderr: {}",
         String::from_utf8_lossy(&err_f)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn claims_client_communicates_with_kiln2_over_unix_domain_socket() -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    let td = TempDir::new("kiln2-uds")?;
+    let sock_path = td.0.join("kiln2.sock");
+    let listener = UnixListener::bind(&sock_path).map_err(|e| format!("bind uds: {e}"))?;
+
+    let server_handle = std::thread::spawn(move || {
+        let mut seen_paths = Vec::new();
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 8192];
+            let Ok(n) = stream.read(&mut buf) else {
+                break;
+            };
+            let raw = String::from_utf8_lossy(&buf[..n]);
+            let path = raw
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("")
+                .to_owned();
+            seen_paths.push(path.clone());
+            let body = match path.as_str() {
+                "/v1/claims/acquire" => json!({
+                    "lease": {
+                        "id": "claim-uds-1",
+                        "fence": 10,
+                        "scopes": [{"target": "aspen3", "unit": "system"}],
+                        "expires_at_ms": 9_999_999_999_000i64
+                    }
+                })
+                .to_string(),
+                "/v1/claims/renew" => json!({
+                    "lease": {
+                        "id": "claim-uds-1",
+                        "fence": 11,
+                        "scopes": [{"target": "aspen3", "unit": "system"}],
+                        "expires_at_ms": 9_999_999_999_500i64
+                    }
+                })
+                .to_string(),
+                "/v1/claims/release" => json!({
+                    "lease": {
+                        "id": "claim-uds-1",
+                        "fence": 11
+                    }
+                })
+                .to_string(),
+                _ => json!({"error": "unexpected route"}).to_string(),
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+        seen_paths
+    });
+
+    let client = crate::ops_tools::deploy_claims::ClaimsClient::with_uds_socket(
+        "http://127.0.0.1:8096",
+        sock_path,
+        std::time::Duration::from_secs(5),
+    );
+    let payload = crate::ops_tools::deploy_claims::build_claim_payload(
+        "aspen3",
+        "test-uds",
+        15,
+        Some(1_700_000_000),
+    );
+    let acquired = client
+        .acquire(&payload)
+        .map_err(|e| format!("uds acquire: {e}"))?;
+    assert_eq!(acquired.identity, "claim-uds-1");
+    assert_eq!(acquired.fence, 10);
+    assert_eq!(acquired.scope.as_deref(), Some("aspen3 system"));
+
+    let renewed = client
+        .renew(&acquired, 15)
+        .map_err(|e| format!("uds renew: {e}"))?;
+    assert_eq!(renewed.fence, 11);
+
+    client
+        .release(&renewed, "done")
+        .map_err(|e| format!("uds release: {e}"))?;
+
+    let seen = server_handle
+        .join()
+        .map_err(|_| String::from("uds server thread panicked"))?;
+    assert_eq!(
+        seen,
+        vec![
+            "/v1/claims/acquire",
+            "/v1/claims/renew",
+            "/v1/claims/release",
+        ]
     );
     Ok(())
 }

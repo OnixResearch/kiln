@@ -451,9 +451,11 @@ pub fn resolve_path_lossy(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Last-resort coordinator base URL when no explicit flag, `KILN_URL`,
-/// `KILN_FLEET_SERVER`, `KILN_FLEET_URL`, or fabric `hosts.toml` is configured.
-pub const FALLBACK_KILN_COORDINATOR_URL: &str = "http://127.0.0.1:8095";
+/// Last-resort coordinator base URL when no explicit flag, `KILN2_URL`,
+/// `KILN_URL`, or fabric `hosts.toml` is configured.
+pub const FALLBACK_KILN_COORDINATOR_URL: &str = "http://127.0.0.1:8096";
+/// Default local Unix domain socket for `kiln2` loopback requests.
+pub const DEFAULT_KILN2_UDS_SOCKET: &str = "/run/kiln2/kiln2.sock";
 /// Maximum allowed byte size for coordinator discovery files (`hosts.toml`,
 /// `/etc/kiln/coordinator-url`).
 pub const MAX_COORDINATOR_CONFIG_BYTES: usize = 65_536;
@@ -613,12 +615,11 @@ pub fn parse_hosts_toml_default_url(contents: &str) -> Option<String> {
 ///
 /// Precedence:
 /// 1. Explicit CLI flag
-/// 2. `KILN_URL`
-/// 3. `KILN_FLEET_SERVER`
-/// 4. `KILN_FLEET_URL`
-/// 5. Fabric discovery (`$XDG_CONFIG_HOME/kiln/hosts.toml`, `$HOME/.config/kiln/hosts.toml`,
+/// 2. `KILN2_URL`
+/// 3. `KILN_URL`
+/// 4. Fabric discovery (`$XDG_CONFIG_HOME/kiln/hosts.toml`, `$HOME/.config/kiln/hosts.toml`,
 ///    or `/etc/kiln/coordinator-url`)
-/// 6. Last-resort fallback `http://127.0.0.1:8095`
+/// 5. Last-resort fallback `http://127.0.0.1:8096`
 #[must_use]
 pub fn resolve_kiln_coordinator_url_with<F, R>(
     cli_override: Option<&str>,
@@ -632,7 +633,7 @@ where
     if let Some(raw) = cli_override.filter(|v| is_http_url(v)) {
         return raw.trim().trim_end_matches('/').to_owned();
     }
-    for var_name in ["KILN_URL", "KILN_FLEET_SERVER", "KILN_FLEET_URL"] {
+    for var_name in ["KILN2_URL", "KILN_URL"] {
         if let Some(val) = get_env(var_name)
             && is_http_url(&val)
         {
@@ -672,8 +673,8 @@ where
 /// Precedence:
 /// 1. Explicit CLI flag (`--claims-url`)
 /// 2. `KILN_CLAIMS_URL`
-/// 3. `KILN_URL` / `KILN_FLEET_SERVER` / `KILN_FLEET_URL` / fabric discovery + `/v1/claims`
-/// 4. Last-resort fallback `http://127.0.0.1:8095/v1/claims`
+/// 3. `KILN2_URL` / `KILN_URL` / fabric discovery + `/v1/claims`
+/// 4. Last-resort fallback `http://127.0.0.1:8096/v1/claims`
 #[must_use]
 pub fn resolve_kiln_claims_url_with<F, R>(
     cli_override: Option<&str>,
@@ -732,14 +733,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn coordinator_url_discovery_respects_kiln_url_and_hosts_toml_avoiding_localhost_8095() {
+    fn coordinator_url_discovery_respects_kiln_url_and_hosts_toml_avoiding_localhost_8096() {
         let env_map = std::collections::BTreeMap::from([(
-            "KILN_URL",
-            "http://100.110.43.11:8095/".to_owned(),
+            "KILN2_URL",
+            "http://100.110.43.11:8096/".to_owned(),
         )]);
         assert_eq!(
             resolve_kiln_claims_url_with(None, |k| env_map.get(k).cloned(), |_| None,),
-            "http://100.110.43.11:8095/v1/claims"
+            "http://100.110.43.11:8096/v1/claims"
         );
 
         // Fabric discovery via ~/.config/kiln/hosts.toml when env vars are unset.
@@ -747,7 +748,7 @@ mod tests {
 default_host = "aspen-leader"
 
 [hosts.aspen-leader]
-url = "http://100.110.43.11:8095"
+url = "http://100.110.43.11:8096"
 "#;
         let home_env = std::collections::BTreeMap::from([("HOME", "/home/brittonr".to_owned())]);
         assert_eq!(
@@ -762,10 +763,10 @@ url = "http://100.110.43.11:8095"
                     }
                 },
             ),
-            "http://100.110.43.11:8095/v1/claims"
+            "http://100.110.43.11:8096/v1/claims"
         );
 
-        // Explicit CLI flag still wins over KILN_URL and hosts.toml.
+        // Explicit CLI flag still wins over KILN2_URL and hosts.toml.
         assert_eq!(
             resolve_kiln_claims_url_with(
                 Some("http://100.110.43.99:9000"),
@@ -779,12 +780,12 @@ url = "http://100.110.43.11:8095"
     #[test]
     fn http_url_validator_rejects_malformed_control_whitespace_and_non_http_schemes() {
         for valid in [
-            "http://100.110.43.11:8095",
+            "http://100.110.43.11:8096",
             "https://kiln.blr.dev",
             "https://kiln.blr.dev/v1/claims",
-            "http://[::1]:8095",
-            "http://[::1]:8095/v1/claims",
-            "  http://britton-desktop.tail.ts.net:8095/  ",
+            "http://[::1]:8096",
+            "http://[::1]:8096/v1/claims",
+            "  http://britton-desktop.tail.ts.net:8096/  ",
         ] {
             assert!(is_http_url(valid), "expected valid HTTP(S) URL: {valid:?}");
         }
@@ -795,16 +796,16 @@ url = "http://100.110.43.11:8095"
             "http://",
             "https:///",
             "http:///",
-            "http://:8095",
+            "http://:8096",
             "http://127.0.0.1:0",
             "http://127.0.0.1:99999",
-            "http://host with space:8095",
-            "http://127.0.0.1:8095\r\nX-Injected: 1",
-            "http://127.0.0.1:8095\nfoo",
-            "http://user@127.0.0.1:8095",
+            "http://host with space:8096",
+            "http://127.0.0.1:8096\r\nX-Injected: 1",
+            "http://127.0.0.1:8096\nfoo",
+            "http://user@127.0.0.1:8096",
             "http://[::1",
-            "http://[]:8095",
-            "ftp://100.110.43.11:8095",
+            "http://[]:8096",
+            "ftp://100.110.43.11:8096",
             "file:///etc/passwd",
             "javascript:alert(1)",
         ] {
@@ -814,12 +815,23 @@ url = "http://100.110.43.11:8095"
             );
         }
 
+        // Legacy KILN_FLEET_SERVER / KILN_FLEET_URL env vars are ignored in favor of kiln2 default.
+        let legacy_env = std::collections::BTreeMap::from([
+            ("KILN_FLEET_SERVER", "http://127.0.0.1:9999".to_owned()),
+            ("KILN_FLEET_URL", "http://127.0.0.1:9998".to_owned()),
+        ]);
+        assert_eq!(
+            resolve_kiln_coordinator_url_with(None, |k| legacy_env.get(k).cloned(), |_| None),
+            "http://127.0.0.1:8096"
+        );
+
         // Malformed KILN_URL is ignored so fabric discovery / fallback still works safely.
         let bad_env = std::collections::BTreeMap::from([("KILN_URL", "http:///".to_owned())]);
         assert_eq!(
             resolve_kiln_coordinator_url_with(None, |k| bad_env.get(k).cloned(), |_| None),
             FALLBACK_KILN_COORDINATOR_URL
         );
+        assert_eq!(FALLBACK_KILN_COORDINATOR_URL, "http://127.0.0.1:8096");
     }
 
     #[test]

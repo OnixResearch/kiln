@@ -1,19 +1,28 @@
 //! Kiln HTTP claims client, background claim renewer, and SLO URL checker for `onix-deploy`.
 
-use std::io::Write;
+use std::env;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::common::{format_utc_iso8601, now_utc_ms, now_utc_secs, sanitize_single_line};
+use super::common::{
+    DEFAULT_KILN2_UDS_SOCKET, format_utc_iso8601, now_utc_ms, now_utc_secs,
+    read_bounded_regular_config, sanitize_single_line,
+};
 use super::deploy_scripts::{
-    DeployError, DeployErrorKind, HTTP_TIMEOUT_SECS, MAX_PURPOSE_BYTES, MAX_RELEASE_NOTE_BYTES,
-    UNREACHABLE_RETRY_SECS, compute_renew_interval_seconds,
+    DeployError, DeployErrorKind, HTTP_TIMEOUT_SECS, MAX_PURPOSE_BYTES, UNREACHABLE_RETRY_SECS,
+    compute_renew_interval_seconds,
 };
 
-/// Active Kiln claim handle tracked across renewals and release.
+const DEFAULT_KILN2_WRITE_TOKEN_FILE: &str = "/etc/kiln2/local-write.token";
+const MAX_KILN2_TOKEN_BYTES: usize = 4_096;
+const MAX_UDS_RESPONSE_BYTES: u64 = 262_144;
+
+/// Active Kiln2 claim handle tracked across renewals and release.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimHandle {
     pub identity: String,
@@ -22,7 +31,7 @@ pub struct ClaimHandle {
     pub scope: Option<String>,
 }
 
-/// Build the JSON payload for `POST /v1/claims`.
+/// Build the JSON payload for `kiln2` `POST /v1/claims/acquire`.
 #[must_use]
 pub fn build_claim_payload(
     host: &str,
@@ -31,17 +40,21 @@ pub fn build_claim_payload(
     now_secs: Option<i64>,
 ) -> Value {
     let now = now_secs.unwrap_or_else(now_utc_secs);
-    let eta = format_utc_iso8601(now.saturating_add(lease_minutes.saturating_mul(60)));
+    let lease_secs = lease_minutes.saturating_mul(60);
+    let eta = format_utc_iso8601(now.saturating_add(lease_secs));
     let purpose = sanitize_single_line(
         &format!("onix-deploy {host} (eta: {eta})"),
         MAX_PURPOSE_BYTES,
     );
     json!({
-        "scope": format!("{host} system"),
-        "tool": "onix-deploy",
-        "session": session,
+        "holder": session,
+        "scopes": [{
+            "target": host,
+            "unit": "system",
+        }],
+        "lease_secs": lease_secs,
         "purpose": purpose,
-        "lease_minutes": lease_minutes,
+        "force_whole": false,
     })
 }
 
@@ -55,33 +68,59 @@ pub fn format_conflict_error(data: &Value) -> String {
     let mut details = Vec::new();
 
     if let Some(cobj) = conflict.as_object() {
-        if let Some(claim) = cobj.get("claim").and_then(Value::as_object) {
-            for key in ["holder", "fence", "identity", "scope"] {
-                if let Some(val) = claim.get(key) {
-                    details.push(format!("{key}={}", value_display(val)));
+        if let Some(cid) = cobj.get("claim_id") {
+            details.push(format!("claim_id={}", value_display(cid)));
+        }
+        if let Some(holder) = cobj.get("holder") {
+            if let Some(hobj) = holder.as_object() {
+                let sid = hobj
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let host = hobj.get("host").and_then(Value::as_str).unwrap_or("local");
+                details.push(format!("holder={sid}@{host}"));
+            } else {
+                details.push(format!("holder={}", value_display(holder)));
+            }
+        }
+        if let Some(scope) = cobj.get("scope") {
+            if let Some(sobj) = scope.as_object() {
+                let target = sobj.get("target").and_then(Value::as_str).unwrap_or("");
+                let unit = sobj.get("unit").and_then(Value::as_str).unwrap_or("");
+                details.push(format!("scope={target} {unit}"));
+            } else {
+                details.push(format!("scope={}", value_display(scope)));
+            }
+        }
+        if details.is_empty() {
+            if let Some(claim) = cobj.get("claim").and_then(Value::as_object) {
+                for key in ["holder", "fence", "identity", "scope"] {
+                    if let Some(val) = claim.get(key) {
+                        details.push(format!("{key}={}", value_display(val)));
+                    }
                 }
-            }
-        } else if let Some(foreign) = cobj.get("foreign").and_then(Value::as_object) {
-            if let Some(val) = foreign.get("author") {
-                details.push(format!("holder={}", value_display(val)));
-            }
-            if let Some(val) = foreign.get("message_id") {
-                details.push(format!("message_id={}", value_display(val)));
-            }
-            if let Some(val) = foreign.get("scope") {
-                details.push(format!("scope={}", value_display(val)));
-            }
-        } else if let Some(attempt) = cobj.get("attempt").and_then(Value::as_object) {
-            if let Some(val) = attempt.get("attempt") {
-                details.push(format!("attempt={}", value_display(val)));
-            }
-            if let Some(val) = attempt.get("scope") {
-                details.push(format!("scope={}", value_display(val)));
-            }
-        } else {
-            for key in ["holder", "fence", "identity", "scope"] {
-                if let Some(val) = cobj.get(key) {
-                    details.push(format!("{key}={}", value_display(val)));
+            } else if let Some(foreign) = cobj.get("foreign").and_then(Value::as_object) {
+                if let Some(val) = foreign.get("author") {
+                    details.push(format!("holder={}", value_display(val)));
+                }
+                if let Some(val) = foreign.get("message_id") {
+                    details.push(format!("message_id={}", value_display(val)));
+                }
+                if let Some(val) = foreign.get("scope") {
+                    details.push(format!("scope={}", value_display(val)));
+                }
+            } else if let Some(attempt) = cobj.get("attempt").and_then(Value::as_object) {
+                if let Some(val) = attempt.get("attempt") {
+                    details.push(format!("attempt={}", value_display(val)));
+                }
+                if let Some(val) = attempt.get("scope") {
+                    details.push(format!("scope={}", value_display(val)));
+                }
+            } else {
+                for key in ["holder", "fence", "identity", "scope"] {
+                    if let Some(val) = cobj.get(key) {
+                        details.push(format!("{key}={}", value_display(val)));
+                    }
                 }
             }
         }
@@ -174,11 +213,140 @@ pub fn check_slo_url(url: &str, timeout: Duration) -> Result<u16, DeployError> {
     }
 }
 
-/// Minimal HTTP/1.1 JSON client for Kiln `/v1/claims` and `/v1/machines` endpoints.
+fn is_loopback_http_url(url: &str) -> bool {
+    let stripped = url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| url.trim().strip_prefix("https://"))
+        .unwrap_or("");
+    let authority = stripped
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    authority == "127.0.0.1"
+        || authority.starts_with("127.0.0.1:")
+        || authority == "localhost"
+        || authority.starts_with("localhost:")
+        || authority == "[::1]"
+        || authority.starts_with("[::1]:")
+}
+
+fn is_default_kiln2_loopback_url(url: &str) -> bool {
+    let stripped = url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| url.trim().strip_prefix("https://"))
+        .unwrap_or("");
+    let authority = stripped
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        authority.as_str(),
+        "127.0.0.1:8096" | "localhost:8096" | "[::1]:8096"
+    )
+}
+
+fn resolve_loopback_write_auth(url: &str) -> Option<String> {
+    if !is_loopback_http_url(url) {
+        return None;
+    }
+    if let Ok(cap) = env::var("KILN2_CAPABILITY_TOKEN") {
+        let trimmed = cap.trim();
+        if !trimmed.is_empty() {
+            return Some(format!("Capability {trimmed}"));
+        }
+    }
+    if let Ok(tok) = env::var("KILN2_WRITE_TOKEN") {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            return Some(format!("Bearer {trimmed}"));
+        }
+    }
+    let token_path = env::var("KILN2_WRITE_TOKEN_FILE")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| String::from(DEFAULT_KILN2_WRITE_TOKEN_FILE));
+    let raw = read_bounded_regular_config(Path::new(&token_path), MAX_KILN2_TOKEN_BYTES)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(format!("Bearer {trimmed}"))
+    }
+}
+
+fn is_unsupported_machine_route(status: u16, data: &Value) -> bool {
+    status == 404
+        || (status == 400
+            && data
+                .get("error")
+                .and_then(Value::as_str)
+                .is_some_and(|e| e.contains("unknown fleet-serve route")))
+}
+
+fn parse_kiln2_lease_handle(
+    data: &Value,
+    fallback_identity: Option<&str>,
+    fallback_scope: Option<&str>,
+) -> Result<ClaimHandle, DeployError> {
+    let Some(lease) = data.get("lease").and_then(Value::as_object) else {
+        return Err(DeployError::new(
+            format!("kiln2 claim response missing 'lease' object: {data}"),
+            1,
+        ));
+    };
+    let identity = lease
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or(fallback_identity)
+        .ok_or_else(|| {
+            DeployError::new(
+                format!("kiln2 claim response missing lease id/fence: {data}"),
+                1,
+            )
+        })?
+        .to_owned();
+    let fence = lease.get("fence").and_then(Value::as_i64).ok_or_else(|| {
+        DeployError::new(
+            format!("kiln2 claim response missing lease id/fence: {data}"),
+            1,
+        )
+    })?;
+    let expires_ms = lease.get("expires_at_ms").and_then(Value::as_i64);
+    let scope = lease
+        .get("scopes")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_object)
+        .and_then(|sc| {
+            let target = sc.get("target").and_then(Value::as_str)?.trim();
+            let unit = sc.get("unit").and_then(Value::as_str)?.trim();
+            if target.is_empty() || unit.is_empty() {
+                None
+            } else {
+                Some(format!("{target} {unit}"))
+            }
+        })
+        .or_else(|| fallback_scope.map(ToOwned::to_owned));
+    Ok(ClaimHandle {
+        identity,
+        fence,
+        expires_ms,
+        scope,
+    })
+}
+
+/// Minimal HTTP/1.1 + Unix domain socket JSON client for `kiln2` `/v1/claims/*` endpoints.
 #[derive(Debug, Clone)]
 pub struct ClaimsClient {
     base_url: String,
     timeout: Duration,
+    uds_socket: Option<PathBuf>,
 }
 
 impl ClaimsClient {
@@ -187,6 +355,16 @@ impl ClaimsClient {
         Self {
             base_url: base_url.trim_end_matches('/').to_owned(),
             timeout,
+            uds_socket: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_uds_socket(base_url: &str, uds_socket: PathBuf, timeout: Duration) -> Self {
+        Self {
+            base_url: base_url.trim_end_matches('/').to_owned(),
+            timeout,
+            uds_socket: Some(uds_socket),
         }
     }
 
@@ -195,33 +373,147 @@ impl ClaimsClient {
         Self::new(base_url, Duration::from_secs(HTTP_TIMEOUT_SECS))
     }
 
+    fn resolve_uds_socket(&self) -> Option<PathBuf> {
+        if let Some(ref explicit) = self.uds_socket {
+            return Some(explicit.clone());
+        }
+        if !is_loopback_http_url(&self.base_url) {
+            return None;
+        }
+        if env::var("KILN2_CAPABILITY_TOKEN")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            return None;
+        }
+        if let Ok(explicit_env) = env::var("KILN2_UDS_SOCKET") {
+            let trimmed = explicit_env.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.exists() {
+                    return Some(p);
+                }
+            }
+        }
+        if is_default_kiln2_loopback_url(&self.base_url) {
+            let default_sock = PathBuf::from(DEFAULT_KILN2_UDS_SOCKET);
+            if default_sock.exists() {
+                return Some(default_sock);
+            }
+        }
+        None
+    }
+
+    #[cfg(unix)]
+    fn post_json_via_uds(
+        &self,
+        socket_path: &Path,
+        path: &str,
+        raw: &str,
+    ) -> Result<(u16, String), DeployError> {
+        use std::os::unix::net::UnixStream;
+
+        let mut stream = UnixStream::connect(socket_path).map_err(|err| {
+            DeployError::transient(format!(
+                "cannot connect to kiln2 UDS {}: {err}",
+                socket_path.display()
+            ))
+        })?;
+        let _ = stream.set_read_timeout(Some(self.timeout));
+        let _ = stream.set_write_timeout(Some(self.timeout));
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{raw}",
+            raw.len()
+        );
+        stream.write_all(req.as_bytes()).map_err(|err| {
+            DeployError::transient(format!(
+                "failed writing request to kiln2 UDS {}: {err}",
+                socket_path.display()
+            ))
+        })?;
+        let mut response_bytes = Vec::new();
+        stream
+            .take(MAX_UDS_RESPONSE_BYTES)
+            .read_to_end(&mut response_bytes)
+            .map_err(|err| {
+                DeployError::transient(format!(
+                    "failed reading response from kiln2 UDS {}: {err}",
+                    socket_path.display()
+                ))
+            })?;
+        let response_text = String::from_utf8(response_bytes).map_err(|err| {
+            DeployError::new(
+                format!(
+                    "non-UTF-8 response from kiln2 UDS {}: {err}",
+                    socket_path.display()
+                ),
+                1,
+            )
+        })?;
+        let Some((head, body)) = response_text.split_once("\r\n\r\n") else {
+            return Err(DeployError::transient(format!(
+                "malformed HTTP response from kiln2 UDS {}",
+                socket_path.display()
+            )));
+        };
+        let status = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .ok_or_else(|| {
+                DeployError::transient(format!(
+                    "missing HTTP status from kiln2 UDS {}",
+                    socket_path.display()
+                ))
+            })?;
+        Ok((status, body.to_owned()))
+    }
+
     fn post_json(&self, path: &str, body: &Value) -> Result<(u16, Value), DeployError> {
         let url = format!("{}{path}", self.base_url);
         let raw = serde_json::to_string(body)
             .map_err(|e| DeployError::new(format!("failed to serialize request body: {e}"), 1))?;
-        let agent = ureq::AgentBuilder::new().timeout(self.timeout).build();
 
-        let (status, text) = match agent
-            .post(&url)
-            .set("Content-Type", "application/json")
-            .set("Accept", "application/json")
-            .send_string(&raw)
-        {
-            Ok(resp) => {
-                let st = resp.status();
-                let txt = resp.into_string().map_err(|e| {
-                    DeployError::transient(format!("failed reading response from {url}: {e}"))
-                })?;
-                (st, txt)
-            }
-            Err(ureq::Error::Status(code, resp)) => {
-                let txt = resp.into_string().unwrap_or_default();
-                (code, txt)
-            }
-            Err(ureq::Error::Transport(err)) => {
-                return Err(DeployError::transient(format!(
-                    "cannot reach Kiln claims endpoint {url}: {err}"
-                )));
+        let (status, text) = {
+            #[cfg(unix)]
+            let uds_result = self
+                .resolve_uds_socket()
+                .map(|sock| self.post_json_via_uds(&sock, path, &raw));
+            #[cfg(not(unix))]
+            let uds_result: Option<Result<(u16, String), DeployError>> = None;
+
+            if let Some(res) = uds_result {
+                res?
+            } else {
+                let agent = ureq::AgentBuilder::new().timeout(self.timeout).build();
+                let mut req = agent
+                    .post(&url)
+                    .set("Content-Type", "application/json")
+                    .set("Accept", "application/json");
+                if let Some(auth) = resolve_loopback_write_auth(&self.base_url) {
+                    req = req.set("Authorization", &auth);
+                }
+                match req.send_string(&raw) {
+                    Ok(resp) => {
+                        let st = resp.status();
+                        let txt = resp.into_string().map_err(|e| {
+                            DeployError::transient(format!(
+                                "failed reading response from {url}: {e}"
+                            ))
+                        })?;
+                        (st, txt)
+                    }
+                    Err(ureq::Error::Status(code, resp)) => {
+                        let txt = resp.into_string().unwrap_or_default();
+                        (code, txt)
+                    }
+                    Err(ureq::Error::Transport(err)) => {
+                        return Err(DeployError::transient(format!(
+                            "cannot reach Kiln2 claims endpoint {url}: {err}"
+                        )));
+                    }
+                }
             }
         };
 
@@ -260,7 +552,7 @@ impl ClaimsClient {
     }
 
     pub fn acquire(&self, payload: &Value) -> Result<ClaimHandle, DeployError> {
-        let (status, data) = self.post_json("/v1/claims", payload)?;
+        let (status, data) = self.post_json("/v1/claims/acquire", payload)?;
         if status == 409 {
             return Err(DeployError::conflict(format_conflict_error(&data)));
         }
@@ -274,42 +566,7 @@ impl ClaimsClient {
                 1,
             ));
         }
-        let outcome = data.get("outcome").and_then(Value::as_str);
-        if outcome != Some("granted") && outcome != Some("existing") {
-            return Err(DeployError::new(
-                format!("unexpected claim acquire outcome: {data}"),
-                1,
-            ));
-        }
-        let Some(claim) = data.get("claim").and_then(Value::as_object) else {
-            return Err(DeployError::new(
-                format!("claim response missing 'claim' object: {data}"),
-                1,
-            ));
-        };
-        let identity = claim
-            .get("identity")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                DeployError::new(format!("claim response missing identity/fence: {data}"), 1)
-            })?
-            .to_owned();
-        let fence = claim.get("fence").and_then(Value::as_i64).ok_or_else(|| {
-            DeployError::new(format!("claim response missing identity/fence: {data}"), 1)
-        })?;
-        let expires_ms = claim.get("expires_ms").and_then(Value::as_i64);
-        let scope = claim
-            .get("scope")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        Ok(ClaimHandle {
-            identity,
-            fence,
-            expires_ms,
-            scope,
-        })
+        parse_kiln2_lease_handle(&data, None, None)
     }
 
     pub fn renew(
@@ -318,8 +575,12 @@ impl ClaimsClient {
         lease_minutes: i64,
     ) -> Result<ClaimHandle, DeployError> {
         let (status, data) = self.post_json(
-            &format!("/v1/claims/{}/renew", handle.identity),
-            &json!({"fence": handle.fence, "lease_minutes": lease_minutes}),
+            "/v1/claims/renew",
+            &json!({
+                "claim_id": handle.identity,
+                "fence": handle.fence,
+                "extra_secs": lease_minutes.saturating_mul(60),
+            }),
         )?;
         if status == 409 {
             return Err(DeployError::conflict(format_conflict_error(&data)));
@@ -347,55 +608,16 @@ impl ClaimsClient {
                 1,
             ));
         }
-        if let Some(outcome) = data.get("outcome")
-            && outcome.as_str() != Some("renewed")
-        {
-            return Err(DeployError::new(
-                format!("unexpected claim renew outcome: {data}"),
-                1,
-            ));
-        }
-        let Some(claim) = data.get("claim").and_then(Value::as_object) else {
-            return Err(DeployError::new(
-                format!("claim renew response missing 'claim' object: {data}"),
-                1,
-            ));
-        };
-        let identity = claim
-            .get("identity")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&handle.identity)
-            .to_owned();
-        let fence = claim.get("fence").and_then(Value::as_i64).ok_or_else(|| {
-            DeployError::new(
-                format!("claim renew response missing identity/fence: {data}"),
-                1,
-            )
-        })?;
-        let expires_ms = claim.get("expires_ms").and_then(Value::as_i64);
-        let scope = claim
-            .get("scope")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| handle.scope.clone());
-        Ok(ClaimHandle {
-            identity,
-            fence,
-            expires_ms,
-            scope,
-        })
+        parse_kiln2_lease_handle(&data, Some(&handle.identity), handle.scope.as_deref())
     }
 
-    pub fn release(&self, handle: &ClaimHandle, note: &str) -> Result<(), DeployError> {
-        let mut clean_note = sanitize_single_line(note, MAX_RELEASE_NOTE_BYTES);
-        if clean_note.is_empty() {
-            clean_note = String::from("released");
-        }
+    pub fn release(&self, handle: &ClaimHandle, _note: &str) -> Result<(), DeployError> {
         let (status, data) = self.post_json(
-            &format!("/v1/claims/{}/release", handle.identity),
-            &json!({"fence": handle.fence, "note": clean_note}),
+            "/v1/claims/release",
+            &json!({
+                "claim_id": handle.identity,
+                "fence": handle.fence,
+            }),
         )?;
         if !(200..300).contains(&status) {
             return Err(DeployError::new(
@@ -418,7 +640,7 @@ impl ClaimsClient {
             &format!("/v1/machines/{host}/pause"),
             &json!({"reason": clean_reason}),
         )?;
-        if status == 404 {
+        if is_unsupported_machine_route(status, &data) {
             return Ok(false);
         }
         if status == 409 {
@@ -441,7 +663,7 @@ impl ClaimsClient {
 
     pub fn resume(&self, host: &str) -> Result<bool, DeployError> {
         let (status, data) = self.post_json(&format!("/v1/machines/{host}/resume"), &json!({}))?;
-        if status == 404 {
+        if is_unsupported_machine_route(status, &data) {
             return Ok(false);
         }
         if !(200..300).contains(&status) {
@@ -542,7 +764,7 @@ impl ClaimsClient {
                 "conditions": conditions,
             }),
         )?;
-        if status == 404 {
+        if is_unsupported_machine_route(status, &data) {
             return Ok(false);
         }
         if !(200..300).contains(&status) {

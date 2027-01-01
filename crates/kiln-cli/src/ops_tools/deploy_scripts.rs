@@ -44,7 +44,7 @@ where
     }
     PathBuf::from(DEFAULT_REPO)
 }
-pub const DEFAULT_CLAIMS_URL: &str = "http://127.0.0.1:8095";
+pub const DEFAULT_CLAIMS_URL: &str = "http://127.0.0.1:8096";
 pub const DEFAULT_LEASE_MINUTES: i64 = 30;
 pub const MIN_LEASE_MINUTES: i64 = 1;
 pub const MAX_LEASE_MINUTES: i64 = 30;
@@ -60,11 +60,11 @@ pub const OSC_7501_MAX_BYTES: usize = 4096;
 pub const OSC_7501_MAX_MSG_DECODED: usize = 2048;
 
 pub const SWITCH_PARTIAL_FAILURE_EXIT_CODE: i32 = 4;
-pub const CRITICAL_UNIT_PREFIXES: &[&str] = &["kiln-", "mantle-"];
+pub const CRITICAL_UNIT_PREFIXES: &[&str] = &["kiln2", "kiln-", "mantle-"];
 /// Critical long-lived units whose live process binary (`/proc/$MAINPID/exe`)
 /// is verified against systemd's configured `ExecStart` after switch.
 pub const LIVE_BINARY_IDENTITY_UNITS: &[&str] = &[
-    "kiln-fleet.service",
+    "kiln2.service",
     "aspen-vault.service",
     "onix-creds-agent.service",
 ];
@@ -2737,7 +2737,7 @@ pub fn format_dry_run_plan(input: &DryRunPlanInput<'_>) -> String {
     if let Some(payload) = input.claim_payload {
         let json_str = serde_json::to_string(payload).unwrap_or_default();
         lines.push(format!(
-            "2. claim: POST {claims_base}/v1/claims payload={json_str}"
+            "2. claim: POST {claims_base}/v1/claims/acquire payload={json_str}"
         ));
         if input.require_fence {
             lines.push(format!(
@@ -2746,12 +2746,14 @@ pub fn format_dry_run_plan(input: &DryRunPlanInput<'_>) -> String {
             ));
         }
         let lease_mins = payload
-            .get("lease_minutes")
+            .get("lease_secs")
             .and_then(Value::as_i64)
+            .map(|secs| (secs / 60).max(1))
+            .or_else(|| payload.get("lease_minutes").and_then(Value::as_i64))
             .unwrap_or(DEFAULT_LEASE_MINUTES);
         let renew_every = compute_renew_interval_seconds(lease_mins) as i64;
         lines.push(format!(
-            "   auto-renew: POST {claims_base}/v1/claims/<identity>/renew every {renew_every}s"
+            "   auto-renew: POST {claims_base}/v1/claims/renew every {renew_every}s"
         ));
     } else {
         lines.push(String::from("2. claim: skipped (--no-claim)"));
@@ -2926,7 +2928,7 @@ pub fn format_dry_run_plan(input: &DryRunPlanInput<'_>) -> String {
     step_num = step_num.saturating_add(1);
     if input.claim_payload.is_some() {
         lines.push(format!(
-            "{step_num}. release: POST {claims_base}/v1/claims/<identity>/release (in try...finally + SIGINT/SIGTERM)"
+            "{step_num}. release: POST {claims_base}/v1/claims/release (in try...finally + SIGINT/SIGTERM)"
         ));
     }
 

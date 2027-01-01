@@ -165,6 +165,14 @@ fn http_get_json_optional(
             Ok(Some(val))
         }
         Err(ureq::Error::Status(404, _)) => Ok(None),
+        Err(ureq::Error::Status(400, resp)) => {
+            let txt = resp.into_string().unwrap_or_default();
+            if txt.contains("unknown fleet-serve route") {
+                Ok(None)
+            } else {
+                Err(DeployError::new(format!("GET {url} returned HTTP 400"), 1))
+            }
+        }
         Err(ureq::Error::Status(code, _)) => Err(DeployError::new(
             format!("GET {url} returned HTTP {code}"),
             1,

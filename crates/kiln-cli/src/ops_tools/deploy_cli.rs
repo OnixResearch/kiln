@@ -133,12 +133,12 @@ Options:
   --dry-run                   Run preflight and print planned steps without mutating or claiming
   --check, --check-only       Run preflight and nix build only (no claim or activation)
   --smoke-only                Run only the canary smoke gate on the host (read-only, no claim)
-  --no-claim                  Skip acquiring and releasing a Kiln claim
-  --no-pause                  Skip pausing/resuming the host in Kiln Fleet during deploy
+  --no-claim                  Skip acquiring and releasing a Kiln2 claim
+  --no-pause                  Skip pausing/resuming the host in Kiln during deploy
   --skip-smoke                Skip the post-switch canary smoke gate
   --confirm-guard             Invoke kiln-deploy-guard-confirm explicitly after smoke passes
   --require-deploy-guard      Fail deploy if kiln-deploy-guard-confirm is not installed
-  --claims-url URL            Kiln fleet HTTP base URL
+  --claims-url URL            Kiln2 HTTP base URL (default: http://127.0.0.1:8096; auto-uses /run/kiln2/kiln2.sock on loopback)
   --osc7501                   Emit Rex OSC 7501 status sequences to stderr
   --session ID                Agent session identifier recorded on the Kiln claim
   --ssh-target DEST           Override SSH destination while keeping <host> identity
